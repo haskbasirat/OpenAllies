@@ -117,6 +117,33 @@ The 19 November 2026 sweep covered 62 recordings (updated 9 December 2026 for De
 
 The four combat recordings now stay exact through tick 3,519 on Farmhouses (206 of 1,818 checkpoints, up from tick 1,870), 3,995 on Comrades (234 of 951, up from 2,584), 4,811 on Kursk (282 of 1,318, up from 2,159) and 4,675 in a separate Berlin battle (274 of 1,187, up from 2,805), while Market Garden reaches tick 6,494 (381 of 418) and Southern Europe reaches tick 4,182 (245 of 630). Earlier investigations cover [movement and state differences](research/byte-exact/PARITY-CENSUS.md) and [film playback](research/byte-exact/FILM-PLAYBACK.md).
 
+### Progress over time
+
+#### Milestones by date
+
+| Date | Build | Key parity milestones |
+|---|---|---|
+| 1 Nov 2026 | Pre-Dev 24 | Berlin 2v2 film: `32 / 266` checkpoints |
+| 5 Nov 2026 | Development 24 | Berlin 2v2 film: `140 / 266`; LAN and EOS online multiplayer playable |
+| 15 Nov 2026 | Development 25 | Berlin 2v2 film: **`266 / 266`** (100% exact); longer human Berlin: `94 / 271` (3,380 ticks); at least `6` original films matching to end |
+| 19 Nov 2026 | Post-Dev 25 sweep | **`7 / 62`** original films matching to end; longer human Berlin: **`271 / 271`** (13,859 ticks); custom map transfer and campaign checks added |
+| 9 Dec 2026 | Development 26 | **`9 / 62`** original films matching to end (`(1v1)MountianPass` **`732 / 732`** and Southern Europe `F08` **`16 / 16`**); saved battle `F36` **`91 / 91`** sampled ticks across all 8 lanes (`0` diffs); major advances across all combat films |
+
+#### Before and after: 19 November 2026 → 9 December 2026 (Development 26)
+
+| Recording | Before (19 Nov 2026) | After (9 Dec 2026) | Change |
+|---|---:|---:|---:|
+| Original films matching every checkpoint to end | `7 / 62` | **`9 / 62`** | `+2` full films |
+| `(1v1)MountianPass` (`F33`, 12,445 ticks) | `177 / 732` (tick 3,026) | **`732 / 732` (100% exact)** | **`+9,419` ticks** |
+| `Southern Europe` (`F08`, random map) | `3 / 16` (tick 68) | **`16 / 16` (100% exact, 8/8 lanes)** | **`+206` ticks** |
+| `(2v2)Market Garden` (`F43`) | `155 / 418` (tick 2,652) | **`381 / 418` (tick 6,494)** | **`+3,842` ticks** |
+| `(2v2)Kursk` (`F44`, combat) | `126 / 1,318` (tick 2,159) | **`282 / 1,318` (tick 4,811)** | **`+2,652` ticks** |
+| `(2v2)Berlin` (combat) | `164 / 1,187` (tick 2,805) | **`274 / 1,187` (tick 4,675)** | **`+1,870` ticks** |
+| `(4FFA)Farmhouses` (`F20`, combat) | `109 / 1,818` (tick 1,870) | **`206 / 1,818` (tick 3,519)** | **`+1,649` ticks** |
+| `Southern Europe` (`F42`) | `156 / 630` (tick 2,669) | **`245 / 630` (tick 4,182)** | **`+1,513` ticks** |
+| `(2v2)Comrades` (combat) | `151 / 951` (tick 2,584) | **`234 / 951` (tick 3,995)** | **`+1,411` ticks** |
+| `Saved battle` (`F36`) | `1 / 3,204` (tick 19) | **`11 / 3,204` (tick 235); `91 / 91` sampled ticks, 8/8 lanes `0` diffs** | **`+216` ticks, 8/8 lanes exact** |
+
 ## Architecture
 
 A Cargo workspace of focused crates, roughly bottom to top:

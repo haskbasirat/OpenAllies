@@ -6,6 +6,20 @@ Of 52 recordings that opened, nine matched every recorded checkpoint through the
 
 Each row counts consecutive matching checkpoints before the first difference, or all checkpoints for a film that finished. The tick column counts the recorded simulation ticks, excluding the time the engine continues running after the last order. Checkpoints compare the game's recorded synchronizer values. F54 is a reconstructed copy of an unfinished recording.
 
+## Progress: November 19, 2026 → December 9, 2026 (Development 26)
+
+| Film | Map or source | Before (Nov 19, 2026) | After (Dec 9, 2026) | Change |
+|---|---|---:|---:|---:|
+| F08 | Southern Europe | 3 / 16 (tick 68) | **16 / 16 (All matched)** | +206 ticks (exact) |
+| F20 | (4FFA)Farmhouses | 109 / 1,818 (tick 1,870) | **206 / 1,818 (tick 3,519)** | +1,649 ticks |
+| F33 | (1v1)MountianPass | 177 / 732 (tick 3,026) | **732 / 732 (All matched)** | +9,419 ticks (exact) |
+| F36 | Saved battle | 1 / 3,204 (tick 19) | **11 / 3,204 (tick 235)** | +216 ticks (91/91 sampled ticks, 8/8 lanes exact) |
+| F42 | Southern Europe | 156 / 630 (tick 2,669) | **245 / 630 (tick 4,182)** | +1,513 ticks |
+| F43 | (2v2)Market Garden | 155 / 418 (tick 2,652) | **381 / 418 (tick 6,494)** | +3,842 ticks |
+| F44 | (2v2)Kursk | 126 / 1,318 (tick 2,159) | **282 / 1,318 (tick 4,811)** | +2,652 ticks |
+
+## Full 62-film table
+
 | Film | Map or source | Recorded ticks | Matched / recorded checkpoints | First differing tick | Result |
 |---|---|---:|---:|---:|---|
 | F01 | 1941 04 05 Airdrop on Crete (mod) | 43,695 | 0 / 929 | 1 | Diverged |
