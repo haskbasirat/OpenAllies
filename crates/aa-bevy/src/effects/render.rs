@@ -30,11 +30,13 @@ pub struct View {
     pub back: Vec3,
     /// World size of one screen pixel at one metre (line widths).
     pub pixel: f32,
+    /// Viewport width / height aspect ratio (for widescreen weather culling).
+    pub aspect: f32,
 }
 
 impl Default for View {
     fn default() -> Self {
-        Self { eye: Vec3::new(0.0, 100.0, 0.0), right: Vec3::X, up: Vec3::Y, back: Vec3::Z, pixel: 0.0005 }
+        Self { eye: Vec3::new(0.0, 100.0, 0.0), right: Vec3::X, up: Vec3::Y, back: Vec3::Z, pixel: 0.0005, aspect: 16.0 / 9.0 }
     }
 }
 

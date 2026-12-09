@@ -119,6 +119,10 @@ impl Player {
         self.transform = placement * Mat4::from_scale(Vec3::splat(self.scale)) * NIF_TO_RENDER;
     }
 
+    pub fn origin(&self) -> Vec3 {
+        self.transform.w_axis.truncate()
+    }
+
     pub fn finished(&self) -> bool {
         self.age >= self.emit_until && self.emitters.iter().all(|e| e.particles.is_empty())
     }

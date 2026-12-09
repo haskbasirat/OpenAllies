@@ -73,6 +73,8 @@ pub const DEFS: &[Def] = &[
     d("CameraScaleZoom", Float, "0.5", None),
     d("CameraRotate", Bool, "false", None),
     d("UIToolTipsShow", Bool, "true", None),
+    d("UIToolTipsDelay", Float, "0.5", Some((0.0, 5.0))),
+    d("UiTooltipsMaxWidth", Int, "300", Some((100.0, 800.0))),
     d("UIMessageBoxConfirmation", Bool, "true", None),
     d("UIStructureAutoPlacement", Bool, "false", None),
     d("ViewShowVFXObjectName", Bool, "true", None),

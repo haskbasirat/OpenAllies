@@ -126,9 +126,15 @@ fn lobby_menu(ui: &mut Ui) {
     // GameSpyLogoDecal is not made: this lobby is not GameSpy's, and a disabled
     // decal still draws
     let mut browser = Widget::new(C::Panel, "ServerBrowserPanel", false);
-    browser.add_child(Widget::composite(C::Listbox, "ServerListBox", false));
-    for header in ["PasswordButton", "ServerNameButton", "PlayersButton", "PingButton", "MapButton"] {
-        browser.add_child(Widget::toggle_button(header, false, ""));
+    let mut lb = Widget::composite(C::Listbox, "ServerListBox", false);
+    if let Some(l) = lb.listbox_mut() {
+        l.on_double = aa_ui::controls::ListCallback::Command("LobbyJoin".into());
+    }
+    browser.add_child(lb);
+    for (idx, header) in ["PasswordButton", "ServerNameButton", "PlayersButton", "PingButton", "MapButton"].iter().enumerate() {
+        let mut h = Widget::toggle_button(header, false, &format!("LobbySort {idx}"));
+        h.radio_group = 1;
+        browser.add_child(h);
     }
     m.add_child(browser);
     m.add_child(Widget::push_button("RefreshButton", false, "LobbyRefreshServerList"));
@@ -144,6 +150,7 @@ fn lobby_menu(ui: &mut Ui) {
     panel.add_child(stats);
     m.add_child(panel);
     aa_ui::screens::show(ui, m);
+    ui.with_widget("LobbyMenu/InternetButtonsPanel/JoinButton", |w| w.set_enabled(false));
     // as the LAN lobby: 0x647DC0(3), no chat, so the list takes the full bounds
     if let Some((w, h)) = ui.store.node(LOBBY).ok().and_then(|n| Some((super::full_size(&n, "full_R")?, super::full_size(&n, "full_B")?))) {
         ui.with_widget("LobbyMenu/ServerBrowserPanel", |p| aa_ui::geometry::set_size(p, w, h));
@@ -290,13 +297,34 @@ impl Lan {
         }
     }
 
+    /// Re-sort and re-render the current EOS lobby list.
+    pub(super) fn rebuild_online_rows(&mut self, ui: &mut Ui) {
+        if !self.online.internet {
+            return;
+        }
+        let lobbies = std::mem::take(&mut self.online.lobbies);
+        self.online_rows(ui, lobbies);
+    }
+
     /// The list's rows, as the LAN's; the selection stays with its game.
-    fn online_rows(&mut self, ui: &mut Ui, lobbies: Vec<LobbyInfo>) {
+    fn online_rows(&mut self, ui: &mut Ui, mut lobbies: Vec<LobbyInfo>) {
         let keep = ui.listbox_selected(SERVER_LIST).and_then(|s| ui.listbox_entries(SERVER_LIST).get(s).map(|e| e.param.clone()));
+        let col = self.sort_col;
+        let asc = self.sort_asc;
+        lobbies.sort_by(|a, b| {
+            let ord = match col {
+                0 => a.password.cmp(&b.password),
+                2 => a.players.cmp(&b.players).then(a.max_players.cmp(&b.max_players)),
+                4 => a.map.to_ascii_lowercase().cmp(&b.map.to_ascii_lowercase()),
+                _ => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
+            };
+            if asc { ord } else { ord.reverse() }
+        });
         ui.listbox_clear(SERVER_LIST);
         for l in &lobbies {
             // EOS gives no ping before a connection
-            let row = format!("{}    {}/{}    -    {}", l.name, l.players, l.max_players, l.map);
+            let players = format!("{}/{}", l.players, l.max_players);
+            let row = super::browser_row(ui, l.password, &l.name, &players, "-", &l.map);
             let at = ui.listbox_add(SERVER_LIST, &row, &l.id);
             if keep.as_deref() == Some(&*l.id) {
                 ui.listbox_select(SERVER_LIST, at, false);
@@ -309,6 +337,19 @@ impl Lan {
     /// One frame: what the SDK's thread reported, a wait that took too long, a
     /// lobby whose session ended, and the list.
     pub(super) fn online_frame(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        if self.online.internet {
+            let selected = ui.listbox_selected(SERVER_LIST).is_some();
+            let mut changed = false;
+            ui.with_widget("LobbyMenu/InternetButtonsPanel/JoinButton", |w| {
+                if (w.flags & aa_ui::state::widget_flag::ENABLED != 0) != selected {
+                    w.set_enabled(selected);
+                    changed = true;
+                }
+            });
+            if changed {
+                ui.layout();
+            }
+        }
         let Some(service) = &self.online.service else { return };
         let events = service.poll();
         for e in events {

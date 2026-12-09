@@ -217,6 +217,7 @@ fn sell(world: &mut World, kingdom: KingdomId, building: ActorId) -> Result<(), 
         return Err(r.into());
     }
     let def = a.def;
+    let sold_at = a.pos.truncate();
     let value = sell_value(world, def);
     let n = world.data.resources.len();
     let max = world.data.rule_ci("EconomyStockpileResourceMax").unwrap_or(f32::MAX);
@@ -250,6 +251,7 @@ fn sell(world: &mut World, kingdom: KingdomId, building: ActorId) -> Result<(), 
         }
     }
     world.player_orders.rally.remove(&building);
+    world.books.notices.push(crate::books::Notice::BuildingSold { kingdom, actor: building, def, at: sold_at });
     Ok(())
 }
 
@@ -1243,7 +1245,19 @@ pub mod native {
             command::UNPACK => actors().into_iter().map(|truck| Command::Deploy { kingdom, truck, at: point(w.position), facing }).collect(),
             command::PACK => actors().into_iter().map(|building| Command::Pack { kingdom, building }).collect(),
             command::SELL => actors().into_iter().map(|building| Command::Sell { kingdom, building }).collect(),
-            command::SET_RALLY_POINT => actors().into_iter().map(|building| Command::SetRallyPoint { kingdom, building, at: point(w.position) }).collect(),
+            command::SET_RALLY_POINT => {
+                let mut buildings = actors();
+                for o in orgs() {
+                    if let Some(org) = world.orgs.get(o as usize) {
+                        if let Some(b) = org.members.iter().copied().find(|m| {
+                            world.actor(*m).is_some_and(|a| a.alive && !a.removed && !world.data.def(a.def).recruits.is_empty())
+                        }) {
+                            buildings.push(b);
+                        }
+                    }
+                }
+                buildings.into_iter().map(|building| Command::SetRallyPoint { kingdom, building, at: point(w.position) }).collect()
+            }
             command::HQ_DETACH => orgs().into_iter().map(|org| Command::Detach { kingdom, org }).collect(),
             command::RESEARCH => {
                 let property = w.extra.and_then(|i| tables.properties.get(i as usize)).cloned().ok_or("SharedProperty slot")?;

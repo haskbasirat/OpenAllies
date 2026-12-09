@@ -740,6 +740,20 @@ pub fn enchantments_on(world: &World, target: OpTarget) -> Vec<(String, Option<S
         .collect()
 }
 
+/// Active enchantments across the battle: `(target, property_ids_lowercase)` for view VFX.
+pub fn active_enchantment_ids(world: &World) -> Vec<(OpTarget, String)> {
+    let Some(data) = world.special_ops.data.as_ref() else { return Vec::new() };
+    world
+        .special_ops
+        .enchantments
+        .iter()
+        .filter_map(|e| {
+            let en = data.generals.get(e.general)?.abilities.get(e.ability)?.effects.get(e.effect)?.enchantment.as_ref()?;
+            Some((e.target, en.id.to_ascii_lowercase()))
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Targets
 

@@ -12,8 +12,8 @@ const LOOK_SHADER: Handle<Shader> = uuid_handle!("3b8e1f64-0a2c-4d7e-9b51-6c0f2e
 /// (written by `ui::fog`): one R8 texel per `FOG_TEXEL` metres of the native
 /// ground from the map origin, 0 = visible, 255 = black.
 pub const FOG_IMAGE: Handle<Image> = uuid_handle!("8d2c5a3e-6f1b-4e07-a9c4-2b7d0e5f9a61");
-/// Fog texels per side (covers 4096 m: larger than any original map).
-pub const FOG_SIZE: u32 = 1024;
+/// Fog texels per side (covers 2048 m: larger than any original map, 4x smaller upload than 1024).
+pub const FOG_SIZE: u32 = 512;
 /// Native metres per fog texel (the GMap tile).
 pub const FOG_TEXEL: f32 = 4.0;
 
@@ -662,8 +662,10 @@ pub fn terrain_material(texture: Option<Handle<Image>>, color: [f32; 4], mask: O
             base_color: Color::srgba(color[0], color[1], color[2], 1.0),
             base_color_texture: texture,
             alpha_mode: if overlay { AlphaMode::Blend } else { AlphaMode::Opaque },
-            // Overlays draw before every other transparent thing, in layer order.
-            depth_bias: -1.0e8 + order as f32 * 1000.0,
+            // Base opaque tiles never overlap each other so they all share depth_bias = 0.0 (one PSO).
+            // Transition overlays use only their tile overlay slot (1..=8), keeping total terrain PSOs < 10
+            // while still drawing before every other transparent object in strict slot order.
+            depth_bias: if overlay { -1.0e8 + order as f32 * 1000.0 } else { 0.0 },
             perceptual_roughness: 1.0,
             reflectance: 0.0,
             ..default()

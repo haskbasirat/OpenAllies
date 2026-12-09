@@ -36,6 +36,7 @@ pub const CONTROL_VOICE: u8 = 8;
 pub const CONTROL_WORLD: u8 = 0x10;
 pub const CONTROL_CAUSEFADE: u8 = 0x20;
 pub const WORLD_GLOBAL: u8 = 1;
+pub const WORLD_FOGGED: u8 = 2;
 
 /// The UVars / AVars the manager reads (Data/UVars.tgi, AVars.tgi).
 #[derive(Clone, Debug)]
@@ -133,6 +134,10 @@ pub trait World {
     fn object_position(&self, object: u64) -> Option<Vec3>;
     /// 0 the local player, 1 ally, 2 neutral, 3 enemy; None without kingdom.
     fn relation(&self, kingdom: Option<u32>) -> Option<u32>;
+    /// Whether a WORLD_FOGGED sound at native `pos` is visible through fog of war.
+    fn fog_audible(&self, _pos: Vec3) -> bool {
+        true
+    }
 }
 
 /// Camera state for the microphone (745FA0 / 7485B0), native coordinates.
@@ -383,9 +388,12 @@ impl Manager {
                 }
             }
         }
-        // 745C20 in range of the microphone.
-        if inst.def.control & CONTROL_WORLD != 0 && inst.def.world & WORLD_GLOBAL == 0 && inst.place != Place::Global && self.camera.is_some() {
-            if self.mic.distance(inst.position) >= inst.def.range[1] {
+        // 745C20 in range of the microphone, and WORLD_FOGGED (world_flags & 2) gate.
+        if inst.def.control & CONTROL_WORLD != 0 && inst.place != Place::Global {
+            if inst.def.world & WORLD_FOGGED != 0 && !world.fog_audible(inst.position) {
+                return false;
+            }
+            if inst.def.world & WORLD_GLOBAL == 0 && self.camera.is_some() && self.mic.distance(inst.position) >= inst.def.range[1] {
                 return false;
             }
         }
@@ -791,9 +799,9 @@ impl Manager {
     /// 748790 volume with fades, then 3-D falloff and pan.
     fn gains(&mut self, id: u32, world: &impl World) -> Option<[f32; 2]> {
         let now = self.now;
-        let (kind, category, mut volume, fade, fade_t0, fade_times, position, range, place) = {
+        let (kind, category, mut volume, fade, fade_t0, fade_times, position, range, place, world_flags) = {
             let i = self.inst(id)?;
-            (i.kind, i.def.category, i.volume, i.fade, i.fade_t0, i.def.fade_time_s, i.position, i.def.range, i.place)
+            (i.kind, i.def.category, i.volume, i.fade, i.fade_t0, i.def.fade_time_s, i.position, i.def.range, i.place, i.def.world)
         };
         volume *= self.group(kind, category);
         match fade {
@@ -834,7 +842,10 @@ impl Manager {
             let b = balance(0.5);
             return Some([volume * b[0], volume * b[1]]);
         }
-        let _ = (place, world);
+        let _ = place;
+        if world_flags & WORLD_FOGGED != 0 && !world.fog_audible(position) {
+            return Some([0.0, 0.0]);
+        }
         // 7485B0: pulled toward the microphone by zoom * centered radius.
         let r = self.camera.map_or(0.0, |c| c.zoom) * self.vars.centered_radius;
         let d = position - self.mic;

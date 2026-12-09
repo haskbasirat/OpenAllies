@@ -62,9 +62,8 @@ struct Look {
 const FOG_TEXEL: f32 = 4.0;
 const FOG_PIXELS_PER_METER: f32 = 2.0;
 
-fn fog_texel(i: vec2<i32>) -> f32 {
-    let size = vec2<i32>(textureDimensions(fog_texture));
-    let c = clamp(i, vec2<i32>(0), size - vec2<i32>(1));
+fn fog_texel(i: vec2<i32>, max_c: vec2<i32>) -> f32 {
+    let c = clamp(i, vec2<i32>(0), max_c);
     return textureLoad(fog_texture, c, 0).r;
 }
 
@@ -75,14 +74,15 @@ fn fog_at(world: vec3<f32>) -> f32 {
     if look.sun.w > 0.5 {
         return 0.0;
     }
+    let max_c = vec2<i32>(textureDimensions(fog_texture)) - vec2<i32>(1);
     // render (x, z, -y) -> native ground (x, y), in texels
     let p = vec2<f32>(world.x, -world.z) / FOG_TEXEL - vec2<f32>(0.5);
     let i = vec2<i32>(floor(p));
     var f = fract(p);
     let sharp = FOG_TEXEL * FOG_PIXELS_PER_METER;
     f = clamp((f - vec2<f32>(0.5)) * sharp + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
-    let a = mix(fog_texel(i), fog_texel(i + vec2<i32>(1, 0)), f.x);
-    let b = mix(fog_texel(i + vec2<i32>(0, 1)), fog_texel(i + vec2<i32>(1, 1)), f.x);
+    let a = mix(fog_texel(i, max_c), fog_texel(i + vec2<i32>(1, 0), max_c), f.x);
+    let b = mix(fog_texel(i + vec2<i32>(0, 1), max_c), fog_texel(i + vec2<i32>(1, 1), max_c), f.x);
     return mix(a, b, f.y);
 }
 
@@ -191,11 +191,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         }
     }
     let lambert = max(dot(n, to_sun), 0.0);
-    // D3D fixed function: clamp(emissive + ambient * light ambient + diffuse
-    // * light diffuse * N.L), then MODULATE with the texture, all on gamma
-    // values; the shadow quad and the fog layer multiply the result.
-    let light = clamp(look.emissive.rgb + look.ambient.rgb * sun_ambient + look.diffuse.rgb * sun_diffuse * lambert, vec3<f32>(0.0), vec3<f32>(1.0));
-    var colour = to_gamma(base.rgb) * light * shadow * (1.0 - fog_at(in.world_position.xyz));
+    let fog_keep = 1.0 - fog_at(in.world_position.xyz);
+    var colour: vec3<f32>;
 #ifdef VERTEX_COLORS
     if look.ground.z > 0.5 {
         // The water (7377F0): NiVertexColorProperty source 2, lighting 1, the vertex colour
@@ -203,29 +200,35 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         // MODULATEs that. The attribute holds the colour on the gamma scale.
         let lit = clamp(in.color.rgb * (sun_ambient + sun_diffuse * lambert), vec3<f32>(0.0), vec3<f32>(1.0));
         let texel = base.rgb / max(in.color.rgb, vec3<f32>(0.0001));
-        colour = to_gamma(texel) * lit * shadow * (1.0 - fog_at(in.world_position.xyz));
+        colour = to_gamma(texel) * lit * shadow * fog_keep;
+    } else {
+        // D3D fixed function: clamp(emissive + ambient * light ambient + diffuse
+        // * light diffuse * N.L), then MODULATE with the texture, all on gamma
+        // values; the shadow quad and the fog layer multiply the result.
+        let light = clamp(look.emissive.rgb + look.ambient.rgb * sun_ambient + look.diffuse.rgb * sun_diffuse * lambert, vec3<f32>(0.0), vec3<f32>(1.0));
+        colour = to_gamma(base.rgb) * light * shadow * fog_keep;
     }
+#else
+    let light = clamp(look.emissive.rgb + look.ambient.rgb * sun_ambient + look.diffuse.rgb * sun_diffuse * lambert, vec3<f32>(0.0), vec3<f32>(1.0));
+    colour = to_gamma(base.rgb) * light * shadow * fog_keep;
 #endif
-    // The world-parallel texture effects of the terrain (723E00), by the stages 8A57A0
-    // sets for projected lights: the first alone (SELECTARG1), the next ADD, which a
-    // stage saturates, then the base texture MODULATE, then the diffuse MODULATE. One
-    // alone goes straight with the diffuse (8A5D..: MODULATE, ARG2 diffuse).
+    // The world-parallel texture effects of the terrain (723E00): branch on uniform
+    // material params so models skip 3 wasted texture fetches per pixel.
     let ground = vec2<f32>(in.world_position.x, -in.world_position.z);
-    let detail = textureSample(detail_texture, detail_sampler, ground * look.ground.x).rgb;
-    let macro_map = textureSample(macro_texture, macro_sampler, ground * look.ground.y).rgb;
     if look.ground.x > 0.0 && look.ground.y > 0.0 {
+        let detail = textureSample(detail_texture, detail_sampler, ground * look.ground.x).rgb;
+        let macro_map = textureSample(macro_texture, macro_sampler, ground * look.ground.y).rgb;
         colour = colour * min(detail + macro_map, vec3<f32>(1.0));
     } else if look.ground.x > 0.0 {
-        colour = colour * detail;
+        colour = colour * textureSample(detail_texture, detail_sampler, ground * look.ground.x).rgb;
     } else if look.ground.y > 0.0 {
-        colour = colour * macro_map;
+        colour = colour * textureSample(macro_texture, macro_sampler, ground * look.ground.y).rgb;
     }
     // The cloud map, a NiTextureEffect of the projected shadow kind (723E00): its grey
     // darkens what is drawn.
-    let cloud_uv = ground * look.cloud.xy + look.cloud.zw * view_bindings::globals.time;
-    let cloud = textureSample(cloud_texture, cloud_sampler, cloud_uv).rgb;
     if look.cloud.x > 0.0 {
-        colour = colour * cloud;
+        let cloud_uv = ground * look.cloud.xy + look.cloud.zw * view_bindings::globals.time;
+        colour = colour * textureSample(cloud_texture, cloud_sampler, cloud_uv).rgb;
     }
     // emissive.w: AlphaMode::Add (ONE / ONE), whose blend state takes alpha 0
     colour = mix(colour, look.lirp.rgb, look.lirp.a);
@@ -235,6 +238,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         return out;
     }
 #endif
-    out.color = vec4<f32>(to_linear(colour), select(base.a, 0.0, look.emissive.w > 0.5));
+    // ground.w > 0.5: gamma-matched dark-decal alpha compensation (tracks & footprints)
+    // so dark brown tracks over bright snow/desert keep D3D9 gamma-blend contrast.
+    let alpha_out = select(base.a, 1.0 - pow(max(1.0 - base.a, 0.0), 1.65), look.ground.w > 0.5);
+    out.color = vec4<f32>(to_linear(colour), select(alpha_out, 0.0, look.emissive.w > 0.5));
     return out;
 }

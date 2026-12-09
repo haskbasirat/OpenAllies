@@ -699,12 +699,24 @@ impl CampaignUi {
     /// history), or an open dialog's (`map esc MetaGameButtonReturnToGame`,
     /// `map esc MetaGameButtonStartBattleCancel`, the Cancel button shown only
     /// on the local player's turn). Returns the command's action.
+    /// True while any campaign modal dialog, help popup, or save/load dialog is open.
+    pub fn dialog_open(&self) -> bool {
+        self.iface.dialog.is_some() || self.iface.help.shown() || self.saves.is_some()
+    }
+
     pub fn key(&mut self, ui: &mut Ui, code: bevy::input::keyboard::KeyCode) -> Option<Action> {
         if self.screen != Screen::Map || ui.message_box.is_some() {
             return None;
         }
+        if self.iface.help.shown() {
+            if matches!(code, bevy::input::keyboard::KeyCode::Escape | bevy::input::keyboard::KeyCode::Enter | bevy::input::keyboard::KeyCode::NumpadEnter) {
+                return self.command(ui, "CloseMetaGamePopupHelp", "");
+            }
+            return None;
+        }
         if let Some(dialog) = self.iface.dialog {
-            if code != bevy::input::keyboard::KeyCode::Escape {
+            let enter = matches!(code, bevy::input::keyboard::KeyCode::Enter | bevy::input::keyboard::KeyCode::NumpadEnter);
+            if code != bevy::input::keyboard::KeyCode::Escape && !(dialog == interface::Dialog::History && enter) {
                 return None;
             }
             let local_turn = self.game.as_ref().is_some_and(|g| g.campaign.local_turn());
@@ -721,7 +733,13 @@ impl CampaignUi {
             let text = ui.store.root.read("Localization/Hotkeys/hotkeys_custom.txt").map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
             self.hotkeys = Some(metagame_hotkeys(&text));
         }
-        let cmd = self.hotkeys.as_ref()?.iter().find(|(k, _)| k == name).map(|(_, c)| c.clone())?;
+        let cmd = self
+            .hotkeys
+            .as_ref()?
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, c)| c.clone())
+            .or_else(|| (code == bevy::input::keyboard::KeyCode::Tab).then(|| "CycleSelection".into()))?;
         self.command(ui, &cmd, "")
     }
 

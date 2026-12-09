@@ -1131,7 +1131,7 @@ pub fn extract(file: &NifFile, nif_rel: &str, textures: &mut Textures) -> Option
 /// debris and the special-operation set pieces (bombers, rockets, emblems)
 /// are both: their opaque meshes play as animated models (anim.rs) and
 /// their blended sprites and particles here.
-pub const INCLUDE: [&str; 17] = [
+pub const INCLUDE: [&str; 22] = [
     "gunshot/",
     "tankshot/",
     "artilleryshot/",
@@ -1145,6 +1145,13 @@ pub const INCLUDE: [&str; 17] = [
     "construction/pack",
     "specialops/",
     "deathdebris/",
+    // Building night lights, windows, spotlights, and vehicle headlights/taillights
+    "windows/",
+    "spotlights/",
+    "headlight/",
+    // Flamethrower and rocket projectile particle loops/impacts
+    "projectiles/flamethrower/",
+    "projectiles/rocketshot/",
     // The doodads of a water's edge (0x55B4E0: water_doodad_IDS): models of animated,
     // blended quads with their own textures, which the converted meshes do not hold.
     "doodads/shared/waves/",

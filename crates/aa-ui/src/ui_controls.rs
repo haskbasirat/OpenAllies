@@ -114,7 +114,7 @@ impl Ui {
         path_mut(&mut self.root, rel(path))
     }
 
-    pub(crate) fn set_flag(&mut self, path: &str, bit: u32, on: bool) {
+    pub fn set_flag(&mut self, path: &str, bit: u32, on: bool) {
         if let Some(w) = self.widget_mut(path) {
             if on {
                 w.flags |= bit;
@@ -207,7 +207,7 @@ impl Ui {
                 self.dropdown_place(path);
                 self.dropdown_update_selected(path);
             }
-            C::Viewport => self.viewport_update(path, false),
+            C::Viewport | C::MessageLog => self.viewport_update(path, false),
             _ => {}
         }
     }
@@ -339,7 +339,7 @@ impl Ui {
         let slider = format!("{scrollbar}/Slider");
         let Some(s) = self.widget(&slider).and_then(|w| w.slider()).cloned() else { return };
         if let Some(owner) = parent_of(scrollbar) {
-            if self.widget(owner).is_some_and(|w| w.class == C::Viewport) {
+            if self.widget(owner).is_some_and(|w| matches!(w.class, C::Viewport | C::MessageLog)) {
                 let owner = owner.to_string();
                 self.viewport_step(&owner, more);
                 return;
@@ -1005,6 +1005,41 @@ impl Ui {
         }
     }
 
+    fn editbox_click_caret(&mut self, path: &str, x: f32) {
+        let Some(w) = self.widget(path) else { return };
+        let Some(e) = w.editbox().cloned() else { return };
+        let label = w.child("Label").and_then(|l| match &l.sub_ve {
+            Some(crate::ve::ViewElement { kind: VeKind::Label(d), layout, .. }) => Some((d.clone(), layout.outer.rect, layout.outer.clip)),
+            _ => None,
+        });
+        let Some((d, rect, clip)) = label else { return };
+        let spec = crate::ui::LabelSpec {
+            font: &d.font,
+            rect,
+            clip,
+            justify: d.justify,
+            multiline: d.multiline,
+            color: d.color,
+            background: d.background_color,
+            scroll: e.scroll,
+        };
+        let drawn = self.label_rebuild(&e.text, &spec);
+        let rel_x = x - rect.l;
+        let mut caret = e.text.chars().count();
+        for (i, g) in drawn.glyphs.iter().enumerate() {
+            let mid = 0.5 * (g.rect[0] + g.rect[2]);
+            if rel_x <= mid {
+                caret = i;
+                break;
+            }
+        }
+        if let Some(x) = self.widget_mut(path).and_then(|w| w.editbox_mut()) {
+            x.caret = caret.min(x.text.chars().count());
+            x.selection = None;
+            x.blink_ms = 0;
+        }
+    }
+
     /// Focus loss (`0x5D0DE0`): commit when `+0xAD` is set and nothing was
     /// committed yet.
     fn editbox_unfocus(&mut self, path: &str) {
@@ -1590,7 +1625,7 @@ impl Ui {
                                 if let Some(o) = owner {
                                     match self.widget(&o).map(|w| w.class) {
                                         Some(C::Listbox) => self.listbox_scrolled(&o, value),
-                                        Some(C::Viewport) => self.viewport_scrolled(&o, value),
+                                        Some(C::Viewport | C::MessageLog) => self.viewport_scrolled(&o, value),
                                         _ => {}
                                     }
                                 }
@@ -1638,11 +1673,17 @@ impl Ui {
 
     // ------------------------------------------------------------ pointer
 
-    /// Topmost widget taking input under the point.
+    /// Topmost widget taking input under the point (respecting render_threshold,
+    /// `intercept_pick` modal blockers, and ignoring tooltip overlays).
     pub fn pick(&self, x: f32, y: f32) -> Option<String> {
-        fn rec(w: &Widget, p: String, x: f32, y: f32) -> Option<String> {
-            if w.flags & wf::SHOWN == 0 || !w.loaded {
-                return None;
+        enum Hit {
+            None,
+            Blocked,
+            Widget(String),
+        }
+        fn rec(w: &Widget, p: String, x: f32, y: f32, render_level: i32) -> Hit {
+            if !crate::state::widget_shown(w.flags, w.render_threshold, render_level) || !w.loaded || w.name == "ToolTipGame" || w.name == "ToolTipShared" {
+                return Hit::None;
             }
             if w.class.internals_ported() {
                 let segs = child_segments(w);
@@ -1650,41 +1691,121 @@ impl Ui {
                     if detached(w, c) {
                         continue;
                     }
-                    if let Some(hit) = rec(c, format!("{p}/{seg}"), x, y) {
-                        return Some(hit);
+                    match rec(c, format!("{p}/{seg}"), x, y, render_level) {
+                        Hit::None => {}
+                        hit => return hit,
                     }
                 }
             }
-            if interactive(w) && w.root.outer.rect.contains(x, y) {
-                // the minimap picks only inside its diamond (0x5E9400)
-                if let Some(crate::controls::Control::MiniMap(m)) = w.control.as_deref() {
-                    let rect = w.sub_ve.as_ref().map(|v| v.layout.outer.rect).unwrap_or(w.root.outer.rect);
-                    if !crate::minimap::inside(&crate::minimap::quad(m, rect), (x, y)) {
-                        return None;
+            if w.root.outer.rect.contains(x, y) {
+                if interactive(w) {
+                    // the minimap picks only inside its diamond (0x5E9400)
+                    if let Some(crate::controls::Control::MiniMap(m)) = w.control.as_deref() {
+                        let rect = w.sub_ve.as_ref().map(|v| v.layout.outer.rect).unwrap_or(w.root.outer.rect);
+                        if !crate::minimap::inside(&crate::minimap::quad(m, rect), (x, y)) {
+                            return Hit::None;
+                        }
                     }
+                    return Hit::Widget(p);
                 }
-                return Some(p);
+                if w.flags & crate::press_pick::INTERCEPT_PICK != 0 {
+                    return Hit::Blocked;
+                }
             }
-            None
+            Hit::None
         }
         for dd in self.overlay.iter().rev() {
             if let Some(lb) = self.widget(dd).and_then(|d| d.child("Listbox")) {
-                if let Some(hit) = rec(lb, format!("{dd}/Listbox"), x, y) {
-                    return Some(hit);
+                match rec(lb, format!("{dd}/Listbox"), x, y, self.render_level) {
+                    Hit::Widget(hit) => return Some(hit),
+                    Hit::Blocked => return None,
+                    Hit::None => {}
                 }
             }
         }
         let root = self.root.name.trim_start_matches('/').to_string();
-        match &self.modal {
+        let hit = match &self.modal {
             Some(m) => {
                 let w = self.root.children.iter().find(|c| c.name.trim_start_matches('/') == m.trim_start_matches('/'))?;
-                rec(w, format!("{root}/{}", w.name.trim_start_matches('/')), x, y)
+                rec(w, format!("{root}/{}", w.name.trim_start_matches('/')), x, y, self.render_level)
             }
-            None => rec(&self.root, root, x, y),
+            None => rec(&self.root, root, x, y, self.render_level),
+        };
+        match hit {
+            Hit::Widget(p) => Some(p),
+            _ => None,
         }
     }
 
-    /// Pointer moved: focus follows the hovered widget; a running grip
+    /// Topmost widget eligible for a tooltip under `(x, y)`: includes non-interactive
+    /// widgets (`Decal`, `Label`, `StatusBar`, `Panel`) that carry a tooltip or dynamic
+    /// tooltip, while still respecting `render_threshold`, `overlay`, `modal`, and
+    /// `intercept_pick` blockers.
+    pub fn pick_tooltip(&self, x: f32, y: f32) -> Option<String> {
+        enum Hit {
+            None,
+            Blocked,
+            Widget(String),
+        }
+        fn has_tip(w: &Widget) -> bool {
+            !w.tooltip.is_empty() || !w.tooltip_name.is_empty()
+        }
+        fn rec(w: &Widget, p: String, x: f32, y: f32, render_level: i32) -> Hit {
+            if !crate::state::widget_shown(w.flags, w.render_threshold, render_level) || !w.loaded || w.name == "ToolTipGame" || w.name == "ToolTipShared" {
+                return Hit::None;
+            }
+            if w.class.internals_ported() {
+                let segs = child_segments(w);
+                for (c, seg) in w.children.iter().zip(segs).rev() {
+                    if detached(w, c) {
+                        continue;
+                    }
+                    match rec(c, format!("{p}/{seg}"), x, y, render_level) {
+                        Hit::None => {}
+                        hit => return hit,
+                    }
+                }
+            }
+            if w.root.outer.rect.contains(x, y) {
+                if interactive(w) || has_tip(w) {
+                    if let Some(crate::controls::Control::MiniMap(m)) = w.control.as_deref() {
+                        let rect = w.sub_ve.as_ref().map(|v| v.layout.outer.rect).unwrap_or(w.root.outer.rect);
+                        if !crate::minimap::inside(&crate::minimap::quad(m, rect), (x, y)) {
+                            return Hit::None;
+                        }
+                    }
+                    return Hit::Widget(p);
+                }
+                if w.flags & crate::press_pick::INTERCEPT_PICK != 0 {
+                    return Hit::Blocked;
+                }
+            }
+            Hit::None
+        }
+        for dd in self.overlay.iter().rev() {
+            if let Some(lb) = self.widget(dd).and_then(|d| d.child("Listbox")) {
+                match rec(lb, format!("{dd}/Listbox"), x, y, self.render_level) {
+                    Hit::Widget(hit) => return Some(hit),
+                    Hit::Blocked => return None,
+                    Hit::None => {}
+                }
+            }
+        }
+        let root = self.root.name.trim_start_matches('/').to_string();
+        let hit = match &self.modal {
+            Some(m) => {
+                let w = self.root.children.iter().find(|c| c.name.trim_start_matches('/') == m.trim_start_matches('/'))?;
+                rec(w, format!("{root}/{}", w.name.trim_start_matches('/')), x, y, self.render_level)
+            }
+            None => rec(&self.root, root, x, y, self.render_level),
+        };
+        match hit {
+            Hit::Widget(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// Pointer moved: focus follows the hovered enabled widget; a running grip
     /// drag follows the pointer.
     pub fn mouse_move(&mut self, x: f32, y: f32) {
         if let Some(mm) = self.minimap_drag.clone() {
@@ -1708,7 +1829,10 @@ impl Ui {
                 self.set_flag(&old, wf::FOCUSED, false);
             }
             if let Some(new) = &hit {
-                self.set_flag(new, wf::FOCUSED, true);
+                let enabled = self.widget(new).is_some_and(|w| w.flags & wf::ENABLED != 0);
+                if enabled {
+                    self.set_flag(new, wf::FOCUSED, true);
+                }
             }
             self.hovered = hit;
         }
@@ -1750,6 +1874,8 @@ impl Ui {
             (C::Editbox, MouseButton::Left) => {
                 if self.capture.last().map(String::as_str) != Some(h.as_str()) {
                     self.editbox_focus(&h);
+                } else {
+                    self.editbox_click_caret(&h, x);
                 }
             }
             (C::ListItem, _) => self.pressed = Some(h),
@@ -1956,35 +2082,67 @@ impl Ui {
         self.mouse_down(x, y, button);
     }
 
-    /// Mouse wheel (0x110): viewports step while their scroll bar is
-    /// visible (`0x5ED940`).
+    /// Mouse wheel (0x110): scrolls the topmost Viewport, MessageLog, Listbox,
+    /// or open DropDown list under the pointer (`0x5ED940`).
     pub fn mouse_wheel(&mut self, x: f32, y: f32, delta: f32) {
         // deepest shown widget under the point
-        fn any(w: &Widget, p: String, x: f32, y: f32) -> Option<String> {
-            if w.flags & wf::SHOWN == 0 || !w.loaded {
+        fn any(w: &Widget, p: String, x: f32, y: f32, render_level: i32) -> Option<String> {
+            if !crate::state::widget_shown(w.flags, w.render_threshold, render_level) || !w.loaded || w.name == "ToolTipGame" || w.name == "ToolTipShared" {
                 return None;
             }
             for (c, seg) in w.children.iter().zip(child_segments(w)).rev() {
                 if detached(w, c) {
                     continue;
                 }
-                if let Some(hit) = any(c, format!("{p}/{seg}"), x, y) {
+                if let Some(hit) = any(c, format!("{p}/{seg}"), x, y, render_level) {
                     return Some(hit);
                 }
             }
             w.root.outer.rect.contains(x, y).then_some(p)
         }
-        let root = self.root.name.trim_start_matches('/').to_string();
-        let mut at = any(&self.root, root, x, y);
+        let mut at = None;
+        for dd in self.overlay.iter().rev() {
+            if let Some(lb) = self.widget(dd).and_then(|d| d.child("Listbox"))
+                && let Some(hit) = any(lb, format!("{dd}/Listbox"), x, y, self.render_level)
+            {
+                at = Some(hit);
+                break;
+            }
+        }
+        if at.is_none() {
+            let root = self.root.name.trim_start_matches('/').to_string();
+            at = match &self.modal {
+                Some(m) => self
+                    .root
+                    .children
+                    .iter()
+                    .find(|c| c.name.trim_start_matches('/') == m.trim_start_matches('/'))
+                    .and_then(|w| any(w, format!("{root}/{}", w.name.trim_start_matches('/')), x, y, self.render_level)),
+                None => any(&self.root, root, x, y, self.render_level),
+            };
+        }
         while let Some(p) = at {
-            if self.widget(&p).is_some_and(|w| w.class == C::Viewport) {
-                let visible = self.widget(&format!("{p}/Scrollbar")).is_some_and(|w| w.flags & 1 != 0);
-                if visible {
-                    self.viewport_step(&p, delta < 0.0);
-                    self.run_queue();
-                    self.layout();
+            match self.widget(&p).map(|w| w.class) {
+                Some(C::Viewport | C::MessageLog) => {
+                    let visible = self.widget(&format!("{p}/Scrollbar")).is_some_and(|w| w.flags & 1 != 0);
+                    if visible {
+                        self.viewport_step(&p, delta < 0.0);
+                        self.run_queue();
+                        self.layout();
+                    }
+                    return;
                 }
-                return;
+                Some(C::Listbox) => {
+                    let sb = format!("{p}/Scrollbar");
+                    let visible = self.widget(&sb).is_some_and(|w| w.flags & 1 != 0);
+                    if visible {
+                        self.scrollbar_step(&sb, delta < 0.0);
+                        self.run_queue();
+                        self.layout();
+                    }
+                    return;
+                }
+                _ => {}
             }
             at = parent_of(&p).map(str::to_string);
         }

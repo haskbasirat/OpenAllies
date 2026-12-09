@@ -494,6 +494,8 @@ pub enum Notice {
     /// A Disturbable's action list runs (vf+0xC 0x590380 -> 0x42A590 at the
     /// doodad): presentation, for the view.
     DoodadDisturbed { placed: usize },
+    /// A player sold a building (`player_orders::sell`): presentation, for building_sold audio/event.
+    BuildingSold { kingdom: KingdomId, actor: ActorId, def: DefId, at: Vec2 },
 }
 
 impl Books {

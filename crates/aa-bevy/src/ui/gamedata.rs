@@ -78,6 +78,15 @@ pub struct RmcTerrain {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct RmcObject {
+    pub ids: String,
+    pub name: String,
+    pub range: (f32, f32),
+    pub show_ui: bool,
+    pub locked: bool,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct Rmc {
     pub ids: String,
     pub name: String,
@@ -88,6 +97,7 @@ pub struct Rmc {
     pub sizes: Vec<(f32, f32, i32, i32)>,
     pub kingdoms: Vec<RmcKingdom>,
     pub terrains: Vec<RmcTerrain>,
+    pub objects: Vec<RmcObject>,
     /// `[Rules]/[Rule] ids default show_ui`.
     pub rules: Vec<(String, String, bool)>,
     /// `[Team]` (ids, name key).
@@ -372,6 +382,18 @@ impl GameData {
                                 terrain_ids: ids,
                                 range: (range.first().copied().unwrap_or(0.0), range.get(1).copied().unwrap_or(0.0)),
                                 show_ui: bool_of(c.get("show_ui"), false),
+                                locked: bool_of(c.get("locked"), false),
+                            });
+                        }
+                        "actorgroup" | "doodadgroup" => {
+                            let range: Vec<f32> = c.get("range").unwrap_or("0,0").split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                            let ids = c.get("IDS").or_else(|| c.get("ids")).unwrap_or_default().to_string();
+                            let disp = c.get("name").unwrap_or(&ids).to_string();
+                            rmc.objects.push(RmcObject {
+                                ids,
+                                name: disp,
+                                range: (range.first().copied().unwrap_or(0.0), range.get(1).copied().unwrap_or(0.0)),
+                                show_ui: bool_of(c.get("show_ui"), true),
                                 locked: bool_of(c.get("locked"), false),
                             });
                         }

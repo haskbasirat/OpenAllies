@@ -80,6 +80,14 @@ pub enum GameAction {
     CancelTarget,
     /// Minimap press/drag: jump the camera to (u, v) of the map.
     MinimapJump(f32, f32),
+    /// Jump camera directly to a native world point (e.g. MessageLogAction click).
+    LookAt(Vec2),
+    /// Select control group `0..10` (clickable `GroupFloater` slot).
+    SelectGroup(usize),
+    /// Center camera on the currently selected unit(s) (`PortraitButton` click).
+    CenterOnSelection,
+    /// Cycle camera across recent located message-log events (`Space`).
+    CycleMessageLog,
     TogglePause,
     /// The game menu pauses a single-player game while open.
     SetPaused(bool),
@@ -263,6 +271,14 @@ pub struct GameHud {
     page: ActionPage,
     /// Action slot commands of the current page (slot -> command string).
     slot_commands: Vec<Option<String>>,
+    /// Control groups mirrored from `input::Selecting` for `GroupFloater` icons.
+    pub groups: Vec<Vec<Unit>>,
+    /// Currently armed targeted order mirrored from `input::Selecting` for active highlight.
+    pub armed: Option<TargetOrder>,
+    /// Last selected HQ building (used by `BannerButton` `"CommandAll"`).
+    last_hq: Option<aa_play::ActorId>,
+    /// Current wall-clock ms (for 1000 ms `DisplayPause` blink).
+    pub now_ms: u64,
     menu_open: bool,
     game_over: bool,
     last_events: usize,
@@ -282,6 +298,10 @@ pub struct GameHud {
     pub names: super::names::Names,
     /// The owners of the capturable actors last frame (who lost a capture).
     owned_before: std::collections::HashMap<aa_play::ActorId, aa_play::KingdomId>,
+    /// Local buildings/cities currently under siege (fires `building_under_siege` on transition).
+    sieged_before: std::collections::HashSet<aa_play::ActorId>,
+    /// Damaged non-constructing local buildings (fires `building_repair_complete` on reaching 100%).
+    damaged_buildings: std::collections::HashSet<aa_play::ActorId>,
     /// The local general's abilities and their tooltips this frame
     /// (ui/abilities.rs, combat owner).
     abilities: Vec<aa_play::special_ops::AbilityView>,
@@ -611,6 +631,13 @@ pub fn name(ui: &Ui, key: &str) -> String {
     if s.is_empty() || s == ui.strings.resolve("#error_missing_string") { key.trim_start_matches('#').to_string() } else { s }
 }
 
+/// Scaled `<setx=...>` tab stop for two-column tooltips (`UITabWidth * screen_scale`).
+pub fn tooltip_tab_x(ui: &Ui) -> i32 {
+    let base = ui.avars.float("UITabWidth").unwrap_or(100.0);
+    let sx = if ui.reference.width > 0.0 { ui.screen.width as f32 / ui.reference.width } else { 1.0 };
+    (base * sx).round().max(80.0) as i32
+}
+
 /// The nation skin of the local kingdom (`Skins/<NATION>`, KKC_UI::Reskin).
 pub fn local_nation(b: &Battle) -> Option<String> {
     b.world.kingdoms.iter().find(|k| k.id == b.local).map(|k| k.nation.to_ascii_uppercase())
@@ -656,6 +683,8 @@ impl GameHud {
             starting_experience: 0.0,
             general_portrait: None,
             names: &names,
+            groups: &[],
+            armed: None,
         };
         let hud = Hud::show(ui, &view);
         drop(view);
@@ -679,6 +708,10 @@ impl GameHud {
             formation_tips: Vec::new(),
             page: ActionPage::Main,
             slot_commands: vec![None; 12],
+            groups: Vec::new(),
+            armed: None,
+            last_hq: None,
+            now_ms: 0,
             menu_open: false,
             game_over: false,
             last_events: 0,
@@ -689,6 +722,8 @@ impl GameHud {
             general_portraits: Default::default(),
             names: Default::default(),
             owned_before: Default::default(),
+            sieged_before: Default::default(),
+            damaged_buildings: Default::default(),
             abilities: Vec::new(),
             ability_tips: Vec::new(),
             events: Default::default(),
@@ -748,6 +783,11 @@ impl GameHud {
             [Unit::Org(o)] => b.world.orgs.get(*o as usize).filter(|o| hq_structure(&b.world, o).is_some()).and_then(|o| self.general_portrait(ui, b, o.kingdom)),
             _ => None,
         };
+        self.last_hq = match b.selection.as_slice() {
+            [Unit::Org(o)] => b.world.orgs.get(*o as usize).and_then(|o| hq_structure(&b.world, o)),
+            [Unit::Actor(a)] => b.world.actor(*a).filter(|x| b.world.data.def(x.def).class == Some(DefClass::Building) && aa_play::production::hq_org(&b.world, x.id).is_some()).map(|x| x.id),
+            _ => None,
+        };
         let view = View {
             battle: Some(b),
             resources: &self.resources,
@@ -770,6 +810,8 @@ impl GameHud {
             starting_experience: self.starting_experience,
             general_portrait: general_portrait.as_deref(),
             names: &self.names,
+            groups: &self.groups,
+            armed: self.armed.as_ref(),
         };
         let buttons = view.action_buttons();
         self.slot_commands = buttons.iter().map(|a| a.as_ref().map(|a| a.command.clone())).collect();
@@ -789,12 +831,29 @@ impl GameHud {
             self.hotkey_configuration = configuration;
         }
         self.hud.update(ui, &view);
+        // Sync HUD status indicators (`game_interface_update` 0x612010):
+        // blinking DisplayPause, ButtonPause / ButtonSupplyBorder toggle highlights,
+        // UpkeepShortageIcon, and collapsible Group/Ability floaters.
+        let blink_pause = b.paused && !self.menu_open && (self.now_ms / 1000) % 2 == 0;
+        ui.with_widget("Game/DisplayPause", |w| w.set_visible(blink_pause));
+        ui.set_flag("Root/Game/ControlPanel/ButtonPause", aa_ui::state::widget_flag::SELECTED, b.paused);
+        let supply_on = ui.uvars.get_bool("ViewShowZoneFriendlySupply");
+        ui.set_flag("Root/Game/ControlPanel/ButtonSupplyBorder", aa_ui::state::widget_flag::SELECTED, supply_on);
+        let shortage = b.world.books.kingdom(b.local).is_some_and(|k| k.shortage_ratio > 0.0);
+        ui.with_widget("Game/EconomyBar/UpkeepShortageIcon", |w| w.set_visible(shortage));
         if self.observing {
             // no local kingdom: neither the group floater nor the abilities
             // floater ([O] 12-ingame-3s.png, 40-observe-kingdom-1.png)
             for floater in ["Game/GroupFloater", "Game/FactionAbilitiesFloater"] {
                 ui.with_widget(floater, |w| w.set_visible(false));
             }
+        } else {
+            let g_open = ui.uvars.get_bool("UIGroupFloaterIsOpen");
+            ui.set_flag("Root/Game/GroupFloater/ShowButton", aa_ui::state::widget_flag::SELECTED, g_open);
+            ui.with_widget("Game/GroupFloater/Groups", |w| w.set_visible(g_open));
+            let a_open = ui.uvars.get_bool("UIAbilityFloaterIsOpen");
+            ui.set_flag("Root/Game/FactionAbilitiesFloater/ShowButton", aa_ui::state::widget_flag::SELECTED, a_open);
+            ui.with_widget("Game/FactionAbilitiesFloater/Abilities", |w| w.set_visible(a_open));
         }
         // the generals' ability buttons: enabled state and tooltips
         self.abilities = aa_play::special_ops::abilities(&b.world, b.local);
@@ -926,9 +985,25 @@ impl GameHud {
                         events.push(("actor_captured_by_enemy", vec![actor_name(ui, a), kingdom_name(Some(*kingdom))], at, local));
                     }
                 }
-                // refusals play a sound in the original, no log line (the
-                // reason goes to the program log)
-                aa_play::Event::Refused { kingdom, reason } if *kingdom == b.local => info!("command refused: {reason}"),
+                // refusals play `error` (GameError.wav), no log line (reason goes to program log)
+                aa_play::Event::Refused { kingdom, reason } if *kingdom == b.local => {
+                    info!("command refused: {reason}");
+                    self.events.sounds.push(super::game_events::Sound { ids: "error".into(), at: None, owner: local });
+                }
+                aa_play::Event::Healed { target, .. } => {
+                    if self.damaged_buildings.contains(target)
+                        && let Some(a) = w.actors.get(*target as usize)
+                        && a.alive
+                        && a.kingdom == local
+                        && !w.books.actor(a.id).is_some_and(|x| x.constructing)
+                    {
+                        let max_hp = w.data.def(a.def).health;
+                        if max_hp > 0.0 && a.health >= max_hp - 0.01 {
+                            self.damaged_buildings.remove(target);
+                            events.push(("building_repair_complete", vec![actor_name(ui, a)], Some(a.pos.truncate()), local));
+                        }
+                    }
+                }
                 // KKC_AbilityEffectDescribeEconomy::Use (0x4CC050): the user
                 // gets "ability_effect_describe_economy|ss" (the target
                 // kingdom's name, its economy line 0x4E7200) as GENERIC_EVENT
@@ -994,10 +1069,34 @@ impl GameHud {
                     let text = ui.strings.resolve("#denizen_error_affording|ss").replacen("%s", &subject, 1).replacen("%s", &price, 1);
                     plain.push(("GENERIC_ERROR", text));
                 }
+                aa_play::books::Notice::ConstructRefused { kingdom, .. } if *kingdom == b.local => {
+                    self.events.sounds.push(super::game_events::Sound { ids: "error".into(), at: None, owner: local });
+                }
+                aa_play::books::Notice::BuildingSold { kingdom, def, at, .. } if *kingdom == b.local => {
+                    events.push(("building_sold", vec![name(ui, &w.data.def(*def).name)], Some(*at), local));
+                }
                 _ => {}
             }
         }
         self.seen_notices = notices.len();
+        // Track local buildings under siege & damaged buildings for siege/repair audio events.
+        let mut sieged_now = std::collections::HashSet::new();
+        for a in w.actors.iter().filter(|a| a.alive && !a.removed && a.kingdom == local && w.data.def(a.def).class == Some(DefClass::Building)) {
+            if aa_play::supply::under_siege(w, a.id) {
+                sieged_now.insert(a.id);
+                if !self.sieged_before.contains(&a.id) {
+                    events.push(("building_under_siege", vec![actor_name(ui, a)], Some(a.pos.truncate()), local));
+                }
+            }
+            if !w.books.actor(a.id).is_some_and(|x| x.constructing) {
+                let max_hp = w.data.def(a.def).health;
+                if max_hp > 0.0 && a.health < max_hp - 0.5 {
+                    self.damaged_buildings.insert(a.id);
+                }
+            }
+        }
+        self.sieged_before = sieged_now;
+        self.damaged_buildings.retain(|id| w.actor(*id).is_some_and(|a| a.alive && !a.removed));
         // no view kingdom: an event goes to the local kingdom or to all
         // (AddEvent 0x42D130), so only the global one is left ([O]: nothing
         // in the log of a film run without a view kingdom)
@@ -1028,10 +1127,67 @@ impl GameHud {
         self.last_events = b.frame_events.len();
     }
 
+    /// Original `Esc` priority in battle: cancel armed order -> leave action sub-page
+    /// -> close open side panels -> return `None` to let `Esc` toggle `GameMenuDialog`.
+    pub fn handle_escape(&mut self, ui: &mut Ui, has_armed: bool) -> Option<Vec<GameAction>> {
+        if self.menu_open {
+            return None;
+        }
+        if has_armed {
+            return Some(vec![GameAction::CancelTarget]);
+        }
+        if self.page != ActionPage::Main {
+            self.page = ActionPage::Main;
+            return Some(Vec::new());
+        }
+        if self.panels.close_any(ui) {
+            return Some(Vec::new());
+        }
+        None
+    }
+
     /// HUD commands: action buttons, control panel buttons, game menu.
     /// `None` = not a HUD command; `Some(actions)` = handled.
     pub fn command(&mut self, ui: &mut Ui, cmd: &str) -> Option<Vec<GameAction>> {
         self.heard.push(cmd.to_string());
+        if let Some(rest) = cmd.strip_prefix("SelectGroup ") {
+            return Some(rest.trim().parse::<usize>().ok().filter(|&i| i < 10).map(GameAction::SelectGroup).into_iter().collect());
+        }
+        if cmd == "CenterOnSelection" {
+            return Some(vec![GameAction::CenterOnSelection]);
+        }
+        if cmd == "CycleMessageLog" {
+            return Some(vec![GameAction::CycleMessageLog]);
+        }
+        if cmd == "CloseSideOrDisplayPanel" {
+            self.panels.close_any(ui);
+            return Some(Vec::new());
+        }
+        if cmd == "CommandAll" {
+            return Some(self.last_hq.map(|building| GameAction::CommandAll { building }).into_iter().collect());
+        }
+        if let Some(rest) = cmd.strip_prefix("ShowFloater ") {
+            match rest.trim() {
+                "1" => {
+                    let v = ui.uvars.get_bool("UIGroupFloaterIsOpen");
+                    ui.uvars.set_bool("UIGroupFloaterIsOpen", !v);
+                }
+                "2" => {
+                    let v = ui.uvars.get_bool("UIAbilityFloaterIsOpen");
+                    ui.uvars.set_bool("UIAbilityFloaterIsOpen", !v);
+                }
+                _ => {}
+            }
+            return Some(Vec::new());
+        }
+        if let Some(rest) = cmd.strip_prefix("MessageLogAction ") {
+            if let Ok(id) = rest.trim().parse::<u32>()
+                && let Some((x, y)) = ui.messages.messages.iter().find(|m| m.id == id).and_then(|m| m.location)
+            {
+                return Some(vec![GameAction::LookAt(Vec2::new(x, y))]);
+            }
+            return Some(Vec::new());
+        }
         // the observer buttons and keys: 0x5F4750 the page (no argument or a
         // bad one: the first), 0x5F4780 only without a local kingdom: no
         // argument clears the view, else a position in the buttons' list
@@ -1680,13 +1836,21 @@ fn recruit_queue(ui: &mut Ui, b: &Battle, research_art: &std::collections::HashM
         (Some(id), Some(_)) => queue_items(w, id).into_iter().filter(|it| it.attaches).collect(),
         _ => Vec::new(),
     };
-    let attached = match (structure, hq) {
+    let attached_orgs: Vec<(u32, String)> = match (structure, hq) {
         (Some(id), Some(o)) => {
             let members = &w.orgs[o as usize].members;
-            w.orgs.iter().filter(|r| r.alive && r.hq.is_some_and(|h| h == id || members.contains(&h))).count()
+            w.orgs
+                .iter()
+                .filter(|r| r.alive && r.hq.is_some_and(|h| h == id || members.contains(&h)))
+                .map(|r| {
+                    let gtid = aa_play::player_orders::native::gtid_of_unit(w, Unit::Org(r.id)).unwrap_or(0);
+                    (gtid, name(ui, &w.data.def(r.def).name))
+                })
+                .collect()
         }
-        _ => 0,
+        _ => Vec::new(),
     };
+    let attached = attached_orgs.len();
     let slots = format!("{DISPLAY}/HQAttached");
     if ui.widget(&slots).is_none() {
         return;
@@ -1715,11 +1879,17 @@ fn recruit_queue(ui: &mut Ui, b: &Battle, research_art: &std::collections::HashM
                 x.command = Some(cmd.clone());
                 x.tooltip = tip.clone();
             });
+        } else if let Some((gtid, org_name)) = attached_orgs.get(i) {
+            let cmd = (*gtid != 0).then(|| format!("DisplayObjectSelect {gtid} 0"));
+            let tip = org_name.clone();
+            ui.with_widget(&rel(&format!("{sp}/Button")), |x| {
+                x.command = cmd.clone();
+                x.tooltip = tip.clone();
+            });
         } else {
             ui.with_widget(&rel(&format!("{sp}/Button")), |x| {
-                if x.command.as_deref().is_some_and(|c| c.starts_with("AAPlay cancel_recruit")) {
-                    x.command = None;
-                }
+                x.command = None;
+                x.tooltip.clear();
             });
         }
     }
@@ -1750,6 +1920,8 @@ struct View<'a> {
     /// The selected division HQ's general portrait model.
     general_portrait: Option<&'a str>,
     names: &'a super::names::Names,
+    groups: &'a [Vec<Unit>],
+    armed: Option<&'a TargetOrder>,
 }
 
 impl View<'_> {
@@ -2199,7 +2371,8 @@ impl View<'_> {
             };
             add(item, true);
         }
-        Some(format!("{}<setx=100>{text}", red(&self.name("#ui_tooltip_item_title_requires"))))
+        let tab = tooltip_tab_x(ui);
+        Some(format!("{}<setx={tab}>{text}", red(&self.name("#ui_tooltip_item_title_requires"))))
     }
     fn act(&self, ids: &str, cmd: String) -> Option<(i32, HudAction)> {
         let c = self.command(ids)?;
@@ -2290,9 +2463,10 @@ impl View<'_> {
                 let mut rows = Vec::new();
                 let missing = aa_play::production::recruit_requirements(w, building, def);
                 rows.extend(self.requires_row(ui, def, &missing.structures, &missing.properties));
-                rows.push(format!("{}<setx=100>{}", resolve("#ui_tooltip_item_title_cost"), cost_text(ui, self.resources, &cost)));
+                let tab = tooltip_tab_x(ui);
+                rows.push(format!("{}<setx={tab}>{}", resolve("#ui_tooltip_item_title_cost"), cost_text(ui, self.resources, &cost)));
                 if !up.is_empty() {
-                    rows.push(format!("{}<setx=100>{}", resolve("#ui_tooltip_item_title_upkeep"), up));
+                    rows.push(format!("{}<setx={tab}>{}", resolve("#ui_tooltip_item_title_upkeep"), up));
                 }
                 Some((resolve(&d.name), rows.join("\n")))
             }
@@ -2324,10 +2498,11 @@ impl View<'_> {
                 // (0x63BFD0, ui/modifiers.rs), then its description
                 // (0x638D90).
                 let cost: Vec<f32> = self.resources.iter().map(|hr| w.data.resource_index(&hr.ids).and_then(|j| r.cost.get(j).copied()).unwrap_or(0.0)).collect();
-                let mut text = format!("{}<setx=100>{}", resolve("#ui_tooltip_item_title_cost"), cost_text(ui, self.resources, &cost));
+                let tab = tooltip_tab_x(ui);
+                let mut text = format!("{}<setx={tab}>{}", resolve("#ui_tooltip_item_title_cost"), cost_text(ui, self.resources, &cost));
                 let affects: Vec<String> = prop.map(|p| p.required_properties.iter().map(|q| w.data.property(q).map(|x| resolve(&x.name)).unwrap_or_else(|| q.clone())).collect()).unwrap_or_default();
                 if !affects.is_empty() {
-                    text.push_str(&format!("\n{}<setx=100>{}", resolve("#ui_tooltip_item_title_required_properties"), affects.join(", ")));
+                    text.push_str(&format!("\n{}<setx={tab}>{}", resolve("#ui_tooltip_item_title_required_properties"), affects.join(", ")));
                 }
                 let art = self.research_art.get(&r.property.to_ascii_lowercase());
                 let lines: Vec<String> = prop
@@ -2379,9 +2554,10 @@ impl View<'_> {
                 let d = w.data.def(def);
                 let cost = self.cost_of(def);
                 let up = upkeep_text(ui, self.resources, &self.econ_of(def));
-                let mut rows = vec![format!("{}<setx=100>{}", resolve("#ui_tooltip_item_title_cost"), cost_text(ui, self.resources, &cost))];
+                let tab = tooltip_tab_x(ui);
+                let mut rows = vec![format!("{}<setx={tab}>{}", resolve("#ui_tooltip_item_title_cost"), cost_text(ui, self.resources, &cost))];
                 if !up.is_empty() {
-                    rows.push(format!("{}<setx=100>{}", resolve("#ui_tooltip_item_title_upkeep"), up));
+                    rows.push(format!("{}<setx={tab}>{}", resolve("#ui_tooltip_item_title_upkeep"), up));
                 }
                 let mut sections = Vec::new();
                 if d.has_component("StructureComponent") {
@@ -2402,7 +2578,7 @@ impl View<'_> {
                         recruits.push(item);
                     }
                     if !recruits.is_empty() {
-                        sections.push(format!("{}<setx=100>{}", resolve("#ui_tooltip_item_title_recruits"), recruits.join(", ")));
+                        sections.push(format!("{}<setx={tab}>{}", resolve("#ui_tooltip_item_title_recruits"), recruits.join(", ")));
                     }
                 }
                 if !sections.is_empty() {
@@ -2592,7 +2768,22 @@ impl HudWorld for View<'_> {
     }
 
     fn group_textures(&self) -> Vec<Option<String>> {
-        vec![None; 10]
+        let Some(w) = self.world() else { return vec![None; 10] };
+        (0..10)
+            .map(|i| {
+                let units = self.groups.get(i)?;
+                for u in units {
+                    let def = match *u {
+                        Unit::Org(o) => w.orgs.get(o as usize).filter(|x| x.alive).map(|x| x.def),
+                        Unit::Actor(a) => w.actor(a).filter(|x| x.alive && !x.removed).map(|x| x.def),
+                    };
+                    if let Some(icon) = def.and_then(|d| w.data.def(d).icon.clone()) {
+                        return Some(icon);
+                    }
+                }
+                None
+            })
+            .collect()
     }
 
     fn idle_builder(&self) -> bool {
@@ -2950,6 +3141,31 @@ impl HudWorld for View<'_> {
                 }
             }
         })();
+        if let Some(armed) = self.armed {
+            let match_cmd: Option<String> = match armed {
+                TargetOrder::Attack => Some("AAPlay kill".into()),
+                TargetOrder::Deploy(id) => Some(format!("AAPlay unpack {id}")),
+                TargetOrder::Move => Some("AAPlay move".into()),
+                TargetOrder::Run => Some("AAPlay retreat".into()),
+                TargetOrder::Guard => Some("AAPlay guard".into()),
+                TargetOrder::Explore => Some("AAPlay explore".into()),
+                TargetOrder::Rally(id) => Some(format!("AAPlay set_rally_point {id}")),
+                TargetOrder::RecruitAt(b, d) => Some(format!("AAPlay recruit_at {b} {d}")),
+                TargetOrder::Bombard => Some("AAPlay bombard".into()),
+                TargetOrder::Repair => Some("AAPlay repair".into()),
+                TargetOrder::Construct(d) => Some(format!("AAPlay construct {d}")),
+                TargetOrder::AirAttack(id) => Some(format!("AAPlay air_attack {id}")),
+                TargetOrder::AirRecon(id) => Some(format!("AAPlay air_recon {id}")),
+                TargetOrder::Ability(_) => None,
+            };
+            if let Some(cmd) = match_cmd {
+                for a in v.iter_mut().flatten() {
+                    if a.command == cmd {
+                        a.selected = true;
+                    }
+                }
+            }
+        }
         if let Some(t) = self.debug_tint {
             for a in v.iter_mut().flatten() {
                 a.tint = Some(t);

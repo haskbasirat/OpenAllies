@@ -65,13 +65,14 @@ pub struct SelectionArt {
     health: Bar,
     health_medium: Bar,
     supply: Bar,
-    /// Focused decals per relation (0 self, 1 friend, 2 neutral, 3 enemy).
+    /// Focused and selected decals per relation (0 self, 1 friend, 2 neutral, 3 enemy).
     focused_square: Vec<Handle<StandardMaterial>>,
+    selected_square: Vec<Handle<StandardMaterial>>,
     focused_circle: Vec<Handle<StandardMaterial>>,
     pool: Vec<Entity>,
     /// The focused decals (the hovered object's, a trigger's flashing ones): their
-    /// entity and terrain-following mesh.
-    focus: Vec<(Entity, Handle<Mesh>)>,
+    /// entity, terrain-following mesh, and last transform used to build that mesh.
+    focus: Vec<(Entity, Handle<Mesh>, Option<Transform>)>,
 }
 
 /// Vertices per side of the focused decal's ground grid.
@@ -176,6 +177,9 @@ fn load_art(art: &mut SelectionArt, front: &super::front::Front, images: &mut As
         if let Some(r) = load_png(&conv.join("FocusedSquare.png")) {
             art.focused_square.push(material(images, materials, r, tint));
         }
+        if let Some(r) = load_png(&conv.join("SelectedSquare.png")) {
+            art.selected_square.push(material(images, materials, r, tint));
+        }
         if let Some(r) = load_png(&conv.join("FocusedCircle.png")) {
             art.focused_circle.push(material(images, materials, r, tint));
         }
@@ -194,6 +198,29 @@ fn bounds(children: Option<&Children>, parts: &Query<(&Aabb, &GlobalTransform)>)
             for sy in [-1.0, 1.0] {
                 for sz in [-1.0, 1.0] {
                     let p = tf.transform_point(c0 + e * Vec3::new(sx, sy, sz));
+                    lo = lo.min(p);
+                    hi = hi.max(p);
+                    any = true;
+                }
+            }
+        }
+    }
+    any.then_some((lo, hi))
+}
+
+/// Actor-local bounds of an actor's model parts (in its facing frame).
+fn local_bounds(tf: &GlobalTransform, children: Option<&Children>, parts: &Query<(&Aabb, &GlobalTransform)>) -> Option<(Vec3, Vec3)> {
+    let inv = tf.affine().inverse();
+    let mut lo = Vec3::splat(f32::MAX);
+    let mut hi = Vec3::splat(f32::MIN);
+    let mut any = false;
+    for c in children.into_iter().flatten() {
+        let Ok((aabb, ptf)) = parts.get(*c) else { continue };
+        let (c0, e) = (Vec3::from(aabb.center), Vec3::from(aabb.half_extents));
+        for sx in [-1.0, 1.0] {
+            for sy in [-1.0, 1.0] {
+                for sz in [-1.0, 1.0] {
+                    let p = inv.transform_point3(ptf.transform_point(c0 + e * Vec3::new(sx, sy, sz)));
                     lo = lo.min(p);
                     hi = hi.max(p);
                     any = true;
@@ -231,7 +258,7 @@ pub fn update(
     let cam_rot = cam.compute_transform().rotation;
     // toward the camera on the ground (render X/Z)
     let back = { let f = cam.forward(); Vec3::new(-f.x, 0.0, -f.z).normalize_or_zero() };
-    let by_id: HashMap<u32, (Vec3, Option<&Children>)> = views.iter().map(|(v, tf, c)| (v.id, (tf.translation(), c))).collect();
+    let by_id: HashMap<u32, (GlobalTransform, Option<&Children>)> = views.iter().map(|(v, tf, c)| (v.id, (*tf, c))).collect();
     let w = &b.world;
     // (material, transform) of every indicator this frame
     let mut want: Vec<(Handle<StandardMaterial>, Transform)> = Vec::new();
@@ -246,10 +273,11 @@ pub fn update(
     };
     let add_bars = |id: u32, want: &mut Vec<(Handle<StandardMaterial>, Transform)>| {
         let Some(a) = w.actor(id).filter(|a| a.alive) else { return };
-        let Some((pos, children)) = by_id.get(&id) else { return };
+        let Some((tf, children)) = by_id.get(&id) else { return };
+        let pos = tf.translation();
         let def = w.data.def(a.def);
         let radius = bounds(*children, &parts).map(|(lo, hi)| ((hi - lo) * Vec3::new(0.5, 0.0, 0.5)).length()).unwrap_or(0.5);
-        let base = *pos + back * radius + Vec3::Y * 0.05;
+        let base = pos + back * radius + Vec3::Y * 0.05;
         let health = if def.health > 0.0 { a.health / def.health } else { 1.0 };
         let building = def.class == Some(aa_play::DefClass::Building);
         let up = cam_rot * Vec3::Y;
@@ -280,25 +308,76 @@ pub fn update(
             Unit::Actor(a) => add_bars(a, &mut want),
         }
     }
-    // the hovered object's focused decal (on the ground, below), and those of the
-    // objects a trigger flashes (0x458ED0: the same VFX, blinking)
+    // Ground focus/selection decals:
+    // - Buildings show FocusedSquare (4 corners) when hovered, boxed, or flashed,
+    //   and SelectedSquare when selected (not currently hovered/flashed).
+    // - Organization units (soldiers, tanks, artillery, HQ trucks) highlight their
+    //   floating banner via banners.rs, never a ground circle.
+    // - Standalone trucks (supply/depot/motorpool/etc.) do not draw a hover circle.
     let mut focus: Vec<(Handle<StandardMaterial>, Transform)> = Vec::new();
+    let mut seen_decal: Vec<u32> = Vec::new();
     let now = time.elapsed_secs();
     let lit = flash.actors.iter().filter(|(_, s)| flash.lit(**s, now)).map(|(a, _)| *a);
     let boxed = sel.box_candidates.iter().filter_map(|u| if let Unit::Actor(a) = u { Some(*a) } else { None });
-    for id in sel.hover.filter(|_| !sel.hover_banner).into_iter().chain(lit).chain(boxed) {
-        if let (Some(a), Some((pos, children))) = (w.actor(id), by_id.get(&id)) {
-            let building = w.data.def(a.def).class == Some(aa_play::DefClass::Building);
-            let relation = aa_play::setup::relation(w, Some(b.local), a.kingdom) as usize;
-            let m = if building { art.focused_square.get(relation.min(3)).cloned() } else { art.focused_circle.get(relation.min(3)).cloned() };
-            if let Some(m) = m {
-                let (size, y) = match bounds(*children, &parts) {
-                    Some((lo, hi)) => ((hi.x - lo.x).max(hi.z - lo.z).max(1.0) * 1.25, lo.y),
-                    None => (1.5, pos.y),
-                };
-                let _ = y;
-                let rot = Quat::from_rotation_y(crate::battle_view::render_yaw(a.facing)) * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
-                focus.push((m, Transform::from_translation(Vec3::new(pos.x, 0.0, pos.z)).with_rotation(rot).with_scale(Vec3::splat(size))));
+    let mut push_decal = |id: u32, selected_only: bool| {
+        if seen_decal.contains(&id) {
+            return;
+        }
+        let Some(a) = w.actor(id).filter(|a| a.alive) else { return };
+        let Some((tf, children)) = by_id.get(&id) else { return };
+        let def = w.data.def(a.def);
+        let building = def.class == Some(aa_play::DefClass::Building);
+        // Never draw ground rings under org members, trucks, combat units, or aircraft.
+        if !building {
+            if selected_only || a.org.is_some() || def.flying || matches!(def.class, Some(aa_play::DefClass::Truck | aa_play::DefClass::Member | aa_play::DefClass::Organization)) {
+                return;
+            }
+        }
+        let relation = aa_play::setup::relation(w, Some(b.local), a.kingdom) as usize;
+        let m = if building {
+            if selected_only {
+                art.selected_square.get(relation.min(3)).or_else(|| art.focused_square.get(relation.min(3))).cloned()
+            } else {
+                art.focused_square.get(relation.min(3)).cloned()
+            }
+        } else {
+            art.focused_circle.get(relation.min(3)).cloned()
+        };
+        let Some(m) = m else { return };
+        seen_decal.push(id);
+        let pos = tf.translation();
+        let rot = Quat::from_rotation_y(crate::battle_view::render_yaw(a.facing)) * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+        let (center, scale) = if building {
+            match local_bounds(tf, *children, &parts) {
+                Some((lo, hi)) => {
+                    let lc = Vec3::new((lo.x + hi.x) * 0.5, 0.0, (lo.z + hi.z) * 0.5);
+                    let wc = tf.transform_point(lc);
+                    let sx = ((hi.x - lo.x) * 1.08).max(1.2);
+                    let sz = ((hi.z - lo.z) * 1.08).max(1.2);
+                    (Vec3::new(wc.x, 0.0, wc.z), Vec3::new(sx, sz, 1.0))
+                }
+                None => (Vec3::new(pos.x, 0.0, pos.z), Vec3::new(2.0, 2.0, 1.0)),
+            }
+        } else {
+            let size = bounds(*children, &parts).map(|(lo, hi)| (hi.x - lo.x).max(hi.z - lo.z).max(1.0) * 1.05).unwrap_or(1.2);
+            (Vec3::new(pos.x, 0.0, pos.z), Vec3::new(size, size, 1.0))
+        };
+        focus.push((m, Transform::from_translation(center).with_rotation(rot).with_scale(scale)));
+    };
+    for id in sel.hover.into_iter().chain(lit).chain(boxed) {
+        push_decal(id, false);
+    }
+    for u in &b.selection {
+        match *u {
+            Unit::Actor(a) => push_decal(a, true),
+            Unit::Org(o) => {
+                if let Some(org) = w.orgs.get(o as usize) {
+                    for &m in &org.members {
+                        if w.actor(m).is_some_and(|a| w.data.def(a.def).class == Some(aa_play::DefClass::Building)) {
+                            push_decal(m, true);
+                        }
+                    }
+                }
             }
         }
     }
@@ -331,23 +410,32 @@ pub fn update(
                 FocusDecal,
             ))
             .id();
-        art.focus.push((e, mesh));
+        art.focus.push((e, mesh, None));
     }
-    for (i, (e, mesh)) in art.focus.clone().into_iter().enumerate() {
-        if let Ok((mut mat, mut vis)) = focus_q.get_mut(e) {
+    for (i, (e, mesh, last_tf)) in art.focus.iter_mut().enumerate() {
+        if let Ok((mut mat, mut vis)) = focus_q.get_mut(*e) {
             match focus.get(i) {
                 Some((m, t)) => {
-                    let height = |x: f32, z: f32| match &drawn_ground {
-                        Some(g) => (g.0)(x, z),
-                        None => w.map.height_at(Vec2::new(x, -z)),
-                    };
-                    let _ = meshes.insert(mesh.id(), ground_decal(&height, t));
+                    if last_tf.as_ref() != Some(t) {
+                        let height = |x: f32, z: f32| match &drawn_ground {
+                            Some(g) => (g.0)(x, z),
+                            None => w.map.height_at(Vec2::new(x, -z)),
+                        };
+                        let _ = meshes.insert(mesh.id(), ground_decal(&height, t));
+                        *last_tf = Some(*t);
+                    }
                     if mat.0 != *m {
                         mat.0 = m.clone();
                     }
-                    *vis = Visibility::Visible;
+                    if *vis != Visibility::Visible {
+                        *vis = Visibility::Visible;
+                    }
                 }
-                None => *vis = Visibility::Hidden,
+                None => {
+                    if *vis != Visibility::Hidden {
+                        *vis = Visibility::Hidden;
+                    }
+                }
             }
         }
     }
@@ -355,13 +443,21 @@ pub fn update(
         let Ok((mut tf, mut mat, mut vis)) = indicators.get_mut(*e) else { continue };
         match want.get(i) {
             Some((m, t)) => {
-                *tf = *t;
+                if *tf != *t {
+                    *tf = *t;
+                }
                 if mat.0 != *m {
                     mat.0 = m.clone();
                 }
-                *vis = Visibility::Visible;
+                if *vis != Visibility::Visible {
+                    *vis = Visibility::Visible;
+                }
             }
-            None => *vis = Visibility::Hidden,
+            None => {
+                if *vis != Visibility::Hidden {
+                    *vis = Visibility::Hidden;
+                }
+            }
         }
     }
 }
@@ -436,8 +532,23 @@ fn cursor_ids(front: &super::front::Front, sel: Option<&Selecting>, edge: Option
                 Some(crate::ui::hud::TargetOrder::Ability(_)) => {
                     return if s.ability_valid { "faction_ability_target_valid".into() } else { "faction_ability_target".into() };
                 }
-                None => {}
+                None => {
+                    if let Some(c) = s.hover_cursor {
+                        return c.into();
+                    }
+                }
             }
+        }
+    }
+    if front.page == super::front::Page::Campaign
+        && front.campaign.screen == crate::campaign::Screen::Map
+        && crate::campaign::map_pointer_over_world(front)
+    {
+        if let Some(cmd) = front.campaign.game.as_ref().and_then(|g| g.targeting.as_ref()) {
+            return match cmd.data.map(|d| d.index) {
+                Some(1) => "attack".into(),
+                _ => "move".into(),
+            };
         }
     }
     if let Some(e) = edge {
@@ -473,8 +584,14 @@ pub fn cursor(
         return;
     };
     let (w, h) = (window.physical_width() as f32, window.physical_height() as f32);
-    // the edge scroller's cursor (0x5CD480) in the battle
-    let edge = (front.page == super::front::Page::Game).then(|| {
+    // the edge scroller's cursor (0x5CD480) in the battle and on the WW2 strategic map
+    let campaign_edge = front.page == super::front::Page::Campaign
+        && front.campaign.screen == crate::campaign::Screen::Map
+        && !front.campaign.dialog_open()
+        && !front.options_open()
+        && front.ui.message_box.is_none()
+        && crate::campaign::map_pointer_over_world(&front);
+    let edge = (front.page == super::front::Page::Game || campaign_edge).then(|| {
         let (l, r, t, b) = (p.x <= 0.0, p.x >= w - 1.0, p.y <= 0.0, p.y >= h - 1.0);
         match (l, r, t, b) {
             (true, _, true, _) => Some("scroll_upleft"),

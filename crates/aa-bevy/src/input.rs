@@ -87,7 +87,7 @@ pub struct Selecting {
     pub drag: Option<(Vec2, Vec2)>,
     /// An action button armed a targeted order.
     pub armed: Option<TargetOrder>,
-    groups: Vec<Vec<Unit>>,
+    pub groups: Vec<Vec<Unit>>,
     last_group: Option<(usize, f64)>,
     /// The idle buttons' cycle position per kind.
     idle_cycle: [usize; 3],
@@ -103,8 +103,11 @@ pub struct Selecting {
     /// The armed bombard cannot reach the ground point under the cursor
     /// (the cursor_invalid_ids cursor, `0x620C30`).
     pub bombard_invalid: bool,
+    /// Context-sensitive cursor when hovering over an actionable world target
+    /// with no order armed (`attack`, `bombard`, `bombard_invalid`, `repair`, `construct`).
+    pub hover_cursor: Option<&'static str>,
     /// The facing state's order while the right button is down.
-    facing: Option<FacingDrag>,
+    pub(crate) facing: Option<FacingDrag>,
     /// The replicated selection (what the requests have said).
     replicated: Vec<Unit>,
     /// The one thing an armed order is for (a mini's button), not the selection.
@@ -118,7 +121,7 @@ pub struct Selecting {
 /// The facing drag state GameInterface+0xE4 (ctor `0x6232F0`, vtable `0xA5C580`)
 /// with the order `0x620A90` hands it (+0x38).
 #[derive(Clone, Copy, Debug)]
-struct FacingDrag {
+pub(crate) struct FacingDrag {
     /// The order's location (VWorld+0x184 at the press, +0x1B4).
     at: Vec2,
     /// Input+0x28 at the press: Alt, and Shift or Ctrl.
@@ -504,7 +507,15 @@ pub fn battle_input(
     parts: Query<(&Aabb, &GlobalTransform)>,
     mut commands: Commands,
     banners: Option<Res<crate::ui::banners::BannerArt>>,
-    (mut place, mut ghost, mut marks, mut issued): (ResMut<Placement>, ResMut<Ghost>, ResMut<PointVfx>, ResMut<Issued>),
+    (mut place, mut ghost, mut marks, mut issued, mut sfx, mut flash): (
+        ResMut<Placement>,
+        ResMut<Ghost>,
+        ResMut<PointVfx>,
+        ResMut<Issued>,
+        Option<ResMut<crate::audio::SfxQueue>>,
+        ResMut<crate::ui::objectives::ViewFlash>,
+    ),
+    mut msg_cycle: Local<(usize, f64)>,
 ) {
     let Some(mut b) = battle else {
         place.active = None;
@@ -609,7 +620,121 @@ pub fn battle_input(
                 GameAction::UseAbility(i) => b.pending.push(Command::UseAbility { kingdom: local, ability: *i as u32, target: None }),
                 GameAction::MinimapJump(u, v) => {
                     let m = &b.world.map;
-                    requests.look_at = Some(Vec2::new(u * m.width as f32 * m.cell_size, v * m.height as f32 * m.cell_size));
+                    let pt = Vec2::new(*u * m.width as f32 * m.cell_size, *v * m.height as f32 * m.cell_size);
+                    // Left-clicking the minimap while a location-targetable order is armed
+                    // dispatches the order at the minimap point instead of jumping the camera.
+                    let armed = sel.armed.take();
+                    let dispatched = if let Some(order) = armed {
+                        let target_units = sel.armed_unit.take().map(|u| vec![u]).unwrap_or_else(|| own_movable(&b));
+                        match order {
+                            TargetOrder::Move => {
+                                if !target_units.is_empty() {
+                                    b.pending.push(Command::Move { kingdom: local, units: target_units, to: pt, attack_move: false });
+                                    crate::ui::order_marks::move_command(&mut marks, pt);
+                                }
+                                true
+                            }
+                            TargetOrder::Attack => {
+                                if !target_units.is_empty() {
+                                    b.pending.push(Command::Move { kingdom: local, units: target_units, to: pt, attack_move: true });
+                                    crate::ui::order_marks::move_command(&mut marks, pt);
+                                }
+                                true
+                            }
+                            TargetOrder::Run => {
+                                if !target_units.is_empty() {
+                                    b.pending.push(Command::Order { kingdom: local, units: target_units, order: aa_play::orders::ActorOrder::Retreat { target: None, at: pt } });
+                                    crate::ui::order_marks::move_command(&mut marks, pt);
+                                }
+                                true
+                            }
+                            TargetOrder::Guard => {
+                                if !target_units.is_empty() {
+                                    b.pending.push(Command::Order { kingdom: local, units: target_units, order: aa_play::orders::ActorOrder::Guard { target: None, at: pt, aux: None } });
+                                    crate::ui::order_marks::move_command(&mut marks, pt);
+                                }
+                                true
+                            }
+                            TargetOrder::Explore => {
+                                if !target_units.is_empty() {
+                                    b.pending.push(Command::Order { kingdom: local, units: target_units, order: aa_play::orders::ActorOrder::Explore { at: pt, scalar: None } });
+                                    crate::ui::order_marks::move_command(&mut marks, pt);
+                                }
+                                true
+                            }
+                            TargetOrder::Rally(building) => {
+                                b.pending.push(Command::SetRallyPoint { kingdom: local, building, at: pt });
+                                crate::ui::order_marks::move_command(&mut marks, pt);
+                                true
+                            }
+                            TargetOrder::Bombard => {
+                                if !target_units.is_empty() {
+                                    b.pending.push(Command::Bombard { kingdom: local, units: target_units, target: aa_play::AbilityTarget::Point(pt) });
+                                }
+                                true
+                            }
+                            TargetOrder::AirAttack(building) => {
+                                b.pending.push(Command::AirAttack { kingdom: local, building, target: aa_play::AbilityTarget::Point(pt) });
+                                true
+                            }
+                            TargetOrder::AirRecon(building) => {
+                                b.pending.push(Command::AirRecon { kingdom: local, building, target: aa_play::AbilityTarget::Point(pt) });
+                                true
+                            }
+                            TargetOrder::RecruitAt(building, def) => {
+                                b.pending.push(Command::Order { kingdom: local, units: vec![Unit::Actor(building)], order: aa_play::orders::ActorOrder::RecruitAt { def, at: pt, parameters: None } });
+                                true
+                            }
+                            TargetOrder::Ability(i) => {
+                                if crate::ui::abilities::valid_target(&b.world, local, i, None) {
+                                    b.pending.push(Command::UseAbility { kingdom: local, ability: i as u32, target: Some(aa_play::AbilityTarget::Point(pt)) });
+                                }
+                                true
+                            }
+                            other => {
+                                sel.armed = Some(other);
+                                false
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    if !dispatched {
+                        requests.look_at = Some(pt);
+                    }
+                }
+                GameAction::LookAt(pt) => {
+                    requests.look_at = Some(*pt);
+                }
+                GameAction::SelectGroup(i) => {
+                    let i = *i;
+                    if sel.groups.len() < 10 {
+                        sel.groups.resize(10, Vec::new());
+                    }
+                    let group: Vec<Unit> = sel.groups[i].iter().copied().filter(|u| unit_pos(&b, *u).is_some()).collect();
+                    let again = sel.last_group.is_some_and(|(g, t)| g == i && now - t < 1.0);
+                    if again && !group.is_empty() {
+                        let pts: Vec<Vec2> = group.iter().filter_map(|u| unit_pos(&b, *u)).collect();
+                        requests.look_at = Some(pts.iter().copied().sum::<Vec2>() / pts.len() as f32);
+                    }
+                    b.selection = group;
+                    sel.last_group = Some((i, now));
+                }
+                GameAction::CenterOnSelection => {
+                    let pts: Vec<Vec2> = b.selection.iter().filter_map(|u| unit_pos(&b, *u)).collect();
+                    if !pts.is_empty() {
+                        requests.look_at = Some(pts.iter().copied().sum::<Vec2>() / pts.len() as f32);
+                    }
+                }
+                GameAction::CycleMessageLog => {
+                    let located: Vec<(f32, f32)> = front.ui.messages.messages.iter().filter_map(|m| m.location).collect();
+                    if !located.is_empty() {
+                        let timeout = front.ui.uvars.get_f32("UIMessageLogCycleTimeout").max(0.5) as f64;
+                        let idx = if now - msg_cycle.1 > timeout { 0 } else { (msg_cycle.0 + 1) % located.len() };
+                        *msg_cycle = (idx, now);
+                        let (x, y) = located[idx];
+                        requests.look_at = Some(Vec2::new(x, y));
+                    }
                 }
                 GameAction::SelectThing(gtid) => {
                     if let Some(u) = b.world.ids.thing(*gtid).and_then(aa_play::ids::unit) {
@@ -651,6 +776,33 @@ pub fn battle_input(
                 // backslash: "GameSpeed" without an argument (0x60D690):
                 // exponent 0, 100%
                 KeyCode::Backslash | KeyCode::IntlBackslash => b.speed = 1.0,
+                // Space: CycleMessageLog (jump camera to recent located event alerts)
+                KeyCode::Space => {
+                    let located: Vec<(f32, f32)> = front.ui.messages.messages.iter().filter_map(|m| m.location).collect();
+                    if !located.is_empty() {
+                        let timeout = front.ui.uvars.get_f32("UIMessageLogCycleTimeout").max(0.5) as f64;
+                        let idx = if now - msg_cycle.1 > timeout { 0 } else { (msg_cycle.0 + 1) % located.len() };
+                        *msg_cycle = (idx, now);
+                        let (x, y) = located[idx];
+                        requests.look_at = Some(Vec2::new(x, y));
+                    }
+                }
+                // Tab / Shift+Tab: CycleSelection across idle units
+                KeyCode::Tab if b.local_kingdom().is_some() => {
+                    let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+                    let kind = if shift { 1u32 } else { 2u32 };
+                    let list = crate::ui::hud::idle_units(&b, kind);
+                    if !list.is_empty() {
+                        let k = (kind as usize).min(2);
+                        let i = sel.idle_cycle[k] % list.len();
+                        sel.idle_cycle[k] = i + 1;
+                        let u = list[i];
+                        b.selection = vec![u];
+                        if let Some(p) = unit_pos(&b, u) {
+                            requests.look_at = Some(p);
+                        }
+                    }
+                }
                 _ => {}
             }
             if let Some(i) = digit(*k).filter(|_| b.local_kingdom().is_some()) {
@@ -794,6 +946,7 @@ pub fn battle_input(
         sel.facing = None;
         sel.ability_valid = false;
         sel.bombard_invalid = false;
+        sel.hover_cursor = None;
         requests.blocked = false;
         place.active = None;
         if *ghost != Ghost::default() {
@@ -804,6 +957,11 @@ pub fn battle_input(
         }
         return;
     }
+    sel.hover_cursor = if !front.pointer_over_ui && sel.armed.is_none() && sel.drag.is_none() {
+        compute_hover_cursor(&b, sel.hover)
+    } else {
+        None
+    };
     // the targeting state's cursor (0x620C30): bombard (command 1, which
     // has cursor_invalid_ids) shows its invalid cursor while the first
     // selected object relates to the ground point under the cursor
@@ -861,6 +1019,7 @@ pub fn battle_input(
             // state's)
             sel.hover = None;
             sel.hover_banner = false;
+            sel.hover_cursor = None;
         }
         None => place.active = None,
     }
@@ -869,22 +1028,24 @@ pub fn battle_input(
         // 0x6229F0: an action button's location order whose command takes a direction
         // (+0x2C bit 5) goes through the facing state, the left button holding it
         let held = match sel.armed {
-            Some(TargetOrder::Move) => Some((5, "waypoint_move_actor")),
-            Some(TargetOrder::Run) => Some((7, "waypoint_run_actor")),
-            Some(TargetOrder::Guard) if hit.is_none() => Some((2, "waypoint_defend_actor")),
-            Some(TargetOrder::Explore) => Some((9, "waypoint_explore_actor")),
+            Some(TargetOrder::Move) => Some((5, "waypoint_move_location")),
+            Some(TargetOrder::Run) => Some((7, "waypoint_run_location")),
+            Some(TargetOrder::Guard) if hit.is_none() => Some((2, "waypoint_defend_location")),
+            Some(TargetOrder::Explore) => Some((9, "waypoint_explore_location")),
             _ => None,
         }
         .filter(|(c, _)| aa_play::orders::guess::row(*c).requirements & aa_play::orders::guess::requirement::AUXILIARY != 0);
-        if let (Some(command), Some(g), Some(_)) = (held, ray.and_then(|r| ground_hit(&b, r)), cursor) {
-            let press = sel.right_press;
-            sel.facing = Some(FacingDrag { at: g.truncate(), alt: false, queue: add, press, dragging: false, aim: Vec2::ZERO, left: true, command: Some(command) });
+        if let (Some(command), Some(g), Some(c)) = (held, ray.and_then(|r| ground_hit(&b, r)), cursor) {
+            sel.facing = Some(FacingDrag { at: g.truncate(), alt: false, queue: add, press: c, dragging: false, aim: Vec2::ZERO, left: true, command: Some(command) });
         } else if let Some(c) = cursor {
             match place.active.as_mut() {
                 // 0x6887C0: an illegal spot does not place (the reason is
                 // reported); a legal one fixes the ghost at the press point
                 Some(a) if !a.legal => {
                     info!("placement: {}", a.problem.as_deref().unwrap_or("illegal spot"));
+                    if let Some(q) = sfx.as_mut() {
+                        q.play.push(crate::audio::Sfx { ids: "error".into(), place: crate::audio::Place::Global, owner: Some(local), voice: None, looping: false });
+                    }
                 }
                 Some(a) => {
                     a.press = Some((c, a.at));
@@ -929,6 +1090,9 @@ pub fn battle_input(
                             // (0x578AC0, 0x57A5E0), at the thing or the location.
                             let (bombard, attack): (Vec<Unit>, Vec<Unit>) = units.into_iter().partition(|u| matches!(u, Unit::Org(o) if aa_play::orders::guess::bombard_layout(&b.world, *o)));
                             if let Some(t) = target {
+                                if let Some(u) = unit_of(&b, t) {
+                                    flash_target(&mut flash, &front.ui, &b.world, u, time.elapsed_secs());
+                                }
                                 if !bombard.is_empty() {
                                     b.pending.push(Command::Bombard { kingdom: local, units: bombard, target: aa_play::AbilityTarget::Actor(t) });
                                 }
@@ -942,7 +1106,7 @@ pub fn battle_input(
                                     b.pending.push(Command::Bombard { kingdom: local, units: bombard, target: aa_play::AbilityTarget::Point(g.truncate()) });
                                 }
                                 if !attack.is_empty() {
-                                    issued.give(&attack, g.truncate(), "waypoint_attack_actor");
+                                    issued.give(&attack, g.truncate(), "waypoint_attack_location");
                                     b.pending.push(Command::Move { kingdom: local, units: attack, to: g.truncate(), attack_move: true });
                                 }
                             }
@@ -971,12 +1135,14 @@ pub fn battle_input(
                                 // (actor_commands*.tgi command_vfx_ids_actor)
                                 if object.is_none() {
                                     order_marks::move_command(&mut marks, to);
+                                } else if let Some(u) = hit.and_then(|id| unit_of(&b, id)) {
+                                    flash_target(&mut flash, &front.ui, &b.world, u, time.elapsed_secs());
                                 }
                                 let vfx = match order {
-                                    TargetOrder::Run => "waypoint_run_actor",
-                                    TargetOrder::Guard => "waypoint_defend_actor",
-                                    TargetOrder::Explore => "waypoint_explore_actor",
-                                    _ => "waypoint_move_actor",
+                                    TargetOrder::Run => "waypoint_run_location",
+                                    TargetOrder::Guard => if object.is_some() { "waypoint_defend_actor" } else { "waypoint_defend_location" },
+                                    TargetOrder::Explore => "waypoint_explore_location",
+                                    _ => "waypoint_move_location",
                                 };
                                 issued.give(&units, to, vfx);
                                 // retreat (7) 0x51D1E0, guard (2) 0x51F360 and
@@ -1013,8 +1179,13 @@ pub fn battle_input(
                     TargetOrder::Bombard => {
                         let units = own_movable(&b);
                         let at = target.map(aa_play::AbilityTarget::Actor).or(ground.map(|g| aa_play::AbilityTarget::Point(g.truncate())));
-                        if let (false, Some(target)) = (units.is_empty(), at) {
-                            b.pending.push(Command::Bombard { kingdom: local, units, target });
+                        if let (false, Some(at_target)) = (units.is_empty(), at) {
+                            if let Some(u) = target.and_then(|id| unit_of(&b, id)) {
+                                flash_target(&mut flash, &front.ui, &b.world, u, time.elapsed_secs());
+                            } else if let Some(g) = ground {
+                                order_marks::move_command(&mut marks, g.truncate());
+                            }
+                            b.pending.push(Command::Bombard { kingdom: local, units, target: at_target });
                         }
                     }
                     // repair (3) of the clicked actor (the command takes an
@@ -1022,6 +1193,9 @@ pub fn battle_input(
                     TargetOrder::Repair => {
                         let units = own_movable(&b);
                         if let (false, Some(target)) = (units.is_empty(), hit) {
+                            if let Some(u) = unit_of(&b, target) {
+                                flash_target(&mut flash, &front.ui, &b.world, u, time.elapsed_secs());
+                            }
                             b.pending.push(Command::Repair { kingdom: local, units, target });
                         }
                     }
@@ -1040,10 +1214,15 @@ pub fn battle_input(
                     TargetOrder::AirAttack(building) | TargetOrder::AirRecon(building) => {
                         let enemy = target.filter(|_| matches!(order, TargetOrder::AirAttack(_)));
                         let at = enemy.map(aa_play::AbilityTarget::Actor).or(ground.map(|g| aa_play::AbilityTarget::Point(g.truncate())));
-                        if let Some(target) = at {
+                        if let Some(target_val) = at {
+                            if let Some(u) = enemy.and_then(|id| unit_of(&b, id)) {
+                                flash_target(&mut flash, &front.ui, &b.world, u, time.elapsed_secs());
+                            } else if let Some(g) = ground {
+                                order_marks::move_command(&mut marks, g.truncate());
+                            }
                             b.pending.push(match order {
-                                TargetOrder::AirAttack(_) => Command::AirAttack { kingdom: local, building, target },
-                                _ => Command::AirRecon { kingdom: local, building, target },
+                                TargetOrder::AirAttack(_) => Command::AirAttack { kingdom: local, building, target: target_val },
+                                _ => Command::AirRecon { kingdom: local, building, target: target_val },
                             });
                         }
                     }
@@ -1060,7 +1239,7 @@ pub fn battle_input(
                 }
             } else {
                 // click (0x640CF0) / add (0x640E10) / double click
-                let double = sel.last_click.is_some_and(|(q, t)| now - t <= DOUBLE_CLICK_S && (q - p).abs().max_element() <= 2.0);
+                let double = sel.last_click.is_some_and(|(q, t)| now - t <= DOUBLE_CLICK_S && (q - p).abs().max_element() <= 4.0);
                 sel.last_click = Some((p, now));
                 let unit = hit.and_then(|id| unit_of(&b, id));
                 let (pw, ph) = (window.physical_width() as f32, window.physical_height() as f32);
@@ -1142,13 +1321,19 @@ pub fn battle_input(
             if !b.selection.is_empty() {
                 let m = &b.world.map;
                 let to = Vec2::new(u * m.width as f32 * m.cell_size, v * m.height as f32 * m.cell_size);
-                let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
-                // 0x620976: flag 8 with the zero vector at 0xB279C0, sent at once,
-                // then the marker 0x43DB10.
-                debug!("order: default at {to:?} (minimap)");
-                order_marks::move_command(&mut marks, to);
-                issued.give(&own_movable(&b), to, "waypoint_move_actor");
-                send_hot(&mut b, None, Some(to), Some(Vec2::ZERO), alt, add);
+                if let Some(building) = selected_recruiting_building(&b) {
+                    order_marks::move_command(&mut marks, to);
+                    b.pending.push(Command::SetRallyPoint { kingdom: local, building, at: to });
+                } else {
+                    let swap_alt = front.ui.uvars.get_bool("SwapRightClickWithAltRightClick");
+                    let alt = (keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight)) ^ swap_alt;
+                    // 0x620976: flag 8 with the zero vector at 0xB279C0, sent at once,
+                    // then the marker 0x43DB10.
+                    debug!("order: default at {to:?} (minimap)");
+                    order_marks::move_command(&mut marks, to);
+                    issued.give(&own_movable(&b), to, if alt { "waypoint_run_location" } else { "waypoint_move_location" });
+                    send_hot(&mut b, None, Some(to), Some(Vec2::ZERO), alt, add);
+                }
             }
         }
     }
@@ -1196,7 +1381,7 @@ pub fn battle_input(
             if can_send_hot(&b, None, true, true, f.alt) {
                 debug!("order: default at {:?}, direction {aim:?}", f.at);
                 order_marks::move_command(&mut marks, f.at);
-                issued.give(&own_movable(&b), f.at, "waypoint_move_actor");
+                issued.give(&own_movable(&b), f.at, if f.alt { "waypoint_run_location" } else { "waypoint_move_location" });
                 send_hot(&mut b, None, Some(f.at), Some(aim), f.alt, f.queue);
             }
         }
@@ -1204,28 +1389,70 @@ pub fn battle_input(
         if sel.armed.take().is_some() || sel.drag.take().is_some() {
             sel.press = None;
         } else if !b.selection.is_empty() {
-            // 0x620760: the default order. Alt is 0x4D9B30's flag 0x400, which
-            // 0x4DA570 reads as the hot command HotkeyAltRightClickCommand; Shift
-            // or Ctrl is +0x3C.
-            let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
-            // 0x4363B0: the hovered object's vt+0x54, a soldier his regiment
-            if let Some(t) = hovered.and_then(|id| unit_of(&b, id)) {
-                // 0x61E150, then 0x61EEF0
-                if can_send_hot(&b, Some(t), false, false, alt) {
-                    debug!("order: default on {t:?}");
-                    send_hot(&mut b, Some(t), None, None, alt, add);
+            // A selected recruiting building (including a deployed Division HQ
+            // selected as Unit::Org) sets its rally point wherever the player
+            // right-clicks on the battlefield.
+            if let Some(building) = selected_recruiting_building(&b) {
+                let pt = ray
+                    .and_then(|r| ground_hit(&b, r))
+                    .map(|g| g.truncate())
+                    .or_else(|| hovered.and_then(|id| b.world.actor(id)).map(|a| a.pos.truncate()));
+                if let Some(g) = pt {
+                    debug!("order: set_rally_point on {building} at {g:?}");
+                    order_marks::move_command(&mut marks, g);
+                    b.pending.push(Command::SetRallyPoint { kingdom: local, building, at: g });
                 }
-            } else if let (Some(g), Some(c)) = (ray.and_then(|r| ground_hit(&b, r)).map(|g| g.truncate()), cursor) {
-                if takes_direction(&b) {
-                    // 0x620A90 -> 0x621230: the state holds it
-                    sel.facing = Some(FacingDrag { at: g, alt, queue: add, press: c, dragging: false, aim: Vec2::ZERO, left: false, command: None });
-                } else {
-                    // 0x620A51: at once, then the marker. A lone own structure's is
-                    // set_rally_point (16, 0x14 and no direction).
-                    debug!("order: default at {g:?}");
-                    if can_send_hot(&b, None, true, false, alt) {
-                        order_marks::move_command(&mut marks, g);
-                        send_hot(&mut b, None, Some(g), None, alt, add);
+            } else {
+                // 0x620760: the default order. Alt is 0x4D9B30's flag 0x400, which
+                // 0x4DA570 reads as the hot command HotkeyAltRightClickCommand; Shift
+                // or Ctrl is +0x3C.
+                let swap_alt = front.ui.uvars.get_bool("SwapRightClickWithAltRightClick");
+                let alt = (keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight)) ^ swap_alt;
+                // 0x4363B0: the hovered object's vt+0x54, a soldier his regiment
+                if let Some((hover_id, t)) = hovered.and_then(|id| unit_of(&b, id).map(|u| (id, u))) {
+                    let target_kingdom = unit_kingdom(&b, t);
+                    let hostile = aa_play::setup::relation(&b.world, Some(local), target_kingdom) == aa_play::books::ENEMY;
+                    if hostile && !alt {
+                        let units = own_movable(&b);
+                        let (combat, non_combat): (Vec<Unit>, Vec<Unit>) = units
+                            .into_iter()
+                            .partition(|u| aa_play::orders::guess::action_bits(&b.world, *u) & 0b11 != 0);
+                        let (bombard, attack): (Vec<Unit>, Vec<Unit>) = combat
+                            .into_iter()
+                            .partition(|u| matches!(u, Unit::Org(o) if aa_play::orders::guess::bombard_layout(&b.world, *o)));
+                        let target_actor = aa_play::ids::target_actor(&b.world, t).unwrap_or(hover_id);
+                        if !bombard.is_empty() || !attack.is_empty() {
+                            flash_target(&mut flash, &front.ui, &b.world, t, time.elapsed_secs());
+                            if !bombard.is_empty() {
+                                b.pending.push(Command::Bombard { kingdom: local, units: bombard, target: aa_play::AbilityTarget::Actor(target_actor) });
+                            }
+                            if !attack.is_empty() {
+                                b.pending.push(Command::Attack { kingdom: local, units: attack, target: target_actor });
+                            }
+                            if !non_combat.is_empty() {
+                                b.pending.push(Command::Hot { kingdom: local, units: non_combat, command: None, target: Some(t), at: None, aux: None, alt: false, queue: add });
+                            }
+                        } else if can_send_hot(&b, Some(t), false, false, alt) {
+                            flash_target(&mut flash, &front.ui, &b.world, t, time.elapsed_secs());
+                            send_hot(&mut b, Some(t), None, None, alt, add);
+                        }
+                    } else if can_send_hot(&b, Some(t), false, false, alt) {
+                        debug!("order: default on {t:?}");
+                        flash_target(&mut flash, &front.ui, &b.world, t, time.elapsed_secs());
+                        send_hot(&mut b, Some(t), None, None, alt, add);
+                    }
+                } else if let (Some(g), Some(c)) = (ray.and_then(|r| ground_hit(&b, r)).map(|g| g.truncate()), cursor) {
+                    if takes_direction(&b) {
+                        // 0x620A90 -> 0x621230: the state holds it
+                        sel.facing = Some(FacingDrag { at: g, alt, queue: add, press: c, dragging: false, aim: Vec2::ZERO, left: false, command: None });
+                    } else {
+                        // 0x620A51: at once, then the marker. A lone own structure's is
+                        // set_rally_point (16, 0x14 and no direction).
+                        debug!("order: default at {g:?}");
+                        if can_send_hot(&b, None, true, false, alt) {
+                            order_marks::move_command(&mut marks, g);
+                            send_hot(&mut b, None, Some(g), None, alt, add);
+                        }
                     }
                 }
             }
@@ -1265,14 +1492,110 @@ pub fn battle_input(
     }
 }
 
+/// The single selected own recruiting building (either a standalone structure
+/// or the deployed building inside a selected HQ organization).
+fn selected_recruiting_building(b: &Battle) -> Option<ActorId> {
+    let w = &b.world;
+    match b.selection.as_slice() {
+        [Unit::Actor(id)] => w
+            .actor(*id)
+            .filter(|a| a.alive && a.kingdom == Some(b.local) && !w.data.def(a.def).recruits.is_empty())
+            .map(|a| a.id),
+        [Unit::Org(o)] => {
+            let org = w.orgs.get(*o as usize).filter(|o| o.alive && o.kingdom == b.local)?;
+            w.data.def(org.def).max_attachments?;
+            org.members.iter().copied().find(|m| {
+                w.actor(*m)
+                    .is_some_and(|a| a.alive && !a.removed && w.data.def(a.def).class == Some(DefClass::Building) && !w.data.def(a.def).recruits.is_empty())
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Flash a targeted unit's banner or building frame (AVars UIVObjFlashToggleSeconds
+/// and UIVObjFlashTogglesWhenTargeted) when a player order targets it.
+fn flash_target(flash: &mut crate::ui::objectives::ViewFlash, ui: &aa_ui::ui::Ui, w: &aa_play::World, target: Unit, now: f32) {
+    let avar = |k: &str, d: f32| ui.avars.get(k).and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(d);
+    flash.period = avar("UIVObjFlashToggleSeconds", 0.25);
+    flash.toggles = avar("UIVObjFlashTogglesWhenTargeted", 8.0);
+    match target {
+        Unit::Org(o) => {
+            flash.orgs.insert(o, now);
+            if let Some(org) = w.orgs.get(o as usize) {
+                for &m in &org.members {
+                    if w.actor(m).is_some_and(|a| a.alive && w.data.def(a.def).class == Some(DefClass::Building)) {
+                        flash.actors.insert(m, now);
+                    }
+                }
+            }
+        }
+        Unit::Actor(a) => {
+            flash.actors.insert(a, now);
+            if let Some(o) = w.actor(a).and_then(|x| x.org) {
+                flash.orgs.insert(o, now);
+            }
+        }
+    }
+}
+
+/// Context-sensitive cursor when hovering over an actionable world actor with
+/// no order button armed (`attack`, `bombard`, `bombard_invalid`, `repair`, `construct`).
+fn compute_hover_cursor(b: &Battle, hover: Option<ActorId>) -> Option<&'static str> {
+    let hover_id = hover?;
+    if b.selection.is_empty() || selected_recruiting_building(b).is_some() {
+        return None;
+    }
+    let ha = b.world.actor(hover_id).filter(|a| a.alive)?;
+    let target = unit_of(b, hover_id)?;
+    let rel = aa_play::setup::relation(&b.world, Some(b.local), ha.kingdom);
+    let movable = own_movable(b);
+    if movable.is_empty() {
+        return None;
+    }
+    if rel == aa_play::books::ENEMY {
+        let combat: Vec<Unit> = movable
+            .into_iter()
+            .filter(|u| aa_play::orders::guess::action_bits(&b.world, *u) & 0b11 != 0)
+            .collect();
+        if combat.is_empty() {
+            return None;
+        }
+        let all_bombard = combat.iter().all(|u| matches!(u, Unit::Org(o) if aa_play::orders::guess::bombard_layout(&b.world, *o)));
+        if all_bombard {
+            return Some(if bombard_relation(b, combat[0], ha.pos.truncate()) != 0 { "bombard_invalid" } else { "bombard" });
+        }
+        return Some("attack");
+    }
+    if rel == aa_play::books::SELF || rel == aa_play::books::FRIEND {
+        let gtid = aa_play::player_orders::native::gtid_of_unit(&b.world, target)?;
+        let fields = aa_play::orders::guess::Fields { flags: 0x11, target: gtid };
+        for u in &movable {
+            match aa_play::orders::guess::guess(&b.world, *u, fields, false) {
+                Some(aa_play::orders::guess::REPAIR) => return Some("repair"),
+                Some(aa_play::orders::guess::CONSTRUCT) => return Some("construct"),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
 /// The selected own units that take move / attack / stop orders:
-/// regiments and single actors that are not buildings.
+/// regiments and single actors that are not buildings (excluding deployed HQs).
 fn own_movable(b: &Battle) -> Vec<Unit> {
     b.selection
         .iter()
         .copied()
         .filter(|u| match u {
-            Unit::Org(o) => b.world.orgs.get(*o as usize).is_some_and(|o| o.kingdom == b.local),
+            Unit::Org(o) => b.world.orgs.get(*o as usize).is_some_and(|org| {
+                org.kingdom == b.local
+                    && !org.members.iter().any(|m| {
+                        b.world
+                            .actor(*m)
+                            .is_some_and(|a| a.alive && b.world.data.def(a.def).class == Some(DefClass::Building))
+                    })
+            }),
             Unit::Actor(a) => b.world.actor(*a).is_some_and(|a| a.kingdom == Some(b.local) && b.world.data.def(a.def).class != Some(DefClass::Building)),
         })
         .collect()
@@ -1310,6 +1633,8 @@ fn viewer_action(a: &GameAction) -> bool {
         a,
         GameAction::ObserveKingdom(_)
             | GameAction::MinimapJump(..)
+            | GameAction::LookAt(..)
+            | GameAction::CycleMessageLog
             | GameAction::TogglePause
             | GameAction::SetPaused(_)
             | GameAction::SetSpeed(_)

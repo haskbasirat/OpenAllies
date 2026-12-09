@@ -180,6 +180,10 @@ pub struct Front {
     /// The battle that just ended was a session's: its score screen's Exit
     /// goes to the lobby.
     lan_left_game: bool,
+    /// Live audio channel preview `[main, 2D, 3D, speech, music]` while dragging Options sliders.
+    pub volume_preview: Option<[f32; 5]>,
+    /// Pending window physical resolution change from Options Video page.
+    pending_resolution: Option<(i32, i32)>,
 }
 
 /// The background open of a film.
@@ -239,6 +243,8 @@ impl Front {
             custom,
             lan: crate::net::Lan::new(root.to_path_buf()),
             lan_left_game: false,
+            volume_preview: None,
+            pending_resolution: None,
             hud: None,
             loading_finished: false,
             press_on_ui: false,
@@ -431,6 +437,10 @@ impl Front {
         }
     }
 
+    pub fn options_open(&self) -> bool {
+        self.options.as_ref().is_some_and(|o| o.is_open())
+    }
+
     /// The options dialog (`OpenOptionsMenu` 0x650700 -> 0x6792A0(""); the
     /// staging's `StagingOpenOptions` 0x65DE10 -> 0x6792A0("Network")).
     fn open_options(&mut self, size: (i32, i32), tab: &str) {
@@ -440,9 +450,22 @@ impl Front {
         // +0x2C, the defaults 0x41E160: Format(default_lan_name))
         let nickname = self.lan_name.clone().unwrap_or_else(|| self.ui.strings.resolve("#default_lan_name"));
         if let Some(o) = &mut self.options {
-            // the window is the renderer's only display mode
-            o.video_modes = vec![(size.0, size.1, 32)];
+            let mut modes = vec![
+                (1024, 768, 32),
+                (1280, 720, 32),
+                (1280, 1024, 32),
+                (1600, 900, 32),
+                (1920, 1080, 32),
+                (2560, 1440, 32),
+                (3840, 2160, 32),
+            ];
+            if !modes.iter().any(|&(w, h, _)| w == size.0 && h == size.1) {
+                modes.push((size.0, size.1, 32));
+                modes.sort_by_key(|&(w, h, _)| (w, h));
+            }
+            o.video_modes = modes;
             o.current_mode = size;
+            o.camera_zoom_range = Some((crate::camera::ZOOM_MIN, crate::camera::ZOOM_MAX));
             if o.connection.is_empty() {
                 o.connection = default_connection;
             }
@@ -981,10 +1004,31 @@ impl Front {
                         self.save_settings();
                     }
                 }
-                // the UVars change and are saved; the sound manager still
-                // takes its volumes from the data files (audio/mod.rs
-                // read_vars), not from these UVars
-                Effect::Volume { .. } | Effect::Closed | Effect::HotkeyConfiguration(_) => {}
+                Effect::Volume { channel, value } => {
+                    let v = &self.ui.uvars;
+                    let slots = self.volume_preview.get_or_insert([
+                        v.get_f32("AudioMainVolume"),
+                        v.get_f32("Audio2DVolume"),
+                        v.get_f32("Audio3DVolume"),
+                        v.get_f32("AudioSpeechVolume"),
+                        v.get_f32("AudioMusicVolume"),
+                    ]);
+                    match channel {
+                        4 => slots[0] = value,
+                        0 => slots[1] = value,
+                        1 => slots[2] = value,
+                        3 => slots[3] = value,
+                        2 => slots[4] = value,
+                        _ => {}
+                    }
+                }
+                Effect::Closed => {
+                    self.volume_preview = None;
+                }
+                Effect::Resolution(w, h) => {
+                    self.pending_resolution = Some((w, h));
+                }
+                Effect::HotkeyConfiguration(_) => {}
             }
         }
     }
@@ -1228,7 +1272,7 @@ impl Drop for SlowFrame {
 pub fn frame(
     mut front: ResMut<Front>,
     mut draw: ResMut<super::render::UiDraw>,
-    windows: Query<&Window, With<PrimaryWindow>>,
+    mut windows: Query<&mut Window, With<PrimaryWindow>>,
     buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     mut wheel: MessageReader<MouseWheel>,
@@ -1243,7 +1287,10 @@ pub fn frame(
     mut quit: ResMut<super::Quit>,
     mut sfx: Option<ResMut<crate::audio::SfxQueue>>,
 ) {
-    let Ok(window) = windows.single() else { return };
+    let Ok(mut window) = windows.single_mut() else { return };
+    if let Some((rw, rh)) = front.pending_resolution.take() {
+        window.resolution.set_physical_resolution(rw.max(640) as u32, rh.max(480) as u32);
+    }
     let size = (window.physical_width().max(1) as i32, window.physical_height().max(1) as i32);
     let _slow = SlowFrame(std::time::Instant::now(), front.page);
     let f = front.as_mut();
@@ -1358,7 +1405,7 @@ pub fn frame(
             let now = f.now_ms();
             let double = f
                 .last_press
-                .is_some_and(|(t, px, py)| now.saturating_sub(t) <= DOUBLE_CLICK_MS && (x - px).abs() <= 2.0 && (y - py).abs() <= 2.0);
+                .is_some_and(|(t, px, py)| now.saturating_sub(t) <= DOUBLE_CLICK_MS && (x - px).abs() <= 4.0 && (y - py).abs() <= 4.0);
             if double {
                 f.ui.mouse_double(x, y, UiButton::Left);
                 f.last_press = None;
@@ -1382,35 +1429,57 @@ pub fn frame(
     }
     // keyboard: the focused edit box / open drop-down, then the UI hotkeys
     let mut game_keys = Vec::new();
+    let mut esc_actions: Vec<super::hud::GameAction> = Vec::new();
     for (code, text) in typed {
+        let editing = editbox_focused(&f.ui.root);
         // a character a script types is its key when no edit box takes it
         // (the observer's `map 1 ... SelectObservingKingdom 0`)
         let code = match (code, text.as_deref()) {
-            (KeyCode::Unidentified(_), Some(t)) if !editbox_focused(&f.ui.root) => digit_key(t).unwrap_or(code),
+            (KeyCode::Unidentified(_), Some(t)) if !editing => digit_key(t).unwrap_or(code),
             _ => code,
         };
         if code == KeyCode::Tab {
-            f.ui.hotkey(if shift { "shift-tab" } else { "tab" });
+            if editing || !matches!(f.page, Page::Game | Page::Campaign) {
+                f.ui.hotkey(if shift { "shift-tab" } else { "tab" });
+            } else {
+                game_keys.push(code);
+            }
             continue;
         }
-        if ctrl && code == KeyCode::KeyA {
+        if ctrl && code == KeyCode::KeyA && editing {
             f.ui.hotkey("ctrl-a");
             continue;
         }
-        if ctrl && matches!(code, KeyCode::KeyC | KeyCode::KeyX) {
+        if ctrl && matches!(code, KeyCode::KeyC | KeyCode::KeyX) && editing {
             f.ui.editbox_command(if code == KeyCode::KeyC { "EditboxCopy" } else { "EditboxCut" });
+            continue;
+        }
+        if ctrl && code == KeyCode::KeyV && editing {
+            if let Some(clip) = clipboard_get() {
+                f.ui.paste(&clip);
+            }
             continue;
         }
         if f.film_box_without_keys && f.ui.message_box.is_some() && matches!(code, KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Escape) {
             continue;
         }
+        // In battle, Esc follows original precedence: cancel armed order/placement
+        // -> leave action sub-page -> close side panel -> toggle GameMenuDialog.
+        if code == KeyCode::Escape && f.page == Page::Game && !editing && f.ui.message_box.is_none() && f.options.is_none() {
+            let has_armed = selecting.as_deref().is_some_and(|s| s.armed.is_some() || s.facing.is_some());
+            if let Some(hud) = f.hud.as_mut()
+                && let Some(acts) = hud.handle_escape(&mut f.ui, has_armed)
+            {
+                esc_actions.extend(acts);
+                continue;
+            }
+        }
         if let Some((k, name)) = ui_key(code) {
-            if !f.ui.key_down(k) && !name.is_empty() && !f.ui.hotkey(name) {
+            if !f.ui.key_down(k) && (name.is_empty() || !f.ui.hotkey(name)) {
                 game_keys.push(code);
             }
             continue;
         }
-        let editing = editbox_focused(&f.ui.root);
         if let Some(t) = text.filter(|t| !ctrl && t.chars().all(|c| !c.is_control())) {
             if editing {
                 f.ui.text_input(&t);
@@ -1434,7 +1503,7 @@ pub fn frame(
     if f.ui.message_box.is_none() {
         f.film_box_without_keys = false;
     }
-    let mut out = FrameOut::default();
+    let mut out = FrameOut { game: esc_actions, ..Default::default() };
     // the session's frame, and its events (`crate::net`)
     if f.lan.active() || f.page == Page::Lobby || f.lan.online_busy() {
         let staging = f.page == Page::Staging;
@@ -1478,7 +1547,7 @@ pub fn frame(
                     f.sounds.push(name);
                 }
             }
-            UiEvent::Clipboard { .. } => {}
+            UiEvent::Clipboard { text } => clipboard_set(&text),
         }
     }
     if f.page == Page::Staging {
@@ -1490,6 +1559,8 @@ pub fn frame(
         if f.campaign.update(&mut f.ui, now) {
             f.built_for = None;
         }
+        let hovered = input.pos.and_then(|p| f.ui.pick_tooltip(p.x, p.y));
+        f.campaign.iface.update_purchase_tip(&mut f.ui, hovered.as_deref());
         for k in std::mem::take(&mut game_keys) {
             if let Some(a) = f.campaign.key(&mut f.ui, k) {
                 f.campaign_action(a, size);
@@ -1500,8 +1571,14 @@ pub fn frame(
     if f.page == Page::Game {
         let hovered = input.pos.and_then(|p| f.ui.pick(p.x, p.y));
         let starting_experience = f.starting_experience;
+        let now_ms = f.now_ms();
         if let (Some(hud), Some(b)) = (f.hud.as_mut(), battle.as_deref()) {
             hud.starting_experience = starting_experience;
+            hud.now_ms = now_ms;
+            if let Some(sel) = selecting.as_deref() {
+                hud.groups = sel.groups.clone();
+                hud.armed = sel.armed.clone();
+            }
             if hud.names.kingdoms.is_empty() && !f.kingdom_names.is_empty() {
                 hud.names.kingdoms = f.kingdom_names.clone();
             }
@@ -1795,6 +1872,101 @@ pub fn frame(
     draw.list = list;
     if f.quit {
         quit.requested = true;
+    }
+}
+
+#[cfg(windows)]
+mod win_clip {
+    use std::ffi::c_void;
+
+    const CF_UNICODETEXT: u32 = 13;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenClipboard(hwnd: *mut c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn EmptyClipboard() -> i32;
+        fn GetClipboardData(format: u32) -> *mut c_void;
+        fn SetClipboardData(format: u32, mem: *mut c_void) -> *mut c_void;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+        fn GlobalLock(mem: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(mem: *mut c_void) -> i32;
+        fn GlobalFree(mem: *mut c_void) -> *mut c_void;
+    }
+
+    pub fn set(text: &str) {
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return;
+            }
+            EmptyClipboard();
+            let bytes = wide.len() * std::mem::size_of::<u16>();
+            let h = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if !h.is_null() {
+                let ptr = GlobalLock(h) as *mut u16;
+                if !ptr.is_null() {
+                    std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+                    GlobalUnlock(h);
+                    if SetClipboardData(CF_UNICODETEXT, h).is_null() {
+                        GlobalFree(h);
+                    }
+                } else {
+                    GlobalFree(h);
+                }
+            }
+            CloseClipboard();
+        }
+    }
+
+    pub fn get() -> Option<String> {
+        unsafe {
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return None;
+            }
+            let h = GetClipboardData(CF_UNICODETEXT);
+            let out = if !h.is_null() {
+                let ptr = GlobalLock(h) as *const u16;
+                if !ptr.is_null() {
+                    let mut len = 0usize;
+                    while *ptr.add(len) != 0 && len < 65536 {
+                        len += 1;
+                    }
+                    let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+                    GlobalUnlock(h);
+                    Some(s)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            CloseClipboard();
+            out
+        }
+    }
+}
+
+fn clipboard_set(text: &str) {
+    #[cfg(windows)]
+    win_clip::set(text);
+    #[cfg(not(windows))]
+    let _ = text;
+}
+
+fn clipboard_get() -> Option<String> {
+    #[cfg(windows)]
+    {
+        win_clip::get()
+    }
+    #[cfg(not(windows))]
+    {
+        None
     }
 }
 

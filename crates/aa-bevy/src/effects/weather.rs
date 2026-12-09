@@ -239,7 +239,7 @@ fn on_screen(view: &View, p: Vec3) -> bool {
         return false;
     }
     let half = (crate::camera::FOV_DEG.to_radians() * 0.5).tan();
-    r.dot(view.up).abs() <= ahead * half && r.dot(view.right).abs() <= ahead * half * (4.0 / 3.0)
+    r.dot(view.up).abs() <= ahead * half && r.dot(view.right).abs() <= ahead * half * view.aspect.max(4.0 / 3.0)
 }
 
 /// 0x716570 -> 0x871660: the model's up turned against its fall, in render space.

@@ -102,7 +102,7 @@ struct Record {
 
 #[derive(Clone, Debug)]
 enum Source {
-    Random { rmc: String, size: (f32, f32), terrain: Vec<f32> },
+    Random { rmc: String, size: (f32, f32), terrain: Vec<f32>, objects: std::collections::BTreeMap<String, f32> },
     Map(MapInfo),
     /// SetSessionLoadFilm 0x779B30 (Session+0x54 = 4, +0x58 = 2, +0x60 = 5).
     Film(FilmChoice),
@@ -625,11 +625,26 @@ impl Custom {
     }
 
     /// The session records, teams and default rules of an RMC.
-    fn rmc_session(&mut self, ui: &Ui, rmc_ids: &str, size: Option<(f32, f32)>, terrain: Option<Vec<f32>>, rules: Option<Vec<RuleValue>>) -> Option<Session> {
+    fn rmc_session(
+        &mut self,
+        ui: &Ui,
+        rmc_ids: &str,
+        size: Option<(f32, f32)>,
+        terrain: Option<Vec<f32>>,
+        objects: Option<std::collections::BTreeMap<String, f32>>,
+        rules: Option<Vec<RuleValue>>,
+    ) -> Option<Session> {
         let data = self.data(ui);
         let rmc = data.rmcs.iter().find(|r| r.ids.eq_ignore_ascii_case(rmc_ids)).or(data.rmcs.first()).cloned()?;
         let size = size.or_else(|| rmc.sizes.first().map(|s| (s.0, s.1))).unwrap_or((384.0, 384.0));
         let terrain = terrain.unwrap_or_else(|| rmc.terrains.iter().map(|t| t.range.0 + 0.5 * (t.range.1 - t.range.0)).collect());
+        let objects = objects.unwrap_or_else(|| {
+            rmc.objects
+                .iter()
+                .filter(|o| o.show_ui && !o.ids.is_empty())
+                .map(|o| (o.ids.clone(), o.range.0 + 0.5 * (o.range.1 - o.range.0)))
+                .collect()
+        });
         let rules = rules.unwrap_or_else(|| {
             let mut r = dialogs::default_rules(data);
             for (ids, default, _) in &rmc.rules {
@@ -662,7 +677,7 @@ impl Custom {
             })
             .collect();
         let has_ffa = records.iter().any(|r| r.playable && !r.independent && r.map_team.is_none());
-        Some(Session { source: Source::Random { rmc: rmc.ids.clone(), size, terrain }, rules, records, map_teams, has_ffa, format: String::new() })
+        Some(Session { source: Source::Random { rmc: rmc.ids.clone(), size, terrain, objects }, rules, records, map_teams, has_ffa, format: String::new() })
     }
 
     /// A scenario map's records and teams (session 0x5144A0 from the
@@ -751,7 +766,7 @@ impl Custom {
         let s = self.session.as_ref()?;
         Some(match &s.source {
             Source::Map(m) => NetSource::Map { path: m.path.clone(), size: m.size },
-            Source::Random { rmc, size, terrain } => {
+            Source::Random { rmc, size, terrain, .. } => {
                 let names = self.data.as_ref().and_then(|d| d.rmcs.iter().find(|r| r.ids.eq_ignore_ascii_case(rmc)));
                 let terrain = terrain.iter().enumerate().map(|(i, v)| (names.and_then(|r| r.terrains.get(i)).map_or_else(String::new, |t| t.terrain_ids.clone()), *v)).collect();
                 NetSource::Random { rmc: rmc.clone(), size: *size, terrain }
@@ -796,7 +811,7 @@ impl Custom {
             }
             NetSource::Random { rmc, size, terrain } => {
                 let weights = (!terrain.is_empty()).then(|| terrain.iter().map(|t| t.1).collect());
-                self.rmc_session(ui, rmc, Some(*size), weights, values)
+                self.rmc_session(ui, rmc, Some(*size), weights, None, values)
             }
         };
         let Some(s) = s else { return false };
@@ -859,6 +874,32 @@ impl Custom {
         self.session.as_ref()?.records.get(i).map(|r| r.ids.clone())
     }
 
+    /// Record index in `self.session.records` for the currently selected staging kingdom slot.
+    fn selected_record(&self) -> Option<usize> {
+        let aa_ui::staging::SelectedSlot::Kingdom(team_i, slot_i) = self.staging.as_ref()?.selected_slot()? else {
+            return None;
+        };
+        let s = self.session.as_ref()?;
+        let mut active_team = 0usize;
+        for t in 0..=s.map_teams.len() {
+            let members: Vec<usize> = s.records.iter().enumerate().filter(|(_, r)| r.team == Some(t)).map(|(i, _)| i).collect();
+            if members.is_empty() {
+                continue;
+            }
+            if active_team == team_i {
+                return members.get(slot_i).copied();
+            }
+            active_team += 1;
+        }
+        None
+    }
+
+    /// The record IDS of the currently selected staging kingdom slot (for KingdomActionPanel buttons).
+    pub fn selected_net_slot_ids(&self) -> Option<String> {
+        let i = self.selected_record()?;
+        self.session.as_ref()?.records.get(i).map(|r| r.ids.clone())
+    }
+
     /// The records a launch makes players of, in the setup's order.
     pub fn net_player_records(&self) -> Vec<String> {
         let Some(s) = &self.session else { return Vec::new() };
@@ -896,7 +937,7 @@ impl Custom {
             let data = self.data(ui);
             data.rmcs.iter().find(|r| r.ids.eq_ignore_ascii_case(&rmc_ids)).and_then(|r| r.sizes.iter().find(|s| s.0 == w && s.1 == h)).map(|s| (s.0, s.1))
         };
-        let Some(s) = self.rmc_session(ui, &rmc_ids, size, None, None) else {
+        let Some(s) = self.rmc_session(ui, &rmc_ids, size, None, None, None) else {
             warn!("staging: no RMC data");
             self.session = None;
             return;
@@ -986,7 +1027,14 @@ impl Custom {
             teams.push(TeamInfo { name: None, kingdoms });
         }
         let humans = s.records.iter().filter(|r| r.occ == Occ::Human).count() as i32;
-        let can_join = vec![false; teams.len()];
+        let can_join = teams
+            .iter()
+            .map(|team| {
+                let has_open = team.kingdoms.iter().any(|k| !k.closed && matches!(k.occupant, Occupant::None));
+                let has_local = team.kingdoms.iter().any(|k| matches!(k.occupant, Occupant::Human { local: true, .. }));
+                has_open && !has_local
+            })
+            .collect();
         StagingState {
             networked: false,
             local_is_host: true,
@@ -1066,10 +1114,11 @@ impl Custom {
                 ui.viewport_refresh("Root/StagingMenu/MapPreviewPanel/MapPreviewViewport");
             }
         }
-        // the chat log of a single-player session stays empty: its scroll
-        // bar is not shown (02-custom.png; INFERRED from the viewport rule
-        // 0x5ED560, the message log's own scroll update is not ported)
-        ui.with_widget("StagingMenu/StagingChatPanel/MessageLogPanel/MessageLog/Scrollbar", |w| w.set_visible(false));
+        // In single-player the chat log stays empty (02-custom.png), so hide its
+        // scrollbar there; keep it enabled for multiplayer chat.
+        if self.net_occupants.is_none() {
+            ui.with_widget("StagingMenu/StagingChatPanel/MessageLogPanel/MessageLog/Scrollbar", |w| w.set_visible(false));
+        }
         ui.layout();
     }
 
@@ -1125,12 +1174,12 @@ impl Custom {
                     self.refresh(ui);
                     return Some(Action::None);
                 }
-                Some(Outcome::Random { rmc, size, terrain, rules, prefs }) => {
+                Some(Outcome::Random { rmc, size, terrain, objects, rules, prefs }) => {
                     self.net_dialog_choice = true;
                     self.rmc_prefs = prefs;
                     let previous = self.session.as_ref().map(|s| s.format.clone()).unwrap_or_default();
                     let people = self.people();
-                    if let Some(s) = self.rmc_session(ui, &rmc, Some(size), Some(terrain), Some(rules)) {
+                    if let Some(s) = self.rmc_session(ui, &rmc, Some(size), Some(terrain), Some(objects), Some(rules)) {
                         let s = self.reset_teams(ui, s, &previous, people);
                         self.session = Some(s);
                     }
@@ -1209,6 +1258,90 @@ impl Custom {
                 Some(Action::Launch)
             }
             "StagingReallyLaunch" => Some(Action::Launch),
+            "StagingMoveHere" => {
+                if let Some(target) = self.selected_record()
+                    && let Some(s) = self.session.as_mut()
+                    && s.records.get(target).is_some_and(|r| r.open && r.occ == Occ::Open)
+                {
+                    if let Some(prev) = s.records.iter().position(|r| r.occ == Occ::Human) {
+                        s.records[prev].occ = Occ::Open;
+                    }
+                    s.records[target].occ = Occ::Human;
+                    self.refresh(ui);
+                }
+                Some(Action::None)
+            }
+            "StagingSwapWithAI" => {
+                if let Some(target) = self.selected_record()
+                    && let Some(s) = self.session.as_mut()
+                    && s.records.get(target).is_some_and(|r| matches!(r.occ, Occ::Ai(_)))
+                {
+                    if let Some(prev) = s.records.iter().position(|r| r.occ == Occ::Human) {
+                        let ai = s.records[target].occ.clone();
+                        s.records[target].occ = Occ::Human;
+                        s.records[prev].occ = ai;
+                        self.refresh(ui);
+                    }
+                }
+                Some(Action::None)
+            }
+            "StagingKick" => {
+                if let Some(target) = self.selected_record()
+                    && let Some(s) = self.session.as_mut()
+                    && s.records.get(target).is_some_and(|r| matches!(r.occ, Occ::Ai(_)))
+                {
+                    s.records[target].occ = Occ::Open;
+                    self.refresh(ui);
+                }
+                Some(Action::None)
+            }
+            "StagingMoveToTeam" => {
+                if let Some(aa_ui::staging::SelectedSlot::Team(team_i)) = self.staging.as_ref().and_then(|st| st.selected_slot())
+                    && let Some(s) = self.session.as_mut()
+                {
+                    let mut active_team = 0usize;
+                    let mut target = None;
+                    for t in 0..=s.map_teams.len() {
+                        let members: Vec<usize> = s.records.iter().enumerate().filter(|(_, r)| r.team == Some(t)).map(|(i, _)| i).collect();
+                        if members.is_empty() {
+                            continue;
+                        }
+                        if active_team == team_i {
+                            target = members.into_iter().find(|&i| s.records[i].open && s.records[i].occ == Occ::Open);
+                            break;
+                        }
+                        active_team += 1;
+                    }
+                    if let Some(dst) = target {
+                        if let Some(prev) = s.records.iter().position(|r| r.occ == Occ::Human) {
+                            s.records[prev].occ = Occ::Open;
+                        }
+                        s.records[dst].occ = Occ::Human;
+                        self.refresh(ui);
+                    }
+                }
+                Some(Action::None)
+            }
+            "StagingChangeName" => {
+                let text = ui.strings.resolve("#ui_lobby_prompt_lan_nickname");
+                let ok = ui.strings.resolve("#button_ok");
+                let cancel = ui.strings.resolve("#button_cancel");
+                let cur = self.player_name.clone().unwrap_or_else(|| ui.strings.resolve("#default_lan_name"));
+                ui.show_prompt_box(
+                    aa_ui::message_box::SHARED,
+                    aa_ui::message_box::MessageBoxRequest { text, buttons: vec![(ok, "StagingSetPlayerName \"%s\"".into()), (cancel, String::new())] },
+                    &cur,
+                );
+                Some(Action::None)
+            }
+            c if c.starts_with("StagingSetPlayerName ") => {
+                let name = c["StagingSetPlayerName ".len()..].trim().trim_matches('"').trim().to_string();
+                if !name.is_empty() {
+                    self.player_name = Some(name);
+                    self.refresh(ui);
+                }
+                Some(Action::None)
+            }
             c if c.starts_with("StagingSelectSAI") => {
                 let arg = c.split_once(' ').map(|(_, a)| a.trim().to_string()).unwrap_or_default();
                 self.select_sai(ui, &arg, widget);
@@ -1425,7 +1558,7 @@ impl Custom {
         let (map_id, random) = match &s.source {
             Source::Film(_) => return None,
             Source::Map(m) => (aa_parity::playback::map_id_of(&m.path)?, None),
-            Source::Random { rmc, size, terrain } => {
+            Source::Random { rmc, size, terrain, objects } => {
                 let params = RandomMapParams {
                     rmc: rmc.clone(),
                     width: size.0,
@@ -1433,7 +1566,7 @@ impl Custom {
                     sides: players.len() as u32,
                     teams: players.iter().map(|p| p.team).collect(),
                     terrain_weights: terrain.clone(),
-                    object_counts: Default::default(),
+                    object_counts: objects.clone(),
                     heroes: 0,
                     seed: game_seed,
                     additional_actors: Vec::new(),

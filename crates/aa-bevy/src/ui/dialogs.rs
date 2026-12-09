@@ -332,7 +332,14 @@ pub enum Outcome {
     /// Scenario Map chosen.
     Map { map: MapInfo, rules: Vec<RuleValue> },
     /// Random Map settings chosen.
-    Random { rmc: String, size: (f32, f32), terrain: Vec<f32>, rules: Vec<RuleValue>, prefs: std::collections::HashMap<String, RmcPrefs> },
+    Random {
+        rmc: String,
+        size: (f32, f32),
+        terrain: Vec<f32>,
+        objects: std::collections::BTreeMap<String, f32>,
+        rules: Vec<RuleValue>,
+        prefs: std::collections::HashMap<String, RmcPrefs>,
+    },
     /// A film chosen (mode 5 of the file dialog).
     Film { row: FilmRow },
 }
@@ -765,6 +772,8 @@ pub struct RandomDialog {
     rules: Vec<RuleValue>,
     /// Shown terrain sliders: index into the RMC's terrains, item tag.
     sliders: Vec<(usize, u64)>,
+    /// Shown object sliders: index into the RMC's objects, item tag.
+    obj_sliders: Vec<(usize, u64)>,
     /// The profile's RMC preferences (0x41F140): size and slider values
     /// per RMC, saved by Commit.
     prefs: std::collections::HashMap<String, RmcPrefs>,
@@ -774,6 +783,7 @@ pub struct RandomDialog {
 pub struct RmcPrefs {
     pub size: (f32, f32),
     pub terrain: Vec<f32>,
+    pub objects: std::collections::BTreeMap<String, f32>,
 }
 
 const RD: &str = "Root/RandomMapDialog";
@@ -834,6 +844,7 @@ impl RandomDialog {
             rules_panel: RulesPanel { path: format!("{RD}/WorldRulesPanel"), node: format!("{RMC_DIALOG}/WorldRulesPanel"), shown: Vec::new(), columns: false },
             rules,
             sliders: Vec::new(),
+            obj_sliders: Vec::new(),
             prefs,
         };
         let entries = ui.listbox_entries(&lb);
@@ -907,6 +918,36 @@ impl RandomDialog {
             ui.with_widget(&format!("{}/RangeSlider", rel(&p)), |w| w.set_enabled(!locked));
         }
         ui.viewport_refresh(&vp);
+        // object sliders (ActorGroup / DoodadGroup entries with show_ui)
+        let ovp = format!("{RD}/ObjectsSlidersPanel/ObjectsSliders");
+        let _ = ui.viewport_clear(&ovp);
+        self.obj_sliders.clear();
+        for (i, _) in rmc.objects.iter().enumerate().filter(|(_, o)| o.show_ui && !o.ids.is_empty()) {
+            let mut item = w(C::Panel, "Slider");
+            item.add_child(w(C::Label, "NameLabel"));
+            item.add_child(slider("RangeSlider"));
+            load_item(ui, &mut item, &format!("{RMC_DIALOG}/ObjectsSlidersPanel/ObjectsSliders/ItemPanel"));
+            let tag = 9000 + self.obj_sliders.len() as u64;
+            item.tag = tag;
+            ui.viewport_add(&ovp, item);
+            self.obj_sliders.push((i, tag));
+        }
+        ui.layout();
+        for (i, tag) in self.obj_sliders.clone() {
+            let o = &rmc.objects[i];
+            let Some(p) = ui.find_tag(tag) else { continue };
+            set_text(ui, &format!("{}/NameLabel", rel(&p)), &ui.strings.resolve(&o.name));
+            let sp = format!("{p}/RangeSlider");
+            ui.slider_set_range(&sp, o.range.0, o.range.1);
+            if let Some(s) = ui.widget_mut(&sp).and_then(|w| w.slider_mut()) {
+                s.step = if (o.range.1 - o.range.0).abs() <= 1.0 { 0.1 } else { 1.0 };
+            }
+            let v = pref.as_ref().and_then(|p| p.objects.get(&o.ids).copied()).unwrap_or(o.range.0 + 0.5 * (o.range.1 - o.range.0));
+            ui.slider_set_value(&sp, v, true);
+            let locked = o.locked;
+            ui.with_widget(&format!("{}/RangeSlider", rel(&p)), |w| w.set_enabled(!locked));
+        }
+        ui.viewport_refresh(&ovp);
         // world rules (mode 0): the RMC's hidden rules are locked
         let locked: Vec<String> = rmc.rules.iter().filter(|r| !r.2).map(|r| r.0.clone()).collect();
         for (ids, default, _) in &rmc.rules {
@@ -998,12 +1039,25 @@ impl RandomDialog {
                 }
             }
         }
+        let mut objects: std::collections::BTreeMap<String, f32> = std::collections::BTreeMap::new();
+        for o in &rmc.objects {
+            if o.show_ui && !o.ids.is_empty() {
+                objects.insert(o.ids.clone(), o.range.0 + 0.5 * (o.range.1 - o.range.0));
+            }
+        }
+        for (i, tag) in &self.obj_sliders {
+            if let Some(p) = ui.find_tag(*tag) {
+                if let Some(v) = ui.slider_value(&format!("{p}/RangeSlider")) {
+                    objects.insert(rmc.objects[*i].ids.clone(), v);
+                }
+            }
+        }
         let mut rules = self.rules.clone();
         self.rules_panel.read(ui, &mut rules);
         // the host stores the profile RMCPreferences (0x41F140)
-        self.prefs.insert(rmc.ids.clone(), RmcPrefs { size, terrain: terrain.clone() });
+        self.prefs.insert(rmc.ids.clone(), RmcPrefs { size, terrain: terrain.clone(), objects: objects.clone() });
         close(ui, "RandomMapDialog");
-        Outcome::Random { rmc: rmc.ids, size, terrain, rules, prefs: self.prefs.clone() }
+        Outcome::Random { rmc: rmc.ids, size, terrain, objects, rules, prefs: self.prefs.clone() }
     }
 }
 

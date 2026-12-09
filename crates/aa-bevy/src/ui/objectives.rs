@@ -622,7 +622,8 @@ pub fn update(
                     info!("flare {ids} of kingdom {kingdom} on {actor:?} at {at:?}: shown {} at {from:?} for {time:?} s", own || ally);
                 }
                 if own || ally {
-                    marks.transports.push(super::order_marks::TransportRun { kingdom: *kingdom, ids: ids.clone(), from, to: [from[0], from[1]], seconds: time.unwrap_or(0.0) });
+                    let offset = if actor.is_some() { data.actor_offset } else { [0.0; 3] };
+                    marks.transports.push(super::order_marks::TransportRun { kingdom: *kingdom, ids: ids.clone(), from, to: [from[0], from[1]], seconds: time.unwrap_or(0.0), follow: *actor, offset });
                 }
                 if own {
                     let flare = b.world.data.find(ids).map(|d| front.ui.strings.resolve(&b.world.data.def(d).name)).unwrap_or_else(|| ids.clone());
@@ -642,7 +643,7 @@ pub fn update(
             }
             // 543BA0: the transport on its way (the sim's Drop lands the cargo)
             aa_play::triggers::Notice::Transport { kingdom, ids, from, to, seconds } => {
-                marks.transports.push(super::order_marks::TransportRun { kingdom: *kingdom, ids: ids.clone(), from: *from, to: *to, seconds: *seconds });
+                marks.transports.push(super::order_marks::TransportRun { kingdom: *kingdom, ids: ids.clone(), from: *from, to: *to, seconds: *seconds, follow: None, offset: [0.0; 3] });
             }
             // 50D280: the VFX at its point
             aa_play::triggers::Notice::Vfx { ids, at, .. } => {

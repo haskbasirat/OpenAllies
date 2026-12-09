@@ -38,6 +38,7 @@ pub struct FogDraw {
     start: Vec<f32>,
     shown: Vec<u8>,
     fading: bool,
+    last_upload: f32,
     scratch: Vec<u8>,
     tile: f32,
     size: (u32, u32),
@@ -137,7 +138,7 @@ pub fn update(battle: Option<Res<Battle>>, mut fd: ResMut<FogDraw>, mut images: 
         }
         fd.scratch = scratch;
     }
-    if fd.fading {
+    if fd.fading && (changed || now - fd.last_upload >= 1.0 / 30.0) {
         let mut any = false;
         let fade = TERRAIN_FOG_FADE_TIME.max(1e-3);
         for t in 0..fd.target.len() {
@@ -160,6 +161,7 @@ pub fn update(battle: Option<Res<Battle>>, mut fd: ResMut<FogDraw>, mut images: 
         fd.fading = any;
     }
     if changed {
+        fd.last_upload = now;
         if let Some(mut img) = images.get_mut(&FOG_IMAGE) {
             if let Some(data) = img.data.as_mut() {
                 write_texels(&fd, data);

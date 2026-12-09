@@ -230,7 +230,8 @@ impl Builder<'_> {
         } else {
             parent.and_then(|p| self.out.arena.widgets[p].top_14)
         };
-        self.out.arena.widgets.push(PickWidget { parent_08: parent, flags_24: w.flags, vt_7c_true: false, top_14: top });
+        let is_tooltip = w.name == "ToolTipGame" || w.name == "ToolTipShared";
+        self.out.arena.widgets.push(PickWidget { parent_08: parent, flags_24: w.flags, vt_7c_true: is_tooltip, top_14: top });
         self.out.paths.push(path.clone());
         self.out.classes.push(w.class);
         let quad = match w.control.as_deref() {

@@ -50,6 +50,9 @@ pub struct Portraits {
     models: HashMap<String, Option<Arc<PortraitModel>>>,
     shown: Option<(String, UVec2)>,
     entities: Vec<Entity>,
+    camera: Option<Entity>,
+    render_frames: u8,
+    render_until: f64,
     image: Option<Handle<Image>>,
 }
 
@@ -148,6 +151,9 @@ impl Portraits {
         for e in self.entities.drain(..) {
             commands.entity(e).despawn();
         }
+        self.camera = None;
+        self.render_frames = 0;
+        self.render_until = 0.0;
         self.shown = None;
     }
 }
@@ -159,11 +165,13 @@ pub fn update(
     mut p: ResMut<Portraits>,
     mut draw: ResMut<UiDraw>,
     front: Res<super::front::Front>,
+    time: Res<Time>,
     banners: Res<super::banners::BannerArt>,
     std_materials: Res<Assets<StandardMaterial>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<OriginalMaterial>>,
     mut images: ResMut<Assets<Image>>,
+    mut cameras: Query<&mut Camera>,
 ) {
     // the banner preview: the selected organization's composed banner
     draw.banner = banners.selected.as_ref().and_then(|m| std_materials.get(m)).and_then(|m| m.base_color_texture.clone());
@@ -252,7 +260,22 @@ pub fn update(
             ))
             .id();
         p.entities.push(cam);
+        p.camera = Some(cam);
+        // Portraits are currently static bind-pose models; keep the camera active
+        // for at least 8 frames and 0.6s so async pipeline compilation and mesh/texture
+        // upload always finish even at 300+ FPS, then pause until selection changes.
+        p.render_frames = 8;
+        p.render_until = time.elapsed_secs_f64() + 0.6;
         p.shown = Some(key);
+    } else if let Some(cam_entity) = p.camera {
+        if p.render_frames > 0 {
+            p.render_frames -= 1;
+        } else if time.elapsed_secs_f64() >= p.render_until
+            && let Ok(mut cam) = cameras.get_mut(cam_entity)
+            && cam.is_active
+        {
+            cam.is_active = false;
+        }
     }
     draw.portrait = p.image.clone().filter(|_| !p.entities.is_empty());
 }

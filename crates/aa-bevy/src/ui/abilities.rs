@@ -160,15 +160,16 @@ fn experience_text(ui: &Ui, value: f32) -> String {
 /// `0x6081B0`: (name, text) of an ability item's tooltip.
 pub fn tip(ui: &Ui, v: &AbilityView) -> (String, String) {
     let resolve = |k: &str| if k.is_empty() { String::new() } else { super::hud::name(ui, k) };
+    let tab = super::hud::tooltip_tab_x(ui);
     let mut rows = Vec::new();
     // 0x63E050: Cost (the ability's experience cost)
     if v.cost > 0.0 {
-        rows.push(format!("{}<setx=100>{}", resolve("#ui_tooltip_item_title_cost"), experience_text(ui, v.cost)));
+        rows.push(format!("{}<setx={tab}>{}", resolve("#ui_tooltip_item_title_cost"), experience_text(ui, v.cost)));
     }
     // 0x63E290: Area, the volley area when it is not smaller
     let (category, value) = if v.area <= v.volley_area { ("AREA_VOLLEY", v.volley_area) } else { ("AREA", v.area) };
     if let Some(d) = description(ui, category, value) {
-        rows.push(format!("{}<setx=100>{}", resolve("#ui_tooltip_item_title_area"), d));
+        rows.push(format!("{}<setx={tab}>{}", resolve("#ui_tooltip_item_title_area"), d));
     }
     let mut text = rows.join("\n");
     // 0x638D90: the description

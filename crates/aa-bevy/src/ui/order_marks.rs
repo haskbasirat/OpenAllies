@@ -36,6 +36,10 @@ pub struct TransportRun {
     pub from: [f32; 3],
     pub to: [f32; 2],
     pub seconds: f32,
+    /// For scripted flares attached to a unit/regiment: keep following this unit.
+    pub follow: Option<Unit>,
+    /// Native offset added to the followed unit's position.
+    pub offset: [f32; 3],
 }
 
 /// Requests of this frame (drained by the effects system).
@@ -119,7 +123,67 @@ pub fn fill_waypoints(battle: Option<Res<Battle>>, issued: Res<Issued>, mut mark
     };
     let w = &b.world;
     let mut out = Vec::new();
+    let ground = |p: Vec2| Vec3::new(p.x, p.y, w.map.height_at(p));
     for u in &b.selection {
+        // Selected recruiting buildings (including deployed HQ buildings inside a
+        // selected HQ organization) show their waving rally flag (Markers/RecruitRallyPoint.nif).
+        let rally_building = match u {
+            Unit::Actor(a) => w
+                .actor(*a)
+                .filter(|x| x.alive && x.kingdom == Some(b.local) && !w.data.def(x.def).recruits.is_empty())
+                .map(|x| x.id),
+            Unit::Org(o) => w.orgs.get(*o as usize).filter(|g| g.alive && g.kingdom == b.local).and_then(|g| {
+                g.members.iter().copied().find(|m| {
+                    w.actor(*m).is_some_and(|a| {
+                        a.alive && !a.removed && w.data.def(a.def).class == Some(aa_play::DefClass::Building) && !w.data.def(a.def).recruits.is_empty()
+                    })
+                })
+            }),
+        };
+        if let Some(building) = rally_building {
+            if let Some(pt) = aa_play::player_orders::rally_point(w, building) {
+                out.push(WaypointMark { vfx_ids: "recruit_marker_rally_point".into(), at: ground(pt) });
+            }
+            continue;
+        }
+        // Check active combat/ability task first (Bombard / Repair / Construct)
+        let task = match u {
+            Unit::Org(o) => w
+                .orgs
+                .get(*o as usize)
+                .filter(|g| g.alive && g.kingdom == b.local)
+                .and_then(|_| aa_play::combat::org_state(w, *o))
+                .and_then(|c| c.task.clone()),
+            Unit::Actor(a) => w
+                .actor(*a)
+                .filter(|x| x.alive && x.kingdom == Some(b.local))
+                .and_then(|_| w.combat.actor(*a))
+                .and_then(|c| c.task.clone()),
+        };
+        if let Some(task) = task {
+            match task {
+                aa_play::combat::tasks::Task::Bombard(aa_play::AbilityTarget::Actor(target)) => {
+                    if let Some(t) = w.actor(target).filter(|t| t.alive && crate::ui::fog::drawn(&b, t.id)) {
+                        out.push(WaypointMark { vfx_ids: "waypoint_bombard_actor".into(), at: t.pos });
+                    }
+                    continue;
+                }
+                aa_play::combat::tasks::Task::Bombard(aa_play::AbilityTarget::Point(pt)) => {
+                    out.push(WaypointMark { vfx_ids: "waypoint_bombard_location".into(), at: ground(pt) });
+                    continue;
+                }
+                aa_play::combat::tasks::Task::Repair(target) => {
+                    if let Some(t) = w.actor(target).filter(|t| t.alive && crate::ui::fog::drawn(&b, t.id)) {
+                        out.push(WaypointMark { vfx_ids: "waypoint_build_actor".into(), at: t.pos });
+                    }
+                    continue;
+                }
+                aa_play::combat::tasks::Task::Construct { at, .. } => {
+                    out.push(WaypointMark { vfx_ids: "waypoint_build_location".into(), at: ground(at) });
+                    continue;
+                }
+            }
+        }
         let order = match u {
             Unit::Org(o) => match w.orgs.get(*o as usize) {
                 Some(g) if g.alive && g.kingdom == b.local => g.order.clone(),
@@ -130,17 +194,18 @@ pub fn fill_waypoints(battle: Option<Res<Battle>>, issued: Res<Issued>, mut mark
                 _ => continue,
             },
         };
-        let ground = |p: Vec2| Vec3::new(p.x, p.y, w.map.height_at(p));
         match order {
             Order::Idle => {}
             Order::Move { to, attack_move } => {
                 // the command the UI gave; kill (attack-move) / move otherwise
-                let vfx = issued.of(*u, to).unwrap_or(if attack_move { "waypoint_attack_actor" } else { "waypoint_move_actor" });
+                let vfx = issued.of(*u, to).unwrap_or(if attack_move { "waypoint_attack_location" } else { "waypoint_move_location" });
                 out.push(WaypointMark { vfx_ids: vfx.into(), at: ground(to) });
             }
             Order::Attack { target } => {
                 if let Some(t) = w.actor(target).filter(|t| t.alive && crate::ui::fog::drawn(&b, t.id)) {
                     out.push(WaypointMark { vfx_ids: "waypoint_attack_actor".into(), at: t.pos });
+                } else if let Some(org) = w.actor(target).and_then(|t| t.org).and_then(|o| w.orgs.get(o as usize)).filter(|o| o.alive && aa_play::fog::org_visible(w, o.id, Some(b.local))) {
+                    out.push(WaypointMark { vfx_ids: "waypoint_attack_actor".into(), at: ground(org.anchor) });
                 }
             }
             Order::Deploy { at, .. } => out.push(WaypointMark { vfx_ids: "waypoint_unpack".into(), at: ground(at) }),

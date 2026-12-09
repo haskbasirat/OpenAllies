@@ -23,13 +23,16 @@ struct Metadata {
     transition_sets: BTreeMap<String, String>,
     texels_per_meter: u32,
 }
+/// Terrain cells per spatial chunk (matching water.rs `BATCH_CELLS = 32`).
+const CHUNK_CELLS: u16 = 32;
+
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct BatchKey {
-    priority: i32,
-    overlay: bool,
+    slot: u8,
+    chunk_x: u16,
+    chunk_y: u16,
     palette: u32,
     mask: u8,
-    transform: u32,
     transition_set: usize,
 }
 
@@ -37,8 +40,9 @@ pub struct Mask {
     pub texture: String,
     pub rows: [[f32; 4]; 2],
 }
-/// One terrain layer batch, drawn in list order (later layers on top).
+/// One terrain layer batch, drawn in slot order (later slots on top).
 pub struct Draw {
+    pub slot: u8,
     pub texture: Option<String>,
     pub color: [f32; 4],
     pub mask: Option<Mask>,
@@ -110,6 +114,9 @@ pub fn build(map: &TerrainMap, terrain: &PreparedTerrain) -> Result<Vec<Draw>> {
         } else {
             aa_assets::terrain_transition_set_index([x, y], map.width as i32, prefixes.len())?
         };
+        let chunk_x = (x as u16) / CHUNK_CELLS;
+        let chunk_y = (y as u16) / CHUNK_CELLS;
+        let mut overlay_slot = 0u8;
         for layer in layers {
             let palette = &map.palette[&layer.palette_index];
             let variation = metadata.variants.get(&palette.id);
@@ -117,24 +124,30 @@ pub fn build(map: &TerrainMap, terrain: &PreparedTerrain) -> Result<Vec<Draw>> {
             let dims = variation
                 .map(|v| [v.width, v.height])
                 .unwrap_or([palette.width.unwrap_or(8.0), palette.height.unwrap_or(8.0)]);
-            let mask = layer
+            let mask_rows = layer
                 .transition
                 .as_ref()
-                .map(|m| -> Result<Mask> {
+                .map(|m| -> Result<(String, [[f32; 4]; 2])> {
                     let original = format!("{}{}", prefixes[set_index], m.filename_suffix());
                     let stem = original.strip_suffix(".tga").context("transition suffix")?;
-                    Ok(Mask {
-                        texture: format!("/assets/converted/textures/{stem}.png"),
-                        rows: m.compositor_rows((metadata.texels_per_meter as f32 * map.cell_size) as u32)?,
-                    })
+                    Ok((
+                        format!("/assets/converted/textures/{stem}.png"),
+                        m.compositor_rows((metadata.texels_per_meter as f32 * map.cell_size) as u32)?,
+                    ))
                 })
                 .transpose()?;
+            let slot = if mask_rows.is_some() {
+                overlay_slot = overlay_slot.saturating_add(1);
+                overlay_slot
+            } else {
+                0
+            };
             let key = BatchKey {
-                priority: layer.priority,
-                overlay: mask.is_some(),
+                slot,
+                chunk_x,
+                chunk_y,
                 palette: layer.palette_index,
                 mask: layer.transition.as_ref().map_or(0, |m| m.base_mask),
-                transform: layer.transition.as_ref().map_or(0, |m| m.transform),
                 transition_set: set_index,
             };
             let color = if texture.is_some() {
@@ -143,7 +156,13 @@ pub fn build(map: &TerrainMap, terrain: &PreparedTerrain) -> Result<Vec<Draw>> {
                 let c = palette.color;
                 [c[0], c[1], c[2], 1.0]
             };
+            // Pre-transform mask UVs on CPU so all 8 mask rotations/flips share one batch & material.
+            let mask = mask_rows.as_ref().map(|(tex, _)| Mask {
+                texture: tex.clone(),
+                rows: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]],
+            });
             let draw = batches.entry(key).or_insert_with(|| Draw {
+                slot,
                 texture: texture.clone(),
                 color,
                 mask,
@@ -158,7 +177,16 @@ pub fn build(map: &TerrainMap, terrain: &PreparedTerrain) -> Result<Vec<Draw>> {
                 draw.positions.push(v.position);
                 draw.normals.push(v.normal);
                 draw.uvs.push([v.position[0] / dims[0], 1.0 + v.position[2] / dims[1]]);
-                draw.cell_uvs.push([(corner % 2) as f32, 1.0 - (corner / 2) as f32]);
+                let cu = (corner % 2) as f32;
+                let cv = 1.0 - (corner / 2) as f32;
+                let uv_b = match &mask_rows {
+                    Some((_, rows)) => [
+                        cu * rows[0][0] + cv * rows[0][1] + rows[0][2],
+                        cu * rows[1][0] + cv * rows[1][1] + rows[1][2],
+                    ],
+                    None => [cu, cv],
+                };
+                draw.cell_uvs.push(uv_b);
             }
             draw.indices.extend([first, first + 1, first + 2, first + 1, first + 3, first + 2]);
         }

@@ -1353,20 +1353,22 @@ pub struct ActorView {
     look: Look,
 }
 
-/// The actors' colours from VFXTintModifier (`effects::publish_tints`, `0x717E40`).
+/// The actors' colours from VFXTintModifier (`effects::publish_tints`, `0x717E40`):
+/// `(mul_rgb, lirp_rgba)` where `lirp_rgba.a > 0` blends the final colour toward `lirp_rgba.rgb`.
 #[derive(Resource, Default)]
-pub struct ActorTints(pub HashMap<ActorId, [f32; 3]>);
+pub struct ActorTints(pub HashMap<ActorId, ([f32; 3], [f32; 4])>);
 
 /// A part wearing a copy of its material with the actor's tint.
 #[derive(Component)]
 struct TintedPart {
     plain: Handle<OriginalMaterial>,
     tinted: Handle<OriginalMaterial>,
+    last: ([f32; 3], [f32; 4]),
 }
 
-/// The tint multiplies the material's colours (`0x717E40`): each part of a tinted
-/// actor gets its own copy for as long as the tint lasts.
-fn apply_tints(mut commands: Commands, tints: Res<ActorTints>, views: Query<&ActorView>, mut parts: Query<(&mut MeshMaterial3d<OriginalMaterial>, Option<&TintedPart>)>, mut materials: ResMut<Assets<OriginalMaterial>>, mut any: Local<bool>) {
+/// The tint multiplies the material's colours or blends via `lirp` (`0x717E40`):
+/// each part of a tinted actor gets its own copy for as long as the tint lasts.
+fn apply_tints(mut commands: Commands, tints: Res<ActorTints>, views: Query<&ActorView>, mut parts: Query<(&mut MeshMaterial3d<OriginalMaterial>, Option<&mut TintedPart>)>, mut materials: ResMut<Assets<OriginalMaterial>>, mut any: Local<bool>) {
     if tints.0.is_empty() && !*any {
         return;
     }
@@ -1376,23 +1378,29 @@ fn apply_tints(mut commands: Commands, tints: Res<ActorTints>, views: Query<&Act
         for &p in &view.parts {
             let Ok((mut mat, tinted)) = parts.get_mut(p) else { continue };
             match (tint, tinted) {
-                (Some(c), None) => {
+                (Some(&(mul, lirp)), None) => {
                     let Some(mut copy) = materials.get(&mat.0).cloned() else { continue };
                     let plain = mat.0.clone();
-                    let p3 = Vec4::new(c[0], c[1], c[2], 1.0);
+                    let p3 = Vec4::new(mul[0], mul[1], mul[2], 1.0);
                     copy.extension.params.ambient *= p3;
                     copy.extension.params.diffuse *= p3;
+                    copy.extension.params.lirp = Vec4::from_array(lirp);
                     let new = materials.add(copy);
                     mat.0 = new.clone();
-                    commands.entity(p).insert(TintedPart { plain, tinted: new });
+                    commands.entity(p).insert(TintedPart { plain, tinted: new, last: (mul, lirp) });
                 }
-                (Some(c), Some(t)) if mat.0 == t.tinted => {
+                (Some(&(mul, lirp)), Some(mut t)) if mat.0 == t.tinted => {
+                    if t.last == (mul, lirp) {
+                        continue;
+                    }
                     let Some(base) = materials.get(&t.plain).map(|m| (m.extension.params.ambient, m.extension.params.diffuse)) else { continue };
-                    let p3 = Vec4::new(c[0], c[1], c[2], 1.0);
+                    let p3 = Vec4::new(mul[0], mul[1], mul[2], 1.0);
                     if let Some(mut m) = materials.get_mut(&t.tinted) {
                         m.extension.params.ambient = base.0 * p3;
                         m.extension.params.diffuse = base.1 * p3;
+                        m.extension.params.lirp = Vec4::from_array(lirp);
                     }
+                    t.last = (mul, lirp);
                 }
                 (None, Some(t)) => {
                     if mat.0 == t.tinted {
@@ -1804,6 +1812,7 @@ pub fn sync_actors(
     mut materials: ResMut<Assets<OriginalMaterial>>,
     mut images: ResMut<Assets<Image>>,
     mut known: Local<HashMap<ActorId, Entity>>,
+    mut ignored: Local<std::collections::HashSet<ActorId>>,
     object_animations: Option<Res<crate::session::ObjectAnimations>>,
     time: Res<Time>,
     mut log_timer: Local<f32>,
@@ -1816,6 +1825,7 @@ pub fn sync_actors(
     let (Some(battle), Some(mut library)) = (battle, library) else { return };
     if battle.is_added() {
         known.clear();
+        ignored.clear();
     }
     let world = &battle.world;
     let object = |id: ActorId| object_animations.as_ref().and_then(|o| o.0.get(&id)).map(|(n, t)| (n.as_str(), *t));
@@ -1866,7 +1876,16 @@ pub fn sync_actors(
         let facing = view.prev.1 + turn * alpha;
         // The ground tilt, interpolated like position and facing.
         let origin = view.origin.0.lerp(view.origin.1, alpha);
-        let sink = if actor.activity == Activity::Dead { corpse_sink(world, actor, tables.as_deref(), alpha) } else { 0.0 };
+        let mut sink = if actor.activity == Activity::Dead { corpse_sink(world, actor, tables.as_deref(), alpha) } else { 0.0 };
+        // VFXConstructionRaiseModifier: buildings under construction physically rise
+        // out of the ground from 0% to 100% health as engineers construct them.
+        if actor.alive && view.look.building && world.books.actor(actor.id).is_some_and(|b| b.constructing) {
+            let max_hp = world.data.def(actor.def).health;
+            if max_hp > 0.0 {
+                let progress = (actor.health / max_hp).clamp(0.0, 1.0);
+                sink += (1.0 - progress) * 2.5;
+            }
+        }
         if log_characters && sink > 0.0 && world.tick % 5 == 0 && view.tick == world.tick {
             info!("corpse: actor {} {} sunk {sink:.2} m at {:.2}", actor.id, world.data.def(actor.def).id, world.time);
         }
@@ -1875,12 +1894,20 @@ pub fn sync_actors(
         let flat = Vec3::new(facing.cos(), facing.sin(), 0.0);
         let forward = (flat - up * flat.dot(up)).normalize_or(flat);
         let model = view::model_matrix(origin, forward, up);
-        *transform = view::render_transform(model);
-        let drawn_by_character = match view.look.character.as_mut() {
-            Some(ch) => animate_character(ch, actor, world, fired.get(&actor.id).copied(), log_characters, &mut view.look.hidden, view.rig.as_deref(), &view.look.model, &view.parts, &view.look.own_mesh, &mut library, &mut meshes, &mut parts_q),
-            None => false,
+        let next_tf = view::render_transform(model);
+        if *transform != next_tf {
+            *transform = next_tf;
+        }
+        let hidden = *visibility == Visibility::Hidden;
+        let drawn_by_character = if hidden {
+            false
+        } else {
+            match view.look.character.as_mut() {
+                Some(ch) => animate_character(ch, actor, world, fired.get(&actor.id).copied(), log_characters, &mut view.look.hidden, view.rig.as_deref(), &view.look.model, &view.parts, &view.look.own_mesh, &mut library, &mut meshes, &mut parts_q),
+                None => false,
+            }
         };
-        if !drawn_by_character && let Some(rig) = &view.rig {
+        if !hidden && !drawn_by_character && let Some(rig) = &view.rig {
             if let Some((clip, t, mode)) = rig.clip_for(actor.id, actor.activity, actor.activity_since, world.time, death_clip(world, actor), object(actor.id)) {
                 if let Some(frame) = rig.frame(clip, t, mode, &mut meshes) {
                     for (i, (part, mesh)) in view.parts.iter().zip(frame.iter()).enumerate() {
@@ -2137,7 +2164,7 @@ pub fn sync_actors(
     }
     // Spawn views for new actors.
     let spawn_started = std::time::Instant::now();
-    let new: Vec<ActorId> = world.actors.iter().filter(|a| !a.removed && !known.contains_key(&a.id)).map(|a| a.id).collect();
+    let new: Vec<ActorId> = world.actors.iter().filter(|a| !a.removed && !known.contains_key(&a.id) && !ignored.contains(&a.id)).map(|a| a.id).collect();
     let new_count = new.len();
     for (n, actor) in new.iter().map(|&id| &world.actors[id as usize]).enumerate() {
         // Loading a model is slow the first time: past a frame budget the
@@ -2148,9 +2175,13 @@ pub fn sync_actors(
         }
         let def = world.data.def(actor.def);
         if def.invisible {
+            ignored.insert(actor.id);
             continue;
         }
-        let Some(model) = def.model.clone() else { continue };
+        let Some(model) = def.model.clone() else {
+            ignored.insert(actor.id);
+            continue;
+        };
         let team = team_of(world, actor);
         let (origin, up) = placement(world, actor);
         let flat = Vec3::new(actor.facing.cos(), actor.facing.sin(), 0.0);

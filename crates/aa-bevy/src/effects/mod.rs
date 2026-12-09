@@ -204,6 +204,9 @@ struct ActorTint {
     /// The CREATE_VFX that made it (see `Effects::src_of`).
     src: usize,
     color: [f32; 3],
+    lirp: bool,
+    priority: i32,
+    enchant: Option<String>,
     enhance: f32,
     fade: f32,
     max: f32,
@@ -259,13 +262,15 @@ fn under_construction(world: &aa_play::World, a: aa_play::ActorId) -> bool {
 
 /// An actor state (0x477FC0's names) as the world holds it; `false` for what it does
 /// not hold yet.
-fn actor_state(world: &aa_play::World, a: &aa_play::Actor, state: &str) -> bool {
+fn actor_state(world: &aa_play::World, a: &aa_play::Actor, state: &str, active_build: bool) -> bool {
     use aa_play::Activity;
     match state {
         "structure_packing" => a.activity == Activity::Packing,
         "structure_unpacking" => a.activity == Activity::Unpacking,
         // 0x4D1490: Actor +100 bit 21, under construction, until it is whole
-        "construction" | "active_construction" => world.books.actor(a.id).is_some_and(|b| b.constructing),
+        "construction" => world.books.actor(a.id).is_some_and(|b| b.constructing),
+        // Only run construction dust while an engineer is actively constructing/healing.
+        "active_construction" => world.books.actor(a.id).is_some_and(|b| b.constructing) && active_build,
         "under_siege" => aa_play::supply::under_siege(world, a.id),
         "out_of_supply" => world.books.actor(a.id).is_some_and(|b| b.out_of_supply),
         // state 24: the WhenLeave parachute_close of a paratrooper
@@ -274,10 +279,35 @@ fn actor_state(world: &aa_play::World, a: &aa_play::Actor, state: &str) -> bool 
     }
 }
 
-/// The map's doodads of the water's edge (`crate::water::ShoreDoodads`), each playing its
-/// model on the one clock.
-fn take_shore(shore: Option<Res<crate::water::ShoreDoodads>>, state: Option<ResMut<FxState>>) {
-    let (Some(shore), Some(mut state)) = (shore, state) else { return };
+/// Sync battle biome ground maps, sun tint, and shore doodads into `FxState`.
+fn take_shore(
+    shore: Option<Res<crate::water::ShoreDoodads>>,
+    active_ground: Option<Res<crate::scene::ActiveGroundMaps>>,
+    sun: Option<Res<crate::look::SceneSun>>,
+    state: Option<ResMut<FxState>>,
+) {
+    let Some(mut state) = state else { return };
+    if state.cloud_maps.cloud.is_none()
+        && let Some(ag) = active_ground.as_deref()
+        && ag.0.cloud.is_some()
+    {
+        state.cloud_maps = crate::look::GroundMaps {
+            cloud: ag.0.cloud.clone(),
+            cloud_per_metre: ag.0.cloud_per_metre,
+            cloud_motion: ag.0.cloud_motion,
+            ..Default::default()
+        };
+    }
+    if let Some(s) = sun.as_deref() {
+        let a = s.ambient;
+        let d = s.diffuse;
+        state.sun_tint = [
+            (a[0] + d[0] * 0.8).clamp(0.25, 1.0),
+            (a[1] + d[1] * 0.8).clamp(0.25, 1.0),
+            (a[2] + d[2] * 0.8).clamp(0.25, 1.0),
+        ];
+    }
+    let Some(shore) = shore else { return };
     if state.shore_of == Some(shore.battle) {
         return;
     }
@@ -313,8 +343,13 @@ fn take_ghost_arrow(ghost: Option<Res<crate::ui::placement::Ghost>>, state: Opti
 
 /// The UI's waypoint markers of this frame (ui::order_marks::Waypoints, which
 /// it refills every frame; not drained).
-fn take_waypoints(marks: Option<Res<crate::ui::order_marks::Waypoints>>, state: Option<ResMut<FxState>>) {
+fn take_waypoints(marks: Option<Res<crate::ui::order_marks::Waypoints>>, battle: Option<Res<Battle>>, state: Option<ResMut<FxState>>) {
     let Some(mut state) = state else { return };
+    state.waypoint_team = battle
+        .as_ref()
+        .and_then(|b| b.world.kingdoms.get(b.local as usize))
+        .filter(|k| !k.independent)
+        .map_or(crate::scene::NEUTRAL_TEAM, |k| k.color);
     state.waypoint_marks = marks.map(|m| m.marks.iter().map(|w| (w.vfx_ids.to_ascii_lowercase(), to_render(w.at))).collect()).unwrap_or_default();
 }
 
@@ -470,7 +505,7 @@ fn nif_table(reconstruction: &Path, cache: &Path, texture_dir: &Path, tables: &F
     models.extend(crate::water::SHORE_MODELS.iter().map(|m| (*m).to_owned()));
     models.sort();
     models.dedup();
-    let key = format!("aa-bevy-nif-effects-3:{}:{}", aa_rules::sources::BASELINE_LEDGER_SHA256, models.len());
+    let key = format!("aa-bevy-nif-effects-4:{}:{}", aa_rules::sources::BASELINE_LEDGER_SHA256, models.len());
     let path = cache.join("nif_effects.json");
     if let Ok(bytes) = std::fs::read(&path)
         && let Ok(t) = serde_json::from_slice::<NifTable>(&bytes)
@@ -550,6 +585,8 @@ enum ListKind {
     Cursor,
     /// The placement's facing_arrow_vfx (while the facing is dragged).
     Arrow,
+    /// EnchantmentProperty WhenAdded VFX (stopped when the enchantment expires).
+    Enchant,
 }
 
 struct LiveFx {
@@ -559,6 +596,8 @@ struct LiveFx {
     owner: Option<ActorId>,
     list: ListKind,
     ids: String,
+    enchant: Option<String>,
+    nightonly: bool,
     permanent: bool,
     critical: bool,
     chain: Vec<Fxc>,
@@ -570,6 +609,19 @@ struct LiveFx {
     /// `Effects::src_of`) and when, for the newest-first view list.
     src: usize,
     born: u64,
+}
+
+/// Active `VFXEXTRUSION` ribbon (fighter/bomber contrails, grenade streaks).
+struct LiveExtrusion {
+    owner: Option<ActorId>,
+    ids: String,
+    def: data::ExtrusionDef,
+    started: f32,
+    stopping: bool,
+    nightonly: bool,
+    list: ListKind,
+    enchant: Option<String>,
+    samples: std::collections::VecDeque<(f32, Vec<Vec3>)>,
 }
 
 struct Tracer {
@@ -600,6 +652,7 @@ struct Decal {
     owner: Option<ActorId>,
     permanent: bool,
     list: ListKind,
+    enchant: Option<String>,
 }
 
 /// Lit decals of one texture: one mesh drawn with the scene's terrain look.
@@ -741,6 +794,9 @@ struct ModelFx {
     /// Seconds left; None = until the owner is removed.
     life: Option<f32>,
     list: ListKind,
+    enchant: Option<String>,
+    nightonly: bool,
+    visible: bool,
     /// Animated models (flags, debris): the frames, part entities, start
     /// time and the frame shown.
     anim: Option<AnimInstance>,
@@ -791,6 +847,8 @@ struct Plane {
     shots: usize,
     /// Its sound object (crate::audio::effect_object).
     object: u64,
+    /// Scripted flare following a moving actor/organization, with native offset.
+    follow: Option<(aa_play::Unit, [f32; 3])>,
 }
 
 enum Slot {
@@ -799,9 +857,9 @@ enum Slot {
 }
 
 /// What a model waits to become once loaded.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum PendingUse {
-    Model { owner: Option<ActorId>, life: Option<f32>, list: ListKind },
+    Model { owner: Option<ActorId>, life: Option<f32>, list: ListKind, nightonly: bool, enchant: Option<String>, auto_end_nonloop: bool },
     Wreck(ActorId),
 }
 
@@ -826,6 +884,7 @@ pub struct FxState {
     rng: Rng,
     seed: u32,
     effects: Vec<LiveFx>,
+    extrusions: Vec<LiveExtrusion>,
     tracers: Vec<Tracer>,
     decals: Vec<Decal>,
     delayed: Vec<Delayed>,
@@ -875,6 +934,20 @@ pub struct FxState {
     /// The StopVFX that 0x42B8E0 puts at the head of each def's WhenLeave, in
     /// the order they run (see `state_stops`).
     def_stops: Vec<Option<Arc<Vec<Fxc>>>>,
+    /// Auto-generated StopVFX pairs for `WhenHealth` (so repairing extinguishes fires/smoke).
+    def_health_stops: Vec<Option<Arc<Vec<Fxc>>>>,
+    /// Active enchantment `(actor, property_id)` pairs tracked for `WhenAdded` / removal VFX.
+    active_enchants: HashSet<(ActorId, String)>,
+    /// Property id currently running `WhenAdded` FXCs (tagged onto spawned tints/effects/decals).
+    running_enchant: Option<String>,
+    /// Last battle time each actor received `Event::Healed` (gates `active_construction` dust).
+    last_healed: HashMap<ActorId, f32>,
+    /// Shared biome cloud shadow maps for lit building ground decals.
+    cloud_maps: crate::look::GroundMaps,
+    /// Sun brightness multiplier for non-additive smoke/dust/shore-wave quads.
+    sun_tint: [f32; 3],
+    /// Whether `quads_mesh` was already written empty on the previous frame.
+    quads_empty: bool,
     /// The CREATE_VFX each StopVFX of a WhenEnter / WhenLeave pair acts on
     /// (StopVFX +0x3C) and that command's AT index, by the StopVFX's identity.
     stop_target: HashMap<usize, (usize, u8)>,
@@ -901,6 +974,7 @@ pub struct FxState {
     /// The UI's waypoint markers this frame (VFX IDS, render point) and the
     /// VFX shown per slot.
     waypoint_marks: Vec<(String, Vec3)>,
+    waypoint_team: [u8; 3],
     waypoint_slots: Vec<WaypointSlot>,
     /// The placement facing arrow (native point, facing) wanted and shown.
     arrow_request: Option<(Vec3, f32)>,
@@ -997,6 +1071,7 @@ fn poll_loading(
         rng: Rng::new(0x5EED),
         seed: 1,
         effects: Vec::new(),
+        extrusions: Vec::new(),
         tracers: Vec::new(),
         decals: Vec::new(),
         delayed: Vec::new(),
@@ -1034,6 +1109,13 @@ fn poll_loading(
         def_bones: Vec::new(),
         def_fx: Vec::new(),
         def_stops: Vec::new(),
+        def_health_stops: Vec::new(),
+        active_enchants: HashSet::new(),
+        running_enchant: None,
+        last_healed: HashMap::new(),
+        cloud_maps: crate::look::GroundMaps::default(),
+        sun_tint: [1.0; 3],
+        quads_empty: true,
         stop_target: HashMap::new(),
         copy_of: None,
         born: 0,
@@ -1048,6 +1130,7 @@ fn poll_loading(
         point_requests: Vec::new(),
         transport_requests: Vec::new(),
         waypoint_marks: Vec::new(),
+        waypoint_team: crate::scene::NEUTRAL_TEAM,
         waypoint_slots: Vec::new(),
         arrow_request: None,
         arrow_shown: None,
@@ -1199,17 +1282,29 @@ impl FxState {
             for (s, (_, create, at)) in stops.iter().zip(&made) {
                 self.stop_target.insert(s as *const Fxc as usize, (*create, *at));
             }
+            // Also generate ABSOLUTE_ABOVE StopVFX for WhenHealth so repairing a
+            // building or vehicle extinguishes damage fires/smoke automatically.
+            let mut hmade = Vec::new();
+            state_stops(&fx.health, &self.tables.vfx, &mut hmade);
+            let hstops = Arc::new(hmade.iter().map(|(s, _, _)| s.clone()).collect::<Vec<_>>());
+            for (s, (_, create, at)) in hstops.iter().zip(&hmade) {
+                self.stop_target.insert(s as *const Fxc as usize, (*create, *at));
+            }
             // The data's own StopVFX (0x42C900): the first CREATE_VFX of its
             // VFX loaded before it with the same map (0x464F68: WhenEnter,
             // then WhenLeave).
             let mut first = HashMap::new();
-            for list in [&fx.enter, &fx.leave] {
+            for list in [&fx.enter, &fx.leave, &fx.health] {
                 stop_targets(list, &mut first, &mut self.stop_target);
             }
             if self.def_stops.len() <= i {
                 self.def_stops.resize(i + 1, None);
             }
+            if self.def_health_stops.len() <= i {
+                self.def_health_stops.resize(i + 1, None);
+            }
             self.def_stops[i] = Some(stops);
+            self.def_health_stops[i] = Some(hstops);
             self.def_fx[i] = Some(fx);
         }
         self.def_fx[i].clone()
@@ -1414,6 +1509,9 @@ impl FxState {
                         };
                         let tints = self.tints.len();
                         self.tints.retain(|t| !(t.actor == thing && t.src == create));
+                        for ex in self.extrusions.iter_mut().filter(|ex| ex.owner == Some(thing) && ex.ids == fxc.ids) {
+                            ex.stopping = true;
+                        }
                         if std::env::var_os("AA_BEVY_FX_STATS").is_some() {
                             info!("fx: stop {} ({}) on actor {thing} at tick {}: instance {stopped}, tint {}", fxc.ids, fxc.state, frame.world.tick, tints != self.tints.len());
                         }
@@ -1427,6 +1525,9 @@ impl FxState {
                         e.permanent = false;
                     }
                     self.tints.retain(|t| !(Some(t.actor) == ctx.actor && t.ids == fxc.ids));
+                    for ex in self.extrusions.iter_mut().filter(|ex| ex.owner == ctx.actor && ex.ids == fxc.ids) {
+                        ex.stopping = true;
+                    }
                 }
             },
             "STOP_SFX" => {
@@ -1451,18 +1552,26 @@ impl FxState {
         }
     }
 
-    /// The tints of this frame (`0x449920`, its time the real clock with
-    /// `force_real_time`, flag 26): up over `enhance_duration`, down over
-    /// `fade_duration`, again while `repeating`; the colour is lerp(white, colour, pct)
-    /// (`0x717E40`). Of several on one actor the later one shows.
-    fn tint_colours(&mut self, now: f32) -> HashMap<ActorId, [f32; 3]> {
-        let mut out = HashMap::new();
+    /// The tints of this frame (`0x449920`): `(mul_rgb, lirp_rgba)`. Higher
+    /// priority tints win; ties prefer the latest pushed.
+    fn tint_colours(&mut self, now: f32) -> HashMap<ActorId, ([f32; 3], [f32; 4])> {
+        let mut best: HashMap<ActorId, (i32, ([f32; 3], [f32; 4]))> = HashMap::new();
         for t in &mut self.tints {
             let pct = t.step(now);
             let c = t.color;
-            out.insert(t.actor, [1.0 + (c[0] - 1.0) * pct, 1.0 + (c[1] - 1.0) * pct, 1.0 + (c[2] - 1.0) * pct]);
+            let val = if t.lirp {
+                ([1.0; 3], [c[0], c[1], c[2], pct])
+            } else {
+                ([1.0 + (c[0] - 1.0) * pct, 1.0 + (c[1] - 1.0) * pct, 1.0 + (c[2] - 1.0) * pct], [0.0; 4])
+            };
+            match best.get(&t.actor) {
+                Some(&(prio, _)) if prio > t.priority => {}
+                _ => {
+                    best.insert(t.actor, (t.priority, val));
+                }
+            }
         }
-        out
+        best.into_iter().map(|(a, (_, v))| (a, v)).collect()
     }
 
     fn create_vfx(&mut self, fxc: &Fxc, ctx: Ctx, frame: &Frame, spawn: &mut Spawn, list: ListKind) {
@@ -1470,9 +1579,12 @@ impl FxState {
             && let Some((enhance, fade, max, repeating)) = def.tint
         {
             let color = def.color;
-            self.tints.retain(|t| !(t.actor == actor && t.ids == fxc.ids));
+            let lirp = def.lirp;
+            let priority = def.priority;
+            let enchant = self.running_enchant.clone();
+            self.tints.retain(|t| !(t.actor == actor && t.ids == fxc.ids && t.enchant == enchant));
             let src = self.src_of(fxc);
-            self.tints.push(ActorTint { actor, ids: fxc.ids.clone(), src, color, enhance, fade, max, repeating, enhance_from: Some(self.time), fade_from: None });
+            self.tints.push(ActorTint { actor, ids: fxc.ids.clone(), src, color, lirp, priority, enchant, enhance, fade, max, repeating, enhance_from: Some(self.time), fade_from: None });
             return;
         }
         let Some(def) = self.tables.vfx.get(&fxc.ids).cloned() else {
@@ -1481,8 +1593,10 @@ impl FxState {
             }
             return;
         };
-        // 4446F0: hidden while it is not night (4EE070); here looked at when it is made.
-        if def.nightonly && !crate::look::is_night() {
+        // Non-permanent nightonly effects can still skip during daytime; permanent ones
+        // spawn and toggle dynamically with `crate::look::is_night()` so day<->night
+        // campaign triggers turn building lights on/off live.
+        if def.nightonly && !def.permanent && !crate::look::is_night() {
             return;
         }
         let Some((mut placement, attach, position_only)) = self.resolve(fxc, &ctx, frame) else { return };
@@ -1561,10 +1675,24 @@ impl FxState {
                     owner,
                     permanent: def.permanent,
                     list,
+                    enchant: self.running_enchant.clone(),
                 });
             }
-            // VFXLIGHT, VFXEXTRUSION (grenade streaks, contrails), VFXTEXT,
-            // VFXOBJECTNAME, modifiers: not drawn yet (see the report).
+            "VFXEXTRUSION" => {
+                if let Some(ext) = def.extrusion.clone() {
+                    self.extrusions.push(LiveExtrusion {
+                        owner,
+                        ids: fxc.ids.clone(),
+                        def: ext,
+                        started: self.time,
+                        stopping: false,
+                        nightonly: def.nightonly,
+                        list,
+                        enchant: self.running_enchant.clone(),
+                        samples: std::collections::VecDeque::new(),
+                    });
+                }
+            }
             _ => {}
         }
     }
@@ -1639,6 +1767,8 @@ impl FxState {
                 owner,
                 list,
                 ids: fxc.ids.clone(),
+                enchant: self.running_enchant.clone(),
+                nightonly: def.nightonly,
                 permanent: def.permanent && duration <= 0.0,
                 critical: def.critical,
                 chain: fxc.chain.clone(),
@@ -1651,15 +1781,21 @@ impl FxState {
                 return;
             }
         }
-        // Model effects (waving flags, flying death debris): the original
-        // model played from its own keyframe and skin animation (anim.rs);
-        // debris also emits its smoke above.
+        // Model effects (waving flags, flying death debris, parachutes, construction):
+        // the original model played from its own keyframe and skin animation (anim.rs).
         if animated_model(&key) {
             let team = owner.and_then(|o| frame.world.actors.get(o as usize)).map_or(crate::scene::NEUTRAL_TEAM, |a| team_of(frame.world, a));
-            let life = if def.permanent { None } else { Some(duration) };
-            if let Some((entity, anim)) = self.spawn_model(&def.model, team, Transform::from_matrix(place), spawn, Some(PendingUse::Model { owner, life, list }), true) {
+            let auto_end_nonloop = key.contains("deconstruction") || key.starts_with("parachute/");
+            let life = if def.permanent && !auto_end_nonloop { None } else { Some(duration) };
+            let enchant = self.running_enchant.clone();
+            if let Some((entity, anim)) = self.spawn_model(&def.model, team, Transform::from_matrix(place), spawn, Some(PendingUse::Model { owner, life, list, nightonly: def.nightonly, enchant: enchant.clone(), auto_end_nonloop }), true) {
                 let length = anim.as_ref().map_or(0.0, |a| a.assets.duration);
-                self.models.push(ModelFx { entity, owner, life: model_life(life, length), list, anim });
+                let eff_life = if auto_end_nonloop && anim.as_ref().is_some_and(|a| !a.assets.looping && a.assets.duration > 0.0) {
+                    Some(length)
+                } else {
+                    model_life(life, length)
+                };
+                self.models.push(ModelFx { entity, owner, life: eff_life, list, enchant, nightonly: def.nightonly, visible: true, anim });
             }
         } else if !self.nif.effects.contains_key(&key) && self.warned.insert(key.clone()) {
             warn!("effects: VFX {} model {} is not in the effect NIF table", fxc.ids, def.model);
@@ -1779,13 +1915,15 @@ impl FxState {
             if self.waypoint_slots.len() <= i {
                 self.waypoint_slots.push(WaypointSlot::default());
             }
-            if self.waypoint_slots[i].ids != *ids {
+            let team_changed = self.waypoint_slots[i].key.as_ref().is_some_and(|(_, team)| *team != self.waypoint_team);
+            if self.waypoint_slots[i].ids != *ids || team_changed {
                 let old = self.waypoint_slots[i].entity.take();
                 self.drop_waypoint(old, spawn);
+                let team = self.waypoint_team;
                 let model = self.tables.vfx.get(ids).filter(|d| d.category == "VFXMODEL").map(|d| d.model.clone());
-                let key = model.as_ref().map(|m| (model_key(m, true), crate::scene::NEUTRAL_TEAM));
+                let key = model.as_ref().map(|m| (model_key(m, true), team));
                 if let Some(m) = &model {
-                    self.request_model(m, crate::scene::NEUTRAL_TEAM, true);
+                    self.request_model(m, team, true);
                 }
                 self.waypoint_slots[i] = WaypointSlot { ids: ids.clone(), entity: None, key };
             }
@@ -1802,7 +1940,7 @@ impl FxState {
                     if let Some(Some(parts)) = self.model_parts(&key, spawn) {
                         let (entity, children) = Self::instantiate(&parts, Transform::from_translation(*at), spawn);
                         let anim = self.anim_of(&parts, children);
-                        self.models.push(ModelFx { entity, owner: None, life: None, list: ListKind::Other, anim });
+                        self.models.push(ModelFx { entity, owner: None, life: None, list: ListKind::Other, enchant: None, nightonly: false, visible: true, anim });
                         self.waypoint_slots[i].entity = Some(entity);
                     }
                 }
@@ -1862,19 +2000,24 @@ impl FxState {
                 None => self.pending_spawns.push(p),
                 Some(None) => {}
                 Some(Some(parts)) => match p.use_ {
-                    PendingUse::Model { owner, life, list } => {
+                    PendingUse::Model { owner, life, list, nightonly, enchant, auto_end_nonloop } => {
                         if owner.is_some_and(|o| frame.world.actor(o).is_none()) {
                             continue;
                         }
                         // A temporary model keeps its own clock: one that
                         // loaded late starts part way through (or not at all).
-                        let left = model_life(life, parts.duration).map(|l| l - (self.time - p.since));
+                        let base_life = if auto_end_nonloop && !parts.looping && parts.duration > 0.0 {
+                            Some(parts.duration)
+                        } else {
+                            model_life(life, parts.duration)
+                        };
+                        let left = base_life.map(|l| l - (self.time - p.since));
                         if left.is_some_and(|l| l <= 0.0) {
                             continue;
                         }
                         let (entity, children) = Self::instantiate(&parts, p.transform, spawn);
                         let anim = self.anim_from(&parts, children, p.since);
-                        self.models.push(ModelFx { entity, owner, life: left, list, anim });
+                        self.models.push(ModelFx { entity, owner, life: left, list, enchant, nightonly, visible: true, anim });
                     }
                     PendingUse::Wreck(actor) => {
                         if frame.world.actor(actor).is_none() || self.wrecks.contains_key(&actor) {
@@ -2022,6 +2165,7 @@ impl FxState {
             entity: None,
             object,
             shots: 0,
+            follow: None,
         };
         info!("effects: {id} flies from {from:?} over {point:?} in {:.1} s", from.distance(point) / speed);
         spawn.sfx.objects.insert(object, Vec3::new(from.x, from.y, height));
@@ -2053,7 +2197,8 @@ impl FxState {
             self.next_object += 1;
             let at = to_render(Vec3::new(from.x, from.y, t.from[2]));
             let end = if t.seconds > 0.0 { self.time + t.seconds } else { f32::MAX };
-            self.planes.push(Plane { key: (model_key(&path, true), team), from: at, dir: Vec3::Z, speed: 0.0, start: self.time, arrive: end, end, entity: None, object: crate::audio::effect_object(self.next_object), shots: 0 });
+            let follow = t.follow.map(|u| (u, t.offset));
+            self.planes.push(Plane { key: (model_key(&path, true), team), from: at, dir: Vec3::Z, speed: 0.0, start: self.time, arrive: end, end, entity: None, object: crate::audio::effect_object(self.next_object), shots: 0, follow });
             return;
         }
         if t.seconds <= 0.0 || span <= 0.0 {
@@ -2084,17 +2229,41 @@ impl FxState {
             entity: None,
             object,
             shots: 0,
+            follow: None,
         };
         spawn.sfx.objects.insert(object, Vec3::new(from.x, from.y, t.from[2]));
         self.planes.push(plane);
     }
 
-    /// Fly the transports: their model once decoded, their place by time.
-    fn step_planes(&mut self, spawn: &mut Spawn, transforms: &mut Query<(&mut Transform, Option<&mut Mesh3d>), Without<ActorView>>) {
+    /// Fly the transports and update unit-attached scripted team flares.
+    fn step_planes(&mut self, frame: &Frame, spawn: &mut Spawn, transforms: &mut Query<(&mut Transform, Option<&mut Mesh3d>), Without<ActorView>>) {
         let now = self.time;
         let mut i = 0;
         while i < self.planes.len() {
-            if now >= self.planes[i].end {
+            let mut expired = now >= self.planes[i].end;
+            let mut follow_pos = None;
+            if !expired && let Some((unit, offset)) = self.planes[i].follow {
+                match unit {
+                    aa_play::Unit::Actor(a) => match frame.world.actor(a).filter(|x| x.alive && !x.removed) {
+                        Some(x) => {
+                            let p = x.pos + Vec3::from_array(offset);
+                            follow_pos = Some(to_render(p));
+                        }
+                        None => expired = true,
+                    },
+                    aa_play::Unit::Org(o) => match frame.world.orgs.get(o as usize).filter(|x| x.alive) {
+                        Some(org) => {
+                            let alive_pos = org.members.iter().filter_map(|&m| frame.world.actor(m).filter(|a| a.alive && !a.removed).map(|a| a.pos)).next();
+                            match alive_pos {
+                                Some(p) => follow_pos = Some(to_render(p + Vec3::from_array(offset))),
+                                None => expired = true,
+                            }
+                        }
+                        None => expired = true,
+                    },
+                }
+            }
+            if expired {
                 let p = self.planes.swap_remove(i);
                 spawn.sfx.objects.remove(&p.object);
                 if let Some(e) = p.entity {
@@ -2103,7 +2272,9 @@ impl FxState {
                 }
                 continue;
             }
-            let (pos, rotation) = {
+            let (pos, rotation) = if let Some(fp) = follow_pos {
+                (fp, Quat::IDENTITY)
+            } else {
                 let p = &self.planes[i];
                 let pos = p.from + p.dir * p.speed * (now - p.start);
                 // Models face native -Y (render +Z), like the units.
@@ -2114,14 +2285,18 @@ impl FxState {
                 if let Some(Some(parts)) = self.model_parts(&key, spawn) {
                     let (entity, children) = Self::instantiate(&parts, Transform::from_translation(pos).with_rotation(rotation), spawn);
                     let anim = self.anim_from(&parts, children, self.planes[i].start);
-                    self.models.push(ModelFx { entity, owner: None, life: None, list: ListKind::Other, anim });
+                    self.models.push(ModelFx { entity, owner: None, life: None, list: ListKind::Other, enchant: None, nightonly: false, visible: true, anim });
                     self.planes[i].entity = Some(entity);
                 }
             } else if let Some(e) = self.planes[i].entity
                 && let Ok((mut t, _)) = transforms.get_mut(e)
             {
-                t.translation = pos;
-                t.rotation = rotation;
+                if t.translation != pos {
+                    t.translation = pos;
+                }
+                if t.rotation != rotation {
+                    t.rotation = rotation;
+                }
             }
             spawn.sfx.objects.insert(self.planes[i].object, Vec3::new(pos.x, -pos.z, pos.y));
             // Measurement only (AA_BEVY_FX_PLANE_SHOTS=<file prefix>):
@@ -2180,6 +2355,7 @@ impl FxState {
             owner: None,
             permanent: true,
             list: ListKind::Cursor,
+            enchant: None,
         });
         self.decals_dirty = true;
     }
@@ -2223,6 +2399,7 @@ impl FxState {
             owner: None,
             permanent: true,
             list: ListKind::Arrow,
+            enchant: None,
         });
         self.decals_dirty = true;
     }
@@ -2463,7 +2640,8 @@ impl FxState {
             // The states 0x4D64F0 sets, and their lists (0x4985E0): what entered and left
             // since the last tick. Only the states the world can tell apart run.
             if let Some(fx) = fx.filter(|f| !f.enter.is_empty() || !f.leave.is_empty()) {
-                let on: Vec<String> = fx.enter.iter().chain(&fx.leave).map(|f| f.state.clone()).filter(|s| actor_state(frame.world, a, s)).collect();
+                let active_build = self.last_healed.get(&a.id).is_some_and(|&t| self.time - t <= 0.75);
+                let on: Vec<String> = fx.enter.iter().chain(&fx.leave).map(|f| f.state.clone()).filter(|s| actor_state(frame.world, a, s, active_build)).collect();
                 let before = self.actor_states.get(&a.id).cloned().unwrap_or_default();
                 if on != before {
                     let ctx = Ctx { actor: Some(a.id), target: None, at: None, target_ground: None, shooter_ground: Some(a.pos), kingdom: None, hit: None };
@@ -2537,7 +2715,8 @@ impl FxState {
                 let cur = if a.alive { (a.health / def.health).max(0.0) } else { 0.0 };
                 let prev = self.health[i];
                 if cur != prev {
-                    for f in &fx.health {
+                    let hstops = self.def_health_stops.get(a.def as usize).cloned().flatten().unwrap_or_default();
+                    for f in fx.health.iter().chain(hstops.iter()) {
                         let h = f.health;
                         let crossed = match f.health_trigger.as_str() {
                             "ABSOLUTE_ABOVE" | "RELATIVE_INCREASE" => prev <= h && cur > h,
@@ -2560,8 +2739,75 @@ impl FxState {
                         e.player.stop();
                         e.permanent = false;
                     }
+                    for ex in self.extrusions.iter_mut().filter(|ex| ex.owner == Some(a.id) && ex.list == ListKind::Moving) {
+                        ex.stopping = true;
+                    }
                     self.run_list(&fx.stop_moving, ctx, frame, spawn, ListKind::Moving);
                 }
+            }
+        }
+        // Special-op enchantments: run `WhenAdded` FXCs (glows, decals, particles, SFX)
+        // on affected actors and stop them automatically when the enchantment expires.
+        if !self.tables.enchantments.is_empty() {
+            let mut want: HashSet<(ActorId, String)> = HashSet::new();
+            for (target, prop_id) in aa_play::special_ops::active_enchantment_ids(frame.world) {
+                if !self.tables.enchantments.contains_key(&prop_id) {
+                    continue;
+                }
+                match target {
+                    aa_play::special_ops::OpTarget::Actor(a) => {
+                        if frame.world.actor(a).is_some_and(|x| x.alive && !x.removed) {
+                            want.insert((a, prop_id));
+                        }
+                    }
+                    aa_play::special_ops::OpTarget::Org(o) => {
+                        if let Some(org) = frame.world.orgs.get(o as usize).filter(|x| x.alive) {
+                            for &m in &org.members {
+                                if frame.world.actor(m).is_some_and(|x| x.alive && !x.removed) {
+                                    want.insert((m, prop_id.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if want != self.active_enchants {
+                let ended: Vec<(ActorId, String)> = self.active_enchants.difference(&want).cloned().collect();
+                for (actor, prop) in ended {
+                    self.tints.retain(|t| !(t.actor == actor && t.enchant.as_deref() == Some(prop.as_str())));
+                    for e in self.effects.iter_mut().filter(|e| e.owner == Some(actor) && e.enchant.as_deref() == Some(prop.as_str())) {
+                        e.player.stop();
+                        e.permanent = false;
+                    }
+                    for ex in self.extrusions.iter_mut().filter(|ex| ex.owner == Some(actor) && ex.enchant.as_deref() == Some(prop.as_str())) {
+                        ex.stopping = true;
+                    }
+                    let before_d = self.decals.len();
+                    self.decals.retain(|d| !(d.owner == Some(actor) && d.enchant.as_deref() == Some(prop.as_str())));
+                    if self.decals.len() != before_d {
+                        self.decals_dirty = true;
+                    }
+                    let cmds = &mut *spawn.commands;
+                    self.models.retain(|m| {
+                        if m.owner == Some(actor) && m.enchant.as_deref() == Some(prop.as_str()) {
+                            cmds.entity(m.entity).despawn();
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+                let added: Vec<(ActorId, String)> = want.difference(&self.active_enchants).cloned().collect();
+                let tables = self.tables.clone();
+                for (actor, prop) in added {
+                    if let (Some(fxcs), Some(a)) = (tables.enchantments.get(&prop), frame.world.actor(actor)) {
+                        let ctx = Ctx { actor: Some(actor), target: None, at: None, target_ground: None, shooter_ground: Some(a.pos), kingdom: a.kingdom, hit: None };
+                        self.running_enchant = Some(prop);
+                        self.run_list(fxcs, ctx, frame, spawn, ListKind::Enchant);
+                        self.running_enchant = None;
+                    }
+                }
+                self.active_enchants = want;
             }
         }
         if timing {
@@ -2713,7 +2959,45 @@ impl FxState {
         if self.decals.len() != before {
             self.decals_dirty = true;
         }
-        self.step_planes(spawn, transforms);
+        // Ribbon extrusions (aircraft contrails, grenade streaks).
+        let now = self.time;
+        let mut ei = 0;
+        while ei < self.extrusions.len() {
+            let max_age = self.extrusions[ei].def.segment_lifetime + self.extrusions[ei].def.segment_fadetime;
+            while self.extrusions[ei].samples.front().is_some_and(|(t, _)| now - *t > max_age) {
+                self.extrusions[ei].samples.pop_front();
+            }
+            if !self.extrusions[ei].stopping && now - self.extrusions[ei].started >= self.extrusions[ei].def.start_delay {
+                if let Some(owner) = self.extrusions[ei].owner {
+                    if frame.world.actor(owner).is_some_and(|a| a.alive && !a.removed) {
+                        let bones: Vec<String> = self.extrusions[ei].def.points.iter().map(|(b, _, _)| b.clone()).collect();
+                        let mut pts = Vec::with_capacity(bones.len());
+                        let mut ok = true;
+                        for b in &bones {
+                            if let Some(m) = self.bone(frame, owner, b).or_else(|| actor_matrix(frame, owner)) {
+                                pts.push(m.w_axis.truncate());
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            self.extrusions[ei].samples.push_back((now, pts));
+                        }
+                    } else {
+                        self.extrusions[ei].stopping = true;
+                    }
+                } else {
+                    self.extrusions[ei].stopping = true;
+                }
+            }
+            if self.extrusions[ei].stopping && self.extrusions[ei].samples.len() < 2 {
+                self.extrusions.swap_remove(ei);
+                continue;
+            }
+            ei += 1;
+        }
+        self.step_planes(frame, spawn, transforms);
         // Animated models: the frame for their age.
         let now = self.time;
         for m in &mut self.models {
@@ -2747,15 +3031,72 @@ impl FxState {
         });
     }
 
-    fn draw(&mut self, spawn: &mut Spawn, transforms: &mut Query<(&mut Transform, Option<&mut Mesh3d>), Without<ActorView>>) -> usize {
+    fn draw(&mut self, battle: &Battle, spawn: &mut Spawn, transforms: &mut Query<(&mut Transform, Option<&mut Mesh3d>), Without<ActorView>>) -> usize {
         let view = self.view;
+        let is_night = crate::look::is_night();
+        let viewer = battle.view_kingdom();
+        let pos_visible = |p: Vec3| -> bool {
+            aa_play::fog::point_view(&battle.world, viewer, Vec2::new(p.x, -p.z)) == aa_play::fog::TileView::Visible
+        };
         let mut quads = std::mem::take(&mut self.quads);
         quads.clear();
         for e in &self.effects {
             if quads.len() >= MAX_QUADS {
                 break;
             }
+            if e.nightonly && !is_night {
+                continue;
+            }
+            if let Some(owner) = e.owner {
+                if self.fog_hidden.contains(&owner) {
+                    continue;
+                }
+            } else if !pos_visible(e.player.origin()) {
+                continue;
+            }
             e.player.render(&view, &mut quads, MAX_QUADS);
+        }
+        // Ribbon extrusions (contrails, grenade streaks).
+        let now = self.time;
+        for ex in &self.extrusions {
+            if quads.len() >= MAX_QUADS {
+                break;
+            }
+            if ex.nightonly && !is_night {
+                continue;
+            }
+            if ex.owner.is_some_and(|a| self.fog_hidden.contains(&a)) || ex.samples.len() < 2 {
+                continue;
+            }
+            for w in 0..ex.samples.len() - 1 {
+                if quads.len() >= MAX_QUADS {
+                    break;
+                }
+                let (t0, ref p0) = ex.samples[w];
+                let (_, ref p1) = ex.samples[w + 1];
+                let age = (now - t0).max(0.0);
+                let fade = if age <= ex.def.segment_lifetime {
+                    1.0
+                } else {
+                    (1.0 - (age - ex.def.segment_lifetime) / ex.def.segment_fadetime).clamp(0.0, 1.0)
+                };
+                if fade <= 0.001 {
+                    continue;
+                }
+                for &(a, b) in &ex.def.edges {
+                    if quads.len() >= MAX_QUADS {
+                        break;
+                    }
+                    let (_, col, base_a) = ex.def.points[a];
+                    quads.push(Quad {
+                        corners: [p0[a], p0[b], p1[a], p1[b]],
+                        uv: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]],
+                        color: [col[0], col[1], col[2], base_a * fade],
+                        layer: self.white,
+                        blend: 0,
+                    });
+                }
+            }
         }
         self.weather.render(&view, &mut quads, MAX_QUADS);
         // The shore's models, near what the camera looks at: all on one clock, so one
@@ -2782,24 +3123,42 @@ impl FxState {
             }
             let head = t.from + t.dir * head_d;
             let tail = t.from + t.dir * tail_d;
+            if !pos_visible(head) && !pos_visible(tail) {
+                continue;
+            }
             // About 1.5 pixels wide, like a line primitive.
             let width = view.eye.distance(head) * view.pixel * 1.5;
             quads.push(Quad::streak(&view, tail, head, width, t.color, self.white, 1));
         }
-        let n = quads.len();
-        // The particles sort after every other transparent object (their
-        // entity sits at the eye); vertices are relative to it.
-        let origin = view.eye - view.back * 0.5;
-        if let Some(mut mesh) = spawn.meshes.get_mut(&self.quads_mesh) {
+        // Modulate non-additive particles (smoke, dust, shore waves) by sun brightness
+        // so they darken properly on dusk/night maps instead of glowing daytime-bright.
+        let st = self.sun_tint;
+        if st[0] < 0.99 || st[1] < 0.99 || st[2] < 0.99 {
             for q in quads.iter_mut() {
-                for c in q.corners.iter_mut() {
-                    *c -= origin;
+                if q.blend == 0 {
+                    q.color[0] *= st[0];
+                    q.color[1] *= st[1];
+                    q.color[2] *= st[2];
                 }
             }
-            render::write(&mut mesh, &quads, view.eye - origin, true);
         }
-        if let Ok((mut t, _)) = transforms.get_mut(self.quads_entity) {
-            t.translation = origin;
+        let n = quads.len();
+        if n > 0 || !self.quads_empty {
+            self.quads_empty = n == 0;
+            // The particles sort after every other transparent object (their
+            // entity sits at the eye); vertices are relative to it.
+            let origin = view.eye - view.back * 0.5;
+            if let Some(mut mesh) = spawn.meshes.get_mut(&self.quads_mesh) {
+                for q in quads.iter_mut() {
+                    for c in q.corners.iter_mut() {
+                        *c -= origin;
+                    }
+                }
+                render::write(&mut mesh, &quads, view.eye - origin, true);
+            }
+            if let Ok((mut t, _)) = transforms.get_mut(self.quads_entity) {
+                t.translation = origin;
+            }
         }
         self.quads = quads;
         self.draw_decals(view, spawn, transforms);
@@ -2892,7 +3251,7 @@ impl FxState {
                 return None;
             }
         };
-        let mut material = crate::look::terrain_material(Some(image), [1.0; 4], None, 0, &crate::look::GroundMaps::default());
+        let mut material = crate::look::terrain_material(Some(image), [1.0; 4], None, 0, &self.cloud_maps);
         material.base.alpha_mode = AlphaMode::Blend;
         material.base.depth_bias = 0.0;
         let mut mesh = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::RENDER_WORLD);
@@ -3020,13 +3379,14 @@ fn run(
     let started = Instant::now();
     let state = &mut *state;
     if let Some((cam, native)) = cameras.iter().next() {
-        let height = windows.iter().next().map_or(900.0, |w| w.physical_height().max(1) as f32);
+        let (width, height) = windows.iter().next().map_or((1600.0, 900.0), |w| (w.physical_width().max(1) as f32, w.physical_height().max(1) as f32));
         state.view = View {
             eye: cam.translation(),
             right: cam.right().as_vec3(),
             up: cam.up().as_vec3(),
             back: cam.back().as_vec3(),
             pixel: (crate::camera::FOV_DEG.to_radians() * 0.5).tan() * 2.0 / height,
+            aspect: width / height,
         };
         state.focus = to_render(native.target);
     }
@@ -3066,6 +3426,9 @@ fn run(
                     info!("fx: special operation {ability} of kingdom {kingdom} at {at:?}: {} us", t.elapsed().as_micros());
                 }
             }
+            Event::Healed { target, .. } => {
+                state.last_healed.insert(target, state.time);
+            }
             _ => {}
         }
     }
@@ -3076,21 +3439,27 @@ fn run(
         .iter()
         .filter_map(|d| d.owner)
         .chain(state.models.iter().filter_map(|m| m.owner))
+        .chain(state.effects.iter().filter_map(|e| e.owner))
+        .chain(state.extrusions.iter().filter_map(|e| e.owner))
         .filter(|&a| !crate::ui::fog::drawn(&battle, a))
         .collect();
     if hidden != state.fog_hidden {
         state.fog_hidden = hidden;
         state.decals_dirty = true;
     }
-    for m in &state.models {
-        let show = !m.owner.is_some_and(|a| state.fog_hidden.contains(&a));
-        spawn.commands.entity(m.entity).insert(if show { Visibility::Inherited } else { Visibility::Hidden });
+    let is_night = crate::look::is_night();
+    for m in &mut state.models {
+        let show = (!m.nightonly || is_night) && !m.owner.is_some_and(|a| state.fog_hidden.contains(&a));
+        if show != m.visible {
+            m.visible = show;
+            spawn.commands.entity(m.entity).insert(if show { Visibility::Inherited } else { Visibility::Hidden });
+        }
     }
     let dt = if battle.paused { 0.0 } else { time.delta_secs() * battle.speed };
     state.step(dt, &frame, &mut spawn, &mut transforms);
     state.flush_pending(&frame, &mut spawn, &mut views);
     let t3 = Instant::now();
-    let quads = state.draw(&mut spawn, &mut transforms);
+    let quads = state.draw(&battle, &mut spawn, &mut transforms);
     let t4 = Instant::now();
     for (k, d) in [t1 - t0, t2 - t1, t3 - t2, t4 - t3].into_iter().enumerate() {
         stats.phases[k] += d.as_secs_f32() * 1e6;
@@ -3153,7 +3522,15 @@ fn model_key(path: &str, animated: bool) -> String {
 /// The model effects played as animated models (the client's particle
 /// extractor leaves them to the model pipeline).
 fn animated_model(key: &str) -> bool {
-    key.starts_with("deathdebris/") || key.starts_with("flags/") || key.starts_with("specialops/") || key.starts_with("waypoints/")
+    key.starts_with("deathdebris/")
+        || key.starts_with("flags/")
+        || key.starts_with("specialops/")
+        || key.starts_with("waypoints/")
+        || key.starts_with("parachute/")
+        || key.starts_with("transportunits/")
+        || key == "construction/construction.nif"
+        || key == "construction/deconstruction.nif"
+        || key == "markers/recruitrallypoint.nif"
 }
 
 #[cfg(test)]

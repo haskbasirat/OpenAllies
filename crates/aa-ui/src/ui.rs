@@ -701,6 +701,7 @@ impl Ui {
 
     fn draw_ve(&mut self, ve: &ViewElement, w: &Widget, wpath: &str, vepath: &str, out: &mut DrawList) {
         if ve.layout.flags & crate::layout::ve_flag::VISIBLE == 0
+            || ve.layout.flags & crate::layout::ve_flag::EMPTY != 0
             || !ve_visible(ve.when, w.flags, w.render_threshold, self.render_level)
         {
             return;

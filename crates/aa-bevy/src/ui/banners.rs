@@ -452,7 +452,7 @@ pub fn update(
     // shows its banner's green corners, original-ui/06-corps.png)
     let selected: Vec<u32> = b.selection.iter().filter_map(|u| match u {
         Unit::Org(o) => Some(*o),
-        _ => None,
+        Unit::Actor(a) => w.actor(*a).and_then(|x| x.org),
     }).collect();
     let mut focused: Vec<u32> = sel.hover.and_then(|id| w.actor(id)).and_then(|a| a.org).into_iter().collect();
     // the dragged box's candidates (0x4371A0: view flag 0x8000)
@@ -597,13 +597,21 @@ pub fn update(
         let Ok((mut tf, mut mat, mut vis)) = entities.get_mut(*e) else { continue };
         match want.get(i) {
             Some((m, t)) => {
-                *tf = *t;
+                if *tf != *t {
+                    *tf = *t;
+                }
                 if mat.0 != *m {
                     mat.0 = m.clone();
                 }
-                *vis = Visibility::Visible;
+                if *vis != Visibility::Visible {
+                    *vis = Visibility::Visible;
+                }
             }
-            None => *vis = Visibility::Hidden,
+            None => {
+                if *vis != Visibility::Hidden {
+                    *vis = Visibility::Hidden;
+                }
+            }
         }
     }
 }

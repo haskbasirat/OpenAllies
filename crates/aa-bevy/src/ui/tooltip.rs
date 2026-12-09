@@ -82,8 +82,9 @@ impl Tooltips {
             self.hover = None;
             return;
         };
-        // the tooltip itself never takes the pointer
-        let picked = ui.pick(x, y).filter(|p| !p.contains("ToolTipGame") && !p.contains("ToolTipShared"));
+        // Pick topmost tooltip-eligible widget (including non-interactive Decals, Labels,
+        // StatusBars, and Panels) while skipping the tooltip boxes themselves.
+        let picked = ui.pick_tooltip(x, y).filter(|p| !p.contains("ToolTipGame") && !p.contains("ToolTipShared"));
         let found = picked.as_deref().and_then(|p| Self::source(ui, p, dynamic));
         let Some((path, (name, body))) = found.filter(|(_, (n, t))| !n.is_empty() || !t.is_empty()) else {
             self.hide(ui);

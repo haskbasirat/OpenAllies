@@ -436,6 +436,7 @@ impl MetaGameUi {
             }
             // 96AD80: PortraitButton, its client the Portrait ModelWidget
             let mut pb = Widget::new(C::PushButton, "PortraitButton", false);
+            pb.command = Some("CenterOnSelection".into());
             pb.client_name = "Portrait".into();
             pb.add_child(Widget::new(C::Model, "Portrait", false));
             d.add_child(pb);
@@ -689,6 +690,9 @@ impl MetaGameUi {
                 let owner = k.map(|k| kingdom_name(ui, game, k)).unwrap_or_default();
                 self.set_text(ui, &format!("{actor}/Owner"), &owner);
                 set_label_color(ui, &format!("{actor}/Owner"), relation_color(game, k));
+                let max_moves = game.campaign.data.armies[a.definition].movement;
+                let rem = if a.fought > 0 { 0 } else { (max_moves - a.path.len().saturating_sub(1) as i32).max(0) };
+                self.set_text(ui, &format!("{actor}/MovesRemaining"), &rem.to_string());
                 set_kingdom_decal(ui, game, &format!("{actor}/KingdomDecal"), k);
                 self.division_list(ui, game, &a);
                 // 96ABF0: the army's model
@@ -1064,6 +1068,18 @@ impl MetaGameUi {
         self.tips.iter().find(|t| path == t.0 || path.strip_prefix(t.0.as_str()).is_some_and(|r| r.starts_with('/'))).map(|t| (t.1.clone(), t.2.clone()))
     }
 
+    /// Keep `MetaGamePurchasingToolTipPanel/Label` synced with the hovered shop row.
+    pub fn update_purchase_tip(&mut self, ui: &mut Ui, hovered: Option<&str>) {
+        if self.dialog != Some(Dialog::Purchase) {
+            return;
+        }
+        let text = hovered
+            .and_then(|p| self.tooltip(p))
+            .map(|(name, body)| if body.is_empty() { name } else { format!("{name}\n\n{body}") })
+            .unwrap_or_default();
+        self.set_text(ui, "MetaGamePurchasingDialog/MetaGamePurchasingToolTipPanel/Label", &text);
+    }
+
     fn close(&mut self, ui: &mut Ui) {
         self.tips.clear();
         if let Some(d) = self.dialog.take() {
@@ -1375,7 +1391,38 @@ impl MetaGameUi {
                 }
                 Some(Out::None)
             }
-            "gamesave" | "cycleselection" => {
+            "cycleselection" => {
+                if let Some(local) = game.campaign.local_actor() {
+                    let movable: Vec<aa_metagame::state::ArmyId> = game
+                        .campaign
+                        .state
+                        .armies
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, slot)| {
+                            let a = slot.as_ref()?;
+                            if a.owner != local || a.fought > 0 {
+                                return None;
+                            }
+                            let max_moves = game.campaign.data.armies[a.definition].movement;
+                            let rem = max_moves - a.path.len().saturating_sub(1) as i32;
+                            (rem > 0).then_some(aa_metagame::state::ArmyId(i as u32))
+                        })
+                        .collect();
+                    if !movable.is_empty() {
+                        let next_idx = game
+                            .selected_army
+                            .and_then(|cur| movable.iter().position(|&id| id == cur))
+                            .map(|i| (i + 1) % movable.len())
+                            .unwrap_or(0);
+                        game.selected_army = Some(movable[next_idx]);
+                        game.selected_territory = None;
+                        self.look_at = selection_point(game);
+                    }
+                }
+                Some(Out::None)
+            }
+            "gamesave" => {
                 bevy::log::warn!("MetaGame command {command} refused: its screen is not built");
                 Some(Out::None)
             }

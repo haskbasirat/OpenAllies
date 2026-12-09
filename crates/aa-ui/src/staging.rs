@@ -387,7 +387,25 @@ fn visible(w: &mut Widget, child: &str, v: bool) {
     }
 }
 
+/// The currently selected item in [`Staging`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectedSlot {
+    Team(usize),
+    Kingdom(usize, usize),
+    Observer(usize),
+}
+
 impl Staging {
+    /// Currently selected team header, kingdom slot, or observer slot.
+    pub fn selected_slot(&self) -> Option<SelectedSlot> {
+        let tag = self.selected?;
+        let s = self.pools.iter().find(|(s, _)| s.tag == tag).map(|(s, _)| s)?;
+        Some(match s.kind {
+            SlotKind::Team => SelectedSlot::Team(s.team),
+            SlotKind::Player => SelectedSlot::Kingdom(s.team, s.index),
+            SlotKind::Observer => SelectedSlot::Observer(s.index),
+        })
+    }
     /// Build, load and connect the staging menu, then run Activate and the
     /// first rebuild.
     pub fn show(ui: &mut Ui, state: StagingState) -> Self {

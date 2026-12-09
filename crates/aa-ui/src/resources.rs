@@ -19,11 +19,12 @@ use crate::node::UiNode;
 use crate::text::{CharacterSet, FontDef, ftol255};
 use crate::tgi::TgiStore;
 use std::collections::HashMap;
+use std::sync::Arc;
 #[path="model_variables.rs"]mod model_variables;
 
 #[derive(Clone, Debug, Default)]
 pub struct StringTable {
-    map: HashMap<String, String>,
+    map: Arc<HashMap<String, String>>,
     pub duplicates: Vec<String>,
     /// Special glyphs (`Data/Fonts/special_glyphs*.tgi`): ids -> character.
     pub glyphs: HashMap<String, char>,
@@ -146,7 +147,7 @@ impl StringTable {
                     let Some(raw) = &field.raw else { continue };
                     let k = field.name.to_ascii_lowercase();
                     let value = unescape(&unquote_localized(raw), &table.glyphs);
-                    if table.map.insert(k, value).is_some() {
+                    if Arc::make_mut(&mut table.map).insert(k, value).is_some() {
                         table.duplicates.push(field.name.clone());
                     }
                 }

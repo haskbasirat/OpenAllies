@@ -1093,7 +1093,8 @@ pub fn camera(
     let scale_pan = front.ui.uvars.get_f32("CameraScalePan");
     let dt = time.delta_secs().clamp(0.01, 0.1);
     let mut s = Vec2::ZERO;
-    let dialog = front.ui.message_box.is_some();
+    let dialog = front.ui.message_box.is_some() || front.campaign.dialog_open() || front.options_open();
+    let over_world = super::map_pointer_over_world(&*front);
     if !dialog {
         if keys.pressed(KeyCode::ArrowLeft) {
             s.x -= 1.0;
@@ -1107,7 +1108,7 @@ pub fn camera(
         if keys.pressed(KeyCode::ArrowDown) {
             s.y -= 1.0;
         }
-        if let (Ok(w), Some(c)) = (windows.single(), front.pointer.pos) {
+        if over_world && let (Ok(w), Some(c)) = (windows.single(), front.pointer.pos) {
             let (ww, wh) = (w.physical_width() as f32, w.physical_height() as f32);
             if c.x <= 0.0 {
                 s.x = -1.0;
@@ -1133,7 +1134,6 @@ pub fn camera(
         }
     }
     // the wheel over the world (one notch = 0.1)
-    let over_world = super::map_pointer_over_world(&*front);
     if front.pointer.wheel != 0.0 && over_world && !dialog {
         scene.zoom = (scene.zoom - front.pointer.wheel * 0.1).clamp(ZOOM_MIN, ZOOM_MAX);
     }

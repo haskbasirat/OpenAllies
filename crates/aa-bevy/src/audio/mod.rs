@@ -123,10 +123,20 @@ impl manager::World for NoWorld {
 
 static MENU_DEFS: std::sync::OnceLock<Option<Arc<std::collections::BTreeMap<String, crate::effects::data::AudioDef>>>> = std::sync::OnceLock::new();
 
-/// The user's volumes as the options dialog leaves them.
-fn user_volumes(ui: &aa_ui::ui::Ui, manager: &mut Manager) {
-    let v = &ui.uvars;
-    manager.set_user_volumes(v.get_f32("AudioMainVolume"), v.get_f32("Audio2DVolume"), v.get_f32("Audio3DVolume"), v.get_f32("AudioSpeechVolume"), v.get_f32("AudioMusicVolume"));
+/// The user's volumes as the options dialog leaves them (with live slider preview).
+fn user_volumes(front: &crate::ui::front::Front, manager: &mut Manager) {
+    if let Some([main, d2, d3, speech, music]) = front.volume_preview {
+        manager.set_user_volumes(main, d2, d3, speech, music);
+    } else {
+        let v = &front.ui.uvars;
+        manager.set_user_volumes(
+            v.get_f32("AudioMainVolume"),
+            v.get_f32("Audio2DVolume"),
+            v.get_f32("Audio3DVolume"),
+            v.get_f32("AudioSpeechVolume"),
+            v.get_f32("AudioMusicVolume"),
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -169,7 +179,7 @@ fn menu_sound(
     let menu = &mut *menu;
     let world = NoWorld;
     menu.files.poll();
-    user_volumes(&front.ui, &mut menu.manager);
+    user_volumes(&front, &mut menu.manager);
     // the loading page has no music of its own: the game's first tick replaces what plays (4F96D0)
     let music = front.page != Page::Game;
     if menu.music && (!music || (menu.carried && front.page == Page::MainMenu)) {
@@ -373,6 +383,7 @@ impl Sound {
 struct BattleWorld<'a> {
     world: &'a World,
     local: u32,
+    viewer: Option<u32>,
     objects: HashMap<u64, Vec3>,
 }
 
@@ -382,20 +393,18 @@ impl manager::World for BattleWorld<'_> {
             return self.objects.get(&object).copied();
         }
         if object >> 32 == 1 {
-            let org = self.world.orgs.get((object & 0xffff_ffff) as usize)?;
-            let member = org.members.iter().find_map(|m| self.world.actor(*m))?;
+            let org = self.world.orgs.get((object & 0xffff_ffff) as usize).filter(|o| o.alive)?;
+            let member = org.members.iter().find_map(|m| self.world.actor(*m).filter(|a| a.alive && !a.removed))?;
             return Some(member.pos);
         }
-        self.world.actor(object as u32).map(|a| a.pos)
+        self.world.actor(object as u32).filter(|a| a.alive && !a.removed).map(|a| a.pos)
     }
     fn relation(&self, kingdom: Option<u32>) -> Option<u32> {
         let k = kingdom?;
-        if k == self.local {
-            return Some(0);
-        }
-        let mine = self.world.kingdoms.get(self.local as usize)?;
-        let theirs = self.world.kingdoms.get(k as usize)?;
-        Some(if theirs.team == mine.team { 1 } else { 3 })
+        Some(aa_play::setup::relation(self.world, Some(self.local), Some(k)) as u32)
+    }
+    fn fog_audible(&self, pos: Vec3) -> bool {
+        aa_play::fog::point_view(self.world, self.viewer, pos.truncate()) == aa_play::fog::TileView::Visible
     }
 }
 
@@ -439,8 +448,13 @@ struct VoiceState {
 struct VoiceSeen(usize);
 
 /// Unit responses to selection and to the player's commands.
-fn voices(battle: Option<Res<Battle>>, data: Option<Res<FxData>>, mut queue: ResMut<SfxQueue>, mut state: Local<VoiceState>, mut seen: ResMut<VoiceSeen>) {
+fn voices(battle: Option<Res<Battle>>, data: Option<Res<FxData>>, front: Option<Res<crate::ui::front::Front>>, mut queue: ResMut<SfxQueue>, mut state: Local<VoiceState>, mut seen: ResMut<VoiceSeen>) {
     let (Some(battle), Some(data)) = (battle, data) else { return };
+    if front.as_deref().is_some_and(|f| !f.ui.uvars.get_bool("UnitAcknowledgement")) {
+        state.selection = battle.selection.clone();
+        seen.0 = battle.pending.len();
+        return;
+    }
     let world = &battle.world;
     let unit_fx = |u: &Unit| -> Option<(&crate::effects::data::ActorFx, Place, Option<u32>)> {
         match *u {
@@ -467,15 +481,35 @@ fn voices(battle: Option<Res<Battle>>, data: Option<Res<FxData>>, mut queue: Res
                 _ => None,
             };
             list_sfx(&fx.selected, place, owner, voice, &mut queue.play);
+            // Corps HQ general selection callouts: `AABuildingPackableCorpHQ` fires
+            // `PLAY_OBJECT_ANIMATION` (`talk1`) which plays `<nation>_<general>_select`
+            // from the kingdom's general portrait definition.
+            if let Some(k) = owner
+                && k == battle.local
+                && fx.selected.iter().any(|f| f.kind == "PLAY_OBJECT_ANIMATION" && f.frequency > 0)
+                && let Some(general) = aa_play::special_ops::general(world, k)
+                && let Some(portrait_id) = general.portrait.as_deref()
+                && let Some(amb) = data.0.ambient.get(&portrait_id.to_ascii_lowercase())
+            {
+                for ids in &amb.sounds {
+                    queue.play.push(Sfx { ids: ids.clone(), place: Place::Global, owner, voice, looping: false });
+                }
+            }
         }
     }
     if battle.pending.len() < seen.0 {
         seen.0 = 0;
     }
     for c in &battle.pending[seen.0..] {
-        let (kingdom, units, aggressive) = match c {
-            Command::Move { kingdom, units, attack_move, .. } => (*kingdom, units, *attack_move),
-            Command::Attack { kingdom, units, .. } => (*kingdom, units, true),
+        let (kingdom, first_unit, aggressive): (u32, Option<Unit>, bool) = match c {
+            Command::Move { kingdom, units, attack_move, .. } => (*kingdom, units.first().copied(), *attack_move),
+            Command::Attack { kingdom, units, .. } => (*kingdom, units.first().copied(), true),
+            Command::Bombard { kingdom, units, .. } => (*kingdom, units.first().copied(), true),
+            Command::AirAttack { kingdom, building, .. } => (*kingdom, Some(Unit::Actor(*building)), true),
+            Command::AirRecon { kingdom, building, .. } => (*kingdom, Some(Unit::Actor(*building)), false),
+            Command::Deploy { kingdom, truck, .. } => (*kingdom, Some(Unit::Actor(*truck)), false),
+            Command::Pack { kingdom, building } => (*kingdom, Some(Unit::Actor(*building)), false),
+            Command::Construct { kingdom, units, .. } | Command::Repair { kingdom, units, .. } | Command::Follow { kingdom, units, .. } | Command::Order { kingdom, units, .. } => (*kingdom, units.first().copied(), false),
             // 0x61EEF0: the attack voice when the target is hostile (vt+0x140),
             // else the move voice; the voice of the selection's 0x436600 object
             Command::Hot { kingdom, units, target, .. } => {
@@ -483,14 +517,14 @@ fn voices(battle: Option<Res<Battle>>, data: Option<Res<FxData>>, mut queue: Res
                     Unit::Org(o) => world.orgs.get(o as usize).map(|o| o.kingdom),
                     Unit::Actor(a) => world.actor(a).and_then(|a| a.kingdom),
                 });
-                (*kingdom, units, aa_play::setup::relation(world, Some(*kingdom), hostile) == aa_play::books::ENEMY && target.is_some())
+                (*kingdom, units.first().copied(), aa_play::setup::relation(world, Some(*kingdom), hostile) == aa_play::books::ENEMY && target.is_some())
             }
             _ => continue,
         };
         if kingdom != battle.local {
             continue;
         }
-        if let Some((fx, place, owner)) = units.first().and_then(unit_fx) {
+        if let Some((fx, place, owner)) = first_unit.as_ref().and_then(unit_fx) {
             let voice = match place {
                 Place::Object(o) => Some(o),
                 _ => None,
@@ -559,9 +593,9 @@ fn update(
     };
     let sound = &mut *sound;
     let world = &battle.world;
-    let bw = BattleWorld { world, local: battle.local, objects: queue.objects.clone() };
+    let bw = BattleWorld { world, local: battle.local, viewer: battle.view_kingdom(), objects: queue.objects.clone() };
     sound.files.poll();
-    user_volumes(&front.ui, &mut sound.manager);
+    user_volumes(&front, &mut sound.manager);
     // 4F96D0 first-tick music: the local player's nation game_music, looping.
     if !sound.music_started {
         sound.music_started = true;
@@ -570,6 +604,18 @@ fn update(
         if let Some(ids) = music {
             sound.manager.play(&ids, Place::Global, Some(battle.local), None, true, &bw);
             sound.music = Some(ids);
+        }
+    }
+    // Switch to win_interface_music / loss_interface_music when the battle finishes.
+    if let Some(winner_team) = world.winner {
+        let local_team = world.kingdoms.get(battle.local as usize).map(|k| k.team);
+        let want_music = if local_team == Some(winner_team) { "win_interface_music" } else { "loss_interface_music" };
+        if sound.music.as_deref() != Some(want_music) {
+            if let Some(prev) = sound.music.take() {
+                sound.manager.stop_ids(&prev, None);
+            }
+            sound.manager.play(want_music, Place::Global, Some(battle.local), None, true, &bw);
+            sound.music = Some(want_music.to_string());
         }
     }
     let dt = if battle.paused { 0.0 } else { time.delta_secs() * battle.speed };

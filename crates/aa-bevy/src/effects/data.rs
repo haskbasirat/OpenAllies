@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 
 const PC: Precision = Precision::Double53;
 /// Bump when the extracted layout changes.
-const CACHE_VERSION: &str = "aa-bevy-fx-13";
+const CACHE_VERSION: &str = "aa-bevy-fx-14";
 
 /// One FX system command (template_fx.tgi `FXC` and its specialisations).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -218,6 +218,18 @@ pub struct AnimFx {
     pub at_time: Vec<Fxc>,
 }
 
+/// Ribbon extrusion definition (`VFXEXTRUSION`: fighter/bomber contrails, grenade streaks).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ExtrusionDef {
+    pub start_delay: f32,
+    pub segment_lifetime: f32,
+    pub segment_fadetime: f32,
+    /// `(bone_name_lowercase, rgb, alpha)` for each extrusion root point.
+    pub points: Vec<(String, [f32; 3], f32)>,
+    /// Index pairs into `points` defining ribbon strips.
+    pub edges: Vec<(usize, usize)>,
+}
+
 /// A VFX definition (template_vfx.tgi), the fields the view reads.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct VfxDef {
@@ -249,6 +261,15 @@ pub struct VfxDef {
     /// VFXTintModifier (`component = TINT`): (enhance, fade, tint_max), `repeating`.
     #[serde(default)]
     pub tint: Option<(f32, f32, f32, bool)>,
+    /// VFXTintModifier `lirp = true` (blend toward colour instead of multiplying).
+    #[serde(default)]
+    pub lirp: bool,
+    /// VFXTintModifier priority (higher priority wins when multiple tints overlap).
+    #[serde(default)]
+    pub priority: i32,
+    /// VFXEXTRUSION ribbon parameters (contrails, grenade streaks).
+    #[serde(default)]
+    pub extrusion: Option<ExtrusionDef>,
 }
 
 /// An Audio definition as 46C3A0 LoadData stores it (template_audio.tgi).
@@ -308,6 +329,9 @@ pub struct FxTables {
     /// definition IDS (lower case) -> its FX lists (WhenDo...).
     #[serde(default)]
     pub special_ops: BTreeMap<String, WeaponFx>,
+    /// EnchantmentProperty IDS (lower case) -> `WhenAdded` FXC list (glows, decals, clouds, SFX).
+    #[serde(default)]
+    pub enchantments: BTreeMap<String, Vec<Fxc>>,
     pub ambient: BTreeMap<String, AmbientDef>,
     pub notes: Vec<String>,
 }
@@ -626,12 +650,45 @@ fn anim_fx(a: &ResolvedNode<'_>, prefix: Option<&str>) -> AnimFx {
     }
 }
 
+fn extrusion_def(node: &ResolvedNode<'_>) -> Option<ExtrusionDef> {
+    let ext = node.child("Extrusion").ok().flatten()?;
+    let mut points = Vec::new();
+    let mut edges = Vec::new();
+    for p in ext.children("ExtrusionPoint").unwrap_or_default() {
+        let bone = text(&p, "extrusion_root").unwrap_or_default().to_ascii_lowercase();
+        let color = p3(&p, "node_color", [1.0; 3]);
+        let alpha = num(&p, "node_alpha").unwrap_or(1.0);
+        points.push((bone, color, alpha));
+    }
+    for c in ext.children("Connectivity").unwrap_or_default() {
+        let a = num(&c, "point_a").unwrap_or(0.0) as usize;
+        let b = num(&c, "point_b").unwrap_or(0.0) as usize;
+        if a < points.len() && b < points.len() && a != b {
+            edges.push((a, b));
+        }
+    }
+    if points.len() < 2 || edges.is_empty() {
+        return None;
+    }
+    Some(ExtrusionDef {
+        start_delay: num(&ext, "start_delay").unwrap_or(0.0),
+        segment_lifetime: num(&ext, "segment_lifetime").unwrap_or(0.05).max(0.01),
+        segment_fadetime: num(&ext, "segment_fadetime").unwrap_or(0.1).max(0.01),
+        points,
+        edges,
+    })
+}
+
 fn vfx_def(node: &ResolvedNode<'_>) -> VfxDef {
     let flags = node.child("Flags").ok().flatten();
     let flag_any = |name: &str| flag(node, name).or_else(|| flags.as_ref().and_then(|f| flag(f, name)));
+    let category = text(node, "category").unwrap_or_default().to_ascii_uppercase();
     VfxDef {
         tint: text(node, "component").filter(|c| c.eq_ignore_ascii_case("TINT")).map(|_| (num(node, "enhance_duration").unwrap_or(1.0), num(node, "fade_duration").unwrap_or(0.0), num(node, "tint_max").unwrap_or(1.0), flag_any("repeating").unwrap_or(false))),
-        category: text(node, "category").unwrap_or_default().to_ascii_uppercase(),
+        lirp: flag_any("lirp").unwrap_or(false),
+        priority: num(node, "priority").unwrap_or(0.0) as i32,
+        extrusion: if category == "VFXEXTRUSION" { extrusion_def(node) } else { None },
+        category,
         model: text_with_folder(node, "model").map(|(v, f)| relative(&f, &v).to_ascii_lowercase()).unwrap_or_default(),
         permanent: flag_any("permanent").unwrap_or(false),
         critical: flag_any("critical").unwrap_or(true),
@@ -800,16 +857,36 @@ pub fn extract(catalog: &ActorCatalog, actor_ids: &[String]) -> FxTables {
         }
     }
     // The generals' abilities (Data/Generals Faction roots, their Ability
-    // children naming a shared AbilityDefinition or holding their own).
+    // children naming a shared AbilityDefinition or holding their own) and
+    // their EnchantmentProperty `WhenAdded` FXC lists (glows, decals, clouds, SFX).
     for faction in catalog.resolved_definitions("Faction").unwrap_or_default() {
         for ability in faction.children("Ability").unwrap_or_default() {
             let definition = match ability.child("AbilityDefinition") {
                 Ok(Some(local)) => Some(local),
                 _ => text(&ability, "ability_IDS").and_then(|id| catalog.resolved_definition("AbilityDefinition", &id, PC).ok()),
             };
-            let Some(ids) = definition.as_ref().and_then(|d| text(d, "IDS")) else { continue };
+            let Some(def_node) = definition.as_ref() else { continue };
+            let Some(ids) = text(def_node, "IDS") else { continue };
             let fx = weapon_fx(catalog, &ability);
             t.special_ops.entry(ids.to_ascii_lowercase()).or_insert(fx);
+            for eff in def_node.children("Effect").unwrap_or_default() {
+                for prop in eff.children("Property").unwrap_or_default() {
+                    if let Some(pid) = ids_of(&prop) {
+                        let added = list(&prop, "WhenAdded");
+                        if !added.is_empty() {
+                            t.enchantments.entry(pid).or_insert(added);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for prop in catalog.resolved_definitions("Property").unwrap_or_default() {
+        if let Some(pid) = ids_of(&prop) {
+            let added = list(&prop, "WhenAdded");
+            if !added.is_empty() {
+                t.enchantments.entry(pid).or_insert(added);
+            }
         }
     }
     for node in catalog.resolved_definitions("Nation").unwrap_or_default() {

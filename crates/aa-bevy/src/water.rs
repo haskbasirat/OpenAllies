@@ -395,15 +395,18 @@ pub fn flip(time: Res<Time>, view: Option<ResMut<WaterView>>, scroll: Option<Res
     let motion = scroll.map_or(Vec2::ZERO, |s| s.0);
     let offset = (motion * clock).fract_gl();
     for (handle, frames, seconds, shown) in &mut view.flips {
+        let next_frame = (!frames.is_empty()).then(|| (clock / *seconds) as usize % frames.len());
+        let frame_changed = next_frame.is_some_and(|f| f != *shown);
+        if motion == Vec2::ZERO && !frame_changed {
+            continue;
+        }
         let Some(mut m) = materials.get_mut(handle.id()) else { continue };
         if motion != Vec2::ZERO {
             m.base.uv_transform = bevy::math::Affine2::from_translation(offset);
         }
-        if frames.is_empty() {
-            continue;
-        }
-        let frame = (clock / *seconds) as usize % frames.len();
-        if frame != *shown {
+        if let Some(frame) = next_frame
+            && frame != *shown
+        {
             *shown = frame;
             m.base.base_color_texture = Some(frames[frame].clone());
         }

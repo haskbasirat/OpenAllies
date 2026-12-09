@@ -73,6 +73,17 @@ enum UiMat {
     Grey(Handle<GreyUiMaterial>),
 }
 
+impl PartialEq for UiMat {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (UiMat::Color(a), UiMat::Color(b)) => a.id() == b.id(),
+            (UiMat::Grey(a), UiMat::Grey(b)) => a.id() == b.id(),
+            _ => false,
+        }
+    }
+}
+impl Eq for UiMat {}
+
 pub const GREY_SHADER: Handle<bevy::shader::Shader> = bevy::asset::uuid_handle!("5f0c3b8a-2d71-4e96-8a4b-c71e09d36f52");
 
 /// A UI texture in effect mode 1, 2 or 3 (`0x73EAF0`): the fixed-function
@@ -120,10 +131,13 @@ pub struct UiRenderer {
     videos: HashMap<String, VideoPlayer>,
     video_root: PathBuf,
     seed: usize,
-    last: Option<(DrawList, Vec<Option<AssetId<Image>>>, [u32; 2], Option<super::minimap::MinimapDraw>, [Option<AssetId<Image>>; 2])>,
+    last: Option<(DrawList, Vec<Option<AssetId<Image>>>, [u32; 2], Option<([(f32, f32); 3], bool)>, [Option<AssetId<Image>>; 2])>,
     last_group_banners: HashMap<u32, Handle<Image>>,
-    pool: Vec<(Entity, Handle<Mesh>)>,
+    pool: Vec<(Entity, Handle<Mesh>, UiMat, f32)>,
     materials: HashMap<MatKey, UiMat>,
+    minimap_lines: Option<(Entity, Handle<Mesh>, f32)>,
+    last_minimap_lines: Vec<((f32, f32), (f32, f32), [f32; 4])>,
+    minimap_z: f32,
 }
 
 impl UiRenderer {
@@ -142,6 +156,9 @@ impl UiRenderer {
             last_group_banners: HashMap::new(),
             pool: Vec::new(),
             materials: HashMap::new(),
+            minimap_lines: None,
+            last_minimap_lines: Vec::new(),
+            minimap_z: 0.0,
         }
     }
 
@@ -344,9 +361,10 @@ pub fn paint(
     if group_changed {
         r.last_group_banners = draw.group_banners.clone();
     }
-    if !group_changed && r.last.as_ref().is_some_and(|(l, v, s, m, e)| l == list && *v == video_ids && *s == size && *m == draw.minimap && *e == extra) {
-        return;
-    }
+    let minimap_base = draw.minimap.as_ref().map(|m| (m.quad, m.has_terrain));
+    let main_dirty = group_changed || r.last.as_ref().is_none_or(|(l, v, s, m, e)| l != list || *v != video_ids || *s != size || *m != minimap_base || *e != extra);
+    let mut minimap_batch_idx: Option<usize> = None;
+    if main_dirty {
     // textures first (decoded in parallel)
     let skin = list.skin.clone();
     let mut keys = Vec::new();
@@ -443,13 +461,7 @@ pub fn paint(
                     if let (Some(img), true) = (&draw.minimap_image, m.has_terrain) {
                         b.poly(Some(img.clone()), [pt(0.0, 0.0), pt(1.0, 0.0), pt(1.0, 1.0), pt(0.0, 1.0)], [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]], [1.0; 4]);
                     }
-                    for (a, e, c) in &m.lines {
-                        // a one pixel line as a thin quad
-                        let (dx, dy) = (e.0 - a.0, e.1 - a.1);
-                        let len = (dx * dx + dy * dy).sqrt().max(1e-3);
-                        let (nx, ny) = (-dy / len * 0.5, dx / len * 0.5);
-                        b.poly(None, [(a.0 + nx, a.1 + ny), (e.0 + nx, e.1 + ny), (e.0 - nx, e.1 - ny), (a.0 - nx, a.1 - ny)], [[0.0, 0.0]; 4], *c);
-                    }
+                    minimap_batch_idx = Some(b.batches.len());
                 }
             }
             // the object display's portrait render and banner image
@@ -480,7 +492,8 @@ pub fn paint(
         }
     }
     r.glyphs.flush(&mut images);
-    // write the batches into pooled entities
+    r.minimap_z = minimap_batch_idx.map(|i| i as f32 * 0.001 - 0.0005).unwrap_or(0.0);
+    // write the batches into pooled entities without unnecessary archetype churn
     let used = b.batches.len();
     for (i, batch) in b.batches.into_iter().enumerate() {
         let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
@@ -500,40 +513,132 @@ pub fn paint(
             })
             .clone();
         let z = i as f32 * 0.001;
-        let entity = if let Some((entity, handle)) = r.pool.get(i).cloned() {
+        if let Some((entity, handle, prev_mat, prev_z)) = r.pool.get_mut(i) {
             let _ = meshes.insert(handle.id(), mesh);
-            commands.entity(entity).insert((Transform::from_xyz(0.0, 0.0, z), Visibility::Visible));
-            entity
+            if (*prev_z - z).abs() > 1e-6 {
+                commands.entity(*entity).insert(Transform::from_xyz(0.0, 0.0, z));
+                *prev_z = z;
+            }
+            if let Ok(mut v) = visibility.get_mut(*entity)
+                && *v != Visibility::Visible
+            {
+                *v = Visibility::Visible;
+            }
+            if *prev_mat != material {
+                let kind_changed = !matches!((&*prev_mat, &material), (UiMat::Color(_), UiMat::Color(_)) | (UiMat::Grey(_), UiMat::Grey(_)));
+                match &material {
+                    UiMat::Color(m) => {
+                        let mut ec = commands.entity(*entity);
+                        if kind_changed {
+                            ec.remove::<MeshMaterial2d<GreyUiMaterial>>();
+                        }
+                        ec.insert(MeshMaterial2d(m.clone()));
+                    }
+                    UiMat::Grey(m) => {
+                        let mut ec = commands.entity(*entity);
+                        if kind_changed {
+                            ec.remove::<MeshMaterial2d<ColorMaterial>>();
+                        }
+                        ec.insert(MeshMaterial2d(m.clone()));
+                    }
+                }
+                *prev_mat = material;
+            }
         } else {
             let handle = meshes.add(mesh);
-            let entity = commands
-                .spawn((
-                    Mesh2d(handle.clone()),
-                    Transform::from_xyz(0.0, 0.0, z),
-                    Visibility::Visible,
-                    RenderLayers::layer(UI_LAYER),
-                    bevy::camera::visibility::NoFrustumCulling,
-                    UiBatch,
-                ))
-                .id();
-            r.pool.push((entity, handle));
-            entity
-        };
-        // a pooled entity keeps one material component of the right kind
-        match material {
-            UiMat::Color(m) => {
-                commands.entity(entity).remove::<MeshMaterial2d<GreyUiMaterial>>().insert(MeshMaterial2d(m));
+            let mut ec = commands.spawn((
+                Mesh2d(handle.clone()),
+                Transform::from_xyz(0.0, 0.0, z),
+                Visibility::Visible,
+                RenderLayers::layer(UI_LAYER),
+                bevy::camera::visibility::NoFrustumCulling,
+                UiBatch,
+            ));
+            match &material {
+                UiMat::Color(m) => {
+                    ec.insert(MeshMaterial2d(m.clone()));
+                }
+                UiMat::Grey(m) => {
+                    ec.insert(MeshMaterial2d(m.clone()));
+                }
             }
-            UiMat::Grey(m) => {
-                commands.entity(entity).remove::<MeshMaterial2d<ColorMaterial>>().insert(MeshMaterial2d(m));
-            }
+            let entity = ec.id();
+            r.pool.push((entity, handle, material, z));
         }
     }
-    r.last = Some((list.clone(), video_ids, size, draw.minimap.clone(), extra));
+    r.last = Some((list.clone(), video_ids, size, minimap_base, extra));
     // hide the pool entries this frame did not use
-    for (entity, _) in r.pool.iter().skip(used) {
-        if let Ok(mut v) = visibility.get_mut(*entity) {
+    for (entity, _, _, _) in r.pool.iter().skip(used) {
+        if let Ok(mut v) = visibility.get_mut(*entity)
+            && *v != Visibility::Hidden
+        {
             *v = Visibility::Hidden;
+        }
+    }
+    }
+
+    // Update dynamic minimap overlay lines (camera trapezoid) independently so
+    // panning the camera does not rebuild all static UI meshes.
+    let empty_lines = Vec::new();
+    let lines = draw.minimap.as_ref().map(|m| &m.lines).unwrap_or(&empty_lines);
+    let lines_dirty = main_dirty || *lines != r.last_minimap_lines;
+    if lines_dirty {
+        r.last_minimap_lines = lines.clone();
+        if lines.is_empty() || draw.minimap.is_none() {
+            if let Some((entity, _, _)) = r.minimap_lines
+                && let Ok(mut v) = visibility.get_mut(entity)
+                && *v != Visibility::Hidden
+            {
+                *v = Visibility::Hidden;
+            }
+        } else {
+            let mut lb = Builder { batches: Vec::new(), half: [size[0] as f32 * 0.5, size[1] as f32 * 0.5] };
+            for (a, e, c) in lines {
+                let (dx, dy) = (e.0 - a.0, e.1 - a.1);
+                let len = (dx * dx + dy * dy).sqrt().max(1e-3);
+                let (nx, ny) = (-dy / len * 0.5, dx / len * 0.5);
+                lb.poly(None, [(a.0 + nx, a.1 + ny), (e.0 + nx, e.1 + ny), (e.0 - nx, e.1 - ny), (a.0 - nx, a.1 - ny)], [[0.0, 0.0]; 4], *c);
+            }
+            if let Some(batch) = lb.batches.into_iter().next() {
+                let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
+                mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, batch.pos);
+                mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, batch.uv);
+                mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, batch.col);
+                mesh.insert_indices(Indices::U32(batch.idx));
+                let z = r.minimap_z;
+                if let Some((entity, handle, prev_z)) = r.minimap_lines.as_mut() {
+                    let _ = meshes.insert(handle.id(), mesh);
+                    if (*prev_z - z).abs() > 1e-6 {
+                        commands.entity(*entity).insert(Transform::from_xyz(0.0, 0.0, z));
+                        *prev_z = z;
+                    }
+                    if let Ok(mut v) = visibility.get_mut(*entity)
+                        && *v != Visibility::Visible
+                    {
+                        *v = Visibility::Visible;
+                    }
+                } else {
+                    let mat = match r.materials.entry(MatKey::Plain).or_insert_with(|| {
+                        UiMat::Color(materials.add(ColorMaterial { color: Color::WHITE, texture: None, alpha_mode: bevy::sprite_render::AlphaMode2d::Blend, ..default() }))
+                    }) {
+                        UiMat::Color(m) => m.clone(),
+                        UiMat::Grey(_) => unreachable!(),
+                    };
+                    let handle = meshes.add(mesh);
+                    let entity = commands
+                        .spawn((
+                            Mesh2d(handle.clone()),
+                            MeshMaterial2d(mat),
+                            Transform::from_xyz(0.0, 0.0, z),
+                            Visibility::Visible,
+                            RenderLayers::layer(UI_LAYER),
+                            bevy::camera::visibility::NoFrustumCulling,
+                            UiBatch,
+                        ))
+                        .id();
+                    r.minimap_lines = Some((entity, handle, z));
+                }
+            }
         }
     }
 }

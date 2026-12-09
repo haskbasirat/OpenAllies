@@ -59,11 +59,6 @@ const TICK_COUNT_PER_TRACK_PLACEMENT: i32 = 10;
 /// the projected decals (effects/decal.rs LIFT).
 const LIFT: f32 = 0.015;
 
-/// Where the batches sit along the view for Bevy's transparent sort: just
-/// beyond the unlit decals (2000 m, effects/mod.rs), so the tracks draw
-/// before them; the lit ground planes (3000 m) draw first.
-const SORT_AHEAD: f32 = 2001.0;
-
 pub struct TracksPlugin;
 
 impl Plugin for TracksPlugin {
@@ -391,6 +386,7 @@ impl Track {
 /// and the fade end.
 struct Quad {
     corners: [Vec3; 4],
+    normals: [[f32; 3]; 4],
     texture: String,
     mirrored: bool,
     v: [f32; 2],
@@ -404,7 +400,15 @@ impl Quad {
     /// +24 = second.
     #[allow(clippy::too_many_arguments)]
     fn new(first: Vec3, second: Vec3, third: Vec3, fourth: Vec3, def: &TrackDef, v0: f32, v1: f32, time: f32) -> Self {
-        Quad { corners: [first, third, fourth, second], texture: def.texture.to_ascii_lowercase(), mirrored: def.mirrored, v: [v0, v1], t0: time, t1: time + def.fade_sec }
+        Quad {
+            corners: [first, third, fourth, second],
+            normals: [[0.0, 1.0, 0.0]; 4],
+            texture: def.texture.to_ascii_lowercase(),
+            mirrored: def.mirrored,
+            v: [v0, v1],
+            t0: time,
+            t1: time + def.fade_sec,
+        }
     }
 
     /// 0x7198C0: opaque for the first half of the fade, then linear to 0.
@@ -523,16 +527,16 @@ fn texture_image(rel: &str) -> Option<Image> {
     Some(image)
 }
 
-fn write_mesh(mesh: &mut Mesh, mut pos: Vec<[f32; 3]>, mut uvs: Vec<[f32; 2]>, mut colors: Vec<[f32; 4]>, mut indices: Vec<u32>) {
+fn write_mesh(mesh: &mut Mesh, mut pos: Vec<[f32; 3]>, mut normals: Vec<[f32; 3]>, mut uvs: Vec<[f32; 2]>, mut colors: Vec<[f32; 4]>, mut indices: Vec<u32>) {
     if pos.is_empty() {
         for _ in 0..3 {
             pos.push([0.0, -1.0e4, 0.0]);
+            normals.push([0.0, 1.0, 0.0]);
             uvs.push([0.0, 0.0]);
             colors.push([0.0; 4]);
         }
         indices = vec![0, 1, 2];
     }
-    let normals = vec![[0.0, 1.0, 0.0]; pos.len()];
     *mesh = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::RENDER_WORLD);
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, pos);
     mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
@@ -543,14 +547,13 @@ fn write_mesh(mesh: &mut Mesh, mut pos: Vec<[f32; 3]>, mut uvs: Vec<[f32; 2]>, m
 
 /// The stride 0x45DA00 picks for `speed` among the set's move animations
 /// (each takes the speeds up to the mean of its walk_distance and the next
-/// one's, the last the rest; battle_view's Character::move_for). Stand-in:
-/// the base set, not the stance's AspectAnimationSet (0x4D0720 -> 0x45E690).
+/// one's, the last the rest; battle_view's Character::move_for).
 fn stride_for(fx: Option<&crate::effects::data::ActorFx>, speed: f32) -> Option<f32> {
-    let moves: Vec<f32> = fx?.view.animations.iter().filter(|a| a.kind == "MOVE").map(|a| a.walk_distance).collect();
-    for (i, w) in moves.iter().enumerate() {
-        let threshold = moves.get(i + 1).map_or(f32::MAX, |n| (w + n) * 0.5);
+    let mut it = fx?.view.animations.iter().filter(|a| a.kind == "MOVE").map(|a| a.walk_distance).peekable();
+    while let Some(w) = it.next() {
+        let threshold = it.peek().map_or(f32::MAX, |&n| (w + n) * 0.5);
         if speed <= threshold {
-            return Some(*w);
+            return Some(w);
         }
     }
     None
@@ -562,13 +565,15 @@ fn update(
     battle: Option<Res<Battle>>,
     front: Option<Res<crate::ui::front::Front>>,
     fx: Option<Res<crate::effects::FxData>>,
+    active_ground: Option<Res<crate::scene::ActiveGroundMaps>>,
+    drawn_ground: Option<Res<crate::camera::Ground>>,
     mut tracks: ResMut<Tracks>,
     views: Query<(&ActorView, &Transform)>,
-    cameras: Query<&Transform, (With<crate::camera::NativeCamera>, Without<ActorView>)>,
-    mut batch_transforms: Query<&mut Transform, (Without<ActorView>, Without<crate::camera::NativeCamera>)>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<crate::look::OriginalMaterial>>,
     mut images: ResMut<Assets<Image>>,
+    mut last_fade_rebuild: Local<f32>,
+    mut was_empty: Local<bool>,
 ) {
     let Some(battle) = battle else { return };
     let tracks = &mut *tracks;
@@ -619,7 +624,18 @@ fn update(
     // The view's clock: the drawn time between the last two ticks.
     let alpha = crate::session::tick_fraction(&battle);
     let now = world.time - (1.0 - alpha) * aa_play::DT;
-    let ground = |p: Vec2| world.map.height_at(p);
+    let ground = |p: Vec2| match drawn_ground.as_deref() {
+        Some(g) => (g.0)(p.x, -p.y),
+        None => world.map.height_at(p),
+    };
+    let eps = (world.map.cell_size * 0.5).max(0.5);
+    let normal_at = |p: Vec2| -> [f32; 3] {
+        let hx0 = ground(Vec2::new(p.x - eps, p.y));
+        let hx1 = ground(Vec2::new(p.x + eps, p.y));
+        let hy0 = ground(Vec2::new(p.x, p.y - eps));
+        let hy1 = ground(Vec2::new(p.x, p.y + eps));
+        Vec3::new(-(hx1 - hx0) / (2.0 * eps), 1.0, (hy1 - hy0) / (2.0 * eps)).normalize_or(Vec3::Y).to_array()
+    };
 
     // The history samples on each new tick (0x4D0EE0 on a position change).
     let new_tick = tracks.tick != world.tick;
@@ -670,39 +686,68 @@ fn update(
         }
         state.prev = Some(cur);
     }
+    // Conforming each quad corner to terrain height & smooth terrain normal so tracks
+    // match terrain slope lighting instead of glowing brightly on shadowed hillsides.
+    for q in &mut made {
+        for (c, n) in q.corners.iter_mut().zip(q.normals.iter_mut()) {
+            let xy = c.truncate();
+            c.z = ground(xy);
+            *n = normal_at(xy);
+        }
+    }
+    let added_any = !made.is_empty();
+    let prev_quad_count = tracks.quads.len();
     tracks.quads.extend(made);
     // 0x7198A0: a quad whose fade end has passed is dropped.
     tracks.quads.retain(|q| !(q.t1 < now));
+    let removed_any = tracks.quads.len() < prev_quad_count;
     // Actors gone from the world lose their tracks (their quads stay).
     if new_tick {
         tracks.actors.retain(|id, _| world.actor(*id).is_some());
     }
 
-    // 0x719B40 / 0x7198C0: one mesh per texture.
-    let Ok(camera) = cameras.single() else { return };
-    let far = camera.translation + camera.forward() * SORT_AHEAD;
-    let mut by_texture: HashMap<String, (Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<[f32; 4]>, Vec<u32>)> = HashMap::new();
+    // Skip rebuilding meshes when there are no quads and batches are already empty,
+    // and throttle pure fade updates to 15 Hz.
+    if tracks.quads.is_empty() && *was_empty {
+        return;
+    }
+    let fade_due = (now - *last_fade_rebuild).abs() >= 1.0 / 15.0;
+    if !added_any && !removed_any && !tracks.quads.is_empty() && !fade_due {
+        return;
+    }
+    *last_fade_rebuild = now;
+    *was_empty = tracks.quads.is_empty();
+
+    // 0x719B40 / 0x7198C0: one mesh per texture in world space (sorted after terrain/water
+    // and before units/effects via a shared depth_bias).
+    let mut by_texture: HashMap<String, (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<[f32; 4]>, Vec<u32>)> = HashMap::new();
     for q in &tracks.quads {
         let e = by_texture.entry(q.texture.clone()).or_default();
         let base = e.0.len() as u32;
         let u = if q.mirrored { 1.0 } else { 0.0 };
         let uv = [[u, q.v[0]], [u, q.v[1]], [1.0 - u, q.v[1]], [1.0 - u, q.v[0]]];
-        // Stand-in for the vertex colour 0x71C580 takes from the terrain's
-        // light at the first corner: white here (its alpha byte times the
-        // fade); the terrain material lights the quad like the ground.
         let a = q.alpha(now);
-        for (c, uv) in q.corners.iter().zip(uv) {
+        for ((c, n), uv) in q.corners.iter().zip(q.normals.iter()).zip(uv) {
             let r = crate::battle_view::to_render(*c) + Vec3::Y * LIFT;
-            e.0.push((r - far).to_array());
-            e.1.push(uv);
-            e.2.push([1.0, 1.0, 1.0, a]);
+            e.0.push(r.to_array());
+            e.1.push(*n);
+            e.2.push(uv);
+            e.3.push([1.0, 1.0, 1.0, a]);
         }
-        e.3.extend([base, base + 2, base + 1, base, base + 3, base + 2]);
+        e.4.extend([base, base + 2, base + 1, base, base + 3, base + 2]);
     }
     for key in tracks.batches.keys().cloned().collect::<Vec<_>>() {
         by_texture.entry(key).or_default();
     }
-    for (key, (pos, uvs, colors, indices)) in by_texture {
+    // Cloud-only GroundMaps so tracks darken under drifting cloud shadows without
+    // double-multiplying by terrain detail/macro textures.
+    let cloud_maps = active_ground.as_deref().map(|g| crate::look::GroundMaps {
+        cloud: g.0.cloud.clone(),
+        cloud_per_metre: g.0.cloud_per_metre,
+        cloud_motion: g.0.cloud_motion,
+        ..Default::default()
+    }).unwrap_or_default();
+    for (key, (pos, normals, uvs, colors, indices)) in by_texture {
         if !tracks.batches.contains_key(&key) {
             if tracks.missing.contains(&key) {
                 continue;
@@ -712,22 +757,22 @@ fn update(
                 tracks.missing.push(key);
                 continue;
             };
-            let mut material = crate::look::terrain_material(Some(images.add(image)), [1.0; 4], None, 0, &crate::look::GroundMaps::default());
+            let mut material = crate::look::terrain_material(Some(images.add(image)), [1.0; 4], None, 0, &cloud_maps);
             material.base.alpha_mode = AlphaMode::Blend;
-            material.base.depth_bias = 0.0;
+            // Draw after terrain overlays (slots 1..=8) and water, before units & particles.
+            material.base.depth_bias = -1.0e8 + 20_000.0;
             material.base.cull_mode = None;
+            // Enable gamma-matched dark-decal alpha compensation in original.wgsl.
+            material.extension.params.ground.w = 1.0;
             let mut mesh = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::RENDER_WORLD);
-            write_mesh(&mut mesh, Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            write_mesh(&mut mesh, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
             let mesh = meshes.add(mesh);
-            let entity = commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(materials.add(material)), Transform::from_translation(far), NoFrustumCulling, NotShadowCaster)).id();
+            let entity = commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(materials.add(material)), Transform::IDENTITY, NoFrustumCulling, NotShadowCaster)).id();
             tracks.batches.insert(key.clone(), Batch { entity, mesh });
         }
         let Some(batch) = tracks.batches.get(&key) else { continue };
         if let Some(mut mesh) = meshes.get_mut(&batch.mesh) {
-            write_mesh(&mut mesh, pos, uvs, colors, indices);
-        }
-        if let Ok(mut t) = batch_transforms.get_mut(batch.entity) {
-            t.translation = far;
+            write_mesh(&mut mesh, pos, normals, uvs, colors, indices);
         }
     }
 }

@@ -60,6 +60,8 @@ pub enum Effect {
     HotkeyConfiguration(String),
     /// LAN nickname (`0x41E3B0`).
     Nickname(String),
+    /// Video resolution change (`ResolutionX` x `ResolutionY`).
+    Resolution(i32, i32),
 }
 
 /// (tab name, page widget segment, tab button segment).
@@ -434,6 +436,9 @@ pub struct Options {
     /// AudioPage `+0xA0..+0xAC`: live volumes at ReadSettings (main, 2D,
     /// speech, music).
     live: [f32; 4],
+    /// CameraZoom / GameSpeed values at ReadSettings, restored on Cancel.
+    live_zoom: f32,
+    live_speed: Option<f32>,
     /// `+0xFC` close on OK.
     close_on_ok: bool,
     /// AudioPage LoadData `0x67C730`: `fx_test`, `speech_test` sound IDS.
@@ -457,6 +462,8 @@ impl Options {
             current: 0,
             resolution_dirty: false,
             live: [0.0; 4],
+            live_zoom: 1.0,
+            live_speed: None,
             close_on_ok: true,
             fx_test: String::new(),
             speech_test: String::new(),
@@ -699,15 +706,18 @@ impl Options {
             Some((lo, hi)) => ui.slider_set_range(&p(CAMZOOM), lo, hi),
             None => self.diagnostics.push("CameraZoomSlider: no camera, the data range is kept".into()),
         }
-        ui.slider_set_value(&p(CAMZOOM), ui.uvars.get_f32("CameraScaleZoom"), true);
+        self.live_zoom = ui.uvars.get_f32("CameraScaleZoom");
+        ui.slider_set_value(&p(CAMZOOM), self.live_zoom, true);
         // game speed (0x76B2F0)
         match self.game_speed {
             Some((lo, hi, v)) => {
+                self.live_speed = Some(v);
                 Self::set_enabled(ui, GAMESPEED, true);
                 ui.slider_set_range(&p(GAMESPEED), lo, hi);
                 ui.slider_set_value(&p(GAMESPEED), v, true);
             }
             None => {
+                self.live_speed = None;
                 Self::set_enabled(ui, GAMESPEED, false);
                 // GVars GameSpeedMin/Max (code defaults -2/2)
                 ui.slider_set_range(&p(GAMESPEED), -2.0, 2.0);
@@ -749,11 +759,12 @@ impl Options {
         }
     }
 
-    fn defaults_gameplay(&mut self, ui: &mut Ui) {
+    fn defaults_gameplay(&mut self, ui: &mut Ui) -> Vec<Effect> {
         self.default_toggles(ui, "GamePlayPage/");
         self.read_sliders(ui, "GamePlayPage/", true);
         ui.slider_set_value(&p(CAMSCROLL), ui.uvars.default_f32("CameraScrollSpeedMax"), true);
-        ui.slider_set_value(&p(CAMZOOM), ui.uvars.default_f32("CameraScaleZoom"), true);
+        let def_zoom = ui.uvars.default_f32("CameraScaleZoom");
+        ui.slider_set_value(&p(CAMZOOM), def_zoom, true);
         // GVar GameSpeed (code default 0)
         ui.slider_set_value(&p(GAMESPEED), 0.0, true);
         let want = ui.uvars.default_str("HotkeyConfiguration");
@@ -761,6 +772,14 @@ impl Options {
         if let Some(i) = entries.iter().position(|e| e.param.eq_ignore_ascii_case(&want)) {
             ui.dropdown_select(&p(HOTKEY_DD), i);
         }
+        let mut out = Vec::new();
+        if self.camera_zoom_range.is_some() {
+            out.push(Effect::CameraZoom(def_zoom));
+        }
+        if self.game_speed.is_some() {
+            out.push(Effect::GameSpeed(0.0));
+        }
+        out
     }
 
     // ---------------------------------------------------------- video
@@ -887,27 +906,43 @@ impl Options {
         self.match_preset(ui);
     }
 
-    /// Mode change (`0x67CD00`): the renderer cannot switch display modes,
-    /// so the native failure path runs (`failed_to_change_resolution`,
-    /// revert to the current mode).
-    fn change_mode(&mut self, ui: &mut Ui) {
+    /// Mode change (`0x67CD00`): apply the selected window resolution when valid,
+    /// falling back to `failed_to_change_resolution` if invalid.
+    fn change_mode(&mut self, ui: &mut Ui) -> Option<Effect> {
+        let lb = p(&format!("{RES_DD}/Listbox"));
+        let parsed = ui.listbox_selected(&lb).and_then(|i| ui.listbox_entries(&lb).get(i).cloned()).and_then(|e| {
+            let mut it = e.param.split_whitespace();
+            let w: i32 = it.next()?.parse().ok()?;
+            let h: i32 = it.next()?.parse().ok()?;
+            (w >= 640 && h >= 480).then_some((w, h))
+        });
+        if let Some((w, h)) = parsed {
+            self.current_mode = (w, h);
+            self.resolution_dirty = false;
+            ui.uvars.set_i32("ResolutionX", w);
+            ui.uvars.set_i32("ResolutionY", h);
+            return Some(Effect::Resolution(w, h));
+        }
         let text = ui.strings.resolve("#failed_to_change_resolution");
         let ok = ui.strings.resolve("#button_ok");
         self.resolution_dirty = false;
         self.fill_resolutions(ui);
         ui.show_message_box(SHARED, MessageBoxRequest { text, buttons: vec![(ok, String::new())] });
+        None
     }
 
-    fn apply_video(&mut self, ui: &mut Ui) -> bool {
+    fn apply_video(&mut self, ui: &mut Ui) -> (bool, Vec<Effect>) {
+        let mut out = Vec::new();
         if self.resolution_dirty {
-            self.change_mode(ui);
-            // the dialog stays open (dialog+0xFC = 0)
-            return false;
+            match self.change_mode(ui) {
+                Some(eff) => out.push(eff),
+                None => return (false, out),
+            }
         }
         self.write_toggles(ui, "VideoPage/");
         ui.uvars.set_i32("TerrainQuadSize", if Self::toggle_on(ui, DOUBLE_DENSITY) { 1 } else { 2 });
         self.write_sliders(ui, "VideoPage/");
-        true
+        (true, out)
     }
 
     fn defaults_video(&mut self, ui: &mut Ui) {
@@ -1027,25 +1062,30 @@ impl Options {
     // ---------------------------------------------------------- tabs
 
     /// `0x674920`: case-sensitive tab name match.
-    fn select_tab_name(&mut self, ui: &mut Ui, name: &str) {
+    fn select_tab_name(&mut self, ui: &mut Ui, name: &str) -> Vec<Effect> {
         if let Some(i) = PAGES.iter().take(self.page_count()).position(|(t, _, _)| *t == name) {
-            self.select_tab(ui, i);
+            self.select_tab(ui, i)
         } else {
             // keep the radio group on the current page
-            self.select_tab(ui, self.current);
+            self.select_tab(ui, self.current)
         }
     }
 
     /// SelectTab (`0x5DF250`) with the VideoPage CanLeave (`0x67CFF0`).
-    fn select_tab(&mut self, ui: &mut Ui, i: usize) {
+    fn select_tab(&mut self, ui: &mut Ui, i: usize) -> Vec<Effect> {
+        let mut out = Vec::new();
         if i != self.current && self.current == 1 && self.resolution_dirty {
-            self.change_mode(ui);
-            // leaving is refused this time
-            self.flags_for_current(ui);
-            return;
+            match self.change_mode(ui) {
+                Some(eff) => out.push(eff),
+                None => {
+                    self.flags_for_current(ui);
+                    return out;
+                }
+            }
         }
         self.current = i;
         self.flags_for_current(ui);
+        out
     }
 
     fn flags_for_current(&self, ui: &mut Ui) {
@@ -1065,10 +1105,11 @@ impl Options {
         };
         let mut out = Vec::new();
         match name {
-            "OptionsPanelSelectTab" => self.select_tab_name(ui, arg),
+            "OptionsPanelSelectTab" => out.extend(self.select_tab_name(ui, arg)),
             "OptionsOK" => {
                 self.apply_gameplay(ui);
-                let video_done = self.apply_video(ui);
+                let (video_done, video_eff) = self.apply_video(ui);
+                out.extend(video_eff);
                 self.apply_audio(ui);
                 out.extend(self.apply_network(ui));
                 if self.has_metagame {
@@ -1089,6 +1130,12 @@ impl Options {
             }
             "OptionsCancel" => {
                 out.extend(self.cancel_audio(ui));
+                if self.camera_zoom_range.is_some() {
+                    out.push(Effect::CameraZoom(self.live_zoom));
+                }
+                if let Some(speed) = self.live_speed {
+                    out.push(Effect::GameSpeed(speed));
+                }
                 self.resolution_dirty = false;
                 self.hide(ui);
                 out.push(Effect::Closed);
@@ -1103,7 +1150,7 @@ impl Options {
                 );
             }
             "OptionsDefaults" => {
-                self.defaults_gameplay(ui);
+                out.extend(self.defaults_gameplay(ui));
                 self.defaults_video(ui);
                 out.extend(self.defaults_audio(ui));
                 self.defaults_network(ui);

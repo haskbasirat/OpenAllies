@@ -107,6 +107,28 @@ fn rel(path: &str) -> &str {
 }
 
 impl Panels {
+    /// Close any open side panel (`Esc` priority before opening GameMenuDialog).
+    pub fn close_any(&mut self, ui: &mut Ui) -> bool {
+        let mut closed = false;
+        if self.objectives {
+            self.set_objectives(ui, false);
+            closed = true;
+        }
+        if self.technology {
+            self.set_technology(ui, false);
+            closed = true;
+        }
+        if self.log {
+            self.set_log(ui, false);
+            closed = true;
+        }
+        if self.politics {
+            self.set_politics(ui, false);
+            closed = true;
+        }
+        closed
+    }
+
     /// The display toggles and close commands. `true` = handled.
     pub fn command(&mut self, ui: &mut Ui, cmd: &str) -> bool {
         match cmd {

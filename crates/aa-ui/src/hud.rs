@@ -343,10 +343,11 @@ fn floater(ui: &Ui, file_node: &str, kind: i32) -> Widget {
     match kind {
         1 => {
             let mut g = w(C::Panel, "Groups");
-            for _ in 0..10 {
+            for i in 0..10 {
                 // 0x6077B0: push button with the GroupDecal client
                 let mut b = w(C::PushButton, "GroupButton");
                 b.client_name = "GroupDecal".into();
+                b.command = Some(format!("SelectGroup {i}"));
                 b.add_child(w(C::Decal, "GroupDecal"));
                 g.add_child(b);
             }
@@ -397,6 +398,7 @@ fn company_display(ui: &Ui) -> Widget {
     // 0x628940: PortraitButton (client Portrait), DescriptionLabel
     let mut pb = w(C::PushButton, "PortraitButton");
     pb.client_name = "Portrait".into();
+    pb.command = Some("CenterOnSelection".into());
     pb.add_child(w(C::Model, "Portrait"));
     d.add_child(pb);
     // banner button with the Banner model client
@@ -1492,20 +1494,6 @@ impl Hud {
         let Some(r0) = ui.widget(&u0).map(|x| x.root.outer.rect) else { return };
         let (uw, uh) = ((r0.r - r0.l) / g.sx, (r0.b - r0.t) / g.sy);
         let prec = ui.precision;
-        // 0x5E28E0: rect * f32(1 / scale), relative to the parent's
-        let rel_rect = |ui: &Ui, path: &str| -> Option<[f32; 4]> {
-            let r = ui.widget(path)?.root.outer.rect;
-            let pr = ui.widget(p)?.root.outer.rect;
-            let ix = prec.div(1.0, g.sx as f64) as f32 as f64;
-            let iy = prec.div(1.0, g.sy as f64) as f32 as f64;
-            let m = |v: f32, s: f64| prec.mul(v as f64, s) as f32 as f64;
-            Some([
-                prec.sub(m(r.l, ix), m(pr.l, ix)) as f32,
-                prec.sub(m(r.t, iy), m(pr.t, iy)) as f32,
-                prec.sub(m(r.r, ix), m(pr.l, ix)) as f32,
-                prec.sub(m(r.b, iy), m(pr.t, iy)) as f32,
-            ])
-        };
         let slots = &c.slots;
         let n = slots.len().min(9);
         let mut x = bh;
@@ -1546,18 +1534,19 @@ impl Hud {
             }
             let (ul, ut, ur, ub);
             if new_col {
-                ui.set_position(&up, x, bv);
+                let uy = bv;
+                ui.set_position(&up, x, uy);
+                (ul, ut, ur, ub) = (x, uy, x + uw, uy + uh);
                 if i + 1 < slots.len() && slots[i].position != slots[i + 1].position && slots[i].definition != slots[i + 1].definition {
                     x = uw + hsep + x;
                 }
                 new_col = false;
-                ui.layout();
-                let r = rel_rect(ui, &up).unwrap_or_default();
-                (ul, ut, ur, ub) = (r[0], r[1], r[2], r[3]);
                 min_l = if min_l >= ul { ul } else { min_l };
                 min_t = if min_t >= ut { ut } else { min_t };
             } else {
-                ui.set_position(&up, x, vsep + bv + uh);
+                let uy = vsep + bv + uh;
+                ui.set_position(&up, x, uy);
+                (ul, ut, ur, ub) = (x, uy, x + uw, uy + uh);
                 let mut xt = x;
                 if first_in_col {
                     xt -= bh;
@@ -1565,9 +1554,6 @@ impl Hud {
                 }
                 x = uw + hsep + xt;
                 new_col = true;
-                ui.layout();
-                let r = rel_rect(ui, &up).unwrap_or_default();
-                (ul, ut, ur, ub) = (r[0], r[1], r[2], r[3]);
                 if slots[i].position != slots[prev].position {
                     min_l = if min_l >= ul { ul } else { min_l };
                     min_t = if min_t >= ut { ut } else { min_t };

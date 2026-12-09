@@ -72,9 +72,15 @@ pub fn lobby_menu(ui: &mut Ui) {
     logo.set_enabled(false);
     m.add_child(logo);
     let mut browser = Widget::new(C::Panel, "ServerBrowserPanel", false);
-    browser.add_child(Widget::composite(C::Listbox, "ServerListBox", false));
-    for header in ["PasswordButton", "ServerNameButton", "PlayersButton", "PingButton", "MapButton"] {
-        browser.add_child(Widget::toggle_button(header, false, ""));
+    let mut lb = Widget::composite(C::Listbox, "ServerListBox", false);
+    if let Some(l) = lb.listbox_mut() {
+        l.on_double = aa_ui::controls::ListCallback::Command("LobbyJoin".into());
+    }
+    browser.add_child(lb);
+    for (idx, header) in ["PasswordButton", "ServerNameButton", "PlayersButton", "PingButton", "MapButton"].iter().enumerate() {
+        let mut h = Widget::toggle_button(header, false, &format!("LobbySort {idx}"));
+        h.radio_group = 1;
+        browser.add_child(h);
     }
     m.add_child(browser);
     m.add_child(Widget::push_button("RefreshButton", false, "LobbyRefreshServerList"));
@@ -94,6 +100,26 @@ pub fn lobby_menu(ui: &mut Ui) {
         ui.with_widget("LobbyMenu/ServerBrowserPanel", |p| aa_ui::geometry::set_size(p, w, h));
     }
     ui.layout();
+}
+
+/// Format a ServerBrowserPanel list row with `<SetX=...>` aligned to header buttons.
+pub(super) fn browser_row(ui: &Ui, locked: bool, name: &str, players: &str, ping: &str, map: &str) -> String {
+    let base = "Root/LobbyMenu/ServerBrowserPanel";
+    let sx = if ui.reference.width > 0.0 { ui.screen.width as f32 / ui.reference.width } else { 1.0 };
+    let l0 = ui.widget(&format!("{base}/ServerListBox")).map(|w| w.root.outer.rect.l).unwrap_or(0.0);
+    let col = |btn: &str, fallback: f32| -> i32 {
+        ui.widget(&format!("{base}/{btn}"))
+            .map(|w| (w.root.outer.rect.l - l0).max(0.0))
+            .filter(|&x| x > 1.0)
+            .unwrap_or(fallback * sx)
+            .round() as i32
+    };
+    let name_x = col("ServerNameButton", 30.0);
+    let players_x = col("PlayersButton", 290.0);
+    let ping_x = col("PingButton", 385.0);
+    let map_x = col("MapButton", 460.0);
+    let lock = if locked { "*" } else { "" };
+    format!("{lock}<SetX={name_x}>{name}<SetX={players_x}>{players}<SetX={ping_x}>{ping}<SetX={map_x}>{map}")
 }
 
 /// `string full_R = +719` of the lobby's file, as a size.
@@ -171,6 +197,9 @@ pub struct Lan {
     joining: Option<Joining>,
     /// The LAN list, while the lobby is open.
     browser: Option<browse::Browser>,
+    /// Active server browser sort column (0=password, 1=name, 2=players, 3=ping, 4=map) and direction.
+    pub(super) sort_col: usize,
+    pub(super) sort_asc: bool,
     /// A password box waits for a session that refused (`Joining` stays).
     asking_password: bool,
     /// The Internet button's side (`eos.rs`).
@@ -260,6 +289,8 @@ impl Lan {
             resolving: None,
             joining: None,
             browser: None,
+            sort_col: 1,
+            sort_asc: true,
             asking_password: false,
             online: Default::default(),
         }
@@ -362,6 +393,20 @@ impl Lan {
                 ui.with_widget("LobbyMenu/LANButtonsPanel/JoinButton", |w| w.set_enabled(false));
                 if let Some(b) = &mut self.browser {
                     b.refresh();
+                }
+                return Some(Action::None);
+            }
+            c if c.starts_with("LobbySort ") => {
+                if let Ok(col) = c["LobbySort ".len()..].trim().parse::<usize>() {
+                    if self.sort_col == col {
+                        self.sort_asc = !self.sort_asc;
+                    } else {
+                        self.sort_col = col;
+                        self.sort_asc = true;
+                    }
+                    self.rebuild_lan_rows(ui);
+                    #[cfg(feature = "eos")]
+                    self.rebuild_online_rows(ui);
                 }
                 return Some(Action::None);
             }
@@ -665,6 +710,34 @@ impl Lan {
         }
     }
 
+    fn rebuild_lan_rows(&mut self, ui: &mut Ui) {
+        let Some(b) = &mut self.browser else { return };
+        let keep = ui.listbox_selected(SERVER_LIST).and_then(|s| ui.listbox_entries(SERVER_LIST).get(s).map(|e| e.param.clone()));
+        let col = self.sort_col;
+        let asc = self.sort_asc;
+        b.games.sort_by(|a, b| {
+            let ord = match col {
+                0 => a.info.password.cmp(&b.info.password),
+                2 => a.info.players.cmp(&b.info.players).then(a.info.max_players.cmp(&b.info.max_players)),
+                3 => a.ping_ms.cmp(&b.ping_ms),
+                4 => a.info.map.to_ascii_lowercase().cmp(&b.info.map.to_ascii_lowercase()),
+                _ => a.info.name.to_ascii_lowercase().cmp(&b.info.name.to_ascii_lowercase()),
+            };
+            if asc { ord } else { ord.reverse() }
+        });
+        ui.listbox_clear(SERVER_LIST);
+        for (i, g) in b.games.iter().enumerate() {
+            let players = format!("{}/{}", g.info.players, g.info.max_players);
+            let ping = format!("{}", g.ping_ms);
+            let row = browser_row(ui, g.info.password, &g.info.name, &players, &ping, &g.info.map);
+            ui.listbox_add(SERVER_LIST, &row, &g.address.to_string());
+            if keep.as_deref() == Some(&*g.address.to_string()) {
+                ui.listbox_select(SERVER_LIST, i, false);
+            }
+        }
+        ui.layout();
+    }
+
     /// One frame of the lobby: the list's answers, the address being looked up,
     /// the box of a join.
     fn lobby_frame(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
@@ -673,7 +746,7 @@ impl Lan {
             let selected = ui.listbox_selected(SERVER_LIST).is_some();
             let mut changed = false;
             ui.with_widget("LobbyMenu/LANButtonsPanel/JoinButton", |w| {
-                if (w.flags & 4 != 0) != selected {
+                if (w.flags & aa_ui::state::widget_flag::ENABLED != 0) != selected {
                     w.set_enabled(selected);
                     changed = true;
                 }
@@ -685,16 +758,7 @@ impl Lan {
         if let Some(b) = &mut self.browser
             && b.pump()
         {
-            let keep = ui.listbox_selected(SERVER_LIST).and_then(|s| ui.listbox_entries(SERVER_LIST).get(s).map(|e| e.param.clone()));
-            ui.listbox_clear(SERVER_LIST);
-            for (i, g) in b.games.iter().enumerate() {
-                let row = format!("{}    {}/{}    {}    {}", g.info.name, g.info.players, g.info.max_players, g.ping_ms, g.info.map);
-                ui.listbox_add(SERVER_LIST, &row, &g.address.to_string());
-                if keep.as_deref() == Some(&*g.address.to_string()) {
-                    ui.listbox_select(SERVER_LIST, i, false);
-                }
-            }
-            ui.layout();
+            self.rebuild_lan_rows(ui);
         }
         if let Some(r) = &self.resolving
             && let Some(found) = r.answer.lock().ok().and_then(|mut a| a.take())
@@ -761,7 +825,7 @@ impl Lan {
             }
             // 0x69D6C0 MoveHere: this player into the slot's kingdom
             "StagingMoveHere" => {
-                if let Some(ids) = custom.net_slot_ids(ui, widget) {
+                if let Some(ids) = custom.selected_net_slot_ids().or_else(|| custom.net_slot_ids(ui, widget)) {
                     self.with_node(|node| {
                         if let Some(me) = node.local_player() {
                             let _ = node.request(d::SET_PLAYER_KINGDOM_REQUEST, &[Field::Player(me), Field::Text(units(&ids))]);
@@ -780,7 +844,7 @@ impl Lan {
             }
             // the chat line (`ChatMessage`, public 0x755E00)
             "ChatMessage" => {
-                let path = "Root/StagingMenu/StagingChatPanel/MessageEntryPanel/MessageEditbox";
+                let path = "Root/StagingMenu/StagingChatPanel/MessageLogPanel/MessageEditbox";
                 let line = ui.editbox_text(path).unwrap_or_default();
                 if !line.is_empty() {
                     ui.editbox_set_text(path, "");
@@ -804,7 +868,10 @@ impl Lan {
                         if let Some((id, true)) = holder {
                             let _ = node.request(d::SET_PLAYER_KINGDOM_REQUEST, &[Field::Player(id), Field::Text(Vec::new())]);
                         }
-                    } else if holder.is_none() {
+                    } else if holder.is_none() || matches!(holder, Some((_, true))) {
+                        if let Some((id, true)) = holder {
+                            let _ = node.request(d::SET_PLAYER_KINGDOM_REQUEST, &[Field::Player(id), Field::Text(Vec::new())]);
+                        }
                         let profile = if arg == "_random" { Vec::new() } else { units(&arg) };
                         let name = units("Computer");
                         let _ = node.request(d::CREATE_EXPLICIT_AI_REQUEST, &[Field::Text(units(&ids)), Field::Text(profile), Field::Text(name)]);
