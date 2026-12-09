@@ -862,6 +862,37 @@ pub(in crate::movement) fn guard_actor_state_in(world: &World, o: OrgId, a: &Are
     eval_guard_actor_state(world, o, a)
 }
 
+/// Active actor target of a regiment's hosted Mind command state for UI waypoint
+/// markers (`0x6252A0` / `0x624F80`): `GUARD` on a thing (`waypoint_defend_actor`)
+/// or `KILL` on an enemy (`waypoint_attack_actor`, kept while `ENGAGE`/`CHASING`
+/// runs on top of it).
+pub(in crate::movement) fn org_mind_waypoint_target(world: &World, o: OrgId) -> Option<(TargetRef, &'static str)> {
+    let k = key(o);
+    let mind = world.books.minds.arena.mind(MindId(k)).ok()?;
+    let mut has_kill = false;
+    let mut has_guard = false;
+    for st in mind.stack.iter().flatten() {
+        match world.books.minds.owner(*st).map(|x| x.1) {
+            Some(KILL) => has_kill = true,
+            Some(GUARD) => has_guard = true,
+            _ => {}
+        }
+    }
+    if has_guard {
+        let g = world.books.minds.word(k, GUARDED);
+        if let Some(t) = resolve_gtid(world, g) {
+            return Some((t, "waypoint_defend_actor"));
+        }
+    }
+    if has_kill {
+        let g = world.books.minds.word(k, KILL_TARGET);
+        if let Some(t) = resolve_gtid(world, g) {
+            return Some((t, "waypoint_attack_actor"));
+        }
+    }
+    None
+}
+
 /// Organization +0x74 as `0x57BFF0` chooses it from the current state's
 /// formation_required (`0x4D49B0(4)`, its +0x20): DESIRED +0x70, BROKEN none, COMBAT the
 /// layout's +0x44, RETREAT the layout's +0x48. `top` is the Mind's current state.

@@ -444,12 +444,11 @@ pub fn update(
     let view_pos: HashMap<u32, Vec3> = views.iter().map(|(v, tf)| (v.id, tf.translation())).collect();
     let badges = hq_badges(w, &mut art);
     let flash_on = (time.elapsed_secs() / FLASH_SECONDS) as u64 % 2 == 0;
-    // the focused organizations (0x458ED0: the focus VFX runs for an
-    // object flagged hovered or selected, 0x8000 / 0x10000, or whose
-    // organization's is; the selection VFX of organizations is
-    // /special/empty.NIF): the hovered member's, the selected ones and the
-    // organization of a selected structure (the original's selected HQ
-    // shows its banner's green corners, original-ui/06-corps.png)
+    // Focused organizations (0x458ED0): focus VFX (`banner_focus_vfx`,
+    // BannerFocus.NIF) runs only for view flags 0x8000 (hovered / drag-box
+    // candidate), 0x10000 (UI-focused), or active target flash (0x459600).
+    // Selected organizations (bit 17, 0x20000) show `VFXMoraleBar` only;
+    // `banner_selection_vfx` is `/special/empty.NIF` (Data/Effects/game_vfx.tgi).
     let selected: Vec<u32> = b.selection.iter().filter_map(|u| match u {
         Unit::Org(o) => Some(*o),
         Unit::Actor(a) => w.actor(*a).and_then(|x| x.org),
@@ -457,13 +456,7 @@ pub fn update(
     let mut focused: Vec<u32> = sel.hover.and_then(|id| w.actor(id)).and_then(|a| a.org).into_iter().collect();
     // the dragged box's candidates (0x4371A0: view flag 0x8000)
     focused.extend(sel.box_candidates.iter().filter_map(|u| if let Unit::Org(o) = u { Some(*o) } else { None }));
-    for u in &b.selection {
-        match u {
-            Unit::Org(o) => focused.push(*o),
-            Unit::Actor(a) => focused.extend(w.actor(*a).and_then(|x| x.org)),
-        }
-    }
-    // a trigger's flash (0x459600) shows the same VFX, blinking
+    // a target/trigger flash (0x459600) shows the same VFX, blinking
     focused.extend(flash.orgs.iter().filter(|(_, s)| flash.lit(**s, time.elapsed_secs())).map(|(o, _)| *o));
     let mut want: Vec<(Handle<StandardMaterial>, Transform)> = Vec::new();
     let mut placed = Vec::new();

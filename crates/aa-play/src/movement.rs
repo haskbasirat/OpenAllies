@@ -1607,6 +1607,56 @@ pub(crate) fn org_move_active(world: &World, o: OrgId) -> bool {
 pub(crate) fn org_guard_actor_state(world: &World, o: OrgId) -> GuardActorState {
     regiment::fight::guard_actor_state_in(world, o, &world.books.minds.arena)
 }
+
+/// Active actor-targeted order for UI waypoint markers (`0x6252A0` / `0x624F80`):
+/// returns the live target (`TargetRef::Org` when it belongs to an organization,
+/// else `TargetRef::Actor`) and the `Effects/waypoints.tgi` VFX IDS
+/// (`waypoint_attack_actor`, `waypoint_move_actor`, or `waypoint_defend_actor`).
+pub fn actor_waypoint_target(world: &World, unit: Unit) -> Option<(crate::combat::TargetRef, &'static str)> {
+    let unit_kingdom = match unit {
+        Unit::Org(o) => world.orgs.get(o as usize).filter(|g| g.alive).map(|g| g.kingdom),
+        Unit::Actor(a) => world.actor(a).filter(|x| x.alive).and_then(|x| x.kingdom),
+    }?;
+    if let Unit::Org(o) = unit {
+        if let Some(hit) = regiment::fight::org_mind_waypoint_target(world, o) {
+            return Some(hit);
+        }
+    }
+    let order_move = match unit {
+        Unit::Org(o) => world.movement.orgs.get(o as usize).map(|m| &m.order),
+        Unit::Actor(a) => world.movement.actors.get(a as usize).map(|m| &m.order),
+    };
+    if let Some(om) = order_move.filter(|om| om.active) {
+        if let Some(target_actor) = om.target {
+            let tref = crate::combat::target_ref(world, target_actor);
+            if crate::combat::target_alive(world, tref) {
+                let target_kingdom = match tref {
+                    crate::combat::TargetRef::Org(o) => world.orgs.get(o as usize).map(|g| g.kingdom),
+                    crate::combat::TargetRef::Actor(a) => world.actor(a).and_then(|x| x.kingdom),
+                };
+                // 0x6252A0: actor order on an enemy uses the kill command's actor VFX
+                // (`waypoint_attack_actor`), otherwise the move command's (`waypoint_move_actor`).
+                let vfx = if crate::setup::relation(world, Some(unit_kingdom), target_kingdom) == crate::books::ENEMY {
+                    "waypoint_attack_actor"
+                } else {
+                    "waypoint_move_actor"
+                };
+                return Some((tref, vfx));
+            }
+        }
+    }
+    let order = match unit {
+        Unit::Org(o) => world.orgs.get(o as usize).map(|g| &g.order),
+        Unit::Actor(a) => world.actor(a).map(|x| &x.order),
+    };
+    if let Some(Order::Attack { target }) = order {
+        let tref = crate::combat::target_ref(world, *target);
+        if crate::combat::target_alive(world, tref) {
+            return Some((tref, "waypoint_attack_actor"));
+        }
+    }
+    None
+}
 /// (orders) 0x52CE70 on the Move state's path (Mind vt+44), from the organization.
 pub(crate) fn org_path_left(world: &World, o: OrgId) -> f32 {
     let Some(m) = world.movement.orgs.get(o as usize) else { return 0.0 };

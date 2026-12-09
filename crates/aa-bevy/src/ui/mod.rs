@@ -87,7 +87,8 @@ impl Plugin for UiPlugin {
             .init_resource::<order_marks::Issued>()
             .init_resource::<zone_border::ZoneBorder>()
             .add_systems(Last, (quit, long_frames, order_marks::drop_stale))
-            .add_systems(Update, (script::run, front::frame, game_event_fx, minimap_update, portrait::update, names::place, render::update_camera, render::paint, selection::cursor).chain())
+            .add_systems(Update, (script::run, front::frame, game_event_fx, minimap_update, portrait::update, names::place, render::update_camera, render::paint).chain())
+            .add_systems(Update, selection::cursor.after(render::paint).after(crate::input::battle_input))
             .add_systems(
                 Update,
                 (selection::update, banners::update).after(crate::input::battle_input).run_if(in_state(crate::session::AppState::Battle)),
@@ -104,8 +105,8 @@ impl Plugin for UiPlugin {
             .add_systems(Update, zone_border::update.after(crate::session::step_battle))
             // the placement's impact preview for the next HUD update
             .add_systems(Update, placement_impact.after(crate::input::battle_input))
-            // the selected units' order waypoints (0x627D90), after the tick
-            .add_systems(Update, order_marks::fill_waypoints.after(crate::input::battle_input).after(crate::session::step_battle))
+            // the selected units' order waypoints (0x627D90), after the tick and banners
+            .add_systems(Update, order_marks::fill_waypoints.after(crate::input::battle_input).after(crate::session::step_battle).after(banners::update))
             .add_systems(
                 Update,
                 fog::hide_unseen.after(crate::session::step_battle).after(crate::battle_view::sync_actors).run_if(in_state(crate::session::AppState::Battle)),

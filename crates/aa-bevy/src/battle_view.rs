@@ -72,6 +72,9 @@ pub struct Library {
     rigs: HashMap<(String, [u8; 3]), Option<Arc<Rig>>>,
     textures: HashMap<(String, Kind), Option<Handle<Image>>>,
     extras: HashMap<String, Option<Arc<Extras>>>,
+    /// Cached `0x878790` ground-slice half-extents `(half_x, half_y)` in render-local
+    /// space (`x` = side / native X, `z` = forward / native -Y), computed once on model load.
+    ground_extents: HashMap<String, (f32, f32)>,
     /// KF clips baked on the models (the character animations a rig lacks),
     /// by model, KF, parts and the nodes held from before.
     kf: HashMap<(String, String, bool, Option<Held>), KfSlot>,
@@ -144,6 +147,7 @@ impl Library {
             rigs: HashMap::new(),
             textures: HashMap::new(),
             extras: HashMap::new(),
+            ground_extents: HashMap::new(),
             kf: HashMap::new(),
             held_used: HashMap::new(),
             blends: HashMap::new(),
@@ -370,6 +374,52 @@ impl Library {
         self.extras.get(&path.to_ascii_lowercase().replace('\\', "/")).cloned().flatten()
     }
 
+    /// `0x878790` ground-slice model half-extents `(half_x, half_y)` in render-local
+    /// space (`x` = side / native model X, `z` = forward / native model -Y).
+    pub fn ground_half_extents(&self, path: &str) -> Option<(f32, f32)> {
+        self.ground_extents.get(&path.to_ascii_lowercase().replace('\\', "/")).copied()
+    }
+
+    fn record_ground_extents(&mut self, path: &str, meshes: &[aa_assets::PreparedMesh]) {
+        const GROUND_SLICE: f32 = 0.1; // 0x9FE0C0
+        let key = path.to_ascii_lowercase().replace('\\', "/");
+        if self.ground_extents.contains_key(&key) {
+            return;
+        }
+        let mut min_y = f32::MAX;
+        let mut all_x = 0.0f32;
+        let mut all_z = 0.0f32;
+        let mut any = false;
+        for m in meshes.iter().filter(|m| !m.indices.is_empty()) {
+            for v in &m.vertices {
+                let p = v.position;
+                min_y = min_y.min(p[1]);
+                all_x = all_x.max(p[0].abs());
+                all_z = all_z.max(p[2].abs());
+                any = true;
+            }
+        }
+        if !any {
+            return;
+        }
+        let base_y = min_y.max(0.0); // 0x87AC6B
+        let mut slice_x = 0.0f32;
+        let mut slice_z = 0.0f32;
+        let mut any_slice = false;
+        for m in meshes.iter().filter(|m| !m.indices.is_empty()) {
+            for v in &m.vertices {
+                let p = v.position;
+                if p[1] - base_y < GROUND_SLICE {
+                    slice_x = slice_x.max(p[0].abs());
+                    slice_z = slice_z.max(p[2].abs());
+                    any_slice = true;
+                }
+            }
+        }
+        let ext = if any_slice && (slice_x > 0.0 || slice_z > 0.0) { (slice_x, slice_z) } else { (all_x, all_z) };
+        self.ground_extents.insert(key, ext);
+    }
+
     fn static_model(&mut self, path: &str, team: [u8; 3], assets: &mut Assets<Mesh>, materials: &mut Assets<OriginalMaterial>, images: &mut Assets<Image>) -> Option<Parts> {
         let key = (path.to_ascii_lowercase(), team);
         if let Some(m) = self.models.get(&key) {
@@ -389,6 +439,7 @@ impl Library {
                     src.push((mesh.material.texture.clone(), mesh.material.clone()));
                 }
                 self.parts_src.insert(key.clone(), Arc::new(src));
+                self.record_ground_extents(path, &model.meshes);
                 let drawn: Vec<&aa_assets::PreparedMesh> = model.meshes.iter().filter(|m| !m.indices.is_empty()).collect();
                 self.make_extras(path, &drawn, assets);
                 Some(Arc::new(parts))
@@ -413,6 +464,7 @@ impl Library {
                 let mut extras = None;
                 if let Ok(mut model) = self.store.load_model(&asset.source).map_err(|e| e.to_string()).and_then(|m| m.prepare().map_err(|e| e.to_string())) {
                     let _ = self.fixes.apply(&self.store, &mut model);
+                    self.record_ground_extents(path, &model.meshes);
                     if model.meshes.len() == asset.meshes.len() {
                         for (rig, mesh) in asset.meshes.iter_mut().zip(&model.meshes) {
                             rig.material = mesh.material.clone();
@@ -2295,11 +2347,17 @@ pub fn draw_ghost(
         let parent = commands.spawn((Transform::default(), Visibility::Hidden)).id();
         for (mesh, material) in parts.iter() {
             let Some(base) = materials.get(material).cloned() else { continue };
-            // ghost_vfx: the whole model at alpha 0.5; no fog over a preview.
+            // Placement preview (0x693AE0 -> 0x6938B0 -> 0x43CD00 -> 0x444EF0):
+            // the original renders the unpack/build preview solid opaque (no fog,
+            // no shadow; VFXGhosting is rejected on the fresh ghost VObject whose
+            // fog state +0x18 is 0), and multiplies ambient/diffuse/emissive by
+            // (1, 0, 0) while illegal (`0x693A10` VFXIllegalPlacement).
             let mut plain = base;
-            plain.base.alpha_mode = AlphaMode::Blend;
-            let a = plain.base.base_color.alpha();
-            plain.base.base_color.set_alpha(a * g.alpha);
+            if g.alpha < 0.999 {
+                plain.base.alpha_mode = AlphaMode::Blend;
+                let a = plain.base.base_color.alpha();
+                plain.base.base_color.set_alpha(a * g.alpha);
+            }
             plain.extension.params.sun.w = 1.0;
             // illegal_placement_vfx: TINT colour 1,0,0 (KKC_VFXMaterialModifier
             // 0x449920 -> 0x717E40, lirp off, pct 1: factor = lerp(white,

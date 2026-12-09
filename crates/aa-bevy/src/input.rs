@@ -252,9 +252,11 @@ fn kind_of(b: &Battle, u: Unit) -> Kind {
         return Kind::Mover;
     }
     let mind = has(7) || has(23) || has(8);
-    // ActorData 0x468995: bit 29 (static) stays unless a mover with speed,
-    // an organization or a projectile
-    let fixed = !((mover && d.speed_max > 0.0) || has(7) || has(1));
+    // 0x640749 -> 0x4D12C0 (Thing flag 29 static, or immobile states 34/26/36/25
+    // from 0x4D10A0): deployed/unpacking/packing HQs and static building
+    // organizations fall through to Kind::Plain (0x20) rather than Kind::Mind
+    // (0x40/0x80), so box-selecting over troops + buildings picks only troops.
+    let fixed = aa_play::orders::mask::is_immobile(w, u);
     if mind && !fixed {
         Kind::Mind
     } else if has(12) {
@@ -1513,27 +1515,29 @@ fn selected_recruiting_building(b: &Battle) -> Option<ActorId> {
     }
 }
 
-/// Flash a targeted unit's banner or building frame (AVars UIVObjFlashToggleSeconds
-/// and UIVObjFlashTogglesWhenTargeted) when a player order targets it.
+/// Flash a targeted unit's banner and all living members (0x459600, AVars
+/// UIVObjFlashToggleSeconds and UIVObjFlashTogglesWhenTargeted) when a player
+/// order targets it.
 fn flash_target(flash: &mut crate::ui::objectives::ViewFlash, ui: &aa_ui::ui::Ui, w: &aa_play::World, target: Unit, now: f32) {
     let avar = |k: &str, d: f32| ui.avars.get(k).and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(d);
     flash.period = avar("UIVObjFlashToggleSeconds", 0.25);
     flash.toggles = avar("UIVObjFlashTogglesWhenTargeted", 8.0);
-    match target {
-        Unit::Org(o) => {
-            flash.orgs.insert(o, now);
-            if let Some(org) = w.orgs.get(o as usize) {
-                for &m in &org.members {
-                    if w.actor(m).is_some_and(|a| a.alive && w.data.def(a.def).class == Some(DefClass::Building)) {
-                        flash.actors.insert(m, now);
-                    }
+    let flash_org = |flash: &mut crate::ui::objectives::ViewFlash, o: aa_play::OrgId| {
+        flash.orgs.insert(o, now);
+        if let Some(org) = w.orgs.get(o as usize) {
+            for &m in &org.members {
+                if w.actor(m).is_some_and(|a| a.alive && !a.removed) {
+                    flash.actors.insert(m, now);
                 }
             }
         }
+    };
+    match target {
+        Unit::Org(o) => flash_org(flash, o),
         Unit::Actor(a) => {
             flash.actors.insert(a, now);
             if let Some(o) = w.actor(a).and_then(|x| x.org) {
-                flash.orgs.insert(o, now);
+                flash_org(flash, o);
             }
         }
     }
@@ -1543,12 +1547,12 @@ fn flash_target(flash: &mut crate::ui::objectives::ViewFlash, ui: &aa_ui::ui::Ui
 /// no order button armed (`attack`, `bombard`, `bombard_invalid`, `repair`, `construct`).
 fn compute_hover_cursor(b: &Battle, hover: Option<ActorId>) -> Option<&'static str> {
     let hover_id = hover?;
-    if b.selection.is_empty() || selected_recruiting_building(b).is_some() {
+    if b.selection.is_empty() {
         return None;
     }
     let ha = b.world.actor(hover_id).filter(|a| a.alive)?;
     let target = unit_of(b, hover_id)?;
-    let rel = aa_play::setup::relation(&b.world, Some(b.local), ha.kingdom);
+    let rel = aa_play::setup::relation(&b.world, Some(b.local), unit_kingdom(b, target));
     let movable = own_movable(b);
     if movable.is_empty() {
         return None;

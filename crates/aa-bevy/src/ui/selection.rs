@@ -65,9 +65,8 @@ pub struct SelectionArt {
     health: Bar,
     health_medium: Bar,
     supply: Bar,
-    /// Focused and selected decals per relation (0 self, 1 friend, 2 neutral, 3 enemy).
+    /// Focused decals per relation (0 self, 1 friend, 2 neutral, 3 enemy).
     focused_square: Vec<Handle<StandardMaterial>>,
-    selected_square: Vec<Handle<StandardMaterial>>,
     focused_circle: Vec<Handle<StandardMaterial>>,
     pool: Vec<Entity>,
     /// The focused decals (the hovered object's, a trigger's flashing ones): their
@@ -177,39 +176,19 @@ fn load_art(art: &mut SelectionArt, front: &super::front::Front, images: &mut As
         if let Some(r) = load_png(&conv.join("FocusedSquare.png")) {
             art.focused_square.push(material(images, materials, r, tint));
         }
-        if let Some(r) = load_png(&conv.join("SelectedSquare.png")) {
-            art.selected_square.push(material(images, materials, r, tint));
-        }
         if let Some(r) = load_png(&conv.join("FocusedCircle.png")) {
             art.focused_circle.push(material(images, materials, r, tint));
         }
     }
 }
 
-/// World-space bounds (render coordinates) of an actor's model parts.
-fn bounds(children: Option<&Children>, parts: &Query<(&Aabb, &GlobalTransform)>) -> Option<(Vec3, Vec3)> {
-    let mut lo = Vec3::splat(f32::MAX);
-    let mut hi = Vec3::splat(f32::MIN);
-    let mut any = false;
-    for c in children.into_iter().flatten() {
-        let Ok((aabb, tf)) = parts.get(*c) else { continue };
-        let (c0, e) = (Vec3::from(aabb.center), Vec3::from(aabb.half_extents));
-        for sx in [-1.0, 1.0] {
-            for sy in [-1.0, 1.0] {
-                for sz in [-1.0, 1.0] {
-                    let p = tf.transform_point(c0 + e * Vec3::new(sx, sy, sz));
-                    lo = lo.min(p);
-                    hi = hi.max(p);
-                    any = true;
-                }
-            }
-        }
-    }
-    any.then_some((lo, hi))
-}
-
-/// Actor-local bounds of an actor's model parts (in its facing frame).
-fn local_bounds(tf: &GlobalTransform, children: Option<&Children>, parts: &Query<(&Aabb, &GlobalTransform)>) -> Option<(Vec3, Vec3)> {
+/// Fallback actor-local half-extents `(half_x, half_y)` from child AABBs when
+/// `Library::ground_half_extents` (`0x878790`) has not yet recorded the model.
+fn aabb_half_extents(
+    tf: &GlobalTransform,
+    children: Option<&Children>,
+    parts: &Query<(&Aabb, &GlobalTransform)>,
+) -> Option<(f32, f32)> {
     let inv = tf.affine().inverse();
     let mut lo = Vec3::splat(f32::MAX);
     let mut hi = Vec3::splat(f32::MIN);
@@ -228,7 +207,38 @@ fn local_bounds(tf: &GlobalTransform, children: Option<&Children>, parts: &Query
             }
         }
     }
-    any.then_some((lo, hi))
+    any.then(|| (lo.x.abs().max(hi.x.abs()), lo.z.abs().max(hi.z.abs())))
+}
+
+/// `0x44B7F0` (`VFXProjectedTextureOval::UpdateSize`) -> `0x46DD10`:
+/// converts model ground-slice half-extents `(half_x, half_y)` into full oval
+/// decal dimensions `(size_side, size_forward)` using `VFXProjectedTextureSizeMin`
+/// (0.1), `VFXProjectedTextureSizeDefault` (1.0), and constants `0.5` (`0x9FBDB8`)
+/// and `1.5` (`0xA01458`).
+fn oval_decal_size(half_x: f32, half_y: f32) -> (f32, f32) {
+    const MIN_SIZE: f32 = 0.1;
+    const DEFAULT_SIZE: f32 = 1.0;
+    let mut w = 2.0 * half_x;
+    let mut h = 2.0 * half_y;
+    if w < MIN_SIZE {
+        w = h;
+    }
+    if h < MIN_SIZE {
+        h = w;
+    }
+    if w < MIN_SIZE || h < MIN_SIZE {
+        w = DEFAULT_SIZE;
+        h = DEFAULT_SIZE;
+    }
+    if h > w {
+        let size_forward = ((w * 0.5) / h) * w + h;
+        let size_side = w * 1.5;
+        (size_side, size_forward)
+    } else {
+        let size_forward = h * 1.5;
+        let size_side = ((0.5 * h) / w) * h + w;
+        (size_side, size_forward)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -237,15 +247,14 @@ pub fn update(
     mut art: ResMut<SelectionArt>,
     front: Res<super::front::Front>,
     battle: Option<Res<Battle>>,
+    library: Option<Res<crate::battle_view::Library>>,
     sel: Res<Selecting>,
     flash: Res<super::objectives::ViewFlash>,
     time: Res<Time>,
     cameras: Query<&GlobalTransform, With<NativeCamera>>,
     views: Query<(&ActorView, &GlobalTransform, Option<&Children>)>,
     parts: Query<(&Aabb, &GlobalTransform)>,
-    mut images: ResMut<Assets<Image>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    mut meshes: ResMut<Assets<Mesh>>,
+    (mut images, mut materials, mut meshes): (ResMut<Assets<Image>>, ResMut<Assets<StandardMaterial>>, ResMut<Assets<Mesh>>),
     mut indicators: Query<(&mut Transform, &mut MeshMaterial3d<StandardMaterial>, &mut Visibility), (With<Indicator>, Without<FocusDecal>)>,
     mut focus_q: Query<(&mut MeshMaterial3d<StandardMaterial>, &mut Visibility), (With<FocusDecal>, Without<Indicator>)>,
     drawn_ground: Option<Res<crate::camera::Ground>>,
@@ -260,7 +269,14 @@ pub fn update(
     let back = { let f = cam.forward(); Vec3::new(-f.x, 0.0, -f.z).normalize_or_zero() };
     let by_id: HashMap<u32, (GlobalTransform, Option<&Children>)> = views.iter().map(|(v, tf, c)| (v.id, (*tf, c))).collect();
     let w = &b.world;
-    // (material, transform) of every indicator this frame
+    // Look up cached `0x878790` ground-slice half-extents recorded on model load.
+    let half_extents_of = |a: &aa_play::Actor, tf: &GlobalTransform, children: Option<&Children>| -> (f32, f32) {
+        if let Some(ext) = w.data.def(a.def).model.as_deref().and_then(|m| library.as_deref()?.ground_half_extents(m)) {
+            return ext;
+        }
+        aabb_half_extents(tf, children, &parts).unwrap_or((0.5, 0.5))
+    };
+    // (material, transform) of every status-bar indicator this frame
     let mut want: Vec<(Handle<StandardMaterial>, Transform)> = Vec::new();
     let bar = |bar: &Bar, fraction: f32| -> Option<(Handle<StandardMaterial>, Vec3)> {
         let frames = &bar.frames;
@@ -271,28 +287,35 @@ pub fn update(
         let i = ((1.0 - fraction.clamp(0.0, 1.0)) * (frames.len() - 1) as f32).round() as usize;
         frames.get(i.min(frames.len() - 1)).cloned().map(|m| (m, bar.size.extend(1.0)))
     };
-    let add_bars = |id: u32, want: &mut Vec<(Handle<StandardMaterial>, Transform)>| {
-        let Some(a) = w.actor(id).filter(|a| a.alive) else { return };
+    let mut shown_supply: Vec<u32> = Vec::new();
+    let mut add_bars = |id: u32, selected_actor: bool, want: &mut Vec<(Handle<StandardMaterial>, Transform)>| {
+        let Some(a) = w.actor(id).filter(|a| a.alive && crate::ui::fog::drawn(&b, id)) else { return };
         let Some((tf, children)) = by_id.get(&id) else { return };
         let pos = tf.translation();
         let def = w.data.def(a.def);
-        let radius = bounds(*children, &parts).map(|(lo, hi)| ((hi - lo) * Vec3::new(0.5, 0.0, 0.5)).length()).unwrap_or(0.5);
+        // 0x44C470: health & supply bar offset is -max(half_x, half_y) toward camera.
+        let (hx, hy) = half_extents_of(a, tf, *children);
+        let radius = hx.max(hy).max(0.5);
         let base = pos + back * radius + Vec3::Y * 0.05;
-        let health = if def.health > 0.0 { a.health / def.health } else { 1.0 };
         let building = def.class == Some(aa_play::DefClass::Building);
         let up = cam_rot * Vec3::Y;
         let mut below = 0.0;
-        if let Some((m, s)) = bar(if building { &art.health_medium } else { &art.health }, health) {
-            want.push((m, Transform::from_translation(base).with_rotation(cam_rot).with_scale(s)));
-            below = s.y;
+        if selected_actor {
+            let health = if def.health > 0.0 { a.health / def.health } else { 1.0 };
+            if let Some((m, s)) = bar(if building { &art.health_medium } else { &art.health }, health) {
+                want.push((m, Transform::from_translation(base).with_rotation(cam_rot).with_scale(s)));
+                below = s.y;
+            }
         }
-        // a supply relay (HQSupplyComponent is_relay, stockpile_max 90;
-        // depots 60) adds its stockpile bar under the health bar (the cyan
-        // bar under the HQ in the original)
-        if def.supply_relay && def.supply_stockpile_max > 0.0 {
+        // 0x4591BD..0x459284: a supply relay shows VFXSupplyStockpileBar when
+        // selected OR out of supply.
+        let out_of_supply = w.books.actor(id).is_some_and(|s| s.out_of_supply);
+        if def.supply_relay && def.supply_stockpile_max > 0.0 && (selected_actor || out_of_supply) && !shown_supply.contains(&id) {
+            shown_supply.push(id);
             let stock = w.books.actor(id).map_or(0.0, |s| s.supply_stock);
             if let Some((m, s)) = bar(&art.supply, stock / def.supply_stockpile_max) {
-                want.push((m, Transform::from_translation(base - up * (below + s.y) * 0.5).with_rotation(cam_rot).with_scale(s)));
+                let offset = if below > 0.0 { (below + s.y) * 0.5 } else { 0.0 };
+                want.push((m, Transform::from_translation(base - up * offset).with_rotation(cam_rot).with_scale(s)));
             }
         }
     };
@@ -300,46 +323,55 @@ pub fn update(
         match *u {
             Unit::Org(o) => {
                 if let Some(org) = w.orgs.get(o as usize) {
-                    for m in &org.members {
-                        add_bars(*m, &mut want);
+                    for &m in &org.members {
+                        add_bars(m, true, &mut want);
                     }
                 }
             }
-            Unit::Actor(a) => add_bars(a, &mut want),
+            Unit::Actor(a) => add_bars(a, true, &mut want),
         }
     }
-    // Ground focus/selection decals:
-    // - Buildings show FocusedSquare (4 corners) when hovered, boxed, or flashed,
-    //   and SelectedSquare when selected (not currently hovered/flashed).
-    // - Organization units (soldiers, tanks, artillery, HQ trucks) highlight their
-    //   floating banner via banners.rs, never a ground circle.
-    // - Standalone trucks (supply/depot/motorpool/etc.) do not draw a hover circle.
+    // 0x4591BD: unselected supply relays that are out of supply still display their stockpile bar.
+    for a in &w.actors {
+        if a.alive && w.data.def(a.def).supply_relay && w.books.actor(a.id).is_some_and(|s| s.out_of_supply) {
+            add_bars(a.id, false, &mut want);
+        }
+    }
+    // Ground focus decals (0x458ED0 + 0x455030 + 0x459600):
+    // - Selected objects with a BodyComponent NEVER show selected_vfx (0x4590A9
+    //   jumps past selected_vfx after spawning the health bar VFX).
+    // - Focused objects (hovered / drag-box candidate 0x8000, UI-focused 0x10000,
+    //   flashing target 0x459600, or any living member of a focused organization
+    //   via 0x455030) show their focused_vfx: FocusedSquare on buildings and
+    //   FocusedCircle on units/trucks/soldiers, sized by 0x44B7F0 / 0x878790.
     let mut focus: Vec<(Handle<StandardMaterial>, Transform)> = Vec::new();
     let mut seen_decal: Vec<u32> = Vec::new();
     let now = time.elapsed_secs();
+    let mut focused_orgs: Vec<u32> = sel.hover.and_then(|id| w.actor(id)).and_then(|a| a.org).into_iter().collect();
+    focused_orgs.extend(sel.box_candidates.iter().filter_map(|u| if let Unit::Org(o) = u { Some(*o) } else { None }));
+    focused_orgs.extend(flash.orgs.iter().filter(|(_, s)| flash.lit(**s, now)).map(|(o, _)| *o));
     let lit = flash.actors.iter().filter(|(_, s)| flash.lit(**s, now)).map(|(a, _)| *a);
     let boxed = sel.box_candidates.iter().filter_map(|u| if let Unit::Actor(a) = u { Some(*a) } else { None });
-    let mut push_decal = |id: u32, selected_only: bool| {
+    let mut org_members: Vec<u32> = Vec::new();
+    for o in focused_orgs {
+        if let Some(org) = w.orgs.get(o as usize).filter(|g| g.alive) {
+            org_members.extend(org.members.iter().copied());
+        }
+    }
+    let mut push_decal = |id: u32| {
         if seen_decal.contains(&id) {
             return;
         }
-        let Some(a) = w.actor(id).filter(|a| a.alive) else { return };
+        let Some(a) = w.actor(id).filter(|a| a.alive && !a.removed && crate::ui::fog::drawn(&b, id)) else { return };
         let Some((tf, children)) = by_id.get(&id) else { return };
         let def = w.data.def(a.def);
-        let building = def.class == Some(aa_play::DefClass::Building);
-        // Never draw ground rings under org members, trucks, combat units, or aircraft.
-        if !building {
-            if selected_only || a.org.is_some() || def.flying || matches!(def.class, Some(aa_play::DefClass::Truck | aa_play::DefClass::Member | aa_play::DefClass::Organization)) {
-                return;
-            }
+        if def.flying {
+            return;
         }
+        let building = def.class == Some(aa_play::DefClass::Building);
         let relation = aa_play::setup::relation(w, Some(b.local), a.kingdom) as usize;
         let m = if building {
-            if selected_only {
-                art.selected_square.get(relation.min(3)).or_else(|| art.focused_square.get(relation.min(3))).cloned()
-            } else {
-                art.focused_square.get(relation.min(3)).cloned()
-            }
+            art.focused_square.get(relation.min(3)).cloned()
         } else {
             art.focused_circle.get(relation.min(3)).cloned()
         };
@@ -347,39 +379,12 @@ pub fn update(
         seen_decal.push(id);
         let pos = tf.translation();
         let rot = Quat::from_rotation_y(crate::battle_view::render_yaw(a.facing)) * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
-        let (center, scale) = if building {
-            match local_bounds(tf, *children, &parts) {
-                Some((lo, hi)) => {
-                    let lc = Vec3::new((lo.x + hi.x) * 0.5, 0.0, (lo.z + hi.z) * 0.5);
-                    let wc = tf.transform_point(lc);
-                    let sx = ((hi.x - lo.x) * 1.08).max(1.2);
-                    let sz = ((hi.z - lo.z) * 1.08).max(1.2);
-                    (Vec3::new(wc.x, 0.0, wc.z), Vec3::new(sx, sz, 1.0))
-                }
-                None => (Vec3::new(pos.x, 0.0, pos.z), Vec3::new(2.0, 2.0, 1.0)),
-            }
-        } else {
-            let size = bounds(*children, &parts).map(|(lo, hi)| (hi.x - lo.x).max(hi.z - lo.z).max(1.0) * 1.05).unwrap_or(1.2);
-            (Vec3::new(pos.x, 0.0, pos.z), Vec3::new(size, size, 1.0))
-        };
-        focus.push((m, Transform::from_translation(center).with_rotation(rot).with_scale(scale)));
+        let (hx, hy) = half_extents_of(a, tf, *children);
+        let (size_side, size_forward) = oval_decal_size(hx, hy);
+        focus.push((m, Transform::from_translation(Vec3::new(pos.x, 0.0, pos.z)).with_rotation(rot).with_scale(Vec3::new(size_side, size_forward, 1.0))));
     };
-    for id in sel.hover.into_iter().chain(lit).chain(boxed) {
-        push_decal(id, false);
-    }
-    for u in &b.selection {
-        match *u {
-            Unit::Actor(a) => push_decal(a, true),
-            Unit::Org(o) => {
-                if let Some(org) = w.orgs.get(o as usize) {
-                    for &m in &org.members {
-                        if w.actor(m).is_some_and(|a| w.data.def(a.def).class == Some(aa_play::DefClass::Building)) {
-                            push_decal(m, true);
-                        }
-                    }
-                }
-            }
-        }
+    for id in sel.hover.into_iter().chain(lit).chain(boxed).chain(org_members) {
+        push_decal(id);
     }
     // pooled entities
     while art.pool.len() < want.len() {

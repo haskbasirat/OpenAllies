@@ -1939,6 +1939,10 @@ impl FxState {
                     let Some(key) = self.waypoint_slots[i].key.clone() else { continue };
                     if let Some(Some(parts)) = self.model_parts(&key, spawn) {
                         let (entity, children) = Self::instantiate(&parts, Transform::from_translation(*at), spawn);
+                        // Waypoint VFX models (0x6252A0 -> 0x43CCA0) never cast shadows onto terrain.
+                        for &c in &children {
+                            spawn.commands.entity(c).insert(NotShadowCaster);
+                        }
                         let anim = self.anim_of(&parts, children);
                         self.models.push(ModelFx { entity, owner: None, life: None, list: ListKind::Other, enchant: None, nightonly: false, visible: true, anim });
                         self.waypoint_slots[i].entity = Some(entity);

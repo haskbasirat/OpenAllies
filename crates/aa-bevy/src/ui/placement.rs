@@ -126,7 +126,9 @@ pub fn problem_facing(world: &aa_play::World, truck: Option<ActorId>, building: 
 pub fn ghost_of(world: &aa_play::World, local: KingdomId, p: &Placement) -> Ghost {
     let Some(a) = &p.active else { return Ghost::default() };
     let z = world.map.height_at(a.at);
-    let model = GhostModel { def: a.building, kingdom: local, at: Vec3::new(a.at.x, a.at.y, z), facing: a.facing, alpha: 0.5, illegal: !a.legal };
+    // 0x693AE0 -> 0x6938B0 -> 0x43CD00 -> 0x444EF0: fresh ghost VObject (+0x18 == 0)
+    // renders fully opaque in AA.exe (no alpha transparency), tinted red when illegal.
+    let model = GhostModel { def: a.building, kingdom: local, at: Vec3::new(a.at.x, a.at.y, z), facing: a.facing, alpha: 1.0, illegal: !a.legal };
     let arrow = a.press.filter(|_| a.turning).map(|(_, g)| (Vec3::new(g.x, g.y, world.map.height_at(g)), a.facing));
     Ghost { model: Some(model), arrow }
 }

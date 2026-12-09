@@ -165,6 +165,45 @@ pub fn state_bits(world: &World, unit: Unit) -> u64 {
     }
 }
 
+/// `0x4D12C0` (`0x4D10A0`): true when the unit is immobile (Thing flag 29 static,
+/// or any of states 34 `UNPACKED`, 26 `STRUCTURE_UNPACKING`, 36 `MIND_UNPACKING`,
+/// 25 `STRUCTURE_PACKING`; for an organization also when its living members are
+/// stationary structures such as a deployed HQ or city).
+pub fn is_immobile(world: &World, unit: Unit) -> bool {
+    const IMMOBILE_STATES: u64 = (1 << state::UNPACKED)
+        | (1 << state::STRUCTURE_UNPACKING)
+        | (1 << state::MIND_UNPACKING)
+        | (1 << state::STRUCTURE_PACKING);
+    if state_bits(world, unit) & IMMOBILE_STATES != 0 {
+        return true;
+    }
+    match unit {
+        Unit::Actor(a) => world.actor(a).is_none_or(|x| {
+            let d = world.data.def(x.def);
+            let mover = d.components & (1 << 3) != 0;
+            let projectile = d.components & (1 << 1) != 0;
+            !((mover && d.speed_max > 0.0) || projectile)
+        }),
+        Unit::Org(o) => world.orgs.get(o as usize).is_none_or(|org| {
+            let mut any_alive = false;
+            let mut any_mobile = false;
+            for &m in &org.members {
+                if let Some(x) = world.actor(m).filter(|x| x.alive && !x.removed) {
+                    any_alive = true;
+                    if actor_state_bits(world, m) & IMMOBILE_STATES != 0 {
+                        return true;
+                    }
+                    let d = world.data.def(x.def);
+                    if d.components & (1 << 3) != 0 && d.speed_max > 0.0 {
+                        any_mobile = true;
+                    }
+                }
+            }
+            any_alive && !any_mobile
+        }),
+    }
+}
+
 const ORG: u32 = 0x8000_0000;
 fn key(unit: Unit) -> Key {
     match unit {
