@@ -206,6 +206,45 @@ fn guarding_a_point_walks_there_and_a_new_order_ends_it() {
     assert!(!guarding(&w, o));
 }
 
+#[test]
+fn rejected_movement_orders_leave_the_regiment_guarding() {
+    let (mut w, ids) = world();
+    let o = org(&mut w, ids.regiment, 0, Vec2::new(20.0, 20.0));
+    let unit = Unit::Org(o);
+    let at = Vec2::new(40.0, 20.0);
+    w.step(vec![order(0, unit, ActorOrder::Guard { target: None, at, aux: None })]);
+    assert!(guarding(&w, o));
+
+    let target = w.spawn_actor(ids.soldier, Some(1), Vec3::new(80.0, 80.0, 0.0), 0.0);
+    w.actors[target as usize].removed = true;
+    for (command, reason) in [
+        (
+            Command::Attack { kingdom: 0, units: vec![unit], target },
+            "the target is gone",
+        ),
+        (
+            Command::Follow { kingdom: 0, units: vec![unit], target },
+            "the target is gone",
+        ),
+        (
+            Command::Move { kingdom: 0, units: vec![unit], to: Vec2::new(f32::NAN, 20.0), attack_move: false },
+            "the move destination is not finite",
+        ),
+        (
+            Command::Stop { kingdom: 1, units: vec![unit] },
+            "no unit of this kingdom to stop",
+        ),
+    ] {
+        w.step(vec![command]);
+        assert_eq!(refused(&w).as_deref(), Some(reason));
+        assert!(guarding(&w, o), "the rejected order canceled the guard");
+    }
+
+    w.step(vec![Command::Stop { kingdom: 0, units: vec![unit] }]);
+    assert!(!guarding(&w, o));
+    assert_eq!(w.orgs[o as usize].order, Order::Idle);
+}
+
 /// 0x5294F0 step 1: the guarded thing gone ends the state; 0x51EE20: the regiment
 /// stands off the guarded thing by the direction it was given.
 #[test]
@@ -405,6 +444,20 @@ fn a_formed_group_is_a_thing() {
     w.step(vec![Command::Order { kingdom: 0, units: vec![Unit::Org(a), Unit::Org(b)], order: ActorOrder::GroupFormed }]);
     assert_eq!(w.ids.live(), live + 1);
     let _ = ids.soldier;
+}
+
+#[test]
+fn rejected_attack_keeps_the_regiment_in_its_group() {
+    let (mut w, ids) = world();
+    let first = Unit::Org(org(&mut w, ids.regiment, 0, Vec2::new(20.0, 20.0)));
+    let second = Unit::Org(org(&mut w, ids.regiment, 0, Vec2::new(40.0, 20.0)));
+    w.apply(Command::Order { kingdom: 0, units: vec![first, second], order: ActorOrder::GroupFormed });
+    assert!(aa_play::orders::group::in_group(&w, first));
+
+    w.apply(Command::Attack { kingdom: 0, units: vec![first], target: u32::MAX });
+    assert_eq!(refused(&w).as_deref(), Some("the target is gone"));
+    assert!(aa_play::orders::group::in_group(&w, first));
+    assert!(aa_play::orders::group::in_group(&w, second));
 }
 
 /// 0x4ED360, the behaviour off: each thing takes the point moved by where it stands

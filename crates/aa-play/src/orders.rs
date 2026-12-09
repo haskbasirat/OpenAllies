@@ -181,40 +181,37 @@ pub fn exploring(world: &World, org: OrgId) -> bool {
     matches!(world.orders.orgs.get(&org), Some(MindState::Explore))
 }
 
-/// A new Mind command replaces the state an order put the organization in
-/// (0x52A420 leaves the old state). `World::apply` calls this first.
-pub(crate) fn superseded(world: &mut World, command: &Command) {
-    let clear = |world: &mut World, unit: Unit| {
-        crate::combat::tasks::superseded(world, unit);
-        world.orders.repair_kept.retain(|u| *u != unit);
-        let org = match unit {
-            Unit::Org(o) => Some(o),
-            Unit::Actor(a) => world.actors.get(a as usize).and_then(|x| x.org),
-        };
-        if let Some(o) = org {
-            world.orders.orgs.remove(&o);
-        }
+/// Clear the side state when a unit replaces its current order.
+pub(crate) fn supersede_unit(world: &mut World, unit: Unit) {
+    crate::combat::tasks::superseded(world, unit);
+    world.orders.repair_kept.retain(|u| *u != unit);
+    let org = match unit {
+        Unit::Org(o) => Some(o),
+        Unit::Actor(a) => world.actors.get(a as usize).and_then(|x| x.org),
     };
+    if let Some(o) = org {
+        world.orders.orgs.remove(&o);
+    }
+}
+
+/// Movement commands perform supersession themselves once validated.
+pub(crate) fn superseded(world: &mut World, command: &Command) {
     match command {
-        Command::Move { units, .. }
-        | Command::Attack { units, .. }
-        | Command::Stop { units, .. }
-        | Command::Follow { units, .. }
-        | Command::Bombard { units, .. }
+        Command::Bombard { units, .. }
         | Command::Repair { units, .. }
         | Command::Construct { units, .. }
         | Command::Disband { units, .. } => {
             for &u in units {
-                clear(world, u);
+                supersede_unit(world, u);
             }
         }
         Command::Order { units, order: ActorOrder::PackOrganization | ActorOrder::Unpack { .. } | ActorOrder::RepairKept { .. }, .. } => {
             for &u in units {
-                clear(world, u);
+                supersede_unit(world, u);
             }
         }
-        Command::Deploy { truck, .. } => clear(world, Unit::Actor(*truck)),
-        Command::Pack { building, .. } => clear(world, Unit::Actor(*building)),
+        Command::Deploy { truck, .. } => supersede_unit(world, Unit::Actor(*truck)),
+        Command::Pack { building, .. } => supersede_unit(world, Unit::Actor(*building)),
         _ => {}
     }
 }
@@ -399,6 +396,7 @@ fn construction_cancel(world: &mut World, kingdom: KingdomId, units: &[Unit]) ->
         let Some(a) = acting(world, kingdom, u) else { continue };
         let Some(book) = world.books.actor(a) else { continue };
         if book.constructing {
+            crate::combat::remove_actor_technologies(world, a);
             let x = &mut world.actors[a as usize];
             x.alive = false;
             x.removed = true;
@@ -460,6 +458,9 @@ fn retreat(world: &mut World, kingdom: KingdomId, units: &[Unit], target: Option
         let order = world.orgs[o as usize].order.clone();
         if matches!(order, Order::Move { .. }) {
             world.orders.orgs.insert(o, MindState::Retreat { order });
+            // 0x5202DD -> 0x57C400 -> 0x57BFF0: switch to retreat formation immediately
+            // (Enter saw MindState before Retreat was inserted after supersede_unit).
+            crate::movement::formation_follow(world, o);
         }
     }
     let mut st = std::mem::take(&mut world.combat);
@@ -563,12 +564,18 @@ fn give_actor(world: &mut World, to: KingdomId, actor: Unit) -> Result<(), Strin
             org.kingdom = to;
             org.hq = None;
             for m in org.members.clone() {
+                crate::combat::remove_actor_technologies(world, m);
                 world.actors[m as usize].kingdom = Some(to);
+                crate::combat::add_actor_technologies(world, m);
             }
         }
         Unit::Actor(a) => {
-            let Some(x) = world.actor_mut(a) else { return Err("no such actor".into()) };
-            x.kingdom = Some(to);
+            if world.actor(a).is_none() {
+                return Err("no such actor".into());
+            }
+            crate::combat::remove_actor_technologies(world, a);
+            world.actors[a as usize].kingdom = Some(to);
+            crate::combat::add_actor_technologies(world, a);
         }
     }
     Ok(())

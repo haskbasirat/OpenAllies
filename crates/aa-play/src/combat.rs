@@ -889,8 +889,15 @@ pub struct OrgCombat {
     /// `+84` actual and `+88` desired attack efficiency.
     pub attack_efficiency: f32,
     pub attack_efficiency_desired: f32,
+    /// ModifierState `+0x58` (`ATTACK_EFFICIENCY_ACTUAL`, initialized to `1.0f` by
+    /// `0x502750`): overrides `+0x5C` in `0x501530` until an `ATTACK_EFFICIENCY_ACTUAL`
+    /// state enters and later exits (`0x4FE240` sets `+0x58` to `-1.0f`).
+    pub eff_actual_locked: bool,
+    pub actual_eff_state: bool,
     /// Actor state 5 `mind_exhausted`.
     pub exhausted: bool,
+    /// Actor state 40 `targeted` (`0x4D7DA0`: `!mind_engaged && is_engaged()`).
+    pub targeted_state: bool,
     pub routing: Option<Rout>,
     /// The reform state after a rout's arrival (`5222E0`).
     pub reform: Option<Reform>,
@@ -925,6 +932,10 @@ impl OrgCombat {
     }
     pub fn engaging(&self) -> bool {
         !self.engage.is_empty() && self.routing.is_none()
+    }
+    /// Actor state 4 `mind_engaged`: engaging, not exhausted, not routing.
+    pub fn mind_engaged(&self) -> bool {
+        self.routing.is_none() && !self.exhausted && self.engaging()
     }
 }
 
@@ -982,6 +993,9 @@ pub struct ActorCombat {
     pub aim: Option<tasks::Aim>,
     /// Getters of the Performer's `+5C` going on, drawn as soon as the world is held.
     pub turret_draws: Vec<&'static str>,
+    /// Tick on which `use_performed` wrote `combat.recharge[weapon]` (in Queue 3,
+    /// before `combat::fire`'s per-tick decrement).
+    pub recharge_tick: Vec<u32>,
 }
 
 /// One turret of a Performer (`57F4D0` allocates 0x1C bytes per turret).
@@ -1250,6 +1264,8 @@ impl CombatState {
                 s.initialized = true;
                 s.attack_efficiency = 1.0;
                 s.attack_efficiency_desired = 1.0;
+                s.eff_actual_locked = true;
+                s.actual_eff_state = true;
                 s.next_think = now + (o.id % 16) as f32 * DT;
                 s.next_sleep_think = s.next_think;
                 s.previous_order = o.order.clone();
@@ -1265,9 +1281,8 @@ impl CombatState {
             crate::morale::init_org(world, self, id);
         }
         for o in &world.orgs {
-            let leader = o.members.iter().find_map(|&m| world.actors.get(m as usize).filter(|a| a.alive && !a.removed));
             let s = &mut self.orgs[o.id as usize];
-            s.position = leader.map_or(o.anchor, |a| a.pos.truncate());
+            s.position = o.anchor;
             // +64: 57CBA0 and 57CD70 count the members of the layout's morale_line
             // slots (a definition without a layout: every member).
             let line = &world.data.def(o.def).slot_morale_line;
@@ -1349,11 +1364,12 @@ pub(crate) fn representative(world: &World, t: TargetRef) -> Option<ActorId> {
     }
 }
 
-/// Can be targeted at all: alive, owned, with a body, not scenery/city.
+/// Can be targeted at all: alive, owned, with a body, not disabled/scenery/city.
 fn targetable(world: &World, id: ActorId) -> bool {
     let Some(a) = world.actors.get(id as usize) else { return false };
-    // 4C8740 has no health test: a body the original holds at zero stays a target.
-    if !a.alive || a.removed || a.kingdom.is_none() {
+    // 4C8740: disabled actors (`+0x104` bit 7, state 0x27) accept only repair/heal
+    // abilities; non-disabled bodies held at zero stay targetable.
+    if !a.alive || a.removed || a.kingdom.is_none() || world.books.actor(id).is_some_and(|b| b.disabled) {
         return false;
     }
     let def = world.data.def(a.def);
@@ -1382,6 +1398,11 @@ fn harmless(world: &World, id: ActorId) -> bool {
 
 /// `4C5840` target flags of `target` seen from `source` and the `4C5A20` filter.
 fn admits(world: &World, st: &CombatState, source: ActorId, w: &Weapon, target: ActorId) -> bool {
+    // `0x4C87CE..0x4C8807`: actor state `0x27` (`STATE_DISABLED`, `+0x104` bit 7)
+    // rejects non-heal/repair abilities before `0x4C5A20`.
+    if world.books.actor(target).is_some_and(|b| b.disabled) && !w.effects.iter().any(|e| e.kind_name == "HEAL") {
+        return false;
+    }
     if w.targets_required == 0 && w.targets_forbidden == 0 {
         return true;
     }
@@ -1729,9 +1750,16 @@ pub(crate) fn use_performed(world: &mut World, st: &mut CombatState, id: ActorId
     let i = id as usize;
     let w = &data.def(world.actors[i].def).weapons[weapon];
     let multiplier = crate::special_ops::mods(world, id).map_or(1.0, |m| (1.0 + m.recharge).max(st.rules().clamp_multiply));
-    let left = fstp(x87::sub(ld(w.recharge_time / multiplier), x87::sub(ld(world.time), ld(started_at))));
+    let now = f32::from_bits(world.clock.begin.0);
+    let left = fstp(x87::sub(ld(w.recharge_time / multiplier), x87::sub(ld(now), ld(started_at))));
     if let Some(r) = world.actors[i].combat.recharge.get_mut(weapon) {
         *r = left.max(0.0);
+    }
+    if let Some(c) = st.actors.get_mut(i) {
+        if c.recharge_tick.len() <= weapon {
+            c.recharge_tick.resize(weapon + 1, 0);
+        }
+        c.recharge_tick[weapon] = world.clock.tick;
     }
     world.set_activity(id, Activity::Attacking);
     weapon_effects(world, st, id, weapon, target);
@@ -2161,6 +2189,90 @@ fn insert_sorted(list: &mut Vec<EngageTarget>, target: TargetRef, priority: i32)
 }
 
 /// A saved engage record back on an organization's list (the Load 528C20 -> `51FE60`).
+/// Keep target's `+0x118` (`engaged_by`) in sync on live engage list changes (`0x4D3990`).
+pub(crate) fn register_engaged(st: &mut CombatState, attacker: OrgId, target: TargetRef) {
+    if let TargetRef::Org(o) = target
+        && let Some(s) = st.orgs.get_mut(o as usize)
+        && !s.engaged_by.contains(&attacker)
+    {
+        s.engaged_by.push(attacker);
+    }
+}
+
+/// Remove `attacker` from `target`'s `+0x118` (`engaged_by`, `0x4D0CD0`).
+pub(crate) fn unregister_engaged(st: &mut CombatState, attacker: OrgId, target: TargetRef) {
+    if let TargetRef::Org(o) = target
+        && let Some(s) = st.orgs.get_mut(o as usize)
+    {
+        s.engaged_by.retain(|&e| e != attacker);
+    }
+}
+
+/// Clear an organization's engage list and remove it from every target's `engaged_by`.
+pub(crate) fn clear_engage_targets(st: &mut CombatState, attacker: OrgId) {
+    let Some(s) = st.orgs.get_mut(attacker as usize) else { return };
+    let old = std::mem::take(&mut s.engage);
+    for entry in old {
+        unregister_engaged(st, attacker, entry.target);
+    }
+}
+
+/// Keep the shared engagement index in sync when a caller replaces the list.
+/// Targets that remain on the list keep their existing attacker order.
+pub(crate) fn replace_engage_targets(st: &mut CombatState, attacker: OrgId, targets: Vec<EngageTarget>) {
+    let index = attacker as usize;
+    let Some(row) = st.orgs.get_mut(index) else { return };
+    let previous = std::mem::take(&mut row.engage);
+    for entry in &previous {
+        if !targets.iter().any(|target| target.target == entry.target) {
+            unregister_engaged(st, attacker, entry.target);
+        }
+    }
+    for entry in &targets {
+        if !previous.iter().any(|target| target.target == entry.target) {
+            register_engaged(st, attacker, entry.target);
+        }
+    }
+    st.orgs[index].engage = targets;
+}
+
+#[cfg(test)]
+mod engage_link_tests {
+    use super::*;
+
+    #[test]
+    fn replacing_engage_list_updates_only_changed_reverse_links() {
+        let mut state = CombatState::default();
+        state.orgs.resize_with(4, OrgCombat::default);
+        state.orgs[0].engage = vec![
+            EngageTarget { target: TargetRef::Org(1), priority: 1 },
+            EngageTarget { target: TargetRef::Org(2), priority: 2 },
+        ];
+        state.orgs[1].engaged_by = vec![0];
+        state.orgs[2].engaged_by = vec![7, 0];
+
+        replace_engage_targets(
+            &mut state,
+            0,
+            vec![
+                EngageTarget { target: TargetRef::Org(2), priority: 1 },
+                EngageTarget { target: TargetRef::Org(3), priority: 2 },
+            ],
+        );
+        assert!(state.orgs[1].engaged_by.is_empty());
+        assert_eq!(state.orgs[2].engaged_by, vec![7, 0]);
+        assert_eq!(state.orgs[3].engaged_by, vec![0]);
+
+        replace_engage_targets(
+            &mut state,
+            0,
+            vec![EngageTarget { target: TargetRef::Org(3), priority: 2 }],
+        );
+        assert_eq!(state.orgs[2].engaged_by, vec![7]);
+        assert_eq!(state.orgs[3].engaged_by, vec![0]);
+    }
+}
+
 pub(crate) fn insert_engage(st: &mut CombatState, org: OrgId, target: TargetRef, priority: i32) {
     insert_sorted(&mut st.orgs[org as usize].engage, target, priority);
 }
@@ -2573,6 +2685,7 @@ pub(crate) fn add_engage_target(world: &World, st: &mut CombatState, org: OrgId,
     }
     let priority = regiment_priority(world, st, org, t);
     insert_sorted(&mut st.orgs[org as usize].engage, t, priority);
+    register_engaged(st, org, t);
     true
 }
 
@@ -2609,10 +2722,15 @@ pub(crate) fn behavior(world: &World, st: &CombatState, org: OrgId) -> (bool, bo
     if crate::orders::retreating(world, org) {
         return (false, false);
     }
-    if crate::orders::guarding(world, org) {
-        return (true, false);
-    }
     let desired = desired_aggressive(world, org);
+    if crate::orders::guarding(world, org) {
+        return match crate::movement::org_guard_actor_state(world, org) {
+            crate::movement::GuardActorState::Move => (desired, false),
+            crate::movement::GuardActorState::Bombard
+            | crate::movement::GuardActorState::Kill
+            | crate::movement::GuardActorState::Guarding => (true, false),
+        };
+    }
     match &world.orgs[org as usize].order {
         Order::Idle => (desired, true),
         // 51D8F0: a move command's Kill state is mind_moving, no behavior_required.
@@ -2637,7 +2755,10 @@ pub(crate) fn control_radius(world: &World, st: &CombatState, org: OrgId) -> f32
             }
         }
     };
-    if crate::orders::guarding(world, org) && s.auto_order.is_none() {
+    if crate::orders::guarding(world, org)
+        && crate::movement::org_guard_actor_state(world, org) == crate::movement::GuardActorState::Guarding
+        && s.auto_order.is_none()
+    {
         state("mind_guarding");
     }
     if s.exhausted {
@@ -2877,9 +2998,12 @@ fn fire(world: &mut World, st: &mut CombatState) {
     impacts(world, st);
     for id in 0..world.actors.len() {
         {
+            let tick = world.clock.tick;
             let a = &mut world.actors[id];
-            for r in &mut a.combat.recharge {
-                *r = (*r - DT).max(0.0);
+            for (w, r) in a.combat.recharge.iter_mut().enumerate() {
+                if st.actors[id].recharge_tick.get(w).copied() != Some(tick) {
+                    *r = (*r - DT).max(0.0);
+                }
             }
         }
         let a = &world.actors[id];
@@ -2889,11 +3013,9 @@ fn fire(world: &mut World, st: &mut CombatState) {
         // 57EF00: idle turrets turn back to rest after reset_time.
         turret_reset_tick(world, st, id);
         turret_draws(world, st, id);
-        // An element of a regiment fights through its Mind and its Performer.
+        // An element of a regiment fights through its Mind and its Performer (Queue 0/3).
         let a = &world.actors[id];
         if a.org.is_some() && data.def(a.def).speed_max > 0.0 {
-            performer::pump(world, st, id as ActorId);
-            let a = &world.actors[id];
             if let Some(aim) = st.actors[id].aim
                 && !a.org.is_some_and(|o| st.orgs[o as usize].routing.is_some())
             {
@@ -2962,6 +3084,7 @@ fn fire(world: &mut World, st: &mut CombatState) {
         if w.turret < 0 && world.actors[id].motion.velocity.length_squared() < 1e-4 && delta.length_squared() > 0.01 {
             world.actors[id].facing = delta.y.atan2(delta.x);
         }
+        st.actors[id].performer.last_ability = Some(d.weapon);
         use_weapon(world, st, id as ActorId, d.weapon, target);
     }
 }
@@ -3139,7 +3262,8 @@ fn turret_aim(world: &World, st: &mut CombatState, id: usize, i: usize, t: &crat
     let a = &world.actors[id];
     let f = Vec2::new(a.facing.cos(), a.facing.sin());
     let pos = a.pos.truncate();
-    let now = world.time;
+    // `0x57E872`: GWorld + 0xE0 (begin of current tick).
+    let now = f32::from_bits(world.clock.begin.0);
     let Some(c) = st.actors.get_mut(id) else { return true };
     // 0x57E8A3: +0x5C goes on, 0x50AC00(1): one getter when the world is back.
     if t.can_reset && !turrets_pending(c) {
@@ -3225,7 +3349,8 @@ fn turret_reset_tick(world: &World, st: &mut CombatState, id: usize) {
     let a = &world.actors[id];
     let count = c.turrets.len().min(def.turrets.len());
     let mut host = TurretHost {
-        time: world.time,
+        // `0x57EF99`: GWorld + 0xE0 (begin of current tick).
+        time: f32::from_bits(world.clock.begin.0),
         pos: a.pos.truncate(),
         facing: Vec2::new(a.facing.cos(), a.facing.sin()),
         facing_angle: a.facing,
@@ -3489,13 +3614,13 @@ fn apply_hit(world: &mut World, st: &mut CombatState, shooter: ActorId, w: &Weap
     if amount <= 0.0 {
         return;
     }
-    let t = &mut world.actors[target as usize];
-    t.health = (t.health - amount).max(0.0);
-    let dead = t.health <= 0.0;
-    let victim_org = t.org;
-    world.events.push(Event::Hit { target, damage: amount });
+    let new_health = (world.actors[target as usize].health - amount).max(0.0);
+    let dead = new_health <= 0.0;
+    let victim_org = world.actors[target as usize].org;
     // 0x5625C0 -> 0x4D6660, before this hit's record (a member; see `supply::under_siege`).
-    world.books.actor_mut(target).saved_siege = world.actors[target as usize].org.is_some() && crate::supply::siege_now(world, st, target);
+    let new_siege = victim_org.is_some() && crate::supply::siege_now(world, st, target);
+    crate::movement::set_actor_health_and_siege(world, st, target, new_health, Some(new_siege));
+    world.events.push(Event::Hit { target, damage: amount });
     st.actors[target as usize].last_hit = Some((shooter, now));
     st.actors[target as usize].last_damage = Some((amount, Some(w.damage_type)));
     if bombarding(world, st, shooter) {
@@ -3520,9 +3645,9 @@ fn apply_hit(world: &mut World, st: &mut CombatState, shooter: ActorId, w: &Weap
         for (_, extra, dt) in crate::special_ops::extra_hits(world, shooter, w.ability_type.as_deref()) {
             let add = add_damage_amount(world, st, target, extra, dt);
             if add > 0.0 && world.actors[target as usize].alive {
-                let t = &mut world.actors[target as usize];
-                t.health = (t.health - add).max(0.0);
-                let now_dead = t.health <= 0.0;
+                let new_health = (world.actors[target as usize].health - add).max(0.0);
+                let now_dead = new_health <= 0.0;
+                crate::movement::set_actor_health_and_siege(world, st, target, new_health, None);
                 world.events.push(Event::Hit { target, damage: add });
                 if now_dead && !st.actors[target as usize].queued_death && !zero_health(world, st, kingdom, target) {
                     st.actors[target as usize].queued_death = true;
@@ -3543,6 +3668,10 @@ fn apply_hit(world: &mut World, st: &mut CombatState, shooter: ActorId, w: &Weap
             crate::movement::mind_add_target(world, st, o, t);
         }
     }
+    // 0x562924..0x56293F: ElementMind virtual +0x120 (0x536040 OnDamaged, kind == 1).
+    if alive(world, target) && alive(world, shooter) && st.hostile(world.actors[target as usize].kingdom, world.actors[shooter as usize].kingdom) {
+        crate::movement::element_damaged(world, st, target, shooter);
+    }
 }
 
 /// `5625C0` at zero health before the death queue: a capturable actor
@@ -3555,15 +3684,17 @@ fn zero_health(world: &mut World, st: &mut CombatState, kingdom: Option<KingdomI
     // (core) 4D1120: an actor with a CityComponent is never captured by
     // damage; cities change hands by presence (City tick 5647A0, supply.rs).
     let (captureable, destructible) = (capturable(world, target), def.destructible);
-    if captureable && st.hostile(kingdom, world.actors[target as usize].kingdom)
+        if captureable && st.hostile(kingdom, world.actors[target as usize].kingdom)
         && let Some(k) = kingdom
     {
+        remove_actor_technologies_in(world, st, target);
         let max = st.actors[target as usize].max_health;
         let t = &mut world.actors[target as usize];
         t.kingdom = Some(k);
         t.health = max * st.rules().capture_health_factor;
         t.combat.target = None;
         world.events.push(Event::Captured { actor: target, kingdom: k });
+        add_actor_technologies_in(world, st, target);
         return true;
     }
     // 4D1120 and no capture: 561E50(1.0) (+100 bit 30 is never set here).
@@ -3590,6 +3721,31 @@ pub(crate) fn add_damage_amount(world: &World, st: &CombatState, target: ActorId
     fstp(x87::mul(ld(type_factor(world, st, damage_type, &world.actors[target as usize])), ld(base)))
 }
 
+/// `0x561F12..0x561F79` (`Body::SetHealth`): a non-destructible body enters
+/// actor state `0x27` (`STATE_DISABLED`, `+0x104` bit 7) when damaged down to
+/// `<= 0.0`, and clears it when healed to `>= BodyRestoreDisabledHealthRatio`
+/// of its maximum health (refreshing economy per `0x4D4AB6`/`0x4D1809`).
+pub(crate) fn update_disabled_state(world: &mut World, a: ActorId, old_health: f32, new_health: f32, max_health: f32) {
+    let def = world.data.def(world.actors[a as usize].def);
+    if def.destructible || def.health <= 0.0 {
+        return;
+    }
+    let next = if new_health < old_health && new_health <= 0.0 {
+        Some(true)
+    } else if new_health > old_health && max_health > 0.0 {
+        let ratio = world.data.rule_ci("BodyRestoreDisabledHealthRatio").unwrap_or(0.51);
+        (f64::from(new_health) / f64::from(max_health) >= f64::from(ratio)).then_some(false)
+    } else {
+        None
+    };
+    let Some(disabled) = next else { return };
+    if world.books.actor(a).is_some_and(|b| b.disabled) == disabled {
+        return;
+    }
+    world.books.actor_mut(a).disabled = disabled;
+    crate::economy::refresh(world);
+}
+
 /// Damage from a kingdom (a special operation): Body `5625C0` without an
 /// actor source, so no kill credit and no reactive engagement.
 pub(crate) fn damage_from_kingdom(world: &mut World, st: &mut CombatState, kingdom: KingdomId, target: ActorId, amount: f32, damage_type: Option<u32>) {
@@ -3597,9 +3753,9 @@ pub(crate) fn damage_from_kingdom(world: &mut World, st: &mut CombatState, kingd
     if amount <= 0.0 || !world.actors[i].alive {
         return;
     }
-    let t = &mut world.actors[i];
-    t.health = (t.health - amount).max(0.0);
-    let dead = t.health <= 0.0;
+    let new_health = (world.actors[i].health - amount).max(0.0);
+    let dead = new_health <= 0.0;
+    crate::movement::set_actor_health_and_siege(world, st, target, new_health, None);
     world.events.push(Event::Hit { target, damage: amount });
     if st.actors.len() <= i {
         st.actors.resize_with(i + 1, ActorCombat::default);
@@ -3619,9 +3775,9 @@ pub(crate) fn periodic_damage(world: &mut World, st: &mut CombatState, target: A
     if amount <= 0.0 || !world.actors[i].alive {
         return;
     }
-    let t = &mut world.actors[i];
-    t.health = (t.health - amount).max(0.0);
-    let dead = t.health <= 0.0;
+    let new_health = (world.actors[i].health - amount).max(0.0);
+    let dead = new_health <= 0.0;
+    crate::movement::set_actor_health_and_siege(world, st, target, new_health, None);
     if st.actors.len() <= i {
         st.actors.resize_with(i + 1, ActorCombat::default);
     }
@@ -3685,20 +3841,166 @@ fn rescaled_health(current: f32, old: f32, exact: f64) -> f32 {
     }
 }
 
-/// `4E3AD0`: the kingdom gains a property, and each of its actors takes it
-/// (`4CEF10` -> `5817A0` -> `502B30`); where that changes an actor's HEALTH
-/// multiplier, its Body is refreshed ([`refresh_max_health`]). An actor whose
-/// combat state is not set up yet takes its maximum from the kingdom when it is.
-pub(crate) fn kingdom_property_added(world: &mut World, kingdom: KingdomId) {
-    let mut st = std::mem::take(&mut world.combat);
-    if st.rules.is_some() {
-        for i in 0..world.actors.len() {
-            let a = &world.actors[i];
-            if a.kingdom == Some(kingdom) && a.alive && !a.removed && st.actors.get(i).is_some_and(|s| s.initialized) {
-                refresh_max_health(world, &mut st, i as ActorId);
-            }
+/// `0x4E3AD0` / `0x4E23D0`: the kingdom's active properties changed; refresh
+/// every living actor's `max_health` (`0x561D40`) with `world.combat` in `st`.
+pub(crate) fn kingdom_property_changed_in(world: &mut World, st: &mut CombatState, kingdom: KingdomId, uninit_old: &[(ActorId, f32)]) {
+    if st.rules.is_none() {
+        return;
+    }
+    for i in 0..world.actors.len() {
+        let a = &world.actors[i];
+        if a.kingdom == Some(kingdom) && a.alive && !a.removed && st.actors.get(i).is_some_and(|s| s.initialized) {
+            refresh_max_health(world, st, i as ActorId);
         }
     }
+    for &(id, old_max) in uninit_old {
+        let i = id as usize;
+        let Some(a) = world.actors.get(i) else { continue };
+        if a.kingdom != Some(kingdom) || !a.alive || a.removed || st.actors.get(i).is_some_and(|s| s.initialized) {
+            continue;
+        }
+        let sum = level_of(world, st, a).map_or(0.0, |l| l.health)
+            + crate::production::health_amount(world, a.kingdom, a.def)
+            + crate::special_ops::mods(world, id).map_or(0.0, |m| m.health);
+        let exact = x87::mul(ld(world.data.def(a.def).health), ld((1.0 + sum).max(st.rules().clamp_multiply)));
+        let max = fstp(exact);
+        if old_max.to_bits() != max.to_bits() {
+            world.actors[i].health = rescaled_health(world.actors[i].health, old_max, exact);
+        }
+    }
+}
+
+fn uninitialized_max_healths(world: &World, st: &CombatState, kingdom: KingdomId) -> Vec<(ActorId, f32)> {
+    if st.rules.is_none() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for i in 0..world.actors.len() {
+        let a = &world.actors[i];
+        if a.kingdom == Some(kingdom) && a.alive && !a.removed && !st.actors.get(i).is_some_and(|s| s.initialized) {
+            let sum = level_of(world, st, a).map_or(0.0, |l| l.health)
+                + crate::production::health_amount(world, a.kingdom, a.def)
+                + crate::special_ops::mods(world, i as ActorId).map_or(0.0, |m| m.health);
+            let old_max = fstp(x87::mul(ld(world.data.def(a.def).health), ld((1.0 + sum).max(st.rules().clamp_multiply))));
+            out.push((i as ActorId, old_max));
+        }
+    }
+    out
+}
+
+/// `0x4E3AD0` (`0x5036D0` non-stacking refcount): add `property` to `kingdom`
+/// from `source` (`None` = research/trigger/saved `kind 1..=3`, `Some(actor)` =
+/// structure `TechnologyProperty` `kind = 0xa`), with `CombatState` taken out.
+pub(crate) fn add_kingdom_technology_in(world: &mut World, st: &mut CombatState, kingdom: KingdomId, property: String, source: Option<ActorId>) {
+    if source.is_some() && world.kingdoms.get(kingdom as usize).is_some_and(|k| k.independent) {
+        return;
+    }
+    let n = world.data.resources.len();
+    let already = world.books.kingdom(kingdom).is_some_and(|kb| kb.technologies.iter().any(|t| t.eq_ignore_ascii_case(&property)));
+    let uninit = if already { Vec::new() } else { uninitialized_max_healths(world, st, kingdom) };
+    {
+        let kb = world.books.kingdom_mut(kingdom, n);
+        kb.technology_sources.push((property.clone(), source));
+        if !already {
+            kb.technologies.push(property);
+            kb.tech_revision += 1;
+        }
+    }
+    if !already {
+        kingdom_property_changed_in(world, st, kingdom, &uninit);
+    }
+}
+
+/// [`add_kingdom_technology_in`] when `world.combat` is inside `world`.
+pub(crate) fn add_kingdom_technology(world: &mut World, kingdom: KingdomId, property: String, source: Option<ActorId>) {
+    let mut st = std::mem::take(&mut world.combat);
+    add_kingdom_technology_in(world, &mut st, kingdom, property, source);
+    world.combat = st;
+}
+
+/// `0x4E23D0` (`0x5034F0` refcount): remove one `(property, source)` record;
+/// when no remaining source holds `property`, remove it from `technologies`,
+/// bump `tech_revision`, and refresh actors' maximum health.
+pub(crate) fn remove_kingdom_technology_in(world: &mut World, st: &mut CombatState, kingdom: KingdomId, property: &str, source: Option<ActorId>) {
+    let n = world.data.resources.len();
+    let Some(kb) = world.books.kingdom(kingdom) else { return };
+    let pos = kb.technology_sources.iter().position(|(p, s)| *s == source && p.eq_ignore_ascii_case(property));
+    if pos.is_none() && (source.is_some() || !kb.technologies.iter().any(|t| t.eq_ignore_ascii_case(property))) {
+        return;
+    }
+    let still_held_after = kb
+        .technology_sources
+        .iter()
+        .enumerate()
+        .any(|(idx, (p, s))| Some(idx) != pos && !(pos.is_none() && s.is_none()) && p.eq_ignore_ascii_case(property));
+    let will_remove = !still_held_after && kb.technologies.iter().any(|t| t.eq_ignore_ascii_case(property));
+    let uninit = if will_remove { uninitialized_max_healths(world, st, kingdom) } else { Vec::new() };
+    {
+        let kb = world.books.kingdom_mut(kingdom, n);
+        if let Some(idx) = pos {
+            kb.technology_sources.remove(idx);
+        } else {
+            kb.technology_sources.retain(|(p, s)| !(s.is_none() && p.eq_ignore_ascii_case(property)));
+        }
+        if will_remove {
+            kb.technologies.retain(|t| !t.eq_ignore_ascii_case(property));
+            kb.tech_revision += 1;
+        }
+    }
+    if will_remove {
+        kingdom_property_changed_in(world, st, kingdom, &uninit);
+    }
+}
+
+/// [`remove_kingdom_technology_in`] when `world.combat` is inside `world`.
+pub(crate) fn remove_kingdom_technology(world: &mut World, kingdom: KingdomId, property: &str, source: Option<ActorId>) {
+    let mut st = std::mem::take(&mut world.combat);
+    remove_kingdom_technology_in(world, &mut st, kingdom, property, source);
+    world.combat = st;
+}
+
+/// `0x4E6180` (`0x4E6318..0x4E63AC`): structure actor grants its `TechnologyProperty` list.
+pub(crate) fn add_actor_technologies_in(world: &mut World, st: &mut CombatState, actor: ActorId) {
+    let Some(a) = world.actors.get(actor as usize) else { return };
+    let Some(kingdom) = a.kingdom else { return };
+    if a.removed {
+        return;
+    }
+    let props = world.data.def(a.def).technology_properties.clone();
+    for prop in props {
+        add_kingdom_technology_in(world, st, kingdom, prop, Some(actor));
+    }
+}
+
+/// [`add_actor_technologies_in`] when `world.combat` is inside `world`.
+pub(crate) fn add_actor_technologies(world: &mut World, actor: ActorId) {
+    let Some(a) = world.actors.get(actor as usize) else { return };
+    if a.removed || a.kingdom.is_none() || world.data.def(a.def).technology_properties.is_empty() {
+        return;
+    }
+    let mut st = std::mem::take(&mut world.combat);
+    add_actor_technologies_in(world, &mut st, actor);
+    world.combat = st;
+}
+
+/// `0x4E44E0` (`0x4E4545..0x4E458A`): structure actor revokes its `TechnologyProperty` list.
+pub(crate) fn remove_actor_technologies_in(world: &mut World, st: &mut CombatState, actor: ActorId) {
+    let Some(a) = world.actors.get(actor as usize) else { return };
+    let Some(kingdom) = a.kingdom else { return };
+    let props = world.data.def(a.def).technology_properties.clone();
+    for prop in props {
+        remove_kingdom_technology_in(world, st, kingdom, &prop, Some(actor));
+    }
+}
+
+/// [`remove_actor_technologies_in`] when `world.combat` is inside `world`.
+pub(crate) fn remove_actor_technologies(world: &mut World, actor: ActorId) {
+    let Some(a) = world.actors.get(actor as usize) else { return };
+    if a.kingdom.is_none() || world.data.def(a.def).technology_properties.is_empty() {
+        return;
+    }
+    let mut st = std::mem::take(&mut world.combat);
+    remove_actor_technologies_in(world, &mut st, actor);
     world.combat = st;
 }
 
@@ -3718,7 +4020,7 @@ fn process_deaths(world: &mut World, st: &mut CombatState) {
             a.health = 0.0;
             a.combat.target = None;
         }
-        performer::cancel(st, v);
+        performer::cancel(world, st, v);
         world.set_activity(v, Activity::Dying);
         world.events.push(Event::Died { actor: v });
         // (core) 0x4D7960 -> 0x568B10: a deployed denizen frees its slot.
@@ -3794,7 +4096,7 @@ fn destroy_org(world: &mut World, st: &mut CombatState, o: OrgId, killer: Option
     }
     let rules = st.rules.clone().expect("prepared");
     st.orgs[oi].destroyed = true;
-    st.orgs[oi].engage.clear();
+    clear_engage_targets(st, o);
     st.orgs[oi].routing = None;
     world.orgs[oi].alive = false;
     world.orgs[oi].order = Order::Idle;
@@ -3839,6 +4141,7 @@ fn corpses(world: &mut World, st: &mut CombatState) {
             world.set_activity(id as ActorId, Activity::Dead);
         }
         if now >= st.actors[id].remove_at && world.actors[id].activity == Activity::Dead {
+            remove_actor_technologies_in(world, st, id as ActorId);
             world.actors[id].removed = true;
         }
     }

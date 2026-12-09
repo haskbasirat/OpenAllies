@@ -209,6 +209,11 @@ pub trait CompanyWorld {
     /// `0x51d840` group offset: actor +0x164 group handle valid, `0x4ddee0`
     /// true, then `0x4de6c0` offset. None when any test fails.
     fn group_offset(&mut self, state: &mut CompanyMoveState) -> Result<Option<[u32; 2]>>;
+    /// `0x51d840` at `point`: actor +0x164 group handle valid, `0x4ddee0`
+    /// true, then `0x4de6c0` offset at `point`.
+    fn group_offset_at(&mut self, state: &mut CompanyMoveState, _point: [u32; 2]) -> Result<Option<[u32; 2]>> {
+        self.group_offset(state)
+    }
     /// Live GTID lookup: target actor position (+0x20/+0x24) when valid.
     fn actor_position(&mut self, id: u32) -> Result<Option<[u32; 2]>>;
     /// Mind +0x2B4/+0x2B8 auxiliary vector write (Enter).
@@ -794,7 +799,7 @@ pub fn think<W: CompanyThinkWorld>(
         }
         target = Some(id);
         let mut goal = found.position_bits;
-        if let Some(offset) = world.group_offset(state)? {
+        if let Some(offset) = world.group_offset_at(state, found.position_bits)? {
             goal = [
                 store(&b(found.position_bits[0])?.add(&b(offset[0])?, p)?)?,
                 store(&b(found.position_bits[1])?.add(&b(offset[1])?, p)?)?,

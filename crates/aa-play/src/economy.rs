@@ -231,12 +231,11 @@ impl GateWorld for Values<'_> {
                 if b.is_some_and(|b| b.out_of_supply) {
                     state |= STATE_OUT_OF_SUPPLY;
                 }
-                // Packing / unpacking disables the actor (queue pause reason 2).
-                if b.is_some_and(|b| b.deploy.is_some()) {
-                    state |= STATE_DISABLED;
-                }
                 if b.is_some_and(|b| b.constructing) {
                     state |= STATE_CONSTRUCTING;
+                }
+                if b.is_some_and(|b| b.disabled) {
+                    state |= STATE_DISABLED;
                 }
                 if !x.alive {
                     state |= STATE_DEAD;
@@ -436,7 +435,7 @@ fn key(world: &World, t: Thing) -> u64 {
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     };
     let tech = |k: Option<KingdomId>| {
-        k.and_then(|k| world.books.kingdom(k)).map_or(0, |b| b.technologies.len() as u64 | (u64::from(b.handicap.is_some()) << 32))
+        k.and_then(|k| world.books.kingdom(k)).map_or((0u64, 0u64), |b| (b.tech_revision, u64::from(b.handicap.is_some())))
     };
     match t {
         Thing::Actor(a) => {
@@ -448,9 +447,11 @@ fn key(world: &World, t: Thing) -> u64 {
             mix(u64::from(x.alive) | u64::from(x.removed) << 1);
             mix(x.org.map_or(u64::MAX, u64::from));
             mix(x.slot.map_or(u64::MAX, u64::from));
-            mix(b.map_or(0, |b| u64::from(b.out_of_supply) | u64::from(b.supply_stock > 0.0) << 1 | u64::from(b.deploy.is_some()) << 2 | u64::from(b.constructing) << 3));
+            mix(b.map_or(0, |b| u64::from(b.out_of_supply) | u64::from(b.supply_stock > 0.0) << 1 | u64::from(b.constructing) << 3 | u64::from(b.disabled) << 4));
             mix(b.map_or(0, |b| b.properties.len() as u64));
-            mix(tech(x.kingdom));
+            let (rev, hc) = tech(x.kingdom);
+            mix(rev);
+            mix(hc);
         }
         Thing::Org(o) => {
             let x = &world.orgs[o as usize];
@@ -459,7 +460,9 @@ fn key(world: &World, t: Thing) -> u64 {
             mix(u64::from(x.kingdom));
             mix(u64::from(x.alive));
             mix(world.books.org(o).map_or(0, |b| u64::from(b.out_of_supply)));
-            mix(tech(Some(x.kingdom)));
+            let (rev, hc) = tech(Some(x.kingdom));
+            mix(rev);
+            mix(hc);
         }
     }
     h
@@ -654,7 +657,9 @@ pub fn kingdom_tick(world: &mut World, k: KingdomId, elapsed_bits: u32) {
             consumed: bits(&kb.consumed[..n]),
             stockpiled: bits(&kb.stockpiled[..n]),
         };
-        let Ok(mut economy) = Economy::new(catalog, state, limits, X87Precision::Double53) else { return };
+        let Ok(mut economy) = Economy::new(catalog, state.clone(), limits, X87Precision::Double53) else {
+            return;
+        };
         let mut tick_state = aa_economy::tick::TickState {
             // Kingdom +0x190 (independent) suppresses the overdraw flag.
             suppress_overdrawn: world.kingdoms[k as usize].independent,

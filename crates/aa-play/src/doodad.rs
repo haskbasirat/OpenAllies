@@ -181,7 +181,12 @@ fn disturbed(world: &World, at: [f32; 2], radius: f32) -> bool {
     };
     let actor = |a: &crate::world::Actor| {
         let d = world.data.def(a.def);
-        a.alive && !a.removed && d.targetable && crate::movement::actor_moving(world, a.id) && within(a.pos.truncate(), d.soft_radius)
+        // 0x5583F8 -> 0x4EE700 + 0x4D04B0: hidden/off-map aircraft are unlisted.
+        let listed = !world
+            .books
+            .actor(a.id)
+            .is_some_and(|b| b.aircraft.as_ref().is_some_and(|x| x.hidden) || b.flight_mover.as_ref().is_some_and(|m| m.outside_map));
+        a.alive && !a.removed && listed && d.targetable && crate::movement::actor_moving(world, a.id) && within(a.pos.truncate(), d.soft_radius)
     };
     let org = |o: &crate::world::Organization| {
         let d = world.data.def(o.def);

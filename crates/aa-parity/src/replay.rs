@@ -924,7 +924,13 @@ pub enum DecreeSignal<'a> {
         mapped: &'a Mapped,
     },
     /// A 311 was checked (0x752F60): its S index, its hash and the result.
-    Checkpoint { index: i32, hash: i32, passed: bool },
+    Checkpoint {
+        index: i32,
+        hash: i32,
+        passed: bool,
+        /// Local hash used in a failing comparison, if the index can be checked.
+        local_hash: Option<i32>,
+    },
     /// A 298 named a player the session does not have (0x75D710).
     NoOrderingPlayer { player: u32 },
     /// A 328 renamed a kingdom.
@@ -1016,11 +1022,20 @@ impl FilmDriver {
                 Decree::SimSyncValue { index, hash } => {
                     self.sim.feed(world);
                     let passed = self.sim.validate(*index, *hash, native_append);
+                    let local_hash = if passed {
+                        None
+                    } else if !native_append && *index == self.sim.sync.end() {
+                        // Report mode compares against the empty entry without storing it.
+                        Some(0)
+                    } else {
+                        self.sim.hash_at(*index)
+                    };
                     sink(
                         DecreeSignal::Checkpoint {
                             index: *index,
                             hash: *hash,
                             passed,
+                            local_hash,
                         },
                         world,
                     )
@@ -1182,6 +1197,7 @@ pub fn run_observed(
                     index,
                     hash,
                     passed,
+                    ..
                 } = signal
                 else {
                     return DecreeFlow::Continue;

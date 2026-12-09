@@ -170,19 +170,21 @@ pub fn recover_turn<W: RecoveryGeometryWorld>(
     } else {
         (fy, fx.negated())
     };
-    let pxr = b(num(num(px.mul(&radial, precision))?.store_f32())?)?;
+    let pxr_bits = num(num(px.mul(&radial, precision))?.store_f32())?;
+    let pxr = b(pxr_bits)?;
     let pyr = num(py.mul(&radial, precision))?;
     let mut arc = [
         num(num(num(pxr.mul(&one_minus, precision))?.add(&base_x, precision))?.store_f32())?,
         num(num(base_y.add(&num(pyr.mul(&one_minus, precision))?, precision))?.store_f32())?,
     ];
     let mut direction = aa_trig::rotate(facing, angle, !left, precision).map_err(err)?;
-    //52DDB0 preserves the initialized output (angle) when the lines are parallel.
+    // 0x532DBF overwrites the angle stack slot with px*radius (pxr) before 0x52DDB0,
+    // which preserves that initialized output when the lines are parallel.
     let denominator = num(num(b(request[1])?.mul(&b(direction[0])?, precision))?.sub(
         &num(b(direction[1])?.mul(&b(request[0])?, precision))?,
         precision,
     ))?;
-    let mut t = angle;
+    let mut t = pxr_bits;
     if !denominator.is_zero() {
         let x = num(b(node.words[0])?.sub(&b(arc[0])?, precision))?;
         let y = num(b(node.words[1])?.sub(&b(arc[1])?, precision))?;

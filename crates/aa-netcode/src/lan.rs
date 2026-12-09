@@ -99,6 +99,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 pub mod browse;
 pub mod orders;
 pub mod registries;
+mod download;
 pub mod transfer;
 
 pub use orders::descriptor;
@@ -190,6 +191,8 @@ pub enum LanEvent {
     /// TGC_SyncFailureOrderDecree (303) process 0x75BBC0: `player` is out
     /// of sync with the host.
     SyncFailure { player: u32 },
+    /// A resource could not be verified or published to the local profile.
+    DownloadFailed { resource: Vec<u16>, reason: String },
     /// The session's player list changed (join, leave, kingdom, ready).
     PlayersChanged,
     /// 0x754880: the game was paused or resumed by this player's order.
@@ -244,6 +247,10 @@ pub trait LanData {
     /// separator. `None`: no file channel (`transfer`).
     fn profile_directory(&self) -> Option<Vec<u16>> {
         None
+    }
+    /// File in the resource depot from which the host selected this map or film.
+    fn transfer_source(&self, name: &std::path::Path) -> Option<std::path::PathBuf> {
+        Some(crate::file::StdFile::native_path(&self.profile_directory()?).ok()?.join(name))
     }
     /// 0x59F570 on a session file and 0x858030 over the resource
     /// (SendUpdateMapStatus 0x770B70).
@@ -581,6 +588,44 @@ impl State {
         self.conns.push(Conn { addr, admin: AdminConn::new()?, file, task: 0, timed_out: false, lost_at: None });
         Ok(self.conns.len() - 1)
     }
+    fn expect_download(&mut self, file: &[u16], status: u32) {
+        let expected = (status == 2 && self.session.launch.mode == 2)
+            .then_some((file, self.session.map_crc, self.session.launch.field_0c == 5));
+        if let Some(conn) = self.conns.iter_mut().find(|c| Some(c.addr) == self.host_addr) {
+            conn.file.expect_download(expected);
+        }
+    }
+    fn apply_snapshot_effect(&mut self, effect: orders::SnapshotEffect) {
+        match effect {
+            orders::SnapshotEffect::State(state) => {
+                self.event(LanEvent::StateChanged { state });
+                self.deferred.version_ack = true;
+            }
+            orders::SnapshotEffect::MapStatus { file, status } => self.report_map_status(file, status),
+            orders::SnapshotEffect::MapConflict { file } => {
+                self.event(LanEvent::Message {
+                    kind: 0x11,
+                    key: "map_will_not_transfer_client_differs|s".into(),
+                    args: vec![file.clone()],
+                    number: None,
+                });
+                self.report_map_status(file, 3);
+            }
+        }
+    }
+
+    fn report_map_status(&mut self, file: Vec<u16>, status: u32) {
+        self.expect_download(&file, status);
+        self.deferred.requests.push((
+            descriptor::SET_MAP_TRANSFER_STATUS_REQUEST,
+            vec![
+                Field::Bounded { n: 4, value: status },
+                Field::Text(file),
+                Field::Uint { width: 32, value: self.session.field_154 },
+            ],
+        ));
+    }
+
     pub(crate) fn we_are_host(&self) -> bool {
         self.role == Role::Host
     }
@@ -1106,6 +1151,17 @@ impl LanNode {
                 }
                 (Role::Client, packets::TYPE_SERVER_TO_CLIENT) => {
                     events = packets::read_server_to_client(conn, &mut view, &mut r, roles, inc.most_recent, file)?;
+                    if let Some(error) = file.take_download_failure() {
+                        st.deferred.requests.push((
+                            descriptor::SET_MAP_TRANSFER_STATUS_REQUEST,
+                            vec![
+                                Field::Bounded { n: 4, value: 3 },
+                                Field::Text(st.session.launch.file.clone()),
+                                Field::Uint { width: 32, value: st.session.field_154 },
+                            ],
+                        ));
+                        st.events.push(LanEvent::DownloadFailed { resource: st.session.launch.file.clone(), reason: error.to_string() });
+                    }
                     // Catch@0x761BCD: the receiver could not open its file:
                     // 0x40BC50(&0xB399B0, 0x11) with the localized key.
                     for log in file.take_log() {
@@ -1217,7 +1273,7 @@ impl LanNode {
             }
         }
         for e in effects {
-            self.snapshot_effect(e)?;
+            self.st.apply_snapshot_effect(e);
         }
         self.st.event(LanEvent::PlayersChanged);
         Ok(())
@@ -1262,25 +1318,6 @@ impl LanNode {
             // stored it, the records it seats come from `LanData::kingdom_open`.
             A::ResetSessionInfo => self.st.session.info_text.clear(),
             A::ApplySessionInfo { text } => self.st.session.info_text = text,
-        }
-        Ok(())
-    }
-
-    fn snapshot_effect(&mut self, e: orders::SnapshotEffect) -> Result<()> {
-        match e {
-            orders::SnapshotEffect::State(state) => {
-                self.st.event(LanEvent::StateChanged { state });
-                self.st.deferred.version_ack = true;
-            }
-            // SendUpdateRMCMapStatus 0x7770B0 / SendUpdateMapStatus 0x770B70:
-            // TGC_SetMapTransferStatusOrderRequest (3) {status, file, +0x154}.
-            orders::SnapshotEffect::MapStatus { file, status } => {
-                let word = self.st.session.field_154;
-                self.st.deferred.requests.push((
-                    descriptor::SET_MAP_TRANSFER_STATUS_REQUEST,
-                    vec![Field::Bounded { n: 4, value: status }, Field::Text(file), Field::Uint { width: 32, value: word }],
-                ));
-            }
         }
         Ok(())
     }

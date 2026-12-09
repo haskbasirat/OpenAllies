@@ -45,20 +45,25 @@ pub struct DefenderState {
     /// Ability `+0x14` per ability of the definition's Defender list: the weapon
     /// index in `Def::weapons` and the target.
     pub targets: Vec<(usize, Option<ActorId>)>,
+    /// `+0x24`: engaged target (actor or its organization) refcounts (`0x567140` / `0x567020`),
+    /// read by `Detection::RevealSources` (`0x56EECF..0x56EF34`).
+    pub engaged: Vec<(TargetRef, u32)>,
 }
 
 impl DefenderState {
     /// The `+0x118` engagements this Defender holds: what `0x567140` registered
-    /// with `0x4D3990`, the target's organization or the target.
+    /// with `0x4D3990`, the target's organization or the target, skipping targets
+    /// that are dead or removed.
     pub fn engaged_with(&self, world: &World) -> Vec<TargetRef> {
         self.targets
             .iter()
             .filter_map(|&(_, t)| {
                 let t = t?;
-                Some(match world.actors.get(t as usize)?.org {
-                    Some(o) => TargetRef::Org(o),
-                    None => TargetRef::Actor(t),
-                })
+                let x = world.actors.get(t as usize).filter(|x| x.alive && !x.removed)?;
+                match x.org {
+                    Some(o) => world.orgs.get(o as usize).filter(|g| g.alive).map(|_| TargetRef::Org(o)),
+                    None => Some(TargetRef::Actor(t)),
+                }
             })
             .collect()
     }
@@ -251,8 +256,45 @@ impl aa_combat::defender::DefenderWorld for Host<'_> {
     }
     fn set_target(&mut self, ability: u32, target: Option<u32>) -> aa_combat::Result<()> {
         let target = target.and_then(actor_of);
-        if let Some(row) = self.st.actors[self.a as usize].defender.targets.get_mut(ability as usize) {
-            row.1 = target;
+        let target_ref = |a: ActorId| match self.world.actors.get(a as usize).and_then(|x| x.org) {
+            Some(o) => TargetRef::Org(o),
+            None => TargetRef::Actor(a),
+        };
+        let old = {
+            let def = &mut self.st.actors[self.a as usize].defender;
+            let Some(row) = def.targets.get_mut(ability as usize) else { return Ok(()) };
+            std::mem::replace(&mut row.1, target)
+        };
+        if old == target {
+            return Ok(());
+        }
+        let prev = old.map(target_ref);
+        let next = target.map(target_ref);
+        {
+            let def = &mut self.st.actors[self.a as usize].defender;
+            if let Some(prev) = prev
+                && let Some(pos) = def.engaged.iter().position(|(t, _)| *t == prev)
+            {
+                if def.engaged[pos].1 <= 1 {
+                    def.engaged.remove(pos);
+                } else {
+                    def.engaged[pos].1 -= 1;
+                }
+            }
+            if let Some(next) = next {
+                if let Some((_, count)) = def.engaged.iter_mut().find(|(t, _)| *t == next) {
+                    *count += 1;
+                } else {
+                    def.engaged.push((next, 1));
+                }
+            }
+        }
+        // `0x567140` -> `0x4D0CD0` / `0x4D3990`: sync target's `defended_by` (`+0x118`) immediately.
+        if let Some(prev) = prev {
+            remove_defended_by(self.st, self.a, prev);
+        }
+        if let Some(next) = next {
+            add_defended_by(self.st, self.a, next);
         }
         Ok(())
     }
@@ -288,11 +330,18 @@ impl aa_combat::defender::DefenderWorld for Host<'_> {
     fn aim(&mut self, _: u32, index: i32, _: [aa_body::F32; 2], handle: u32) -> aa_combat::Result<bool> {
         let (weapon, _) = self.row(index as u32)?;
         let target = self.actor(handle)?;
-        Ok(super::turret_ready(self.world, self.st, self.a as usize, weapon, target))
+        let ready = super::turret_ready(self.world, self.st, self.a as usize, weapon, target);
+        // `0x57E87B..0x57E89E`: `0x50AC00(1)` draws synchronously inside AimTurret before UseAbility.
+        super::turret_draws(self.world, self.st, self.a as usize);
+        Ok(ready)
     }
     fn use_ability(&mut self, _: u32, ability: u32, context: &mut aa_combat::performer::Context) -> aa_combat::Result<()> {
         let (weapon, _) = self.row(ability)?;
         let Some(t) = context.target.and_then(actor_of) else { return Ok(()) };
+        let w = weapon_of(self.world, self.a, weapon)?;
+        if w.area > 0.0 && w.projectile.is_none() {
+            self.st.grid.build(self.world);
+        }
         super::use_weapon(self.world, self.st, self.a, weapon, t);
         Ok(())
     }
@@ -343,13 +392,23 @@ pub(crate) fn deferred(world: &mut World, a: ActorId) {
     let engine = world.fog.engine.as_ref();
     list.retain(|&t| target_exists(world, t) && engine.is_some_and(|e| e.in_zoc(world, key_of(t), a)) && reachable(world, &st, a, t));
     let empty = list.is_empty();
+    let mut cleared = Vec::new();
     if let Some(s) = st.actors.get_mut(a as usize) {
         s.defender.intruders = list;
         if empty {
             for row in &mut s.defender.targets {
-                row.1 = None;
+                if let Some(t) = row.1.take() {
+                    cleared.push(match world.actors.get(t as usize).and_then(|x| x.org) {
+                        Some(o) => TargetRef::Org(o),
+                        None => TargetRef::Actor(t),
+                    });
+                }
             }
+            s.defender.engaged.clear();
         }
+    }
+    for prev in cleared {
+        remove_defended_by(&mut st, a, prev);
     }
     world.combat = st;
     let owner = crate::scheduler::Owner::Component(a, SLOT);
@@ -357,6 +416,28 @@ pub(crate) fn deferred(world: &mut World, a: ActorId) {
         world.unschedule(owner);
     } else {
         world.schedule_after(crate::scheduler::DEFERRED, owner, 0, LIST_SECONDS);
+    }
+}
+
+fn remove_defended_by(st: &mut CombatState, defender: ActorId, target: TargetRef) {
+    let list = match target {
+        TargetRef::Org(o) => st.orgs.get_mut(o as usize).map(|s| &mut s.defended_by),
+        TargetRef::Actor(t) => st.actors.get_mut(t as usize).map(|s| &mut s.defended_by),
+    };
+    if let Some(list) = list
+        && let Some(pos) = list.iter().position(|&d| d == defender)
+    {
+        list.remove(pos);
+    }
+}
+
+fn add_defended_by(st: &mut CombatState, defender: ActorId, target: TargetRef) {
+    let list = match target {
+        TargetRef::Org(o) => st.orgs.get_mut(o as usize).map(|s| &mut s.defended_by),
+        TargetRef::Actor(t) => st.actors.get_mut(t as usize).map(|s| &mut s.defended_by),
+    };
+    if let Some(list) = list {
+        list.push(defender);
     }
 }
 

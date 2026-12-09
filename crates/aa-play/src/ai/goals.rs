@@ -2514,8 +2514,11 @@ mod tests {
     /// vectors over registries of 1 to 7 resources, with NaN and infinite costs, stocks,
     /// books and saving_time_limit (an unordered compare passes), relaxed and not.
     #[test]
+    #[ignore = "generate the local fixture with research/phase8-ai/native_goal_afford.py"]
     fn affordability_follows_7a3860_with_unordered_values() {
-        let d: serde_json::Value = serde_json::from_str(include_str!("../../../../research/phase8-ai/native-goal-afford.json")).unwrap();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../research/phase8-ai/native-goal-afford.json");
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let d: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let cases = d["cases"].as_array().unwrap();
         assert_eq!(cases.len(), 226);
         let bits = |v: &serde_json::Value| f32::from_bits(v.as_u64().unwrap() as u32);

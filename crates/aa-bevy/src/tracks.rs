@@ -490,6 +490,7 @@ struct Tracks {
     batches: HashMap<String, Batch>,
     missing: Vec<String>,
     tick: u64,
+    viewer: Option<aa_play::KingdomId>,
 }
 
 fn leave(mut commands: Commands, mut tracks: ResMut<Tracks>) {
@@ -578,6 +579,12 @@ fn update(
         *tracks = Tracks::default();
     }
     let world = &battle.world;
+    let viewer = battle.view_kingdom();
+    if tracks.viewer != viewer {
+        tracks.actors.clear();
+        tracks.quads.clear();
+        tracks.viewer = viewer;
+    }
     if tracks.table.is_none() && tracks.loading.is_none() {
         let ids: Vec<String> = world.data.defs.iter().map(|d| d.id.clone()).collect();
         let folder = crate::effects::bones::folder();
@@ -622,7 +629,12 @@ fn update(
     let draw = front.as_ref().is_none_or(|f| f.ui.uvars.get_bool("RenderDrawFootsteps"));
     let mut made = Vec::new();
     for (view, transform) in &views {
-        let Some(actor) = world.actors.get(view.id as usize).filter(|a| a.id == view.id) else { continue };
+        if !crate::ui::fog::sees(&battle, view.id) {
+            // Start a fresh strip when this unit becomes visible again.
+            tracks.actors.remove(&view.id);
+            continue;
+        }
+        let Some(actor) = world.actor(view.id) else { continue };
         let def = world.data.def(actor.def);
         let key = def.id.to_ascii_lowercase();
         let Some(list) = table.actors.get(&key) else { continue };
@@ -663,7 +675,7 @@ fn update(
     tracks.quads.retain(|q| !(q.t1 < now));
     // Actors gone from the world lose their tracks (their quads stay).
     if new_tick {
-        tracks.actors.retain(|id, _| world.actors.get(*id as usize).is_some_and(|a| a.id == *id));
+        tracks.actors.retain(|id, _| world.actor(*id).is_some());
     }
 
     // 0x719B40 / 0x7198C0: one mesh per texture.

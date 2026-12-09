@@ -61,7 +61,7 @@ pub struct NetRow {
 /// What a session stages, by name (`crate::net`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum NetSource {
-    Map { title: String, size: (i32, i32) },
+    Map { path: String, size: (i32, i32) },
     Random { rmc: String, size: (f32, f32), terrain: Vec<(String, f32)> },
 }
 
@@ -750,7 +750,7 @@ impl Custom {
     pub fn net_source(&self) -> Option<NetSource> {
         let s = self.session.as_ref()?;
         Some(match &s.source {
-            Source::Map(m) => NetSource::Map { title: m.title.clone(), size: m.size },
+            Source::Map(m) => NetSource::Map { path: m.path.clone(), size: m.size },
             Source::Random { rmc, size, terrain } => {
                 let names = self.data.as_ref().and_then(|d| d.rmcs.iter().find(|r| r.ids.eq_ignore_ascii_case(rmc)));
                 let terrain = terrain.iter().enumerate().map(|(i, v)| (names.and_then(|r| r.terrains.get(i)).map_or_else(String::new, |t| t.terrain_ids.clone()), *v)).collect();
@@ -767,7 +767,7 @@ impl Custom {
 
     /// The stage of the replicated session: its map or RMC, its rules (IDS,
     /// native kind, raw value), its format.
-    pub fn net_set_source(&mut self, ui: &Ui, source: &NetSource, format: &str, rows: &[(String, u32, u32)]) {
+    pub fn net_set_source(&mut self, ui: &Ui, source: &NetSource, format: &str, rows: &[(String, u32, u32)]) -> bool {
         let values: Option<Vec<RuleValue>> = (!rows.is_empty()).then(|| {
             let data = self.data(ui);
             rows.iter()
@@ -784,10 +784,9 @@ impl Custom {
                 .collect()
         });
         let s = match source {
-            NetSource::Map { title, .. } => {
-                let Some(m) = super::gamedata::read_map(&ui.store.root, &format!("Maps/{title}.RMP")) else {
-                    warn!("lan: no map {title}");
-                    return;
+            NetSource::Map { path, .. } => {
+                let Some(m) = super::gamedata::read_map(&ui.store.root, path) else {
+                    return false;
                 };
                 let rules = values.unwrap_or_else(|| {
                     let data = self.data(ui);
@@ -800,9 +799,9 @@ impl Custom {
                 self.rmc_session(ui, rmc, Some(*size), weights, values)
             }
         };
-        if let Some(s) = s {
-            self.session = Some(self.reset_teams(ui, s, format, Vec::new()));
-        }
+        let Some(s) = s else { return false };
+        self.session = Some(self.reset_teams(ui, s, format, Vec::new()));
+        true
     }
 
     /// The people and the choices of every record.
@@ -1425,7 +1424,7 @@ impl Custom {
         let game_seed = self.next_random() & 0xFFFF_FFFF;
         let (map_id, random) = match &s.source {
             Source::Film(_) => return None,
-            Source::Map(m) => (m.title.clone(), None),
+            Source::Map(m) => (aa_parity::playback::map_id_of(&m.path)?, None),
             Source::Random { rmc, size, terrain } => {
                 let params = RandomMapParams {
                     rmc: rmc.clone(),

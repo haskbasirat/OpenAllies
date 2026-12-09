@@ -81,8 +81,18 @@ pub struct KingdomBooks {
     /// Kingdom +1F4: ratio last announced.
     pub announced_ratio: f32,
     /// Technologies researched (kingdom property records +0x318, GLOBAL
-    /// research items), Property IDS in completion order.
+    /// research items and active structure `TechnologyProperty` entries),
+    /// deduplicated Property IDS in activation order.
     pub technologies: Vec<String>,
+    /// Source-tracked entries backing `technologies` (`0x5036D0` / `0x5034F0`
+    /// non-stacking refcount): `None` for research/trigger/saved `kind 1..=3`,
+    /// `Some(actor)` for structure `TechnologyProperty` (`kind = 0xa`).
+    #[serde(default)]
+    pub technology_sources: Vec<(String, Option<ActorId>)>,
+    /// Monotonic counter incremented whenever `technologies` gains or loses a
+    /// distinct property (for cache invalidation in `economy`/`zones`).
+    #[serde(default)]
+    pub tech_revision: u64,
     /// The kingdom's difficulty handicap property (Game/handicaps.tgi, e.g.
     /// property_handicap_easy), applied to every kingdom actor like a
     /// technology.
@@ -109,11 +119,11 @@ pub struct ActorBooks {
     /// A thing dropped from it, falling (Mover +0x56, actor state 24).
     #[serde(default)]
     pub fall: Option<crate::transport::Fall>,
-    /// A saved game's thing: the kingdom's technology count at the load. The Load reads
+    /// A saved game's thing: the kingdom's `tech_revision` at the load. The Load reads
     /// the Detection and Supply radii before the kingdom's properties reach the thing
     /// (0x4D7230 -> 0x4D1350), and they stand until the technologies change.
     #[serde(default)]
-    pub saved_techs: Option<usize>,
+    pub saved_techs: Option<u64>,
     /// A saved game's thing: the state 20 (under siege) the save holds, which stands until
     /// the state's next refresh (the hit 0x5625C0, the Element Tick 0x570B90).
     #[serde(default)]
@@ -135,6 +145,15 @@ pub struct ActorBooks {
     /// (0x561E50 -> 0x566AC0 -> OnConstructionFinished 0x565B00).
     #[serde(default)]
     pub constructing: bool,
+    /// Actor state 39 (`STATE_DISABLED`, actor +0x104 bit 7): set by `0x561E50`
+    /// when a non-destructible body reaches `<= 0.0` health, cleared when healed
+    /// to `>= BodyRestoreDisabledHealthRatio` of max health.
+    #[serde(default)]
+    pub disabled: bool,
+    /// `0x5638B0` / `0x563909`: committed stance held while an `AnimSet`-changing
+    /// stance switch is deferred across a non-interruptible Character/Performer clip.
+    #[serde(default)]
+    pub deferred_stance: Option<Option<usize>>,
     /// CityComponent +0x18: the candidates admitted by 0x564300 on entering
     /// the city zone (head first), pruned by the City Tick 0x564C10.
     #[serde(default)]
@@ -392,7 +411,7 @@ pub struct OrgBooks {
     pub hq_draw: Option<u32>,
     /// As `ActorBooks::saved_techs`.
     #[serde(default)]
-    pub saved_techs: Option<usize>,
+    pub saved_techs: Option<u64>,
     /// The organization actor's supply state (state 19).
     pub out_of_supply: bool,
     /// HQ attachment slots reserved by queued recruits (HQ organizations).
@@ -404,6 +423,10 @@ pub struct OrgBooks {
     /// definition's own; `production::slot_element`).
     #[serde(default)]
     pub elements: Option<Vec<DefId>>,
+    /// Last `Mind +0xB8` (`0x51E6C0` -> `0x51DC20`) pushed actor state while
+    /// `CAIStateGuard` is on top of the regiment Mind stack.
+    #[serde(default)]
+    pub guard_actor_state: Option<crate::movement::GuardActorState>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]

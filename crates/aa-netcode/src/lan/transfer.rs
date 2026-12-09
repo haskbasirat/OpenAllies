@@ -18,18 +18,21 @@
 //!
 //! The blocks travel in the type-5 ServerToClient section (0x74E280 writer,
 //! 0x74C8B0 reader) that [`crate::packets`] already writes and reads; the
-//! receiver writes profile directory + the header's name (0x7619A0, ".."
-//! refused).
+//! session host reads the selected resource from its resolved depot. The client
+//! stages the requested resource in its profile and publishes it after checking
+//! its length and checksum. Existing files are preserved.
 //!
 //! The profile directory ([[0xB36540]+0x90]+4) comes from
 //! [`super::LanData::profile_directory`]. A front end that gives none keeps
 //! the connection's channel empty, as before this module: the host then says
 //! the map will not transfer (its message for status 3).
-use crate::file::{map_checksum, FileReceiver, FileSender, FileTransferConfig, StdFile, TerminalTail};
+use crate::file::{map_checksum, FileReceiver, FileSender, FileStore, FileTransferConfig, StdFile, TerminalTail};
 use crate::packets::{FileChannel, FileReceiving, FileSending, NetworkAvars, NoFileTransfer};
 use crate::Result;
 use aa_orders::commands::WireWriter;
 use aa_orders::Cursor;
+use super::download::{Download, resource_name};
+use super::LanData;
 
 /// What the front end's resource lookup knows of a session file (0x59F570
 /// and, when found, 0x858030 over the resource's bytes).
@@ -114,7 +117,7 @@ pub fn map_status(lookup: MapLookup, file: &[u16], crc: u32, source_check: bool)
 pub(crate) enum ConnFile {
     /// No profile directory: the constructed, never started channel.
     Empty(NoFileTransfer),
-    Ported { send: FileChannel<StdFile>, receive: FileReceiver<StdFile> },
+    Ported { send: FileChannel<StdFile>, receive: FileReceiver<Download> },
 }
 impl ConnFile {
     /// AdminConn ctor 0x756BC0 (FileSender 0x7611B0, FileReceiver
@@ -131,20 +134,46 @@ impl ConnFile {
         let mut sender = FileSender::new(config, dir.to_vec(), StdFile::default());
         let mut channel = FileSender::<StdFile>::new_channel(&config);
         sender.reset(&mut channel);
-        let receive = FileReceiver::new(config, dir.to_vec(), StdFile::default())?;
+        let receive = FileReceiver::new(config, Vec::new(), Download::new(StdFile::native_path(dir)?))?;
         Ok(Self::Ported { send: FileChannel { channel, sender }, receive })
     }
-    /// 0x74FE30: generation +1, then FileSender::Start 0x761540 with `name`.
-    /// `Ok(false)`: this connection has no file channel.
-    pub(crate) fn start(&mut self, generation: &mut i32, name: &[u16]) -> Result<bool> {
-        match self {
-            Self::Empty(_) => Ok(false),
-            Self::Ported { send, .. } => {
-                crate::file::start_file_transfer(generation, &mut send.channel, &mut send.sender, name)?;
-                Ok(true)
-            }
+    pub(crate) fn expect_download(&mut self, name: Option<(&[u16], u32, bool)>) {
+        if let Self::Ported { receive, .. } = self {
+            receive.file.expect(name);
         }
     }
+
+    /// Start the same wire transfer using the host's selected resource depot.
+    pub(crate) fn start(&mut self, generation: &mut i32, name: &[u16], film: bool, data: &dyn LanData) -> Result<bool> {
+        let Self::Ported { send, .. } = self else { return Ok(false) };
+        let Some(source) = resource_name(name, film).and_then(|path| data.transfer_source(&path)) else {
+            return Ok(false);
+        };
+        let path: Vec<u16> = source.to_string_lossy().encode_utf16().collect();
+        if let Err(e) = send.sender.start_from(&mut send.channel, name, &path) {
+            send.sender.reset(&mut send.channel);
+            if matches!(e, crate::Error::Io(_)) { return Ok(false); }
+            return Err(e);
+        }
+        *generation = generation.wrapping_add(1);
+        Ok(true)
+    }
+    /// Stop serving the previous resource and release its file handle.
+    pub(super) fn cancel_send(&mut self) -> Result<()> {
+        if let Self::Ported { send, .. } = self {
+            send.sender.file.close()?;
+            send.sender.reset(&mut send.channel);
+        }
+        Ok(())
+    }
+
+    pub(super) fn take_download_failure(&mut self) -> Option<crate::Error> {
+        match self {
+            Self::Empty(_) => None,
+            Self::Ported { receive, .. } => receive.file.take_failure(),
+        }
+    }
+
     /// 0x7612D0 progress and 0x7A6610 size (+0x48) of the sender.
     pub(crate) fn progress(&self) -> Result<Option<(i32, i32)>> {
         match self {

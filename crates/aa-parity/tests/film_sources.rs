@@ -151,3 +151,22 @@ fn one_film_opens_and_plays() {
     );
     eprintln!("unresolved {:?}\nrefused {:?}\nno equivalent {:?}", s.unresolved, s.refused, s.no_equivalent);
 }
+
+/// In the native F36 trace the mechanized HQ has state bit 26 through world
+/// tick 10634. At 10635 its unpack ends and its supply zone appears.
+#[test]
+#[ignore = "reads the original F36 recording and save; set AA_GAME_ROOT and AA_FILM_SOURCES_FOLDER"]
+fn saved_unpack_ends_on_its_recorded_tick() {
+    let mut data = FilmData::new(game_root());
+    data.source_folder = std::env::var_os("AA_FILM_SOURCES_FOLDER").map(PathBuf::from);
+    let (mut world, mut player) = open_film(&corpus_film("9c66025dd2"), &data, SyncMode::Report).unwrap();
+    let Some(aa_play::ids::Thing::Actor(hq)) = world.ids.thing(0x1718) else { panic!("missing HQ") };
+    assert_eq!(world.clock.tick, 10559);
+    while world.clock.tick < 10636 {
+        player.step(&mut world);
+        let unpacking = world.books.actor(hq).unwrap().deploy.as_ref()
+            .is_some_and(|d| d.kind == aa_play::books::DeployKind::Unpacking);
+        assert_eq!(unpacking, world.clock.tick < 10635, "HQ at tick {}", world.clock.tick);
+        assert_eq!(world.fog.engine.as_ref().and_then(|e| e.supply_zone(hq)).is_some(), !unpacking, "supply zone at tick {}", world.clock.tick);
+    }
+}

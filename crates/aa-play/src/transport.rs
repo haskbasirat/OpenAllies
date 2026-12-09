@@ -325,6 +325,7 @@ pub(crate) fn at_way_out(world: &World, a: ActorId) -> bool {
 
 /// `0x58B130`: `0x4F6760(actor, 1)`.
 pub(crate) fn leave(world: &mut World, a: ActorId) {
+    crate::combat::remove_actor_technologies(world, a);
     crate::scheduler::release_actor(world, a);
     if let Some(x) = world.actors.get_mut(a as usize) {
         x.alive = false;
@@ -372,11 +373,12 @@ pub(crate) fn drop_one(world: &mut World, a: ActorId) {
         }
         let member = crate::production::slot_element(world, o, slot).unwrap_or(d.slots[slot].0);
         let z = plane.pos.z - data.def(member).height;
-        let m = crate::production::spawn_single(world, member, Some(kingdom), plane.pos.truncate(), heading);
+        let m = crate::production::spawn_single_no_overlaps(world, member, Some(kingdom), plane.pos.truncate(), heading);
         world.actors[m as usize].pos.z = z;
         world.actors[m as usize].org = Some(o);
         world.actors[m as usize].slot = Some(slot as u16);
         world.orgs[o as usize].members.push(m);
+        crate::movement::actor_created_overlaps(world, m);
         crate::movement::member_added(world, o, m);
         m
     } else {
@@ -404,12 +406,10 @@ pub(crate) fn drop_one(world: &mut World, a: ActorId) {
     begin_fall(world, m, facing, speed);
 }
 
-/// The tail of `0x58BCB0` (`0x58C11F`): the thing takes the plane's speed (`0x576BB0`), and
-/// its fall aims (`0x5770A0`) at where `0x577380` carries it along its facing
-/// (`aa_movement::transport_drop::fall_target`: the store points of the original).
-/// Rendition: `0x554850(target, direction, definition +0x38, 1.0, 16, 0, 0, 0)` is not
-/// run, so a taken landing point stands and no thing is destroyed (`0x4F53D0`) for want
-/// of one.
+/// The tail of `0x58BCB0` (`0x58C11F`): the thing takes the plane's speed (`0x576BB0`),
+/// computes where `0x577380` carries it along its facing (`aa_movement::transport_drop::fall_target`),
+/// runs `0x554850(target, dir, def+0x38, 1.0, 16, 0, 0, 0)` for a free landing spot (destroying
+/// the actor via `0x4F53D0` if none is found), and starts the aimed fall (`0x5770A0`).
 fn begin_fall(world: &mut World, m: ActorId, facing: [f32; 3], speed: f32) {
     let def = world.actors[m as usize].def;
     let p = world.actors[m as usize].pos;
@@ -420,12 +420,19 @@ fn begin_fall(world: &mut World, m: ActorId, facing: [f32; 3], speed: f32) {
     let mut motion = motion_of(world, m, facing);
     let gravity = gravity(world);
     let Ok(ground) = Binary::from_f32_bits(world.map.height_at(p.truncate()).to_bits()) else { return };
-    let mut host = FallHost { world, a: m };
     // 0x576BB0 comes before the carry: the map's interior, Mover +0x20, the pose.
-    if falling::commit_pose(&mut mover, &mut state, &mut motion, [p.x, p.y, p.z], facing, speed, bounds, PC, &mut host).is_err() {
+    {
+        let mut host = FallHost { world, a: m };
+        if falling::commit_pose(&mut mover, &mut state, &mut motion, [p.x, p.y, p.z], facing, speed, bounds, PC, &mut host).is_err() {
+            return;
+        }
+    }
+    let Ok((mut xy, mut dir)) = aa_movement::transport_drop::fall_target([p.x, p.y, p.z], [facing[0], facing[1]], &ground, speed, drag, gravity, bounds, PC) else { return };
+    if crate::movement::find_drop_placement(world, def, &mut xy, &mut dir) == Some(false) {
+        leave(world, m);
         return;
     }
-    let Ok((xy, _)) = aa_movement::transport_drop::fall_target([p.x, p.y, p.z], [facing[0], facing[1]], &ground, speed, drag, gravity, bounds, PC) else { return };
+    let mut host = FallHost { world, a: m };
     if falling::begin_aimed_fall(&mut mover, &mut state, &mut motion, drag, xy, 0, PC, &mut host).is_ok() {
         let facing = motion.facing;
         world.books.actor_mut(m).fall = Some(Fall { speed: mover.speed, state, facing });

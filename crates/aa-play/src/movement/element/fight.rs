@@ -145,7 +145,7 @@ pub(super) fn leave(stack: &mut Stack<'_, '_>, state: StateId, offset: u32, a: &
             }
             // The state that follows takes the actor's active component (0x4CFC80, a
             // Mover's activation): the Performer is left with its ability unused.
-            crate::combat::performer::cancel(&mut stack.host.world.combat, id);
+            crate::combat::performer::cancel_world(stack.host.world, id);
         }
         // 0x533F00: 0x533D90(0), then its status.
         offsets::KILL => {
@@ -345,9 +345,11 @@ impl uai_kill::KillThinkWorld for KillWorld<'_, '_, '_> {
             let started = crate::combat::performer::start(self.stack.host.world, &mut st, id, weapon, target);
             self.stack.host.world.combat = st;
             if started {
+                // `0x57EDC2` -> `0x563770`: commit any deferred stance on attack start.
+                crate::movement::flush_deferred_stance_in(self.stack.host.ms, self.stack.host.world, id);
                 record.status = 1;
-                // The Performer is the active component: 0x4CFC80 of the Mover.
-                self.stack.host.deactivate();
+                // The Performer is the active component: 0x576B60(0) of the Mover, without Character.
+                self.stack.host.leave_mover();
                 self.stack.host.am().chase = None;
                 // 0x52ED30 below 0x57E670: a better ability could be used: choose again.
                 if combat::better_ability(self.stack.host.world, id, weapon) {
@@ -404,7 +406,8 @@ impl uai_kill::KillThinkWorld for KillWorld<'_, '_, '_> {
 impl KillWorld<'_, '_, '_> {
     /// `0x52EF40`: the Move thinks; with the Mover the active component it stops at the
     /// ability's range (`0x576AD0`: range less 1e-4, less a step of a target moving the
-    /// same way); a target below priority 5 makes it choose again.
+    /// same way, clamped below by `dt * requested_speed`); a target below priority 5
+    /// makes it choose again.
     fn pursue(&mut self, weapon: usize, target: u32) -> aa_mind::Result<()> {
         let id = self.stack.host.id;
         let mv = self.stack.host.state(offsets::MOVE)?;
@@ -412,21 +415,45 @@ impl KillWorld<'_, '_, '_> {
             let Stack { host, p } = &mut *self.stack;
             element_move::think(mv, p, self.a, PC, *host)?;
         }
-        let w_range = {
-            let host = &self.stack.host;
-            let def = def_of(host.world, id);
-            def.weapons.get(weapon).map_or(0.0, |w| combat::effective_range(host.world, id, w))
-        };
-        let mut range = w_range - 1e-4;
-        {
+        if self.stack.host.am().mover.active {
+            let w_range = {
+                let host = &self.stack.host;
+                let def = def_of(host.world, id);
+                def.weapons.get(weapon).map_or(0.0, |w| combat::effective_range(host.world, id, w))
+            };
+            let mut range = (f64::from(w_range) - f64::from(f32::from_bits(aa_movement::NATIVE_EPSILON_BITS))) as f32;
             let host = &mut self.stack.host;
-            let (fa, ft) = (facing_vector(host.world.actors[id as usize].facing), facing_vector(host.world.actors[target as usize].facing));
-            let moving = host.ms.actors.get(target as usize).is_some_and(|m| m.mover.active);
-            if moving && fa.dot(ft) > 0.0 {
-                let speed = host.ms.actors[target as usize].mover.speed;
-                range -= speed * crate::DT;
+            let delta_bits = host.world.clock.step.0;
+            if host.ms.actors.get(target as usize).is_some_and(|m| m.mover.active) {
+                let fa = host.ms.actors[id as usize].mover.facing;
+                let ft = host.ms.actors[target as usize].mover.facing;
+                let dot = f64::from(fa.y) * f64::from(ft.y) + f64::from(fa.x) * f64::from(ft.x);
+                if dot > 0.0 {
+                    let speed = host.ms.actors[target as usize].mover.speed;
+                    range = (f64::from(range) - f64::from(speed) * f64::from(f32::from_bits(delta_bits))) as f32;
+                }
             }
-            host.am().chase = Some((target, range));
+            let mut st = aa_movement::MoverState {
+                destination: [0.0; 3],
+                last_step_speed: 0.0,
+                speed: 0.0,
+                requested_speed: host.am().mover.requested,
+                acceleration: 0.0,
+                turn_rate: 0.0,
+                desired_direction: [0.0; 3],
+                target_id: 0,
+                target_range: None,
+                ignore_terrain_speed_limit: false,
+                speed_factor: 1.0,
+                instant_turn: false,
+                turning: false,
+                falling: false,
+            };
+            if aa_movement::target::set_target(&mut st, Some(target + 1), range.to_bits(), delta_bits, PC).is_ok()
+                && let Some(clamped) = st.target_range
+            {
+                host.am().chase = Some((target, clamped));
+            }
         }
         if combat::member_priority(self.stack.host.world, id, target) < 5 {
             reconsider(self.stack.host.world, id);
@@ -537,11 +564,15 @@ impl collision_thing::CollisionThingWorld for CollisionWorld<'_, '_, '_> {
     /// Actor virtual +0x16C (`0x4D1F40` -> +0x140): the thing's owner is an enemy.
     fn actor_accepts(&mut self, thing: u32) -> aa_mind::Result<bool> {
         let world = &*self.stack.host.world;
+        let actor_id = if space::is_trailer(thing) { space::trailer_truck(thing) } else { thing };
         let kingdom = |t: ActorId| world.actors.get(t as usize).and_then(|x| x.kingdom);
-        Ok(crate::setup::relation(world, kingdom(self.stack.host.id), kingdom(thing)) == crate::books::ENEMY)
+        Ok(crate::setup::relation(world, kingdom(self.stack.host.id), kingdom(actor_id)) == crate::books::ENEMY)
     }
     /// `0x4D4FF0(thing, 1, 0)` on the element.
     fn relation(&mut self, thing: u32, _: u32, _: u32) -> aa_mind::Result<i32> {
+        if space::is_trailer(thing) {
+            return Ok(1);
+        }
         let host = &self.stack.host;
         Ok(i32::from(!alive(host.world, thing) || !combat::element_can_use(host.world, &host.world.combat, host.id, thing)))
     }
@@ -612,39 +643,154 @@ fn target_of(resolved: u32) -> TargetRef {
     if resolved & ORG != 0 { TargetRef::Org(resolved & !ORG) } else { TargetRef::Actor(resolved) }
 }
 
+/// `0x536040`: ElementMind virtual `+0x120` (`OnDamaged`, from `Body::TakeDamage`
+/// `0x562939`, damage kind 1) for a hosted regiment element.
+pub(in crate::movement) fn damaged(ms: &mut MovementState, world: &mut World, rules: MoveRules, id: ActorId, attacker: ActorId) {
+    let def = def_of(world, id);
+    if world.actors[id as usize].org.is_none() || def.speed_max <= 0.0 || !def.weapons.iter().any(|w| !w.defender) {
+        return;
+    }
+    if !alive(world, id) || !alive(world, attacker) {
+        return;
+    }
+    // 0x53607F: actor->vt[+0x16C](attacker): enemy relation.
+    let (ka, kt) = (world.actors[id as usize].kingdom, world.actors[attacker as usize].kingdom);
+    if crate::setup::relation(world, ka, kt) != crate::books::ENEMY {
+        return;
+    }
+    // 0x5360A9: not falling (state 24).
+    if crate::transport::is_falling(world, id) {
+        return;
+    }
+    // 0x4D43D0: immobile (no Mover / bit 29, or packing/unpacking).
+    let immobile = world.books.actor(id).is_some_and(|b| b.deploy.is_some());
+    let (result, unpack, died) = with_mind(ms, world, rules, id, |host, p, a| -> aa_mind::Result<()> {
+        // 0x5360B8..0x53610F: Sleep current or immobile Move; if in org and !(dl && !attached),
+        // require attacker within operating radius (0x578470).
+        let sleep_current = host.is_current(a, offsets::SLEEP)?;
+        let move_active = a.state(host.state(offsets::MOVE)?)?.status == 2;
+        let dl = sleep_current || (move_active && immobile);
+        if let Some(o) = host.org() {
+            let attached = element_attached(host.world, id);
+            if !(dl && !attached) && !combat::within_operating(host.world, &host.world.combat, o, TargetRef::Actor(attacker)) {
+                return Ok(());
+            }
+        }
+        // 0x536148..0x53618E: 0x52DD40 (org+0x8D aggressive => 2); else suppress when org
+        // exploring (state 16) or mobile Move active.
+        let aggressive = host.org().is_some_and(|o| combat::behavior(host.world, &host.world.combat, o).0);
+        let suppress = if aggressive {
+            false
+        } else {
+            let org_exploring = host.org().is_some_and(|o| crate::orders::exploring(host.world, o));
+            org_exploring || (move_active && !immobile)
+        };
+        // 0x53618E..0x5361D5: neither Engage nor Kill active => kill_select(mode=2, attacker).
+        let engage_active = a.state(host.state(offsets::ENGAGE)?)?.status == 2;
+        let kill_active = a.state(host.state(offsets::KILL)?)?.status == 2;
+        if !engage_active && !kill_active {
+            if !suppress {
+                let mut stack = Stack { host, p };
+                uai_avoid::kill_select(MindId(id), 2, Some(attacker), a, &mut stack)?;
+            }
+            return Ok(());
+        }
+        // 0x5361D8..0x536337: Engage or Kill active => compare current Kill target vs attacker.
+        let current_target = if kill_active {
+            host.word(KILL_TARGET).checked_sub(1).filter(|&t| t & ORG == 0 && alive(host.world, t))
+        } else {
+            None
+        };
+        if current_target == Some(attacker) {
+            return Ok(());
+        }
+        let mut cur_rec = aa_combat::member_choice::Decision::initial();
+        let mut atk_rec = aa_combat::member_choice::Decision::initial();
+        let mut fill = |target: Option<ActorId>, rec: &mut aa_combat::member_choice::Decision| {
+            let Some(t) = target else { return };
+            let mut st = std::mem::take(&mut host.world.combat);
+            let decision = combat::member_record(host.world, &mut st, id, t);
+            host.world.combat = st;
+            let Some((weapon, status, score)) = decision else { return };
+            rec.ability = weapon as u32 + 1;
+            rec.status = status;
+            rec.score = score.to_bits();
+            rec.priority = combat::member_priority(host.world, id, t);
+            use combat::x87::{add, load, mul, store, sub};
+            let (s, o) = (host.world.actors[id as usize].pos, host.world.actors[t as usize].pos);
+            let (dx, dy) = (sub(load(s.x), load(o.x)), sub(load(s.y), load(o.y)));
+            rec.distance2 = store(add(mul(dx, dx), mul(dy, dy))).to_bits();
+        };
+        fill(current_target, &mut cur_rec);
+        fill(Some(attacker), &mut atk_rec);
+        if aa_combat::member_choice::rank(&cur_rec, &atk_rec, false, PC).is_ok_and(|r| r > 0) {
+            let engage_current = host.is_current(a, offsets::ENGAGE)?;
+            let mut stack = Stack { host, p };
+            if engage_current {
+                hand_to_kill(&mut stack, attacker, a)?;
+            } else {
+                uai_avoid::kill_select(MindId(id), 0, Some(attacker), a, &mut stack)?;
+            }
+            stack.host.schedule_mind(0);
+        }
+        Ok(())
+    });
+    if let Err(e) = result {
+        ms.note(format!("element {id} damaged: {e}"));
+    }
+    after_mind(ms, world, id, unpack, died);
+}
+
 /// The tail of the Element Tick `0x570B90`, after `0x5709D0`: an element with its Mind
 /// asleep (`0x535EA0`) or reattaching (`0x52D780`), not falling (state 24), in an
 /// organization and detached has `MoverDetachedSecondsUntilTeleport` to come back;
-/// then it stands at its slot (`0x4CF290`). Any other case resets the time.
-/// **Rendition:** the free spot is `0x554AD0` (`space::place_near`), not `0x556070`.
-pub(in crate::movement) fn detached_tick(ms: &mut MovementState, world: &mut World, _rules: MoveRules, id: ActorId) {
+/// then it teleports to its slot (`0x4CF290`) via `0x556070` ([`find_org_place`]),
+/// aborting if no clear spot is found. Any other case resets the time. Returns true
+/// when the element teleported.
+pub(in crate::movement) fn detached_tick(ms: &mut MovementState, world: &mut World, _rules: MoveRules, id: ActorId) -> bool {
     let org = world.actors[id as usize].org.filter(|&o| world.orgs.get(o as usize).is_some_and(|x| x.alive));
-    let idle = world.books.minds.is_hosted(id, HostedKind::Element) && (world.books.minds.top_offset(id) == Some(offsets::SLEEP) || ms.actors[id as usize].reattaching);
-    let Some(o) = org.filter(|_| idle && alive(world, id) && !element_attached(world, id)) else {
+    let reattaching = ms.actors[id as usize].reattaching
+        || world
+            .books
+            .minds
+            .state(id, offsets::REATTACH)
+            .and_then(|s| world.books.minds.arena.states.get(&s))
+            .is_some_and(|s| s.status == 2);
+    let idle = world.books.minds.is_hosted(id, HostedKind::Element) && (world.books.minds.top_offset(id) == Some(offsets::SLEEP) || reattaching);
+    let falling = crate::transport::is_falling(world, id);
+    let Some(o) = org.filter(|_| idle && !falling && alive(world, id) && !element_attached(world, id)) else {
         ms.actors[id as usize].teleport_at = -1.0;
-        return;
+        return false;
     };
-    let now = world.time;
-    if ms.actors[id as usize].teleport_at <= 0.0 {
+    // 0x570C62 / 0x570C7D: [GWorld + 0xE0] (`clock.begin`).
+    let now = f32::from_bits(world.clock.begin.0);
+    if ms.actors[id as usize].teleport_at < 0.0 {
         let seconds = world.data.rule_ci("MoverDetachedSecondsUntilTeleport").unwrap_or(10.0);
-        ms.actors[id as usize].teleport_at = now + seconds;
-        return;
+        ms.actors[id as usize].teleport_at = (f64::from(now) + f64::from(seconds)) as f32;
+        return false;
     }
     if now < ms.actors[id as usize].teleport_at {
-        return;
+        return false;
     }
     ms.actors[id as usize].teleport_at = -1.0;
     let slot = member_slot(world, o, id);
     let om = &ms.orgs[o as usize];
-    let Some(offset) = om.slots.get(slot).copied() else { return };
+    let Some(offset) = om.slots.get(slot).copied() else { return false };
+    // 0x4CF290: [org_comp + 0xBC/+0xC0] + slots[slot] in PC53.
     let goal = om.goal.unwrap_or(world.orgs[o as usize].anchor);
-    let mut point = bits(goal + offset);
-    let direction = bits(facing_vector(world.actors[id as usize].facing));
-    space::place_near(ms, world, id, &mut point, direction);
-    let p = vec2(point);
-    let z = world.map.height_at(p);
+    let point = Vec2::new((f64::from(goal.x) + f64::from(offset.x)) as f32, (f64::from(goal.y) + f64::from(offset.y)) as f32);
+    take_over_facing(ms, world, id);
+    let Some(p) = find_org_place(ms, world, id, point, o) else {
+        return false;
+    };
+    // 0x4EEB40: the height query 0x4F0E50 reads the actor's position before the commit.
+    let from = world.actors[id as usize].pos.truncate();
+    let z = world.map.height_at(from);
     world.actors[id as usize].pos = glam::Vec3::new(p.x, p.y, z);
     if let Some(s) = ms.space.as_mut() {
         s.commit(id, [p.x.to_bits(), p.y.to_bits(), z.to_bits()]);
     }
+    // 0x4EEBE0: facing from the actor's vector.
+    write_facing(ms, world, id);
+    true
 }

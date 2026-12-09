@@ -160,12 +160,17 @@ impl gd::DisplacementWorld for Endpoint<'_, '_, '_> {
 /// so what needs the Mind's whole payload is left in `after`, for when it returned.
 pub(super) struct Uai<'u, 'w> {
     pub host: &'u mut Host<'w>,
+    pub arena: &'u aa_mind::Arena,
     pub index: &'u mut SpatialIndex,
     pub geometry: &'u QueryGeometry,
     pub after: element::After,
 }
 
 impl Uai<'_, '_> {
+    fn engage_active(&self, mind_key: u32, offset: u32) -> bool {
+        let (_, world) = self.host.parts_ref();
+        world.books.minds.state(mind_key, offset).and_then(|s| self.arena.states.get(&s)).is_some_and(|s| s.status == 2)
+    }
     fn policy_parts(&mut self) -> (&mut SpatialIndex, space::Policy<'_>) {
         let (ms, world) = self.host.parts();
         (&mut *self.index, space::Policy { ms, world })
@@ -266,14 +271,22 @@ impl LowPathWorld for Uai<'_, '_> {
     fn refresh_overlaps(&mut self, source: Object) -> low_path::Result<()> {
         let id = self.id(source);
         let (ms, world) = self.host.parts_mut();
-        let mut entries = std::mem::take(&mut ms.actors[id as usize].overlaps);
         let now = world.clock.begin.0;
-        let geometry = self.geometry;
+        let mut entries = std::mem::take(&mut ms.actors[id as usize].overlaps);
+        if !entries.is_empty()
+            && let Ok(now_bin) = Binary::from_f32_bits(now)
         {
-            let mut policy = space::Policy { ms: &*ms, world: &*world };
-            aa_spatial::overlaps::refresh_overlaps(self.index, geometry, source.0, &mut entries, now, &mut |_, _| Ok(true), &mut policy).map_err(low)?;
+            ms.actors[id as usize].overlaps.extend(entries.iter().copied().filter(|e| {
+                Binary::from_f32_bits(e.expiry_bits).is_ok_and(|exp| now_bin.compare(&exp) == std::cmp::Ordering::Less)
+            }));
         }
+        let geometry = self.geometry;
+        let res = {
+            let mut policy = space::Policy { ms: &*ms, world: &*world };
+            aa_spatial::overlaps::refresh_overlaps(self.index, geometry, source.0, &mut entries, now, &mut |_, _| Ok(true), &mut policy)
+        };
         ms.actors[id as usize].overlaps = entries;
+        res.map_err(low)?;
         Ok(())
     }
 }
@@ -338,6 +351,9 @@ impl UaiCollisionWorld for Uai<'_, '_> {
         Ok(actor.0)
     }
     fn organization_thing(&mut self, actor: Object) -> low_path::Result<Option<Object>> {
+        if space::is_trailer_key(actor.0) {
+            return Ok(None);
+        }
         let id = self.id(actor);
         let (_, world) = self.host.parts_ref();
         Ok(world.actors.get(id as usize).and_then(|a| a.org).filter(|&o| world.orgs.get(o as usize).is_some_and(|x| x.alive)).map(|o| Object(ORG_OBJECT | o)))
@@ -350,6 +366,9 @@ impl UaiCollisionWorld for Uai<'_, '_> {
         Ok(ms.orgs[(component.0 & !ORG_OBJECT) as usize].leader.map(|l| Object(space::actor_key(l))))
     }
     fn thing_mind(&mut self, thing: Object) -> low_path::Result<Option<Object>> {
+        if space::is_trailer_key(thing.0) {
+            return Ok(None);
+        }
         Ok(Some(thing))
     }
     /// Mind +0x44, the Move's path, and its head's point: regiment `0x5247A0`, element
@@ -357,7 +376,10 @@ impl UaiCollisionWorld for Uai<'_, '_> {
     fn mind_virtual_44(&mut self, mind: Object) -> low_path::Result<uc::MindTarget> {
         let (ms, _) = self.host.parts_ref();
         if mind.0 & ORG_OBJECT == 0 {
-            let head = ms.actors[space::key_actor(mind.0) as usize].payload.as_ref().and_then(|p| p.plan.movement.path.nodes.first().copied());
+            if space::is_trailer_key(mind.0) {
+                return Ok(uc::MindTarget::NoPoint);
+            }
+            let head = ms.actors.get(space::key_actor(mind.0) as usize).and_then(|a| a.payload.as_ref()).and_then(|p| p.plan.movement.path.nodes.first().copied());
             return Ok(head.map_or(uc::MindTarget::NoPoint, |n| uc::MindTarget::Point([n.words[0], n.words[1]])));
         }
         let o = (mind.0 & !ORG_OBJECT) as usize;
@@ -366,13 +388,21 @@ impl UaiCollisionWorld for Uai<'_, '_> {
             None => uc::MindTarget::NoPoint,
         })
     }
-    /// Regiment Mind +0x68 `0x5247C0`: its Engage is current (`crate::combat`'s).
-    fn mind_virtual_68(&mut self, _: Object) -> low_path::Result<bool> {
-        Ok(false)
+    /// Mind +0x68: ElementMind `0x51C1E0` (`UAIStateEngage +0x12C` status == 2) or
+    /// RegimentMind `0x5247C0` (`CAIStateEngage +0x1CC` status == 2).
+    fn mind_virtual_68(&mut self, mind: Object) -> low_path::Result<bool> {
+        if mind.0 & ORG_OBJECT == 0 {
+            if space::is_trailer_key(mind.0) {
+                return Ok(false);
+            }
+            return Ok(self.engage_active(space::key_actor(mind.0), aa_mind::uai_thinks::element::ENGAGE));
+        }
+        let o = mind.0 & !ORG_OBJECT;
+        Ok(self.engage_active(crate::minds::ORGANIZATION_MIND | o, regiment::fight::ENGAGE))
     }
-    /// Element Mind +0x68 `0x535E50`: its Bombard is current (`crate::combat`'s).
+    /// ElementMind +0x68 `0x51C1E0`: `UAIStateEngage` (`+0x12C`) status == 2.
     fn owner_virtual_68(&mut self, _: &mut MoveState) -> low_path::Result<bool> {
-        Ok(false)
+        Ok(self.engage_active(self.host.actor_id(), aa_mind::uai_thinks::element::ENGAGE))
     }
     /// `0x4CEDE0`.
     fn actor_moving(&mut self, actor: Object) -> low_path::Result<bool> {
@@ -394,11 +424,12 @@ impl UaiCollisionWorld for Uai<'_, '_> {
         let s = &self.index.member(actor.0).map_err(low)?.soft;
         Ok(Some(uc::Shape { kind: s.kind, radius_bits: s.radius_bits, bounds_bits: s.bounds }))
     }
-    /// Actor virtual +0x18: the Mover's speed.
+    /// Actor virtual +0x18 (`0x4CEE70`): the Mover's speed when active (`0x4CEDE0`), else `0.0`.
     fn actor_virtual_18(&mut self, actor: Object) -> low_path::Result<Binary> {
         let id = self.id(actor);
         let (ms, _) = self.host.parts_ref();
-        Binary::from_f32_bits(ms.actors.get(id as usize).map_or(0, |m| m.mover.speed.to_bits())).map_err(low)
+        let bits = ms.actors.get(id as usize).filter(|m| m.mover.active).map_or(0, |m| m.mover.speed.to_bits());
+        Binary::from_f32_bits(bits).map_err(low)
     }
     /// Actor virtual +0x20(1): a thing that takes others along (none is hosted).
     fn actor_virtual_20(&mut self, _: Object, _: u32) -> low_path::Result<bool> {
@@ -406,7 +437,8 @@ impl UaiCollisionWorld for Uai<'_, '_> {
     }
     /// Actor virtual +0x16C(other): `other` is its enemy.
     fn actor_virtual_16c(&mut self, actor: Object, other: Object) -> low_path::Result<bool> {
-        let (a, b) = (self.id(actor), self.id(other));
+        let actor_id = |o: Object| if space::is_trailer_key(o.0) { space::trailer_key_truck(o.0) } else { self.id(o) };
+        let (a, b) = (actor_id(actor), actor_id(other));
         let (_, world) = self.host.parts_ref();
         let kingdom = |t: ActorId| world.actors.get(t as usize).and_then(|x| x.kingdom);
         Ok(kingdom_team(world, kingdom(a)) != kingdom_team(world, kingdom(b)))

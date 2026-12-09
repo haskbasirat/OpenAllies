@@ -13,6 +13,7 @@ pub trait CompanyActivationFields{
     ///Store both raw words, then clamp in axis order through5525D0.
     fn requested_destination(&mut self,point:[u32;2],extents:Extents,p:Precision)->Result<()>;
     fn group_offset(&mut self)->Result<Option<[u32;2]>>;
+    fn group_offset_at(&mut self,_point:[u32;2])->Result<Option<[u32;2]>>{self.group_offset()}
     fn path_destination(&mut self,point:[u32;2],extents:Extents,p:Precision)->Result<()>;
     ///Native store order: +2C, +24, +28.
     fn speed_auxiliary(&mut self,speed:u32,auxiliary:[u32;2])->Result<()>;
@@ -25,7 +26,7 @@ pub trait CompanyActivationFields{
 pub fn set_destination_on_fields(fields:&mut impl CompanyActivationFields,
     point:[u32;2],extents:Extents,p:Precision)->Result<()>{
     fields.requested_destination(point,extents,p)?;
-    let goal=if let Some(offset)=fields.group_offset()?{
+    let goal=if let Some(offset)=fields.group_offset_at(point)?{
         [store(&b(point[0])?.add(&b(offset[0])?,p)?)?,store(&b(point[1])?.add(&b(offset[1])?,p)?)?]
     }else{point};
     fields.path_destination(goal,extents,p)
@@ -70,6 +71,7 @@ impl<W:CompanyWorld> CompanyActivationFields for Legacy<'_,W>{
     fn target_position(&mut self,id:u32)->Result<[u32;2]>{self.target.filter(|t|t.0==id).map(|t|t.1).ok_or_else(||Error::World("lab supplied positive target position absent".into()))}
     fn requested_destination(&mut self,point:[u32;2],e:Extents,p:Precision)->Result<()>{self.state.destination_bits=point;clamp_to_extent(e,&mut self.state.destination_bits,p)}
     fn group_offset(&mut self)->Result<Option<[u32;2]>>{self.world.group_offset(self.state)}
+    fn group_offset_at(&mut self,point:[u32;2])->Result<Option<[u32;2]>>{self.world.group_offset_at(self.state,point)}
     fn path_destination(&mut self,point:[u32;2],e:Extents,p:Precision)->Result<()>{self.state.path_destination_bits=point;clamp_to_extent(e,&mut self.state.path_destination_bits,p)}
     fn speed_auxiliary(&mut self,speed:u32,auxiliary:[u32;2])->Result<()>{self.state.speed_bits=speed;self.state.auxiliary_bits=auxiliary;Ok(())}
     fn location_diagnostic(&mut self,_:[u32;2])->Result<()>{Ok(())}

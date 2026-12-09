@@ -260,12 +260,12 @@ fn under_attack(world: &World, unit: Unit) -> bool {
         Unit::Actor(a) => crate::supply::under_siege(world, a),
     }
 }
-/// The speed a member's time is measured at: Organization +D8, or the
-/// definition's +24.
+/// The speed a member's time is measured at: Organization +D8, or Mover +24
+/// (`0x4E073A..0x4E074F`, `0x4E07F3..0x4E080F`).
 fn top_speed(world: &mut World, unit: Unit) -> f32 {
     match unit {
         Unit::Org(o) => crate::movement::org_top_speed(world, o),
-        Unit::Actor(a) => world.actors.get(a as usize).map_or(0.0, |x| world.data.def(x.def).speed_max),
+        Unit::Actor(a) => crate::movement::actor_even_speed(world, a),
     }
 }
 
@@ -554,7 +554,7 @@ fn schedule(world: &mut World, key: u32, delay: f32) {
 }
 
 /// 0x4DFF30: `unit` leaves its group; the last one out destroys it (0x4F6760).
-pub(super) fn leave(world: &mut World, unit: Unit) {
+pub(crate) fn leave(world: &mut World, unit: Unit) {
     let Some(key) = world.orders.groups.live.iter().find(|(_, g)| g.entry(unit).is_some()).map(|(k, _)| *k) else { return };
     let (empty, idle) = {
         let g = world.orders.groups.live.get_mut(&key).expect("found");
@@ -1044,16 +1044,22 @@ fn update_commanded(world: &mut World, key: u32) {
 }
 
 /// The loop of 0x4E0330 from 0x4E0610: each moving member's time to its place; the
-/// slowest sets the others' speed (Mind vt+88 = 0x5205E0). A member whose flag
-/// changed plans again (Mind vt+48 = 0x524870), and its time stays 0. What a lone actor's
-/// Mind answers here has no host yet: a group of actors keeps its own pace.
+/// slowest sets the others' speed (Mind vt+88 = 0x5205E0 / 0x535F00). A member whose
+/// flag changed plans again (Mind vt+48 = 0x524870 / 0x535E10), and its time stays 0.
 fn even_speeds(world: &mut World, key: u32, command: &Request, buffer: f32) {
+    let has_mind = |world: &World, u: Unit| match u {
+        Unit::Org(_) => true,
+        Unit::Actor(a) => world.books.minds.is_hosted(a, crate::minds::HostedKind::Element),
+    };
+    let move_active = |world: &World, u: Unit| match u {
+        Unit::Org(o) => crate::movement::org_move_active(world, o),
+        Unit::Actor(a) => crate::movement::actor_move_active(world, a),
+    };
     let units: Vec<Unit> = world.orders.groups.live[&key].members.iter().map(|m| m.unit).collect();
     let mut times = vec![0.0f32; units.len()];
     let mut longest = 0.0f32;
     for (i, &u) in units.iter().enumerate() {
-        let Unit::Org(o) = u else { continue };
-        if !alive(world, u) {
+        if !alive(world, u) || !has_mind(world, u) {
             continue;
         }
         let (flag, same, counted, offset, facing, aux) = {
@@ -1066,13 +1072,19 @@ fn even_speeds(world: &mut World, key: u32, command: &Request, buffer: f32) {
             if let Some(e) = world.orders.groups.live.get_mut(&key).and_then(|g| g.members.iter_mut().find(|m| m.unit == u)) {
                 e.in_formation = flag;
             }
-            crate::movement::org_replan(world, o);
+            match u {
+                Unit::Org(o) => crate::movement::org_replan(world, o),
+                Unit::Actor(a) => crate::movement::actor_replan(world, a),
+            }
             continue;
         }
-        if !counted || !crate::movement::org_move_active(world, o) {
+        if !counted || !move_active(world, u) {
             continue;
         }
-        let left = crate::movement::org_path_left(world, o);
+        let left = match u {
+            Unit::Org(o) => crate::movement::org_path_left(world, o),
+            Unit::Actor(a) => crate::movement::actor_path_left(world, a),
+        };
         // Organization +D8, or Mover +24.
         let time = member_time(left, top_speed(world, u), offset, facing, aux, buffer);
         times[i] = time as f32;
@@ -1082,14 +1094,17 @@ fn even_speeds(world: &mut World, key: u32, command: &Request, buffer: f32) {
     }
     if longest > 0.0 {
         for (i, &u) in units.iter().enumerate() {
-            let Unit::Org(o) = u else { continue };
-            if !alive(world, u) || !crate::movement::org_move_active(world, o) {
+            if !alive(world, u) || !has_mind(world, u) || !move_active(world, u) {
                 continue;
             }
             let counted = world.orders.groups.live.get(&key).is_some_and(|g| g.together || g.entry(u).is_some_and(|e| e.near));
             if counted {
                 let top = top_speed(world, u);
-                crate::movement::org_set_speed(world, o, member_speed(top, times[i], longest));
+                let speed = member_speed(top, times[i], longest);
+                match u {
+                    Unit::Org(o) => crate::movement::org_set_speed(world, o, speed),
+                    Unit::Actor(a) => crate::movement::actor_set_speed(world, a, speed),
+                }
             }
         }
     }
@@ -1281,6 +1296,25 @@ pub fn in_formation(world: &World, unit: Unit) -> bool {
 /// 0x44DEA0 on actor +164: the thing belongs to a group.
 pub fn in_group(world: &World, unit: Unit) -> bool {
     world.orders.groups.live.values().any(|g| g.entry(unit).is_some())
+}
+
+/// 0x4DE7A0, called from 0x52BF30 (`0x52BFF5`) when a Mind clears its current
+/// command and has no queued command: if every living member of its group now
+/// has no current command, reschedule the group `AT_ONCE` (`0x38d1b717`).
+pub(crate) fn finish_group_commands(world: &mut World, unit: Unit) {
+    if !alive(world, unit) {
+        return;
+    }
+    let Some(key) = world.orders.groups.live.iter().find(|(_, g)| g.entry(unit).is_some()).map(|(k, _)| *k) else {
+        return;
+    };
+    let all_done = {
+        let g = &world.orders.groups.live[&key];
+        g.members.iter().all(|m| m.unit == unit || !alive(world, m.unit) || resting(world, m.unit))
+    };
+    if all_done {
+        schedule(world, key, AT_ONCE);
+    }
 }
 
 /// 0x4D3900 / 0x4DFF30: a member that died or entered a state with

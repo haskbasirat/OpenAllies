@@ -154,7 +154,7 @@ fn heal(world: &mut World, st: &mut CombatState, shooter: ActorId, w: &Weapon, t
         return;
     }
     let after = (before + amount).min(max);
-    world.actors[t as usize].health = after;
+    crate::movement::set_actor_health_and_siege(world, st, t, after, None);
     world.events.push(Event::Healed { shooter, target: t, amount: after - before });
     if after >= max && world.books.actor(t).is_some_and(|b| b.constructing) {
         finish_construction(world, t);

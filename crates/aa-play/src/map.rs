@@ -74,6 +74,12 @@ pub struct PlacedThing {
     /// with the bit and no City, so they have none.
     #[serde(default)]
     pub saved_city: bool,
+    /// Saved `CityComponent` +0x10 (`0x5643F0`): GTIDs of blocks owned by this city.
+    #[serde(default)]
+    pub saved_city_blocks: Vec<u32>,
+    /// Saved `StructureComponent` +0x34 (`0x58A7..`): GTID of the city this block belongs to (0 = none).
+    #[serde(default)]
+    pub saved_block_of: u32,
     /// A placed organization's saved state (57D130): its members are records of their
     /// own inside it, with saved ids (a herd of ambient animals on (2v2)Kursk).
     #[serde(default)]
@@ -243,6 +249,11 @@ pub struct GameMap {
     /// version 17: those run the static analysis `0x7ACB00`.
     #[serde(skip)]
     pub saved_topology: Option<std::sync::Arc<aa_navigation::topology::Topology>>,
+    /// `GWorld +0x44` (`0x4FC7D9` / `0x4FC875` / `0x4FBA14` / `0x5A03F1`): true when the
+    /// map was saved at version >= 17 and prepared status >= 1, so `0x4F6B50` does not
+    /// re-attach city blocks over the saved `City` +0x10 and `Structure` +0x34 links.
+    #[serde(default)]
+    pub world_prepared: bool,
 }
 
 /// GWorld+34 / +38 and the tile grid, what the ground query 0x4F0E50 reads
@@ -783,6 +794,8 @@ fn assemble(map_id: &str, bytes: Vec<u8>, data: &crate::data::GameData, drawn: O
         // actor tail of 0x4D6F10's restore; aa-mapworld component codecs).
         let mut load_fails = false;
         let mut saved_city = false;
+        let mut saved_city_blocks = Vec::new();
+        let mut saved_block_of = 0u32;
         let components = data.find(&utf16(&p.thing_id_utf16)).map(|d| data.def(d).components);
         if let Some(actor) = p.actor.as_ref().filter(|_| saved_things.is_none()) {
             let walked = aa_mapworld::actor_payload::ActorTail::decode_prefix_with_stages(&p.opaque_tail, actor.version, 0, |slot, saved, default_mask, _, bytes| {
@@ -795,7 +808,18 @@ fn assemble(map_id: &str, bytes: Vec<u8>, data: &crate::data::GameData, drawn: O
                     load_fails = true;
                 }
                 let (payload, consumed) = aa_mapworld::saved_components::SavedComponent::decode_prefix(slot, bytes)?;
-                saved_city |= matches!(payload, aa_mapworld::saved_components::SavedComponent::City { .. });
+                match &payload {
+                    aa_mapworld::saved_components::SavedComponent::City { words, .. } => {
+                        saved_city = true;
+                        if let Some(list) = words {
+                            saved_city_blocks = list.values.clone();
+                        }
+                    }
+                    aa_mapworld::saved_components::SavedComponent::Structure(s) => {
+                        saved_block_of = s.word_34.unwrap_or(0);
+                    }
+                    _ => {}
+                }
                 if let Some(id) = payload.updatable().and_then(|u| u.serialized_id).filter(|&id| id >= 0) {
                     updatable_owners.insert(id, SavedOwner::Placed { index, slot });
                 }
@@ -852,6 +876,8 @@ fn assemble(map_id: &str, bytes: Vec<u8>, data: &crate::data::GameData, drawn: O
             breakable,
             load_fails,
             saved_city,
+            saved_city_blocks,
+            saved_block_of,
             organization: None,
             member_of: None,
             mind: None,
@@ -1094,6 +1120,7 @@ fn assemble(map_id: &str, bytes: Vec<u8>, data: &crate::data::GameData, drawn: O
         generated: None,
         native_terrain,
         saved_topology,
+        world_prepared: inventory.world.version >= 17 && inventory.world.word_44.unwrap_or(0) >= 1,
     })
 }
 

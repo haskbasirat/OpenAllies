@@ -28,8 +28,19 @@ fn angle_of(v: Vec2) -> Option<f32> {
 
 /// Create one actor standing on the ground at `pos` (books entry included).
 pub fn spawn_single(world: &mut World, def: DefId, kingdom: Option<KingdomId>, pos: Vec2, facing: f32) -> ActorId {
+    spawn_single_inner(world, def, kingdom, pos, facing, true)
+}
+/// Same as [`spawn_single`], deferring or skipping `0x4D7230 -> 0x4D67F0` initial overlaps.
+pub(crate) fn spawn_single_no_overlaps(world: &mut World, def: DefId, kingdom: Option<KingdomId>, pos: Vec2, facing: f32) -> ActorId {
+    spawn_single_inner(world, def, kingdom, pos, facing, false)
+}
+fn spawn_single_inner(world: &mut World, def: DefId, kingdom: Option<KingdomId>, pos: Vec2, facing: f32, collect_overlaps: bool) -> ActorId {
     let ground = world.ground(pos);
-    let id = world.spawn_actor(def, kingdom, ground, facing);
+    let id = if collect_overlaps {
+        world.spawn_actor(def, kingdom, ground, facing)
+    } else {
+        world.spawn_actor_no_overlaps(def, kingdom, ground, facing)
+    };
     let now = world.time;
     world.books.actor_mut(id).created_at = now;
     // Handicap / technology HEALTH multipliers apply from creation.
@@ -57,10 +68,11 @@ pub fn spawn_organization(world: &mut World, def: DefId, kingdom: KingdomId, anc
             continue;
         }
         let pos = anchor + rotate(offset, heading);
-        let a = spawn_single(world, member, Some(kingdom), pos, heading);
+        let a = spawn_single_no_overlaps(world, member, Some(kingdom), pos, heading);
         world.actors[a as usize].org = Some(id);
         world.actors[a as usize].slot = Some(slot as u16);
         world.orgs[id as usize].members.push(a);
+        crate::movement::actor_created_overlaps(world, a);
         morale += data.def(member).morale_value;
     }
     world.orgs[id as usize].morale = morale;
@@ -89,6 +101,11 @@ pub(crate) fn new_organization(world: &mut World, def: DefId, kingdom: KingdomId
     // draws, 0x4F9C10) before its members'.
     if world.ids.created_org(id) {
         crate::creation::created(world, def, crate::creation::Made::Org(id));
+        // 0x4F9FA1 -> 0x4F9681 -> 0x4CFEF0: the new organization takes its tile
+        // (and enters the zones there) inside CreateGThing, before any member.
+        if world.fog.engine.is_some() {
+            crate::fog::key_moved(world, crate::zones::Key::Org(id));
+        }
     }
     let slots = world.data.def(def).slots.len();
     world.books.org_mut(id).progress = vec![0.0; slots];
@@ -143,6 +160,13 @@ fn shape_radius(d: &crate::data::Def) -> f32 {
         Some(_) => 0.5 * s[0].min(s[1]).max(0.0),
         None => 0.0,
     }
+}
+
+/// `0x4D1E30` (vf+0 -> `0x4EA020`, ObjectData +0x50) `+0x4`: the soft shape's
+/// radius word (half-diagonal for a box). A definition without native object
+/// data (a synthetic test definition) reads its blocking shape instead.
+fn soft_shape_radius(d: &crate::data::Def) -> f32 {
+    if d.soft_shape[1] != 0 { f32::from_bits(d.soft_shape[1]) } else { shape_radius(d) }
 }
 
 /// 553BA0 for the shape of `def` standing at `p`: inside the map, on ground
@@ -294,12 +318,15 @@ pub fn spawn_member(world: &mut World, o: OrgId, slot: usize) -> Option<ActorId>
             }
         },
     };
-    let a = spawn_single(world, member_def, Some(kingdom), pos, facing);
+    let a = spawn_single_no_overlaps(world, member_def, Some(kingdom), pos, facing);
     world.actors[a as usize].org = Some(o);
     world.actors[a as usize].slot = Some(slot as u16);
     world.orgs[o as usize].members.push(a);
     if let Some(to) = walk_to {
+        // 0x4FACA0 sets create_params+0x52 = 1 (non-blocking), so 0x4D7230 skips 0x4D67F0.
         walk_out(world, a, to);
+    } else {
+        crate::movement::actor_created_overlaps(world, a);
     }
     // 0x57CBA0's 0x524B80, after 4FACA0's Deploy.
     crate::movement::member_added(world, o, a);
@@ -479,7 +506,7 @@ pub(crate) fn credit(world: &mut World, kingdom: KingdomId, values: &[f32], sign
 
 /// True while a building is packing or unpacking (native disabled state).
 pub fn busy(world: &World, building: ActorId) -> bool {
-    world.books.actor(building).is_some_and(|b| b.deploy.is_some())
+    world.books.actor(building).is_some_and(|b| b.deploy.is_some() || b.disabled)
 }
 
 /// Apply a player or computer command; Err is the refusal reason.
@@ -749,11 +776,7 @@ fn fulfill(world: &mut World, building: ActorId, item: &QueueItem) -> bool {
     let b = &world.actors[building as usize];
     let Some(kingdom) = b.kingdom else { return false };
     if let Some(property) = &item.research {
-        let n = world.data.resources.len();
-        let k = world.books.kingdom_mut(kingdom, n);
-        if !k.technologies.iter().any(|t| t.eq_ignore_ascii_case(property)) {
-            k.technologies.push(property.clone());
-        }
+        crate::combat::add_kingdom_technology(world, kingdom, property.clone(), None);
         world.books.notices.push(crate::books::Notice::Researched { kingdom, property: property.clone() });
         return true;
     }
@@ -797,12 +820,15 @@ fn fulfill(world: &mut World, building: ActorId, item: &QueueItem) -> bool {
         let leader = d.leader_slot.map(usize::from).filter(|&l| l < d.slots.len() && element(l) != crate::data::NO_DEF).or_else(|| (0..d.slots.len()).find(|&s| element(s) != crate::data::NO_DEF));
         // 554BF0 for the leader slot's shape: from the deployment point back
         // toward the structure to the first open spot, then rings around it
-        // (radius: the structure's shape plus the organization's), so a new
-        // organization does not stand on the ones already there.
+        // (radius 0x582FB4..0x582FDE: the structure's vf+0 = 0x4D1E30, its
+        // ObjectData +0x50 soft shape radius, plus the organization
+        // definition's ObjectData +0x54, summed and stored as binary32), so a
+        // new organization does not stand on the ones already there. The
+        // settlement swap at 0x582FC3 (structure +0x98) is not hosted.
         let leader_def = leader.map(element);
         let anchor = match leader_def {
             Some(ld) => {
-                let radius = shape_radius(world.data.def(world.actors[building as usize].def)) + shape_radius(d);
+                let radius = soft_shape_radius(world.data.def(world.actors[building as usize].def)) + soft_shape_radius(d);
                 open_position(world, ld, end, origin, Vec2::new(facing.cos(), facing.sin()), radius)
             }
             None => end,
@@ -834,7 +860,11 @@ fn fulfill(world: &mut World, building: ActorId, item: &QueueItem) -> bool {
     } else {
         // 4FACA0: created at the creation point facing the deployment point,
         // the mind walks it there; then the rally point, if any.
-        let a = spawn_single(world, def, Some(kingdom), start, heading);
+        let a = if end != start {
+            spawn_single_no_overlaps(world, def, Some(kingdom), start, heading)
+        } else {
+            spawn_single(world, def, Some(kingdom), start, heading)
+        };
         // (movement owner) Mind vf+0x198 0x52F320: KKC_UAIStateDeploy walks it.
         if end != start {
             crate::movement::walk_member(world, a, end);

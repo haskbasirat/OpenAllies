@@ -290,8 +290,8 @@ fn snapshot(world: &World, e: Option<&Engine>, key: Key) -> Option<SupplyActor> 
             // +0x100 bit 21: placed by BuildActor (an unpacking building is
             // bit 26, the film's st 0x4001000)
             set(STATE_CONSTRUCTION, b.is_some_and(|b| b.constructing));
-            // +0x104 bit 7: packing and unpacking disable the actor
-            set(STATE_DISABLED, b.is_some_and(|b| b.deploy.is_some()));
+            // +0x104 bit 7: packing, unpacking, or ruined non-destructible body
+            set(STATE_DISABLED, b.is_some_and(|b| b.deploy.is_some() || b.disabled));
             let slot = e.and_then(|e| e.parts.actors.get(a as usize));
             let tile = e.and_then(|e| e.placement(key)).map(|(t, _)| t).unwrap_or_else(|| tile_xy(&world.map, x.pos.truncate()));
             Some(SupplyActor {
@@ -381,6 +381,11 @@ struct Binding<'a> {
     w: &'a World,
     e: Option<&'a mut Engine>,
     store: BTreeMap<u32, SupplyActor>,
+    /// `Some(a)` while `MapRestore` (`0x4FC600`, `0x5A3031..0x5A311A`) runs
+    /// `SupplyComponent::InitExisting` (`0x58B0E0 -> 0x58AE10(0.0)`) on actor `a`:
+    /// `0x4F0460` returns true (preserving the loaded relay link) and only actors
+    /// loaded so far (`<= a`) are present in the GTID table.
+    loading_upto: Option<ActorId>,
     /// `0x50B1C0(1, 0)` asked: the Economy component leaves queue 1.
     stop: bool,
 }
@@ -388,7 +393,7 @@ struct Binding<'a> {
 impl<'a> Binding<'a> {
     /// Only a relay's Tick reads other suppliers (the search and 0x58ADB0);
     /// everything else asks about the ticking thing and its organization.
-    fn new(w: &'a World, e: Option<&'a mut Engine>, ticking: Key) -> Self {
+    fn new(w: &'a World, e: Option<&'a mut Engine>, ticking: Key, loading_upto: Option<ActorId>) -> Self {
         let mut store = BTreeMap::new();
         {
             let er = e.as_deref();
@@ -412,7 +417,7 @@ impl<'a> Binding<'a> {
                 }
             }
         }
-        Binding { w, e, store, stop: false }
+        Binding { w, e, store, loading_upto, stop: false }
     }
 }
 
@@ -428,9 +433,15 @@ impl SupplyWorld for Binding<'_> {
         self.store.get_mut(&actor).ok_or_else(|| missing(actor))
     }
     fn resolve(&self, gtid: u32) -> Option<u32> {
-        // 0xB364C0: still in the GTID table (a dead thing until it is removed)
+        // 0xB364C0: still in the GTID table (a dead thing until it is removed).
+        // During MapRestore, actors later in the save stream have not yet loaded.
         match key_of(gtid)? {
-            Key::Actor(a) => self.w.actors.get(a as usize).filter(|x| !x.removed).map(|_| gtid),
+            Key::Actor(a) => self
+                .w
+                .actors
+                .get(a as usize)
+                .filter(|x| !x.removed && self.loading_upto.is_none_or(|upto| a <= upto))
+                .map(|_| gtid),
             Key::Org(o) => self.w.orgs.get(o as usize).filter(|g| g.alive).map(|_| gtid),
         }
     }
@@ -446,9 +457,9 @@ impl SupplyWorld for Binding<'_> {
         Ok(self.actor(actor)?.kingdom)
     }
     fn world_suspended(&mut self) -> Result<bool, EconomyError> {
-        // 0x4F0460: GWorld+0x28 +0xA8, the map mode (0x4F3640, 0x4EF6A0): a
-        // battle is mode 0, the others are the map editor's
-        Ok(false)
+        // 0x4F0460: GWorld+0x28 +0xA8, non-zero while loading a map/save
+        // (0x5A3031..0x5A311A); 0x58AE47 skips clearing and re-searching relay links.
+        Ok(self.loading_upto.is_some())
     }
     fn provide_under_siege(&self) -> bool {
         // SVar cache +0xFC (SVars_AA: true)
@@ -568,13 +579,17 @@ fn write_back(world: &mut World, e: Option<&mut Engine>, key: Key, s: &SupplyAct
 
 /// Run one native supply entry point for `key` over the battle world.
 fn run(world: &mut World, key: Key, f: impl FnOnce(&mut Binding<'_>, u32) -> Result<(), EconomyError>) -> bool {
+    run_inner(world, key, None, f)
+}
+
+fn run_inner(world: &mut World, key: Key, loading_upto: Option<ActorId>, f: impl FnOnce(&mut Binding<'_>, u32) -> Result<(), EconomyError>) -> bool {
     let mut engine = crate::fog::take_engine(world);
     if let Some(e) = engine.as_mut() {
         e.observe_update(world);
         e.observe_key(world, key);
     }
     let (store, stop, failed) = {
-        let mut b = Binding::new(world, engine.as_mut(), key);
+        let mut b = Binding::new(world, engine.as_mut(), key, loading_upto);
         let failed = f(&mut b, raw(key)).err();
         (b.store, b.stop, failed)
     };
@@ -598,6 +613,10 @@ fn run(world: &mut World, key: Key, f: impl FnOnce(&mut Binding<'_>, u32) -> Res
 /// dirty when SUPPLY_RANGE modifiers change it; the constructor 0x58AA50
 /// reads it without marking).
 pub fn supplier_tick(world: &mut World, a: ActorId, elapsed: f32) {
+    supplier_tick_inner(world, a, elapsed, None);
+}
+
+fn supplier_tick_inner(world: &mut World, a: ActorId, elapsed: f32, loading_upto: Option<ActorId>) {
     let Some(x) = world.actors.get(a as usize) else { return };
     if x.removed || !world.data.def(x.def).has_supply {
         return;
@@ -625,7 +644,7 @@ pub fn supplier_tick(world: &mut World, a: ActorId, elapsed: f32) {
         crate::fog::put_engine(world, e);
     }
     let seconds = F32Bits(elapsed.to_bits());
-    run(world, Key::Actor(a), |b, k| native::supply_tick(b, k, seconds, PRECISION));
+    run_inner(world, Key::Actor(a), loading_upto, |b, k| native::supply_tick(b, k, seconds, PRECISION));
     world.books.actor_mut(a).supply_started = true;
 }
 
@@ -745,13 +764,24 @@ fn publish_zones(world: &mut World) {
 /// their Body registers) and `books.zones`. The city zones take candidates in
 /// as they are covered ([`city_entered`]).
 pub fn tick(world: &mut World) {
+    tick_inner(world, false);
+}
+
+/// `SupplyComponent::InitExisting` (`0x58B0E0 -> 0x58AE10(0.0)`) during
+/// `MapRestore` (`0x4FC600`): `0x4F0460` is non-zero so saved relay links are
+/// preserved instead of cleared and re-searched before later records load.
+pub fn init_loaded(world: &mut World) {
+    tick_inner(world, true);
+}
+
+fn tick_inner(world: &mut World, loading: bool) {
     crate::fog::observe_now(world);
     crate::fog::element_pass(world);
     relay_links_follow_the_swap(world);
     for a in 0..world.actors.len() as ActorId {
         let x = &world.actors[a as usize];
         if !x.removed && world.data.def(x.def).has_supply && !world.books.actor(a).is_some_and(|b| b.supply_started) && !crate::zones::unpacking(world, a) {
-            supplier_tick(world, a, 0.0);
+            supplier_tick_inner(world, a, 0.0, loading.then_some(a));
         }
     }
     for a in 0..world.actors.len() as ActorId {
@@ -817,6 +847,8 @@ pub fn org_maintenance(world: &mut World, o: OrgId, elapsed: f32) {
     if !world.orgs.get(o as usize).is_some_and(|x| x.alive) {
         return;
     }
+    // 0x57C8E9 -> 0x4D7DA0: update actor state `targeted` (and member speed caps) on Queue 1 tick.
+    crate::movement::update_org_targeted(world, o);
     crate::morale::maintenance_delivery(world, o, elapsed);
     if !world.orgs.get(o as usize).is_some_and(|x| x.alive) {
         return;
@@ -968,7 +1000,9 @@ fn candidate_of_load(world: &World, who: crate::books::CityCandidateRef) -> Opti
         }
         crate::books::CityCandidateRef::Org(o) => {
             let org = world.orgs.get(o as usize)?;
-            if !org.alive || !org.members.iter().any(|&m| live(world, m)) {
+            // 0x5640B9: only the organization thing's own dead bit (+8 bit 0); an
+            // organization still without members passes on to 0x4D01E0(0) below.
+            if !org.alive {
                 return None;
             }
             let kingdom = major(world, Some(org.kingdom))?;
@@ -1113,12 +1147,16 @@ pub fn city_tick(world: &mut World, c: ActorId) {
         return;
     }
     let Some(Some(w)) = host.captured else { return };
+    crate::combat::remove_actor_technologies(world, c);
     world.actors[c as usize].kingdom = Some(w);
+    crate::combat::add_actor_technologies(world, c);
     world.events.push(crate::world::Event::Captured { actor: c, kingdom: w });
     // 0x4D8450 -> 0x5643A0: City+10, the blocks, go with it.
     for b in world.books.actor(c).map(|k| k.city_blocks.clone()).unwrap_or_default() {
-        if let Some(a) = world.actors.get_mut(b as usize).filter(|a| !a.removed) {
-            a.kingdom = Some(w);
+        if world.actors.get(b as usize).is_some_and(|a| !a.removed) {
+            crate::combat::remove_actor_technologies(world, b);
+            world.actors[b as usize].kingdom = Some(w);
+            crate::combat::add_actor_technologies(world, b);
         }
     }
     // 0x4D5230 -> 0x4CF0F0: the contribution moves to the new owner at once.

@@ -631,6 +631,7 @@ impl StagingHost for StagingEffects {
 pub(crate) enum SnapshotEffect {
     State(u32),
     MapStatus { file: Vec<u16>, status: u32 },
+    MapConflict { file: Vec<u16> },
 }
 pub(crate) struct SnapshotEffects<'d> {
     pub deferred: Vec<SnapshotEffect>,
@@ -675,9 +676,10 @@ pub(crate) fn map_status_effect(data: &dyn LanData, session: &Session, file: &[u
             out.push(SnapshotEffect::MapStatus { file: session.launch.file.clone(), status: 3 });
             false
         }
-        // The kind 0xE event of 0x770E8A is not ported (what reads it is
-        // not traced): nothing is sent, as natively.
-        M::Differs => false,
+        M::Differs => {
+            out.push(SnapshotEffect::MapConflict { file: file.to_vec() });
+            false
+        }
         M::Nothing { returns } => returns,
     }
 }
@@ -1393,79 +1395,46 @@ impl Orders<'_, '_, '_, '_> {
                 }
             }
             d::SET_MAP_TRANSFER_STATUS_DECREE => {
-                // 0x7554B0 (host): not from the host's own client (log 0xA2C),
-                // not an obsolete status (log; +0x2E0 is never set here).
-                if st.role == Role::Host
-                    && let Some(player) = ordering
-                {
-                    let status = uint(fields, 0)?;
-                    let file = text_field(fields, 1)?;
-                    let word = uint(fields, 2)?;
-                    let link = st.player_link(player);
-                    if link.is_some_and(|l| l != PeerLink::Node) && word == st.session.field_154 {
-                        if let Some(c) = link.and_then(|l| st.conns.iter_mut().find(|c| PeerLink::Conn(c.addr) == l)) {
-                            c.admin.base.transfer_status = status as i32;
-                        }
-                        if crate::session::wcs_eq(&file, &st.session.launch.file) {
-                            match status {
-                                1 => {}
-                                3 => {
-                                    let key = if st.session.launch.field_0c == 5 { "map_will_not_transfer_host_film|ss" } else { "map_will_not_transfer_host|ss" };
-                                    let name = st.session.players.iter().find(|p| p.id == player).map(|p| p.name.clone()).unwrap_or_default();
-                                    st.events.push(LanEvent::Message { kind: 0x10, key: key.into(), args: vec![name, file.clone()], number: None });
-                                }
-                                // 0x755747: 0x74FE30 on the connection with the
-                                // session's file [session+0x5C] (transfer::ConnFile),
-                                // then straight to the end (0x755763): the progress
-                                // goes out with 0x74F310 from the heartbeat.
-                                //
-                                // When 0x761540 cannot open the file it throws, and
-                                // nothing on the way catches it: 0x74FE30, 0x7554B0,
-                                // 0x75DFF0, the request handler 0x413DC0, 0x766CE0,
-                                // 0x74D710, 0x751B60, 0x752E60, the host tick
-                                // 0x755290, 0x75CA70 and TGC_NetNode::Update 0x765410
-                                // have no try block (research/phase8-net/
-                                // native_eh_frames.py). 0x765410 is the callback
-                                // (0x41ABDC -> 0x85E7B0) of the application's thread
-                                // +0x150, the thread named SIM (0x417982), started by
-                                // 0x85E430; its filter 0x85F520 reports "thread SIM
-                                // caught unhandled exception" (0x85F330). Here the
-                                // error leaves the session's frame.
-                                //
-                                // A front end without a profile directory has no
-                                // file channel (a port-only case): the host says
-                                // the map will not transfer, with the message of
-                                // status 3 but without its UpdateMapStatus, and the
-                                // player stays not ready.
-                                2 => {
-                                    let name = st.session.launch.file.clone();
-                                    let started = match link.and_then(|l| st.conns.iter_mut().find(|c| PeerLink::Conn(c.addr) == l)) {
-                                        Some(c) => c.file.start(&mut c.admin.file_generation, &name).map_err(|e| Error::Protocol(format!("0x761540 threw (uncaught up to the SIM thread's filter 0x85F520): {e}")))?,
-                                        None => false,
-                                    };
-                                    if !started {
-                                        let key = if st.session.launch.field_0c == 5 { "map_will_not_transfer_host_film|ss" } else { "map_will_not_transfer_host|ss" };
-                                        let name = st.session.players.iter().find(|p| p.id == player).map(|p| p.name.clone()).unwrap_or_default();
-                                        st.events.push(LanEvent::Message { kind: 0x10, key: key.into(), args: vec![name, file.clone()], number: None });
-                                    }
-                                    return Ok(());
-                                }
-                                _ => return Ok(()),
-                            }
-                            // 0x74EA20: UpdateMapStatus {client+8, status, 1.0f}.
-                            let req = (
-                                d::UPDATE_MAP_STATUS_REQUEST,
-                                vec![Field::Player(player), Field::Bounded { n: 4, value: status }, Field::Uint { width: 32, value: 0x3f80_0000 }],
-                            );
-                            match emission.as_deref_mut() {
-                                Some(e) => {
-                                    let local = st.local_player.unwrap_or(0);
-                                    e.emit_request(true, req.0, &req.1, local, &DataView { data: self.data })?;
-                                }
-                                None => st.deferred.requests.push(req),
-                            }
-                        }
+                let Some(player) = ordering.filter(|_| st.role == Role::Host) else { return Ok(()) };
+                let mut status = uint(fields, 0)?;
+                let file = text_field(fields, 1)?;
+                let selection = uint(fields, 2)?;
+                if selection != st.session.field_154 || !crate::session::wcs_eq(&file, &st.session.launch.file) {
+                    return Ok(());
+                }
+                let Some(PeerLink::Conn(addr)) = st.player_link(player) else { return Ok(()) };
+                let Some(conn) = st.conns.iter_mut().find(|c| c.addr == addr) else { return Ok(()) };
+                let film = st.session.launch.field_0c == 5;
+                if status == 2 {
+                    if conn.file.start(&mut conn.admin.file_generation, &st.session.launch.file, film, self.data)? {
+                        conn.admin.base.transfer_status = 2;
+                        return Ok(());
                     }
+                    status = 3;
+                }
+                let progress = match status {
+                    1 => 1.0_f32,
+                    3 => {
+                        conn.file.cancel_send()?;
+                        let key = if film { "map_will_not_transfer_host_film|ss" } else { "map_will_not_transfer_host|ss" };
+                        let name = st.session.players.iter().find(|p| p.id == player).map(|p| p.name.clone()).unwrap_or_default();
+                        st.events.push(LanEvent::Message { kind: 0x10, key: key.into(), args: vec![name, file], number: None });
+                        0.0
+                    }
+                    _ => return Ok(()),
+                };
+                conn.admin.base.transfer_status = status as i32;
+                let fields = vec![
+                    Field::Player(player),
+                    Field::Bounded { n: 4, value: status },
+                    Field::Uint { width: 32, value: progress.to_bits() },
+                ];
+                match emission.as_deref_mut() {
+                    Some(e) => {
+                        let local = st.local_player.unwrap_or(0);
+                        e.emit_request(true, d::UPDATE_MAP_STATUS_REQUEST, &fields, local, &DataView { data: self.data })?;
+                    }
+                    None => st.deferred.requests.push((d::UPDATE_MAP_STATUS_REQUEST, fields)),
                 }
             }
             d::UPDATE_MAP_STATUS_DECREE => {
@@ -1664,14 +1633,12 @@ impl Orders<'_, '_, '_, '_> {
         // 0x781DD0.
         session.info_text.clear();
         if st.role != Role::Host {
+            st.expect_download(&[], 0);
             // 0x779780 -> 0x770B70(file, crc, 0).
             let mut effects = Vec::new();
             map_status_effect(self.data, &st.session, &file, crc, false, &mut effects);
-            let word = st.session.field_154;
-            for e in effects {
-                if let SnapshotEffect::MapStatus { file, status } = e {
-                    st.deferred.requests.push((d::SET_MAP_TRANSFER_STATUS_REQUEST, vec![Field::Bounded { n: 4, value: status }, Field::Text(file), Field::Uint { width: 32, value: word }]));
-                }
+            for effect in effects {
+                st.apply_snapshot_effect(effect);
             }
         }
         self.reseat(st)
@@ -1685,6 +1652,7 @@ impl Orders<'_, '_, '_, '_> {
         }
         let name = text_field(fields, 0)?;
         let header = self.data.rmc_header(&name).ok_or_else(|| Error::Protocol(format!("no random map configuration {}", String::from_utf16_lossy(&name))))?;
+        st.expect_download(&[], 0);
         let session = &mut st.session;
         session.field_154 = session.field_154.wrapping_add(1);
         session.launch.game_type = 2;

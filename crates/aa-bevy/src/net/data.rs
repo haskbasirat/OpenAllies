@@ -58,8 +58,6 @@ pub struct Data {
     /// The scenario maps by resource name (lower case, `maps/(2v2)berlin.rmp`:
     /// what the session's file [session+0x5C] holds).
     pub maps: HashMap<String, (Vec<RecordInfo>, usize)>,
-    /// Lower-case file title -> resource name.
-    pub titles: HashMap<String, String>,
     /// The game's data, searched after the work depot (0x59F570).
     pub root: DataRoot,
     /// Nation IDS -> Faction IDS.
@@ -121,18 +119,11 @@ impl Data {
             rmcs: game.rmcs,
             rmc_teams: game.rmc_teams,
             maps: maps.iter().map(|m| (m.path.to_ascii_lowercase(), (map_records(m), m.teams.len()))).collect(),
-            titles: maps.iter().map(|m| (m.title.to_ascii_lowercase(), m.path.clone())).collect(),
             root,
             factions: game.factions,
             countdown,
             speed,
         })
-    }
-
-    /// The resource name and records of a listed map by its file title.
-    pub fn map_by_title(&self, title: &str) -> Option<(&str, &[RecordInfo])> {
-        let path = self.titles.get(&title.to_ascii_lowercase())?;
-        Some((path.as_str(), self.maps.get(&path.to_ascii_lowercase())?.0.as_slice()))
     }
 
     /// 0x59F570 on a resource name, then its bytes: the work depot first,
@@ -292,6 +283,9 @@ impl LanData for Data {
             d.push(u16::from(b'\\'));
         }
         Some(d)
+    }
+    fn transfer_source(&self, name: &std::path::Path) -> Option<std::path::PathBuf> {
+        crate::ui::gamedata::resource_path(&self.root, name.to_str()?)
     }
     /// 0x59F570 on the session's file, then 0x858030 over its bytes
     /// (SendUpdateMapStatus 0x770B70).

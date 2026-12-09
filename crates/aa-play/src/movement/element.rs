@@ -182,6 +182,12 @@ pub(super) fn restore(ms: &mut MovementState, world: &mut World, id: ActorId, sa
                 if let Some(d) = m.vector_38 {
                     am.mover.desired = vec2([d[0], d[1]]);
                 }
+                if let Some(crate::ids::Thing::Actor(target)) = world.ids.thing(m.word_44) {
+                    let r = f32::from_bits(m.word_48);
+                    if r.is_finite() {
+                        am.chase = Some((target, r));
+                    }
+                }
                 if let Some(factor) = m.word_50 {
                     am.mover.factor = f32::from_bits(factor);
                 }
@@ -505,13 +511,15 @@ impl command::World for Stack<'_, '_> {
         result
     }
     fn actor_flags(&self, actor: u32) -> aa_mind::Result<u32> {
-        Ok(u32::from(!alive(self.host.world, actor)))
+        Ok(if alive(self.host.world, actor) { 0 } else { 1 | (1 << 6) })
     }
-    /// `0x44DEA0`: aa-play keeps no command groups (census X2).
+    /// `0x44DEA0`: whether this actor belongs to a command group.
     fn has_live_group(&self, _: u32) -> aa_mind::Result<bool> {
-        Ok(false)
+        Ok(crate::orders::group::in_group(self.host.world, Unit::Actor(self.host.id)))
     }
+    /// `0x4D1900 -> 0x4DE7A0`: wake the actor's command group if all members are idle.
     fn finish_group_commands(&mut self, _: u32, _: &mut Arena) -> aa_mind::Result<()> {
+        crate::orders::group::finish_group_commands(self.host.world, Unit::Actor(self.host.id));
         Ok(())
     }
 }
@@ -584,7 +592,7 @@ impl Host<'_> {
                 cell_size_bits,
                 tile_shape,
             };
-            let mut nav = uai::Uai { host: self, index, geometry: &*geometry, after: After::None };
+            let mut nav = uai::Uai { host: self, arena: a, index, geometry: &*geometry, after: After::None };
             let result = f(&mut env, p, &mut nav);
             let after = nav.after;
             if let Err(e) = result {
@@ -806,7 +814,14 @@ impl Host<'_> {
             return Ok(None);
         }
         // 0x4CF210: the other thing's shape (virtual +0xC) radius and its position.
-        let snapshot = aa_navigation::overlap_escape::Other { radius: def_of(self.world, other).blocking_words[1], position: bits(pos2(self.world, other)) };
+        let snapshot = if space::is_trailer(other) {
+            let Some(m) = self.ms.space.as_ref().and_then(|s| s.index.member(other + 1).ok()) else {
+                return Ok(None);
+            };
+            aa_navigation::overlap_escape::Other { radius: m.blocking.radius_bits, position: m.actor.position }
+        } else {
+            aa_navigation::overlap_escape::Other { radius: def_of(self.world, other).blocking_words[1], position: bits(pos2(self.world, other)) }
+        };
         let mut world = Escape { host: self, failed: false };
         let point = aa_navigation::overlap_escape::escape_from(&mut world, id, snapshot, PC).map_err(err)?;
         Ok(point.filter(|_| !world.failed))
@@ -841,9 +856,15 @@ impl aa_navigation::overlap_escape::World for Escape<'_, '_> {
         Ok(self.host.ms.space.as_ref().and_then(|s| s.index.resolve_reference(head)).map(space::key_actor))
     }
     fn position(&mut self, thing: u32) -> aa_navigation::Result<[u32; 2]> {
+        if space::is_trailer(thing) || space::is_scenery(thing) {
+            return Ok(self.host.ms.space.as_ref().and_then(|s| s.index.member(thing + 1).ok()).map_or([0, 0], |m| m.actor.position));
+        }
         Ok(bits(pos2(self.host.world, thing)))
     }
     fn snapshot_radius(&mut self, thing: u32) -> aa_navigation::Result<u32> {
+        if space::is_trailer(thing) || space::is_scenery(thing) {
+            return Ok(self.host.ms.space.as_ref().and_then(|s| s.index.member(thing + 1).ok()).map_or(0, |m| m.blocking.radius_bits));
+        }
         Ok(def_of(self.host.world, thing).blocking_words[1])
     }
     /// Actor virtual +0x10: its soft shape's radius.
@@ -982,51 +1003,9 @@ impl Host<'_> {
         m.phase = 0;
         aa_mind::activate(state, mode, a, &mut Stack { host: self, p })
     }
-    /// `0x556070(point, the actor's facing, its definition, its owner, the organization
-    /// definition's +0x2FC, the organization's zone 4, 0)`: the point itself when its tile
-    /// holds the zone and nothing stands there, else eight places on each of up to 20 rings
-    /// from the facing. The test is `0x4F3640` with no source thing ([`space::creation_clear`]):
-    /// its leader, who stands on the organization's position, blocks the point itself. No place
-    /// found (`0x556070` returns 0): the point stays.
+    /// `0x556070`: [`find_org_place`]; no place found leaves `point` unchanged.
     fn reattach_point(&mut self, point: Vec2, o: OrgId) -> Vec2 {
-        let id = self.id;
-        let def = def_of(self.world, id);
-        let radius = self.world.data.def(self.world.orgs[o as usize].def).control_range;
-        let tile = self.world.map.cell_size;
-        let r0 = f32::from_bits(def.blocking_words[1]);
-        let quarter = (f64::from(tile) * 0.25) as f32;
-        let step = if r0 < quarter {
-            f64::from(quarter)
-        } else if r0 <= tile {
-            f64::from(r0)
-        } else {
-            f64::from(r0) * 0.5
-        };
-        let rings = ((f64::from(radius) / step) as i32).clamp(1, 20);
-        let ring_step = (f64::from(radius) / f64::from(rings)) as f32;
-        let holds = |host: &Self, at: Vec2| host.world.map.cell_of(at).is_some() && host.world.fog.engine.as_ref().is_none_or(|e| !e.has_zoc(o) || e.tile_holds_org_zone(host.world, at, o));
-        let facing = self.am().mover.facing;
-        let clear = |host: &mut Self, at: Vec2| with_space_of(host.ms, host.world, |s, policy| space::creation_clear(s, policy, id, bits(at), bits(facing))).flatten().unwrap_or(true);
-        if holds(self, point) && clear(self, point) {
-            return point;
-        }
-        let sin = f64::from(f32::from_bits(aa_spatial::placement::ROTATION_SIN_BITS));
-        let cos = f64::from(f32::from_bits(aa_spatial::placement::ROTATION_COS_BITS));
-        for k in 1..=rings {
-            let d = f64::from(k) * f64::from(ring_step);
-            let mut dx = (d * f64::from(facing.x)) as f32;
-            let mut dy = (d * f64::from(facing.y)) as f32;
-            for _ in 0..8 {
-                let at = Vec2::new((f64::from(dx) + f64::from(point.x)) as f32, (f64::from(dy) + f64::from(point.y)) as f32);
-                if holds(self, at) && clear(self, at) {
-                    return at;
-                }
-                let (x, y) = (f64::from(dx), f64::from(dy));
-                dx = (x * cos - y * sin) as f32;
-                dy = (y * cos + sin * x) as f32;
-            }
-        }
-        point
+        find_org_place(self.ms, self.world, self.id, point, o).unwrap_or(point)
     }
     /// `0x5317A0(thing, radius out)`: where a Move at `thing` goes, and the radius of its
     /// soft shape (virtual +0x10). A circle: its position. A box: the point of the box
@@ -1120,13 +1099,8 @@ impl Host<'_> {
         }
         think_mind_in(self.world, id, f32::from_bits(delay));
     }
-    /// `0x4CFC80`: the active Mover's leave `0x576B60(0)`, then with a Character
-    /// its default stance `0x563BA0` (`character::mover_stopped_at`; `site` names
-    /// the chain for the census).
-    fn deactivate(&mut self) {
-        self.deactivate_at(crate::trace::sites::CHARACTER_OTHER);
-    }
-    fn deactivate_at(&mut self, site: &'static str) {
+    /// `0x576B60(0)`: the active Mover leaves without activating the Character.
+    pub(super) fn leave_mover(&mut self) {
         let id = self.id;
         if self.world.is_scheduled(Sched::Mover(id)) {
             self.world.unschedule(Sched::Mover(id));
@@ -1138,6 +1112,17 @@ impl Host<'_> {
             m.speed = 0.0;
             m.last_step = 0.0;
         }
+    }
+    /// `0x4CFC80`: the active Mover's leave `0x576B60(0)`, then with a Character
+    /// its default stance `0x563BA0` (`character::mover_stopped_at`; `site` names
+    /// the chain for the census).
+    fn deactivate(&mut self) {
+        self.deactivate_at(crate::trace::sites::CHARACTER_OTHER);
+    }
+    fn deactivate_at(&mut self, site: &'static str) {
+        let id = self.id;
+        self.leave_mover();
+        crate::movement::flush_deferred_stance_in(self.ms, self.world, id);
         crate::character::mover_stopped_at(self.world, id, site);
     }
     /// `0x5767C0(0, 0)`, then `0x4CFC80` when the Mover is not active.
@@ -1485,8 +1470,7 @@ impl aa_navigation::TryActionWorld for GoHost<'_, '_> {
         Ok(ready)
     }
     fn actor_or_leader_handle_valid(&mut self, _: &mut MoveState, _: &mut ActorState) -> aa_navigation::Result<bool> {
-        // Actor +0x164 (the group, census X2).
-        Ok(false)
+        Ok(actor_or_leader_in_group(self.host.world, self.host.id))
     }
     /// `0x578E90`: neither the regiment's Mind +64 nor +7C.
     /// Mind +0xA4 `0x52D780`: its Reattach (+0x178) is current (+0x184 is 2).
@@ -1507,6 +1491,8 @@ impl aa_navigation::TryActionWorld for GoHost<'_, '_> {
         let id = self.host.id;
         let threshold = f64::from(self.host.rules.reached_threshold);
         let pos = self.host.position();
+        // 0x577421: a new ground move clears Mover +0x44 (chase target).
+        self.host.ms.actors[id as usize].chase = None;
         let m = &mut self.host.ms.actors[id as usize].mover;
         m.instant = actor.mover_instant_turn;
         m.turning = false;
@@ -1526,6 +1512,8 @@ impl aa_navigation::TryActionWorld for GoHost<'_, '_> {
         if self.host.world.is_scheduled(Sched::Mover(id)) {
             self.host.world.unschedule(Sched::Mover(id));
         }
+        // `0x57784D` -> `0x4CE715` -> `0x563770`: flush any deferred stance when Mover starts.
+        crate::movement::flush_deferred_stance_in(self.host.ms, self.host.world, id);
         crate::character::mover_started(self.host.world, id);
         // 0x5773D5 -> 0x4DB0E0 -> 0x4CFC10: the Performer stops being the active component.
         crate::combat::performer::left_current(self.host.world, id);
@@ -1563,6 +1551,51 @@ impl follow::FollowWorld for GoHost<'_, '_> {
 /// Element +1C of `id`: as the zones engine holds it; set while there is none.
 pub(super) fn element_attached(world: &World, id: ActorId) -> bool {
     world.fog.engine.as_ref().and_then(|e| e.attached(id)).unwrap_or(true)
+}
+
+/// `0x556070(point, the actor's facing, its definition, its owner, the organization
+/// definition's +0x2FC, the organization's zone 4, 0)`: the point itself when its tile
+/// holds the zone and nothing stands there, else eight places on each of up to 20 rings
+/// from the facing. The test is `0x4F3640` with no source thing ([`space::creation_clear`]).
+/// Returns `None` when `0x556070` finds no clear place.
+pub(super) fn find_org_place(ms: &mut MovementState, world: &World, id: ActorId, point: Vec2, o: OrgId) -> Option<Vec2> {
+    let def = def_of(world, id);
+    let radius = world.data.def(world.orgs[o as usize].def).control_range;
+    let tile = world.map.cell_size;
+    let r0 = f32::from_bits(def.blocking_words[1]);
+    let quarter = (f64::from(tile) * 0.25) as f32;
+    let step = if r0 < quarter {
+        f64::from(quarter)
+    } else if r0 <= tile {
+        f64::from(r0)
+    } else {
+        f64::from(r0) * 0.5
+    };
+    let rings = ((f64::from(radius) / step) as i32).clamp(1, 20);
+    let ring_step = (f64::from(radius) / f64::from(rings)) as f32;
+    let holds = |at: Vec2| world.map.cell_of(at).is_some() && world.fog.engine.as_ref().is_none_or(|e| !e.has_zoc(o) || e.tile_holds_org_zone(world, at, o));
+    let facing = ms.actors[id as usize].mover.facing;
+    let mut clear = |at: Vec2| with_space_of(ms, world, |s, policy| space::creation_clear(s, policy, id, bits(at), bits(facing))).flatten().unwrap_or(true);
+    if holds(point) && clear(point) {
+        return Some(point);
+    }
+    let sin = f64::from(f32::from_bits(aa_spatial::placement::ROTATION_SIN_BITS));
+    let cos = f64::from(f32::from_bits(aa_spatial::placement::ROTATION_COS_BITS));
+    for k in 1..=rings {
+        let d = f64::from(k) * f64::from(ring_step);
+        let mut dx = (d * f64::from(facing.x)) as f32;
+        let mut dy = (d * f64::from(facing.y)) as f32;
+        for _ in 0..8 {
+            let at = Vec2::new((f64::from(dx) + f64::from(point.x)) as f32, (f64::from(dy) + f64::from(point.y)) as f32);
+            if holds(at) && clear(at) {
+                return Some(at);
+            }
+            let (x, y) = (f64::from(dx), f64::from(dy));
+            dx = (x * cos - y * sin) as f32;
+            dy = (y * cos + sin * x) as f32;
+        }
+    }
+    None
 }
 
 fn leader_moving(host: &Host<'_>) -> bool {
@@ -1609,8 +1642,8 @@ impl element_move::World for Host<'_> {
             let zone_slots = if self.world.fog.engine.as_ref().is_some_and(|e| e.has_zoc(o)) { vec![None, None, None, None, Some(actor)] } else { Vec::new() };
             return Ok(element_move::Actor { flags: 0, position: bits(org.anchor), mover: None, mind: None, component74: None, organization: Some(actor), element: None, component88: None, component_d0: false, kingdom_slots: zone_slots });
         }
-        // An object of the map: Thing +8 and its place, no Mind or Mover.
-        if space::is_scenery(actor) {
+        // An object of the map or a towed trailer: Thing +8 and its place, no Mind or active Mover.
+        if space::is_scenery(actor) || space::is_trailer(actor) {
             let m = self.ms.space.as_ref().and_then(|s| s.index.member(actor + 1).ok()).ok_or_else(|| err("object absent"))?;
             return Ok(element_move::Actor { flags: m.actor.flags, position: m.actor.position, mover: None, mind: None, component74: None, organization: None, element: None, component88: None, component_d0: false, kingdom_slots: Vec::new() });
         }
@@ -1658,6 +1691,10 @@ impl element_move::World for Host<'_> {
         // An object of the map: no Mind or Mover, what the collision results read is below.
         if space::is_scenery(thing) {
             return Ok(Some(thing));
+        }
+        if space::is_trailer(thing) {
+            let truck = space::trailer_truck(thing);
+            return Ok(Some(thing).filter(|_| alive(self.world, truck) && self.ms.space.as_ref().is_some_and(|s| s.index.member(thing + 1).is_ok())));
         }
         Ok(Some(thing).filter(|&a| alive(self.world, a)))
     }
@@ -1790,9 +1827,9 @@ impl element_move::World for Host<'_> {
     fn result_plan(&mut self, state: StateId, trigger: Option<u32>, argument: bool, p: &mut Payload, a: &mut Arena) -> aa_mind::Result<()> {
         let f = self.am().mover.facing;
         let radius = turn_radius(def_of(self.world, self.id));
-        let mut actor = result_plan::Actor { object: result_plan::Object(self.id), position_bits: bits(self.position()), facing_bits: bits(f), turn_radius_bits: radius.to_bits() };
+        let mut actor = result_plan::Actor { object: result_plan::Object(space::actor_key(self.id)), position_bits: bits(self.position()), facing_bits: bits(f), turn_radius_bits: radius.to_bits() };
         let mut plan = PlanHost { host: self, a, after: After::None };
-        let result = result_plan::result_plan(&mut p.plan, &mut actor, trigger.map(result_plan::Object), u32::from(argument), PC, &mut plan);
+        let result = result_plan::result_plan(&mut p.plan, &mut actor, trigger.map(space::actor_key).map(result_plan::Object), u32::from(argument), PC, &mut plan);
         let after = plan.after;
         result.map_err(err)?;
         match after {
@@ -1857,12 +1894,16 @@ impl Host<'_> {
     fn continue_turn(&mut self, state: StateId, turn: bool, p: &mut Payload, a: &mut Arena) -> aa_mind::Result<()> {
         element_move::clear_path(p);
         let to = vec2(p.plan.movement.destination_bits);
-        let delta = to - self.position();
-        let length = (f64::from(delta.x) * f64::from(delta.x) + f64::from(delta.y) * f64::from(delta.y)).sqrt();
-        let dir = if length <= f64::from(EPSILON) {
+        let pos = self.position();
+        let dx = f64::from(to.x) - f64::from(pos.x);
+        let dy = f64::from(to.y) - f64::from(pos.y);
+        let length = (dx * dx + dy * dy).sqrt();
+        let length_f32 = length as f32;
+        let dir = if length <= f64::from(EPSILON) || length_f32 == 0.0 {
             self.am().mover.facing
         } else {
-            Vec2::new((f64::from(delta.x) * (1.0 / length)) as f32, (f64::from(delta.y) * (1.0 / length)) as f32)
+            let inv = 1.0 / f64::from(length_f32);
+            Vec2::new((dx * inv) as f32, (dy * inv) as f32)
         };
         let kind = u32::from(!turn);
         let path = &mut p.plan.movement.path;
@@ -1900,17 +1941,35 @@ impl result_plan::World for PlanHost<'_, '_> {
     }
     /// `0x554350(actor, false)`.
     fn collision_context(&mut self, object: result_plan::Object, _: &mut result_plan::State, _: &mut result_plan::Actor) -> result_plan::Result<result_plan::CollisionContext> {
-        let query = self.host.with_space(|s, policy| space::query_for(s, policy, object.0, false)).flatten();
+        let query = self.host.with_space(|s, policy| space::query_for(s, policy, space::key_actor(object.0), false)).flatten();
         Ok(query.as_ref().map_or(result_plan::CollisionContext { words: [0; 22] }, uai::context_from_query))
     }
     fn resolve_actor(&self, id: u32) -> Option<result_plan::Object> {
-        (id != 0 && (id - 1) & ORG == 0 && alive(self.host.world, id - 1)).then(|| result_plan::Object(id - 1))
+        if id == 0 {
+            return None;
+        }
+        let thing = id - 1;
+        if thing & ORG != 0 {
+            return None;
+        }
+        if space::is_scenery(thing) {
+            return Some(result_plan::Object(id));
+        }
+        if space::is_trailer(thing) {
+            let truck = space::trailer_truck(thing);
+            return (alive(self.host.world, truck) && self.host.ms.space.as_ref().is_some_and(|s| s.index.member(id).is_ok()))
+                .then_some(result_plan::Object(id));
+        }
+        alive(self.host.world, thing).then_some(result_plan::Object(id))
     }
     fn replacement_actor(&self, object: result_plan::Object) -> result_plan::Object {
         object
     }
-    fn object_definition(&self, _: result_plan::Object) -> u32 {
-        0
+    fn object_definition(&self, object: result_plan::Object) -> u32 {
+        if space::is_scenery(object.0.saturating_sub(1)) || space::is_trailer_key(object.0) {
+            return self.host.ms.space.as_ref().and_then(|s| s.index.member(object.0).ok()).map_or(0, |m| m.actor.definition);
+        }
+        self.host.world.actors.get(space::key_actor(object.0) as usize).map_or(0, |a| a.def)
     }
     /// `0x553CE0`.
     fn sweep(&mut self, context: &mut result_plan::CollisionContext, goal: [u32; 2], _: &mut result_plan::State, _: &mut result_plan::Actor) -> result_plan::Result<result_plan::CollisionHit> {
@@ -2008,7 +2067,7 @@ impl cont::World for Host<'_> {
         };
     }
     fn actor(&self, actor: u32) -> aa_mind::Result<cont::Actor> {
-        if space::is_scenery(actor) {
+        if space::is_scenery(actor) || space::is_trailer(actor) {
             let m = self.ms.space.as_ref().and_then(|s| s.index.member(actor + 1).ok()).ok_or_else(|| err("object absent"))?;
             return Ok(cont::Actor { flags: m.actor.flags, position: m.actor.position, facing: m.actor.facing, mover: None });
         }
@@ -2046,9 +2105,10 @@ impl cont::World for Host<'_> {
     fn get_back_to_path(&mut self, state: StateId, p: &mut Payload, a: &mut Arena) -> aa_mind::Result<bool> {
         cont::get_back_to_path(state, p, a, PC, self)
     }
-    /// Actor virtual +0x18: the Mover's current speed.
+    /// Actor virtual +0x18 (`0x4CEE70`): the Mover's current speed when active (`0x4CEDE0`), else `0.0`.
     fn movement_radius(&mut self, actor: u32, _: &mut Payload, _: &mut Arena) -> aa_mind::Result<Binary> {
-        Binary::from_f32_bits(self.ms.actors.get(actor as usize).map_or(0, |m| m.mover.speed.to_bits())).map_err(err)
+        let bits = self.ms.actors.get(actor as usize).filter(|m| m.mover.active).map_or(0, |m| m.mover.speed.to_bits());
+        Binary::from_f32_bits(bits).map_err(err)
     }
     /// `0x531170`.
     fn forward_probe(&mut self, _: StateId, direction: [u32; 2], distance: u32, result: &mut [u32; 4], p: &mut Payload, _: &mut Arena) -> aa_mind::Result<()> {
@@ -2065,19 +2125,40 @@ impl cont::World for Host<'_> {
     fn avoid_actor(&mut self, _: StateId, actor: u32, p: &mut Payload, a: &mut Arena) -> aa_mind::Result<bool> {
         fight::result_collision_thing(&mut Stack { host: self, p }, actor, a)
     }
-    fn refresh_visibility(&mut self, _: u32, _: &mut Payload, _: &mut Arena) -> aa_mind::Result<()> {
+    /// `0x4D67F0`: refresh `actor`'s overlap exclusion list (`0x536FB4`, `0x5370B2`).
+    fn refresh_visibility(&mut self, actor: u32, _: &mut Payload, _: &mut Arena) -> aa_mind::Result<()> {
+        if let Some(mut s) = self.ms.space.take() {
+            space::refresh_overlaps(&mut s, self.ms, self.world, actor);
+            self.ms.space = Some(s);
+        }
         Ok(())
     }
+    /// `0x536FC5 -> owner->vt+0x30(target)` (`0x4D5600`): whether `actor` ignores `target`.
     fn overlaps_actor(&mut self, actor: u32, target: u32, _: &mut Payload, _: &mut Arena) -> aa_mind::Result<bool> {
-        let r = |x: u32| self.ms.blocking_radius.get(self.world.actors[x as usize].def as usize).copied().unwrap_or(0.0);
-        let reach = r(actor) + r(target);
-        Ok((pos2(self.world, actor) - pos2(self.world, target)).length_squared() < reach * reach)
+        if let Some(s) = self.ms.space.as_ref() {
+            return Ok(space::source_excludes(s, self.ms, self.world, actor, space::actor_key(target)));
+        }
+        let info = |x: u32| -> (Vec2, f32) {
+            if space::is_scenery(x) || space::is_trailer(x) {
+                (Vec2::ZERO, 0.0)
+            } else {
+                (pos2(self.world, x), self.ms.blocking_radius.get(self.world.actors[x as usize].def as usize).copied().unwrap_or(0.0))
+            }
+        };
+        let (pa, ra) = info(actor);
+        let (pt, rt) = info(target);
+        let reach = ra + rt;
+        Ok((pa - pt).length_squared() < reach * reach)
     }
     fn overlap_diagnostic(&mut self, _: u32, _: u32, _: &mut Payload, _: &mut Arena) -> aa_mind::Result<()> {
         Ok(())
     }
     fn bounds_radius(&mut self, actor: u32, _: &mut Payload, _: &mut Arena) -> aa_mind::Result<Binary> {
-        let r = self.ms.blocking_radius.get(self.world.actors[actor as usize].def as usize).copied().unwrap_or(0.0);
+        let r = if space::is_scenery(actor) || space::is_trailer(actor) {
+            self.ms.space.as_ref().and_then(|s| s.index.member(actor + 1).ok()).map_or(0.0, |m| f32::from_bits(m.blocking.radius_bits))
+        } else {
+            self.ms.blocking_radius.get(self.world.actors[actor as usize].def as usize).copied().unwrap_or(0.0)
+        };
         Binary::from_f32_bits(r.to_bits()).map_err(err)
     }
     /// `0x536AD0`.
@@ -2366,10 +2447,26 @@ pub(super) fn move_active(ms: &MovementState, world: &World, id: ActorId) -> boo
     ms.actors.get(id as usize).is_some_and(|a| a.active)
 }
 
-/// Mind +0x88 `0x52E610`: the state's speed. At 0.1 or more, the Mover's at factor 1
-/// (`0x576D20`, up to its maximum); else the Mover stops (`0x52D660`). In a group (Actor
-/// +0x164 of `0x4CE6C0`) the floor is `[B39AB0+0x190]`: no element of aa-play keeps that
-/// handle (census X2; `aa_navigation` is told the same in `actor_or_leader_handle_valid`).
+/// `0x4CE6C0` + Actor `+0x164` (`0x44DEA0`): the actor, or its organization when it
+/// carries an Element component pointing at one, belongs to a live group.
+fn actor_or_leader_in_group(world: &World, id: ActorId) -> bool {
+    let unit = world.actors.get(id as usize).and_then(|a| a.org).map_or(Unit::Actor(id), Unit::Org);
+    crate::orders::group::in_group(world, unit)
+}
+
+/// Mind +0x48 `0x535E10` -> `0x52CD90`: clear the Move state's path collection.
+pub(super) fn clear_path(ms: &mut MovementState, id: ActorId) {
+    let Some(am) = ms.actors.get_mut(id as usize) else { return };
+    if let Some(p) = am.payload.as_mut() {
+        element_move::clear_path(p);
+    }
+    am.nodes.clear();
+}
+
+/// Mind +0x88 `0x535F00` -> `0x52E610`: the state's speed. In a group (Actor +0x164 of
+/// `0x4CE6C0`) below `GroupSpeedMinimum` (`[B39AB0+0x190]`), or below 0.1 (`0x9FE0C0`),
+/// the Mover stops (`0x52D660`); else the Mover takes it at factor 1 (`0x576D20`, up to
+/// its maximum).
 pub(super) fn set_speed(ms: &mut MovementState, world: &mut World, rules: MoveRules, id: ActorId, speed: u32) {
     let am = &mut ms.actors[id as usize];
     if let Some(p) = am.payload.as_mut() {
@@ -2377,7 +2474,8 @@ pub(super) fn set_speed(ms: &mut MovementState, world: &mut World, rules: MoveRu
     }
     let v = f32::from_bits(speed);
     am.requested = v;
-    if v >= 0.1 {
+    let below_group = actor_or_leader_in_group(world, id) && !(v >= rules.group_speed_minimum);
+    if !below_group && v >= 0.1 {
         let max = max_speed(&mut ms.speeds, world, id);
         let m = &mut ms.actors[id as usize].mover;
         m.requested = if max < v { max } else { v };
@@ -2527,6 +2625,8 @@ pub(super) enum MoverCall<'c> {
     Failed,
     /// `0x5768F0`'s `0x4DB090` before it: `0x4CFC80`, the Character's default stance.
     Deactivate,
+    /// Mind +0x130 `0x52D9A0` -> Mind +0x144 `0x5324A0`.
+    TargetInRange,
 }
 
 /// `Mover` fields must already be published; the caller refreshes after.
@@ -2549,6 +2649,9 @@ pub(super) fn mover_call(ms: &mut MovementState, world: &mut World, rules: MoveR
                 host.path_failed_52f260(false, p, a)?;
             }
             MoverCall::Deactivate => host.deactivate(),
+            MoverCall::TargetInRange => {
+                host.completed(p, a)?;
+            }
         }
         Ok(())
     });
@@ -2738,7 +2841,8 @@ impl uai_sleep::SleepThinkWorld for Stack<'_, '_> {
         Ok(u32::from(!self.host.ms.actors[self.host.id as usize].overlaps.is_empty()))
     }
     fn actor_flags100(&mut self, _: MindId) -> aa_mind::Result<u32> {
-        Ok(0)
+        let falling = self.host.world.books.actor(self.host.id).is_some_and(|b| b.fall.is_some());
+        Ok(if falling { 0x0100_0000 } else { 0 })
     }
     /// `0x4D1820`: a place off the first thing it stands on. A (2v2)Kursk horse that
     /// stopped on another walks off at its next Think.
@@ -2835,6 +2939,12 @@ impl Update<'_, '_> {
         }
         let at = self.host.ms.actors[self.host.id as usize].unpack_at;
         self.host.unpack = Some(bits(at));
+        // 0x53743A -> 0x575C80 -> 0x4D6130 -> 0x4D5EA0 -> 0x4DFF30: a successful
+        // unpack removes the truck from its command group before 0x537511 pops
+        // the state (and calls 0x52BF30 -> 0x44DEA0).
+        if crate::deploy::can_unpack_now(self.host.world, self.host.id) {
+            crate::orders::group::leave(self.host.world, Unit::Actor(self.host.id));
+        }
         aa_mind::pop(MindId(self.host.id), self.a, &mut Stack { host: self.host, p: self.p })
     }
 }

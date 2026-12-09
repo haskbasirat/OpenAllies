@@ -14,6 +14,13 @@ fn data() -> Arc<GameData> {
     DATA.get_or_init(|| Arc::new(GameData::load(&root()).expect("GameData::load"))).clone()
 }
 
+fn install_mission_ai(world: &mut World, seed: u64) {
+    static AI: OnceLock<Arc<aa_play::ai::AiData>> = OnceLock::new();
+    let data = AI.get_or_init(|| Arc::new(aa_play::ai::AiData::load(&root()).unwrap()));
+    aa_play::ai::attach(world, data.clone());
+    aa_play::ai::set_seed(world, seed as u32);
+}
+
 /// A battle on `map_id` with a player on every start location: the first a
 /// human, the others computers, each with its slot's nation (rus / ger when
 /// the map leaves it open) and team.
@@ -137,6 +144,9 @@ fn campaign_missions_run() {
     let only = std::env::var("AA_TRIGGER_MAP").ok();
     let seconds: u32 = std::env::var("AA_TRIGGER_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(30);
     let mut failures = Vec::new();
+    assert!(!ids.is_empty(), "no campaign maps were found");
+    let generals = Arc::new(aa_play::special_ops::GeneralData::load(&root(), &data()).unwrap());
+    let mut played = 0;
     for id in ids {
         if only.as_ref().is_some_and(|o| !id.contains(o.as_str())) {
             continue;
@@ -144,6 +154,11 @@ fn campaign_missions_run() {
         let map_id = format!("Campaign/{id}");
         let t = std::time::Instant::now();
         let mut w = world(&map_id);
+        install_mission_ai(&mut w, 1);
+        // The client installs this table before the first tick. Sea Lion uses
+        // it to execute its scripted general ability in the opening sequence.
+        aa_play::special_ops::attach(&mut w, generals.clone());
+        played += 1;
         for _ in 0..16 * seconds {
             w.step(Vec::new());
         }
@@ -170,7 +185,9 @@ fn campaign_missions_run() {
             failures.push((map_id, w.triggers.notes.clone()));
         }
     }
-    eprintln!("{} missions with notes", failures.len());
+    assert!(played > 0, "no campaign maps matched the filter");
+    assert!(failures.is_empty(), "{failures:?}");
+    eprintln!("{played} campaign maps ran for {seconds} game seconds");
 }
 
 /// Every shipped map's trigger elements by opcode, with the module that runs
@@ -486,10 +503,6 @@ fn mission_progress_census() {
 #[test]
 #[ignore]
 fn mission_person_census() {
-    use aa_play::ids::Thing;
-    use aa_play::triggers::{ScriptThing, armed, script_thing};
-    use aa_play::world::Command;
-    use aa_play::Unit;
     let maps = root().join("reconstruction").join("assets").join("original").join("Data").join("Maps");
     let mut ids: Vec<String> = Vec::new();
     for e in std::fs::read_dir(maps.join("Campaign")).unwrap().filter_map(|e| e.ok()) {
@@ -501,42 +514,66 @@ fn mission_person_census() {
     let only = std::env::var("AA_TRIGGER_MAP").ok();
     let seconds: u32 = std::env::var("AA_TRIGGER_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(1800);
     let walk = std::env::var_os("AA_TRIGGER_WALK").is_some();
-    let make = |id: &str, person: Option<usize>| {
+    ids.retain(|id| only.as_ref().is_none_or(|part| id.contains(part.as_str())));
+    assert!(!ids.is_empty(), "no mission matched the selection");
+    play_campaign_missions(ids, seconds, walk, |_, _| {});
+}
+
+#[test]
+#[ignore = "requires the original campaign maps in AA_GAME_ROOT"]
+fn tutorial_one_completes_all_objectives() {
+    play_campaign_missions(["Campaign/tutorial01".to_owned()], 700, false, |world, local| {
+        assert_eq!(aa_play::triggers::mission_result(world, local), 1, "mission victory");
+        assert_eq!(world.winner, Some(world.kingdoms[local as usize].team));
+        let objectives = aa_play::triggers::objectives(world, local);
+        for number in [0, 1, 2, 5, 6, 9, 10, 11] {
+            let key = format!("objective_{number}");
+            assert!(objectives.iter().any(|o| o.key == key && o.state == 1), "{key} incomplete");
+        }
+    });
+}
+
+fn play_campaign_missions(ids: impl IntoIterator<Item = String>, seconds: u32, walk: bool, check_end: impl Fn(&World, aa_play::KingdomId)) {
+    use aa_play::ids::Thing;
+    use aa_play::triggers::{ScriptThing, armed, script_thing};
+    use aa_play::world::Command;
+    use aa_play::Unit;
+    let generals = Arc::new(aa_play::special_ops::GeneralData::load(&root(), &data()).unwrap());
+    for id in ids {
         let data = data();
-        let map = Arc::new(GameMap::load_with(&root(), id, &data).unwrap_or_else(|e| panic!("{id}: {e:#}")));
+        let map = Arc::new(GameMap::load_with(&root(), &id, &data).unwrap_or_else(|e| panic!("{id}: {e:#}")));
+        let archive = aa_mapworld::archive::MapArchive::from_bytes(aa_play::map::read_rmp(&root(), &id).unwrap()).unwrap();
+        let header = aa_mapworld::header::MapHeader::decode(&archive.decode_chunk("MAP_HEADER", 64 << 20).unwrap()).unwrap();
+        let fixed_rule = |ids: &str| header.rules.rules.iter().find(|r| r.kind == 2 && String::from_utf16_lossy(&r.key).eq_ignore_ascii_case(ids)).map(|r| f32::from_bits(r.value));
+        let person = map.player_slots.iter().position(|&slot| header.parameters.kingdoms.iter().any(|k| {
+            k.byte_28 != 0 && k.byte_10 == 0 && String::from_utf16_lossy(&k.id).eq_ignore_ascii_case(&map.slots[slot].id)
+        })).expect("the mission has a playable kingdom");
         let mut players = Vec::new();
         for (start, &slot) in map.player_slots.iter().enumerate() {
             let s = &map.slots[slot];
             let nation = s.nation.clone().filter(|n| data.nation(n).is_some()).unwrap_or_else(|| if s.team == 0 { "usa".into() } else { "ger".into() });
             let team = if s.team == u32::MAX || s.team_id.is_empty() { map.teams.len() as u32 + start as u32 } else { s.team };
-            let p = PlayerSetup { name: s.id.clone(), nation, team, color: [255, 255, 255], controller: if person == Some(start) { Controller::Human } else { Controller::Computer(1) }, start };
-            if person == Some(start) {
+            let p = PlayerSetup { name: s.id.clone(), nation, team, color: [255, 255, 255], controller: if person == start { Controller::Human } else { Controller::Computer(1) }, start };
+            if person == start {
                 players.insert(0, p);
             } else {
                 players.push(p);
             }
         }
-        let setup = SkirmishSetup { map_id: id.into(), players, starting_resources: None, seed: 1 };
-        let mut w = World::new_skirmish(data, map, &setup).unwrap_or_else(|e| panic!("{id}: {e:#}"));
-        assert!(aa_play::triggers::attach(&mut w, &root()), "{id}: no TRIGGERS");
-        w
-    };
-    for id in ids {
-        if only.as_ref().is_some_and(|o| !id.contains(o.as_str())) {
-            continue;
-        }
-        // the slot the script gives objectives first, the mission's player
-        let mut dry = make(&id, None);
-        let mut person = None;
-        for _ in 0..16 * 60 {
-            dry.step(Vec::new());
-            person = dry.kingdoms.iter().enumerate().find(|(_, k)| !aa_play::triggers::objectives(&dry, k.id).is_empty()).map(|(i, _)| i);
-            if person.is_some() {
-                break;
+        let setup = SkirmishSetup { map_id: id.clone(), players, starting_resources: fixed_rule("ResourceStockpileDefault"), seed: 1 };
+        let mut w = World::new_skirmish(data, map.clone(), &setup).unwrap_or_else(|e| panic!("{id}: {e:#}"));
+        install_mission_ai(&mut w, setup.seed);
+        aa_play::special_ops::attach(&mut w, generals.clone());
+        for (i, p) in setup.players.iter().enumerate() {
+            if let Some(faction) = map.slots[map.player_slots[p.start]].faction.as_deref() {
+                aa_play::special_ops::set_general(&mut w, i as aa_play::KingdomId, Some(faction));
             }
         }
-        drop(dry);
-        let mut w = make(&id, Some(person.unwrap_or(0)));
+        aa_play::special_ops::assign_missing_generals(&mut w);
+        if let Some(xp) = fixed_rule("StartingExperience") {
+            aa_play::special_ops::set_starting_experience(&mut w, xp);
+        }
+        assert!(aa_play::triggers::attach(&mut w, &root()), "{id}: no TRIGGERS");
         let k = w.kingdoms[0].id;
         let script_name = aa_play::triggers::kingdom_script_name(&w, k).unwrap_or_default();
         let t0 = std::time::Instant::now();
@@ -653,6 +690,14 @@ fn mission_person_census() {
                                 goals.push((format!("engage {}", p(0)), Some(x.id), x.pos.truncate()));
                             }
                         }
+                        // The tutorial asks for a supply drop on its stranded regiment.
+                        "actor_does_not_have_state" if p(1) == "0x13" => {
+                            if let Some(at) = actor_of(&w, p(0)).and_then(|id| w.actor(id)).map(|a| a.pos.truncate())
+                                && let Some(op) = aa_play::special_ops::abilities(&w, k).into_iter().find(|op| op.usable && op.id.contains("supply_drop"))
+                            {
+                                pending.push(Command::UseAbility { kingdom: k, ability: op.index as u32, target: Some(aa_play::world::AbilityTarget::Point(at)) });
+                            }
+                        }
                         // attached to an HQ of the player's, the regiments it names
                         "actor_has_state" if p(1) == "0x29" => {
                             let org = match script_thing(&w, p(0)) {
@@ -753,6 +798,7 @@ fn mission_person_census() {
         }
         let units: Vec<String> = w.orgs.iter().filter(|o| o.alive && o.kingdom == k).map(|o| w.data.def(o.def).id.clone()).chain(w.actors.iter().filter(|a| a.alive && a.kingdom == Some(k) && a.org.is_none()).map(|a| w.data.def(a.def).id.clone())).collect();
         eprintln!("    OWN {units:?}");
+        check_end(&w, k);
     }
 }
 

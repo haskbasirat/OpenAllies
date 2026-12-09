@@ -97,19 +97,23 @@ impl Regiment<'_> {
         Targets { nodes }
     }
     fn store_list(&mut self, targets: &Targets) {
-        let o = self.o as usize;
-        if let Some(s) = self.world.combat.orgs.get_mut(o) {
-            s.engage = targets.nodes.iter().map(|n| combat::EngageTarget { target: thing(n.gtid.wrapping_sub(1)), priority: n.priority }).collect();
-        }
+        let o = self.o;
+        sync_org_speeds_in(self.ms, self.world, o, |world| {
+            let replacement = targets.nodes.iter().map(|n| combat::EngageTarget { target: thing(n.gtid.wrapping_sub(1)), priority: n.priority }).collect();
+            combat::replace_engage_targets(&mut world.combat, o, replacement);
+        });
     }
     fn combat_org(&mut self) -> Option<&mut combat::OrgCombat> {
         self.world.combat.orgs.get_mut(self.o as usize)
     }
     /// `0x523DD0(target, 0)` and `0x521060` before it.
     fn add_checked(&mut self, t: TargetRef) -> bool {
-        let mut st = std::mem::take(&mut self.world.combat);
-        let added = combat::add_engage_target(self.world, &mut st, self.o, t);
-        self.world.combat = st;
+        let mut added = false;
+        sync_org_speeds_in(self.ms, self.world, self.o, |world| {
+            let mut st = std::mem::take(&mut world.combat);
+            added = combat::add_engage_target(world, &mut st, self.o, t);
+            world.combat = st;
+        });
         added
     }
     fn can_add(&self, t: TargetRef) -> bool {
@@ -126,22 +130,57 @@ impl Regiment<'_> {
             org => org,
         }
     }
-    /// `0x51FBC0`: the thing's own position (an organization's, not a member's) within
-    /// `CAITargetInRangeZOCMultiplier` times the zone's radius, and it holds the zone
-    /// (virtual +0x130(zone 4, 0)).
+    /// `0x51FBC0`: for a Wall (`[target + 0x90]`, slot 12), overlap of its blocking shape
+    /// expanded by one tile (`2*(hw+cell)` x `2*(hh+cell)`) with this organization's zone 4
+    /// circle (`0x46EF30`) and a ZOC tile hit over `0x554DD0(..., false)`; otherwise center
+    /// distance `<= CAITargetInRangeZOCMultiplier * zone4_radius` (PC53 unstored) and
+    /// `target->vt+0x130(zone 4, 0)`.
     pub(super) fn thing_in_range(&self, t: TargetRef) -> bool {
+        let o = self.o as usize;
+        let org = &self.world.orgs[o];
+        let zone = self.world.fog.engine.as_ref().and_then(|e| e.org_zoc_radius(self.o)).unwrap_or_else(|| {
+            let mut r = self.world.data.def(org.def).control_range;
+            if self.world.combat.org(self.o).is_some_and(|c| c.exhausted) {
+                r *= 0.75;
+            }
+            r
+        });
+        // 0x51FBE4..0x51FD8A: WallComponent (slot 12, actor +0x90).
+        if let TargetRef::Actor(a) = t {
+            let actor = &self.world.actors[a as usize];
+            let d = self.world.data.def(actor.def);
+            if d.components & (1 << 12) != 0 {
+                let w = d.blocking_words;
+                let (hw, hh) = if matches!(w[0], 2 | 3) { (f32::from_bits(w[4]), f32::from_bits(w[5])) } else { (f32::from_bits(w[1]), f32::from_bits(w[1])) };
+                let cell = f64::from(self.world.map.cell_size);
+                let width = ((f64::from(hw) + cell) * 2.0) as f32;
+                let height = ((f64::from(hh) + cell) * 2.0) as f32;
+                let Ok(rect) = aa_rules::objects::shape(3, &[width.to_bits(), height.to_bits()], PC) else { return false };
+                let target_pl = aa_spatial::geometry::Placement {
+                    shape: aa_spatial::collision::Shape { kind: rect.words[0], radius_bits: rect.words[1], bounds: [rect.words[2], rect.words[3], rect.words[4], rect.words[5]] },
+                    facing: bits(facing_vector(actor.facing)),
+                    position: bits(actor.pos.truncate()),
+                };
+                let org_pl = aa_spatial::geometry::Placement {
+                    shape: aa_spatial::collision::Shape { kind: 1, radius_bits: zone.to_bits(), bounds: [0; 4] },
+                    facing: bits(facing_vector(org.heading)),
+                    position: bits(org.anchor),
+                };
+                if !aa_spatial::shape_overlap::overlaps(&target_pl, &org_pl, PC).unwrap_or(false) {
+                    return false;
+                }
+                return self.world.fog.engine.as_ref().is_none_or(|e| e.org_zoc_covers_shape(&target_pl, self.o));
+            }
+        }
+        // 0x51FD8F..0x51FE46: non-wall point distance (unstored PC53) and target->vt+0x130(zone 4, 0).
         let p = match t {
             TargetRef::Org(g) => self.world.orgs[g as usize].anchor,
             TargetRef::Actor(a) => self.world.actors[a as usize].pos.truncate(),
         };
-        let o = self.o as usize;
-        let mut zone = self.world.data.def(self.world.orgs[o].def).control_range;
-        if self.world.combat.org(self.o).is_some_and(|c| c.exhausted) {
-            zone *= 0.75;
-        }
-        let d = self.world.orgs[o].anchor - p;
-        let distance = (f64::from(d.y) * f64::from(d.y) + f64::from(d.x) * f64::from(d.x)).sqrt() as f32;
-        distance <= self.rules.target_in_range_zoc * zone && combat::thing_in_zoc(self.world, self.o, t, false)
+        let (dx, dy) = (f64::from(org.anchor.x) - f64::from(p.x), f64::from(org.anchor.y) - f64::from(p.y));
+        let distance = (dx * dx + dy * dy).sqrt();
+        let limit = f64::from(self.rules.target_in_range_zoc) * f64::from(zone);
+        distance <= limit && combat::thing_in_zoc(self.world, self.o, t, false)
     }
     /// The thing a Move's target id stands for: a Kill or a Chasing that names an
     /// organization walks at one of its members ([`Self::walk_to`]).
@@ -242,13 +281,14 @@ pub(super) fn enter(host: &mut Regiment<'_>, state: StateId, offset: u32, a: &mu
                 set_org_facing(host.ms, host.world, host.o, Vec2::new(d[0], d[1]));
             }
         }
-        // 0x529420: status 2, the embedded states leave, Mind +0x2B4 the direction, 0x51EE20.
+        // 0x529420: status 2, the embedded states leave, Mind +0xB8, Mind +0x2B4 the direction, 0x51EE20.
         GUARD => {
             a.state_mut(state)?.status = 2;
             leave_embedded(host, a)?;
             let o = host.o;
             host.world.books.minds.set_byte(key(o), GUARD_PLACED, 0);
             host.set_word(GUARD_ACTION, 0);
+            host.world.books.org_mut(o).guard_actor_state = Some(eval_guard_actor_state(host.world, o, a));
             let aux = [host.word(GUARD_AUX), host.word(GUARD_AUX + 4)];
             host.set_word(SLEEP_POINT, aux[0]);
             host.set_word(SLEEP_POINT + 4, aux[1]);
@@ -288,8 +328,11 @@ pub(super) fn enter(host: &mut Regiment<'_>, state: StateId, offset: u32, a: &mu
                 s.exhausted_state = true;
             }
             let rules = host.rules;
-            let members: Vec<ActorId> = alive_members(host.world, host.o).collect();
-            for m in members {
+            let mut members: Vec<(usize, ActorId)> = alive_members(host.world, host.o)
+                .map(|m| (member_slot(host.world, host.o, m), m))
+                .collect();
+            members.sort_by_key(|&(slot, _)| slot);
+            for (_, m) in members {
                 element::clear_in(host.ms, host.world, rules, m, a);
             }
             let sleep = host.state(SLEEP)?;
@@ -312,17 +355,22 @@ pub(super) fn leave(host: &mut Regiment<'_>, state: StateId, offset: u32, a: &mu
             a.state_mut(state)?.status = 0;
         }
         REFORM => a.state_mut(state)?.status = 0,
-        // 0x520FE0: the list goes (0x51F040), each member Mind +0x194 `0x52DBB0`.
+        // 0x520FE0: member Mind +0x194 `0x52DBB0` runs while Actor state bit 4
+        // (`mind_engaged`) is still set (`0x52A3AE -> 0x563BA0` runs before
+        // `0x52A3B9 -> 0x52D710`), then `0x51F040` clears `+0x1DC`.
         ENGAGE => {
-            if let Some(s) = host.combat_org() {
-                s.engage.clear();
-            }
             a.state_mut(state)?.status = 0;
             let rules = host.rules;
-            let members: Vec<ActorId> = alive_members(host.world, host.o).collect();
-            for m in members {
+            let mut members: Vec<(usize, ActorId)> = alive_members(host.world, host.o)
+                .map(|m| (member_slot(host.world, host.o, m), m))
+                .collect();
+            members.sort_by_key(|&(slot, _)| slot);
+            for (_, m) in members {
                 element::fight::regiment_left_engage(host.ms, host.world, rules, m, a);
             }
+            sync_org_speeds_in(host.ms, host.world, host.o, |world| {
+                combat::clear_engage_targets(&mut world.combat, host.o);
+            });
         }
         // 0x51E180: the Sleep and the Move leave.
         EXPLORE => {
@@ -343,6 +391,7 @@ pub(super) fn leave(host: &mut Regiment<'_>, state: StateId, offset: u32, a: &mu
             let o = host.o;
             host.world.books.minds.set_byte(key(o), GUARD_PLACED, 0);
             host.set_word(GUARD_ACTION, 0);
+            host.world.books.org_mut(o).guard_actor_state = None;
             a.state_mut(state)?.status = 0;
             host.world.orders.orgs.remove(&o);
         }
@@ -748,6 +797,71 @@ impl cai_rout::RoutThinkWorld for Regiment<'_> {
     }
 }
 
+/// `CAIStateGuard::GetActorState` (`0x51DC20..0x51DC79`): what actor state a
+/// regiment reports while `GUARD` is on top of its Mind stack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum GuardActorState {
+    Bombard,
+    Kill,
+    Move,
+    Guarding,
+}
+
+/// Live evaluation of `0x51DC20..0x51DC79` (called on `Mind +0xB8` / `+0x1A4`).
+fn eval_guard_actor_state(world: &World, o: OrgId, a: &Arena) -> GuardActorState {
+    let k = key(o);
+    let status = |offset: u32| world.books.minds.state(k, offset).and_then(|st| a.state(st).ok()).map_or(0, |x| x.status);
+    if status(BOMBARD) == 2 {
+        GuardActorState::Bombard
+    } else if status(KILL) == 2 {
+        GuardActorState::Kill
+    } else if status(MOVE) == 2 || world.books.minds.word(k, GUARD_ACTION) == 0 {
+        GuardActorState::Move
+    } else {
+        GuardActorState::Guarding
+    }
+}
+
+/// `Mind +0xB8` (`0x51E6C0`): push `0x51DC20` into `OrgBooks::guard_actor_state`
+/// when `GUARD` is on top of the Mind stack, or clear it otherwise.
+pub(super) fn push_guard_actor_state(host: &mut Regiment<'_>, a: &Arena) {
+    let o = host.o;
+    let state = if host.is_top(a, GUARD) {
+        Some(eval_guard_actor_state(host.world, o, a))
+    } else {
+        None
+    };
+    host.world.books.org_mut(o).guard_actor_state = state;
+}
+
+/// [`push_guard_actor_state`] when `world.books.minds.arena` is in place.
+pub(super) fn push_guard_actor_state_world(world: &mut World, o: OrgId) {
+    let state = if world.books.minds.top_offset(key(o)) == Some(GUARD) {
+        Some(eval_guard_actor_state(world, o, &world.books.minds.arena))
+    } else {
+        None
+    };
+    world.books.org_mut(o).guard_actor_state = state;
+}
+
+/// Last `Mind +0xB8`-pushed `0x51DC20` state (preserved across `MoveFinished`
+/// `0x52243C..0x522475`, which leaves embedded `MOVE` without calling `+0xB8`),
+/// falling back to live `0x51DC20` or `org_move_active` if unhosted.
+pub(in crate::movement) fn guard_actor_state_in(world: &World, o: OrgId, a: &Arena) -> GuardActorState {
+    if let Some(pushed) = world.books.org(o).and_then(|b| b.guard_actor_state) {
+        return pushed;
+    }
+    let k = key(o);
+    if world.books.minds.state(k, GUARD).and_then(|st| a.state(st).ok()).is_none() {
+        return if crate::movement::org_move_active(world, o) {
+            GuardActorState::Move
+        } else {
+            GuardActorState::Guarding
+        };
+    }
+    eval_guard_actor_state(world, o, a)
+}
+
 /// Organization +0x74 as `0x57BFF0` chooses it from the current state's
 /// formation_required (`0x4D49B0(4)`, its +0x20): DESIRED +0x70, BROKEN none, COMBAT the
 /// layout's +0x44, RETREAT the layout's +0x48. `top` is the Mind's current state.
@@ -756,7 +870,6 @@ pub(in crate::movement) fn required_formation(world: &World, o: OrgId, a: &Arena
     let desired = crate::player_orders::desired_formation(world, o);
     let combat = || def.combat_formation.or(desired);
     let s = world.combat.org(o);
-    let status = |offset: u32| world.books.minds.state(key(o), offset).and_then(|st| a.state(st).ok()).map_or(0, |x| x.status);
     let top = a.mind(MindId(key(o))).ok().and_then(|m| m.stack.front().copied().flatten()).and_then(|st| world.books.minds.owner(st)).map(|x| x.1);
     match s.and_then(|s| s.task.as_ref()) {
         // mind_bombard COMBAT; mind_repairing, mind_building BROKEN.
@@ -770,11 +883,12 @@ pub(in crate::movement) fn required_formation(world: &World, o: OrgId, a: &Arena
         // 0x51D8F0: a move command's Kill state is mind_moving.
         Some(KILL) if s.is_some_and(|s| s.kill_is_move) => desired,
         Some(KILL) => combat(),
-        // 0x51DC20: what the Guard does is what it reports: its Kill, mind_attacking; its
-        // Move, mind_moving; standing, mind_guarding.
-        Some(GUARD) if status(KILL) == 2 => combat(),
-        Some(GUARD) if status(MOVE) == 2 => desired,
-        Some(GUARD) => combat(),
+        // 0x51DC20: Bombard -> mind_bombard, Kill -> mind_attacking, Move or
+        // GUARD_ACTION == 0 -> mind_moving (DESIRED), else mind_guarding (COMBAT).
+        Some(GUARD) => match guard_actor_state_in(world, o, a) {
+            GuardActorState::Move => desired,
+            GuardActorState::Bombard | GuardActorState::Kill | GuardActorState::Guarding => combat(),
+        },
         // 0x520250: the Move state's command kind 7 reports mind_retreating.
         Some(MOVE) if crate::orders::retreating(world, o) => def.retreat_formation.or(desired),
         _ => desired,
@@ -987,17 +1101,20 @@ fn engage_begin(host: &mut Regiment<'_>, t: TargetRef, a: &mut Arena) -> aa_mind
     if host.is_top(a, CHASING) || host.is_top(a, REFORM) {
         aa_mind::activate(engage, 1, a, host)?;
         host.add_checked(t);
+        update_org_targeted_in(host.ms, host.world, host.o);
         reflect_order(host, a);
         think_in(host.world, host.o, f32::from_bits(IMMEDIATE_BITS));
         return Ok(true);
     }
     if !aa_mind::activate(engage, 3, a, host)? {
-        if let Some(s) = host.combat_org() {
-            s.engage.clear();
-        }
+        sync_org_speeds_in(host.ms, host.world, host.o, |world| {
+            combat::clear_engage_targets(&mut world.combat, host.o);
+        });
+        update_org_targeted_in(host.ms, host.world, host.o);
         return Ok(false);
     }
     host.add_checked(t);
+    update_org_targeted_in(host.ms, host.world, host.o);
     reflect_order(host, a);
     Ok(true)
 }
@@ -1400,8 +1517,9 @@ fn leave_embedded(host: &mut Regiment<'_>, a: &mut Arena) -> aa_mind::Result<()>
 }
 
 /// `0x51EE20`: the point of a guarded thing, from it along the direction (+0x24, else from
-/// the thing to the regiment, else the regiment's facing) by its radius and half the
-/// regiment's. True when the point moved (`0x51D510`: more than 0.0002 in `|dx| + |dy|`).
+/// the thing to the regiment via `0x409230`, else the regiment's facing) by `0x4D1E30` (the
+/// thing's soft shape radius) and half the regiment's `0x45D4C0(0)` control range. True when
+/// the point moved (`!0x51D510`: `|dx| + |dy| >= 0x3951B717` in PC53).
 fn guard_stand_point(host: &mut Regiment<'_>) -> bool {
     let Some(t) = resolve_gtid(host.world, host.word(GUARDED)) else { return false };
     let o = host.o;
@@ -1409,20 +1527,22 @@ fn guard_stand_point(host: &mut Regiment<'_>) -> bool {
         TargetRef::Org(g) => host.world.orgs[g as usize].anchor,
         TargetRef::Actor(x) => pos2(host.world, x),
     };
-    let aux = vec2([host.word(GUARD_AUX), host.word(GUARD_AUX + 4)]);
-    let direction = if f64::from(aux.y) * f64::from(aux.y) + f64::from(aux.x) * f64::from(aux.x) <= f64::from(f32::from_bits(0x38d1_b717)) {
-        let d = host.world.orgs[o as usize].anchor - at;
-        let length = d.length();
-        if length == 0.0 {
-            let facing = host.ms.orgs[o as usize].facing;
-            if facing != Vec2::ZERO { facing } else { facing_vector(host.world.orgs[o as usize].heading) }
-        } else if length > 0.0001 {
-            d / length
-        } else {
-            Vec2::ZERO
-        }
-    } else {
+    let aux = [f32::from_bits(host.word(GUARD_AUX)), f32::from_bits(host.word(GUARD_AUX + 4))];
+    let direction = if f64::from(aux[0]) * f64::from(aux[0]) + f64::from(aux[1]) * f64::from(aux[1]) > f64::from(f32::from_bits(0x38d1_b717)) {
         aux
+    } else {
+        let anchor = host.world.orgs[o as usize].anchor;
+        let mut d = [(f64::from(anchor.x) - f64::from(at.x)) as f32, (f64::from(anchor.y) - f64::from(at.y)) as f32];
+        let zero = aa_movement::transport_drop::normalize2(&mut d, PC)
+            .ok()
+            .is_some_and(|len| len.compare(&Binary::from_i32(0)) == std::cmp::Ordering::Equal);
+        if zero {
+            let facing = host.ms.orgs[o as usize].facing;
+            let f = if facing != Vec2::ZERO { facing } else { facing_vector(host.world.orgs[o as usize].heading) };
+            [f.x, f.y]
+        } else {
+            d
+        }
     };
     let own = host.world.data.def(host.world.orgs[o as usize].def).control_range;
     let radius = match t {
@@ -1430,17 +1550,16 @@ fn guard_stand_point(host: &mut Regiment<'_>) -> bool {
         TargetRef::Org(g) => crate::orders::guard::shape_radius(host.world.data.def(host.world.orgs[g as usize].def)),
     };
     let reach = f64::from(own) * 0.5 + f64::from(radius);
-    let p = Vec2::new((f64::from(direction.x) * reach + f64::from(at.x)) as f32, (f64::from(at.y) + f64::from(direction.y) * reach) as f32);
-    let old = vec2([host.word(GUARD_POINT), host.word(GUARD_POINT + 4)]);
-    if (p.x - old.x).abs() + (p.y - old.y).abs() <= 0.0002 {
+    let p = [(f64::from(direction[0]) * reach + f64::from(at.x)) as f32, (f64::from(at.y) + f64::from(direction[1]) * reach) as f32];
+    let old = [f32::from_bits(host.word(GUARD_POINT)), f32::from_bits(host.word(GUARD_POINT + 4))];
+    // 0x51D510: strictly below binary32 0.0002 (0x3951B717) in PC53 means unchanged.
+    if (f64::from(p[0]) - f64::from(old[0])).abs() + (f64::from(p[1]) - f64::from(old[1])).abs() < f64::from(f32::from_bits(0x3951_b717)) {
         return false;
     }
-    let [x, y] = bits(p);
-    host.set_word(GUARD_POINT, x);
-    host.set_word(GUARD_POINT + 4, y);
-    let [dx, dy] = bits(direction);
-    host.set_word(SLEEP_POINT, dx);
-    host.set_word(SLEEP_POINT + 4, dy);
+    host.set_word(GUARD_POINT, p[0].to_bits());
+    host.set_word(GUARD_POINT + 4, p[1].to_bits());
+    host.set_word(SLEEP_POINT, direction[0].to_bits());
+    host.set_word(SLEEP_POINT + 4, direction[1].to_bits());
     true
 }
 
@@ -1655,8 +1774,10 @@ impl cai_guard::GuardThinkWorld for Regiment<'_> {
             self.world.books.minds.set_byte(key(o), GUARD_PLACED, 0);
         }
         self.set_word(GUARD_ACTION, mode);
+        push_guard_actor_state(self, a);
         formation_follow(self, a);
         guard_reflect(self, a);
+        update_org_targeted_in(self.ms, self.world, o);
         Ok(())
     }
     /// `0x51D920(mode, object)`.
@@ -1671,8 +1792,10 @@ impl cai_guard::GuardThinkWorld for Regiment<'_> {
     }
     /// Mind +0xB8 `0x51E6C0`: the state is reported again.
     fn mind_virtual_b8(&mut self, _: MindId, a: &mut Arena) -> aa_mind::Result<()> {
+        push_guard_actor_state(self, a);
         formation_follow(self, a);
         guard_reflect(self, a);
+        update_org_targeted_in(self.ms, self.world, self.o);
         Ok(())
     }
     fn set_guard_word10(&mut self, _: StateId, value: u32) -> aa_mind::Result<()> {
@@ -1787,10 +1910,12 @@ impl EngageWorld for Regiment<'_> {
         Ok(i32::from(!combat::any_member_ability(self.world, &self.world.combat, self.o, thing(target))))
     }
     /// `0x4D3990`, `0x4D0CD0`: `OrgCombat::engaged_by` is drawn from the lists.
-    fn register_attacker(&mut self, _: u32) -> aa_mind::Result<()> {
+    fn register_attacker(&mut self, target: u32) -> aa_mind::Result<()> {
+        combat::register_engaged(&mut self.world.combat, self.o, thing(target));
         Ok(())
     }
-    fn unregister_attacker(&mut self, _: u32) -> aa_mind::Result<()> {
+    fn unregister_attacker(&mut self, target: u32) -> aa_mind::Result<()> {
+        combat::unregister_engaged(&mut self.world.combat, self.o, thing(target));
         Ok(())
     }
     fn has_component(&mut self) -> aa_mind::Result<bool> {
@@ -1873,10 +1998,12 @@ impl cai_engage_think::EngageThinkWorld for Regiment<'_> {
         Ok(combat::within_operating(self.world, &self.world.combat, self.o, thing(actor)))
     }
     fn member_count(&mut self, _: MindId, _: &Arena) -> aa_mind::Result<i32> {
-        Ok(self.world.orgs[self.o as usize].members.len() as i32)
+        let slots = self.world.data.def(self.world.orgs[self.o as usize].def).slots.len();
+        let last = alive_members(self.world, self.o).map(|m| member_slot(self.world, self.o, m) + 1).max().unwrap_or(0);
+        Ok(slots.max(last) as i32)
     }
     fn member_slot(&mut self, _: MindId, index: i32, _: &Arena) -> aa_mind::Result<Option<u32>> {
-        Ok(usize::try_from(index).ok().and_then(|k| self.world.orgs[self.o as usize].members.get(k).copied()))
+        Ok(usize::try_from(index).ok().and_then(|k| alive_members(self.world, self.o).find(|&m| member_slot(self.world, self.o, m) == k)))
     }
     fn member_mind(&mut self, member: u32) -> aa_mind::Result<Option<u32>> {
         Ok(Some(member))

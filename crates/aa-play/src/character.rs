@@ -23,9 +23,6 @@
 //! - 0x4D6FE0 at creation: 0x4CFC80 (`created`).
 //!
 //! What stands in for native state, labelled:
-//! - Performer +0x34 and its active test: `Actor::combat.target` and the first
-//!   weapon's idle. The combat lane holds the real ability; no film reaches this
-//!   before the fighting is exact.
 //! - 0x4D03D0 (Properties +0x1C bit 1, the stun of a special operation) has no
 //!   flag in aa-play: nothing sets it yet, so the 0.0001 s re-arm is not taken.
 //! - The kinds 3 (die) and 5 (summon) of 0x563D50 and their data 2, 3, 5: 0x563D50
@@ -64,28 +61,25 @@ fn current_set<'a>(world: &World, a: ActorId, def: &'a CharacterDef) -> &'a Anim
 /// 0x45E620 (0x4D0050 / 0x4D16B0 keep it current): the last stance of the list
 /// whose health and actor states apply.
 fn stance_aspect<'a>(world: &'a World, actor: &crate::world::Actor) -> Option<&'a str> {
-    let stances = &world.data.def(actor.def).stances;
-    if stances.is_empty() {
-        return None;
-    }
-    let max = world.combat.actor(actor.id).map_or(0.0, |c| c.max_health);
-    let max = if max > 0.0 { max } else { world.data.def(actor.def).health.max(1.0) };
-    let health = actor.health / max;
-    let org = actor.org.and_then(|o| world.combat.org(o));
-    let state = |s: &str| match s {
-        // The organization's Mind state (actor_states_aa.tgi group 4).
-        "mind_engaged" => org.is_some_and(|o| o.routing.is_none() && !o.exhausted && o.engaging()),
-        _ => false,
-    };
-    stances.iter().rev().find(|s| health <= s.health + 1e-6 && (s.states.is_empty() || s.states.iter().any(|x| state(x))))?.aspect.as_deref()
+    crate::movement::stance(world, actor.id)?.aspect.as_deref()
 }
 
-/// The ability idle's length when the Performer is busy (0x4D0750 -> 0x4C81B0).
-/// A rendition: see the module documentation.
+/// The ability idle's length when the Performer holds a last ability (`+0x34`)
+/// and is active (`0x4DB0F0`), engaged (state 4), or bombarding (state 1)
+/// (`0x563BDF..0x563C2E` -> `0x4D0750` -> `0x4C81B0`).
 fn busy_ability_idle(world: &World, a: ActorId) -> Option<f32> {
-    let actor = &world.actors[a as usize];
-    actor.combat.target?;
-    world.data.def(actor.def).weapons.first().map(|w| w.idle_length).filter(|l| *l > 0.0)
+    let actor = world.actors.get(a as usize)?;
+    let c = world.combat.actor(a)?;
+    let weapon = c.performer.last_ability?;
+    let bombarding = matches!(c.task, Some(crate::combat::tasks::Task::Bombard(_)))
+        || actor
+            .org
+            .and_then(|o| world.combat.org(o))
+            .is_some_and(|o| matches!(o.task, Some(crate::combat::tasks::Task::Bombard(_))));
+    if !(c.performer.current || crate::movement::actor_mind_engaged(world, a) || bombarding) {
+        return None;
+    }
+    world.data.def(actor.def).weapons.get(weapon).map(|w| w.idle_length).filter(|l| *l > 0.0)
 }
 
 /// 0x4CFC10(Character): vf+0x38. The Character's own events leave (vf+0x3C
@@ -189,6 +183,9 @@ pub fn deliver(world: &mut World, a: ActorId, data: u32) {
         world.schedule_after(DEFERRED, Owner::Component(a, SLOT), data, f32::from_bits(STUNNED_REARM));
         return;
     }
+    // `0x563E10` -> `0x563BA0`/`0x563CA0` -> `0x563770`: flush any deferred stance
+    // before choosing the next idle/fidget AnimSet.
+    crate::movement::flush_deferred_stance(world, a);
     match data {
         0 => {
             // The Performer test of 0x563E10: an active Performer skips the fidget.
@@ -241,21 +238,21 @@ pub fn mover_started(world: &mut World, a: ActorId) {
 }
 
 /// 0x563D50 from the landing 0x4D64A0: the Character activates, the getter, the kind 5
-/// animation (0x45EB70, no weights), mode 2 with its event, and the Mind thinks at its
-/// end (0x529CE0). State 33 is not kept.
+/// animation (0x45EB70 -> 0x45DA40, weighted), mode 2 with its event, and the Mind thinks
+/// at its end (0x529CE0). State 33 is not kept.
 pub fn landed(world: &mut World, a: ActorId) {
     let Some(def) = def_of(world, a).cloned() else { return };
     if !activate(world, a) {
         return;
     }
-    let draw = world.random_u32_at(sites::CHARACTER_LAND);
+    crate::movement::flush_deferred_stance(world, a);
     let set = current_set(world, a, &def);
     let list = set.lands.clone();
-    let length = match list.len() {
-        0 => set.first_idle,
-        1 => list[0].0,
-        n => list[(draw % n as u32) as usize].0,
-    };
+    let fallback = set.first_idle;
+    let land_weight: f32 = list.iter().map(|x| x.1).sum();
+    // The getter always (0x563D6A); 0x45DA40 draws only with more than one to choose.
+    world.trace.log(crate::trace::SKind::RngGetter(sites::CHARACTER_LAND), world.native_rng.state);
+    let length = pick(&list, land_weight, || world.native_rng.next_u32()).unwrap_or(fallback);
     world.books.actor_mut(a).character.mode = 2;
     world.schedule_after(DEFERRED, Owner::Component(a, SLOT), 2, length);
     crate::movement::think_mind_in(world, a, length);

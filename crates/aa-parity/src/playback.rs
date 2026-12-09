@@ -281,6 +281,19 @@ pub enum FilmEvent {
     KingdomRenamed { kingdom: u32, name: String },
 }
 
+/// Diagnostic context captured when playback first detects a checkpoint mismatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckpointMismatch {
+    /// Zero-based record number in the film.
+    pub record: u32,
+    /// World tick before updating the simulation for this record.
+    pub world_tick: u32,
+    pub index: i32,
+    pub expected_hash: i32,
+    /// The local hash used for the comparison, if the index was available.
+    pub local_hash: Option<i32>,
+}
+
 /// What a playback has done so far.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FilmStats {
@@ -288,8 +301,9 @@ pub struct FilmStats {
     pub ticks: u64,
     pub checkpoints_checked: u64,
     pub checkpoints_matched: u64,
-    /// `(world tick, S index)` of the first checkpoint that differed.
+    /// `(film record, S index)` of the first checkpoint that differed.
     pub first_mismatch: Option<(u32, u32)>,
+    pub first_mismatch_details: Option<CheckpointMismatch>,
     /// Orders that did not resolve, by order and reason.
     pub unresolved: BTreeMap<String, u64>,
     /// Orders aa-play has no command for, by name.
@@ -423,8 +437,11 @@ impl FilmPlayer {
                     } = self;
                     let tables = IdTables::of(&set.registries);
                     let strict = *sync == SyncMode::Strict;
-                    let mut sink = |signal: DecreeSignal<'_>, _: &mut World| {
-                        take_signal(signal, record, strict, running, mismatched, stats, &mut events)
+                    let mut sink = |signal: DecreeSignal<'_>, world: &mut World| {
+                        take_signal(
+                            signal, record, world.clock.tick, strict, running, mismatched, stats,
+                            &mut events,
+                        )
                     };
                     driver.run_record(
                         &tick.decrees,
@@ -500,6 +517,7 @@ impl FilmPlayer {
 fn take_signal(
     signal: DecreeSignal<'_>,
     record: u32,
+    world_tick: u32,
     strict: bool,
     running: &mut bool,
     mismatched: &mut bool,
@@ -525,7 +543,7 @@ fn take_signal(
         }
         // 0x752F60: `FILM OUT OF SYNC(%d)` and the stop 0x751EB0; the rest of the
         // record's decrees still run, the packet is in memory.
-        DecreeSignal::Checkpoint { index, passed, .. } => {
+        DecreeSignal::Checkpoint { index, hash, passed, local_hash } => {
             stats.checkpoints_checked += 1;
             if passed {
                 stats.checkpoints_matched += 1;
@@ -533,6 +551,13 @@ fn take_signal(
             }
             if stats.first_mismatch.is_none() {
                 stats.first_mismatch = Some((record, index as u32));
+                stats.first_mismatch_details = Some(CheckpointMismatch {
+                    record,
+                    world_tick,
+                    index,
+                    expected_hash: hash,
+                    local_hash,
+                });
                 events.push(FilmEvent::FirstMismatch {
                     index: index as u32,
                 });
@@ -888,34 +913,44 @@ fn native_date(t: &SystemTime) -> String {
 // The data sets.
 // ---------------------------------------------------------------------------
 
-/// One process keeps one of each data set: a film after the first costs nothing.
-fn data_sets() -> &'static Mutex<BTreeMap<(PathBuf, Option<PathBuf>), Arc<DataSet>>> {
-    static SETS: OnceLock<Mutex<BTreeMap<(PathBuf, Option<PathBuf>), Arc<DataSet>>>> =
-        OnceLock::new();
-    SETS.get_or_init(Default::default)
+type DataSetKey = (PathBuf, Option<PathBuf>);
+
+#[derive(Default)]
+struct FilmCache {
+    // The dialog can validate earlier films without retaining their map
+    // generators or their parsed mod catalogs.
+    registries: BTreeMap<DataSetKey, Arc<Registries>>,
+    current: Option<(DataSetKey, Arc<DataSet>)>,
 }
 
-/// The data set of `data` if a film has loaded it.
-fn loaded_data_set(data: &FilmData) -> Option<Arc<DataSet>> {
-    let key = (data.game_root.clone(), data.definition_overlay().map(Path::to_path_buf));
-    data_sets().lock().ok()?.get(&key).cloned()
+fn film_cache() -> &'static Mutex<FilmCache> {
+    static CACHE: OnceLock<Mutex<FilmCache>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
 }
 
-/// The data set of `data`, loaded once.
+fn data_set_key(data: &FilmData) -> DataSetKey {
+    (data.game_root.clone(), data.definition_overlay().map(Path::to_path_buf))
+}
+
 fn data_set(data: &FilmData) -> anyhow::Result<Arc<DataSet>> {
-    let overlay = data.definition_overlay().map(Path::to_path_buf);
-    let key = (data.game_root.clone(), overlay.clone());
-    if let Some(set) = data_sets()
-        .lock()
-        .map_err(|_| anyhow::anyhow!("data set lock"))?
-        .get(&key)
-    {
-        return Ok(set.clone());
-    }
+    // Keep the dialog cache available during IO. An active player holds an
+    // independent Arc when another film begins loading.
+    static LOAD: Mutex<()> = Mutex::new(());
+    let _load = LOAD.lock().map_err(|_| anyhow::anyhow!("data set loader lock"))?;
+    let key = data_set_key(data);
+    let previous = {
+        let mut cache = film_cache().lock().map_err(|_| anyhow::anyhow!("film cache lock"))?;
+        if let Some((current, set)) = &cache.current && *current == key {
+            return Ok(set.clone());
+        }
+        cache.current.take()
+    };
+    drop(previous);
+    let overlay = key.1.as_deref();
     let root = &data.game_root;
     // A profile's definitions over the archive (lead's decision 6). The stock
     // path below is the one every other film takes, unchanged.
-    let folder = overlay.as_deref().map(DataFolder::new).transpose()?;
+    let folder = overlay.map(DataFolder::new).transpose()?;
     let (game, generals, random_maps) = match &folder {
         Some(folder) => {
             let game = Arc::new(GameData::load_on(root, folder)?);
@@ -934,8 +969,8 @@ fn data_set(data: &FilmData) -> anyhow::Result<Arc<DataSet>> {
             (game, generals, data.preloaded.random_maps.clone())
         }
     };
-    let registries = Arc::new(Registries::cached(root, overlay.as_deref())?);
-    let version = version_var(root, overlay.as_deref());
+    let registries = Arc::new(Registries::cached(root, overlay)?);
+    let version = version_var(root, overlay);
     let set = Arc::new(DataSet {
         game,
         generals,
@@ -945,10 +980,9 @@ fn data_set(data: &FilmData) -> anyhow::Result<Arc<DataSet>> {
         version,
         world_on_this_data: true,
     });
-    data_sets()
-        .lock()
-        .map_err(|_| anyhow::anyhow!("data set lock"))?
-        .insert(key, set.clone());
+    let mut cache = film_cache().lock().map_err(|_| anyhow::anyhow!("film cache lock"))?;
+    cache.registries.insert(key.clone(), set.registries.clone());
+    cache.current = Some((key, set.clone()));
     Ok(set)
 }
 
@@ -993,9 +1027,15 @@ enum FilmSource {
     Plain,
 }
 
+/// Resource names stored in a film or session use either separator and are relative to a depot.
+fn depot_name(name: &str) -> Option<String> {
+    let relative = name.replace('\\', "/");
+    relative.split('/').all(|part| !part.is_empty() && !part.ends_with(['.', ' ']) && !part.contains(':')).then_some(relative)
+}
+
 /// Where a resource name resolves, the profile's data first: the file, or `None`.
 fn find_resource(name: &str, data: &FilmData) -> Option<PathBuf> {
-    let relative = name.replace('\\', "/");
+    let relative = depot_name(name)?;
     let candidates = data
         .overlay
         .iter()
@@ -1034,13 +1074,14 @@ fn in_game_data(name: &str, root: &Path) -> bool {
 }
 
 /// The map id of a resource `Maps/<id>.RMP`.
-fn map_id_of(name: &str) -> Option<String> {
-    let name = name.replace('\\', "/");
+pub fn map_id_of(name: &str) -> Option<String> {
+    let name = depot_name(name)?;
     let lower = name.to_ascii_lowercase();
     if !lower.starts_with("maps/") || !lower.ends_with(".rmp") {
         return None;
     }
-    Some(name["maps/".len()..name.len() - ".rmp".len()].to_owned())
+    let id = &name["maps/".len()..name.len() - ".rmp".len()];
+    (!id.is_empty() && !id.ends_with('/')).then(|| id.to_owned())
 }
 
 /// 0x777380 -> 0x59F600: walk the film's creators down to a source that exists
@@ -1259,11 +1300,12 @@ pub fn check_film_choice(path: &Path, data: &FilmData) -> Result<(), FilmFailure
     let head = film::read_header(bytes).map_err(|_| missing())?;
     // Called on the UI's thread: the RMC is checked only if the data set is loaded
     // already. `open_film` checks it in any case.
-    let set = loaded_data_set(data);
-    if set.as_ref().is_some_and(|s| !header_factions_defined(&head.header, &s.registries)) {
+    let key = data_set_key(data);
+    let registries = film_cache().lock().ok().and_then(|cache| cache.registries.get(&key).cloned());
+    if registries.as_ref().is_some_and(|r| !header_factions_defined(&head.header, r)) {
         return Err(missing());
     }
-    let rmcs = set.as_ref().map(|s| s.registries.rmc_ids.as_slice());
+    let rmcs = registries.as_ref().map(|r| r.rmc_ids.as_slice());
     find_source(&head.header, data, rmcs)
         .map(|_| ())
         .ok_or_else(|| FilmFailure::SourceFileNotFound { name: name.clone() })
@@ -1542,6 +1584,46 @@ fn create_film_world(
 mod tests {
     use super::*;
 
+    #[test]
+    fn checkpoint_diagnostics_keep_the_first_failure() {
+        let mut stats = FilmStats::default();
+        let mut events = Vec::new();
+        let mut running = true;
+        let mut mismatched = false;
+        for (record, index, hash, local_hash) in [(3, 25, 123, None), (7, 44, 456, Some(789))] {
+            take_signal(
+                DecreeSignal::Checkpoint {
+                    index,
+                    hash,
+                    passed: false,
+                    local_hash,
+                },
+                record,
+                100 + record,
+                false,
+                &mut running,
+                &mut mismatched,
+                &mut stats,
+                &mut events,
+            );
+        }
+
+        assert!(running && mismatched);
+        assert_eq!(stats.checkpoints_checked, 2);
+        assert_eq!(stats.first_mismatch, Some((3, 25)));
+        assert_eq!(
+            stats.first_mismatch_details,
+            Some(CheckpointMismatch {
+                record: 3,
+                world_tick: 103,
+                index: 25,
+                expected_hash: 123,
+                local_hash: None,
+            })
+        );
+        assert_eq!(events, vec![FilmEvent::FirstMismatch { index: 25 }]);
+    }
+
     /// Two films' header times against the original's dialog, which shows them as
     /// `3:39:08 PM 10/24/2026` and `12:53:07 AM 10/25/2026`
     /// (qa-output/original-ui/film/03-film-file-dialog.png).
@@ -1586,6 +1668,9 @@ mod tests {
             Some("DeveloperMaps/(4FFA)Farmhouses")
         );
         assert_eq!(map_id_of("Save/for.RSG"), None);
+        assert_eq!(map_id_of("Maps/.RMP"), None);
+        assert_eq!(map_id_of("Maps/Folder/.RMP"), None);
+        assert_eq!(map_id_of("Maps/../Other.RMP"), None);
     }
 
     #[test]

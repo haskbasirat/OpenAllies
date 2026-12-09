@@ -409,6 +409,16 @@ impl World {
         if n == 0 { 0 } else { v % n }
     }
     pub fn spawn_actor(&mut self, def: DefId, kingdom: Option<KingdomId>, pos: Vec3, facing: f32) -> ActorId {
+        self.spawn_actor_inner(def, kingdom, pos, facing, true)
+    }
+    /// Create an actor without running `0x4D7230 -> 0x4D67F0` (`actor_created_overlaps`)
+    /// immediately: used for `0x4FACA0` door-deploying spawns (`create_params + 0x52 = 1`,
+    /// which start non-blocking before `InitCreate`) and callers that must attach `org` or
+    /// remove a replaced actor before collecting initial overlaps.
+    pub(crate) fn spawn_actor_no_overlaps(&mut self, def: DefId, kingdom: Option<KingdomId>, pos: Vec3, facing: f32) -> ActorId {
+        self.spawn_actor_inner(def, kingdom, pos, facing, false)
+    }
+    fn spawn_actor_inner(&mut self, def: DefId, kingdom: Option<KingdomId>, pos: Vec3, facing: f32, collect_overlaps: bool) -> ActorId {
         let id = self.actors.len() as ActorId;
         let health = self.data.def(def).health;
         let weapons = self.data.def(def).weapons.len();
@@ -435,7 +445,13 @@ impl World {
         if self.ids.created_actor(id) {
             crate::creation::created(self, def, crate::creation::Made::Actor(id));
             crate::ground::post_create(self, id);
+            if collect_overlaps {
+                crate::movement::actor_created_overlaps(self, id);
+            }
         }
+        // 0x4CF300 -> 0x4E6180: both runtime creation and saved-world load grant
+        // any StructureComponent TechnologyProperty on the actor.
+        crate::combat::add_actor_technologies(self, id);
         id
     }
     pub fn actor(&self, id: ActorId) -> Option<&Actor> {

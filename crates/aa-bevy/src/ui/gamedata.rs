@@ -447,16 +447,21 @@ pub fn depot_map(map_id: &str) -> Option<Vec<u8>> {
 
 /// The bytes of a data-relative resource, the work depot first.
 pub fn read_resource(data: &DataRoot, path: &str) -> Option<Vec<u8>> {
-    match depot_root().filter(|d| d.exists(path)) {
-        Some(d) => d.read(path).ok(),
-        None => data.read(path).ok(),
-    }
+    std::fs::read(resource_path(data, path)?).ok()
+}
+
+/// The depot lookup used by both the lobby checksum and the file sender.
+pub fn resource_path(data: &DataRoot, path: &str) -> Option<std::path::PathBuf> {
+    depot_root().and_then(|d| d.find(path)).filter(|p| p.is_file()).or_else(|| data.find(path))
 }
 
 /// Read one scenario map's header (MAP_HEADER chunk) and text table, each
 /// from the top-most depot that has it.
 pub fn read_map(data: &DataRoot, path: &str) -> Option<MapInfo> {
-    let bytes = read_resource(data, path)?;
+    read_map_bytes(data, path, read_resource(data, path)?)
+}
+
+pub(crate) fn read_map_bytes(data: &DataRoot, path: &str, bytes: Vec<u8>) -> Option<MapInfo> {
     let archive = aa_mapworld::archive::MapArchive::from_bytes(bytes).ok()?;
     let header = aa_mapworld::header::MapHeader::decode(&archive.decode_chunk("MAP_HEADER", 64 << 20).ok()?).ok()?;
     let tgi = match path.rsplit_once('.') {

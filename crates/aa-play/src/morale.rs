@@ -71,9 +71,11 @@ pub fn descriptor(world: &World, st: &CombatState, id: OrgId) -> Descriptor {
         RegimentState::Rout => d(false, true, false), // mind_routing
         RegimentState::Engage => d(false, false, false), // mind_engaged
         RegimentState::Reform => d(true, false, false), // mind_reforming (DESIRED formation)
-        // 51DC20: a Guard state walking reports its Move state, mind_moving.
-        RegimentState::Guard if crate::movement::org_move_active(world, id) => d(false, false, false),
-        RegimentState::Guard => d(true, false, true), // mind_guarding (entrenchable)
+        // 51DC20: Guard reports Bombard, Kill, or Move (or GUARD_ACTION == 0) before mind_guarding.
+        RegimentState::Guard => match crate::movement::org_guard_actor_state(world, id) {
+            crate::movement::GuardActorState::Guarding => d(true, false, true), // mind_guarding (entrenchable)
+            _ => d(false, false, false),
+        },
         RegimentState::Sleep | RegimentState::Exhausted => d(true, false, true), // mind_resting
         // mind_unpacking, mind_moving, mind_attacking, mind_bombard, ...: none replenishes.
         _ => d(false, false, false),
@@ -268,19 +270,24 @@ fn refresh_morale_maximum(world: &mut World, st: &mut CombatState, id: OrgId) {
 /// amount 0, so 1), else a positive ATTACK_EFFICIENCY_DESIRED (the current
 /// formation's: `formation_required` of the state, `57BF50`), else 1. A state with a
 /// BROKEN formation takes the layout's broken property.
-fn desired_efficiency(world: &World, st: &CombatState, id: OrgId) -> f32 {
+fn is_actual_eff_state(state: RegimentState) -> bool {
+    matches!(
+        state,
+        RegimentState::Sleep | RegimentState::Exhausted | RegimentState::Reform | RegimentState::Chasing
+    )
+}
+
+fn formation_desired_efficiency(world: &World, st: &CombatState, id: OrgId, state: RegimentState) -> Option<f32> {
     let i = id as usize;
     let def = world.data.def(world.orgs[i].def);
     // What the state reports at its vtable +0x20 (`51D8F0`, `520250`, `51DC20`,
     // `51E2C0`, `51D9E0`), by its formation_required.
-    let formation = match state_in(world, st, id) {
+    let formation = match state {
         // mind_routing, mind_repairing, mind_building: BROKEN.
-        RegimentState::Rout | RegimentState::Repair | RegimentState::Construct => return 0.5,
-        // mind_resting, mind_reforming, mind_chasing: ATTACK_EFFICIENCY_ACTUAL.
-        RegimentState::Sleep | RegimentState::Exhausted | RegimentState::Reform | RegimentState::Chasing => return 1.0,
+        RegimentState::Rout | RegimentState::Repair | RegimentState::Construct => return Some(0.5),
         // COMBAT: mind_engaged, mind_bombard, mind_guarding and mind_attacking.
         RegimentState::Engage | RegimentState::Bombard => def.combat_formation,
-        RegimentState::Guard if !crate::movement::org_move_active(world, id) => def.combat_formation,
+        RegimentState::Guard if crate::movement::org_guard_actor_state(world, id) != crate::movement::GuardActorState::Move => def.combat_formation,
         RegimentState::Kill if !st.orgs[i].kill_is_move => def.combat_formation,
         // 520250: the Move state's command kind 7 reports mind_retreating.
         RegimentState::Move if crate::orders::retreating(world, id) => def.retreat_formation,
@@ -288,10 +295,69 @@ fn desired_efficiency(world: &World, st: &CombatState, id: OrgId) -> f32 {
         // a Guard state walking), mind_exploring, mind_unpacking, mind_joining...
         _ => crate::player_orders::desired_formation(world, id),
     };
-    let Some(mods) = formation.and_then(|f| def.formations.get(f)).and_then(|f| world.data.formation_modifiers.get(&f.id.to_ascii_lowercase())) else { return 1.0 };
-    let sum: f32 = mods.iter().filter(|m| m.kind.eq_ignore_ascii_case("MULTIPLY") && m.attribute.as_deref().is_some_and(|a| a.eq_ignore_ascii_case("ATTACK_EFFICIENCY_DESIRED"))).map(|m| m.amount).sum();
+    let mods = formation
+        .and_then(|f| def.formations.get(f))
+        .and_then(|f| world.data.formation_modifiers.get(&f.id.to_ascii_lowercase()))?;
+    let mut found = false;
+    let mut sum = 0.0f32;
+    for m in mods {
+        if m.kind.eq_ignore_ascii_case("MULTIPLY")
+            && m.attribute
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case("ATTACK_EFFICIENCY_DESIRED"))
+        {
+            found = true;
+            sum += m.amount;
+        }
+    }
+    if !found {
+        return None;
+    }
     let value = 1.0 + sum;
-    if value > 0.0 { value } else { 1.0 }
+    Some(if value > 0.0 { value } else { 1.0 })
+}
+
+fn desired_efficiency(world: &World, st: &mut CombatState, id: OrgId) -> f32 {
+    let state = state_in(world, st, id);
+    let active = is_actual_eff_state(state);
+    let o = &mut st.orgs[id as usize];
+    if active {
+        o.actual_eff_state = true;
+        o.eff_actual_locked = true;
+    } else if o.actual_eff_state {
+        o.actual_eff_state = false;
+        o.eff_actual_locked = false;
+    }
+    if o.eff_actual_locked {
+        return 1.0;
+    }
+    match formation_desired_efficiency(world, st, id, state) {
+        Some(v) if v > 0.0 => v,
+        _ => 1.0,
+    }
+}
+
+/// Native `0x502750` + `0x57D805` -> `0x57BFF0` -> `0x57BF50` on saved-game load:
+/// `ModifierState` +0x58 (`ATTACK_EFFICIENCY_ACTUAL`) starts at `1.0f` and +0x5C at `1.0f`.
+/// When the active formation's property adds a non-1.0 `ATTACK_EFFICIENCY_DESIRED`,
+/// `0x5020A0` notifies `0x578000` -> `0x501530`, which returns `+0x58` (`1.0f`).
+pub(crate) fn restore_saved_efficiency(world: &mut World) {
+    let mut st = std::mem::take(&mut world.combat);
+    for o in 0..world.orgs.len() as OrgId {
+        let i = o as usize;
+        if !world.orgs[i].alive || st.orgs[i].destroyed {
+            continue;
+        }
+        let state = state_in(world, &st, o);
+        st.orgs[i].eff_actual_locked = true;
+        st.orgs[i].actual_eff_state = is_actual_eff_state(state);
+        if let Some(desired) = formation_desired_efficiency(world, &st, o, state)
+            && desired != 1.0
+        {
+            st.orgs[i].attack_efficiency_desired = 1.0;
+        }
+    }
+    world.combat = st;
 }
 
 /// Maximum morale (the elements' morale values with the level MORALE add),

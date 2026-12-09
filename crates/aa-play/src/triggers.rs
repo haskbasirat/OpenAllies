@@ -1318,8 +1318,10 @@ pub fn trigger_states(world: &World) -> Vec<(u32, String, bool)> {
 /// A verification aid (the mission census): the actor changes hands, with the capture event
 /// of the manager's queue (54BEA0).
 pub fn aid_capture(world: &mut World, actor: ActorId, kingdom: KingdomId) {
-    if let Some(a) = world.actors.get_mut(actor as usize) {
-        a.kingdom = Some(kingdom);
+    if (actor as usize) < world.actors.len() {
+        crate::combat::remove_actor_technologies(world, actor);
+        world.actors[actor as usize].kingdom = Some(kingdom);
+        crate::combat::add_actor_technologies(world, actor);
     }
     let raw_actor = world.ids.actor(actor).map_or(0, |g| g.raw());
     let raw_kingdom = world.ids.kingdom(kingdom).map_or(0, |g| g.raw());
@@ -1808,14 +1810,18 @@ impl aa_triggers::elements::Services for Host<'_> {
                     o.hq = None;
                 }
                 for m in members {
-                    if let Some(a) = self.world.actors.get_mut(m as usize) {
-                        a.kingdom = Some(k);
+                    if (m as usize) < self.world.actors.len() {
+                        crate::combat::remove_actor_technologies(self.world, m);
+                        self.world.actors[m as usize].kingdom = Some(k);
+                        crate::combat::add_actor_technologies(self.world, m);
                     }
                 }
             }
             Some(Unit::Actor(a)) => {
-                if let Some(x) = self.world.actors.get_mut(a as usize) {
-                    x.kingdom = Some(k);
+                if (a as usize) < self.world.actors.len() {
+                    crate::combat::remove_actor_technologies(self.world, a);
+                    self.world.actors[a as usize].kingdom = Some(k);
+                    crate::combat::add_actor_technologies(self.world, a);
                 }
             }
             None => {}
@@ -1840,6 +1846,7 @@ impl aa_triggers::elements::Services for Host<'_> {
             Some(Unit::Org(g)) => {
                 let members = self.world.orgs.get(g as usize).map(|o| o.members.clone()).unwrap_or_default();
                 for m in members {
+                    crate::combat::remove_actor_technologies(self.world, m);
                     if let Some(a) = self.world.actors.get_mut(m as usize) {
                         a.alive = false;
                         a.removed = true;
@@ -1851,6 +1858,7 @@ impl aa_triggers::elements::Services for Host<'_> {
                 }
             }
             Some(Unit::Actor(a)) => {
+                crate::combat::remove_actor_technologies(self.world, a);
                 if let Some(x) = self.world.actors.get_mut(a as usize) {
                     x.alive = false;
                     x.removed = true;
@@ -2179,20 +2187,14 @@ impl aa_triggers::actions::Effects for Host<'_> {
     fn kingdom_add_property(&mut self, kingdom: Object, property: Object, _kind: u32, _a: u32, _notify: u32) -> Result<()> {
         let (Some(k), (tag::PROPERTY, p)) = (self.kingdom_of(kingdom), split(property)) else { return Ok(()) };
         let id = self.interned(p);
-        let n = self.world.data.resources.len();
-        let b = self.world.books.kingdom_mut(k, n);
-        if !b.technologies.iter().any(|t| t.eq_ignore_ascii_case(&id)) {
-            b.technologies.push(id);
-            crate::combat::kingdom_property_added(self.world, k);
-        }
+        crate::combat::add_kingdom_technology(self.world, k, id, None);
         Ok(())
     }
     /// 4E23D0.
     fn kingdom_remove_property(&mut self, kingdom: Object, property: Object, _a: u32) -> Result<()> {
         let (Some(k), (tag::PROPERTY, p)) = (self.kingdom_of(kingdom), split(property)) else { return Ok(()) };
         let id = self.interned(p);
-        let n = self.world.data.resources.len();
-        self.world.books.kingdom_mut(k, n).technologies.retain(|t| !t.eq_ignore_ascii_case(&id));
+        crate::combat::remove_kingdom_technology(self.world, k, &id, None);
         Ok(())
     }
     /// 4CEF70.

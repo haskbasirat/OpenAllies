@@ -88,9 +88,9 @@ Legend: ✅ working, 🚧 in progress, ⏳ not started.
 | Sound and music | 🚧 | Sounds in battle, menu music and button sounds. Not all building sounds yet |
 | Films: watching | 🚧 | The full film screens: list, viewing any side, speed, end of film, scoring and replay. Most films drift from what really happened partway through: see [Matching the original](#matching-the-original) |
 | Films: recording | ✅ | Battles record films in the original's format, and the original game can open them |
-| Campaign missions | 🚧 | Mission list, saved progress, scripts, scripted cameras, movies, debriefing. Tutorial 1 runs through its first fight. Not all missions have been played through |
+| Campaign missions | 🚧 | Mission list, saved progress, scripts, scripted cameras, movies, debriefing. Tutorial 1 completed all eight objectives and Battle of the Bulge reached scripted victory in automated playthroughs. All 26 campaign maps ran their opening 30 seconds in simulation with the scripted general abilities loaded. Full mission playthroughs are still being verified |
 | World War II | 🚧 | The strategic map, buying armies, fighting battles and returning to the map, saves, politics. The original's own saved campaigns load too. Some tooltips are not built |
-| Multiplayer | 🚧 | LAN with a game list, Join Direct by address or host name, and online play through Epic Online Services (optional `eos` feature). Tested between two copies on one PC: both players' orders cross, the worlds stay identical, and the films replay. Not yet tried between two PCs. A joiner without the map gets it in the original's way, but only if it joined before the map was chosen, and a battle on a received custom map does not load yet. No host migration. The original can join our staging screen but cannot launch with us |
+| Multiplayer | 🚧 | LAN with a game list, Join Direct by address or host name, and online play through Epic Online Services (optional `eos` feature). Tested between two copies on one PC: both players' orders cross, the worlds stay identical, and the films replay. Not yet tried between two PCs. A client can receive a missing map whether it joins before or after the host selects it. The client verifies the checksum before publishing a download and preserves any existing file with the same name. Both lobbies report a failed transfer. A local transfer test launched the received scenario from a nested folder in the client profile. No host migration. The original can join our staging screen but cannot launch with us |
 | Saved games | 🚧 | Saved worlds load well enough to start films of saved games. The save writer re-encodes every one of the original's saves exactly, but does not yet write a live battle, so Save and Load are still grey |
 | Editor | 🚧 | Only the start: a port plan ([`research/phase8-editor/README.txt`](research/phase8-editor/README.txt)) and the map file writer, which rebuilds every shipped map byte for byte. No editor screens yet |
 | Windows ARM64, macOS, Linux | ⏳ | Planned for the finished game; today Windows x64 only |
@@ -99,22 +99,23 @@ Each system lists the behaviours still to be compared with the original game; da
 
 ## Matching the original
 
-The original game records every battle as a film: only the players' orders, plus a checkpoint of its random number stream every 17 game ticks. A film plays back correctly only if the game produces exactly the same results from those orders. So replaying the original's films is the hardest test there is: a checkpoint matches only if every earlier random draw happened in the same order.
+An original film records orders and periodic synchronization checkpoints. OpenAllies replays the orders and compares its computed checkpoint values with the recording. A difference identifies the first checkpoint where the simulation has drifted. Separate traces compare details such as unit positions, health and supply.
 
-Where this stands on 10 November 2026:
+The 19 November 2026 sweep covered 62 recordings (updated 9 December 2026 for Development 26), including eight that start from saved battles. The accuracy check stops at the first differing checkpoint or runs through the last recorded tick. [See the result for each film.](docs/film-playback.md)
 
 | Test | Result |
 |---|---|
-| A 2-against-2 Berlin film, matching checkpoints in order | **266 of 266**: the whole film replays exactly, up from 32 at the start of November and 140 in Development 24. This film has almost no fighting |
+| A 2-against-2 Berlin film, matching checkpoints in order | **266 of 266**: all recorded checkpoints match, up from 32 at the start of November and 140 in Development 24. This film has almost no fighting |
 | Real recorded films that open | **52 of 62**. The other 10 refuse with the original's own messages (9 made by another version of the game, 1 never finished) |
-| Real films with no mismatch | **At least 6**: a short Market Garden game played by a person, and 5 random-map films, 4 to their natural end and 1 over its first 4,000 ticks. 3 of them are on modded data. Other short random-map films still drift early |
-| A longer Berlin game played by a person | **94 of 271**, exact for its first 3,380 ticks, about 3.5 minutes |
+| Original recordings matching every checkpoint to the end | **9 of 62**, including `(1v1)MountianPass` (732 of 732 over 12,445 ticks) and a Southern Europe random-map recording (16 of 16, all 274 sampled ticks across all eight simulation lanes). Another recording ended after four ticks with no checkpoint to compare. Of the 52 that opened, 42 diverged at a recorded checkpoint |
+| A longer Berlin game played by a person | **271 of 271** over the full 13,859-tick recording |
+| Saved-battle replay | One saved-battle recording matches all **91 of 91** sampled ticks across all eight simulation lanes (combat, economy, existence, fog, movement, production, random stream and supply), and a late-game saved battle matches with zero differences in supply and production |
 | Films recorded by OpenAllies, replayed in OpenAllies | **Every checkpoint**: 204 of 204 and 240 of 240 in the runs checked, with real fighting |
 | Random map generator | **12 of 12** maps compared equal the original's world: every object, both height layers, tiles and the final random state |
 | Films we record, opened in the original | The original opens them. A Berlin game between computers, recorded by OpenAllies, plays in the original with every checkpoint in sync: 117 of 117 in the latest run |
 | Fighting, 4 films with real battles: units reaching zero health, ours against the original | 8 / 27, 82 / 107, 94 / 119, 129 / 133. These numbers move a lot with small fixes, because the games have already drifted apart before the fighting starts. The first film is far off |
 
-Next: the remaining movement differences, which decide most of the Berlin film, then the computer's orders and exact fights. Details and the ordered list of causes are in [`research/byte-exact/PARITY-CENSUS.md`](research/byte-exact/PARITY-CENSUS.md) and [`research/byte-exact/FILM-PLAYBACK.md`](research/byte-exact/FILM-PLAYBACK.md).
+The four combat recordings now stay exact through tick 3,519 on Farmhouses (206 of 1,818 checkpoints, up from tick 1,870), 3,995 on Comrades (234 of 951, up from 2,584), 4,811 on Kursk (282 of 1,318, up from 2,159) and 4,675 in a separate Berlin battle (274 of 1,187, up from 2,805), while Market Garden reaches tick 6,494 (381 of 418) and Southern Europe reaches tick 4,182 (245 of 630). Earlier investigations cover [movement and state differences](research/byte-exact/PARITY-CENSUS.md) and [film playback](research/byte-exact/FILM-PLAYBACK.md).
 
 ## Architecture
 

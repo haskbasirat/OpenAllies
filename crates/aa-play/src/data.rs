@@ -238,6 +238,9 @@ pub struct Def {
     pub components: u32,
     /// PropertiesComponent property IDS in authored (inherited) order.
     pub properties: Vec<String>,
+    /// StructureComponent TechnologyProperty IDS (`ActorData+0x43C`, head-first native order).
+    #[serde(default)]
+    pub technology_properties: Vec<String>,
     /// OR of the properties' enabled_target_flags (bits of `GameData::target_types`).
     pub target_flags: u32,
     /// Damage multiplier per `GameData::damage_types` entry from the
@@ -403,9 +406,13 @@ pub struct Def {
     #[serde(default)]
     pub requirements: Requirements,
     /// MoverComponent trailer_actor: the actor GActor InitCreate (4D70F2)
-    /// creates hitched to it (aa-play keeps no trailer actor).
+    /// creates hitched to it.
     #[serde(default)]
     pub trailer: Option<DefId>,
+    /// MoverComponent/TrailerHitch/node_offset (ActorData +0x270): hitch point
+    /// in model space (x right, y forward, z up).
+    #[serde(default)]
+    pub trailer_hitch: [f32; 3],
     /// DynamicDoodadData components (Disturbable, Breakable) present.
     #[serde(default)]
     pub doodad_components: u8,
@@ -1083,7 +1090,7 @@ pub(crate) mod loader {
     };
 
     pub(crate) const PC: Precision = Precision::Double53;
-    const CACHE_VERSION: &str = "aa-play-gamedata-v39";
+    const CACHE_VERSION: &str = "aa-play-gamedata-v41";
 
     fn f(bits: u32) -> f32 {
         f32::from_bits(bits)
@@ -2038,6 +2045,9 @@ pub(crate) mod loader {
         }
         if let Ok(Some(mover)) = node.child("MoverComponent") {
             p.trailer = st(&mover, "trailer_actor").filter(|s| !s.eq_ignore_ascii_case("null"));
+            if let Ok(Some(hitch)) = mover.child("TrailerHitch") {
+                def.trailer_hitch = pt3(&hitch, "node_offset").unwrap_or([0.0; 3]);
+            }
         }
         if let Ok(Some(md)) = node.child("MobileDeploymentComponent") {
             def.packed_position_offset = pt(&md, "packed_position_offset").unwrap_or([0.0, 0.0]);
@@ -2176,6 +2186,11 @@ pub(crate) mod loader {
             });
         }
         def.structure = node.child("StructureComponent").ok().flatten().is_some();
+        if def.structure
+            && let Ok(props) = catalog.native_statistics_technology_properties(id, PC)
+        {
+            def.technology_properties = props;
+        }
         if let Ok(Some(c)) = catalog.native_construction_flags(id, PC) {
             def.can_sell = c.can_sell;
             def.can_raze = c.can_raze;

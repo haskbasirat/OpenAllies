@@ -105,6 +105,8 @@ fn saved_map_ids_are_kept_and_the_cursor_starts_at_idmgr() {
         breakable: None,
         load_fails: false,
         saved_city: false,
+        saved_city_blocks: Vec::new(),
+        saved_block_of: 0,
         organization: None,
         member_of: None,
         components: Vec::new(),

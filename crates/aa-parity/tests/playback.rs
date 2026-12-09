@@ -5,7 +5,8 @@
 //! AA_GAME_ROOT=<game root> cargo test -p aa-parity --release --test playback -- --ignored --nocapture
 //! ```
 //! `AA_FILM_SWEEP_ONLY=<sha prefix>,...` limits the sweep. `AA_FILM_SWEEP_OUT=<file>`
-//! writes its aggregates (no paths, no player names) as Markdown.
+//! writes its aggregates as Markdown. Set AA_FILM_SWEEP_UNTIL_MISMATCH=1 to stop
+//! an individual film as soon as its first checkpoint differs.
 #![cfg(feature = "play")]
 use aa_parity::Decree;
 use aa_parity::film::Film;
@@ -104,12 +105,12 @@ fn stats_mismatched(events: &[FilmEvent]) -> bool {
     events.iter().any(|e| matches!(e, FilmEvent::FirstMismatch { .. }))
 }
 
-/// Opens Berlin in Strict with its first checkpoint's hash altered, which the
+/// Opens Berlin with its first checkpoint's hash altered, which the
 /// world matches untouched. Returns the checkpoint's record.
-fn berlin_with_altered_hash() -> (aa_play::World, FilmPlayer, u32, i32) {
+fn berlin_with_altered_hash(sync: SyncMode) -> (aa_play::World, FilmPlayer, u32, i32) {
     let root = game_root();
     let (world, mut player) =
-        open_film(&berlin(), &FilmData::for_film(&root, &berlin()), SyncMode::Strict).unwrap();
+        open_film(&berlin(), &FilmData::for_film(&root, &berlin()), sync).unwrap();
     let c = player.film().checkpoints[0];
     let tick = player.film_mut().ticks.get_mut(c.tick as usize).unwrap();
     let decree = tick
@@ -129,7 +130,9 @@ fn berlin_with_altered_hash() -> (aa_play::World, FilmPlayer, u32, i32) {
 #[test]
 #[ignore = "reads the QA Berlin film and the original data; set AA_GAME_ROOT"]
 fn an_altered_hash_is_the_native_stop() {
-    let (mut world, mut player, record, index) = berlin_with_altered_hash();
+    let (mut world, mut player, record, index) = berlin_with_altered_hash(SyncMode::Strict);
+    let initial_tick = world.clock.tick;
+    let original_hash = player.film().checkpoints[0].hash;
     let mut seen = Vec::new();
     for tick in 0..=record {
         assert!(player.film_running(), "running until the record");
@@ -147,6 +150,12 @@ fn an_altered_hash_is_the_native_stop() {
     assert!(seen.contains(&FilmEvent::EndOfFilm { out_of_sync: true }), "{seen:?}");
     assert!(!player.film_running(), "Admin+0x26C = 0");
     assert_eq!(player.stats().first_mismatch, Some((record, index as u32)));
+    let mismatch = player.stats().first_mismatch_details.unwrap();
+    assert_eq!(mismatch.record, record);
+    assert_eq!(mismatch.world_tick, initial_tick + record);
+    assert_eq!(mismatch.index, index);
+    assert_eq!(mismatch.expected_hash, original_hash ^ 0x55);
+    assert_eq!(mismatch.local_hash, Some(original_hash));
     assert_eq!(player.next_record(), record + 1, "the record itself still ran");
     let (ticks, s) = (world.clock.tick, world.trace.checkpoint());
     for _ in 0..64 {
@@ -185,45 +194,21 @@ fn an_unknown_ordering_player_is_the_same_stop() {
     assert!(!player.film_running());
 }
 
-/// Strict: the first differing checkpoint is the native stop (0x752F60, 0x751EB0):
-/// END_OF_FILM with out-of-sync set, the record's decrees still run, and the world
-/// keeps stepping. Berlin's own first difference is a real one, so the film needs no
-/// altering until it passes; the altered case is `altered_hash_stops`.
+/// A complete matching film in strict mode reaches its natural end.
 #[test]
 #[ignore = "reads the QA Berlin film and the original data; set AA_GAME_ROOT"]
-fn strict_stops_at_the_first_difference_and_the_world_runs_on() {
+fn strict_plays_the_matching_berlin_film_to_its_end() {
     let root = game_root();
     let (mut world, mut player) =
         open_film(&berlin(), &FilmData::for_film(&root, &berlin()), SyncMode::Strict).unwrap();
-    let mut end = None;
-    let mut first = None;
-    for tick in 0..player.film_ticks() + 1 {
-        for e in player.step(&mut world) {
-            match e {
-                FilmEvent::EndOfFilm { out_of_sync } => end = Some((tick, out_of_sync)),
-                FilmEvent::FirstMismatch { index } => first = Some((tick, index)),
-                _ => {}
-            }
-        }
-        if end.is_some() {
-            break;
+    for _ in 0..player.film_ticks() {
+        for event in player.step(&mut world) {
+            assert!(!matches!(event, FilmEvent::FirstMismatch { .. } | FilmEvent::EndOfFilm { .. }));
         }
     }
-    let (tick, out_of_sync) = end.expect("the film ends");
-    assert!(out_of_sync, "a difference, or the film matches whole and this test needs its altered case");
+    assert_eq!(player.stats().checkpoints_matched, 266);
+    assert_eq!(player.step(&mut world), vec![FilmEvent::EndOfFilm { out_of_sync: false }]);
     assert!(!player.film_running());
-    let (at, index) = first.expect("the mismatch was reported");
-    assert_eq!(at, tick, "reported where it stops");
-    assert_eq!(player.stats().first_mismatch.map(|m| m.1), Some(index));
-    let checked = player.stats().checkpoints_checked;
-    let before = world.clock.tick;
-    let s_before = world.trace.checkpoint();
-    for _ in 0..64 {
-        assert!(player.step(&mut world).is_empty());
-    }
-    assert_eq!(world.clock.tick, before + 64, "the world runs on");
-    assert!(world.trace.checkpoint().0 > s_before.0, "S goes on growing behind the box");
-    assert_eq!(player.stats().checkpoints_checked, checked, "no film, no more checks");
 }
 
 /// Report: the same mismatch is told once and the film plays to its natural end,
@@ -231,9 +216,7 @@ fn strict_stops_at_the_first_difference_and_the_world_runs_on() {
 #[test]
 #[ignore = "reads the QA Berlin film and the original data; set AA_GAME_ROOT"]
 fn report_plays_to_the_end_and_tells_the_mismatch_once() {
-    let root = game_root();
-    let (mut world, mut player) =
-        open_film(&berlin(), &FilmData::for_film(&root, &berlin()), SyncMode::Report).unwrap();
+    let (mut world, mut player, _, _) = berlin_with_altered_hash(SyncMode::Report);
     let mut mismatches = 0;
     let mut ends = Vec::new();
     for _ in 0..player.film_ticks() + 8 {
@@ -245,8 +228,8 @@ fn report_plays_to_the_end_and_tells_the_mismatch_once() {
             }
         }
     }
-    assert!(mismatches <= 1);
-    assert_eq!(ends, vec![mismatches == 1], "one end, out of sync if anything differed");
+    assert_eq!(mismatches, 1);
+    assert_eq!(ends, vec![true], "the altered film ends out of sync");
     assert_eq!(player.next_record(), player.film_ticks());
 }
 
@@ -285,7 +268,7 @@ struct SweepRow {
     world_ticks: u64,
     checked: u64,
     matched: u64,
-    first_mismatch: Option<(u32, u32)>,
+    first_mismatch_details: Option<aa_parity::playback::CheckpointMismatch>,
     commands: u64,
     unresolved: u64,
     no_equivalent: u64,
@@ -326,8 +309,12 @@ fn sweep_every_film_of_the_corpus() {
     }
     let only = std::env::var("AA_FILM_SWEEP_ONLY").ok();
     let only: Option<Vec<String>> = only.map(|o| o.split(',').map(str::to_owned).collect());
+    // For a fidelity census, a single mismatch rules out an exact replay.
+    let until_mismatch = std::env::var_os("AA_FILM_SWEEP_UNTIL_MISMATCH").is_some();
     let mut rows = Vec::new();
-    for (index, film) in corpus["films"].as_array().unwrap().iter().enumerate() {
+    let mut films: Vec<_> = corpus["films"].as_array().unwrap().iter().enumerate().collect();
+    films.sort_by_key(|(_, film)| film["data_set"].as_str());
+    for (index, film) in films {
         let sha = film["sha256"].as_str().unwrap();
         if only.as_ref().is_some_and(|o| !o.iter().any(|p| sha.starts_with(p.as_str()))) {
             continue;
@@ -364,7 +351,8 @@ fn sweep_every_film_of_the_corpus() {
                                 ended = true;
                             }
                         }
-                        if cap.is_some_and(|c| player.stats().ticks >= c) {
+                        if (until_mismatch && player.stats().first_mismatch.is_some())
+                            || cap.is_some_and(|c| player.stats().ticks >= c) {
                             break;
                         }
                     }
@@ -378,10 +366,11 @@ fn sweep_every_film_of_the_corpus() {
                 }));
                 row.seconds = start.elapsed().as_secs_f64();
                 let s = player.stats();
-                row.ticks = s.ticks;
+                // The extra ticks exercised after the end are outside the recording.
+                row.ticks = s.ticks.min(total);
                 row.checked = s.checkpoints_checked;
                 row.matched = s.checkpoints_matched;
-                row.first_mismatch = s.first_mismatch;
+                row.first_mismatch_details = s.first_mismatch_details;
                 row.commands = s.commands;
                 row.unresolved = s.unresolved.values().sum();
                 row.no_equivalent = s.no_equivalent.values().sum();
@@ -395,7 +384,9 @@ fn sweep_every_film_of_the_corpus() {
                 row.alive = world.actors.iter().filter(|a| a.alive && !a.removed).count();
                 row.result = match (&played, ended, cap) {
                     (Err(_), ..) => "panicked in play".to_owned(),
+                    (Ok(()), true, _) if s.checkpoints_checked == 0 => "ended without a recorded checkpoint".to_owned(),
                     (Ok(()), true, _) => "played to its natural end".to_owned(),
+                    (Ok(()), false, _) if until_mismatch && s.first_mismatch.is_some() => "first checkpoint mismatch".to_owned(),
                     (Ok(()), false, Some(_)) => "stopped at the sweep's cap".to_owned(),
                     (Ok(()), false, None) => "did not end".to_owned(),
                 };
@@ -414,6 +405,7 @@ fn sweep_every_film_of_the_corpus() {
         }
         rows.push(row);
     }
+    rows.sort_by(|a, b| a.label.cmp(&b.label));
     print_sweep(&rows);
     let panics: Vec<_> = rows.iter().filter(|r| r.panicked.is_some()).map(|r| (&r.label, r.ticks, &r.panicked)).collect();
     assert!(panics.is_empty(), "panics: {panics:#?}");
@@ -465,10 +457,10 @@ fn print_sweep(rows: &[SweepRow]) {
     let mut out = String::new();
     out.push_str("| result | films |\n|---|---:|\n");
     for (result, n) in &by_result {
-        out.push_str(&format!("| {} | {n} |\n", if result.is_empty() { "panicked at open" } else { result.as_str() }));
+        out.push_str(&format!("| {} | {n} |\n", if result.is_empty() { "panicked at open".into() } else { result.replace('|', "\\|") }));
     }
     out.push_str(&format!(
-        "\n{} world ticks stepped in {seconds:.0} s of simulation: {:.0} ticks per second over the corpus. {} checkpoints checked, {} matched. {} commands reached the world, {} orders unresolved, {} without an aa-play command, {} commands refused.\n",
+        "\n{} recorded ticks played in {seconds:.0} s of simulation (timing includes post-film checks): {:.0} ticks per second over the corpus. {} checkpoints checked, {} matched. {} commands reached the world, {} orders unresolved, {} without an aa-play command, {} commands refused.\n",
         ticks,
         ticks as f64 / seconds.max(0.001),
         rows.iter().map(|r| r.checked).sum::<u64>(),
@@ -478,18 +470,30 @@ fn print_sweep(rows: &[SweepRow]) {
         rows.iter().map(|r| r.no_equivalent).sum::<u64>(),
         rows.iter().map(|r| r.refused).sum::<u64>(),
     ));
-    out.push_str("\n| film | result | ticks | ticks/s | checkpoints | matched | first mismatch tick | commands | unresolved | refused | load s |\n|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+    out.push_str("\n| film | result | ticks | ticks/s | checkpoints | matched | first checkpoint mismatch | commands | unresolved | refused | load s |\n|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
     for r in rows {
         let result = if r.why.is_empty() { r.result.clone() } else { format!("{} ({})", r.result, r.why) };
         out.push_str(&format!(
             "| {} | {} | {} | {:.0} | {} | {} | {} | {} | {} | {} | {:.1} |\n",
             r.label,
-            result,
+            result.replace('|', "\\|"),
             r.ticks,
             r.ticks as f64 / r.seconds.max(0.001),
             r.checked,
             r.matched,
-            r.first_mismatch.map_or("-".to_owned(), |m| m.0.to_string()),
+            r.first_mismatch_details.map_or_else(
+                || "-".to_owned(),
+                |mismatch| {
+                    let local = mismatch.local_hash.map_or_else(
+                        || "unavailable".to_owned(),
+                        |hash| format!("{hash:08x}"),
+                    );
+                    format!(
+                        "record {}, world tick {}, index {}, expected {:08x}, local {local}",
+                        mismatch.record, mismatch.world_tick, mismatch.index, mismatch.expected_hash
+                    )
+                },
+            ),
             r.commands,
             r.unresolved,
             r.refused,
@@ -800,24 +804,31 @@ fn equal_rows_name_their_files_and_a_locked_film_is_skipped() {
 
 /// Two real human films on placed maps stay on the original's stream: F38 (the cows of
 /// (2v2)Market_Garden at the load) to its end, F18 ((2v2)Berlin with one player, whose
-/// closed sides still draw their picks) over the 3000 ticks of its native trace.
+/// closed sides still draw their picks) to its end as well.
 #[test]
 #[ignore = "reads the corpus's films and the original data; set AA_GAME_ROOT"]
 fn human_films_stay_on_the_stream() {
     let root = game_root();
     let dir = corpus_dir();
     let corpus: Value = serde_json::from_slice(&std::fs::read(dir.join("corpus.json")).unwrap()).unwrap();
-    for (prefix, ticks, at_least) in [("aaabe8e6ec", u64::MAX, 15), ("404dbb1f76", 3000, 87)] {
+    for (prefix, checkpoints) in [("aaabe8e6ec", 15), ("404dbb1f76", 271)] {
         let film = corpus["films"].as_array().unwrap().iter().find(|f| f["sha256"].as_str().unwrap().starts_with(prefix)).unwrap();
         let path = dir.join("films").join(format!("{}.RFM", film["sha256"].as_str().unwrap()));
         let data = FilmData::new(&root);
         let (mut world, mut player) = open_film(&path, &data, SyncMode::Report).unwrap();
         let total = player.film_ticks() as u64;
-        for _ in 0..ticks.min(total + 1) {
+        for _ in 0..=total {
             player.step(&mut world);
         }
         let stats = player.stats();
-        assert!(stats.checkpoints_matched >= at_least, "{prefix}: {} of {}, first {:?}", stats.checkpoints_matched, stats.checkpoints_checked, stats.first_mismatch);
+        assert_eq!(stats.checkpoints_checked, checkpoints, "{prefix}");
+        assert_eq!(
+            stats.checkpoints_matched,
+            checkpoints,
+            "{prefix}: first mismatch {:?}",
+            stats.first_mismatch_details,
+        );
+        assert!(!player.film_running(), "{prefix}");
         assert_eq!(stats.first_mismatch, None, "{prefix}");
     }
 }

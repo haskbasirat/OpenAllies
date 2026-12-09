@@ -25,9 +25,9 @@ mod rampage;
 
 const PC: aa_numeric::Precision = PC53;
 const SLEEP: u32 = cai_thinks::SLEEP_OFFSET;
-const MOVE: u32 = cai_thinks::MOVE_OFFSET;
+pub(super) const MOVE: u32 = cai_thinks::MOVE_OFFSET;
 /// Regiment Mind +0x280, `KKC_CAIStateUnpack`.
-const UNPACK: u32 = 0x280;
+pub(super) const UNPACK: u32 = 0x280;
 /// binary32 1e-4, 0.6, 1.0.
 const IMMEDIATE_BITS: u32 = 0x38d1_b717;
 const POINT_SIX_BITS: u32 = 0x3f19_999a;
@@ -122,9 +122,19 @@ pub(super) fn restore(ms: &mut MovementState, world: &mut World, o: OrgId, saved
         world.books.minds.set_word(key(o), offset, thing);
     }
     super::saved_command_targets(world, key(o));
+    let leader = placed.organization.as_ref().map(|p| p.leader).filter(|&s| s >= 0).and_then(|slot| {
+        world.orgs[o as usize]
+            .members
+            .iter()
+            .copied()
+            .find(|&m| world.actors[m as usize].alive && world.actors[m as usize].slot == Some(slot as u16))
+    });
     let om = &mut ms.orgs[o as usize];
     om.facing = Vec2::new(placed.facing[0], placed.facing[1]);
     if let Some(p) = placed.organization.as_ref() {
+        if leader.is_some() {
+            om.leader = leader;
+        }
         if let Some(position) = p.position_bits {
             om.goal = Some(vec2(position));
         }
@@ -153,7 +163,14 @@ pub(super) fn restore(ms: &mut MovementState, world: &mut World, o: OrgId, saved
             speed_bits: word(0x2c),
             tries: word(0x30) as i32,
             path,
-            formation_word: word(0x50),
+            formation_word: match saved {
+                aa_mind::saved_load::Saved::Regiment(r) => match r.desired_formation_index {
+                    Some(i) if i >= 0 => i as u32 + 2,
+                    Some(_) => 1,
+                    None => 0,
+                },
+                _ => word(0x50),
+            },
             start_time_bits: word(0x54),
         };
         let order = &mut ms.orgs[o as usize].order;
@@ -488,6 +505,9 @@ impl aa_mind::World for Regiment<'_> {
             return Ok(());
         }
         self.resetting = true;
+        // 0x51E3BE -> 0x52BF30 -> 0x52BFF5 -> 0x4DE7A0: clear current command and
+        // wake any command group whose members are all now idle.
+        crate::orders::group::finish_group_commands(self.world, Unit::Org(self.o));
         // 0x51E405: +0x310 `rampages` takes the Rampage and no wake of its own.
         let rampages = self.world.data.def(self.world.orgs[self.o as usize].def).rampages;
         let state = self.state(if rampages { rampage::RAMPAGE } else { SLEEP })?;
@@ -501,8 +521,19 @@ impl aa_mind::World for Regiment<'_> {
     }
     /// Mind +0x1A4: the view's state, and what the rest of the game reads of it.
     fn state_changed(&mut self, _: MindId, a: &mut Arena) -> aa_mind::Result<()> {
+        fight::push_guard_actor_state(self, a);
         fight::reflect_order(self, a);
         fight::formation_follow(self, a);
+        let pending_engage = a
+            .mind(MindId(key(self.o)))
+            .ok()
+            .and_then(|m| m.stack.front().copied().flatten())
+            .and_then(|st| self.world.books.minds.owner(st))
+            .is_some_and(|x| x.1 == fight::ENGAGE)
+            && self.world.combat.org(self.o).is_some_and(|s| s.engage.is_empty());
+        if !pending_engage {
+            update_org_targeted_in(self.ms, self.world, self.o);
+        }
         Ok(())
     }
 }
@@ -536,10 +567,18 @@ impl cm::CompanyWorld for Regiment<'_> {
         *state = company(self.order(), status);
         r
     }
-    /// `0x51D840`: `crate::movement`'s group offset (census X2).
-    fn group_offset(&mut self, _: &mut cm::CompanyMoveState) -> aa_navigation::Result<Option<[u32; 2]>> {
-        let offset = self.order().group_offset;
-        Ok((offset != Vec2::ZERO).then(|| bits(offset)))
+    /// `0x51D840`: live group offset at `point` (`0x4DDEE0` then `0x4DE6C0`).
+    fn group_offset_at(&mut self, _: &mut cm::CompanyMoveState, point: [u32; 2]) -> aa_navigation::Result<Option<[u32; 2]>> {
+        if !crate::orders::group::in_formation(self.world, Unit::Org(self.o)) {
+            self.order().group_offset = Vec2::ZERO;
+            return Ok(None);
+        }
+        let offset = crate::orders::group::member_offset(self.world, Unit::Org(self.o), vec2(point));
+        self.order().group_offset = offset;
+        Ok(Some(bits(offset)))
+    }
+    fn group_offset(&mut self, state: &mut cm::CompanyMoveState) -> aa_navigation::Result<Option<[u32; 2]>> {
+        self.group_offset_at(state, state.destination_bits)
     }
     fn actor_position(&mut self, id: u32) -> aa_navigation::Result<Option<[u32; 2]>> {
         Ok(id.checked_sub(1).and_then(|t| self.world.actor(t)).filter(|x| !x.removed).map(|x| bits(x.pos.truncate())))
@@ -589,6 +628,8 @@ impl cm::CompanyThinkWorld for Regiment<'_> {
     }
     /// Mind +0xB8 `0x51E6C0`: the view's state.
     fn mind_virtual_b8(&mut self) -> aa_navigation::Result<()> {
+        fight::push_guard_actor_state_world(self.world, self.o);
+        update_org_targeted_in(self.ms, self.world, self.o);
         Ok(())
     }
     fn target(&mut self, id: u32) -> aa_navigation::Result<Option<cm::Target>> {
@@ -1060,7 +1101,10 @@ impl cai_thinks::RegimentWorld for Regiment<'_> {
     fn mind_virtual_140(&mut self, _: MindId, gtid: u32, a: &mut Arena) -> aa_mind::Result<()> {
         fight::target_gone(self, gtid, a)
     }
-    fn mind_virtual_b8(&mut self, _: MindId, _: &mut Arena) -> aa_mind::Result<()> {
+    fn mind_virtual_b8(&mut self, _: MindId, a: &mut Arena) -> aa_mind::Result<()> {
+        fight::push_guard_actor_state(self, a);
+        fight::formation_follow(self, a);
+        update_org_targeted_in(self.ms, self.world, self.o);
         Ok(())
     }
 }

@@ -1407,9 +1407,12 @@ fn apply_effect(world: &mut World, kingdom: KingdomId, gi: usize, index: usize, 
 /// `562BA0` plain heal: below the maximum and a positive amount, health +
 /// amount (stored binary32), at most the maximum.
 fn body_heal(world: &mut World, t: ActorId, amount: f32, max: f32) {
-    let a = &mut world.actors[t as usize];
-    if a.alive && a.health < max && amount > 0.0 {
-        a.health = (a.health + amount).min(max);
+    let before = world.actors[t as usize].health;
+    let alive = world.actors[t as usize].alive;
+    if alive && before < max && amount > 0.0 {
+        let after = (before + amount).min(max);
+        world.actors[t as usize].health = after;
+        crate::combat::update_disabled_state(world, t, before, after, max);
     }
 }
 
@@ -2044,11 +2047,13 @@ fn periodic_effects(world: &mut World, a: ActorId, scale: f32) {
     if own_damage.is_empty() && own_heals.is_empty() && ench_damage.is_empty() && ench_heals.is_empty() {
         return;
     }
+    // 5818D0: the heals wait while the thing is under siege (+100 bit 20).
+    // Evaluate before taking `world.combat` out so non-org actors see live `last_hit`/`bombarding`.
+    let besieged = crate::supply::under_siege(world, a);
     let mut st = std::mem::take(&mut world.combat);
     st.prepare(world);
     let max = st.actor(a).map(|c| c.max_health).filter(|&m| m > 0.0).unwrap_or(world.data.def(def).health);
-    // 5818D0: the heals wait while the thing is under siege (+100 bit 20).
-    if !crate::supply::under_siege(world, a) {
+    if !besieged {
         for h in own_heals.iter().chain(&ench_heals) {
             body_heal(world, a, h * scale, max);
         }

@@ -28,7 +28,7 @@ use std::collections::BTreeMap;
 #[derive(Debug, Default)]
 pub struct PlayerOrders {
     /// Chosen formation per organization (index into `Def::formations`).
-    formations: BTreeMap<OrgId, usize>,
+    formations: BTreeMap<OrgId, Option<usize>>,
     /// Rally point per recruiting building.
     rally: BTreeMap<ActorId, Vec2>,
     /// Organization +0x74 once the Mind state has asked for it (`0x57BFF0`): `None` is
@@ -40,7 +40,19 @@ pub struct PlayerOrders {
 /// the formation buttons, else the layout default.
 pub fn desired_formation(world: &World, org: OrgId) -> Option<usize> {
     let def = world.data.def(world.orgs.get(org as usize)?.def);
-    world.player_orders.formations.get(&org).copied().filter(|&i| i < def.formations.len()).or(def.default_formation)
+    world.player_orders.formations.get(&org).copied().unwrap_or(def.default_formation)
+}
+
+/// The organization loader (0x57D130, 0x4C2D90) reads the desired formation
+/// as a layout-local index. A negative index explicitly selects no formation.
+pub(crate) fn restore_formation(world: &mut World, org: OrgId, saved_index: i32) -> anyhow::Result<()> {
+    let def = world.data.def(world.orgs[org as usize].def);
+    let chosen = usize::try_from(saved_index).ok();
+    if let Some(index) = chosen {
+        anyhow::ensure!(index < def.formations.len(), "{}: saved formation {index} outside its layout", def.id);
+    }
+    world.player_orders.formations.insert(org, chosen);
+    Ok(())
 }
 
 /// The organization's current formation, +0x74 (index into `Def::formations`, `None` for
@@ -132,12 +144,20 @@ pub fn command(world: &mut World, command: &Command) -> Result<(), String> {
                 // (0x57BEF0), and the members' Mover maximum refreshed. No order
                 // is issued: the members' idle state walks them to the new slots.
                 let chosen = *formation;
-                crate::movement::set_formation(world, o, |world| {
-                    world.player_orders.formations.insert(o, chosen);
-                    // 0x57BFF0: DESIRED takes it at once, the others keep their own.
-                    let required = crate::movement::required_formation(world, o);
-                    world.player_orders.current_formation.insert(o, required);
-                });
+                let before = self::formation(world, o);
+                world.player_orders.formations.insert(o, Some(chosen));
+                // 0x57BFF0 -> 0x57BF5B: DESIRED takes it at once; states that hold their
+                // own formation (e.g. Retreat) early-return when current == required,
+                // skipping 0x57BEF0 slot reassignment and speed sync.
+                let required = crate::movement::required_formation(world, o);
+                if required != before {
+                    world.player_orders.current_formation.insert(o, before);
+                    crate::movement::set_formation(world, o, |world| {
+                        world.player_orders.current_formation.insert(o, required);
+                    });
+                } else {
+                    world.player_orders.current_formation.entry(o).or_insert(before);
+                }
                 any = true;
             }
             if any { Ok(()) } else { Err("no organization takes this formation".into()) }
@@ -179,6 +199,7 @@ pub fn command(world: &mut World, command: &Command) -> Result<(), String> {
                 return Err("nothing of this kingdom to disband".into());
             }
             for id in gone {
+                crate::combat::remove_actor_technologies(world, id);
                 let x = &mut world.actors[id as usize];
                 x.alive = false;
                 x.removed = true;
@@ -216,6 +237,7 @@ fn sell(world: &mut World, kingdom: KingdomId, building: ActorId) -> Result<(), 
         }
     }
     for id in gone {
+        crate::combat::remove_actor_technologies(world, id);
         let x = &mut world.actors[id as usize];
         x.alive = false;
         x.removed = true;

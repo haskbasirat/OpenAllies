@@ -167,6 +167,7 @@ fn destroy(world: &mut World, a: ActorId) {
 }
 
 fn remove(world: &mut World, a: ActorId) {
+    crate::combat::remove_actor_technologies(world, a);
     if let Some(g) = group(world, a) {
         set_group(world, a, None);
         let _ = g;

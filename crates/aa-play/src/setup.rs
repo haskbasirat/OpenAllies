@@ -215,20 +215,20 @@ impl World {
                         continue;
                     }
                     match data.find(&thing).filter(|&d| data.def(d).actor_data) {
-                        Some(def) => keep_placed(&mut world, def, Some(k), pos, p.yaw, index),
+                        Some(def) => keep_placed(&mut world, def, Some(k), pos, p.yaw, index)?,
                         None => world.books.scenery.push(index),
                     }
                 }
                 // A record that saved a Mind is an actor whatever its definition: the
                 // cows of (2v2)Market_Garden, whose Characters tick from the first second.
                 Some(s) => match data.find(&thing).filter(|&d| neutral_actor(&data, d) || (p.mind.is_some() && data.def(d).actor_data)) {
-                    Some(def) => keep_placed(&mut world, def, slot_kingdom[s], pos, p.yaw, index),
+                    Some(def) => keep_placed(&mut world, def, slot_kingdom[s], pos, p.yaw, index)?,
                     None if placeholder => {}
                     None => world.books.scenery.push(index),
                 },
                 None if placeholder => {}
                 None => match data.find(&thing).filter(|&d| p.mind.is_some() && data.def(d).actor_data) {
-                    Some(def) => keep_placed(&mut world, def, None, pos, p.yaw, index),
+                    Some(def) => keep_placed(&mut world, def, None, pos, p.yaw, index)?,
                     None => world.books.scenery.push(index),
                 },
             }
@@ -277,6 +277,30 @@ impl World {
             }
         }
         crate::movement::restore_saved_minds(&mut world, &kept);
+        // Saved `CityComponent` +0x10 (`0x5643F0`) and `StructureComponent` +0x34
+        // (`0x58A7..`) links from the map records.
+        if map.generated.is_none() {
+            for (&index, &k) in &kept {
+                let crate::scheduler::Kept::Actor(a) = k else { continue };
+                let p = &map.placed[index];
+                if !p.saved_city_blocks.is_empty() {
+                    let blocks: Vec<crate::world::ActorId> = p
+                        .saved_city_blocks
+                        .iter()
+                        .filter_map(|&raw| match world.ids.thing(raw) {
+                            Some(crate::ids::Thing::Actor(b)) => Some(b),
+                            _ => None,
+                        })
+                        .collect();
+                    world.books.actor_mut(a).city_blocks = blocks;
+                }
+                if p.saved_block_of != 0
+                    && let Some(crate::ids::Thing::Actor(city)) = world.ids.thing(p.saved_block_of)
+                {
+                    world.books.actor_mut(a).block_of = Some(city);
+                }
+            }
+        }
         match &map.saved_queues {
             _ if map.generated.is_some() => {}
             Some(saved) => crate::scheduler::restore_saved(&mut world, saved, &crate::scheduler::Restoring { things: &kept, slot_kingdom: &slot_kingdom }),
@@ -322,7 +346,7 @@ impl World {
             crate::scheduler::release_placed(&mut world, index);
             if actor {
                 world.ids.replace_placed(index);
-                spawn_placed(&mut world, def, Some(k), glam::Vec2::new(p.position[0], p.position[1]), p.yaw, index);
+                spawn_placed(&mut world, def, Some(k), glam::Vec2::new(p.position[0], p.position[1]), p.yaw, index)?;
                 world.ids.drop_request();
             }
             // A replacement object (not modelled by aa-play) keeps the id as
@@ -416,21 +440,23 @@ pub fn relation(world: &World, a: Option<u32>, b: Option<u32>) -> u8 {
 
 /// A map thing aa-play turns into an actor or organization: it keeps its
 /// saved id.
-fn keep_placed(world: &mut World, def: crate::data::DefId, kingdom: Option<u32>, pos: glam::Vec2, facing: f32, index: usize) {
+fn keep_placed(world: &mut World, def: crate::data::DefId, kingdom: Option<u32>, pos: glam::Vec2, facing: f32, index: usize) -> anyhow::Result<()> {
     world.ids.request_placed(index);
     // Restored, not created: no creation draws (crate::creation).
     world.ids.restore_scope = true;
-    spawn_placed(world, def, kingdom, pos, facing, index);
+    spawn_placed(world, def, kingdom, pos, facing, index)?;
     world.ids.restore_scope = false;
     world.ids.clear_request(index);
+    Ok(())
 }
 
 /// A placed organization and the members its record holds, each under its saved id
 /// (57D130 -> 4FC200 -> 4FAE80) where it was saved, no creation draws: those of the
 /// Load are `creation::restored_organization`, in the record pass.
-fn restore_organization(world: &mut World, def: crate::data::DefId, kingdom: u32, pos: glam::Vec2, facing: f32, saved: &crate::map::PlacedOrganization) {
+fn restore_organization(world: &mut World, def: crate::data::DefId, kingdom: u32, pos: glam::Vec2, facing: f32, saved: &crate::map::PlacedOrganization) -> anyhow::Result<()> {
     let data = world.data.clone();
     let o = crate::production::new_organization(world, def, kingdom, pos, facing, None);
+    crate::player_orders::restore_formation(world, o, saved.formation)?;
     let mut morale = 0.0f32;
     for &(slot, m) in &saved.members {
         let Some(member) = world.map.placed.get(m).cloned() else { continue };
@@ -447,15 +473,15 @@ fn restore_organization(world: &mut World, def: crate::data::DefId, kingdom: u32
     }
     world.orgs[o as usize].morale = morale * f32::from_bits(saved.morale_bits);
     world.books.org_mut(o).progress = vec![0.0; data.def(def).slots.len()];
+    Ok(())
 }
 
-fn spawn_placed(world: &mut World, def: crate::data::DefId, kingdom: Option<u32>, pos: glam::Vec2, facing: f32, index: usize) {
+fn spawn_placed(world: &mut World, def: crate::data::DefId, kingdom: Option<u32>, pos: glam::Vec2, facing: f32, index: usize) -> anyhow::Result<()> {
     let data = world.data.clone();
     if data.def(def).class == Some(crate::data::DefClass::Organization) {
         if let Some(k) = kingdom {
             if let Some(saved) = world.map.placed[index].organization.clone() {
-                restore_organization(world, def, k, pos, facing, &saved);
-                return;
+                return restore_organization(world, def, k, pos, facing, &saved);
             }
             let o = crate::production::spawn_organization(world, def, k, pos, facing, None);
             let properties = world.map.placed[index].properties.clone();
@@ -464,9 +490,10 @@ fn spawn_placed(world: &mut World, def: crate::data::DefId, kingdom: Option<u32>
                 world.books.actor_mut(m).properties = properties.clone();
             }
         }
-        return;
+        return Ok(());
     }
     let a = crate::production::spawn_single(world, def, kingdom, pos, facing);
     world.books.actor_mut(a).placed = Some(index);
     world.books.actor_mut(a).properties = world.map.placed[index].properties.clone();
+    Ok(())
 }

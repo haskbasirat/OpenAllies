@@ -781,7 +781,10 @@ impl KingdomsChunk {
                 .filter(|p| data.property(p).is_some())
                 .collect();
             let held = books.map_or(&[][..], |b| &b.technologies[..]);
-            if held.len() != saved.len() || held.iter().zip(&saved).any(|(a, b)| !a.eq_ignore_ascii_case(b)) {
+            let same_techs = held.len() == saved.len()
+                && held.iter().all(|a| saved.iter().any(|b| a.eq_ignore_ascii_case(b)))
+                && saved.iter().all(|b| held.iter().any(|a| a.eq_ignore_ascii_case(b)));
+            if !same_techs {
                 return Err(format!("kingdom {name}: its technologies {held:?} are not the loaded {saved:?} (a property record is not written yet)"));
             }
             if let Some(c) = world.special_ops.commanders.get(k as usize).filter(|c| c.general.is_some()) {

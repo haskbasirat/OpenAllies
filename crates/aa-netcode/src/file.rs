@@ -125,6 +125,17 @@ pub trait FileStore {
     /// +0x20 (0x405750 -> 0x858000 -> impl 0x876C60). `Err` is the
     /// TGC_FileException (0x869200) raised when CreateFileW fails.
     fn open(&mut self, path: &[u16], mode: u32) -> Result<()>;
+    /// A receiver may stage the bytes until the terminal block is verified.
+    fn begin_receive(&mut self, path: &[u16], _size: i32) -> Result<bool> {
+        Ok(self.open(path, MODE_RECEIVER_WRITE).is_ok())
+    }
+    fn finish_receive(&mut self) -> Result<()> {
+        self.close()
+    }
+    /// A staged receiver can abandon its file while continuing to drain the channel.
+    fn receive_failed(&mut self, error: Error) -> Result<()> {
+        Err(error)
+    }
     /// +0x14 (0x856DF0).
     fn is_open(&mut self) -> bool;
     /// +0x00 (0x858020 -> impl +0x2C). Returns the byte count; the native
@@ -236,7 +247,7 @@ pub struct StdFile {
     handle: Option<std::fs::File>,
 }
 impl StdFile {
-    fn native_path(path: &[u16]) -> Result<std::path::PathBuf> {
+    pub(crate) fn native_path(path: &[u16]) -> Result<std::path::PathBuf> {
         let end = path.iter().position(|&u| u == 0).unwrap_or(path.len());
         #[cfg(windows)]
         {
@@ -546,11 +557,16 @@ impl<F: FileStore> FileSender<F> {
     /// original, after the channel and queue were reset and before the size
     /// and header change.
     pub fn start(&mut self, channel: &mut BlockSender, name: &[u16]) -> Result<()> {
+        let path = concat(&self.profile_dir, name);
+        self.start_from(channel, name, &path)
+    }
+
+    /// Keep the resource name on the wire when its resolved depot is elsewhere.
+    pub(crate) fn start_from(&mut self, channel: &mut BlockSender, name: &[u16], path: &[u16]) -> Result<()> {
         channel.reset();
         self.queue.clear();
         self.queue.retire_to(0)?;
-        let path = concat(&self.profile_dir, name);
-        self.file.open(&path, MODE_SENDER_READ)?;
+        self.file.open(path, MODE_SENDER_READ)?;
         self.size = self.file.size()?;
         let header = encode_header(name, self.size)?;
         let index = self.queue.end();
@@ -716,8 +732,10 @@ impl<F: FileStore> FileReceiver<F> {
         }
         self.log.push(FileLog::StartingDownload { name: name.clone(), size });
         let path = concat(&self.profile_dir, &name);
-        if self.file.open(&path, MODE_RECEIVER_WRITE).is_err() {
-            self.log.push(FileLog::OpenFailed { name });
+        match self.file.begin_receive(&path, size) {
+            Ok(true) => {}
+            Ok(false) => self.log.push(FileLog::OpenFailed { name }),
+            Err(error) => self.file.receive_failed(error)?,
         }
         Ok(())
     }
@@ -734,9 +752,11 @@ impl<F: FileStore> FileReceiver<F> {
                         block.len()
                     ))
                 })?;
-            self.file.write(&block[..n])?;
-            if terminal {
-                self.file.close()?;
+            let result = self.file.write(&block[..n]).and_then(|_| {
+                if terminal { self.file.finish_receive() } else { Ok(()) }
+            });
+            if let Err(error) = result {
+                self.file.receive_failed(error)?;
             }
         }
         Ok(())
@@ -818,5 +838,9 @@ pub fn start_file_transfer<F: FileStore>(
 /// SetSessionLoadMap (91); a client compares it in SendUpdateMapStatus
 /// 0x770B70.
 pub fn map_checksum(bytes: &[u8]) -> u32 {
-    bytes.iter().fold(0u32, |crc, &b| crc.wrapping_mul(7).wrapping_add(u32::from(b)))
+    update_map_checksum(0, bytes)
+}
+
+pub(crate) fn update_map_checksum(crc: u32, bytes: &[u8]) -> u32 {
+    bytes.iter().fold(crc, |crc, &b| crc.wrapping_mul(7).wrapping_add(u32::from(b)))
 }

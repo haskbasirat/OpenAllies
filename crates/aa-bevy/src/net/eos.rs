@@ -111,7 +111,7 @@ fn explained(f: &Failure) -> String {
 /// The map as the list names it.
 fn map_label(source: Option<NetSource>) -> String {
     match source {
-        Some(NetSource::Map { title, .. }) => title,
+        Some(NetSource::Map { path, .. }) => super::map_title(&path),
         Some(NetSource::Random { rmc, .. }) => rmc,
         None => String::new(),
     }

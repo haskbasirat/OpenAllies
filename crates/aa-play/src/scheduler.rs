@@ -204,6 +204,18 @@ impl World {
             self.sched.note("deferred registration", e);
         }
     }
+    /// 0x50AD20 -> 0x50BA50 (queues 3 and 4): at absolute world time `when_bits`, no draw.
+    pub fn schedule_at(&mut self, queue: u8, owner: Owner, data: u32, when_bits: u32) {
+        if let Err(e) = self.sched.queues.add_at(queue, owner.key(), data, when_bits) {
+            self.sched.note("deferred registration at", e);
+        }
+    }
+    /// 0x50B1C0: remove events matching `(owner, queue, data)`.
+    pub fn cancel_matching(&mut self, owner: Owner, queue: u8, data: u32) {
+        if let Err(e) = self.sched.queues.remove_matching(owner.key(), queue, data) {
+            self.sched.note("cancel matching", e);
+        }
+    }
     /// 0x50B250: every event of the owner leaves the queues, newest first.
     pub fn unschedule(&mut self, owner: Owner) {
         if let Err(e) = self.sched.queues.cancel_owner(owner.key()) {
@@ -516,6 +528,9 @@ fn deliver(world: &mut World, event: Delivery) {
     match Owner::from_key(event.owner) {
         Some(Owner::Kingdom(k)) => crate::economy::kingdom_tick(world, k, elapsed),
         Some(Owner::Structure(a)) => crate::production::process(world, a),
+        Some(Owner::Component(a, crate::deploy::MOBILE_SLOT)) if event.queue == DEFERRED && event.data == 0 => {
+            crate::deploy::finish_unpack(world, a);
+        }
         // SupplyComponent Tick -> 0x58AE10.
         Some(Owner::Component(a, SUPPLY_SLOT)) => crate::supply::supplier_tick(world, a, f32::from_bits(elapsed)),
         // City Tick 0x5647A0.
@@ -546,6 +561,13 @@ fn deliver(world: &mut World, event: Delivery) {
         Some(Owner::Component(a, 0)) => crate::economy::body_tick(world, a, f32::from_bits(elapsed)),
         // (core) the Character's deferred +18 0x563E10.
         Some(Owner::Component(a, crate::character::SLOT)) => crate::character::deliver(world, a, event.data),
+        // (combat) the Performer's deferred +18 0x57F040 and queue-0 Tick 0x57F8A0.
+        Some(Owner::Component(a, crate::combat::performer::SLOT)) if event.queue == DEFERRED => {
+            crate::combat::performer::deliver_deferred(world, a, event.data as i32);
+        }
+        Some(Owner::Component(a, crate::combat::performer::SLOT)) if event.queue == EVERY_TICK => {
+            crate::combat::performer::deliver_periodic(world, a, event.data);
+        }
         // (core) a DynamicDoodad's deferred +18: 0x5902C0 Disturbable,
         // 0x58FA30 Breakable.
         Some(Owner::Doodad(index, 0)) => crate::doodad::disturbable(world, index),

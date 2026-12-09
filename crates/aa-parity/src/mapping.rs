@@ -616,7 +616,12 @@ impl Mapper {
                 if self.grouped {
                     // 0x4DF840: the same command to each member.
                     let onto = (name == "move" && hostile).then(|| order(units.clone(), ActorOrder::MoveOnto));
-                    return Mapped::Commands(onto.into_iter().chain(facing).chain([Command::Attack { kingdom, units, target }]).collect());
+                    let cmd = if name == "move" && !hostile {
+                        Command::Follow { kingdom, units, target }
+                    } else {
+                        Command::Attack { kingdom, units, target }
+                    };
+                    return Mapped::Commands(onto.into_iter().chain(facing).chain([cmd]).collect());
                 }
                 let mut bombard = Vec::new();
                 let mut attack = Vec::new();

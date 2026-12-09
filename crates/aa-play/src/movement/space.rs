@@ -15,7 +15,9 @@
 //! `Books::scenery`, when their definition blocks: `Space::add_scenery`. A tile a large one
 //! covers carries the blocker bit (`aa_spatial::geometry::marks_blocker`).
 //!
-//! **Rendition:** the trailers (aa-play keeps no trailer things) are not in the lists.
+//! Towed trailers (MoverComponent `trailer_actor`, created by `0x4D70F2` and updated
+//! on truck position commit by `0x5771B0` -> `0x577240`) stand in the lists under
+//! [`TRAILER_KEY`], excluded from their own truck via `linked_168` (`0x4D577C`).
 use super::*;
 use aa_navigation::low_path::{LowPathSolver, WindowConfig};
 use aa_navigation::search::{SearchCell, SearchGrid};
@@ -85,12 +87,71 @@ pub(super) fn place_near_definition(ms: &mut MovementState, world: &World, def: 
     Some(found)
 }
 
+/// `0x554850` with explicit caller parameters (used by `0x58C11F` transport drop:
+/// `radius = 1.0`, `rings = 16`, `keep_direction = false`, `strict = false`, `large = false`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn find_free_placement_raw(
+    ms: &mut MovementState,
+    world: &World,
+    def: crate::data::DefId,
+    point: &mut [u32; 2],
+    direction: &mut [u32; 2],
+    radius_bits: u32,
+    rings: i32,
+    keep_direction: bool,
+    strict: bool,
+    large: bool,
+) -> Option<bool> {
+    let mut s = ms.space.take()?;
+    s.sync(ms, world);
+    let d = world.data.def(def);
+    let search = aa_spatial::placement::PlacementSearch { shape: shape(d.blocking_words), radius_bits, rings, keep_direction, strict, large };
+    let mut at = *point;
+    let mut facing = *direction;
+    let found = {
+        let mut policy = Policy { ms: &*ms, world };
+        let Space { index, geometry, .. } = &mut *s;
+        match aa_spatial::placement::find_free_placement(index, geometry, &mut at, &mut facing, &search, &mut policy) {
+            Ok(ok) => {
+                if ok {
+                    *point = at;
+                    *direction = facing;
+                }
+                ok
+            }
+            Err(_) => true,
+        }
+    };
+    ms.space = Some(s);
+    Some(found)
+}
+
 /// The index key and GTID of an actor (key 0 is no one).
 pub(super) fn actor_key(id: ActorId) -> u32 {
     id + 1
 }
 pub(super) fn key_actor(key: u32) -> ActorId {
     key - 1
+}
+/// Keys of towed trailers in `SpatialIndex`, disjoint from actors (`1..0x4000`),
+/// scenery (`0x4000_8000..`), and organizations (`0x8000_0000..`) in both full `u32`
+/// and low-16-bit GTID slot (`SpatialIndex::register`).
+const TRAILER_KEY: u32 = 0x2000_4000;
+pub(super) fn trailer_key(truck: ActorId) -> u32 {
+    TRAILER_KEY + truck
+}
+pub(super) fn is_trailer_key(key: u32) -> bool {
+    key >= TRAILER_KEY && key < SCENERY_KEY
+}
+pub(super) fn trailer_key_truck(key: u32) -> ActorId {
+    key - TRAILER_KEY
+}
+/// Same predicate on `thing = key - 1` (`key_actor(key)`).
+pub(super) fn is_trailer(thing: u32) -> bool {
+    thing >= TRAILER_KEY - 1 && thing < SCENERY_KEY - 1
+}
+pub(super) fn trailer_truck(thing: u32) -> ActorId {
+    thing - (TRAILER_KEY - 1)
 }
 /// Keys of a map's objects that are no actors, the low half of a key above `0x8000` so
 /// they name no actor's GTID slot (`SpatialIndex::register`). `thing` here is a key - 1,
@@ -115,6 +176,21 @@ struct Tracked {
     flags: u32,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct TrailerTracked {
+    registered: bool,
+    position: [u32; 3],
+    facing: [u32; 2],
+    base_flags: u32,
+    flags: u32,
+    truck_hitch: [f32; 3],
+    trailer_hitch: [f32; 3],
+}
+
+fn trailer_flags(base_flags: u32, truck_flags: u32) -> u32 {
+    if truck_flags & ETHEREAL != 0 { (base_flags & !BLOCKING) | ETHEREAL } else { base_flags }
+}
+
 /// GWorld+0x30 and GWorld+0x23C.
 pub(super) struct Space {
     pub index: SpatialIndex,
@@ -125,6 +201,8 @@ pub(super) struct Space {
     pub busy: bool,
     map: usize,
     tracked: Vec<Tracked>,
+    /// Towed trailers tracked by towing truck `ActorId` (`0x4D70F2` / `0x5771B0`).
+    trailers: Vec<TrailerTracked>,
     /// Largest blocking reach of any registered thing, for [`Space::surely_clear`].
     largest: f64,
     /// `map.placed` indices of the objects in the lists, by key - [`SCENERY_KEY`].
@@ -184,7 +262,7 @@ pub(crate) fn circle_actors(ms: &mut MovementState, world: &World, at: [u32; 2],
         let Space { index, geometry, .. } = &mut *s;
         if let Ok(mut cursor) = aa_spatial::circle_actors::Cursor::begin(index, geometry, at, radius, [0, 0]) {
             while let Ok(Some(reference)) = cursor.next(index, &mut policy) {
-                if !is_scenery(reference) {
+                if !is_scenery(reference) && !is_trailer_key(reference) {
                     found.push(key_actor(reference));
                 }
             }
@@ -223,6 +301,7 @@ impl Space {
             busy: false,
             map: std::sync::Arc::as_ptr(&world.map) as usize,
             tracked: Vec::new(),
+            trailers: Vec::new(),
             largest: 0.0,
             scenery: Vec::new(),
             cell: f64::from(map.cell_size),
@@ -283,6 +362,7 @@ impl Space {
             return;
         }
         self.tracked.resize(world.actors.len(), Tracked::default());
+        self.trailers.resize(world.actors.len(), TrailerTracked::default());
         for i in from..world.actors.len() {
             let a = &world.actors[i];
             if a.removed || !a.alive {
@@ -290,7 +370,7 @@ impl Space {
             }
             let id = i as ActorId;
             let position = [a.pos.x.to_bits(), a.pos.y.to_bits(), a.pos.z.to_bits()];
-            let f = ms.actors.get(i).map_or_else(|| facing_vector(a.facing), |m| m.mover.facing);
+            let f = ms.actors.get(i).map_or_else(|| def_facing_vector(world.data.def(a.def), a.facing), |m| m.mover.facing);
             self.add(id, world, position, [f.x.to_bits(), f.y.to_bits()], thing_flags(ms, world, id));
         }
     }
@@ -300,6 +380,7 @@ impl Space {
     pub(super) fn sync(&mut self, ms: &MovementState, world: &World) {
         if self.tracked.len() < world.actors.len() {
             self.tracked.resize(world.actors.len(), Tracked::default());
+            self.trailers.resize(world.actors.len(), TrailerTracked::default());
         }
         for (i, a) in world.actors.iter().enumerate() {
             let id = i as ActorId;
@@ -313,7 +394,7 @@ impl Space {
             }
             let flags = thing_flags(ms, world, id);
             let position = [a.pos.x.to_bits(), a.pos.y.to_bits(), a.pos.z.to_bits()];
-            let facing = ms.actors.get(i).map_or_else(|| facing_vector(a.facing), |m| m.mover.facing);
+            let facing = ms.actors.get(i).map_or_else(|| def_facing_vector(world.data.def(a.def), a.facing), |m| m.mover.facing);
             let facing = [facing.x.to_bits(), facing.y.to_bits()];
             if !t.registered {
                 self.add(id, world, position, facing, flags);
@@ -322,11 +403,11 @@ impl Space {
             if t.flags != flags {
                 self.set_flags(id, flags);
             }
-            if t.position != position {
-                self.commit(id, position);
-            }
             if t.facing != facing {
                 self.set_facing(id, facing);
+            }
+            if t.position != position {
+                self.commit(id, position);
             }
         }
     }
@@ -358,9 +439,126 @@ impl Space {
             self.largest = reach;
         }
         self.tracked[id as usize] = Tracked { registered: true, position, facing, flags };
+        if let Some(tdef_id) = def.trailer.filter(|&t| t != a.def)
+            && world.ids.trailer(id).is_some()
+        {
+            self.add_trailer(id, world, tdef_id, def.trailer_hitch, position, facing, flags);
+        }
+    }
+
+    /// `0x4D6FEE..0x4D70F2`: spawn pose and `SpatialIndex` registration of `id`'s trailer.
+    #[allow(clippy::too_many_arguments)]
+    fn add_trailer(&mut self, id: ActorId, world: &World, tdef_id: crate::data::DefId, truck_hitch: [f32; 3], truck_pos: [u32; 3], truck_facing: [u32; 2], truck_flags: u32) {
+        let tdef = world.data.def(tdef_id);
+        let trailer_hitch = tdef.trailer_hitch;
+        let [px, py, _] = truck_pos.map(f32::from_bits);
+        let [fx, fy] = truck_facing.map(f32::from_bits);
+        // 0x4D7014..0x4D70AA (PC53): offset from truck to trailer in world XY.
+        let dy = f64::from(truck_hitch[1]) - f64::from(trailer_hitch[1]);
+        let dx = f64::from(truck_hitch[0]) - f64::from(trailer_hitch[0]);
+        let off_x = (dy * f64::from(fx) + dx * f64::from(fy)) as f32;
+        let off_y = (dy * f64::from(fy) - dx * f64::from(fx)) as f32;
+        let tx = (f64::from(off_x) + f64::from(px)) as f32;
+        let ty = (f64::from(off_y) + f64::from(py)) as f32;
+        // 0x4FA030 -> InitCreate -> 0x4EEB40 snaps Z to ground height at (tx, ty).
+        let tz = world.map.height_at(Vec2::new(tx, ty));
+        let position = [tx.to_bits(), ty.to_bits(), tz.to_bits()];
+        let mut base_flags = 0u32;
+        if tdef.blocking {
+            base_flags |= BLOCKING;
+        }
+        if tdef.targetable {
+            base_flags |= TARGETABLE;
+        }
+        if mover_class(tdef) == MoverClass::Water {
+            base_flags |= WATER;
+        }
+        // NO_MOVER (bit 29) stays clear: trailers have a Mover component (`0x536AD0`).
+        // `0x4D70C9` + `0x4D4A10`: mirror the truck's ethereal / non-blocking deploy state.
+        let flags = trailer_flags(base_flags, truck_flags);
+        let blocking = shape(tdef.blocking_words);
+        let soft = shape(tdef.soft_shape);
+        let key = trailer_key(id);
+        let member = Member {
+            key,
+            reference: key,
+            actor: collision::Actor { definition: tdef_id, flags, position: [position[0], position[1]], facing: truck_facing },
+            height_bits: position[2],
+            facing_z_bits: 0,
+            cached_tile: [0, 0],
+            blocking,
+            soft: soft.clone(),
+            target: soft,
+            actor_category: true,
+            wall_present: false,
+        };
+        let reach = f64::from(f32::from_bits(tdef.blocking_words[1]));
+        if self.index.register(member).is_err() || self.index.refresh_membership(key, true).is_err() {
+            return;
+        }
+        if reach > self.largest {
+            self.largest = reach;
+        }
+        if self.trailers.len() <= id as usize {
+            self.trailers.resize(id as usize + 1, TrailerTracked::default());
+        }
+        self.trailers[id as usize] = TrailerTracked { registered: true, position, facing: truck_facing, base_flags, flags, truck_hitch, trailer_hitch };
+    }
+
+    fn remove_trailer(&mut self, id: ActorId) {
+        let Some(tr) = self.trailers.get_mut(id as usize) else { return };
+        if !tr.registered {
+            return;
+        }
+        tr.registered = false;
+        let key = trailer_key(id);
+        let _ = self.index.or_removal_flags(key, REMOVED);
+        let _ = self.index.remove(key);
+        let _ = self.index.unregister(key);
+    }
+
+    /// `0x5771B0` -> `0x577240` -> `0x4453A0`: follow step when truck `id` commits a position.
+    fn move_trailer(&mut self, id: ActorId, truck_pos: [u32; 3], truck_facing: [u32; 2]) {
+        let Some(tr) = self.trailers.get_mut(id as usize) else { return };
+        if !tr.registered {
+            return;
+        }
+        let [px, py, pz] = truck_pos.map(f32::from_bits);
+        let [fx, fy] = truck_facing.map(f32::from_bits);
+        let [hx, hy, _] = tr.truck_hitch;
+        // 0x5771B0: world hitch point in PC53 (Z stays truck Z).
+        let hitch_x = (f64::from(hx) * f64::from(fy) + f64::from(hy) * f64::from(fx) + f64::from(px)) as f32;
+        let hitch_y = (f64::from(hy) * f64::from(fy) - f64::from(hx) * f64::from(fx) + f64::from(py)) as f32;
+        let hitch_z = pz;
+        // 0x577240: vector from current trailer position to world hitch.
+        let [tx, ty, tz] = tr.position.map(f32::from_bits);
+        let vx = (f64::from(hitch_x) - f64::from(tx)) as f32;
+        let vy = (f64::from(hitch_y) - f64::from(ty)) as f32;
+        let vz = (f64::from(hitch_z) - f64::from(tz)) as f32;
+        // 0x4453A0: 3D normalize in PC53 (zero when len <= 1e-4).
+        let len = (f64::from(vx) * f64::from(vx) + f64::from(vy) * f64::from(vy) + f64::from(vz) * f64::from(vz)).sqrt();
+        let (nx, ny) = if len > f64::from(f32::from_bits(aa_movement::NATIVE_EPSILON_BITS)) {
+            let inv = 1.0 / len;
+            ((inv * f64::from(vx)) as f32, (inv * f64::from(vy)) as f32)
+        } else {
+            (0.0f32, 0.0f32)
+        };
+        let [rx, ry, _] = tr.trailer_hitch;
+        let rot_x = f64::from(ry) * f64::from(nx) + f64::from(ny) * f64::from(rx);
+        let rot_y = f64::from(ry) * f64::from(ny) - f64::from(rx) * f64::from(nx);
+        let new_x = (f64::from(hitch_x) - rot_x) as f32;
+        let new_y = (f64::from(hitch_y) - rot_y) as f32;
+        let new_facing = [nx.to_bits(), ny.to_bits()];
+        let new_pos = [new_x.to_bits(), new_y.to_bits(), hitch_z.to_bits()];
+        tr.facing = new_facing;
+        tr.position = new_pos;
+        let key = trailer_key(id);
+        let _ = self.index.set_facing_fields(key, new_facing);
+        let _ = self.index.commit_position_fields(key, new_pos);
     }
 
     fn remove(&mut self, id: ActorId) {
+        self.remove_trailer(id);
         let key = actor_key(id);
         self.tracked[id as usize].registered = false;
         // 0x4F6760: out of the tile lists, its slot free.
@@ -370,7 +568,7 @@ impl Space {
     }
 
     /// `0x4D5EF0`-style vf+0x50 and the Deploy state's words: out of the lists, the
-    /// flags, back in (`0x4EE4C0`).
+    /// flags, back in (`0x4EE4C0`). `0x4D4A10` forwards `SetBlocking` to the hitched trailer.
     pub(super) fn set_flags(&mut self, id: ActorId, flags: u32) {
         let key = actor_key(id);
         let Some(t) = self.tracked.get_mut(id as usize) else { return };
@@ -381,16 +579,34 @@ impl Space {
         let _ = self.index.remove(key);
         let _ = self.index.set_thing_flags(key, flags);
         let _ = self.index.refresh_membership(key, true);
+        if let Some(tr) = self.trailers.get_mut(id as usize)
+            && tr.registered
+        {
+            let tf = trailer_flags(tr.base_flags, flags);
+            if tr.flags != tf {
+                tr.flags = tf;
+                let tkey = trailer_key(id);
+                let _ = self.index.remove(tkey);
+                let _ = self.index.set_thing_flags(tkey, tf);
+                let _ = self.index.refresh_membership(tkey, true);
+            }
+        }
     }
 
     /// `0x4EE5C0`.
     pub(super) fn commit(&mut self, id: ActorId, position: [u32; 3]) {
-        let Some(t) = self.tracked.get_mut(id as usize) else { return };
-        if !t.registered {
-            return;
-        }
-        t.position = position;
+        let facing = {
+            let Some(t) = self.tracked.get_mut(id as usize) else { return };
+            if !t.registered {
+                return;
+            }
+            t.position = position;
+            t.facing
+        };
         let _ = self.index.commit_position_fields(actor_key(id), position);
+        if self.trailers.get(id as usize).is_some_and(|tr| tr.registered) {
+            self.move_trailer(id, position, facing);
+        }
     }
 
     /// `0x4EEBE0`.
@@ -485,7 +701,7 @@ impl aa_spatial::index_world::CollisionPolicy for Policy<'_> {
     }
     /// `0x4CEDE0` on the thing: the low path's byte +0x31 passes movers.
     fn moving_exclusion(&mut self, _: &mut SpatialIndex, actor: u32, _: &mut Descriptor) -> collision::Result<bool> {
-        Ok(self.ms.actors.get(key_actor(actor) as usize).is_some_and(|a| a.mover.active))
+        Ok(!is_trailer_key(actor) && self.ms.actors.get(key_actor(actor) as usize).is_some_and(|a| a.mover.active))
     }
     fn outer_actor(&mut self, _: &mut SpatialIndex, _: u32, _: &mut Descriptor) -> collision::Result<Option<u32>> {
         Ok(None)
@@ -510,14 +726,35 @@ impl se::World for Exclusion<'_> {
     type Owner = Option<u32>;
     fn actor(&self, actor: u32) -> collision::Result<se::Actor> {
         let m = self.index.member(actor).map_err(err)?;
-        let has_element = self.world.actors.get(key_actor(actor) as usize).is_some_and(|a| a.org.is_some());
+        if is_trailer_key(actor) {
+            return Ok(se::Actor {
+                definition: m.actor.definition,
+                reference: m.reference,
+                flags: m.actor.flags,
+                position: m.actor.position,
+                linked_50: 0,
+                linked_168: 0,
+                has_element: false,
+                has_wall: false,
+            });
+        }
+        let id = key_actor(actor);
+        let has_element = self.world.actors.get(id as usize).is_some_and(|a| a.org.is_some());
+        // 0x4D577C: a truck ignores its own hitched trailer ([source + 0x168]).
+        let linked_168 = if self.world.actors.get(id as usize).is_some_and(|a| self.world.data.def(a.def).trailer.is_some())
+            && self.index.member(trailer_key(id)).is_ok()
+        {
+            trailer_key(id)
+        } else {
+            0
+        };
         Ok(se::Actor {
             definition: m.actor.definition,
             reference: m.reference,
             flags: m.actor.flags,
             position: m.actor.position,
             linked_50: 0,
-            linked_168: 0,
+            linked_168,
             has_element,
             has_wall: false,
         })
@@ -530,6 +767,9 @@ impl se::World for Exclusion<'_> {
     }
     /// Actor +0x110, its overlaps and the things it ignores for a while.
     fn exclusion_head(&self, source: u32) -> collision::Result<Option<u32>> {
+        if is_trailer_key(source) {
+            return Ok(None);
+        }
         Ok((!self.ms.actors[key_actor(source) as usize].overlaps.is_empty()).then_some(key_actor(source) << 12))
     }
     fn exclusion_node(&self, node: u32) -> collision::Result<se::ExclusionNode> {
@@ -545,15 +785,20 @@ impl se::World for Exclusion<'_> {
         Ok(())
     }
     fn owner(&mut self, actor: u32) -> collision::Result<Option<u32>> {
-        Ok(self.world.actors.get(key_actor(actor) as usize).and_then(|a| a.kingdom))
+        let id = if is_trailer_key(actor) { trailer_key_truck(actor) } else { key_actor(actor) };
+        Ok(self.world.actors.get(id as usize).and_then(|a| a.kingdom))
     }
     /// `0x4D1EB0`: the same owner, or virtual +0x144 says ally (1).
     fn accepts_owner(&mut self, _: (), actor: u32, owner: Option<u32>) -> collision::Result<bool> {
-        let own = self.world.actors.get(key_actor(actor) as usize).and_then(|a| a.kingdom);
+        let id = if is_trailer_key(actor) { trailer_key_truck(actor) } else { key_actor(actor) };
+        let own = self.world.actors.get(id as usize).and_then(|a| a.kingdom);
         se::ordinary_accepts_owner(own, owner, || Ok(u32::from(kingdom_team(self.world, own) == kingdom_team(self.world, owner))))
     }
     /// Element +0x10.
     fn organization(&self, actor: u32) -> collision::Result<Option<u32>> {
+        if is_trailer_key(actor) {
+            return Ok(None);
+        }
         Ok(self.world.actors.get(key_actor(actor) as usize).and_then(|a| a.org).filter(|&o| self.world.orgs.get(o as usize).is_some_and(|x| x.alive)))
     }
     fn mind(&self, organization: u32) -> collision::Result<Option<OrgId>> {
@@ -743,7 +988,13 @@ pub(super) fn overlap_point(ms: &mut MovementState, world: &World, id: ActorId) 
     // The list holds things a moving actor passed; an object of the map does not get up.
     let other = other.filter(|&t| !is_scenery(t));
     let result = other.and_then(|other| {
-        let (me, it) = (pos2(world, id), pos2(world, other));
+        let (it, other_radius) = if is_trailer(other) {
+            let m = s.index.member(other + 1).ok()?;
+            (Vec2::new(f32::from_bits(m.actor.position[0]), f32::from_bits(m.actor.position[1])), f32::from_bits(m.blocking.radius_bits))
+        } else {
+            (pos2(world, other), f32::from_bits(world.data.def(world.actors[other as usize].def).blocking_words[1]))
+        };
+        let me = pos2(world, id);
         let (dx, dy) = (me.x - it.x, me.y - it.y);
         let (x, y) = if dx != 0.0 || dy != 0.0 {
             let (fx, fy) = (f64::from(dx), f64::from(dy));
@@ -752,7 +1003,7 @@ pub(super) fn overlap_point(ms: &mut MovementState, world: &World, id: ActorId) 
         } else {
             (1.0, 0.0)
         };
-        let radius = f32::from_bits(world.data.def(world.actors[other as usize].def).blocking_words[1]) + f32::from_bits(world.data.def(world.actors[id as usize].def).soft_shape[1]);
+        let radius = other_radius + f32::from_bits(world.data.def(world.actors[id as usize].def).soft_shape[1]);
         let radius = f64::from(radius);
         let mut policy = Policy { ms: &*ms, world };
         let mut query = query_for(&s, &policy, id, false)?;
@@ -776,6 +1027,13 @@ pub(super) fn overlap_point(ms: &mut MovementState, world: &World, id: ActorId) 
     result
 }
 
+/// `0x4D5600`: whether `source` ignores `target_key` (overlaps, allied moving
+/// regiments, own trailer, etc.).
+pub(super) fn source_excludes(space: &Space, ms: &MovementState, world: &World, source: ActorId, target_key: u32) -> bool {
+    let mut w = Exclusion { ms, world, index: &space.index };
+    se::excludes(actor_key(source), target_key, &mut w).unwrap_or(false)
+}
+
 /// `0x4D67F0` over [`ActorMove::overlaps`].
 pub(super) fn refresh_overlaps(space: &mut Space, ms: &mut MovementState, world: &World, id: ActorId) {
     // The list is empty and no thing's shape comes near: the query finds nothing and
@@ -788,8 +1046,18 @@ pub(super) fn refresh_overlaps(space: &mut Space, ms: &mut MovementState, world:
             return;
         }
     }
-    let mut entries = std::mem::take(&mut ms.actors[id as usize].overlaps);
     let now = world.clock.begin.0;
+    let mut entries = std::mem::take(&mut ms.actors[id as usize].overlaps);
+    // 0x4D6839..0x4D68AB: native prunes expired entries from [actor+0x110] in place
+    // before calling 0x555620, so unexpired timed ignores stay visible to 0x4D5600
+    // during all_overlaps (avoiding duplicate expiry=0 prepends).
+    if !entries.is_empty()
+        && let Ok(now_bin) = aa_numeric::Binary::from_f32_bits(now)
+    {
+        ms.actors[id as usize].overlaps.extend(entries.iter().copied().filter(|e| {
+            aa_numeric::Binary::from_f32_bits(e.expiry_bits).is_ok_and(|exp| now_bin.compare(&exp) == std::cmp::Ordering::Less)
+        }));
+    }
     let geometry = space.geometry.clone();
     {
         let mut policy = Policy { ms, world };

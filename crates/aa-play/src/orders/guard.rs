@@ -23,20 +23,18 @@ pub(super) fn position(world: &World, t: Unit) -> Option<Vec2> {
     match t {
         Unit::Actor(a) => world.actor(a).filter(|x| x.alive).map(|x| x.pos.truncate()),
         Unit::Org(o) => {
+            // GActor +0x20/+0x24 of the organization thing (`org.anchor`), not its
+            // leader element's position (which can differ while interpolating or by 1 ULP).
             let org = world.orgs.get(o as usize).filter(|x| x.alive)?;
-            Some(world.combat.org(o).filter(|c| c.initialized).map_or(org.anchor, |c| c.position))
+            Some(org.anchor)
         }
     }
 }
 
-/// The shape's +4: a circle's radius, half a box's shorter side.
+/// `0x4D1E30` (`GActor` virtual +0x0) -> `0x4EA020` (virtual +0x10): `ObjectData +0x50`
+/// soft shape `+0x4` radius (`Def::soft_radius`, e.g. half-diagonal for a box).
 pub(crate) fn shape_radius(d: &crate::data::Def) -> f32 {
-    let Some(s) = d.blocking_size else { return 0.0 };
-    match d.blocking_shape.as_deref().map(str::to_ascii_uppercase).as_deref() {
-        Some("CIRCLE") => s[0].max(0.0),
-        Some(_) => 0.5 * s[0].min(s[1]).max(0.0),
-        None => 0.0,
-    }
+    d.soft_radius
 }
 
 /// Who has `guarded` on an engage list (Actor +118).

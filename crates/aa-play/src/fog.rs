@@ -210,9 +210,12 @@ pub fn detection_delivery(world: &mut World, key: crate::zones::Key) {
 /// its bucket, registered by `0x563FD0`): `0x5709D0`, then the detached teleport
 /// (`crate::movement`). `0x4D6660` takes state 20 here ([`crate::supply`]).
 pub fn element_delivery(world: &mut World, a: ActorId) {
-    world.books.actor_mut(a).saved_siege = crate::supply::siege_now(world, &world.combat, a);
     world.fog.element_leaf = true;
-    let Some(mut e) = take_engine(world) else { return };
+    let Some(mut e) = take_engine(world) else {
+        let wanted = crate::supply::siege_now(world, &world.combat, a);
+        crate::movement::update_actor_siege(world, a, wanted);
+        return;
+    };
     e.observe_update(world);
     e.observe_key(world, crate::zones::Key::Actor(a));
     let before = e.attached(a);
@@ -226,7 +229,17 @@ pub fn element_delivery(world: &mut World, a: ActorId) {
     {
         crate::movement::member_attached(world, o, a);
     }
-    crate::movement::element_tick_tail(world, a);
+    if crate::movement::element_tick_tail(world, a) {
+        // 0x4EEB40 -> 0x4D0EE0 -> 0x4EB820 -> 0x4D6350, then second 0x5709D0 (`0x570DA9`).
+        key_moved(world, crate::zones::Key::Actor(a));
+        if let Some((false, true)) = element_refresh(world, a)
+            && let Some(o) = world.actors[a as usize].org
+        {
+            crate::movement::member_attached(world, o, a);
+        }
+    }
+    let wanted = crate::supply::siege_now(world, &world.combat, a);
+    crate::movement::update_actor_siege(world, a, wanted);
 }
 
 /// `0x5709D0` from the Mind's Reattach (`0x534000`, `0x532735`): Element +0x1C before
@@ -312,7 +325,9 @@ pub fn put_engine(world: &mut World, engine: Engine) {
 fn settle(world: &mut World) {
     if !world.fog.blocks_attached && world.fog.engine.as_ref().is_some_and(|e| e.parts.stats.tile_changes > 0) {
         world.fog.blocks_attached = true;
-        crate::supply::attach_city_blocks(world);
+        if !world.map.world_prepared {
+            crate::supply::attach_city_blocks(world);
+        }
     }
     let Some(e) = world.fog.engine.as_mut() else { return };
     let ticks = e.take_pending_ticks();
@@ -352,6 +367,16 @@ fn settle(world: &mut World) {
 pub fn observe_now(world: &mut World) {
     if let Some(mut e) = take_engine(world) {
         e.observe(world);
+        put_engine(world, e);
+    }
+}
+
+/// Synchronous `0x4EB820 -> 0x4D6350` on a position commit (`0x4EE5C0 ->
+/// 0x4D0EE0`): update this actor or organization's tile and fire any zone
+/// entries before the element notifies its org or later Queue-0 movers step.
+pub fn key_moved(world: &mut World, key: crate::zones::Key) {
+    if let Some(mut e) = take_engine(world) {
+        e.observe_key(world, key);
         put_engine(world, e);
     }
 }

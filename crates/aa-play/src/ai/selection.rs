@@ -681,8 +681,11 @@ mod tests {
     /// same comparator calls in the same order, with the same results, and end in the same
     /// order.
     #[test]
+    #[ignore = "generate the local fixture with research/phase8-ai/native_goal_merge.py"]
     fn execution_sort_follows_7a3370() {
-        let d: serde_json::Value = serde_json::from_str(include_str!("../../../../research/phase8-ai/native-goal-merge.json")).unwrap();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../research/phase8-ai/native-goal-merge.json");
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let d: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let cases = d["cases"].as_array().unwrap();
         assert_eq!(cases.len(), 54);
         for case in cases {

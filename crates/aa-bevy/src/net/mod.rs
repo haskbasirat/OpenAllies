@@ -207,8 +207,9 @@ impl LanData for ArcData {
     fn rmc_header(&self, rmc: &[u16]) -> Option<lobby::MapHeader> {
         self.0.rmc_header(rmc)
     }
-    // Without these two the trait's defaults stood in: no file channel on
-    // the host and an unchecked map (status 1) on every client.
+    fn transfer_source(&self, name: &std::path::Path) -> Option<std::path::PathBuf> {
+        self.0.transfer_source(name)
+    }
     fn profile_directory(&self) -> Option<Vec<u16>> {
         self.0.profile_directory()
     }
@@ -867,24 +868,24 @@ impl Lan {
         }
         self.source = Some(wanted.clone());
         match wanted {
-            NetSource::Map { title, size } => {
+            NetSource::Map { path, size } => {
                 // KKC_HostSetLoadMapOrder::Process 0x75EEB0: the file dialog's
                 // name (+0xE4, the resource name: `SetSessionLoadMap(Maps/...RMP)`
                 // in the original's log) is looked up (0x59F570) and its data
                 // checksummed (0x858030) for SetSessionLoadMap.
-                let Some((path, records)) = data.map_by_title(&title) else {
-                    warn!("lan: map {title} is not in the map list; no order sent");
-                    self.source = None;
-                    return;
-                };
-                let game = lobby::GameSettings { header: data.header(records), conditions, ..Default::default() };
-                let file = units(path);
+                let file = units(&path);
                 let Some(bytes) = data.map_bytes(&file) else {
-                    warn!("lan: map {title} could not be read; no order sent");
+                    warn!("lan: map {path} could not be read; no order sent");
                     self.source = None;
                     return;
                 };
                 let crc = aa_netcode::file::map_checksum(&bytes);
+                let Some(map) = crate::ui::gamedata::read_map_bytes(&data.root, &path, bytes) else {
+                    warn!("lan: cannot read the header of {path}");
+                    self.source = None;
+                    return;
+                };
+                let game = lobby::GameSettings { header: data.header(&data::map_records(&map)), conditions, ..Default::default() };
                 let format = custom.net_format();
                 self.with_node(|node| {
                     match lan::load_map_fields(&file, &game, crc, node.data()) {
@@ -938,13 +939,9 @@ impl Lan {
         let changed = self.source.as_ref() != source.as_ref() || custom.net_format() != format;
         if changed {
             debug!("lan: the session stages mode {} file {:?}", s.launch.mode, text(&s.launch.file));
-        }
-        let missing = changed && matches!(&source, Some(NetSource::Map { .. }) if crate::ui::gamedata::read_map(&ui.store.root, &text(&s.launch.file)).is_none());
-        if changed && !missing {
-            if let Some(src) = &source {
-                custom.net_set_source(ui, src, &format, &rule_rows(&data, &s.launch.active_map().conditions));
+            if source.as_ref().is_none_or(|src| custom.net_set_source(ui, src, &format, &rule_rows(&data, &s.launch.active_map().conditions))) {
+                self.source = source;
             }
-            self.source = source;
         }
         // the rows
         let local = node.local_player();
@@ -1045,6 +1042,12 @@ impl Lan {
                     }
                     let line = ui.strings.format(&key, &b);
                     send_message(ui, &line);
+                    self.dirty = true;
+                }
+                LanEvent::DownloadFailed { resource, reason } => {
+                    let name = text(&resource);
+                    warn!("lan: download of {name} failed: {reason}");
+                    send_message(ui, &format!("Could not download {name}."));
                     self.dirty = true;
                 }
                 LanEvent::Chat { player, fields } => {
@@ -1258,9 +1261,8 @@ fn source_of(s: &Session) -> Option<NetSource> {
             let terrain = s.launch.rmc_settings.list_4.iter().map(|r| (text(&r.name), f32::from_bits(r.value))).collect();
             Some(NetSource::Random { rmc, size: (map.size_x as f32, map.size_y as f32), terrain })
         }
-        // the session's file is the resource name (Maps/(2v2)Berlin.RMP);
-        // `Custom` names a map by its file title
-        2 => Some(NetSource::Map { title: map_title(&text(&s.launch.file)), size: (map.size_x as i32, map.size_y as i32) }),
+        // Keep the full depot path: installed and received maps can share a basename.
+        2 => Some(NetSource::Map { path: text(&s.launch.file).replace('\\', "/"), size: (map.size_x as i32, map.size_y as i32) }),
         _ => None,
     }
 }

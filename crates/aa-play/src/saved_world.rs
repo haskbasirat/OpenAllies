@@ -15,8 +15,8 @@
 //!
 //! The Minds go on as saved ([`apply_saved_minds`]): stacks, pending and current commands,
 //! the Move state with its path, the Mover's speed and destination, the Character's mode.
-//! A rendition, said so in the notes: a Mind on a state `aa-play` does not host yet (kill,
-//! guard, retreat, explore) has its saved command given again as a new order.
+//! A rendition, said so in the notes: a Mind on a state `aa-play` does not host yet (lone
+//! kill, retreat, explore) has its saved command given again as a new order.
 use crate::data::{DefId, GameData};
 use crate::map::{GameMap, SavedOwner, SavedPeriodic};
 use crate::scheduler::{DEFERRED, Kept, Owner, THINK};
@@ -127,6 +127,8 @@ pub(crate) fn extra_placed(entry: &SavedEntry) -> crate::map::PlacedThing {
         breakable: None,
         load_fails: false,
         saved_city: false,
+        saved_city_blocks: Vec::new(),
+        saved_block_of: 0,
         organization: None,
         member_of: None,
         components: Vec::new(),
@@ -181,6 +183,8 @@ const STATE_FALLING: u32 = 1 << 24;
 const STATE_UNPACKING: u32 = 1 << 26;
 const STATE_MIND_EXHAUSTED: u32 = 1 << 5;
 const STATE_ENTRENCHED: u32 = 1 << 22;
+const STATE_HIGH_DISABLED: u32 = 1 << (39 - 32);
+const STATE_HIGH_TARGETED: u32 = 1 << (40 - 32);
 
 /// A regiment Mind's embedded states (`aa_mind::regiment_load::STATE_LIST`).
 const CAI_SLEEP: u32 = 0x34;
@@ -188,6 +192,7 @@ const CAI_RAMPAGE: u32 = 0x54;
 const CAI_MOVE: u32 = 0x68;
 const CAI_KILL: u32 = 0xc0;
 const CAI_CHASING: u32 = 0x120;
+const CAI_GUARD: u32 = 0x17c;
 const CAI_REFORM: u32 = 0x1b8;
 const CAI_ENGAGE: u32 = 0x1cc;
 const CAI_ROUT: u32 = 0x20c;
@@ -275,8 +280,8 @@ pub fn restore(
             income: [0.0; 3],
             unit_limit: 0.0,
             units_used: 0.0,
-            // 4E4930: a kingdom out of the game stays in the list.
-            defeated: record.payload.bytes_23b_23c.is_some_and(|b| b[0] != 0),
+            // 4E9720 (+0x19C): 0 playing, 1 won, 2 defeated (`004e2ea0` initializes 0x23b/0x23c to 1).
+            defeated: record.payload.word_19c == Some(2),
             independent,
         });
         let kb = world.books.kingdom_mut(k, resources);
@@ -290,9 +295,18 @@ pub fn restore(
         }
         if let Some(properties) = &record.payload.properties {
             for p in &properties.values {
+                // 0x4E8A73 -> 0x503080: GKingdom::Load keeps only kind 1..=3
+                // ("kingdom load ignoring prop %s"); kind=0xa structure
+                // TechnologyProperty entries are re-added by spawn_actor below.
+                if !p.word_08.is_some_and(|k| matches!(k, 1..=3)) {
+                    continue;
+                }
                 let name = utf16(&p.reference_utf16);
                 if data.property(&name).is_some() {
-                    kb.technologies.push(name);
+                    kb.technology_sources.push((name.clone(), None));
+                    if !kb.technologies.iter().any(|t| t.eq_ignore_ascii_case(&name)) {
+                        kb.technologies.push(name);
+                    }
                 }
             }
         }
@@ -374,6 +388,7 @@ pub fn restore(
             world.ids.request_placed(index);
             world.ids.restore_scope = true;
             let o = crate::production::new_organization(&mut world, def, k, at, yaw, None);
+            crate::player_orders::restore_formation(&mut world, o, org.formation)?;
             kept.insert(index, Kept::Org(o));
             world.orgs[o as usize].anchor = at;
             let member_entries: Vec<usize> = (0..things.entries.len()).filter(|&m| things.entries[m].organization.is_some_and(|(of, _)| of == index)).collect();
@@ -403,7 +418,6 @@ pub fn restore(
             }
             world.ids.restore_scope = false;
             world.ids.clear_request(index);
-            world.books.org_mut(o).saved_techs = Some(world.books.kingdom(k).map_or(0, |b| b.technologies.len()));
             for (slot, component) in &thing.components {
                 if *slot == 17
                     && let SavedComponent::Experience { word_08, .. } = component
@@ -425,11 +439,28 @@ pub fn restore(
         }
     }
 
-    // The zones as the things stand (what this admits to the cities is the save's to
-    // say: the lists below replace its registrations), then the record pass's draws on
-    // the stream the GWORLD chunk holds.
-    crate::supply::tick(&mut world);
+    // Stamp `saved_techs` after all saved structures finish spawning so
+    // `kind=0xa` TechnologyProperty re-adds during load do not invalidate
+    // `zones::stale_radii` for earlier loaded things.
+    for kept_item in kept.values() {
+        match *kept_item {
+            Kept::Actor(a) => {
+                let rev = world.actors[a as usize].kingdom.and_then(|k| world.books.kingdom(k)).map_or(0, |b| b.tech_revision);
+                world.books.actor_mut(a).saved_techs = Some(rev);
+            }
+            Kept::Org(o) => {
+                let k = world.orgs[o as usize].kingdom;
+                let rev = world.books.kingdom(k).map_or(0, |b| b.tech_revision);
+                world.books.org_mut(o).saved_techs = Some(rev);
+            }
+        }
+    }
+
+    // Restore saved component values (morale, health, supply stock/relay) before
+    // `supply::init_loaded` (`0x58B0E0 -> 0x58AE10(0.0)` with `0x4F0460` active
+    // during `0x4FC600`), then run record pass draws on the stream the GWORLD chunk holds.
     saved_component_values(&mut world, &things, &kept);
+    crate::supply::init_loaded(&mut world);
     world.native_rng = stream;
     record_pass_draws(&mut world, &things, &kept);
 
@@ -440,6 +471,10 @@ pub fn restore(
     }
     if let Some(saved) = &map.saved_deferred {
         restore_lists(&mut world, saved, &[DEFERRED, THINK], aa_world::queues::Kind::Deferred, &kept, &slot_kingdom, &things);
+    }
+    if let Some(mut e) = crate::fog::take_engine(&mut world) {
+        e.sync_registered(&world);
+        crate::fog::put_engine(&mut world, e);
     }
     crate::scheduler::sync_clock(&mut world);
 
@@ -459,20 +494,39 @@ pub fn restore(
     // The economy as it stands; 0x4F1E10's statistics start over (see the notes).
     crate::statistics::start_world(&mut world);
     crate::economy::refresh(&mut world);
+    // 0058a470: restored Structure queue items hold their saved `current_upkeep`
+    // in the kingdom's consumption (`0x4E48C0`).
+    let queued_upkeep: Vec<(crate::world::KingdomId, Vec<f32>)> = world
+        .books
+        .actors
+        .iter()
+        .enumerate()
+        .filter_map(|(a, b)| {
+            let actor = world.actors.get(a)?;
+            (actor.alive && !actor.removed && !b.queue.items.is_empty())
+                .then_some(actor.kingdom?)
+                .map(|k| (k, b))
+        })
+        .flat_map(|(k, b)| {
+            b.queue
+                .items
+                .iter()
+                .filter(|it| !it.current_upkeep.is_empty())
+                .map(move |it| (k, it.current_upkeep.clone()))
+        })
+        .collect();
+    for (k, upkeep) in queued_upkeep {
+        crate::economy::adjust_consumption(&mut world, k, &upkeep, true);
+    }
     for k in 0..world.kingdoms.len() as u32 {
         crate::economy::publish(&mut world, k);
     }
-    let (resumed, idle_performers) = apply_saved_minds(&mut world, &things, &kept);
-    if idle_performers > 0 {
-        notes.push(format!(
-            "not restored: {idle_performers} abilities under way past the turret wait (their Performers' timed events are on the deferred queue): they start idle"
-        ));
-    }
+    let resumed = apply_saved_minds(&mut world, &things, &kept);
     world.begin_battle();
 
     if resumed > 0 {
         notes.push(format!(
-            "a rendition: {resumed} Minds on a state aa-play does not host (a kill, a guard, a retreat, an explore) had their saved commands given again as new orders"
+            "a rendition: {resumed} Minds on a state aa-play does not host (a lone kill, a retreat, an explore) had their saved commands given again as new orders"
         ));
     }
     notes.push(format!(
@@ -497,7 +551,7 @@ pub fn restore(
         }
     }
     notes.push(
-        "not restored, aa-play has no place for them yet: a Mobile Deployment under way, fog memories (GObject's sightings), \
+        "not restored, aa-play has no place for them yet: packing a building into a truck, fog memories (GObject's sightings), \
          kingdom statistics, the AI's state, recruit lists, GGroups, trigger state, denizen groups in flight"
             .to_owned(),
     );
@@ -510,11 +564,10 @@ pub fn restore(
 /// (+1D8's records through 51FE60), the rout (+21C), the reform (+1C8), the exhausted
 /// state, and the order a Move state walks. No draws.
 ///
-/// A rendition, said so in the notes: a state `aa-play` does not host as a Mind (a kill,
-/// a guard, a retreat, an explore) is entered by giving its saved command again as a new
-/// order. Natively nothing is ordered here; the stream stays the load's. Returns how many,
-/// and how many active Performers [`restore_performers`] left idle.
-fn apply_saved_minds(world: &mut World, things: &SavedThings, kept: &BTreeMap<usize, Kept>) -> (u32, u32) {
+/// A rendition, said so in the notes: a state `aa-play` does not host as a Mind (a lone
+/// kill, a retreat, an explore) is entered by giving its saved command again as a new
+/// order. Natively nothing is ordered here; the stream stays the load's. Returns how many.
+fn apply_saved_minds(world: &mut World, things: &SavedThings, kept: &BTreeMap<usize, Kept>) -> u32 {
     use aa_mind::saved_load::{Saved, decode};
     use crate::world::{Order, Unit};
     crate::movement::restore_saved_minds(world, kept);
@@ -522,7 +575,8 @@ fn apply_saved_minds(world: &mut World, things: &SavedThings, kept: &BTreeMap<us
     let now = world.time;
     let mut st = std::mem::take(&mut world.combat);
     st.prepare(world);
-    let idle = restore_performers(world, &mut st, things, kept);
+    restore_performers(world, &mut st, things, kept);
+    restore_defenders(world, &mut st, things, kept);
     let mut again = Vec::new();
     for (&index, &k) in kept {
         let entry = &things.entries[index];
@@ -535,9 +589,11 @@ fn apply_saved_minds(world: &mut World, things: &SavedThings, kept: &BTreeMap<us
                 let Ok((Saved::Regiment(r), _)) = decode(Kind::Regiment, bytes) else { continue };
                 let Some(base) = r.base.as_ref() else { continue };
                 let state = entry.thing.record.actor.as_ref().map_or(0, |a| a.state_low);
+                let state_high = entry.thing.record.actor.as_ref().and_then(|a| a.state_high).unwrap_or(0);
                 let i = o as usize;
                 st.orgs[i].exhausted = state & STATE_MIND_EXHAUSTED != 0;
                 st.orgs[i].entrenched = state & STATE_ENTRENCHED != 0;
+                st.orgs[i].targeted_state = state_high & STATE_HIGH_TARGETED != 0;
                 for &[priority, gtid] in r.engage_records.iter().flatten() {
                     let target = match world.ids.thing(gtid) {
                         Some(crate::ids::Thing::Actor(a)) => crate::combat::TargetRef::Actor(a),
@@ -552,11 +608,38 @@ fn apply_saved_minds(world: &mut World, things: &SavedThings, kept: &BTreeMap<us
                         _ => None,
                     })
                 };
+                // The Kill state's reported actor state (0x51D8F0) depends on the
+                // command already in the Mind at +20, including a move onto an enemy.
+                st.orgs[i].kill_is_move = base.current_command.as_ref()
+                    .and_then(|command| command.definition.as_deref())
+                    .is_some_and(|name| utf16(name).eq_ignore_ascii_case("move"));
                 let walks = saved_walk(base);
                 let top = base.stack.as_ref().and_then(|s| s.first().copied());
+                let mind_key = crate::minds::ORGANIZATION_MIND | o;
+                let guard_in_stack = world.books.minds.state(mind_key, CAI_GUARD).is_some_and(|s| {
+                    world
+                        .books
+                        .minds
+                        .arena
+                        .minds
+                        .get(&crate::minds::mind_id(mind_key))
+                        .is_some_and(|m| m.stack.iter().any(|&slot| slot == Some(s)))
+                });
+                if guard_in_stack {
+                    world.orders.orgs.insert(o, crate::orders::MindState::Guard);
+                }
                 // The Mind holds the fighting states on the ports (`movement::regiment::fight`)
                 // unless its stack has a state that it does not.
                 let on_mind = crate::movement::fight_state(world, o).is_some();
+                let guard_on_mind = world.books.minds.top_offset(mind_key) == Some(CAI_GUARD);
+                let state_active = |offset: u32| {
+                    world
+                        .books
+                        .minds
+                        .state(mind_key, offset)
+                        .and_then(|s| world.books.minds.arena.states.get(&s))
+                        .is_some_and(|s| s.status == 2)
+                };
                 let named = |offset: u32| match word(offset).and_then(|g| world.ids.thing(g)) {
                     Some(crate::ids::Thing::Actor(a)) => Some(crate::combat::TargetRef::Actor(a)),
                     Some(crate::ids::Thing::Org(t)) => Some(crate::combat::TargetRef::Org(t)),
@@ -578,6 +661,37 @@ fn apply_saved_minds(world: &mut World, things: &SavedThings, kept: &BTreeMap<us
                             let order = Order::Attack { target: rep };
                             st.orgs[i].saved_order = Some(walks.unwrap_or(Order::Idle));
                             st.orgs[i].auto_order = Some(order.clone());
+                            st.orgs[i].seen_order = Some(order.clone());
+                            crate::movement::restored_order(world, Unit::Org(o), order);
+                        }
+                    }
+                    Some(CAI_GUARD) if guard_on_mind => {
+                        let order = if state_active(CAI_KILL) {
+                            named(CAI_KILL + 0x10)
+                                .and_then(|t| crate::combat::representative(world, t))
+                                .map(|target| Order::Attack { target })
+                        } else if state_active(CAI_MOVE) {
+                            let to = glam::Vec2::new(
+                                f32::from_bits(world.books.minds.word(mind_key, CAI_MOVE + 0x1c)),
+                                f32::from_bits(world.books.minds.word(mind_key, CAI_MOVE + 0x20)),
+                            );
+                            Some(Order::Move { to, attack_move: false })
+                        } else {
+                            None
+                        };
+                        let pushed = if state & (1 << 1) != 0 {
+                            Some(crate::movement::GuardActorState::Bombard)
+                        } else if state & (1 << 0) != 0 {
+                            Some(crate::movement::GuardActorState::Kill)
+                        } else if state & (1 << 8) != 0 {
+                            Some(crate::movement::GuardActorState::Move)
+                        } else if state & (1 << 6) != 0 {
+                            Some(crate::movement::GuardActorState::Guarding)
+                        } else {
+                            None
+                        };
+                        world.books.org_mut(o).guard_actor_state = pushed;
+                        if let Some(order) = order {
                             st.orgs[i].seen_order = Some(order.clone());
                             crate::movement::restored_order(world, Unit::Org(o), order);
                         }
@@ -632,6 +746,7 @@ fn apply_saved_minds(world: &mut World, things: &SavedThings, kept: &BTreeMap<us
         }
     }
     world.combat = st;
+    restore_saved_formations(world, things, kept);
     let mut resumed = 0;
     for index in again {
         let entry = &things.entries[index];
@@ -668,7 +783,11 @@ fn apply_saved_minds(world: &mut World, things: &SavedThings, kept: &BTreeMap<us
                 crate::world::Command::Attack { kingdom, units: vec![unit], target }
             }
             ("kill", None) if c.flags & 4 != 0 => crate::world::Command::Move { kingdom, units: vec![unit], to: at, attack_move: true },
-            ("guard", _) => order(crate::orders::ActorOrder::Guard { target: target_unit, at, aux: None }),
+            ("guard", _) => {
+                // 0x51F360: flag bit 3 supplies the guard direction (+0x20 / +0x24).
+                let aux = (c.flags & 8 != 0).then(|| glam::Vec2::new(f32::from_bits(c.auxiliary_bits[0]), f32::from_bits(c.auxiliary_bits[1])));
+                order(crate::orders::ActorOrder::Guard { target: target_unit, at, aux })
+            }
             ("retreat", _) if c.flags & 4 != 0 => order(crate::orders::ActorOrder::Retreat { target: target_actor, at }),
             ("explore", _) if c.flags & 4 != 0 => order(crate::orders::ActorOrder::Explore { at, scalar: None }),
             _ => continue,
@@ -677,7 +796,40 @@ fn apply_saved_minds(world: &mut World, things: &SavedThings, kept: &BTreeMap<us
         resumed += 1;
     }
     world.native_rng = stream;
-    (resumed, idle)
+    crate::morale::restore_saved_efficiency(world);
+    crate::movement::restore_saved_overlaps(world);
+    resumed
+}
+
+/// `0x57D130` -> `0x57BFF0`: Organization::Load clears `+0x74` and invokes `0x57BFF0` with `+0x70`;
+/// when the actor's Mind restores its `group 4` state bit, `0x57BFF0` selects the required formation
+/// and calls `0x57BF50` -> `0x57BEF0`, recomputing `+0x78` slot offsets with reassignment.
+fn restore_saved_formations(world: &mut World, things: &SavedThings, kept: &BTreeMap<usize, Kept>) {
+    for (&index, &k) in kept {
+        let Kept::Org(o) = k else { continue };
+        let entry = &things.entries[index];
+        if entry.organization.is_some() || entry.thing.mind.is_none() {
+            continue;
+        }
+        let Some(actor) = entry.thing.record.actor.as_ref() else { continue };
+        let bits = u64::from(actor.state_low) | (u64::from(actor.state_high.unwrap_or(0)) << 32);
+        let Ok(group4) = aa_actors::state::group(bits, 4) else { continue };
+        world.player_orders.current_formation.insert(o, None);
+        let Some(state) = group4 else { continue };
+        let def = world.data.def(world.orgs[o as usize].def);
+        let desired = crate::player_orders::desired_formation(world, o);
+        // ActorState::formation_required (Game/actor_states.tgi): BROKEN = None, COMBAT = combat, RETREAT = retreat, else DESIRED.
+        let required = match state.index {
+            2 | 3 | 9 | 10 | 11 | 14 | 18 => None,
+            0 | 1 | 4 | 6 => def.combat_formation.or(desired),
+            13 => def.retreat_formation.or(desired),
+            _ => desired,
+        };
+        if required.is_some() {
+            world.player_orders.current_formation.insert(o, required);
+            crate::movement::restore_saved_slots(world, o);
+        }
+    }
 }
 
 /// The PerformerComponent's Load 0x57F970 (its Save is 0x57FE50) over what `crate::combat`
@@ -688,24 +840,19 @@ fn apply_saved_minds(world: &mut World, things: &SavedThings, kept: &BTreeMap<us
 /// - +5C, the turret update being on, as `TurretState::active` of the turrets 0x57EF00
 ///   updates: those whose definition can reset (0x45DD10, byte +30).
 /// - Of a Performer that is its thing's active component (the record tail's +E4 is slot
-///   5): +10 the stage, +28 the target, +2C the point, +38 the ability's index and +34 its
-///   ability (+14[+38], which the Load sets), +3C the start, +40 the animation's length,
-///   +44 the event kind and +58 the turret. Only the turret wait (stage 0) and done (4)
-///   are taken: the other stages wait on timed events of the deferred queue, which
-///   `crate::combat` does not read back; those Performers start idle and are counted.
+///   5): +10 the stage (0/1/2/3/4, continuing from the restored Queue-0/3 events), +20 mana
+///   (multiplier * `mana_max`), +28 the target, +2C the point, +38 the ability's index and
+///   +34 its ability (+14[+38], restored even when inactive), +3C the start, +40 the
+///   animation's length, +44 the event kind and +58 the turret.
 ///
 /// - Each ability's +10, its last use, as the recharge left on the port.
 ///
-/// Not taken: +20 (a fraction of +24, a maximum the port has no place for), a turret's
-/// +18, and the abilities' other words.
-///
 /// On the native trace of a saved game's film (F06), the first update then draws what the
 /// original draws, value for value.
-fn restore_performers(world: &mut World, st: &mut crate::combat::CombatState, things: &SavedThings, kept: &BTreeMap<usize, Kept>) -> u32 {
+fn restore_performers(world: &mut World, st: &mut crate::combat::CombatState, things: &SavedThings, kept: &BTreeMap<usize, Kept>) {
     use crate::combat::x87;
     use aa_body::F32;
     let data = world.data.clone();
-    let mut idle = 0;
     for (&index, k) in kept {
         let Kept::Actor(a) = *k else { continue };
         let thing = &things.entries[index].thing;
@@ -752,27 +899,27 @@ fn restore_performers(world: &mut World, st: &mut crate::combat::CombatState, th
         for (s, t) in c.turrets.iter_mut().zip(&def.turrets) {
             s.active = on && t.can_reset;
         }
+        // 0x57FA2E..0x57FABC: Performer +0x34 is restored even when current_component != 5.
+        c.performer.last_ability = usize::try_from(p.ability_index).ok().and_then(|k| abilities.get(k).copied()).map(|w| w as usize);
         let current = thing.tail.as_ref().is_some_and(|t| t.current_component == 5);
         if !current {
             continue;
         }
         let stage = p.word_10 as i32;
-        if stage != 0 && stage != crate::combat::performer::DONE {
-            idle += 1;
-            continue;
-        }
         let target_id = match world.ids.thing(p.word_28) {
             Some(crate::ids::Thing::Actor(t)) => t + 1,
             _ => 0,
         };
+        // 0x57F9CA..0x57F9FD: mana = multiplier * mana_max, clamped to 0.0 when < 0 or NaN.
+        let mana_val = (f64::from(f32::from_bits(p.multiplier_20)) * f64::from(def.mana_max)) as f32;
+        let mana = if mana_val < 0.0 || mana_val.is_nan() { F32::ZERO } else { F32(mana_val.to_bits()) };
         c.performer.current = true;
-        c.performer.events.clear();
         c.performer.state = Some(aa_combat::performer::Performer {
             owner: a,
             stage,
             active_ability: usize::try_from(p.ability_index).ok().and_then(|k| abilities.get(k).copied()),
             abilities,
-            mana: F32::ZERO,
+            mana,
             target_id,
             target_position: [F32(p.words_2c_30[0]), F32(p.words_2c_30[1])],
             active_index: p.ability_index,
@@ -783,7 +930,74 @@ fn restore_performers(world: &mut World, st: &mut crate::combat::CombatState, th
             turret_index: p.word_58 as i32,
         });
     }
-    idle
+}
+
+/// `Defender::Load` (`0x567020..0x567139`): restore per-ability recharge and target
+/// (`+0x14`) plus the `+0x24` engaged-target `(gtid, count)` list.
+fn restore_defenders(world: &mut World, st: &mut crate::combat::CombatState, things: &SavedThings, kept: &BTreeMap<usize, Kept>) {
+    use crate::combat::{TargetRef, x87};
+    let data = world.data.clone();
+    let now = world.time;
+    for (&index, k) in kept {
+        let Kept::Actor(a) = *k else { continue };
+        let thing = &things.entries[index].thing;
+        let Some(d) = thing.components.iter().find_map(|(_, c)| if let SavedComponent::Defender(d) = c { Some(d) } else { None }) else {
+            continue;
+        };
+        let i = a as usize;
+        let def = data.def(world.actors[i].def);
+        let weapons: Vec<usize> = def.weapons.iter().enumerate().filter(|(_, w)| w.defender).map(|(k, _)| k).collect();
+        let multiplier = crate::special_ops::mods(world, a).map_or(1.0, |m| (1.0 + m.recharge).max(st.rules().clamp_multiply));
+        let mut targets: Vec<(usize, Option<u32>)> = weapons.iter().map(|&w| (w, None)).collect();
+        if let Some(saved_abilities) = &d.abilities {
+            for (slot_idx, saved) in saved_abilities.values.iter().enumerate() {
+                let Some(e) = weapons.len().checked_sub(1).map(|last| slot_idx.min(last)) else { break };
+                let weapon = weapons[e];
+                let last_use = f32::from_bits(saved.word_10);
+                let w = &def.weapons[weapon];
+                let left = if last_use > -f32::MAX {
+                    x87::store(x87::sub(x87::load(w.recharge_time / multiplier), x87::sub(x87::load(now), x87::load(last_use)))).max(0.0)
+                } else {
+                    0.0
+                };
+                if let Some(r) = world.actors[i].combat.recharge.get_mut(weapon) {
+                    *r = left;
+                }
+                targets[e].1 = match world.ids.thing(saved.word_14) {
+                    Some(crate::ids::Thing::Actor(t)) => Some(t),
+                    _ => None,
+                };
+            }
+        }
+        let mut engaged: Vec<(TargetRef, u32)> = Vec::new();
+        if let Some(pairs) = &d.pairs {
+            for &[gtid, count] in &pairs.values {
+                let target = match world.ids.thing(gtid) {
+                    Some(crate::ids::Thing::Actor(t)) => Some(TargetRef::Actor(t)),
+                    Some(crate::ids::Thing::Org(o)) => Some(TargetRef::Org(o)),
+                    _ => None,
+                };
+                if let Some(t) = target {
+                    engaged.push((t, count));
+                }
+            }
+        } else {
+            // `0x5670FF..0x567132`: version < 2 populates `+0x24` from ability `+0x14`.
+            for &(_, target) in &targets {
+                if let Some(t) = target {
+                    let tr = match world.actors.get(t as usize).and_then(|x| x.org) {
+                        Some(o) => TargetRef::Org(o),
+                        None => TargetRef::Actor(t),
+                    };
+                    engaged.push((tr, 0));
+                }
+            }
+        }
+        if let Some(c) = st.actors.get_mut(i) {
+            c.defender.targets = targets;
+            c.defender.engaged = engaged;
+        }
+    }
 }
 
 /// The walk a saved Mind's command asks for: a `move` or a `kill` at a point.
@@ -874,9 +1088,36 @@ fn saved_component_values(world: &mut World, things: &SavedThings, kept: &BTreeM
                             world.actors[i].health = if max == base { loaded } else { (f64::from(loaded) / f64::from(base) * f64::from(max)) as f32 };
                         }
                         SavedComponent::Supply(supply) => {
-                            let max = world.data.def(world.actors[i].def).supply_stockpile_max;
-                            if let Some(w) = supply.amount_multiplier_bits {
-                                world.books.actor_mut(a).supply_stock = max * f32::from_bits(w);
+                            let d = world.data.def(world.actors[i].def);
+                            let relay = supply.word_1c.and_then(|gtid| match world.ids.thing(gtid) {
+                                Some(crate::ids::Thing::Actor(r)) => Some(r),
+                                _ => None,
+                            });
+                            let stock = if d.supply_relay {
+                                supply.amount_multiplier_bits.map_or(0.0, |w| (f64::from(d.supply_stockpile_max) * f64::from(f32::from_bits(w))) as f32)
+                            } else {
+                                0.0
+                            };
+                            let b = world.books.actor_mut(a);
+                            b.supply_stock = stock;
+                            b.supply_relay = relay;
+                        }
+                        SavedComponent::City { words: Some(list), .. } => {
+                            let blocks: Vec<u32> = list
+                                .values
+                                .iter()
+                                .filter_map(|&raw| match world.ids.thing(raw) {
+                                    Some(crate::ids::Thing::Actor(b)) => Some(b),
+                                    _ => None,
+                                })
+                                .collect();
+                            world.books.actor_mut(a).city_blocks = blocks;
+                        }
+                        SavedComponent::Structure(s) => {
+                            if let Some(raw) = s.word_34.filter(|&g| g != 0)
+                                && let Some(crate::ids::Thing::Actor(city)) = world.ids.thing(raw)
+                            {
+                                world.books.actor_mut(a).block_of = Some(city);
                             }
                         }
                         _ => {}
@@ -984,12 +1225,26 @@ fn apply_actor(world: &mut World, a: u32, thing: &SavedThing, _index: usize, _no
     let def = world.actors[a as usize].def;
     let kingdom = world.actors[a as usize].kingdom;
     let max = crate::production::max_health(world, kingdom, def);
-    // A thing's height after the load is the ground under it, whatever word the save holds
-    // (it lags, 0x4EEB40): on the traces of two films, every thing that stands.
-    let z = world.map.height_at(glam::Vec2::new(position[0], position[1]));
+    // `0x4EFAD0..0x4EFB06`: bit 21 (naval) -> GetHeight(0x123) = max(ground, base - 0.5),
+    // bit 12 (airborne/projectile) -> preserve saved Z verbatim, else GetHeight(0x122) = ground.
+    let flags = world.data.def(def).thing_flags;
+    let z = if flags & (1 << 21) != 0 {
+        let ground = world.map.height_at(glam::Vec2::new(position[0], position[1]));
+        if let Some(n) = &world.map.native_terrain {
+            let water = (f64::from(n.base_height(position[0], position[1])) - 0.5) as f32;
+            if water > ground { water } else { ground }
+        } else {
+            ground
+        }
+    } else if flags & (1 << 12) != 0 {
+        position[2]
+    } else {
+        world.map.height_at(glam::Vec2::new(position[0], position[1]))
+    };
     let actor = &mut world.actors[a as usize];
     actor.pos = glam::Vec3::new(position[0], position[1], z);
     let state = thing.record.actor.as_ref().map_or(0, |p| p.state_low);
+    let state_high = thing.record.actor.as_ref().and_then(|p| p.state_high).unwrap_or(0);
     for (slot, component) in &thing.components {
         if *slot == 0
             && let SavedComponent::Body(body) = component
@@ -1002,15 +1257,30 @@ fn apply_actor(world: &mut World, a: u32, thing: &SavedThing, _index: usize, _no
     // The saved list also holds what the kingdom's properties gave the thing (0x4E3AD0
     // -> 0x4CEF10), which aa-play applies from the kingdom's own list.
     let of_kingdom: Vec<String> = kingdom.and_then(|k| world.books.kingdom(k)).map_or_else(Vec::new, |b| b.technologies.clone());
+    // MobileDeployment +14 is the absolute completion time (0x5757C0).
+    // A saved in-place unpack already owns the building and its GTID.
+    let deploy = if state & STATE_UNPACKING != 0 {
+        thing.components.iter().find_map(|(_, c)| {
+            let SavedComponent::MobileDeployment { word_14: Some(end), .. } = c else { return None };
+            let done_at = f32::from_bits(*end);
+            let started = done_at - world.data.def(def).unpacking_length;
+            Some(crate::books::Deployment { kind: crate::books::DeployKind::Unpacking, into: def, started, done_at })
+        })
+    } else { None };
+    if let Some(d) = &deploy {
+        actor.activity = crate::world::Activity::Unpacking;
+        actor.activity_since = d.started;
+    }
     let books = world.books.actor_mut(a);
-    books.saved_techs = Some(of_kingdom.len());
+    books.deploy = deploy;
     books.saved_siege = state & STATE_UNDER_SIEGE != 0;
     books.out_of_supply = state & STATE_OUT_OF_SUPPLY != 0;
     books.constructing = state & STATE_CONSTRUCTION != 0;
+    books.disabled = books.deploy.is_none() && state_high & STATE_HIGH_DISABLED != 0;
     books.properties = thing
         .properties
         .iter()
-        .filter(|p| p.state.byte_10.unwrap_or(0) == 0)
+        .filter(|p| p.state.byte_10.unwrap_or(0) == 0 && p.state.word_08 != Some(0xa))
         .map(|p| p.id())
         .filter(|id| !of_kingdom.iter().any(|t| t.eq_ignore_ascii_case(id)))
         .collect();

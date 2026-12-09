@@ -352,7 +352,7 @@ pub(crate) fn stale_radii(world: &World, key: Key) -> bool {
         Key::Actor(a) => (world.books.actor(a).and_then(|b| b.saved_techs), world.actors.get(a as usize).and_then(|x| x.kingdom)),
         Key::Org(o) => (world.books.org(o).and_then(|b| b.saved_techs), world.orgs.get(o as usize).map(|x| x.kingdom)),
     };
-    saved.is_some_and(|n| kingdom.and_then(|k| world.books.kingdom(k)).is_some_and(|b| b.technologies.len() == n))
+    saved.is_some_and(|rev| kingdom.and_then(|k| world.books.kingdom(k)).is_some_and(|b| b.tech_revision == rev))
 }
 
 /// The detection component's ZOD radius `+0x14` (`0x56EA10`: `0x45D790` of
@@ -365,9 +365,9 @@ pub fn zod_radius(world: &World, key: Key, d: &DefDetection) -> f32 {
 }
 
 /// The DETECTION_RANGE ADD sum of what decides it, unchanged between ticks:
-/// the definition, the kingdom and how many technologies it has. A thing with
-/// map properties of its own is not kept.
-type ZodKey = (DefId, Option<KingdomId>, usize);
+/// the definition, the kingdom, its technology revision, and handicap flag.
+/// A thing with map properties of its own is not kept.
+type ZodKey = (DefId, Option<KingdomId>, u64, bool);
 
 /// Zone state of one actor or organization.
 #[derive(Clone, Debug, Default)]
@@ -696,7 +696,7 @@ impl Engine {
     }
 
     /// `0x5709D0`: the byte `+0x1C` of member `a`: the organization's leader
-    /// (`+0x7C +0x40`), or (actor `+0x100` bit 24 clear, not bound) its
+    /// (`+0x7C +0x40`), or (actor `+0x100` bit 24 clear, not falling) its
     /// organization has a zone 4 and virtual `+0x130(zone, 0)` -> `0x4EA2C0`
     /// finds that zone on a tile under the member. On a change: `0x4D4130`
     /// (the terrain, not kept here); `0x578ED0` -> `0x522840` when it joins
@@ -705,7 +705,9 @@ impl Engine {
     pub fn element_update(&mut self, world: &World, a: ActorId) {
         let Some(Some((o, old))) = self.parts.member.get(a as usize).copied() else { return };
         let key = org_key(o);
-        let byte = leader_of(world, o) == Some(a) || self.holds(actor_key(a), key, 1 << ZOC);
+        // 0x5709E4: the leader is attached; 0x5709E9..0x5709F8: any other member
+        // falling (actor +0x100 bit 24) is not, without the zone test.
+        let byte = leader_of(world, o) == Some(a) || (!crate::transport::is_falling(world, a) && self.holds(actor_key(a), key, 1 << ZOC));
         if byte == old {
             return;
         }
@@ -739,6 +741,64 @@ impl Engine {
     /// Organization `+0x148[4]`: it has its ZOC.
     pub fn has_zoc(&self, o: OrgId) -> bool {
         self.parts.orgs.get(o as usize).is_some_and(|s| s.zones.slots.get(ZOC as usize).is_some_and(Option::is_some))
+    }
+
+    /// Organization `+0x148[4] + 8`: active ZOC radius (`0x51FCAD` / `0x51FE14`).
+    pub fn org_zoc_radius(&self, o: OrgId) -> Option<f32> {
+        let z = self.parts.orgs.get(o as usize)?.zone(ZOC)?;
+        z.active().then(|| f32::from_bits(z.radius_bits))
+    }
+
+    /// `0x51FD0C..0x51FD8A`: `0x554DD0(map, target, false, null)` tile walk checking
+    /// `0x54EF40(org's zone 4)` on every tile overlapping `target` (and the centre tile).
+    pub fn org_zoc_covers_shape(&self, target: &aa_spatial::geometry::Placement, o: OrgId) -> bool {
+        let g = self.parts.geometry;
+        let grid = grid_of(&g);
+        let Ok(rect) = aa_spatial::geometry::tile_rectangle(&grid, target, PC) else { return false };
+        let cell_f = f32::from_bits(g.tile_size_bits);
+        let Ok(tile_shape) = aa_rules::objects::shape(2, &[g.tile_size_bits], PC) else { return false };
+        let tile_shape = aa_spatial::collision::Shape {
+            kind: tile_shape.words[0],
+            radius_bits: tile_shape.words[1],
+            bounds: [tile_shape.words[2], tile_shape.words[3], tile_shape.words[4], tile_shape.words[5]],
+        };
+        let half = (f64::from(cell_f) * 0.5) as f32;
+        let px = f32::from_bits(target.position[0]);
+        let py = f32::from_bits(target.position[1]);
+        let extent_x = f32::from_bits(g.extent_bits[0]);
+        let extent_y = f32::from_bits(g.extent_bits[1]);
+        let center_cell = if px >= 0.0 && px < extent_x && py >= 0.0 && py < extent_y {
+            Some(((px as i32) >> g.shift, (py as i32) >> g.shift))
+        } else {
+            Some((rect.min[0], rect.min[1]))
+        };
+        let org = org_key(o);
+        for y in rect.min[1]..=rect.max[1] {
+            for x in rect.min[0]..=rect.max[0] {
+                if x < 0 || y < 0 || x >= g.width || y >= g.height {
+                    continue;
+                }
+                let keep = if Some((x, y)) == center_cell {
+                    true
+                } else {
+                    let cx = ((x << g.shift) as f64 + f64::from(half)) as f32;
+                    let cy = ((y << g.shift) as f64 + f64::from(half)) as f32;
+                    let tile_pl = aa_spatial::geometry::Placement {
+                        shape: tile_shape.clone(),
+                        facing: [0, 0xbf80_0000],
+                        position: [cx.to_bits(), cy.to_bits()],
+                    };
+                    aa_spatial::shape_overlap::overlaps(target, &tile_pl, PC).unwrap_or(false)
+                };
+                if keep {
+                    let t = (y * g.width + x) as usize;
+                    if self.map.tiles.get(t).and_then(|x| x.set).is_some_and(|set| aa_zones::query::contains(&self.map.pool, set, org, 1 << ZOC).unwrap_or(false)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Target virtual `+0x130(zone 4 of o, members)`, `0x4D4900`: an organization asked
@@ -1119,6 +1179,17 @@ impl Engine {
         }
     }
 
+    /// Refreshes `registered` from the restored scheduler queues after
+    /// `saved_world` loads `LISTS` over the pre-load `zones::ensure`.
+    pub(crate) fn sync_registered(&mut self, world: &World) {
+        for (i, s) in self.parts.actors.iter_mut().enumerate() {
+            s.registered = world.is_scheduled(crate::scheduler::Owner::Component(i as ActorId, DETECTION_SLOT));
+        }
+        for (o, s) in self.parts.orgs.iter_mut().enumerate() {
+            s.registered = world.is_scheduled(crate::scheduler::Owner::OrgComponent(o as OrgId, DETECTION_SLOT));
+        }
+    }
+
     /// The reveal sources (0x56EDC0) and kingdom reveal bytes (0x4CF110) of
     /// this update, read by the component ticks.
     fn prepare_reveal(&mut self, world: &World) {
@@ -1152,8 +1223,8 @@ impl Engine {
         if own || stale_radii(world, key) {
             return zod_radius(world, key, d);
         }
-        let techs = kingdom.and_then(|k| world.books.kingdom(k)).map_or(0, |b| b.technologies.len() + usize::from(b.handicap.is_some()));
-        let add = *self.parts.zod_adds.entry((def, kingdom, techs)).or_insert_with(|| modifier_add(world, key, "DETECTION_RANGE").unwrap_or(f32::NAN));
+        let (rev, handicap) = kingdom.and_then(|k| world.books.kingdom(k)).map_or((0, false), |b| (b.tech_revision, b.handicap.is_some()));
+        let add = *self.parts.zod_adds.entry((def, kingdom, rev, handicap)).or_insert_with(|| modifier_add(world, key, "DETECTION_RANGE").unwrap_or(f32::NAN));
         if add.is_nan() { d.zod } else { clamp_add(d.zod, add, self.parts.clamp_add) }
     }
 
@@ -1678,8 +1749,9 @@ fn shape_tiles(g: &MapGeometry, d: &DefDetection, pos: Vec2, facing: f32, listed
 /// building or a city, and an aircraft Mind answers none `0x4C9FA0`): an
 /// engaged thing's RZOD shows to the kingdoms it attacks. A member's weapon
 /// target is not an engager: nothing but those three and the Defender
-/// (`0x567140`, not bound) writes `+0x118`. The Defender's `+0x24` list and
-/// a denizen's threats (`0x569300`) have no source yet.
+/// (`0x567140 -> 0x4D3990`) writes `+0x118`; Defender `+0x24` (`0x56EECF..0x56EF34`)
+/// unconditionally reveals the Defender to each engaged target's kingdom. A
+/// denizen's threats (`0x569300`) have no source yet.
 fn engagements(world: &World) -> (Vec<u32>, Vec<u32>) {
     let mut actors = vec![0u32; world.actors.len()];
     let mut orgs = vec![0u32; world.orgs.len()];
@@ -1691,8 +1763,8 @@ fn engagements(world: &World) -> (Vec<u32>, Vec<u32>) {
         }
     };
     let owner = |t: crate::combat::TargetRef| match t {
-        crate::combat::TargetRef::Actor(a) => world.actors.get(a as usize).and_then(|x| x.kingdom),
-        crate::combat::TargetRef::Org(o) => world.orgs.get(o as usize).map(|x| x.kingdom),
+        crate::combat::TargetRef::Actor(a) => world.actors.get(a as usize).filter(|x| x.alive && !x.removed).and_then(|x| x.kingdom),
+        crate::combat::TargetRef::Org(o) => world.orgs.get(o as usize).filter(|x| x.alive).map(|x| x.kingdom),
     };
     if reverse {
         for a in world.actors.iter().filter(|a| a.alive && !a.removed) {
@@ -1718,6 +1790,34 @@ fn engagements(world: &World) -> (Vec<u32>, Vec<u32>) {
                 *m |= attacker(e.attacker);
             }
         }
+        if let Some(actor) = world.actors.get(a).filter(|x| x.alive && !x.removed) {
+            // `0x56EECF..0x56EF34`: Defender `+0x24` engaged targets reveal this actor
+            // to each target's owner kingdom (unconditional, not gated on reverse RZOD).
+            if let Some(m) = actors.get_mut(a) {
+                for &(t, _) in &c.defender.engaged {
+                    *m |= bit(owner(t));
+                }
+            }
+            // `0x567140 -> 0x4D3990`: Defender ability targets hold this Defender on
+            // the target's `+0x118` engagers list.
+            let def_bit = bit(actor.kingdom);
+            if def_bit != 0 {
+                for t in c.defender.engaged_with(world) {
+                    match t {
+                        crate::combat::TargetRef::Actor(t) => {
+                            if let Some(m) = actors.get_mut(t as usize) {
+                                *m |= def_bit;
+                            }
+                        }
+                        crate::combat::TargetRef::Org(o) => {
+                            if let Some(m) = orgs.get_mut(o as usize) {
+                                *m |= def_bit;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     for (o, s) in world.combat.orgs.iter().enumerate() {
         for e in &s.attacked_by {
@@ -1727,12 +1827,6 @@ fn engagements(world: &World) -> (Vec<u32>, Vec<u32>) {
         }
         let Some(g) = world.orgs.get(o).filter(|g| g.alive) else { continue };
         for e in &s.engage {
-            // a kill order's target (`KKC_CAIStateKill`) is in `engage` here,
-            // not natively: the state does not touch +0x1DC or +0x118 (the
-            // Berlin film: kill orders from 3297, no zone 1 anywhere)
-            if s.explicit == Some(e.target) {
-                continue;
-            }
             match e.target {
                 crate::combat::TargetRef::Actor(a) => {
                     if let Some(m) = actors.get_mut(a as usize) {
@@ -1747,7 +1841,7 @@ fn engagements(world: &World) -> (Vec<u32>, Vec<u32>) {
             }
         }
         if reverse
-            && let Some(t) = s.current_target().filter(|t| s.explicit != Some(*t))
+            && let Some(t) = s.current_target()
             && let Some(m) = orgs.get_mut(o)
         {
             *m |= bit(owner(t));

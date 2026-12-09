@@ -7,9 +7,9 @@
 //! (ActorData+548). Command::Deploy gives the truck (or its HQ organization)
 //! Order::Deploy; the movement owner drives it there. Once it stands at the
 //! spot the truck is replaced by the building, which plays its unpacking for
-//! the building's unpacking_length and is disabled meanwhile (no production,
-//! no supply zone, paused queue). Command::Pack runs packing_length and
-//! replaces the building by its truck at packed_position_offset turned by
+//! the building's unpacking_length (no supply zone and paused queue while
+//! unpacking; economy provision is gated by `0x56F9A0`). Command::Pack runs
+//! packing_length and replaces the building by its truck at packed_position_offset turned by
 //! the building facing, facing packed_orientation (turned the same way).
 //! Packing needs pack_health_min of the building's health.
 use crate::books::{DeployKind, Deployment, Notice};
@@ -42,6 +42,7 @@ pub fn command(world: &mut World, command: &Command) -> Result<(), String> {
             if let Some(o) = world.actors[truck as usize].org {
                 world.orgs[o as usize].order = order;
             }
+            crate::movement::begin_deploy(world, truck, at, facing);
             Ok(())
         }
         Command::Pack { kingdom, building } => {
@@ -365,7 +366,7 @@ fn replace(world: &mut World, old: ActorId, def: DefId, pos: Vec2, facing: f32) 
     // The new actor takes the old one's GTID (the film: the unpacked HQ keeps
     // its truck's id); the old one's trailer is destroyed with it.
     world.ids.replace_actor(old);
-    let new = crate::production::spawn_single(world, def, kingdom, pos, facing);
+    let new = crate::production::spawn_single_no_overlaps(world, def, kingdom, pos, facing);
     world.ids.drop_request();
     {
         let n = &mut world.actors[new as usize];
@@ -394,11 +395,34 @@ fn replace(world: &mut World, old: ActorId, def: DefId, pos: Vec2, facing: f32) 
     }
     let placed = world.books.actor(old).and_then(|b| b.placed);
     world.books.actor_mut(new).placed = placed;
+    // 0x4D6130 -> 0x4D5EA0 -> 0x4DFF30: the replaced actor leaves its command group.
+    crate::orders::group::leave(world, crate::world::Unit::Actor(old));
+    crate::combat::remove_actor_technologies(world, old);
     let o = &mut world.actors[old as usize];
     o.removed = true;
     o.order = Order::Idle;
+    // 0x566421 -> 0x4D04B0 makes `old` non-blocking before creating `new`; collect
+    // `new`'s initial overlaps once `old` is removed and `new.org` is assigned.
+    crate::movement::actor_created_overlaps(world, new);
     world.books.notices.push(Notice::Replaced { old, new });
+    // 0x4FA030 -> 0x4D7230 -> 0x570020 -> 0x4E4930: EconomyComponent::InitExisting
+    // refreshes kingdom economy immediately when the replacement actor is created.
+    crate::economy::refresh(world);
     new
+}
+
+pub(crate) const MOBILE_SLOT: u8 = 19;
+
+/// The unpack completion callback (0x576319). The supply and detection
+/// components become available in this update, after the saved queue fires.
+pub(crate) fn finish_unpack(world: &mut World, a: ActorId) {
+    if !live(world, a) || !crate::zones::unpacking(world, a) {
+        return;
+    }
+    world.books.actor_mut(a).deploy = None;
+    world.set_activity(a, Activity::Idle);
+    world.events.push(Event::Deployed { building: a });
+    crate::creation::unpack_end(world, a);
 }
 
 pub fn tick(world: &mut World) {
@@ -415,13 +439,12 @@ pub fn tick(world: &mut World) {
             }
             match d.kind {
                 DeployKind::Unpacking => {
-                    world.books.actor_mut(a).deploy = None;
-                    world.set_activity(a, Activity::Idle);
-                    world.events.push(Event::Deployed { building: a });
-                    // The deferred end of the unpacking makes the components left
-                    // out at creation (0x576319 -> 0x4D21A0(1)): queue 1 for each,
-                    // and the Supply's first 0x58AE10.
-                    crate::creation::unpack_end(world, a);
+                    // A restored Updatable fires in its saved bucket, which can
+                    // be one tick later than the animation deadline.
+                    let owner = crate::scheduler::Owner::Component(a, MOBILE_SLOT);
+                    if !world.sched.queues.has(owner.key(), crate::scheduler::DEFERRED, 0) {
+                        finish_unpack(world, a);
+                    }
                 }
                 DeployKind::Packing => {
                     let b = &world.actors[a as usize];
@@ -440,6 +463,20 @@ pub fn tick(world: &mut World) {
             continue;
         }
     }
+}
+
+/// Whether `unpack_now` (`0x575C80`) will replace `a` by its building.
+pub(crate) fn can_unpack_now(world: &World, a: ActorId) -> bool {
+    if !live(world, a) {
+        return false;
+    }
+    let actor = &world.actors[a as usize];
+    let Order::Deploy { at: _, facing } = actor.order else { return false };
+    let Some(building) = world.data.def(actor.def).unpacks_to else { return false };
+    let at = actor.pos.truncate() - Vec2::from(world.data.def(actor.def).packed_position_offset);
+    let (at, facing) = placement(world, building, at, facing);
+    let words = if world.data.def(building).axis_locked { NO_DIRECTION } else { crate::formation::facing_vector(facing) };
+    spot_clear_facing(world, building, at, words, Some(a)).is_ok()
 }
 
 /// `0x575C80` from `KKC_UAIStateUnpack` 0x5372B0: the building is created in

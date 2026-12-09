@@ -82,13 +82,6 @@ fn berlin_film_decodes_to_its_recorded_aggregates() {
     );
 }
 
-/// The original's world-RNG state at this film's first battle getter (the
-/// record-2 recruit), measured with RngTrace on two playbacks of the film
-/// (research/byte-exact/SYNC_LOG.md section 10): 6231 draws after the map's
-/// saved GWORLD state. The diagnostic replay below starts from it until
-/// aa-play models those draws.
-const MEASURED_FIRST_GETTER_STATE: u32 = 0x4F1E_05E7;
-
 fn print_difference(label: &str, report: &replay::ReplayReport) {
     eprintln!(
         "{label}: {} steps, {} checkpoints checked, {} matched; first difference {}",
@@ -163,30 +156,7 @@ fn berlin_film_replays_into_aa_play() {
     // things here without any pairing: every order of the film resolves. X2 has
     // its command now, so nothing is excepted.
     assert!(report.unresolved.is_empty(), "orders unresolved: {:?}", report.unresolved);
-    // Reached 2026-11-01 with the mapper's organization orders: checkpoints
-    // 17..544 match (research/byte-exact/PARITY-CENSUS.md has what stands
-    // between that and 266).
-    assert!(report.matched >= 32, "checkpoints 17..544 match ({} matched)", report.matched);
-    let first = report.first_difference.as_ref().map(|d| d.check);
-    if let Some(d) = &report.first_difference {
-        // The getters of the first interval are where the film needs them
-        // (one after each recruit) once the HQ selections resolve.
-        if d.check.tick == 17 {
-            assert_eq!(d.check.ours.0, d.check.film.0, "tick 17 entry count");
-        }
-    }
-
-    // Diagnostic until the battle-start draws are modelled: start from the
-    // measured state (aa-play draws nothing between battle start and the
-    // first getter) and report the next difference.
-    if first.is_some_and(|c| c.tick == 17 && c.ours.0 == c.film.0) {
-        let mut world = replay::build(&plan, &root, data, map).unwrap();
-        world.native_rng.state = MEASURED_FIRST_GETTER_STATE;
-        let next = replay::run(&film, &mut world, &registries, None, true);
-        print_difference("measured battle-start state", &next);
-        assert!(
-            next.matched >= 23,
-            "checkpoints 17..391 match from the measured state"
-        );
-    }
+    assert_eq!(report.checked, 266, "full Berlin recording");
+    assert_eq!(report.matched, report.checked, "every recorded checkpoint");
+    assert!(report.first_difference.is_none());
 }

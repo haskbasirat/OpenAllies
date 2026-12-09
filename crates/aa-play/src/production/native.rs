@@ -333,7 +333,13 @@ impl aa_production::World for Host<'_> {
         Ok(self.world.data.def(self.building_def()).supply_required)
     }
     fn actor_in_supply(&mut self, _queue: &mut Queue) -> R<bool> {
-        Ok(!self.world.books.out_of_supply(self.building))
+        // 0x58A1A3 -> 0x4D0C90: in supply when STATE_OUT_OF_SUPPLY is clear or
+        // the SupplyComponent (+0x8C) holds positive stockpile (+0x18 > 0.0).
+        if !self.world.books.out_of_supply(self.building) {
+            return Ok(true);
+        }
+        let has_supply = self.world.data.def(self.building_def()).has_supply && !crate::zones::unpacking(self.world, self.building);
+        Ok(has_supply && self.world.books.actor(self.building).is_some_and(|b| b.supply_stock > 0.0))
     }
     fn notify_pause(&mut self, _queue: &mut Queue, reason: i32) -> R<()> {
         let reason = match reason {
@@ -685,12 +691,7 @@ impl research::Research for Host<'_> {
     /// 0x4E3AD0: the kingdom gains the technology.
     fn kingdom_add_property(&mut self, kingdom: u32, definition: u32) -> R<()> {
         let Some(name) = property_of(self.world, definition).map(str::to_owned) else { return Err(err("unknown property")) };
-        let n = self.n();
-        let kb = self.world.books.kingdom_mut(kingdom, n);
-        if !kb.technologies.iter().any(|t| t.eq_ignore_ascii_case(&name)) {
-            kb.technologies.push(name);
-            crate::combat::kingdom_property_added(self.world, kingdom);
-        }
+        crate::combat::add_kingdom_technology(self.world, kingdom, name, None);
         Ok(())
     }
     fn when_researched(&mut self, _item: &ResearchItem) -> R<()> {

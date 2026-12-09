@@ -114,6 +114,11 @@ impl World {
 
     /// Route a command to the system that owns it. Refusals become events.
     pub fn apply(&mut self, command: Command) {
+        if let Some(reason) = crate::movement::invalid_target(self, &command) {
+            self.orders.next_aux = None;
+            self.refuse_order(&command, reason.into());
+            return;
+        }
         // (orders) 0x4ED360: a command to a selection.
         let Some(command) = crate::orders::group::selection(self, command) else {
             self.orders.next_aux = None;
@@ -150,34 +155,38 @@ impl World {
             self.orders.next_aux = None;
         }
         if let Err(reason) = result {
-            let kingdom = match command {
-                Command::Move { kingdom, .. }
-                | Command::Attack { kingdom, .. }
-                | Command::Stop { kingdom, .. }
-                | Command::Recruit { kingdom, .. }
-                | Command::RecruitWith { kingdom, .. }
-                | Command::CancelRecruit { kingdom, .. }
-                | Command::Deploy { kingdom, .. }
-                | Command::Pack { kingdom, .. }
-                | Command::Research { kingdom, .. }
-                | Command::Attach { kingdom, .. }
-                | Command::SetFormation { kingdom, .. }
-                | Command::SetRallyPoint { kingdom, .. }
-                | Command::Sell { kingdom, .. }
-                | Command::Detach { kingdom, .. }
-                | Command::Disband { kingdom, .. }
-                | Command::UseAbility { kingdom, .. }
-                | Command::Follow { kingdom, .. }
-                | Command::Bombard { kingdom, .. }
-                | Command::Repair { kingdom, .. }
-                | Command::Construct { kingdom, .. }
-                | Command::AirAttack { kingdom, .. }
-                | Command::AirRecon { kingdom, .. }
-                | Command::Order { kingdom, .. }
-                | Command::Select { kingdom, .. }
-                | Command::Hot { kingdom, .. } => kingdom,
-            };
-            self.events.push(crate::world::Event::Refused { kingdom, reason });
+            self.refuse_order(&command, reason);
         }
+    }
+
+    fn refuse_order(&mut self, command: &Command, reason: String) {
+        let kingdom = match command {
+            Command::Move { kingdom, .. }
+            | Command::Attack { kingdom, .. }
+            | Command::Stop { kingdom, .. }
+            | Command::Recruit { kingdom, .. }
+            | Command::RecruitWith { kingdom, .. }
+            | Command::CancelRecruit { kingdom, .. }
+            | Command::Deploy { kingdom, .. }
+            | Command::Pack { kingdom, .. }
+            | Command::Research { kingdom, .. }
+            | Command::Attach { kingdom, .. }
+            | Command::SetFormation { kingdom, .. }
+            | Command::SetRallyPoint { kingdom, .. }
+            | Command::Sell { kingdom, .. }
+            | Command::Detach { kingdom, .. }
+            | Command::Disband { kingdom, .. }
+            | Command::UseAbility { kingdom, .. }
+            | Command::Follow { kingdom, .. }
+            | Command::Bombard { kingdom, .. }
+            | Command::Repair { kingdom, .. }
+            | Command::Construct { kingdom, .. }
+            | Command::AirAttack { kingdom, .. }
+            | Command::AirRecon { kingdom, .. }
+            | Command::Order { kingdom, .. }
+            | Command::Select { kingdom, .. }
+            | Command::Hot { kingdom, .. } => kingdom,
+        };
+        self.events.push(crate::world::Event::Refused { kingdom: *kingdom, reason });
     }
 }

@@ -12,7 +12,7 @@
 //!   (0x74F310) until +0x38 is 1; both nodes store it (0x74BBB0), which the
 //!   staging row reads (0x69D6B2);
 //! * a client that has the same file reports status 1 at once; one whose
-//!   file differs sends nothing (0x770E8A).
+//!   file differs keeps its local copy and reports the conflict.
 //!
 //! The pieces are the ported, oracle-proven codecs (tests/file_transfer.rs);
 //! their composition here is a session of this port, not compared with the
@@ -41,6 +41,7 @@ struct Data {
     dir: PathBuf,
     /// The front end gives its profile directory and looks maps up.
     channel: bool,
+    installed: Option<PathBuf>,
 }
 impl LanData for Data {
     fn registries(&self) -> &NativeRegistries {
@@ -78,6 +79,10 @@ impl LanData for Data {
         d.push(u16::from(b'\\'));
         Some(d)
     }
+    fn transfer_source(&self, name: &Path) -> Option<PathBuf> {
+        let profile = self.dir.join(name);
+        Some(if profile.is_file() { profile } else { self.installed.as_ref()?.join(name) })
+    }
     fn map_lookup(&self, file: &[u16]) -> MapLookup {
         if !self.channel {
             return MapLookup::Unchecked;
@@ -107,7 +112,7 @@ fn data(dir: &Path) -> Box<Data> {
         reg.counts.insert(r.0, n);
     }
     reg.world_rule_kinds = vec![0; 7];
-    Box::new(Data { reg, dir: dir.to_path_buf(), channel: true })
+    Box::new(Data { reg, dir: dir.to_path_buf(), channel: true, installed: None })
 }
 
 fn config(name: &str) -> LanConfig {
@@ -172,12 +177,14 @@ fn map_bytes(len: usize) -> Vec<u8> {
 struct Seen {
     joined: bool,
     messages: Vec<String>,
+    rejected_downloads: Vec<String>,
 }
 fn note(seen: &mut Seen, events: Vec<LanEvent>) {
     for e in events {
         match e {
             LanEvent::Joined { .. } => seen.joined = true,
             LanEvent::Message { key, .. } => seen.messages.push(key),
+            LanEvent::DownloadFailed { reason, .. } => seen.rejected_downloads.push(reason),
             _ => {}
         }
     }
@@ -215,11 +222,14 @@ impl Pair {
         }
     }
     fn order_map(&mut self, crc: u32) {
+        self.order_named_map(MAP, crc);
+    }
+    fn order_named_map(&mut self, name: &str, crc: u32) {
         let mut game = aa_netcode::lobby::GameSettings::default();
         for k in ["north", "south"] {
             game.header.kingdoms.push(KingdomSetup { name: units(k), flag_28: true, ..Default::default() });
         }
-        let fields = aa_netcode::lan::load_map_fields(&units(MAP), &game, crc, self.host.data()).unwrap();
+        let fields = aa_netcode::lan::load_map_fields(&units(name), &game, crc, self.host.data()).unwrap();
         self.host.request(descriptor::SET_SESSION_LOAD_MAP_REQUEST, &fields).unwrap();
         self.until("the map order", |p| [&p.host, &p.client].iter().all(|n| n.session().launch.mode == 2));
     }
@@ -293,10 +303,9 @@ fn lan_transfer_not_needed_when_the_file_matches() {
     p.until("status 1", |p| p.client_status() == (Some((1, 1.0)), Some((1, 1.0))));
 }
 
-/// 0x770E5C: a client whose file differs and whose name has no ".." posts
-/// its event and sends no status, so the host never hears of it.
+/// Conflicting local files are preserved and both lobbies show the failure.
 #[test]
-fn lan_transfer_differing_file_sends_nothing() {
+fn lan_transfer_preserves_the_client_map_when_its_checksum_differs() {
     let (hd, cd) = (scratch("differ-host"), scratch("differ-client"));
     let bytes = map_bytes(3000);
     put(&hd, &bytes);
@@ -305,12 +314,8 @@ fn lan_transfer_differing_file_sends_nothing() {
     put(&cd, &other);
     let mut p = Pair::new(&hd, &cd);
     p.order_map(aa_netcode::file::map_checksum(&bytes));
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(2) {
-        p.frame();
-    }
-    let (h, _) = p.client_status();
-    assert_eq!(h.map(|s| s.0), Some(0), "no SetMapTransferStatus reached the host");
+    p.until("both lobbies report the conflict", |p| p.client_status() == (Some((3, 0.0)), Some((3, 0.0))));
+    assert!(p.cs.messages.iter().any(|key| key == "map_will_not_transfer_client_differs|s"));
     assert_eq!(std::fs::read(cd.join(MAP)).unwrap(), other, "nothing was written");
 }
 
@@ -327,13 +332,7 @@ fn lan_transfer_host_without_a_channel_says_so() {
     let mut p = Pair::with(host_data, data(&cd));
     p.order_map(aa_netcode::file::map_checksum(&bytes));
     p.until("the host's message", |p| p.hs.messages.iter().any(|m| m == "map_will_not_transfer_host|ss"));
-    // no UpdateMapStatus followed (0x74BBB0 never stored +0x3C)
-    for _ in 0..50 {
-        p.frame();
-    }
-    let (h, c) = p.client_status();
-    assert_eq!(h.map(|s| s.0), Some(0));
-    assert_eq!(c.map(|s| s.0), Some(0));
+    p.until("both lobbies report the failed transfer", |p| p.client_status() == (Some((3, 0.0)), Some((3, 0.0))));
     assert!(!cd.join(MAP).exists());
 }
 
@@ -400,31 +399,83 @@ fn lan_transfer_to_a_client_that_joins_later() {
     assert!(received == bytes, "the file arrived byte for byte");
 }
 
-/// A host with a file channel but without the file: 0x761540 throws and no
-/// frame of the order path catches it (the original's SIM thread ends in its
-/// unhandled-exception filter 0x85F520); here the host's frame fails.
 #[test]
-fn lan_transfer_host_without_the_file_fails_its_frame() {
-    let (hd, cd) = (scratch("nofile-host"), scratch("nofile-client"));
-    let bytes = map_bytes(3000);
-    let mut p = Pair::new(&hd, &cd);
-    let mut game = aa_netcode::lobby::GameSettings::default();
-    for k in ["north", "south"] {
-        game.header.kingdoms.push(KingdomSetup { name: units(k), flag_28: true, ..Default::default() });
+fn host_can_send_an_installed_map() {
+    let host_profile = scratch("installed-host");
+    let client_profile = scratch("installed-client");
+    let installed = scratch("installed-data");
+    let bytes = map_bytes(8192);
+    put(&installed, &bytes);
+    let mut host = data(&host_profile);
+    host.installed = Some(installed);
+    let mut p = Pair::with(host, data(&client_profile));
+    p.order_map(aa_netcode::file::map_checksum(&bytes));
+    p.until("installed map received", |p| p.client_status() == (Some((1, 1.0)), Some((1, 1.0))));
+    assert_eq!(std::fs::read(client_profile.join(MAP)).unwrap(), bytes);
+    assert!(!host_profile.join(MAP).exists());
+}
+
+/// The received resource stays in the client profile so a graphical client
+/// can also launch it with the same data and map ID.
+#[test]
+#[ignore = "requires AA_LAN_TEST_MAP (a stock RMP file) and AA_GAME_ROOT"]
+fn received_scenario_loads_from_a_nested_client_profile_path() {
+    let original = std::env::var_os("AA_LAN_TEST_MAP").expect("set AA_LAN_TEST_MAP");
+    let root = std::env::var_os("AA_GAME_ROOT").expect("set AA_GAME_ROOT");
+    let bytes = std::fs::read(original).unwrap();
+    let id = "Received/Transfer check";
+    let name = format!("Maps/{id}.RMP");
+    let host = tempfile::tempdir().unwrap();
+    let installed = host.path().join("data");
+    let source = installed.join(&name);
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::write(&source, &bytes).unwrap();
+    let client = scratch("received-scenario").join("AxisAlliesRust/data");
+    let mut host_data = data(host.path());
+    host_data.installed = Some(installed);
+    let mut pair = Pair::with(host_data, data(&client));
+    pair.order_named_map(&name, aa_netcode::file::map_checksum(&bytes));
+    let started = Instant::now();
+    while pair.client_status() != (Some((1, 1.0)), Some((1, 1.0))) {
+        assert!(started.elapsed() < Duration::from_secs(180), "transfer stalled at {:?}", pair.client_status());
+        pair.frame();
     }
-    let fields = aa_netcode::lan::load_map_fields(&units(MAP), &game, aa_netcode::file::map_checksum(&bytes), p.host.data()).unwrap();
-    p.host.request(descriptor::SET_SESSION_LOAD_MAP_REQUEST, &fields).unwrap();
-    let start = Instant::now();
-    let error = loop {
-        assert!(start.elapsed() < Duration::from_secs(30), "the host's frame never failed");
-        let (mut hg, mut cg) = (aa_netcode::lan::NoWorld, aa_netcode::lan::NoWorld);
-        match p.host.frame(&mut hg) {
-            Ok(events) => note(&mut p.hs, events),
-            Err(e) => break e.to_string(),
-        }
-        note(&mut p.cs, p.client.frame(&mut cg).unwrap());
-        std::thread::sleep(Duration::from_millis(2));
-    };
-    assert!(error.contains("0x761540"), "{error}");
+    assert_eq!(pair.client.session().launch.file, units(&name));
+    let received = std::fs::read(client.join(&name)).unwrap();
+    assert!(bytes == received, "received scenario differs from host data");
+    let rules = aa_play::GameData::load(Path::new(&root)).unwrap();
+    let map = aa_play::GameMap::load_file(id, received, &rules, None).unwrap();
+    assert!(map.width > 0 && map.height > 0);
+}
+
+#[test]
+fn missing_source_keeps_the_lobby_open() {
+    let (hd, cd) = (scratch("nofile-host"), scratch("nofile-client"));
+    let mut p = Pair::new(&hd, &cd);
+    p.order_map(42);
+    p.until("unavailable map", |p| p.hs.messages.iter().any(|m| m == "map_will_not_transfer_host|ss"));
+    p.until("both lobbies report the missing source", |p| p.client_status() == (Some((3, 0.0)), Some((3, 0.0))));
+    assert_eq!(p.host.session().players.len(), 2);
     assert!(!cd.join(MAP).exists());
+}
+
+#[test]
+fn rejected_download_reports_failure_and_allows_retry() {
+    let (hd, cd) = (scratch("retry-host"), scratch("retry-client"));
+    let bytes = map_bytes(8192);
+    put(&hd, &bytes);
+    let crc = aa_netcode::file::map_checksum(&bytes);
+    let mut pair = Pair::new(&hd, &cd);
+
+    // The host's map can change between selection and the first download.
+    pair.order_map(crc ^ 1);
+    pair.until("failed checksum visible to both lobbies", |p| p.client_status() == (Some((3, 0.0)), Some((3, 0.0))));
+    assert_eq!(pair.cs.rejected_downloads.len(), 1);
+    assert!(pair.cs.rejected_downloads[0].contains("checksum"));
+    assert!(!cd.join(MAP).exists());
+    assert_eq!(std::fs::read_dir(cd.join("Maps")).unwrap().count(), 0);
+
+    pair.order_map(crc);
+    pair.until("reselected map received", |p| p.client_status() == (Some((1, 1.0)), Some((1, 1.0))));
+    assert_eq!(std::fs::read(cd.join(MAP)).unwrap(), bytes);
 }

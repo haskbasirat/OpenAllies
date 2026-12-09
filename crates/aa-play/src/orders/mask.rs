@@ -72,7 +72,13 @@ fn org_state_bits(world: &World, o: OrgId) -> u64 {
     // Move state (Mind +74 == 2); a Kill of a move command reports the command's (0x51D8F0).
     let walking = crate::movement::org_move_active(world, o);
     let group4 = match regiment {
-        RegimentState::Unpack | RegimentState::Bombard | RegimentState::Repair | RegimentState::Construct | RegimentState::Guard if walking => state::MIND_MOVING,
+        RegimentState::Unpack | RegimentState::Bombard | RegimentState::Repair | RegimentState::Construct if walking => state::MIND_MOVING,
+        RegimentState::Guard => match crate::movement::org_guard_actor_state(world, o) {
+            crate::movement::GuardActorState::Bombard => state::MIND_BOMBARD,
+            crate::movement::GuardActorState::Kill => state::MIND_ATTACKING,
+            crate::movement::GuardActorState::Move => state::MIND_MOVING,
+            crate::movement::GuardActorState::Guarding => state::MIND_GUARDING,
+        },
         RegimentState::Kill if world.combat.org(o).is_some_and(|c| c.kill_is_move) => state::MIND_MOVING,
         RegimentState::Sleep | RegimentState::Exhausted => state::MIND_RESTING,
         RegimentState::Move if crate::orders::retreating(world, o) => state::MIND_RETREATING,
@@ -80,7 +86,6 @@ fn org_state_bits(world: &World, o: OrgId) -> u64 {
         RegimentState::Kill => state::MIND_ATTACKING,
         RegimentState::Chasing => state::MIND_CHASING,
         RegimentState::Engage | RegimentState::Siege => state::MIND_ENGAGED,
-        RegimentState::Guard => state::MIND_GUARDING,
         RegimentState::Explore => state::MIND_EXPLORING,
         RegimentState::Rout => state::MIND_ROUTING,
         RegimentState::Reform => state::MIND_REFORMING,
