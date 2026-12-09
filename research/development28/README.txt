@@ -8,35 +8,29 @@ your installed game. It follows the original game's code and data closely,
 and more of it becomes byte-for-byte identical with each build.
 
 NEW SINCE DEVELOPMENT 27
-- Exact native AA.exe selection, hover, placement, and waypoint feedback parity:
-  + Building and unit hover decals now use the original ground-slice extent
-    computation (0x878790) and oval projection formula (0x44B7F0 / 0x46DD10):
-    Corps HQs, Division HQs, cities, and AA bunkers show the full-sized green
-    or red FocusedSquare framing the entire footprint, and hovered trucks and
-    regiment units show FocusedCircle beneath every living member alongside
-    their floating BannerFocus corners (0x455030).
+- Exact native selection, hover, placement, and waypoint feedback parity:
+  + Corps HQs, Division HQs, cities, and AA bunkers now show full-footprint
+    green or red FocusedSquare hover outlines, and hovered trucks and regiment
+    units show FocusedCircle beneath every living member alongside their
+    floating BannerFocus corners.
   + Selected buildings no longer display a permanent SelectedSquare box
-    (0x4590A9 skips selected_vfx whenever BodyComponent is present, showing
-    health and supply bars only), and selected banners show MoraleBar.NIF
-    only without green focus corners (0x458ED0; banner_selection_vfx is empty).
-  + Drag box selection now matches 0x6406C0 / 0x4D12C0 / 0x4D10A0: deployed,
-    unpacking, and packing Division HQs and static building organizations are
-    classified as immobile Plain objects (0x20), so box-selecting over troops
-    and buildings selects only mobile troops and trucks.
+    (showing health and supply bars only), and selected banners show
+    MoraleBar.NIF only without green focus corners.
+  + Drag box selection over troops and buildings (including deployed,
+    unpacking, and packing Division HQs) now selects only mobile troops and
+    trucks.
   + Unpacking HQ placement previews now render solid opaque on legal ground
-    and solid red on illegal ground (0x693AE0 / 0x693A10) instead of 50%
-    transparent.
+    and solid red on illegal ground instead of 50% transparent.
   + Right-clicking a friendly unit to follow now displays the 3D team-colored
     waving flag (WaypointMoveActor.nif) directly on top of the followed
-    unit's banner (0x6252A0 / 0x624F80).
+    unit's banner.
   + Hovering an enemy unit with combat units selected reliably switches to
     the animated attack crosshair cursor, and right-clicking an enemy displays
     the 3D crossed rifles (WaypointAttackActor.nif) above the enemy banner or
     building (with no ground shadow) while flashing the banner and every alive
-    enemy soldier in diplomatic red (0x459600).
+    enemy soldier in red.
   + Unselected supply relays that are out of supply now display their
-    SupplyStockpileBar (0x4591BD), with health and supply bar offsets using
-    the native 0x44C470 ground-extent radius.
+    SupplyStockpileBar.
 
 NEW SINCE DEVELOPMENT 26
 - Performance and frame-rate optimization (shared terrain GPU pipelines,
@@ -77,10 +71,9 @@ WHAT WAS AND WAS NOT TESTED
   + Full compile checks with and without the eos feature.
   + Unit and layout test suites across aa-ui, aa-play, and aa-netcode.
   + Berlin 2v2 film parity check verified unchanged at 266/266 checkpoints.
-  + Live scripted gameplay runs on original maps verified visually against
-    original AA.exe screenshots across hover, selection, box-select, opaque
-    unpack preview, follow flag, attack cursor, and crossed-rifle attack
-    waypoints.
+  + Live scripted gameplay runs on original maps checked across hover,
+    selection, box-select, opaque unpack preview, follow flag, attack cursor,
+    and crossed-rifle attack waypoints.
 - Live multiplayer between two separate PCs over a router or the Internet has
   not been tested yet.
 
