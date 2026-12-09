@@ -17,7 +17,7 @@ EXE = "AxisAlliesBevy.exe"
 ARCHIVE = "AxisAllies-Bevy-Development-27-TEST.zip"
 # Caches built from the player's own installed game, bundled so the first
 # start is fast; the game rebuilds a cache whose source key does not match.
-CACHE_ROOT = ROOT / "target/dev26-cache"
+CACHE_ROOT = ROOT / "target/dev27-cache"
 CACHE = ["assets-cache/animation", "assets-cache/video", "assets-cache/model-materials.json",
          "assets-cache/aa-bevy", "assets-cache/aa-play"]
 EOS_LIBRARY = "EOSSDK-Win64-Shipping.dll"
