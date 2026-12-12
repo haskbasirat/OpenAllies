@@ -395,8 +395,10 @@ impl Campaign {
         })
     }
 
-    /// A campaign around a state built elsewhere (a loaded save).
-    pub fn from_state(data: Arc<MetaGameData>, state: MgState, local: Option<usize>, sai_seed: u32, options: Options) -> Self {
+    /// A strategic save has no attached tactical world to return a result.
+    /// Let the player answer an interrupted battle again on the map.
+    pub fn from_state(data: Arc<MetaGameData>, mut state: MgState, local: Option<usize>, sai_seed: u32, options: Options) -> Self {
+        state.battle_play_requested = false;
         let relations = TeamRelations::of_campaign(&data, state.campaign);
         let serials = vec![0; state.armies.len()];
         Self {
@@ -568,6 +570,22 @@ impl Campaign {
             && self.pending_battle()?.is_some())
     }
 
+    /// A battle can be answered once. The strategic state only changes on
+    /// the next tick, whereas the interface can run several times before it.
+    pub fn battle_needs_answer(&self) -> Result<bool> {
+        Ok(self.battle_waiting()?
+            && !self.sent.iter().any(|(_, cmd)| matches!(cmd.data.map(|d| d.index), Some(3..=5))))
+    }
+
+    /// The tactical loader failed. The order might still be queued, or the
+    /// last strategic tick before the loading screen may have consumed it.
+    /// Keep the pending battle intact so no army, turn, or RNG draw is lost.
+    pub fn cancel_rts_launch(&mut self) {
+        let local = self.local_actor();
+        self.sent.retain(|(issuer, cmd)| Some(*issuer) != local || cmd.data.map(|d| d.index) != Some(3));
+        self.state.battle_play_requested = false;
+    }
+
     /// One world tick of the engine side: the orders sent last tick, the
     /// waypoint movers, the interface's battle answer and one switch to the
     /// MGAI fiber. `busy(army)`: the army actor is still moving
@@ -593,13 +611,13 @@ impl Campaign {
             }
         }
         // 3. the interface update's battle block (93694D..936A07)
-        if self.battle_waiting()? {
+        if self.battle_needs_answer()? {
             let answer = if self.local.is_some() {
                 self.options.computer_quick_battle && !self.local_involved()?
             } else {
                 self.options.auto_quick_battle
             };
-            if answer && !self.sent.iter().any(|(_, c)| c.data.map(|d| d.index) == Some(5)) {
+            if answer {
                 // 94D4F0 (the local player's order; headless: the current kingdom's)
                 let issuer = self.local_actor().or_else(|| self.state.current.and_then(|k| self.actor(k)));
                 if let (Some(issuer), Some(cmd)) = (issuer, Self::command("quickbattle")) {

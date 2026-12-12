@@ -677,16 +677,20 @@ fn update_state(world: &mut World, key: Key) {
 /// between them: a hit (0x5625C0, before the hit's own record, so the first hit of a
 /// quiet thing does not set it), a death 0x4D7960 and a once-a-second tick: on Berlin2v2_1
 /// it falls 7 to 8 s after the last hit (UnderSiegeRecentlyDamagedSeconds = 7), on members
-/// and on blocks. A member's is taken at the Element Tick 0x570B90 (`Books::saved_siege`).
-/// **Rendition:** a thing with no Element Tick answers at the time of asking.
+/// and on blocks. Members use the Element tick and buildings the Construction
+/// tick. Things without either refresh still answer at the time of asking.
 pub fn under_siege(world: &World, a: ActorId) -> bool {
     if !world.actors.get(a as usize).is_some_and(|x| x.alive) {
         return false;
     }
-    if world.actors[a as usize].org.is_some() {
+    if world.actors[a as usize].org.is_some() || construction_siege_refresh(world, a) {
         return world.books.actor(a).is_some_and(|b| b.saved_siege);
     }
     world.books.actor(a).is_some_and(|b| b.saved_siege) || siege_now(world, &world.combat, a)
+}
+
+pub(crate) fn construction_siege_refresh(world: &World, a: ActorId) -> bool {
+    world.is_scheduled(crate::scheduler::Owner::Component(a, crate::scheduler::CONSTRUCTION_SLOT))
 }
 
 /// 0x4D6660 as it stands now: `+0x128` not empty, or the last hit within

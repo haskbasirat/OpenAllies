@@ -298,11 +298,15 @@ fn berlin_two_players_start_recruit_and_economy() {
         w.orgs[o as usize].members.iter().map(|&m| (data.def(w.actors[m as usize].def).id.clone(), w.actors[m as usize].slot, w.actors[m as usize].pos)).collect::<Vec<_>>()
     );
     let truck = w.orgs[o as usize].members[0];
-    // Unpack the HQ truck 20 m south of where it stands.
+    // This fixture deliberately omits movement. Deliver its arrival callback
+    // at the requested point. The full drive is tested in
+    // berlin_full_step_recruit_and_deploy.
     let at = w.actors[truck as usize].pos.truncate() + glam::Vec2::new(0.0, -20.0);
     w.actors[truck as usize].pos = w.ground(at);
     let facing = w.actors[truck as usize].facing;
     core_step(&mut w, vec![Command::Deploy { kingdom: 0, truck, at, facing }]);
+    assert!(!w.events.iter().any(|e| matches!(e, Event::Refused { .. })), "{:?}", w.events);
+    aa_play::deploy::unpack_now(&mut w, truck);
     let mut hq = None;
     for _ in 0..(16 * 20) {
         core_step(&mut w, vec![]);
@@ -575,9 +579,12 @@ fn every_nation_corps_income_at_start() {
                 // exact terrain stage, RMG roadmap item 15) a village lands
                 // 43 m from start 1 and is captured at its first City Tick
                 // (0x5647A0, once per second in its queue-1 bucket, so within
-                // the 16 updates stepped here); a captured city adds its own
-                // production.
-                for a in w.actors.iter().filter(|a| a.alive && !a.removed && a.kingdom == Some(k as u32) && data.def(a.def).city) {
+                // the 16 updates stepped here). Its captured refinery is a
+                // separate resource building with its own Production entry.
+                for a in w.actors.iter().filter(|a| {
+                    let d = data.def(a.def);
+                    a.alive && !a.removed && a.kingdom == Some(k as u32) && (d.city || d.id == "refinery_mediterranean")
+                }) {
                     let p = &data.def(a.def).production_all;
                     for (slot, v) in want.iter_mut().enumerate() {
                         *v += p.get(slot).copied().unwrap_or(0.0);

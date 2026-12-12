@@ -14,6 +14,7 @@ use aa_rules::{
     actors::{ActorCatalog, ResolvedNode, ThingRef},
     native::TypedValue,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub(super) const PC: Precision = Precision::Double53;
@@ -108,7 +109,7 @@ fn child<'a>(node: &ResolvedNode<'a>, name: &str) -> Option<ResolvedNode<'a>> {
 }
 
 /// RMCSliderOption (template_rmc.tgi, 0x4A0470).
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub(super) struct Slider {
     pub range: [f32; 2],
     pub area_factor: f32,
@@ -124,14 +125,14 @@ fn slider(node: &ResolvedNode<'_>) -> Slider {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct MicroDef {
     /// 0x4A0510 clamps both ends to 0..1.
     pub ratio: [f32; 2],
     pub size: [f32; 2],
     pub affect_height: bool,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct BlobDef {
     pub size: [f32; 2],
     pub consistency: f32,
@@ -141,19 +142,19 @@ pub(super) struct BlobDef {
     pub dir_bias_factor: f32,
     pub micro: Option<MicroDef>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct StreakDef {
     pub streaks: [i32; 2],
     pub width: [f32; 2],
     pub length: [f32; 2],
     pub angle: [f32; 2],
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) enum BrushKind {
     Blob(BlobDef),
     Streak(StreakDef),
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct BrushDef {
     pub slider: Slider,
     pub terrain: usize,
@@ -165,7 +166,7 @@ pub(super) struct BrushDef {
     pub kind: BrushKind,
 }
 /// NoiseData (template_terrain.tgi, 0x4B6A00).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct NoiseDef {
     pub num: [i32; 2],
     pub size: [f32; 2],
@@ -175,13 +176,13 @@ pub(super) struct NoiseDef {
     pub area_factor: f32,
 }
 #[allow(dead_code)]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct RequiredDef {
     pub object: String,
     pub position: [f32; 2],
     pub distance_max: f32,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct RestrictionDef {
     /// Group IDS, a trailing '*' matches every group with that prefix.
     pub group_ids: String,
@@ -190,7 +191,7 @@ pub(super) struct RestrictionDef {
 }
 /// RMCObjectGroup / RMCActorGroup.
 #[allow(dead_code)]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct GroupDef {
     pub ids: String,
     pub name: String,
@@ -212,7 +213,7 @@ pub(super) struct GroupDef {
     pub properties: Option<String>,
 }
 #[allow(dead_code)]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct KingdomDef {
     pub ids: String,
     pub name: String,
@@ -223,7 +224,7 @@ pub(super) struct KingdomDef {
     pub nation: Option<String>,
 }
 #[allow(dead_code)]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct RmcDef {
     pub ids: String,
     pub name: String,
@@ -250,7 +251,7 @@ pub(super) struct RmcDef {
 }
 
 #[allow(dead_code)]
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct TerrainDef {
     pub ids: String,
     pub name: String,
@@ -278,7 +279,7 @@ pub(super) struct TerrainDef {
     pub water_doodad_perpendicular: f32,
 }
 #[allow(dead_code)]
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct VariationDef {
     pub ids: String,
     pub terrain: usize,
@@ -291,20 +292,21 @@ pub(super) struct VariationDef {
     /// m/s, None when the terrain does not cap speed.
     pub speed_limit: Option<f32>,
 }
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct DoodadLists {
     pub normal: Vec<(usize, f32)>,
     pub primary: Vec<(usize, f32)>,
 }
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct BiomeDef {
     pub ids: String,
     pub terrains: Vec<usize>,
     /// (terrain a, terrain b) -> variation, stored both ways.
+    #[serde(with = "super::cache::transitions")]
     pub transitions: BTreeMap<(usize, usize), usize>,
 }
 #[allow(dead_code)]
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct ThingDef {
     pub ids: String,
     pub category: String,
@@ -380,7 +382,7 @@ pub(super) struct ThingDef {
     pub control_range: Option<f32>,
 }
 /// One Nation (Data/Nations) in registry order: GameData +0x80.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct NationDef {
     pub ids: String,
     /// +0x68 playable.
@@ -390,7 +392,7 @@ pub(super) struct NationDef {
     /// The factions with +0x18 set (0x474B40).
     pub factions: Vec<String>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Svars {
     pub retries: i32,
     pub placement_retries: i32,
@@ -424,6 +426,7 @@ pub(super) struct Svars {
     pub balance_search: f32,
 }
 
+#[derive(Serialize, Deserialize)]
 pub(super) struct RmgData {
     pub rmcs: Vec<RmcDef>,
     pub terrains: Vec<TerrainDef>,

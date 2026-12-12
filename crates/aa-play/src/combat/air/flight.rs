@@ -1,7 +1,7 @@
 //! The flight of an air base's aircraft (a denizen of an airfield or a
 //! carrier): the AircraftComponent MoveTick 0x5612F0 and its legs 0x560DB0
 //! on the exact ports (`aa_movement::aircraft`, `aircraft_legs`), given the
-//! world of one aircraft that flies alone. Owner: air.
+//! actor registry and the mission's shared formation. Owner: air.
 //!
 //! - Created (CreateDenizen 0x56CC10 -> 0x4F9C10): InitExisting 0x4D7230
 //!   calls the AircraftComponent's virtual +8 (0x55E600), which asks the
@@ -30,9 +30,7 @@
 //!
 //! **Renditions:** as for a transport, an aircraft that is not queued, has
 //! no path and no speed stands (the holding circle 0x560050 of a speed of 0
-//! is not run). Not ported: formation flight (the group legs 0x560A70 /
-//! 0x561080) and the attack release (0x57E030 on the Performer, the bomb):
-//! a MoveTick with a pending ability stops with a note. 0x576B20's
+//! is not run). 0x576B20's
 //! activation of the Mover (0x4CFC10) also sets actor+0xE4 (the current
 //! Mover), calls the old Mover's +0x40, and the new Mover's +0x3C
 //! (0x576790) runs 0x50B250 and fires the ActorData +0x24C trigger list
@@ -116,6 +114,25 @@ pub fn fly_to(world: &mut World, a: ActorId, point: Vec3, direction: Option<Vec3
     with_unit(world, a, |unit, host| aircraft::fly_to(unit, [point.x, point.y, point.z], dir, PC, host));
 }
 
+/// The active flight holds its own group references, separately from the
+/// mission retained by the Mind. Transports use a different flight host.
+pub(super) fn join_formation(world: &mut World, a: ActorId, group: Option<u32>) -> bool {
+    with_unit(world, a, |unit, host| aircraft::join_formation(unit, host, group.map(GroupKey))).is_some()
+}
+
+pub(super) fn following_leader(world: &mut World, a: ActorId) -> bool {
+    with_unit(world, a, |unit, host| aircraft::following_leader(unit, host)).is_some_and(|(following, _)| following)
+}
+
+/// Build the leader's path from the shared reference point. Each follower
+/// computes its own slot from that path during its next movement tick.
+pub(super) fn fly_formation(world: &mut World, a: ActorId, group: u32, goal: Vec3, direction: Option<Vec3>) {
+    with_unit(world, a, |unit, host| {
+        let offset = aircraft::formation_offset(host, GroupKey(group), unit.actor.handle, true, PC)?;
+        aircraft::fly_formation(unit, offset, goal.to_array(), direction.map(|d| d.to_array()), PC, host)
+    });
+}
+
 /// The Mover Tick of a base aircraft: 0x577E50 -> MoveTick 0x5612F0, at the
 /// path end Mind +0x144 (0x517DD0).
 pub fn tick(world: &mut World, a: ActorId) {
@@ -129,7 +146,8 @@ pub fn tick(world: &mut World, a: ActorId) {
         return;
     }
     let unplanned = world.books.actor(a).is_some_and(|b| {
-        b.flight_mover.as_ref().is_some_and(|m| m.speed == 0.0) && b.aircraft.as_ref().is_some_and(|x| x.flight.path.segments.is_empty())
+        b.flight_mover.as_ref().is_some_and(|m| m.speed == 0.0)
+            && b.aircraft.as_ref().is_some_and(|x| x.flight.path.segments.is_empty() && x.flight.group_a.is_none() && x.flight.pending_ability.is_none())
     });
     if unplanned {
         return;
@@ -175,7 +193,8 @@ fn mover_of(mover: &Mover) -> MoverState {
     }
 }
 
-/// The world of a base aircraft's flight: alone, no formation, no release.
+/// The current aircraft is held in `AircraftUnit`; the other members remain
+/// in the world and can have their paths invalidated by a turn or teardown.
 struct Host<'a> {
     world: &'a mut World,
     a: ActorId,
@@ -184,42 +203,53 @@ struct Host<'a> {
     outside_map: bool,
 }
 
-fn alone<T>() -> AircraftResult<T> {
-    Err(world_error("formation flight of a base aircraft is not ported"))
-}
-
 impl FormationWorld for Host<'_> {
-    fn handle_slot(&mut self, _: u16) -> AircraftResult<HandleSlot> {
-        alone()
+    fn handle_slot(&mut self, index: u16) -> AircraftResult<HandleSlot> {
+        let actor = match self.world.ids.thing_at_slot(index) {
+            Some(crate::ids::Thing::Actor(a)) => Some(ActorKey(a)),
+            _ => None,
+        };
+        Ok(HandleSlot { generation: self.world.ids.generation_at(index), actor })
     }
-    fn actor_handle(&mut self, _: ActorKey) -> AircraftResult<u32> {
-        alone()
+    fn actor_handle(&mut self, actor: ActorKey) -> AircraftResult<u32> {
+        Ok(self.world.ids.actor(actor.0).map_or(0, |g| g.raw()))
     }
-    fn actor_flags(&mut self, _: ActorKey) -> AircraftResult<u32> {
-        alone()
+    fn actor_flags(&mut self, actor: ActorKey) -> AircraftResult<u32> {
+        Ok(u32::from(self.world.actor(actor.0).is_none()))
     }
-    fn group_members(&mut self, _: GroupKey) -> AircraftResult<Vec<u32>> {
-        alone()
+    fn group_members(&mut self, group: GroupKey) -> AircraftResult<Vec<u32>> {
+        Ok(crate::denizen::group_members(self.world, group.0).into_iter().map(|a| self.world.ids.actor(a).map_or(0, |g| g.raw())).collect())
     }
-    fn group_layout(&mut self, _: GroupKey) -> AircraftResult<GroupLayout> {
-        alone()
+    fn group_layout(&mut self, group: GroupKey) -> AircraftResult<GroupLayout> {
+        let (slots, anchor) = crate::denizen::group_layout(self.world, group.0).ok_or_else(|| world_error(format!("missing mission {}", group.0)))?;
+        let definition = slots.map(|offsets| aircraft::FormationDefinition { slot_word: offsets.len() as u32, offsets });
+        Ok(GroupLayout { definition, anchor })
     }
-    fn member_aircraft(&mut self, _: ActorKey) -> AircraftResult<&mut AircraftState> {
-        alone()
+    fn member_aircraft(&mut self, actor: ActorKey) -> AircraftResult<&mut AircraftState> {
+        self.world.books.actors.get_mut(actor.0 as usize)
+            .and_then(|b| b.aircraft.as_mut())
+            .map(|x| &mut x.flight)
+            .ok_or_else(|| world_error(format!("formation member {} has no aircraft state", actor.0)))
     }
 }
 impl GroupWorld for Host<'_> {
-    fn group_unusable(&mut self, _: GroupKey) -> AircraftResult<bool> {
-        Ok(true)
+    fn group_unusable(&mut self, group: GroupKey) -> AircraftResult<bool> {
+        Ok(crate::denizen::group_disbanded(self.world, group.0))
     }
-    fn retain_group(&mut self, _: GroupKey) -> AircraftResult<()> {
-        alone()
+    fn retain_group(&mut self, group: GroupKey) -> AircraftResult<()> {
+        if crate::denizen::mission(self.world, group.0).is_none() {
+            return Err(world_error(format!("missing mission {}", group.0)));
+        }
+        crate::denizen::retain_group(self.world, group.0);
+        Ok(())
     }
-    fn release_group(&mut self, _: GroupKey) -> AircraftResult<bool> {
-        alone()
+    fn release_group(&mut self, group: GroupKey) -> AircraftResult<bool> {
+        crate::denizen::release_group(self.world, group.0);
+        Ok(crate::denizen::mission(self.world, group.0).is_none())
     }
-    fn definition_speed(&mut self, _: ActorKey) -> AircraftResult<f32> {
-        Ok(self.world.data.def(self.world.actors[self.a as usize].def).speed_max)
+    fn definition_speed(&mut self, actor: ActorKey) -> AircraftResult<f32> {
+        let a = self.world.actors.get(actor.0 as usize).ok_or_else(|| world_error(format!("missing formation member {}", actor.0)))?;
+        Ok(self.world.data.def(a.def).speed_max)
     }
 }
 impl TerrainWorld for Host<'_> {
@@ -233,21 +263,66 @@ impl FlightWorld for Host<'_> {
         Ok(map_bounds(self.world))
     }
 }
+/// Both the Mind selection and the next scheduled movement tick check
+/// the same game ability. The target might have disappeared in between.
+pub(super) fn ability_status(world: &World, a: ActorId, i: usize, target: Option<ActorId>, point: Vec3) -> u32 {
+    let source = &world.actors[a as usize];
+    let Some(w) = world.data.def(source.def).weapons.get(i) else { return 1 };
+    if let Some(t) = target
+        && (world.actor(t).is_none_or(|x| !x.alive) || !crate::combat::admits(world, &world.combat, a, w, t))
+    {
+        return 1;
+    }
+    let at = target.map_or(point, |t| world.actors[t as usize].pos);
+    if (at - source.pos).truncate().length() > w.range {
+        return 5;
+    }
+    let mana = world.books.actor(a).and_then(|x| x.aircraft.as_ref()).map_or(0.0, |x| x.mana);
+    if mana < w.mana_cost {
+        return 7;
+    }
+    if source.combat.recharge.get(i).is_some_and(|&left| left > 0.0) {
+        return 8;
+    }
+    0
+}
+
+fn aim(world: &World, desc: &AttackDescriptor) -> (Option<ActorId>, Vec3) {
+    use aa_movement::aircraft::AttackTarget;
+    match desc.target {
+        AttackTarget::Actor(ActorKey(t)) => (Some(t), world.actors[t as usize].pos),
+        AttackTarget::Point(p) => (None, Vec3::from_array(p)),
+    }
+}
+
 impl AircraftWorld for Host<'_> {
     fn mind_movement_blocked(&mut self, _: &mut AircraftUnit) -> AircraftResult<bool> {
         Ok(queued(self.world, self.a))
     }
-    fn ability_definition_word(&mut self, _: AbilityKey) -> AircraftResult<u32> {
-        Err(world_error("the release of a base aircraft (0x57E030) is not ported"))
+    fn ability_definition_word(&mut self, ability: AbilityKey) -> AircraftResult<u32> {
+        let def = self.world.data.def(self.world.actors[self.a as usize].def);
+        def.weapons.get(ability.0 as usize).map(|w| w.flags).ok_or_else(|| world_error("unknown aircraft ability"))
     }
     fn attack_descriptor(&mut self, _: u32, _: &mut AircraftUnit) -> AircraftResult<()> {
-        Err(world_error("the release of a base aircraft (0x4C8300) is not ported"))
+        // move_tick builds a fresh AttackDescriptor using these flags.
+        Ok(())
     }
-    fn ability_check(&mut self, _: AbilityKey, _: &AttackDescriptor, _: &mut AircraftUnit) -> AircraftResult<u32> {
-        Err(world_error("the release of a base aircraft (0x4C8F20) is not ported"))
+    fn ability_check(&mut self, ability: AbilityKey, desc: &AttackDescriptor, _: &mut AircraftUnit) -> AircraftResult<u32> {
+        let (target, point) = aim(self.world, desc);
+        Ok(ability_status(self.world, self.a, ability.0 as usize, target, point))
     }
-    fn fire_ability(&mut self, _: Option<AbilityKey>, _: &AttackDescriptor, _: &mut AircraftUnit) -> AircraftResult<()> {
-        Err(world_error("the release of a base aircraft (0x57E030) is not ported"))
+    fn fire_ability(&mut self, ability: Option<AbilityKey>, desc: &AttackDescriptor, _: &mut AircraftUnit) -> AircraftResult<()> {
+        let Some(AbilityKey(index)) = ability else { return Ok(()) };
+        let id = self.a as usize;
+        let (target, point) = aim(self.world, desc);
+        let cost = self.world.data.def(self.world.actors[id].def).weapons[index as usize].mana_cost;
+        let mut combat = std::mem::take(&mut self.world.combat);
+        crate::combat::tasks::perform_aim(self.world, &mut combat, id, index as usize, target, point.truncate());
+        self.world.combat = combat;
+        if let Some(air) = self.world.books.actor_mut(self.a).aircraft.as_mut() {
+            air.mana -= cost;
+        }
+        Ok(())
     }
     fn actor_speed(&mut self, unit: &mut AircraftUnit) -> AircraftResult<Binary> {
         Binary::from_f32_bits(unit.mover.speed.to_bits()).map_err(world_error)
@@ -258,14 +333,15 @@ impl AircraftWorld for Host<'_> {
         let v = top_speed(self.world, self.a);
         Binary::from_f32_bits(v.to_bits()).map_err(world_error)
     }
-    fn group_disbanded(&mut self, _: GroupKey, _: &mut AircraftUnit) -> AircraftResult<bool> {
-        Ok(true)
+    fn group_disbanded(&mut self, group: GroupKey, _: &mut AircraftUnit) -> AircraftResult<bool> {
+        self.group_unusable(group)
     }
-    fn leave_formation(&mut self, _: &mut AircraftUnit) -> AircraftResult<()> {
-        Ok(())
+    fn leave_formation(&mut self, unit: &mut AircraftUnit) -> AircraftResult<()> {
+        aircraft::leave_formation(unit, self)
     }
-    fn plan_follow_path(&mut self, _: &mut AircraftUnit, _: &Pose, _: ActorKey, _: [f32; 3], _: f32) -> AircraftResult<()> {
-        alone()
+    fn plan_follow_path(&mut self, unit: &mut AircraftUnit, pose: &Pose, leader: ActorKey, offset: [f32; 3], _: f32) -> AircraftResult<()> {
+        let path = self.member_aircraft(leader)?.path.clone();
+        aircraft::follow_path(&mut unit.aircraft.path, pose, &path, offset, PC, self).map(|_| ())
     }
     fn build_leg(&mut self, unit: &mut AircraftUnit, from: &Pose, target: [f32; 3], side: [f32; 3], flag: u32) -> AircraftResult<Pose> {
         aircraft::build_leg(&mut unit.aircraft.path, from, target, Some(side), flag as u8, 0, PC, self)

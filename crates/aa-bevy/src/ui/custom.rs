@@ -51,8 +51,6 @@ pub enum Action {
 pub struct NetRow {
     pub ids: String,
     pub occupant: Option<Occupant>,
-    /// A computer player: its SAI (`None` = random).
-    pub ai: Option<Option<String>>,
     pub nation: Option<String>,
     pub faction: Option<String>,
     pub handicap: Option<String>,
@@ -62,7 +60,7 @@ pub struct NetRow {
 #[derive(Clone, Debug, PartialEq)]
 pub enum NetSource {
     Map { path: String, size: (i32, i32) },
-    Random { rmc: String, size: (f32, f32), terrain: Vec<(String, f32)> },
+    Random { rmc: String, size: (f32, f32), terrain: Vec<(String, f32)>, objects: std::collections::BTreeMap<String, f32> },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -459,6 +457,8 @@ enum Dialog {
 pub struct Custom {
     root: PathBuf,
     data: Option<GameData>,
+    preparing: Option<std::thread::JoinHandle<(GameData, ScenarioIndex)>>,
+    maps: ScenarioIndex,
     session: Option<Session>,
     pub state: StagingState,
     staging: Option<Staging>,
@@ -487,18 +487,36 @@ pub struct Custom {
     pub net_dialog_choice: bool,
 }
 
-/// The staging screen's game data (nations, SAIs, rules, RMCs), parsed on a
-/// background thread as soon as the front end starts so the Custom button
-/// does not stall a frame on it (about 0.2 s of TGI parsing).
-static WARM: std::sync::Mutex<Option<std::thread::JoinHandle<GameData>>> = std::sync::Mutex::new(None);
+/// Staging and LAN use the same scenario headers. A transferred or edited
+/// map (including its text sidecar) must supersede any previous copy.
+type FileStamp = (PathBuf, u64, std::time::SystemTime);
+type ScenarioIndex = HashMap<String, (FileStamp, Option<FileStamp>, MapInfo)>;
 
-/// Start parsing the staging data in the background (once, at startup).
-pub fn warm(root: aa_ui::fs::DataRoot) {
-    if let Ok(mut g) = WARM.lock() {
-        if g.is_none() {
-            *g = Some(std::thread::spawn(move || GameData::load(&root)));
+fn stamp(data: &aa_ui::fs::DataRoot, path: &str) -> Option<FileStamp> {
+    let file = super::gamedata::resource_path(data, path)?;
+    let meta = file.metadata().ok()?;
+    Some((file, meta.len(), meta.modified().ok()?))
+}
+
+fn scenario_maps(data: &aa_ui::fs::DataRoot, index: &mut ScenarioIndex) -> Vec<MapInfo> {
+    let mut maps = Vec::new();
+    for path in super::gamedata::list_maps(data) {
+        let file = stamp(data, &path);
+        let sidecar = path.rsplit_once('.').and_then(|(base, _)| stamp(data, &format!("{base}.TGI")));
+        if let Some((cached, text, info)) = index.get(&path)
+            && Some(cached) == file.as_ref() && *text == sidecar
+        {
+            maps.push(info.clone());
+            continue;
+        }
+        if let Some(info) = super::gamedata::read_map(data, &path) {
+            if let Some(file) = file {
+                index.insert(path, (file, sidecar, info.clone()));
+            }
+            maps.push(info);
         }
     }
+    maps
 }
 
 impl Custom {
@@ -509,6 +527,8 @@ impl Custom {
         Self {
             root: root.to_path_buf(),
             data: None,
+            preparing: None,
+            maps: ScenarioIndex::new(),
             session: None,
             state: StagingState::default(),
             staging: None,
@@ -589,12 +609,39 @@ impl Custom {
         self.data(ui)
     }
 
+    pub fn warm(&mut self, root: aa_ui::fs::DataRoot) {
+        if self.preparing.is_none() && self.data.is_none() {
+            self.preparing = Some(std::thread::spawn(move || {
+                let data = GameData::load(&root);
+                let mut maps = ScenarioIndex::new();
+                scenario_maps(&root, &mut maps);
+                (data, maps)
+            }));
+        }
+    }
+
+    pub fn warming(&self) -> bool {
+        self.preparing.as_ref().is_some_and(|task| !task.is_finished())
+    }
+
+    /// The worker can refresh its copy independently of the map dialog.
+    pub fn map_loader(&self, root: aa_ui::fs::DataRoot) -> impl FnOnce() -> Vec<MapInfo> + Send + 'static + use<> {
+        let mut index = self.maps.clone();
+        move || scenario_maps(&root, &mut index)
+    }
+
     fn data(&mut self, ui: &Ui) -> &GameData {
         if self.data.is_none() {
             let t = std::time::Instant::now();
             // the staging data warmed at startup ([`warm`]), else loaded now
-            let warmed = WARM.lock().ok().and_then(|mut g| g.take()).and_then(|h| h.join().ok());
-            self.data = Some(warmed.unwrap_or_else(|| GameData::load(&ui.store.root)));
+            let warmed = self.preparing.take().and_then(|task| task.join().ok());
+            self.data = Some(match warmed {
+                Some((data, maps)) => {
+                    self.maps = maps;
+                    data
+                }
+                None => GameData::load(&ui.store.root),
+            });
             let d = self.data.as_ref().unwrap();
             info!(
                 "staging data: {} nations, {} SAIs, {} handicaps, {} rules, {} RMCs in {:.2} s",
@@ -766,10 +813,10 @@ impl Custom {
         let s = self.session.as_ref()?;
         Some(match &s.source {
             Source::Map(m) => NetSource::Map { path: m.path.clone(), size: m.size },
-            Source::Random { rmc, size, terrain, .. } => {
+            Source::Random { rmc, size, terrain, objects } => {
                 let names = self.data.as_ref().and_then(|d| d.rmcs.iter().find(|r| r.ids.eq_ignore_ascii_case(rmc)));
                 let terrain = terrain.iter().enumerate().map(|(i, v)| (names.and_then(|r| r.terrains.get(i)).map_or_else(String::new, |t| t.terrain_ids.clone()), *v)).collect();
-                NetSource::Random { rmc: rmc.clone(), size: *size, terrain }
+                NetSource::Random { rmc: rmc.clone(), size: *size, terrain, objects: objects.clone() }
             }
             Source::Film(_) => return None,
         })
@@ -778,6 +825,20 @@ impl Custom {
     /// The applied team format (+0x28).
     pub fn net_format(&self) -> String {
         self.session.as_ref().map_or_else(String::new, |s| s.format.clone())
+    }
+
+    /// Validate a custom team size entry against the same pool, fixed and
+    /// required seats used by the preset list. Only the decree changes seats.
+    pub fn net_custom_format(&self, input: &str) -> Option<String> {
+        let mut preview = self.session.clone()?;
+        let format = input.trim().to_ascii_lowercase();
+        if format.split('v').any(|n| n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit())) {
+            return None;
+        }
+        if !preview.apply(&format) || preview.seats() < 2 || preview.format.split('v').filter(|s| *s != "0").count() < 2 {
+            return None;
+        }
+        Some(preview.format)
     }
 
     /// The stage of the replicated session: its map or RMC, its rules (IDS,
@@ -809,9 +870,10 @@ impl Custom {
                 });
                 Some(self.map_session(ui, &m, rules))
             }
-            NetSource::Random { rmc, size, terrain } => {
+            NetSource::Random { rmc, size, terrain, objects } => {
                 let weights = (!terrain.is_empty()).then(|| terrain.iter().map(|t| t.1).collect());
-                self.rmc_session(ui, rmc, Some(*size), weights, None, values)
+                let counts = (!objects.is_empty()).then(|| objects.clone());
+                self.rmc_session(ui, rmc, Some(*size), weights, counts, values)
             }
         };
         let Some(s) = s else { return false };
@@ -828,13 +890,13 @@ impl Custom {
                     r.occ = Occ::Open;
                     continue;
                 };
-                r.occ = match (&row.ai, &row.occupant) {
-                    (Some(sai), _) => Occ::Ai(sai.clone()),
-                    (None, Some(o)) => {
-                        occupants.insert(r.ids.clone(), o.clone());
-                        Occ::Human
-                    }
-                    (None, None) => Occ::Open,
+                if let Some(o) = &row.occupant {
+                    occupants.insert(r.ids.clone(), o.clone());
+                }
+                r.occ = match &row.occupant {
+                    Some(Occupant::Ai { sai, .. }) => Occ::Ai(sai.clone()),
+                    Some(Occupant::Human { .. }) => Occ::Human,
+                    _ => Occ::Open,
                 };
                 r.nation = row.nation.clone().or_else(|| r.fixed_nation.clone());
                 r.faction = row.faction.clone().or_else(|| r.fixed_faction.clone());
@@ -898,6 +960,32 @@ impl Custom {
     pub fn selected_net_slot_ids(&self) -> Option<String> {
         let i = self.selected_record()?;
         self.session.as_ref()?.records.get(i).map(|r| r.ids.clone())
+    }
+
+    /// Index in the session's observer list, in the same order as the UI.
+    pub fn selected_net_observer(&self) -> Option<usize> {
+        let aa_ui::staging::SelectedSlot::Observer(i) = self.staging.as_ref()?.selected_slot()? else { return None };
+        Some(i)
+    }
+
+    /// First open seat on the selected team, or the empty kingdom for the
+    /// observer header. The selection is in visible team order.
+    pub fn selected_net_team_seat(&self) -> Option<String> {
+        let aa_ui::staging::SelectedSlot::Team(team) = self.staging.as_ref()?.selected_slot()? else { return None };
+        if team == self.state.teams.len() {
+            return (self.state.observers_allowed && self.state.local_has_kingdom).then(String::new);
+        }
+        let offset: usize = self.state.teams.get(..team)?.iter().map(|t| t.kingdoms.len()).sum();
+        let seat = self.state.teams.get(team)?.kingdoms.iter().position(|k| !k.closed && matches!(k.occupant, Occupant::None))?;
+        let record = *self.record_order().get(offset + seat)?;
+        Some(self.session.as_ref()?.records.get(record)?.ids.clone())
+    }
+
+    /// The independent group in the staging UI is not a shared team.
+    pub fn net_chat_team(&self, kingdom: &str) -> Option<usize> {
+        let s = self.session.as_ref()?;
+        s.records.iter().find(|r| r.open && r.playable && !r.independent && r.ids.eq_ignore_ascii_case(kingdom))?
+            .team.filter(|&team| team != s.ffa_index())
     }
 
     /// The records a launch makes players of, in the setup's order.
@@ -979,16 +1067,19 @@ impl Custom {
             }
             let mut kingdoms = Vec::new();
             for r in members {
+                let remote = net.as_ref().and_then(|n| n.get(&r.ids));
                 let occupant = match &r.occ {
                     Occ::Open => Occupant::None,
-                    Occ::Human if net.as_ref().is_some_and(|n| n.contains_key(&r.ids)) => net.as_ref().and_then(|n| n.get(&r.ids).cloned()).unwrap_or_default(),
+                    Occ::Human if remote.is_some() => remote.cloned().unwrap_or_default(),
                     Occ::Human => Occupant::Human { name: player.clone(), local: true, on_host: true, ready: false, ping_ms: 0, download: None, swap_from: false, swap_to: false },
-                    Occ::Ai(sai) => Occupant::Ai {
-                        name: sai.as_ref().and_then(|id| sais.iter().find(|x| &x.0 == id)).map(|x| x.1.clone()).unwrap_or_else(|| random.clone()),
-                        client: String::new(),
-                        sai: sai.clone(),
-                        local: true,
-                    },
+                    Occ::Ai(sai) => {
+                        let (client, local) = match remote {
+                            Some(Occupant::Ai { client, local, .. }) => (client.clone(), *local),
+                            _ => (String::new(), true),
+                        };
+                        let name = sai.as_ref().and_then(|id| sais.iter().find(|x| &x.0 == id)).map(|x| x.1.clone()).unwrap_or_else(|| random.clone());
+                        Occupant::Ai { name, client, sai: sai.clone(), local }
+                    }
                 };
                 kingdoms.push(KingdomSlot {
                     closed: !r.open,
@@ -1214,7 +1305,8 @@ impl Custom {
                 let rules = self.session.as_ref().map(|s| s.rules.clone()).unwrap_or_default();
                 self.data(ui);
                 let data = self.data.as_ref().unwrap();
-                let d = FileDialog::open(ui, data, current_map.as_deref(), rules);
+                let maps = scenario_maps(&ui.store.root, &mut self.maps);
+                let d = FileDialog::open(ui, data, current_map.as_deref(), rules, maps);
                 self.dialog = Some(Dialog::File(d));
                 Some(Action::None)
             }
@@ -1655,6 +1747,37 @@ impl Custom {
 mod tests {
     use super::original_personal_folder;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn custom_lan_team_sizes_are_validated_without_moving_players() {
+        use aa_ui::{fs::DataRoot, layout::Screen, ui::Ui};
+        let ui = Ui::new(DataRoot::workspace_default(), Screen { width: 1280, height: 720 });
+        let mut custom = super::Custom::new(&DataRoot::reconstruction_dir());
+        let source = super::NetSource::Random { rmc: "rmc_southerneurope".into(), size: (384., 384.), terrain: Vec::new(), objects: Default::default() };
+        assert!(custom.net_set_source(&ui, &source, "4v4", &[]));
+        assert_eq!(custom.net_custom_format(" 1V1 ").as_deref(), Some("1v1"));
+        assert_eq!(custom.net_custom_format("2v1").as_deref(), Some("2v1"));
+        for bad in ["team_format_custom", "2v", "0v0", "1v0", "999v1"] {
+            assert!(custom.net_custom_format(bad).is_none());
+        }
+        assert_eq!(custom.net_format(), "4v4");
+        let seats: Vec<_> = custom.session.as_ref().unwrap().records.iter().filter(|r| r.open).map(|r| r.ids.clone()).collect();
+        assert_eq!(seats.len(), 8);
+        assert_eq!(custom.net_chat_team(&seats[0]), Some(0));
+        assert_eq!(custom.net_chat_team(&seats[3]), Some(0));
+        assert_eq!(custom.net_chat_team(&seats[4]), Some(1));
+        assert_eq!(custom.net_chat_team("unknown"), None);
+        // Every named map team consumes a field before the free-for-all
+        // seats. Use the format offered by this map's actual dropdown.
+        let session = custom.session.as_ref().unwrap();
+        let (ffa, _) = super::format_list(&ui, session).into_iter()
+            .find(|(id, _)| session.parse(id).is_some_and(|(teams, free)| free == 2 && teams.iter().all(|&n| n == 0)))
+            .expect("two-player free-for-all");
+        assert!(custom.net_set_source(&ui, &source, &ffa, &[]));
+        let open: Vec<_> = custom.session.as_ref().unwrap().records.iter().filter(|r| r.open).collect();
+        assert_eq!(open.len(), 2);
+        assert!(open.iter().all(|r| custom.net_chat_team(&r.ids).is_none()));
+    }
 
     /// 0x85B040: the unpatched game's folder ([O] the log's `Personal Folder:
     /// <documents>/A&A`), and the QA copy's `<game>/Profile` when the lookup

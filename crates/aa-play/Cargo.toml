@@ -51,8 +51,3 @@ glam = { version = "0.32", features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-
-[features]
-# core owner, temporary: the aircraft attack states while they are written
-# (crate::combat::air::attack); removed when they are switched on.
-air-b2 = []

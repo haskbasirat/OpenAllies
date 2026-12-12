@@ -6,6 +6,7 @@
 use super::SharedNode;
 use crate::session::Battle;
 use aa_netcode::lan::{LanEvent, LanGame};
+use aa_netcode::lan::flare::{Kind, TeamFlare};
 use aa_orders::payload::{Field, ThingCheck};
 use aa_play::player_orders::native::{self, Outbox, Replay, Tables};
 use aa_play::{Command, KingdomId};
@@ -24,6 +25,8 @@ pub struct Link {
     pub replay: Replay,
     /// Decree commands waiting for the next world update.
     pub pending: Vec<Command>,
+    /// View notifications. Location pings never enter the simulation or AI.
+    pub flares: Vec<(KingdomId, TeamFlare)>,
     /// Decrees that came to nothing here, for the log.
     pub refused: usize,
     /// The session's events for the front end.
@@ -42,10 +45,55 @@ struct Game<'a> {
     link: &'a mut Link,
 }
 
+fn teammates(world: &aa_play::World, a: KingdomId, b: KingdomId) -> bool {
+    a != b && [a, b].into_iter().all(|id| world.kingdoms.get(id as usize).is_some_and(|k| k.controller == aa_play::Controller::Human && !k.defeated))
+        && aa_play::setup::relation(world, Some(a), Some(b)) == aa_play::books::FRIEND
+}
+
+pub fn has_human_ally(battle: &Battle) -> bool {
+    battle.local_kingdom().zip(battle.lan.as_ref()).is_some_and(|(local, link)| {
+        !link.failed && link.kingdoms.values().any(|&k| teammates(&battle.world, local, k))
+    })
+}
+
+pub fn send_flare(battle: &Battle, kind: Kind, at: bevy::math::Vec2) {
+    let Some(link) = battle.lan.as_ref().filter(|_| has_human_ally(battle)) else { return };
+    let Some(from) = battle.world.ids.kingdom(battle.local) else { return };
+    if !at.is_finite() || battle.world.map.cell_of(at).is_none() {
+        return;
+    }
+    let flare = TeamFlare { kind, from: from.slot(), at: at.to_array() };
+    if let Ok(mut guard) = link.node.lock()
+        && let Some(node) = guard.as_mut()
+        && let Err(e) = node.request(native::TEAM_COMMAND_REQUEST, &flare.fields())
+    {
+        warn!("lan: team command failed: {e}");
+    }
+}
+
 impl LanGame for Game<'_> {
+    fn valid_team_flare(&self, player: u32, flare: TeamFlare) -> bool {
+        let Some(&from) = self.link.kingdoms.get(&player) else { return false };
+        let w = &self.battle.world;
+        w.ids.kingdom(from).is_some_and(|g| g.slot() == flare.from)
+            && w.map.cell_of(flare.at.into()).is_some()
+            && self.link.kingdoms.values().any(|&k| teammates(w, from, k))
+    }
+
     fn decree(&mut self, player: Option<u32>, d: usize, fields: &[Field]) -> aa_netcode::Result<()> {
         let Some(player) = player else { return Ok(()) };
         let kingdom = self.link.kingdoms.get(&player).copied();
+        if d == aa_netcode::lan::descriptor::TEAM_COMMAND_DECREE {
+            if let Some(flare) = TeamFlare::decode(fields)
+                && self.valid_team_flare(player, flare)
+                && let (Some(from), Some(local)) = (kingdom, self.battle.local_kingdom())
+                && (from == local || teammates(&self.battle.world, from, local))
+                && self.link.flares.len() < 32
+            {
+                self.link.flares.push((from, flare));
+            }
+            return Ok(());
+        }
         match native::commands(&self.battle.world, &self.link.tables, &mut self.link.replay, kingdom, player, d, fields) {
             Ok(c) => self.link.pending.extend(c),
             Err(why) => {
@@ -55,11 +103,21 @@ impl LanGame for Game<'_> {
         }
         Ok(())
     }
-    fn thing(&self, _check: ThingCheck, slot: u16) -> Option<u16> {
+    fn thing(&self, check: ThingCheck, slot: u16) -> Option<u16> {
+        if check == ThingCheck::A8 && matches!(self.battle.world.ids.thing_at_slot(slot), Some(aa_play::ids::Thing::Kingdom(_))) {
+            return Some(slot);
+        }
         aa_play::ids::unit(self.battle.world.ids.thing_at_slot(slot)?).map(|_| slot)
     }
     fn world_clock(&self) -> Option<NativeClock> {
         Some(self.battle.world.clock)
+    }
+    fn same_chat_team(&self, _: &aa_netcode::lobby::Session, sender: u32, recipient: u32) -> bool {
+        let team = |player| {
+            let id = *self.link.kingdoms.get(&player)?;
+            self.battle.world.kingdoms.iter().find(|k| k.id == id).map(|k| k.team)
+        };
+        matches!((team(sender), team(recipient)), (Some(a), Some(b)) if a == b)
     }
     /// 0x76EE10: the kingdom of a player who left goes on under a computer
     /// player, on every node at this decree (difficulty: the middle level).

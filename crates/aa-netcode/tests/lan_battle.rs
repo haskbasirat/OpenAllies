@@ -1,7 +1,8 @@
 //! Two processes play one aa-play battle over a LAN session on 127.0.0.1:
 //! this test is the host, it starts its own binary again as the client
 //! (`lan_battle_client`). The host stages Berlin with both humans and a
-//! computer player (TGC_CreateExplicitAIOrder 132/143), the map seed
+//! computer player (TGC_CreateExplicitAIOrder 132/143), each side's nation
+//! (TGC_SetKingdomNationOrder 137/148), the map seed
 //! (TGC_SetMapSeedOrder 90/92), the countdown and the launch; both build the
 //! same world from their replicated session, report their task (304/315),
 //! and then run in lockstep through the original's frame driver: every
@@ -21,6 +22,7 @@
 //! Needs the original data (AA_GAME_ROOT);
 //! skipped without it.
 use aa_netcode::lan::registries::{self, NativeRegistries};
+use aa_netcode::lan::flare::{Kind, TeamFlare};
 use aa_netcode::lan::{descriptor, HostOptions, LanConfig, LanData, LanEvent, LanGame, LanNode};
 use aa_netcode::lobby::{KingdomSetup, LaunchSettings, Session};
 use aa_netcode::session::PlayerId;
@@ -86,7 +88,7 @@ impl LanData for Data {
         2
     }
     fn nation_factions(&self, _nation: &[u16]) -> aa_netcode::Result<Vec<Vec<u16>>> {
-        panic!("no kingdom order in this battle reads a nation's factions")
+        panic!("this battle does not request specific generals")
     }
     fn speed_settings(&self) -> SpeedSettings {
         SpeedSettings {
@@ -118,25 +120,32 @@ fn launch() -> LaunchSettings {
     for k in 0..4 {
         ls.map_default.header.kingdoms.push(KingdomSetup { name: units(&format!("start_{k}")), flag_28: true, ..Default::default() });
     }
+    ls.game.header = ls.map_default.header.clone();
     ls.state.field_10 = 1;
     ls.state.field_18 = 4;
     ls.state.field_1c = 1;
     ls
 }
 
-/// The battle of a launched session: the records with a player, in record
-/// order (nation by record: rus, ger, usa, gbr; teams 0/1), the creator's seed
-/// (0x776B20 put it there during the launch).
-fn setup_of(session: &Session) -> (SkirmishSetup, BTreeMap<u32, KingdomId>) {
-    let nations = ["rus", "ger", "usa", "gbr"];
+fn choose_country(node: &mut LanNode, seat: &str, nation: &str) {
+    let index = node.data().registries().index(registries::NATIONS, nation).expect("nation in installed data");
+    let fields = [Field::Text(units(seat)), Field::Def { registry: registries::NATIONS, index }];
+    assert!(node.request(descriptor::SET_KINGDOM_NATION_REQUEST, &fields).unwrap());
+}
+
+/// Resolve each player's actual staged nation on each peer before building
+/// the world. Hardcoded nations here used to hide dropped lobby selections.
+fn setup_of(session: &Session, reg: &NativeRegistries) -> (SkirmishSetup, BTreeMap<u32, KingdomId>) {
     let mut players = Vec::new();
     let mut kingdoms = BTreeMap::new();
     for (i, k) in session.launch.active_map().header.kingdoms.iter().enumerate() {
         let Some(p) = session.players.iter().find(|p| p.kingdom == k.name) else { continue };
+        let nation = reg.ids(registries::NATIONS, k.nation.expect("country selected")).unwrap();
+        assert_eq!(p.text_30, units(nation));
         kingdoms.insert(p.id, players.len() as KingdomId);
         players.push(PlayerSetup {
             name: String::from_utf16_lossy(&p.name),
-            nation: nations[i].into(),
+            nation: nation.strip_prefix("nation_").unwrap().into(),
             team: (i % 2) as u32,
             color: [255, 255, 255],
             controller: if p.ai { Controller::Computer(1) } else { Controller::Human },
@@ -155,13 +164,24 @@ struct Play {
     pending: Vec<Command>,
     digests: Vec<(u32, u64)>,
     refused: usize,
+    flares: usize,
     perturb_at: Option<u32>,
     /// World-RNG getter values (GWorld::GetRNG 0x4F02B0) handed to A.
     draws: usize,
 }
 impl LanGame for Play {
+    fn valid_team_flare(&self, player: u32, flare: TeamFlare) -> bool {
+        self.kingdoms.get(&player).and_then(|k| self.world.ids.kingdom(*k)).is_some_and(|g| g.slot() == flare.from)
+    }
     fn decree(&mut self, player: Option<u32>, d: usize, fields: &[Field]) -> aa_netcode::Result<()> {
         let Some(player) = player else { return Ok(()) };
+        if d == descriptor::TEAM_COMMAND_DECREE {
+            let flare = TeamFlare::decode(fields).expect("valid location flare");
+            assert!(self.valid_team_flare(player, flare));
+            assert_eq!(flare.at, [99.25, 112.0]);
+            self.flares += 1;
+            return Ok(());
+        }
         let kingdom = self.kingdoms.get(&player).copied();
         match native::commands(&self.world, &self.tables, &mut self.replay, kingdom, player, d, fields) {
             Ok(c) => self.pending.extend(c),
@@ -169,7 +189,10 @@ impl LanGame for Play {
         }
         Ok(())
     }
-    fn thing(&self, _check: ThingCheck, slot: u16) -> Option<u16> {
+    fn thing(&self, check: ThingCheck, slot: u16) -> Option<u16> {
+        if check == ThingCheck::A8 && matches!(self.world.ids.thing_at_slot(slot), Some(aa_play::ids::Thing::Kingdom(_))) {
+            return Some(slot);
+        }
         aa_play::ids::unit(self.world.ids.thing_at_slot(slot)?).map(|_| slot)
     }
     fn world_clock(&self) -> Option<NativeClock> {
@@ -253,6 +276,7 @@ fn run(node: &mut LanNode, host: bool, perturb: bool, until: impl Fn(&Play) -> b
     let mut begun = false;
     let mut orders = 0;
     let mut last_order_tick = 0;
+    let mut sent_flare = false;
     let start = Instant::now();
     let mut lobby = aa_netcode::lan::NoWorld;
     while start.elapsed() < Duration::from_secs(150) {
@@ -263,10 +287,13 @@ fn run(node: &mut LanNode, host: bool, perturb: bool, until: impl Fn(&Play) -> b
         for e in events {
             match e {
                 LanEvent::LoadWorld => {
-                    let (setup, kingdoms) = setup_of(node.session());
+                    let (setup, kingdoms) = setup_of(node.session(), node.data().registries());
                     let data = game_data();
                     let map = Arc::new(GameMap::load_with(&root(), MAP, &data).expect("map"));
                     let mut world = World::new_skirmish(data, map, &setup).expect("new_skirmish");
+                    assert_eq!(world.kingdoms[0].nation, "rus");
+                    assert_eq!(world.kingdoms[1].nation, "ger");
+                    assert_eq!(world.kingdoms[2].nation, "usa");
                     aa_play::ai::attach(&mut world, Arc::new(aa_play::ai::AiData::load(&root()).expect("SAI data")));
                     play = Some(Play {
                         world,
@@ -276,6 +303,7 @@ fn run(node: &mut LanNode, host: bool, perturb: bool, until: impl Fn(&Play) -> b
                         pending: Vec::new(),
                         digests: Vec::new(),
                         refused: 0,
+                        flares: 0,
                         perturb_at: perturb.then_some(120),
                         draws: 0,
                     });
@@ -289,11 +317,14 @@ fn run(node: &mut LanNode, host: bool, perturb: bool, until: impl Fn(&Play) -> b
         // staging
         if !host && node.joined() && !ready_sent {
             let me = node.local_player().unwrap();
+            choose_country(node, "start_1", "nation_ger");
             ready_sent = node.request(descriptor::SET_READY_REQUEST, &[Field::Player(me), Field::Uint { width: 32, value: 1 }]).unwrap();
         }
         if host && !launched && node.session().players.len() == 2 && node.session().players.iter().all(|p| p.status == 1 || p.status == 2) {
-            // a computer player on the third start, the map seed, the launch
+            // Pick the host's and AI's countries before the launch.
+            choose_country(node, "start_0", "nation_rus");
             node.request(descriptor::CREATE_EXPLICIT_AI_REQUEST, &[Field::Text(units("start_2")), Field::Text(Vec::new()), Field::Text(units("Computer"))]).unwrap();
+            choose_country(node, "start_2", "nation_usa");
             node.request(descriptor::SET_MAP_SEED_REQUEST, &[Field::Uint { width: 32, value: SEED }]).unwrap();
             node.start_launch().unwrap();
             launched = true;
@@ -303,6 +334,13 @@ fn run(node: &mut LanNode, host: bool, perturb: bool, until: impl Fn(&Play) -> b
             && let Some(p) = play.as_ref()
         {
             let tick = p.world.clock.tick;
+            if tick >= 24 && !sent_flare {
+                let local = p.kingdoms[&node.local_player().unwrap()];
+                let kind = if host { Kind::Attack } else { Kind::Explore };
+                let flare = TeamFlare { kind, from: p.world.ids.kingdom(local).unwrap().slot(), at: [99.25, 112.0] };
+                assert!(node.request(descriptor::TEAM_COMMAND_REQUEST, &flare.fields()).unwrap());
+                sent_flare = true;
+            }
             if tick >= last_order_tick + 48 && tick > 16 {
                 let me = node.local_player().unwrap();
                 if let Some(&k) = p.kingdoms.get(&me) {
@@ -338,7 +376,7 @@ fn lan_battle_client() {
     for (t, d) in &out.play.digests {
         println!("DIGEST {t} {d:016x}");
     }
-    println!("ORDERS {} REFUSED {} DRAWS {} SYNCFAIL {:?} LOCAL {:?}", out.orders, out.play.refused, out.play.draws, out.sync_failure, out.local);
+    println!("ORDERS {} REFUSED {} FLARES {} DRAWS {} SYNCFAIL {:?} LOCAL {:?}", out.orders, out.play.refused, out.play.flares, out.play.draws, out.sync_failure, out.local);
 }
 
 fn host_run(perturb: bool) -> Option<(Outcome, Vec<(u32, u64)>, String)> {
@@ -401,6 +439,8 @@ fn lan_battle_two_processes_in_lockstep() {
     let host = &out.play;
     eprintln!("host: {} ticks, {} orders, {} refused, {} RNG draws; client: {summary}", host.digests.len(), out.orders, host.refused, host.draws);
     assert_eq!(host.refused, 0, "a decree of the scripted orders was refused");
+    assert_eq!(host.flares, 2);
+    assert!(summary.contains("FLARES 2"), "the client should receive both team decrees: {summary}");
     assert!(summary.contains("REFUSED 0"), "the client refused a decree: {summary}");
     assert!(host.digests.len() as u32 >= TICKS, "host ran {} world ticks", host.digests.len());
     assert!(theirs.len() as u32 >= TICKS, "client ran {} world ticks ({summary})", theirs.len());

@@ -294,6 +294,71 @@ impl Builder<'_> {
     }
 }
 
+/// The frame's world-hover check only needs the owner and its focus ancestor.
+/// Visit the live tree in the same order as Arena::pick_38, without building
+/// the arena, paths or minimap geometry for every widget.
+struct Pointer {
+    x: f32,
+    y: f32,
+    level: i32,
+}
+
+impl Pointer {
+    // The native press test includes both edges, unlike Rect::contains.
+    fn inside(&self, r: crate::layout::Rect) -> bool {
+        self.x >= r.l && self.x <= r.r && self.y >= r.t && self.y <= r.b
+    }
+
+    fn element(&self, v: &ViewElement, owner: &Widget) -> bool {
+        if v.layout.flags & crate::layout::ve_flag::VISIBLE == 0 || !ve_visible(v.when, owner.flags, owner.render_threshold, self.level) {
+            return false;
+        }
+        match v.kind {
+            VeKind::Group { transparent, .. } => {
+                let bounds = if transparent { v.layout.outer.rect } else { v.layout.client.rect };
+                self.inside(bounds) && v.children.iter().rev().any(|c| self.element(c, owner))
+            }
+            _ => self.inside(v.layout.client.rect),
+        }
+    }
+
+    fn hit<'a>(&self, w: &'a Widget, top: Option<&'a Widget>) -> Option<(&'a Widget, Option<&'a Widget>)> {
+        if !w.loaded || !widget_shown(w.flags, w.render_threshold, self.level) || !self.inside(w.root.outer.rect)
+            || w.name == "ToolTipGame" || w.name == "ToolTipShared"
+        {
+            return None;
+        }
+        let top = if matches!(w.class, WidgetClass::TopLevel | WidgetClass::Interface) { Some(w) } else { top };
+        if w.flags & INTERCEPT_PICK != 0 {
+            return Some((w, top));
+        }
+        if w.class.internals_ported() {
+            for child in w.children.iter().rev() {
+                if !detached(w, child) && let Some(hit) = self.hit(child, top) {
+                    return Some(hit);
+                }
+            }
+        }
+        w.sub_ve.iter().chain(w.view.iter()).any(|v| self.element(v, w)).then_some((w, top))
+    }
+}
+
+// Reverse pre-order, including hidden but active interfaces. The focus search
+// in Ui::press_pick considers every attached widget except the root itself.
+fn focus_below(w: &Widget) -> Option<&Widget> {
+    if w.class.internals_ported() {
+        for child in w.children.iter().rev().filter(|c| !detached(w, c)) {
+            if let Some(focus) = focus_below(child) {
+                return Some(focus);
+            }
+            if matches!(child.class, WidgetClass::TopLevel | WidgetClass::Interface) && child.flags & crate::state::widget_flag::ACTIVE != 0 {
+                return Some(child);
+            }
+        }
+    }
+    None
+}
+
 impl Ui {
     /// The current tree for `0x5C3BC0`. `[UI+0x8C]`, the focus list head:
     /// TopLevel/Interface widgets join it when activated (`0x5EF290` from
@@ -341,6 +406,26 @@ impl Ui {
         let pick = self.press_pick();
         let hit = pick.press(None, x, y);
         pick.target(hit)
+    }
+
+    /// The same world gate as press_target_5c3bc0, queried each gameplay frame.
+    pub fn over_world_5c3bc0(&self, x: i16, y: i16) -> bool {
+        if self.modal.is_some() || !self.overlay.is_empty() {
+            // Overlays are reparented in the arena and modals use path-based focus.
+            return self.press_target_5c3bc0(x, y) == PressTarget::VWorld;
+        }
+        let pointer = Pointer { x: f32::from(x), y: f32::from(y), level: self.render_level };
+        let Some((hit, top)) = pointer.hit(&self.root, None) else { return false };
+        // The unsuffixed path names the first child of each name. A duplicate
+        // VWorld would receive a #k suffix and must block the world below it.
+        if hit.class == WidgetClass::MiniMap
+            || !self.root.name.trim_start_matches('/').eq_ignore_ascii_case("Root")
+            || !self.widget(VWORLD_PATH).is_some_and(|world| std::ptr::eq(hit, world))
+        {
+            return false;
+        }
+        top.is_some_and(|t| std::ptr::eq(t, &self.root))
+            || top.map(std::ptr::from_ref) == focus_below(&self.root).map(std::ptr::from_ref)
     }
 }
 

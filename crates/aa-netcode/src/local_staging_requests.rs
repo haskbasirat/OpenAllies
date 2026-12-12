@@ -69,6 +69,10 @@ pub trait Host {
     fn ordering_284(&self) -> Option<u32>;
     fn local_8(&self) -> Option<u32>;
     fn admin_is_host_2c4(&self) -> bool;
+    /// LAN peers can also identify a remote host by its connection.
+    fn ordering_is_host(&self, slot: usize) -> bool {
+        self.local_8() == Some(self.player_id(slot)) && self.admin_is_host_2c4()
+    }
     fn player_slot(&self, id: u32) -> Option<usize>;
     /// 0x76B920: the first player whose +24 equals the kingdom.
     fn kingdom_player_76b920(&self, kingdom: &[u16]) -> Option<usize>;
@@ -137,7 +141,7 @@ pub fn may_change_76c560(h: &impl Host, kingdom: &[u16]) -> Result<bool> {
     let Some(ordering) = h.ordering_284() else { return Ok(false) };
     let ord = h.player_slot(ordering).ok_or_else(|| missing("76C560 Admin+284 player allocation is absent"))?;
     let Some(owner) = h.kingdom_player_76b920(kingdom) else { return Ok(false) };
-    if h.local_8() == Some(ordering) && h.admin_is_host_2c4() {
+    if h.ordering_is_host(ord) {
         return Ok(true);
     }
     if h.player_ai(owner) && h.player_link(owner) == h.player_link(ord) {

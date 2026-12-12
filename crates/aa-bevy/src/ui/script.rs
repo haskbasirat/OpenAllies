@@ -10,6 +10,7 @@
 //! press / release there), `{"key": "Escape"}` (a KeyCode name),
 //! `{"text": "abc"}`,
 //! `{"until_state": "Battle"}` (wait for an AppState, 120 s at most),
+//! `{"until_lan_ready": 1}` (wait for this many remote players to be ready),
 //! `{"until_box": seconds}` (wait for a message box, the end of a film),
 //! `{"until_tick": n}` (wait for the world's tick n, 600 s at most),
 //! `{"look_at": "enemy"}` (camera to the enemy unit nearest the own HQ),
@@ -672,6 +673,24 @@ pub fn run(
                 warn!("script: state {want} not reached (still {now})");
             }
             s.next();
+        }
+    } else if let Some(want) = step.get("until_lan_ready").and_then(|v| v.as_u64()) {
+        // Let the host run at its own frame rate while the other client
+        // loads the lobby, chooses a country and sends Ready over UDP.
+        let ready = front.as_ref().and_then(|f| {
+            let guard = f.lan.node.lock().ok()?;
+            let node = guard.as_ref()?;
+            let local = node.local_player();
+            Some(node.session().players.iter().filter(|p| {
+                !p.ai && !p.film && Some(p.id) != local && !p.kingdom.is_empty() && matches!(p.status, 1 | 2)
+            }).count() as u64)
+        }).unwrap_or_default();
+        s.timer += dt;
+        if ready >= want {
+            s.next();
+        } else if s.timer > 60.0 {
+            error!("script: LAN ready timeout ({ready}/{want})");
+            quit.requested = true;
         }
     } else if let Some(want) = step.get("until_tick").and_then(|v| v.as_u64()) {
         s.timer += dt;

@@ -1195,7 +1195,15 @@ pub(super) fn airfields(c: &Ctx<'_, '_>, recon: bool) -> Vec<ActorId> {
         .iter()
         .filter(|b| {
             let d = c.def(b.def);
-            b.owner == Some(c.view.me) && if recon { d.air_recon_cost.is_some() } else { d.air_attack_cost.is_some() } && w.books.actor(b.id).is_none_or(|bk| bk.deploy.is_none())
+            let (cost, command) = if recon {
+                (&d.air_recon_cost, crate::denizen::COMMAND_AIR_RECON)
+            } else {
+                (&d.air_attack_cost, crate::denizen::COMMAND_AIR_ATTACK)
+            };
+            b.owner == Some(c.view.me)
+                && cost.is_some()
+                && w.books.actor(b.id).is_some_and(|bk| bk.deploy.is_none())
+                && crate::denizen::enabled(w, b.id, command)
         })
         .map(|b| b.id)
         .collect()

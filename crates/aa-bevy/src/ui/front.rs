@@ -35,6 +35,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+mod battle_files;
+
 /// Front-end pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -101,6 +103,8 @@ pub struct Front {
     last_press: Option<(u64, f32, f32)>,
     pub root: PathBuf,
     pub custom: Custom,
+    /// A menu request waiting for the background staging/link data.
+    pending_setup: Option<(Page, String, String)>,
     pub hud: Option<GameHud>,
     /// Loading screen: the battle finished loading (Continue shown).
     loading_finished: bool,
@@ -140,6 +144,8 @@ pub struct Front {
     over_shown: bool,
     /// The last launch (Replay).
     last_launch: Option<Launch>,
+    battle_files: Option<battle_files::Dialog>,
+    resumed_caption: Option<(String, String)>,
     /// The options dialog's nickname (profile+0x2C, default_lan_name).
     lan_name: Option<String>,
     /// UI sounds of this frame (`UiEvent::Sound`: a button's `set_sound` /
@@ -177,6 +183,8 @@ pub struct Front {
     save_film: Option<crate::film_record::SaveFilmDialog>,
     /// The multiplayer session (`crate::net`).
     pub lan: crate::net::Lan,
+    /// The editor owns input and the entire drawing surface while it is open.
+    editor: Option<super::editor::Editor>,
     /// The battle that just ended was a session's: its score screen's Exit
     /// goes to the lobby.
     lan_left_game: bool,
@@ -201,7 +209,6 @@ fn film_sync_mode() -> SyncMode {
 
 /// Commands the front end does not run yet (their screens are not built).
 const NOT_BUILT: &[&str] = &[
-    "RequestEditor",
     "CheckForUpdates",
 ];
 
@@ -225,7 +232,7 @@ impl Front {
             custom.remember_film(film);
         }
         // the staging data parses in the background from the start
-        super::custom::warm(ui.store.root.clone());
+        custom.warm(ui.store.root.clone());
         super::banners::warm(ui.store.root.clone());
         super::minimap::warm(ui.store.root.clone());
         super::names::warm(ui.store.root.clone());
@@ -241,7 +248,9 @@ impl Front {
             last_press: None,
             root: root.to_path_buf(),
             custom,
+            pending_setup: None,
             lan: crate::net::Lan::new(root.to_path_buf()),
+            editor: None,
             lan_left_game: false,
             volume_preview: None,
             pending_resolution: None,
@@ -265,6 +274,8 @@ impl Front {
             result_shown: false,
             over_shown: false,
             last_launch: None,
+            battle_files: None,
+            resumed_caption: None,
             lan_name,
             sounds: Vec::new(),
             campaign: crate::campaign::CampaignUi::new(root),
@@ -634,6 +645,13 @@ impl Front {
         if !matches!(self.page, Page::Game) {
             self.ui.set_skin(None, self.root.join("assets/original/Skins"));
         }
+        if let Some(files) = &self.battle_files {
+            if let Some(hud) = &mut self.hud {
+                hud.battle_files_enabled = true;
+                hud.open_menu(&mut self.ui);
+            }
+            files.mount(&mut self.ui);
+        }
         self.ui.layout();
         if options_open {
             if let Some(o) = &mut self.options {
@@ -664,7 +682,10 @@ impl Front {
         } else {
             status_text
         };
-        let (map_name, map_description, nation) = self.custom.loading_info();
+        let (map_name, map_description, nation) = match &self.resumed_caption {
+            Some((name, nation)) => (name.clone(), String::new(), Some(nation.clone())),
+            None => self.custom.loading_info(),
+        };
         let map_description = if map_description.starts_with('#') { self.ui.strings.resolve(&map_description) } else { map_description };
         let info = screens::LoadingInfo {
             hide_map_labels: false,
@@ -690,7 +711,35 @@ impl Front {
         }
     }
 
+    fn setup_ready(&self, command: &str) -> Option<Result<(), &str>> {
+        match command {
+            "RequestCustom" | "RequestFilm" => (!self.custom.warming()).then_some(Ok(())),
+            "LobbyJoin" | "JoinDirectJoin" | "CreateGameCreate" if self.page == Page::Lobby => self.lan.preparation(),
+            _ => Some(Ok(())),
+        }
+    }
+
     fn command(&mut self, command: &str, widget: &str, size: (i32, i32), out: &mut FrameOut) {
+        if command == "CancelSetup" {
+            self.pending_setup = None;
+            return;
+        }
+        // Cold startup may still be parsing staging rules or checking LAN
+        // registries. Keep pumping the UI and allow cancelling the request.
+        match self.setup_ready(command) {
+            Some(Ok(())) => {}
+            Some(Err(why)) => {
+                let message = format!("Could not prepare multiplayer data. {why}");
+                self.message(&message);
+                return;
+            }
+            None => {
+                self.pending_setup = Some((self.page, command.to_owned(), widget.to_owned()));
+                let cancel = self.ui.strings.resolve("#button_cancel");
+                self.ask("Preparing game data…", vec![(cancel, "CancelSetup".into())]);
+                return;
+            }
+        }
         if let Some(o) = &mut self.options {
             if let Some(effects) = o.command(&mut self.ui, command) {
                 if self.ui.message_box.is_some() {
@@ -848,6 +897,10 @@ impl Front {
             "" => {}
             "Quit" => self.quit = true,
             "RequestSinglePlayer" => self.show(Page::SinglePlayer),
+            "RequestEditor" => {
+                self.editor = Some(super::editor::Editor::open(&self.ui, &self.root));
+                self.last_press = None;
+            }
             // 0x650A80: the multiplayer menu (slot of MultiplayerMenu 0x653780)
             "RequestMultiplayer" => {
                 self.lan.local_name = self.lan_name.clone().unwrap_or_else(|| self.ui.strings.resolve("#default_lan_name"));
@@ -1153,6 +1206,14 @@ fn film_launch(world: &aa_play::World, player: &FilmPlayer) -> Option<Launch> {
 /// Hand a launch to the loader (session::PendingSetup and its companions)
 /// and show the loading screen.
 fn start(f: &mut Front, commands: &mut Commands, next: &mut NextState<AppState>, launch: Launch) {
+    f.resumed_caption = None;
+    // Moving to another seat in custom setup changes the local kingdom.
+    // Follow it in the live match, subsequent saves and the score-screen replay.
+    if !f.lan.active() && f.campaign.battle.is_none() && f.custom.film().is_none()
+        && let Some(i) = launch.setup.players.iter().position(|p| matches!(p.controller, aa_play::Controller::Human))
+    {
+        commands.insert_resource(crate::session::PendingLocalKingdom(Some(i as aa_play::KingdomId)));
+    }
     // OnGWorldReadyForState 0x7757F0 will open a film for this launch; a film
     // being viewed records none.
     if f.custom.film().is_some() {
@@ -1292,12 +1353,15 @@ pub fn frame(
         window.resolution.set_physical_resolution(rw.max(640) as u32, rh.max(480) as u32);
     }
     let size = (window.physical_width().max(1) as i32, window.physical_height().max(1) as i32);
+    let _profile = crate::frame_profile::span(crate::frame_profile::FRONT);
     let _slow = SlowFrame(std::time::Instant::now(), front.page);
     let f = front.as_mut();
     f.battle_speed = battle.as_ref().map(|b| b.speed);
     if let Some(b) = battle.as_ref() {
         f.battle_speed_limits = b.speed_limits();
     }
+    // Show loader errors only once the destination page has built its widgets.
+    let mut load_error = None;
     // the app state decides the page
     let want = match state.get() {
         AppState::Menu => match f.page {
@@ -1305,13 +1369,19 @@ pub fn frame(
             Page::Loading if f.film_load.is_some() => None,
             Page::Loading | Page::Game => {
                 // back from a load that failed (LoadProgress.error) or a game
+                let mut destination = if f.film_from_menu { Page::ChooseFilm } else { Page::Staging };
                 if let Some(err) = progress.as_ref().and_then(|p| p.error.clone()) {
-                    f.lan.load_failed();
-                    f.custom.load_failed(&mut f.ui, &err);
-                    f.message(&err);
+                    if f.campaign.load_failed() {
+                        commands.remove_resource::<crate::campaign::battle::PendingBattle>();
+                        destination = Page::Campaign;
+                    } else {
+                        f.lan.load_failed();
+                        f.custom.load_failed(&mut f.ui, &err);
+                    }
+                    load_error = Some(err);
                     commands.insert_resource(LoadProgress::default());
                 }
-                Some(if f.film_from_menu { Page::ChooseFilm } else { Page::Staging })
+                Some(destination)
             }
             _ => None,
         },
@@ -1359,6 +1429,9 @@ pub fn frame(
     {
         f.refresh_loading(progress.as_deref());
     }
+    if let Some(err) = load_error {
+        f.message(&err);
+    }
     // pointer input (window physical pixels), script injection first
     let mut input = PointerInput {
         pos: window.physical_cursor_position(),
@@ -1394,10 +1467,17 @@ pub fn frame(
     }
     f.pointer = input.clone();
     f.pointer_over_ui = false;
+    if let Some(editor) = f.editor.as_mut() {
+        if !editor.frame(&mut f.ui, &mut draw.list, size, &input, f.left_held, &typed, ctrl) {
+            f.editor = None;
+            f.last_press = None;
+            f.built_for = None;
+        }
+        return;
+    }
     if let Some(p) = input.pos {
         let (x, y) = (p.x, p.y);
-        let over_world = f.page == Page::Game
-            && matches!(f.ui.press_target_5c3bc0(x as i16, y as i16), aa_ui::press_pick::PressTarget::VWorld);
+        let over_world = f.page == Page::Game && f.ui.over_world_5c3bc0(x as i16, y as i16);
         f.pointer_over_ui = !over_world;
         f.ui.mouse_move(x, y);
         if input.left_pressed {
@@ -1432,6 +1512,12 @@ pub fn frame(
     let mut esc_actions: Vec<super::hud::GameAction> = Vec::new();
     for (code, text) in typed {
         let editing = editbox_focused(&f.ui.root);
+        if f.page == Page::Game && f.ui.message_box.is_none() && f.options.is_none()
+            && let Some(hud) = f.hud.as_mut()
+            && !hud.menu_open() && hud.chat.key(&mut f.ui, code, editing)
+        {
+            continue;
+        }
         // a character a script types is its key when no edit box takes it
         // (the observer's `map 1 ... SelectObservingKingdom 0`)
         let code = match (code, text.as_deref()) {
@@ -1504,6 +1590,9 @@ pub fn frame(
         f.film_box_without_keys = false;
     }
     let mut out = FrameOut { game: esc_actions, ..Default::default() };
+    if matches!(f.page, Page::Multiplayer | Page::Lobby) {
+        f.lan.warm(&f.ui, &mut f.custom);
+    }
     // the session's frame, and its events (`crate::net`)
     if f.lan.active() || f.page == Page::Lobby || f.lan.online_busy() {
         let staging = f.page == Page::Staging;
@@ -1521,7 +1610,11 @@ pub fn frame(
     }
     for e in f.ui.take_events() {
         match e {
-            UiEvent::Command { command, widget } => f.command(&command, &widget, size, &mut out),
+            UiEvent::Command { command, widget } => {
+                if !f.battle_file_command(&command, battle.as_deref()) {
+                    f.command(&command, &widget, size, &mut out);
+                }
+            }
             UiEvent::Value { widget, value } => {
                 let effects = f.options.as_mut().and_then(|o| o.value(&widget, value)).unwrap_or_default();
                 f.effects(effects);
@@ -1550,6 +1643,23 @@ pub fn frame(
             UiEvent::Clipboard { text } => clipboard_set(&text),
         }
     }
+    if f.battle_files.is_some() {
+        game_keys.clear();
+        f.poll_resume(&mut commands, &mut next);
+    }
+    // Process a Cancel click before resuming a request which became ready
+    // this frame. Never run a deferred command after the player left its page.
+    if let Some((page, command, widget)) = f.pending_setup.take()
+        && f.page == page && f.ui.message_box.is_some()
+    {
+        if f.setup_ready(&command).is_some() {
+            f.ui.close_message_box();
+            f.dialog = None;
+            f.command(&command, &widget, size, &mut out);
+        } else {
+            f.pending_setup = Some((page, command, widget));
+        }
+    }
     if f.page == Page::Staging {
         f.custom.update(&mut f.ui);
     }
@@ -1572,17 +1682,20 @@ pub fn frame(
         let hovered = input.pos.and_then(|p| f.ui.pick(p.x, p.y));
         let starting_experience = f.starting_experience;
         let now_ms = f.now_ms();
+        let battle_files_enabled = f.can_save_battle(battle.as_deref());
         if let (Some(hud), Some(b)) = (f.hud.as_mut(), battle.as_deref()) {
+            hud.battle_files_enabled = battle_files_enabled;
             hud.starting_experience = starting_experience;
             hud.now_ms = now_ms;
             if let Some(sel) = selecting.as_deref() {
-                hud.groups = sel.groups.clone();
+                hud.set_groups(&sel.groups);
                 hud.armed = sel.armed.clone();
             }
             if hud.names.kingdoms.is_empty() && !f.kingdom_names.is_empty() {
                 hud.names.kingdoms = f.kingdom_names.clone();
             }
             hud.set_hover(hovered.as_deref());
+            let _hud = crate::frame_profile::span(crate::frame_profile::HUD);
             hud.update(&mut f.ui, b);
         }
         if let Some(b) = battle.as_deref() {
@@ -1814,6 +1927,7 @@ pub fn frame(
         f.tooltips.anchor = if f.page == Page::Campaign { f.campaign.tooltip_anchor(&mut f.ui) } else { None };
         f.tooltips.frame(&mut f.ui, pointer, pressed, now, game, &dynamic);
     }
+    let _draw = crate::frame_profile::span(crate::frame_profile::DRAW);
     f.ui.layout();
     let mut list = f.ui.draw_list();
     // the drag box (0x5CD850): a flat screen rectangle of vertex colour

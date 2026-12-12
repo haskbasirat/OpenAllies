@@ -637,7 +637,7 @@ pub struct RmcSettings {
     pub field_1c: u32,
 }
 impl RmcSettings {
-    fn write(&self, w: &mut WireWriter) -> Result<()> {
+    pub(crate) fn write(&self, w: &mut WireWriter) -> Result<()> {
         write_u32(w, self.field_0)?;
         for list in [&self.list_4, &self.list_10] {
             write_count(w, list.len())?;
@@ -648,7 +648,7 @@ impl RmcSettings {
         }
         write_u32(w, self.field_1c)
     }
-    fn read(&mut self, r: &mut Cursor<'_>, budget: usize) -> Result<()> {
+    pub(crate) fn read(&mut self, r: &mut Cursor<'_>, budget: usize) -> Result<()> {
         self.field_0 = read_u32(r)?;
         for list in [&mut self.list_4, &mut self.list_10] {
             let n = read_count(r, 48, budget)?;

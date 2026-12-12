@@ -24,6 +24,8 @@
 //!   other) and, when the getter count agrees, solves the film's interval for
 //!   the low 16 bits of the world-RNG state at aa-play's getter placement
 //!   ([`crate::chain::solve`]), so a state difference shows as a value.
+//!   For a one-getter count difference it also identifies candidate updates
+//!   or commands consistent with the recorded checksum.
 //! * The replay does not stop there: [`ReplayReport::intervals`] keeps every
 //!   checkpoint's S counts and [`ReplayReport::orders`] every film order's
 //!   outcome, to the end of the film.
@@ -503,6 +505,11 @@ pub struct FirstDifference {
     /// the first getter's state that would explain the film's hash with the
     /// getters where aa-play logged them (one draw each).
     pub film_states_at_our_placement: Option<Vec<u32>>,
+    /// If the film has one more (or fewer) RNG getter, slots where that
+    /// change alone would explain the hash under one draw per getter.
+    /// Empty if no slot fits or the local stream violates that hypothesis.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub one_getter_candidates: Vec<chain::Slot>,
 }
 
 /// One checkpoint's S counts: entries of the film and of aa-play since the
@@ -1164,8 +1171,10 @@ pub fn run_observed(
     let mut report = ReplayReport::default();
     let mut driver = FilmDriver::new(film, world);
     let intervals = slog::account(film);
-    let prepared = chain::prepare(film);
+    let clock_offset = world.clock.tick;
+    let prepared = chain::prepare_at(film, clock_offset);
     let mut previous_tick = 0u32;
+    let mut previous_rng = world.native_rng.state;
     let mut previous_counts = (0i32, 0i32);
     let steps = max_steps.map_or(film.ticks.len() as u32, |m| m.min(film.ticks.len() as u32));
     let mut stopped = false;
@@ -1176,6 +1185,7 @@ pub fn run_observed(
         // S as this record's checkpoint holds it: `record` updates and the
         // decrees of the records before.
         let at_start = world.trace.checkpoint();
+        let rng_at_start = world.native_rng.state;
         let end = driver.run_record(
             film.decrees_at(record),
             world,
@@ -1222,11 +1232,34 @@ pub fn run_observed(
                 } else if report.first_difference.is_none() {
                     let film_iv = intervals.iter().find(|iv| iv.to_tick == record).cloned();
                     let prepared_iv = prepared.iter().find(|iv| iv.to_tick == record);
-                    let ours_kinds = kinds(world, previous_tick, record, prepared_iv);
+                    // The trace stores absolute world ticks, including the
+                    // part of a saved battle that precedes its first record.
+                    let from = previous_tick.wrapping_add(clock_offset);
+                    let to = record.wrapping_add(clock_offset);
+                    let ours_kinds = kinds(world, from, to, prepared_iv);
+                    let mut one_getter_candidates = Vec::new();
                     let film_states = match (&film_iv, prepared_iv) {
                         (Some(f), Some(p)) if f.residual.max(0) as u32 == ours_kinds.getters => {
-                            let pick = pick_of(world, previous_tick, record, p);
+                            let pick = pick_of(world, from, to, p);
                             pick.map(|pick| chain::solve(p, &pick, 1))
+                        }
+                        (Some(f), Some(p)) if f.residual >= 0
+                            && f.residual.abs_diff(ours_kinds.getters as i32) == 1
+                            && f.clock == ours_kinds.clock as i32
+                            && f.decree_entries == ours_kinds.decree as i32
+                            && ours_kinds.other == 0 => {
+                            let mut seed = previous_rng & 0xffff;
+                            let single_draws = ours_kinds.getter_states.iter().all(|&(_, logged)| {
+                                let matches = logged == seed;
+                                seed = chain::lcg16(seed);
+                                matches
+                            });
+                            if single_draws && seed == rng_at_start & 0xffff
+                                && let Some(pick) = pick_of(world, from, to, p)
+                            {
+                                one_getter_candidates = chain::one_getter_candidates(p, &pick, previous_rng);
+                            }
+                            None
                         }
                         _ => None,
                     };
@@ -1237,6 +1270,7 @@ pub fn run_observed(
                             film,
                             ours: ours_kinds,
                             film_states_at_our_placement: film_states,
+                            one_getter_candidates,
                         });
                     }
                     if stop_at_difference {
@@ -1244,6 +1278,7 @@ pub fn run_observed(
                     }
                 }
                 previous_tick = record;
+                previous_rng = rng_at_start;
                 DecreeFlow::Continue
             },
         );

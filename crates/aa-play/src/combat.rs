@@ -61,8 +61,7 @@ pub const SLEEP_THINK_SECONDS: f32 = 2.0;
 pub const EPSILON: f32 = 1e-4;
 /// `562380`: rot time plus sink time is capped at 10 s before removal.
 pub const CORPSE_DELAY_CAP: f32 = 10.0;
-/// Death clip seconds when the definition has no Character die clip: the
-/// original InfantryDie1.kf clip length (Units/*/Infantry rigs).
+/// Fallback for a missing death clip on a character (InfantryDie1.kf).
 pub const DEATH_CLIP_FALLBACK: f32 = 1.0;
 /// DieAnimation damage_filter 666: the death had no damage type (bleeding,
 /// upkeep shortfall); -1 matches any (Templates/template_animation.tgi).
@@ -351,6 +350,11 @@ impl Extras {
         for def in &data.defs {
             let key = |field: &str| data.rule_ci(&format!("{}.{}", def.id, field));
             let death_time = def.death_time.or_else(|| key("death_time")).unwrap_or_else(|| {
+                // Short-lived effects with no animator go straight to their
+                // rot/sink delay. They have no infantry animation to wait for.
+                if matches!(def.class, Some(DefClass::Other)) && def.character.is_none() && def.death_clips.is_empty() {
+                    return 0.0;
+                }
                 if matches!(def.class, Some(DefClass::Member)) {
                     death_missing += 1;
                 }
@@ -1021,7 +1025,11 @@ pub struct Projectile {
     pub weapon: usize,
     /// None: fired at a ground point (a bombard).
     pub target: Option<ActorId>,
-    /// Where it goes: the target while it lives (`0x580920`), then its last place.
+    /// The launch point stays fixed as the shooter and victim move.
+    pub origin: Vec2,
+    /// Queue 0 starts advancing this projectile on the next update.
+    pub launched_tick: u32,
+    /// The last point reached on the target's surface, or the ground point.
     pub point: Vec2,
     /// `+0x4C`-ish `remaining`: the flight's seconds (`0x580BC0`), less each update.
     pub remaining: f32,
@@ -1560,12 +1568,16 @@ fn shooter_offense(st: &CombatState, shooter: &crate::world::Actor) -> f32 {
 /// `+50`) with its transform.
 fn range_placement(world: &World, a: ActorId) -> aa_spatial::geometry::Placement {
     let x = &world.actors[a as usize];
-    let w = world.data.def(x.def).soft_shape;
-    let dir = Vec2::from_angle(x.facing);
+    soft_placement(world.data.def(x.def), x.pos.truncate(), x.facing)
+}
+
+fn soft_placement(def: &crate::data::Def, pos: Vec2, facing: f32) -> aa_spatial::geometry::Placement {
+    let w = def.soft_shape;
+    let dir = Vec2::from_angle(facing);
     aa_spatial::geometry::Placement {
         shape: aa_spatial::collision::Shape { kind: w[0], radius_bits: w[1], bounds: [w[2], w[3], w[4], w[5]] },
         facing: [dir.x.to_bits(), dir.y.to_bits()],
-        position: [x.pos.x.to_bits(), x.pos.y.to_bits()],
+        position: [pos.x.to_bits(), pos.y.to_bits()],
     }
 }
 
@@ -1762,7 +1774,42 @@ pub(crate) fn use_performed(world: &mut World, st: &mut CombatState, id: ActorId
         c.recharge_tick[weapon] = world.clock.tick;
     }
     world.set_activity(id, Activity::Attacking);
-    weapon_effects(world, st, id, weapon, target);
+    if tasks::heals(w) {
+        tasks::heal(world, st, id, w, target);
+    } else {
+        weapon_effects(world, st, id, weapon, target);
+    }
+}
+
+/// `0x580BC0` retains the actual launch point for each later surface query.
+fn launch_projectile(world: &World, shooter: ActorId, weapon: usize, target: Option<ActorId>, point: Vec2, thing: Option<crate::ids::Gtid>) -> Projectile {
+    let s = &world.actors[shooter as usize];
+    let w = &world.data.def(s.def).weapons[weapon];
+    let (fx, fy) = (f64::from(s.facing.cos() as f32), f64::from(s.facing.sin() as f32));
+    let [v0, v1, v2] = w.spawn_position.map(f64::from);
+    let from = [
+        (v0 * fy + v1 * fx + f64::from(s.pos.x)) as f32,
+        (v1 * fy - v0 * fx + f64::from(s.pos.y)) as f32,
+        (v2 + f64::from(s.pos.z)) as f32,
+    ];
+    let origin = Vec2::new(from[0], from[1]);
+    let remaining = flight_seconds(world, shooter, w, target, point, from);
+    Projectile { shooter, weapon, target, origin, launched_tick: world.clock.tick, point, remaining, thing }
+}
+
+/// `0x4EEEE0`: project from the original launch point onto the target shape.
+/// Both horizontal deltas are stored before normalization (aa_combat::projectile).
+fn projectile_surface(world: &World, origin: Vec2, t: &crate::world::Actor) -> Vec2 {
+    let d = world.data.def(t.def);
+    let delta = t.pos.truncate() - origin;
+    let (dx, dy) = (ld(delta.x), ld(delta.y));
+    let length = (dx * dx + dy * dy).sqrt();
+    let inv = if length > ld(f32::from_bits(0x38d1_b717)) { 1.0 / length } else { 0.0 };
+    let input = [dx, dy].map(|v| aa_body::F32(fstp(-ld(fstp(v * inv)) * ld(d.soft_radius)).to_bits()));
+    let pl = range_placement(world, t.id);
+    let offset = aa_combat::surface::shape_projection(&pl.shape, pl.facing.map(aa_body::F32), input, [aa_body::F32::ZERO; 2], aa_numeric::Precision::Double53)
+        .unwrap_or([aa_body::F32::ZERO; 2]);
+    t.pos.truncate() + Vec2::from(offset.map(|v| f32::from_bits(v.0)))
 }
 
 /// `0x4C8CB0` and `0x580BC0`: how long the projectile flies. From its spawn point
@@ -1772,7 +1819,7 @@ pub(crate) fn use_performed(world: &mut World, st: &mut CombatState, id: ActorId
 /// above 0; else kinds 0 and 1 the distance over its speed; kind 2 (a bomb) the distance
 /// on the ground from its source over the source's speed. A point has no height of its own
 /// beyond the spawn's.
-pub(crate) fn flight_seconds(world: &World, shooter: ActorId, w: &Weapon, target: Option<ActorId>, point: Vec2) -> f32 {
+fn flight_seconds(world: &World, shooter: ActorId, w: &Weapon, target: Option<ActorId>, point: Vec2, from: [f32; 3]) -> f32 {
     if w.projectile_life > 0.0 {
         return w.projectile_life;
     }
@@ -1781,33 +1828,17 @@ pub(crate) fn flight_seconds(world: &World, shooter: ActorId, w: &Weapon, target
         Some("LOB") => 1,
         _ => 0,
     };
-    let p = aa_numeric::Precision::Double53;
     let s = &world.actors[shooter as usize];
-    let (fx, fy) = (f64::from(s.facing.cos() as f32), f64::from(s.facing.sin() as f32));
-    let [v0, v1, v2] = w.spawn_position.map(f64::from);
-    let from = [
-        (v0 * fy + v1 * fx + f64::from(s.pos.x)) as f32,
-        (v1 * fy - v0 * fx + f64::from(s.pos.y)) as f32,
-        (v2 + f64::from(s.pos.z)) as f32,
-    ];
     let rule = |name: &str, shipped: f32| f64::from(world.data.rule_ci(name).unwrap_or(shipped));
     let mut to = match target.and_then(|t| world.actors.get(t as usize)) {
         Some(t) => {
             let d = world.data.def(t.def);
-            let (dx, dy) = (f64::from(t.pos.x) - f64::from(from[0]), f64::from(t.pos.y) - f64::from(from[1]));
-            let length = (dx * dx + dy * dy).sqrt();
-            let direction = if length > f64::from(f32::from_bits(0x38d1_b717)) { [(dx / length) as f32, (dy / length) as f32] } else { [0.0, 0.0] };
-            let radius = f64::from(d.soft_radius);
-            let input = [(-f64::from(direction[0]) * radius) as f32, (-f64::from(direction[1]) * radius) as f32];
-            let shape = aa_spatial::collision::Shape { kind: d.soft_shape[0], radius_bits: d.soft_shape[1], bounds: [d.soft_shape[2], d.soft_shape[3], d.soft_shape[4], d.soft_shape[5]] };
-            let f = |v: f32| aa_body::F32(v.to_bits());
-            let facing = [f(t.facing.cos()), f(t.facing.sin())];
-            let offset = aa_combat::surface::shape_projection(&shape, facing, [f(input[0]), f(input[1])], [f(0.0), f(0.0)], p).map_or([0.0, 0.0], |o| [f32::from_bits(o[0].0), f32::from_bits(o[1].0)]);
+            let hit = projectile_surface(world, Vec2::new(from[0], from[1]), t);
             let height = f64::from(d.height);
             let z = (height * rule("ProjectileTargetHeightRatio", 0.65) + f64::from(t.pos.z)) as f32;
-            [(f64::from(offset[0]) + f64::from(t.pos.x)) as f32, (f64::from(offset[1]) + f64::from(t.pos.y)) as f32, z]
+            [hit.x, hit.y, z]
         }
-        None => [point.x, point.y, (f64::from(world.map.height_at(point)) + v2) as f32],
+        None => [point.x, point.y, (f64::from(world.map.height_at(point)) + ld(w.spawn_position[2])) as f32],
     };
     if let Some(t) = target.and_then(|t| world.actors.get(t as usize)) {
         let ratio = rule(if kind != 0 { "ProjectileArcingTargetHeightRatio" } else { "ProjectileTargetHeightRatio" }, if kind != 0 { 0.35 } else { 0.65 });
@@ -1834,8 +1865,7 @@ fn weapon_effects(world: &mut World, st: &mut CombatState, id: ActorId, weapon: 
     // 0x4C9550 -> 0x4C8CB0: the projectile is a thing, with its id and its draws.
     let thing = w.projectile.as_deref().and_then(|p| data.find(p)).and_then(|p| crate::creation::projectile(world, p));
     if w.projectile_speed > 0.0 || w.projectile_life > 0.0 {
-        let remaining = flight_seconds(world, id, w, Some(target), point);
-        st.projectiles.push(Projectile { shooter: id, weapon, target: Some(target), point, remaining, thing });
+        st.projectiles.push(launch_projectile(world, id, weapon, Some(target), point, thing));
     } else {
         if let Some(t) = thing {
             world.ids.removed_transient(t);
@@ -2947,6 +2977,12 @@ fn lone_think(world: &mut World, st: &mut CombatState) {
         if !a.alive || a.removed || a.org.is_some() || a.kingdom.is_none() || st.actors[id as usize].queued_death {
             continue;
         }
+        // The aircraft Mind and Mover consume the mission's abilities.
+        // Sending it through the ground auto-target pass as well would
+        // spend the same cooldown on an unrelated target without mana.
+        if air::flight::flies(world, id) && !air::dogfighter(world, id) {
+            continue;
+        }
         if tasks::lone_think(world, st, id) {
             continue;
         }
@@ -3379,8 +3415,17 @@ fn impacts(world: &mut World, st: &mut CombatState) {
     let mut i = st.projectiles.len();
     while i > 0 {
         i -= 1;
-        if let Some(t) = st.projectiles[i].target.filter(|&t| alive(world, t)) {
-            st.projectiles[i].point = world.actors[t as usize].pos.truncate();
+        let p = &mut st.projectiles[i];
+        if p.launched_tick == world.clock.tick {
+            continue;
+        }
+        if let Some(t) = p.target.filter(|&t| alive(world, t)) {
+            let actor = &world.actors[t as usize];
+            p.point = if world.data.def(actor.def).thing_flags & 0x1000 != 0 {
+                actor.pos.truncate()
+            } else {
+                projectile_surface(world, p.origin, actor)
+            };
         }
         let left = x87::sub(ld(st.projectiles[i].remaining), ld(DT));
         st.projectiles[i].remaining = fstp(left);
@@ -3418,7 +3463,9 @@ fn deliver(world: &mut World, st: &mut CombatState, shooter: ActorId, weapon: us
         }
         return;
     }
-    let center = present.map_or(point, |t| world.actors[t as usize].pos.truncate());
+    // Phase 2 preserves the projectile's surface point. Instant abilities
+    // have already supplied the center of their target in phase 0.
+    let center = point;
     let mut found = std::mem::take(&mut st.scratch);
     st.grid.query(center, w.area + st.extras().max_soft_radius, &mut found);
     // 4C9C90: every actor of the area query the ability admits (4C8740 with
@@ -3427,20 +3474,8 @@ fn deliver(world: &mut World, st: &mut CombatState, shooter: ActorId, weapon: us
     // dy^2 at PC53 with dx stored, so a building counts from its own radius.
     // 558280 only meets the things in the tile lists of the circle's tile
     // rectangle ([`tiles_meet`]).
-    let grid = area_grid(world);
-    let circle = aa_spatial::geometry::Placement {
-        shape: aa_spatial::collision::Shape { kind: 1, radius_bits: w.area.to_bits(), bounds: [0; 4] },
-        facing: [0, 0],
-        position: [center.x.to_bits(), center.y.to_bits()],
-    };
-    let listed = |c: ActorId| tiles_meet(&grid, &circle, &range_placement(world, c));
-    found.retain(|&c| {
-        let x = &world.actors[c as usize];
-        let reach = x87::add(ld(world.data.def(x.def).soft_radius), ld(w.area));
-        let dx = ld(fstp(x87::sub(ld(x.pos.x), ld(center.x))));
-        let dy = x87::sub(ld(x.pos.y), ld(center.y));
-        targetable(world, c) && listed(c) && x87::mul(reach, reach) >= x87::add(x87::mul(dy, dy), x87::mul(dx, dx)) && admits(world, st, shooter, w, c)
-    });
+    let area = AbilityArea::new(world, center, w.area);
+    found.retain(|&c| targetable(world, c) && area.contains_actor(world, c) && admits(world, st, shooter, w, c));
     if w.max_targets > 0 {
         // 4C8560 with the comparator 4C8360: the nearer to the point first, by
         // dx*dx + dy*dy from the point unstored at PC53 (an unordered pair is equal).
@@ -3452,39 +3487,64 @@ fn deliver(world: &mut World, st: &mut CombatState, shooter: ActorId, weapon: us
         found.sort_by(|&a, &b| d2(a).partial_cmp(&d2(b)).unwrap_or(std::cmp::Ordering::Equal));
         found.truncate(w.max_targets as usize);
     }
-    // 4C9550 phase 3 (aa_combat::execution::use_ability): attenuated when
-    // attenuation_range_min < area and attenuation_factor_max < 0x3F7FF972
-    // (0.9999). The distance is fstp(sqrt(dx*dx + dy*dy)) less the target
-    // radius (its `Size` soft radius), at least 0; past attenuation_range_min
-    // the scale is fstp(1 - (1 - factor) * (distance - min) / (area - min)),
-    // clamped to [factor, 1].
-    let attenuated = w.attenuation_range_min < w.area && w.attenuation_factor_max < f32::from_bits(0x3f7f_f972);
     for &c in &found {
-        let mut scale = 1.0;
-        if attenuated {
-            let p = world.actors[c as usize].pos;
-            let (dx, dy) = (x87::sub(ld(center.x), ld(p.x)), x87::sub(ld(center.y), ld(p.y)));
-            let length = fstp(x87::add(x87::mul(dx, dx), x87::mul(dy, dy)).sqrt());
-            let mut distance = x87::sub(ld(length), ld(world.data.def(world.actors[c as usize].def).soft_radius));
-            if distance < 0.0 {
-                distance = 0.0;
-            }
-            let (min, factor) = (ld(w.attenuation_range_min), ld(w.attenuation_factor_max));
-            let width = x87::sub(ld(w.area), min);
-            if distance > min && width > 0.0 {
-                let ratio = x87::div(x87::sub(distance, min), width);
-                scale = fstp(x87::sub(1.0, x87::mul(x87::sub(1.0, factor), ratio)));
-                if scale < w.attenuation_factor_max {
-                    scale = w.attenuation_factor_max;
-                }
-                if scale > 1.0 {
-                    scale = 1.0;
-                }
-            }
-        }
+        let actor = &world.actors[c as usize];
+        let scale = area.scale(actor.pos.truncate(), world.data.def(actor.def).soft_radius, w.attenuation_range_min, w.attenuation_factor_max);
         apply_hit(world, st, shooter, w, c, scale);
     }
     st.scratch = found;
+}
+
+/// The same mode-1 spatial query and phase-3 attenuation serve unit and faction abilities.
+pub(crate) struct AbilityArea {
+    center: Vec2,
+    radius: f32,
+    grid: aa_spatial::collision::Grid,
+    circle: aa_spatial::geometry::Placement,
+}
+
+impl AbilityArea {
+    pub(crate) fn new(world: &World, center: Vec2, radius: f32) -> Self {
+        let circle = aa_spatial::geometry::Placement {
+            shape: aa_spatial::collision::Shape { kind: 1, radius_bits: radius.to_bits(), bounds: [0; 4] },
+            facing: [0, 0],
+            position: [center.x.to_bits(), center.y.to_bits()],
+        };
+        Self { center, radius, grid: area_grid(world), circle }
+    }
+
+    pub(crate) fn contains_actor(&self, world: &World, id: ActorId) -> bool {
+        let actor = &world.actors[id as usize];
+        self.contains(world.data.def(actor.def), actor.pos.truncate(), actor.facing)
+    }
+
+    /// 558280/558450: only the X delta is stored binary32. Reject distant
+    /// candidates first so faction abilities need no tile lookup for them.
+    pub(crate) fn contains(&self, def: &crate::data::Def, pos: Vec2, facing: f32) -> bool {
+        let reach = x87::add(ld(def.soft_radius), ld(self.radius));
+        let dx = ld(fstp(x87::sub(ld(pos.x), ld(self.center.x))));
+        let dy = x87::sub(ld(pos.y), ld(self.center.y));
+        x87::mul(reach, reach) >= x87::add(x87::mul(dy, dy), x87::mul(dx, dx))
+            && tiles_meet(&self.grid, &self.circle, &soft_placement(def, pos, facing))
+    }
+
+    /// 4C9550 phase 3 (aa_combat::execution::use_ability): store the center
+    /// distance binary32 before subtracting the target's soft radius.
+    pub(crate) fn scale(&self, pos: Vec2, target_radius: f32, minimum: f32, factor: f32) -> f32 {
+        if !(minimum < self.radius && factor < f32::from_bits(0x3f7f_f972)) {
+            return 1.0;
+        }
+        let (dx, dy) = (x87::sub(ld(self.center.x), ld(pos.x)), x87::sub(ld(self.center.y), ld(pos.y)));
+        let length = fstp(x87::add(x87::mul(dx, dx), x87::mul(dy, dy)).sqrt());
+        let distance = x87::sub(ld(length), ld(target_radius)).max(0.0);
+        let width = x87::sub(ld(self.radius), ld(minimum));
+        if distance > ld(minimum) && width > 0.0 {
+            let ratio = x87::div(x87::sub(distance, ld(minimum)), width);
+            fstp(x87::sub(1.0, x87::mul(x87::sub(1.0, ld(factor)), ratio))).clamp(factor, 1.0)
+        } else {
+            1.0
+        }
+    }
 }
 
 /// `558280` of an area query (`558040` mode 1) visits only the tile lists of the
@@ -3617,8 +3677,10 @@ fn apply_hit(world: &mut World, st: &mut CombatState, shooter: ActorId, w: &Weap
     let new_health = (world.actors[target as usize].health - amount).max(0.0);
     let dead = new_health <= 0.0;
     let victim_org = world.actors[target as usize].org;
-    // 0x5625C0 -> 0x4D6660, before this hit's record (a member; see `supply::under_siege`).
-    let new_siege = victim_org.is_some() && crate::supply::siege_now(world, st, target);
+    // 0x5625C0 -> 0x4D6660, before this hit's record. Members and buildings
+    // retain the refreshed state until their next scheduled refresh.
+    let new_siege = (victim_org.is_some() || crate::supply::construction_siege_refresh(world, target))
+        && crate::supply::siege_now(world, st, target);
     crate::movement::set_actor_health_and_siege(world, st, target, new_health, Some(new_siege));
     world.events.push(Event::Hit { target, damage: amount });
     st.actors[target as usize].last_hit = Some((shooter, now));
@@ -4155,6 +4217,22 @@ pub fn org_state(world: &World, org: OrgId) -> Option<&OrgCombat> {
 #[cfg(test)]
 mod native_tests {
     use super::*;
+
+    /// The first splash hit recorded in Kursk2v2_0. The central target
+    /// and its neighbour are stationary at the 4792 sample. Check the
+    /// complete falloff and health arithmetic at their recorded positions.
+    #[test]
+    fn a_near_edge_hit_matches_the_captured_health_word() {
+        let world = World::empty(Arc::default(), Arc::default(), 1);
+        let center = Vec2::new(96.0064, 390.78925);
+        let area = AbilityArea::new(&world, center, 1.5);
+        let health = |at| {
+            let scale = area.scale(at, 0.5, 0.5, 0.5);
+            200.0 - damage_amount(12.0, 1.0, scale, 1.0, 1.0, 0x8000, 1.0)
+        };
+        assert_eq!(health(center), 189.0);
+        assert_eq!(health(Vec2::new(94.26916, 391.64194)).to_bits(), 0x4342_9c82);
+    }
 
     /// A thing whose row is not made yet reads as a thing just made, and a write makes it:
     /// no index of a thing can fall past the end.

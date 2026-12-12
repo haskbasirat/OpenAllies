@@ -208,6 +208,7 @@ pub struct LogLine {
 
 
 mod blob;
+mod cache;
 mod data;
 mod grid;
 pub(crate) mod height;
@@ -324,7 +325,7 @@ impl RandomMapData {
     }
     /// [`RandomMapData::load`] on a loose folder, a profile's data over the game's.
     pub fn load_on(data_root: &std::path::Path, folder: &crate::data::DataFolder) -> anyhow::Result<Self> {
-        Ok(Self { data: data::RmgData::load(folder.catalog(data_root)?)? })
+        Ok(Self { data: cache::load_on(data_root, folder)? })
     }
     /// What the random map dialog lists.
     pub fn catalog(&self) -> RmcCatalog {

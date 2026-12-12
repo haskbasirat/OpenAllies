@@ -232,6 +232,63 @@ fn bombardment_hits_enemies_in_the_area_only() {
 }
 
 #[test]
+fn area_damage_uses_each_body_radius_for_overlap_and_falloff() {
+    let (mut w, own, near, far) = world();
+    let body = &mut Arc::make_mut(&mut w.data).defs[0];
+    body.soft_radius = 2.0;
+    body.soft_shape = [1, 2f32.to_bits(), 0, 0, 0, 0];
+    let mut ops = generals();
+    let op = &mut ops.generals[0].abilities[0];
+    op.attenuation_min = 2.0;
+    op.attenuation_factor = 0.5;
+    special_ops::attach(&mut w, Arc::new(ops));
+    special_ops::set_general(&mut w, 0, Some("tester"));
+    special_ops::set_starting_experience(&mut w, 1000.0);
+    // Center distances 4, 8, 12, and 12.25 correspond to 2, 6, 10, and
+    // 10.25 to each body. The first friendly is centered on the blast.
+    w.actors[near[1] as usize].pos.x = 58.0;
+    w.actors[far[0] as usize].pos.x = 62.0;
+    w.actors[far[1] as usize].pos.x = 62.25;
+    apply(&mut w, 0, Some(AbilityTarget::Point(Vec2::splat(50.0)))).unwrap();
+    let hp = |a: u32| w.actors[a as usize].health;
+    assert_eq!([hp(near[0]), hp(near[1]), hp(far[0]), hp(far[1])], [101.0, 126.0, 151.0, 200.0]);
+    assert_eq!(hp(own[0]), 200.0);
+}
+
+#[test]
+fn friendly_area_without_falloff_includes_overlapping_bodies_only() {
+    let (mut w, own, near, _) = world();
+    let body = &mut Arc::make_mut(&mut w.data).defs[0];
+    body.soft_radius = 1.0;
+    body.soft_shape = [1, 1f32.to_bits(), 0, 0, 0, 0];
+    w.actors[own[1] as usize].pos.x = 60.75;
+    w.actors[near[0] as usize].pos.x = 60.75;
+    apply(&mut w, 1, Some(AbilityTarget::Actor(own[0]))).unwrap();
+    let bonus = |id| special_ops::mods(&w, id).map_or(0.0, |m| m.dv);
+    assert_eq!([bonus(own[0]), bonus(own[1]), bonus(near[0])], [2.0, 2.0, 0.0]);
+}
+
+#[test]
+fn friendly_resupply_reaches_a_regiment_by_its_own_shape() {
+    let (mut w, _, _, _) = world();
+    let regiment = &mut Arc::make_mut(&mut w.data).defs[1];
+    regiment.targetable = true;
+    regiment.soft_radius = 1.0;
+    regiment.soft_shape = [1, 1f32.to_bits(), 0, 0, 0, 0];
+    let mut ops = generals();
+    let resupply = &mut ops.generals[0].abilities[1];
+    const ORGANIZATION: u32 = 1 << 9;
+    resupply.required = FRIEND | ORGANIZATION;
+    special_ops::attach(&mut w, Arc::new(ops));
+    special_ops::set_general(&mut w, 0, Some("tester"));
+    // Own anchor (50, 50) overlaps the 10 m circle by 0.25 m. Both
+    // members are points outside the circle and cannot take the effect.
+    apply(&mut w, 1, Some(AbilityTarget::Point(Vec2::new(39.25, 50.0)))).unwrap();
+    assert_eq!(special_ops::enchantments_on(&w, OpTarget::Org(0)).len(), 1);
+    assert!(special_ops::enchantments_on(&w, OpTarget::Actor(0)).is_empty());
+}
+
+#[test]
 fn enchantment_adds_defense_and_expires() {
     let (mut w, own, near, _) = world();
     special_ops::set_starting_experience(&mut w, 1000.0);

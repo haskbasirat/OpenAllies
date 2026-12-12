@@ -348,9 +348,10 @@ impl CampaignUi {
     fn rts_launch(&mut self, ui: &mut Ui) -> Option<Action> {
         let game_root = self.root.parent().map(Path::to_path_buf).unwrap_or_else(|| self.root.clone());
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(1);
-        let game = self.game.as_ref()?;
+        let game = self.game.as_mut()?;
         match battle::launch(game, &game_root, seed) {
             Ok((launch, pending, meta)) => {
+                self.iface.close(ui);
                 info!("campaign battle: {:?} on {}", launch.setup.players, launch.setup.map_id);
                 self.battle = Some(BattleOrigin::MetaGame);
                 self.meta_battle = Some(meta);
@@ -422,6 +423,27 @@ impl CampaignUi {
         self.battle == Some(BattleOrigin::Mission)
     }
 
+    /// The battle scene failed to load. No mission was played and no
+    /// strategic battle was decided. Return to the page that launched it.
+    pub fn load_failed(&mut self) -> bool {
+        let Some(origin) = self.battle.take() else { return false };
+        self.pending_battle = None;
+        self.meta_battle = None;
+        self.screen = match origin {
+            BattleOrigin::Mission => {
+                self.missions.playing = None;
+                Screen::Missions
+            }
+            BattleOrigin::MetaGame => {
+                if let Some(game) = self.game.as_mut() {
+                    game.campaign.cancel_rts_launch();
+                }
+                Screen::Map
+            }
+        };
+        true
+    }
+
     /// A scripted mission ended (`0x60A140` -> `0x651BD0`): the debriefing (slot 4),
     /// the chooser (slot 1) after the final mission won.
     pub fn mission_ended(&mut self, ui: &Ui, result: debriefing::MissionResult) {
@@ -477,9 +499,8 @@ impl CampaignUi {
             self.enter(ui);
             return Some(Action::Rebuild);
         }
-        if let Some(d) = self.saves.as_mut()
-            && let Some(outcome) = d.command(ui, command)
-        {
+        if let Some(d) = self.saves.as_mut() {
+            let outcome = d.command(ui, command).unwrap_or(saves::Outcome::Open);
             return Some(self.saves_outcome(ui, outcome));
         }
         match self.screen {
@@ -688,7 +709,7 @@ impl CampaignUi {
             speed: 1.0,
             visual_moves: Vec::new(),
         });
-        self.iface = interface::MetaGameUi::default();
+        self.iface = interface::MetaGameUi::with_root(self.root.parent().unwrap_or(&self.root));
         self.screen = Screen::Map;
         ui.messages.clear();
     }
@@ -705,7 +726,18 @@ impl CampaignUi {
     }
 
     pub fn key(&mut self, ui: &mut Ui, code: bevy::input::keyboard::KeyCode) -> Option<Action> {
-        if self.screen != Screen::Map || ui.message_box.is_some() {
+        if ui.message_box.is_some() {
+            return None;
+        }
+        if self.saves.is_some() {
+            let command = match code {
+                bevy::input::keyboard::KeyCode::Escape => "Cancel",
+                bevy::input::keyboard::KeyCode::Enter | bevy::input::keyboard::KeyCode::NumpadEnter => "Commit",
+                _ => return None,
+            };
+            return self.command(ui, command, "");
+        }
+        if self.screen != Screen::Map {
             return None;
         }
         if self.iface.help.shown() {
@@ -754,6 +786,11 @@ impl CampaignUi {
         }
         let dt = self.last_ms.map_or(0.0, |l| now_ms.saturating_sub(l) as f32 / 1000.0).min(0.25);
         self.last_ms = Some(now_ms);
+        // Do not let an AI turn or a new battle dialog overtake the file
+        // picker while the player is choosing a save. Keep the clock current.
+        if self.saves.is_some() {
+            return false;
+        }
         let mut rebuild = false;
         match self.screen {
             Screen::Choose => {

@@ -23,7 +23,7 @@ use std::time::Instant;
 use textures::Kind;
 use std::sync::Mutex;
 
-pub const TITLE: &str = "Axis & Allies - Bevy test (Development 28)";
+pub const TITLE: &str = "OpenAllies - Development 30";
 /// Team colours mixed into team-masked textures: the direct start's player
 /// colour when the kingdom colour table is missing (display choice), and
 /// the replacement colour of a thing without a kingdom colour: AVar 30
@@ -111,6 +111,8 @@ struct Loaded {
     world: Option<aa_play::World>,
     /// The film being played on that world.
     film: Option<FilmPlayer>,
+    /// A verified, resumable local game already has a running decree stream.
+    resumed: Option<(aa_play::KingdomId, aa_parity::recording::Recorder, Vec<aa_play::Command>)>,
     /// The battle's sun: the map's saved SUN chunk, or the SVars sun of a
     /// new (random) world.
     sun: look::SceneSun,
@@ -365,8 +367,11 @@ fn load(args: &Args, source: MapSource, setup: Option<aa_play::SkirmishSetup>, p
                 }
             }
             // The film tables, on this thread rather than in the battle's first frame.
-            if let Err(e) = aa_parity::registries::Registries::cached(root, None) {
+            if let Err(e) = crate::preload::registries(root) {
                 warn!("film registries: {e:#}");
+            }
+            if let Err(e) = crate::preload::film(root) {
+                warn!("film metadata: {e:#}");
             }
             steps.mark("new skirmish");
             // The original computer players (Data/SAI profiles); cached after the first load.
@@ -434,7 +439,6 @@ fn load(args: &Args, source: MapSource, setup: Option<aa_play::SkirmishSetup>, p
     // texture of this battle, as the original sets it at world init.
     let subfolder = world.data.terrain.texture_subfolder(&world.map.biome);
     info!("biome {:?}: texture subfolder {subfolder:?}", world.map.biome);
-    textures::set_biome_subfolder(subfolder);
     let mut requests = textures::Requests::default();
     for draw in &terrain {
         if let Some(t) = &draw.texture {
@@ -461,7 +465,7 @@ fn load(args: &Args, source: MapSource, setup: Option<aa_play::SkirmishSetup>, p
         }
     };
     steps.mark("water");
-    let (images, failures) = textures::decode(&store, requests);
+    let (images, failures) = textures::decode_for_biome(&store, requests, subfolder.unwrap_or_default());
     steps.mark("textures");
     // A loaded map keeps its saved Sun (4FC600 -> 4EDBD0); a generated world
     // has the SVars sun of 4EE1F0 (the RMCs list no suns for 5925E0).
@@ -492,6 +496,7 @@ fn load(args: &Args, source: MapSource, setup: Option<aa_play::SkirmishSetup>, p
         seconds: start.elapsed().as_secs_f32(),
         world: Some(world),
         film,
+        resumed: None,
         sun,
         shadows,
     })
@@ -515,6 +520,59 @@ struct SceneArgs(Args);
 #[derive(Resource)]
 struct LoadTask(Arc<Mutex<Option<std::result::Result<Loaded, String>>>>);
 
+/// Build a replacement off the main thread, keeping the current battle paused
+/// and intact until the new world has passed the replay checks.
+pub(crate) struct ResumeTask {
+    job: std::thread::JoinHandle<Result<(Loaded, aa_parity::battle_save::Launch)>>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ResumeTask {
+    pub(crate) fn begin(path: PathBuf) -> Result<Self> {
+        let args = parse_args()?;
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = cancel.clone();
+        let job = std::thread::Builder::new().name("resume battle".into()).spawn(move || {
+            let save = aa_parity::battle_save::BattleSave::read(&path)?;
+            let launch = &save.launch;
+            let map = match &launch.random {
+                Some(r) => MapSource::Random(r.clone()),
+                None => MapSource::File(launch.setup.map_id.clone()),
+            };
+            let mut loaded = load(&args, map, Some(launch.setup.clone()), launch.profiles.clone(), launch.factions.clone(), None, launch.sun_rule.clone())?;
+            let world = loaded.world.as_mut().context("No world in saved battle")?;
+            let root = args.assets.parent().context("Missing game folder")?;
+            let generals = crate::ui::abilities::PendingGenerals {
+                factions: launch.factions.clone(),
+                starting_experience: launch.starting_experience,
+            };
+            crate::ui::abilities::apply_generals(world, save.local, Some(&generals));
+            if let Some(difficulty) = &launch.difficulty {
+                aa_play::triggers::set_difficulty_ids(world, difficulty, root);
+            }
+            anyhow::ensure!(!stop.load(std::sync::atomic::Ordering::Relaxed), "Restore cancelled");
+            let recorder = crate::film_record::restore(&save, world, root, &stop)?;
+            loaded.resumed = Some((save.local, recorder, save.pending));
+            Ok((loaded, save.launch))
+        })?;
+        Ok(Self { job, cancel })
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn finished(&self) -> bool {
+        self.job.is_finished()
+    }
+
+    pub(crate) fn queue(self, commands: &mut Commands) -> Result<aa_parity::battle_save::Launch> {
+        let (loaded, launch) = self.job.join().map_err(|_| anyhow::anyhow!("Failed to rebuild the saved battle"))??;
+        commands.insert_resource(LoadTask(Arc::new(Mutex::new(Some(Ok(loaded))))));
+        Ok(launch)
+    }
+}
+
 fn start_loading(
     mut commands: Commands,
     args: Res<SceneArgs>,
@@ -525,7 +583,12 @@ fn start_loading(
     pending_film: Option<Res<session::PendingFilm>>,
     sun_rule: Option<Res<session::PendingSunRule>>,
     mut progress: ResMut<session::LoadProgress>,
+    ready: Option<Res<LoadTask>>,
 ) {
+    if ready.is_some() {
+        // ResumeTask already prepared and validated this scene.
+        return;
+    }
     let mut film = pending_film.and_then(|p| p.0.lock().ok().and_then(|mut f| f.take()));
     commands.remove_resource::<session::PendingFilm>();
     let generated = film.as_mut().and_then(|(_, player)| player.take_generated());
@@ -716,6 +779,7 @@ fn setup(
     front_quality: Option<Res<crate::ui::front::Front>>,
 ) {
     let setup_started = Instant::now();
+    textures::set_biome_subfolder(loaded.world.as_ref().and_then(|w| w.data.terrain.texture_subfolder(&w.map.biome)));
     let decoded = loaded.images.take().unwrap_or_default();
     let tex = textures::upload(decoded, std::mem::take(&mut loaded.failures), &mut images);
     for f in tex.failures.iter().take(20) {
@@ -935,7 +999,7 @@ fn setup(
     // over the local player's first building (its Corps HQ). A film's viewer
     // has no kingdom: half the map's width and height ([O]: lookat=(160,160)
     // on a 320x320 map).
-    let local_kingdom = pending_local.as_ref().and_then(|l| l.0).unwrap_or(0);
+    let local_kingdom = loaded.resumed.as_ref().map(|r| r.0).or_else(|| pending_local.as_ref().and_then(|l| l.0)).unwrap_or(0);
     let film_view = loaded.film.is_some().then(|| Vec2::new(world.map.width as f32 * world.map.cell_size * 0.5, world.map.height as f32 * world.map.cell_size * 0.5));
     let hq_at = film_view
         .or_else(|| camera::start_location(&world, local_kingdom))
@@ -950,6 +1014,11 @@ fn setup(
         .unwrap_or(hq_at);
     let hq_y = ground(hq_at.x, hq_at.y);
     let mut battle = session::Battle::new(world, local_kingdom);
+    if let Some((_, recorder, pending)) = loaded.resumed.take() {
+        battle.paused = true;
+        battle.recorder = Some(recorder);
+        battle.pending = pending;
+    }
     if let Some(player) = loaded.film.take() {
         battle.attach_film(player);
     }

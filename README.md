@@ -16,7 +16,13 @@
 The goal is a game so close to the original that a player can barely tell the difference. Every system follows the original game's own code (`AA.exe`) and every number comes from the original rules data. Menus, HUD, maps, models, animations and texts are read from the **original game files on your own installed copy**. No art, sound, video, maps or game data from the original are included in this repository.
 
 > [!IMPORTANT]
-> OpenAllies is a **work in progress**. You can play custom battles against the computer, try the campaign missions and the World War II strategic game, watch films recorded by the original game, and record your own. Multiplayer works between copies of OpenAllies over a LAN, a direct address, or online through Epic Online Services. The editor and saved battles are still missing, and most recorded games do not yet replay exactly as they happened. See [Project status](#project-status) and [Matching the original](#matching-the-original).
+> OpenAllies is a **work in progress**. You can play custom battles against the computer, try the campaign missions and the World War II strategic game, watch films recorded by the original game, and record your own. Multiplayer works between copies of OpenAllies over a LAN, a direct address, or online through Epic Online Services. Development 29 adds LAN country selection fixes, single-player custom battle saves, airfield orders and a terrain editor. Most original recordings still diverge during playback. See [Project status](#project-status) and [Matching the original](#matching-the-original).
+
+## Windows test build
+
+**[Download Development 30 for Windows x64](https://github.com/haskbasirat/OpenAllies/releases/tag/development-30)** · [Installation instructions](research/development30/README.txt)
+
+This update requires an existing OpenAllies installation with the original game data, converted assets and local asset cache. Extract the release ZIP to `rust-rebuild\release\Development-30` and run `Start.cmd`. Use the same build on both LAN clients. The public download excludes the Epic Online Services runtime and credentials.
 
 ## Screenshots
 
@@ -90,9 +96,9 @@ Legend: ✅ working, 🚧 in progress, ⏳ not started.
 | Films: recording | ✅ | Battles record films in the original's format, and the original game can open them |
 | Campaign missions | 🚧 | Mission list, saved progress, scripts, scripted cameras, movies, debriefing. Tutorial 1 completed all eight objectives and Battle of the Bulge reached scripted victory in automated playthroughs. All 26 campaign maps ran their opening 30 seconds in simulation with the scripted general abilities loaded. Full mission playthroughs are still being verified |
 | World War II | 🚧 | The strategic map, buying armies with purchase hover tooltips, fighting battles and returning to the map, saves, politics, hotkeys and map cursors. The original's own saved campaigns load too |
-| Multiplayer | 🚧 | LAN with an aligned sortable double-click server browser, Join Direct by address or host name, and online play through Epic Online Services (optional `eos` feature). Staging chat, MoveHere, AI general swaps and custom map transfer with checksum verification work. Tested between two copies on one PC; not yet tried between two PCs. No host migration. The original can join our staging screen but cannot launch with us |
-| Saved games | 🚧 | Saved worlds load well enough to start films of saved games. The save writer re-encodes every one of the original's saves exactly, but does not yet write a live battle, so Save and Load are still grey |
-| Editor | 🚧 | Only the start: a port plan ([`research/phase8-editor/README.txt`](research/phase8-editor/README.txt)) and the map file writer, which rebuilds every shipped map byte for byte. No editor screens yet |
+| Multiplayer | 🚧 | LAN, Join Direct and optional Epic Online Services. Host and guest countries and generals carry through to launch. Includes map transfer, lobby and battle chat, location flares, and connection status. Tested on one PC. No host migration or battle launches with the 2004 client |
+| Saved games | 🚧 | Single-player Custom battles save and resume in OpenAllies .oab format. Load through Custom or the in-game menu. Restoration replays orders and checks the resulting state. Full import and export of the original .RSG battle saves remain unfinished |
+| Editor | 🚧 | Open an existing scenario, paint land with circle or square brushes, undo or redo edits, and save a new .RMP for Custom games. Heights, water, actor placement and trigger editing remain unfinished |
 | Windows ARM64, macOS, Linux | ⏳ | Planned for the finished game; today Windows x64 only |
 
 Each system lists the behaviours still to be compared with the original game; dated progress notes live in [`HANDOFF.txt`](HANDOFF.txt) and [`docs/`](docs/).
@@ -101,21 +107,21 @@ Each system lists the behaviours still to be compared with the original game; da
 
 An original film records orders and periodic synchronization checkpoints. OpenAllies replays the orders and compares its computed checkpoint values with the recording. A difference identifies the first checkpoint where the simulation has drifted. Separate traces compare details such as unit positions, health and supply.
 
-The 19 November 2026 sweep covered 62 recordings (updated 9 December 2026 for Development 26), including eight that start from saved battles. The accuracy check stops at the first differing checkpoint or runs through the last recorded tick. [See the result for each film.](docs/film-playback.md)
+The 11 December 2026 sweep covered 62 recordings, including eight that start from saved battles. The accuracy check stops at the first differing checkpoint or runs through the last recorded tick. [See the result for each film.](docs/film-playback.md)
 
 | Test | Result |
 |---|---|
 | A 2-against-2 Berlin film, matching checkpoints in order | **266 of 266**: all recorded checkpoints match, up from 32 at the start of November and 140 in Development 24. This film has almost no fighting |
 | Real recorded films that open | **52 of 62**. The other 10 refuse with the original's own messages (9 made by another version of the game, 1 never finished) |
-| Original recordings matching every checkpoint to the end | **9 of 62**, including `(1v1)MountianPass` (732 of 732 over 12,445 ticks) and a Southern Europe random-map recording (16 of 16, all 274 sampled ticks across all eight simulation lanes). Another recording ended after four ticks with no checkpoint to compare. Of the 52 that opened, 42 diverged at a recorded checkpoint |
+| Original recordings matching every checkpoint to the end | **11 of 62**, including `(1v1)MountianPass` (732 of 732 over 12,445 ticks) and a Southern Europe random-map recording (16 of 16, all 274 sampled ticks across all eight simulation lanes). Another recording ended after four ticks with no checkpoint to compare. Of the 52 that opened, 40 diverged at a recorded checkpoint |
 | A longer Berlin game played by a person | **271 of 271** over the full 13,859-tick recording |
 | Saved-battle replay | One saved-battle recording matches all **91 of 91** sampled ticks across all eight simulation lanes (combat, economy, existence, fog, movement, production, random stream and supply), and a late-game saved battle matches with zero differences in supply and production |
 | Films recorded by OpenAllies, replayed in OpenAllies | **Every checkpoint**: 204 of 204 and 240 of 240 in the runs checked, with real fighting |
 | Random map generator | **12 of 12** maps compared equal the original's world: every object, both height layers, tiles and the final random state |
 | Films we record, opened in the original | The original opens them. A Berlin game between computers, recorded by OpenAllies, plays in the original with every checkpoint in sync: 117 of 117 in the latest run |
-| Fighting, 4 films with real battles: units reaching zero health, ours against the original | 8 / 27, 82 / 107, 94 / 119, 129 / 133. These numbers move a lot with small fixes, because the games have already drifted apart before the fighting starts. The first film is far off |
+| Four original combat recordings | Comrades matches 335/951 checkpoints and Berlin combat 277/1,187. Farmhouses matches 250/1,818 and Kursk 282/1,318. All four diverge before the end. |
 
-The four combat recordings now stay exact through tick 3,519 on Farmhouses (206 of 1,818 checkpoints, up from tick 1,870), 3,995 on Comrades (234 of 951, up from 2,584), 4,811 on Kursk (282 of 1,318, up from 2,159) and 4,675 in a separate Berlin battle (274 of 1,187, up from 2,805), while Market Garden reaches tick 6,494 (381 of 418) and Southern Europe reaches tick 4,182 (245 of 630). Earlier investigations cover [movement and state differences](research/byte-exact/PARITY-CENSUS.md) and [film playback](research/byte-exact/FILM-PLAYBACK.md).
+The first differing checkpoint moved from tick 3,995 to 5,712 on Comrades, 4,675 to 4,726 on Berlin, and 3,519 to 4,267 on Farmhouses. Kursk still diverges at tick 4,811. See [combat comparisons and outstanding differences](docs/film-playback.md#combat-recordings-on-11-december-2026).
 
 ### Progress over time
 
@@ -130,6 +136,26 @@ The four combat recordings now stay exact through tick 3,519 on Farmhouses (206 
 | 9 Dec 2026 | Development 26 | **`9 / 62`** original films matching to end (`(1v1)MountianPass` **`732 / 732`** and Southern Europe `F08` **`16 / 16`**); saved battle `F36` **`91 / 91`** sampled ticks across all 8 lanes (`0` diffs); major advances across all combat films |
 | 9 Dec 2026 | Development 27 | **Rendering & FPS optimization** (~1,976 terrain PSOs → <10, ~8,500 doodads → ~250 chunks, 32×32 terrain chunks, tuned shadows & UI/fog hot paths); **in-game selection & order feedback parity** (animated enemy `attack`/`bombard`/`repair` cursors, red `ViewFlash` target confirmation, team-colored move & 3D building rally point flags); **audio/VFX & original UI polish** (Berlin 2v2 unchanged at `266 / 266`) |
 | 9 Dec 2026 | Development 28 | **Exact native selection, hover, placement & waypoint parity**: full footprint-sized building `FocusedSquare` and unit `FocusedCircle` ground decals, removed `SelectedSquare` on selected buildings and green corners on selected banners, restored `FocusedCircle` on hovered trucks/units, fixed box selection to ignore buildings and deployed HQs when troops are inside the box, made unpack previews solid opaque, added 3D waving follow flags (`WaypointMoveActor.nif`) and 3D crossed rifles (`WaypointAttackActor.nif`) above target banners, fixed attack cursor & red target flash on enemy regiments; Berlin 2v2 unchanged at `266 / 266` |
+
+#### Development 29 and 30 on 11 December 2026
+
+[Development 30 instructions and limits](research/development30/README.txt) · [Two-client LAN test](research/development29/verify_lan.py) · [Corps HQ menu test](research/development29/verify_hq.py) · [Frame timing test](research/development29/measure.py)
+
+Development 30 packages the fixes tested locally in Development 29. The Windows archive contains the client, launchers, instructions, license and a manifest with the source commit and file hashes.
+
+- LAN now uses the active map's country rules and preserves choices during roster changes. Host and guest selected different countries and generals in two running clients, then started a head-to-head game.
+- Commissioning an Infantry HQ returns the Corps HQ buttons immediately and keeps the order in the queue. Lobby notices and countdown icons are aligned inside the chat panel.
+- Single-player Custom battles can resume from the pause menu or after restarting the game. The terrain editor uses the installed game's brushes, terrain swatches and labels.
+- Airfield orders are enabled for players and AI. Campaign battle loading failures return control to the strategic map.
+- LAN setup, recording metadata, interface textures and portrait decoding load in the background. New frame timings separate the cost of clicking from the time it takes to prepare a session.
+- The [combat comparison tool](crates/aa-parity/examples/combat_trace.rs) replays four complete battles and groups differences shared across the original recordings. Corrections cover pursuit, pathfinding, repairs, resource consumption and impact timing.
+- A full replay check confirmed 11 exact recordings, including Southern Europe F61 and F62. Both already matched on the pre-change build. Modded Southern Europe F37 advanced from 41 to 60 checkpoints. See [the full table](docs/film-playback.md).
+
+#### Measuring button response and frame rate on Windows
+
+Run `python -B research/development29/measure.py release/Development-30/AxisAlliesBevy.exe` from this folder. It uses temporary profiles, a fixed seed, a 1600×900 window and VSync off. The battle sequence selects the Corps, orders an Infantry HQ, pauses and resumes. A second run hosts a lobby on loopback. Leave UDP port 7290 available. The output folder holds per-frame CSV files, game logs and a lobby screenshot.
+
+For other scenarios, set `AA_FRAME_PROFILE` to a new CSV path before launching. `elapsed_us` is the elapsed wall time between consecutive frames. `update_us` covers the main app schedule. The other columns overlap, with HUD and draw time included in the front end. Button release times measure the frame handling the click. A LAN session may still be preparing in the background.
 
 #### Before and after: Development 27 → Development 28 (9 December 2026)
 

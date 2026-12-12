@@ -900,7 +900,7 @@ pub struct FxState {
     actor_states: HashMap<ActorId, Vec<String>>,
     /// VFXTintModifier on an actor (`under_siege_vfx`, `out_of_supply_vfx`), by its IDS.
     tints: Vec<ActorTint>,
-    seen_orgs: Vec<bool>,
+    seen_orgs: usize,
     frequency: HashMap<(u32, usize), u32>,
     parts: HashMap<(String, [u8; 3]), Slot>,
     pending_spawns: Vec<PendingSpawn>,
@@ -1084,7 +1084,7 @@ fn poll_loading(
         unbuilt: HashSet::new(),
         actor_states: HashMap::new(),
         tints: Vec::new(),
-        seen_orgs: Vec::new(),
+        seen_orgs: 0,
         frequency: HashMap::new(),
         parts: HashMap::new(),
         pending_spawns: Vec::new(),
@@ -1169,8 +1169,9 @@ struct Frame<'a> {
     world: &'a World,
     /// The drawn terrain height (scene), render x/z -> y.
     ground: Option<&'a crate::camera::Ground>,
-    /// Drawn actor transforms (battle_view), render space.
-    drawn: &'a HashMap<ActorId, Mat4>,
+    /// Actor IDs are dense world slots. Most actors have no attached effect,
+    /// so convert a transform to a matrix only when an effect requests it.
+    drawn: &'a [Option<&'a Transform>],
     local: u32,
 }
 
@@ -1185,8 +1186,8 @@ struct Spawn<'a, 'w, 's> {
 }
 
 fn actor_matrix(frame: &Frame, id: ActorId) -> Option<Mat4> {
-    if let Some(m) = frame.drawn.get(&id) {
-        return Some(*m);
+    if let Some(Some(t)) = frame.drawn.get(id as usize) {
+        return Some(t.to_matrix());
     }
     let a = frame.world.actor(id)?;
     Some(Mat4::from_rotation_translation(Quat::from_rotation_y(render_yaw(a.facing)), to_render(a.pos)))
@@ -1246,8 +1247,8 @@ impl FxState {
             Some(mut m) => {
                 // Below a turret node the bone turns with the turret (the
                 // muzzle dummies of a tank's barrel).
-                let turrets = self.fx_of(frame.world, a.def).map(|f| f.turrets.clone()).unwrap_or_default();
-                for (i, ids) in turrets.iter().enumerate() {
+                let fx = self.fx_of(frame.world, a.def);
+                for (i, ids) in fx.iter().flat_map(|f| &f.turrets).enumerate() {
                     let tnode = tables.bones.get(ids).map_or(ids.as_str(), String::as_str);
                     if !source.under(name, tnode) {
                         continue;
@@ -2573,15 +2574,9 @@ impl FxState {
     /// sounds (the "deployed" callouts), played on the organization.
     fn scan_orgs(&mut self, frame: &Frame, spawn: &mut Spawn) {
         let n = frame.world.orgs.len();
-        if self.seen_orgs.len() < n {
-            self.seen_orgs.resize(n, false);
-        }
-        for o in &frame.world.orgs {
-            let i = o.id as usize;
-            if self.seen_orgs[i] {
-                continue;
-            }
-            self.seen_orgs[i] = true;
+        // Organization IDs are append-only, just like actor slots.
+        let first = std::mem::replace(&mut self.seen_orgs, n).min(n);
+        for o in &frame.world.orgs[first..] {
             // compare: the map's own regiments at the first frame stay
             // silent (they were not recruited).
             if self.first_frame || !o.alive {
@@ -2645,9 +2640,14 @@ impl FxState {
             // since the last tick. Only the states the world can tell apart run.
             if let Some(fx) = fx.filter(|f| !f.enter.is_empty() || !f.leave.is_empty()) {
                 let active_build = self.last_healed.get(&a.id).is_some_and(|&t| self.time - t <= 0.75);
-                let on: Vec<String> = fx.enter.iter().chain(&fx.leave).map(|f| f.state.clone()).filter(|s| actor_state(frame.world, a, s, active_build)).collect();
-                let before = self.actor_states.get(&a.id).cloned().unwrap_or_default();
-                if on != before {
+                // State transitions are rare. Compare the borrowed state
+                // names in order, including duplicates, before allocating.
+                let active = || fx.enter.iter().chain(&fx.leave).map(|f| &f.state)
+                    .filter(|s| actor_state(frame.world, a, s, active_build));
+                let previous = self.actor_states.get(&a.id).map_or(&[][..], Vec::as_slice);
+                if !active().eq(previous) {
+                    let on: Vec<String> = active().cloned().collect();
+                    let before = self.actor_states.remove(&a.id).unwrap_or_default();
                     let ctx = Ctx { actor: Some(a.id), target: None, at: None, target_ground: None, shooter_ground: Some(a.pos), kingdom: None, hit: None };
                     // Each state that ended runs its WhenLeave (0x4D64F0 -> 0x4D16B0 ->
                     // 0x4D0A00), whose head holds the StopVFX made at load (`state_stops`):
@@ -2821,6 +2821,8 @@ impl FxState {
 
     /// The actor left the battle: its permanent effects end, its wreck goes.
     fn forget(&mut self, actor: ActorId, spawn: &mut Spawn) {
+        self.actor_states.remove(&actor);
+        self.last_healed.remove(&actor);
         for e in self.effects.iter_mut().filter(|e| e.owner == Some(actor) || e.attach.as_ref().is_some_and(|(a, _)| *a == actor)) {
             e.player.stop();
             e.permanent = false;
@@ -2862,21 +2864,17 @@ impl FxState {
         self.step_weather(dt, frame);
         // Delayed FXCs.
         let now = self.time;
-        let due: Vec<Delayed> = {
-            let (due, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.delayed).into_iter().partition(|d| d.at <= now);
-            self.delayed = keep;
-            due
-        };
+        let due: Vec<Delayed> = self.delayed.extract_if(.., |d| d.at <= now).collect();
         for d in due {
             self.run_copy(&d.fxc, d.src, d.ctx, frame, spawn, d.list, true);
         }
         // A wreck is the actor's aspect_death model: it stays where the
         // actor's view is, so it sinks with the corpse (0x457DF0).
         for (actor, entity) in &self.wrecks {
-            if let Some(m) = frame.drawn.get(actor)
+            if let Some(Some(source)) = frame.drawn.get(*actor as usize)
                 && let Ok((mut t, _)) = transforms.get_mut(*entity)
             {
-                let want = Transform::from_matrix(*m);
+                let want = Transform::from_matrix(source.to_matrix());
                 if t.translation != want.translation || t.rotation != want.rotation {
                     *t = want;
                 }
@@ -2920,16 +2918,15 @@ impl FxState {
         let mut budget = EMIT_BUDGET;
         let mut k = 0;
         while k < self.effects.len() {
-            let attach = self.effects[k].attach.clone();
-            if let Some((actor, bone)) = attach {
+            if let Some((actor, bone)) = self.effects[k].attach.take() {
                 if frame.world.actor(actor).is_some() {
                     if let Some(m) = self.bone(frame, actor, bone.as_deref().unwrap_or("")) {
                         let place = if self.effects[k].gyroscope { Mat4::from_translation(m.w_axis.truncate()) } else { m };
                         self.effects[k].player.set_placement(place);
                     }
+                    self.effects[k].attach = Some((actor, bone));
                 } else {
                     self.effects[k].player.stop();
-                    self.effects[k].attach = None;
                 }
             }
             let e = &mut self.effects[k];
@@ -2974,10 +2971,10 @@ impl FxState {
             if !self.extrusions[ei].stopping && now - self.extrusions[ei].started >= self.extrusions[ei].def.start_delay {
                 if let Some(owner) = self.extrusions[ei].owner {
                     if frame.world.actor(owner).is_some_and(|a| a.alive && !a.removed) {
-                        let bones: Vec<String> = self.extrusions[ei].def.points.iter().map(|(b, _, _)| b.clone()).collect();
+                        let bones = std::mem::take(&mut self.extrusions[ei].def.points);
                         let mut pts = Vec::with_capacity(bones.len());
                         let mut ok = true;
-                        for b in &bones {
+                        for (b, _, _) in &bones {
                             if let Some(m) = self.bone(frame, owner, b).or_else(|| actor_matrix(frame, owner)) {
                                 pts.push(m.w_axis.truncate());
                             } else {
@@ -2985,6 +2982,7 @@ impl FxState {
                                 break;
                             }
                         }
+                        self.extrusions[ei].def.points = bones;
                         if ok {
                             self.extrusions[ei].samples.push_back((now, pts));
                         }
@@ -3014,6 +3012,7 @@ impl FxState {
             for (part, (frames, _)) in a.parts.iter().zip(&a.assets.parts) {
                 if let Some(h) = frames.get(f).or(frames.first())
                     && let Ok((_, Some(mut mesh))) = transforms.get_mut(*part)
+                    && mesh.0 != *h
                 {
                     mesh.0 = h.clone();
                 }
@@ -3160,7 +3159,7 @@ impl FxState {
                 }
                 render::write(&mut mesh, &quads, view.eye - origin, true);
             }
-            if let Ok((mut t, _)) = transforms.get_mut(self.quads_entity) {
+            if let Ok((mut t, _)) = transforms.get_mut(self.quads_entity) && t.translation != origin {
                 t.translation = origin;
             }
         }
@@ -3376,6 +3375,7 @@ fn run(
     mut object_animations: ResMut<crate::session::ObjectAnimations>,
 ) {
     let (Some(battle), Some(mut state)) = (battle, state) else { return };
+    let _profile = crate::frame_profile::span(crate::frame_profile::EFFECTS);
     // AA_BEVY_NO_FX=1: no effects at all (frame-cost comparison runs).
     if std::env::var_os("AA_BEVY_NO_FX").is_some() {
         return;
@@ -3394,7 +3394,12 @@ fn run(
         };
         state.focus = to_render(native.target);
     }
-    let drawn_map: HashMap<ActorId, Mat4> = drawn.iter().map(|(v, t)| (v.id, t.to_matrix())).collect();
+    let mut drawn_map = vec![None; battle.world.actors.len()];
+    for (view, transform) in &drawn {
+        if let Some(slot) = drawn_map.get_mut(view.id as usize) {
+            *slot = Some(transform);
+        }
+    }
     state.bone_cache.clear();
     state.shore_clock += time.delta_secs();
     let frame = Frame { world: &battle.world, ground: ground.as_deref(), drawn: &drawn_map, local: battle.local };

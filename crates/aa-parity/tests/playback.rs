@@ -569,6 +569,40 @@ fn native_end(path: &Path) -> NativeEnd {
     out
 }
 
+/// The normal film player must reach at least the last verified matching
+/// checkpoint. A completed test alone does not mean the whole film matched.
+#[test]
+#[ignore = "reads the four archived combat films and original data; set AA_GAME_ROOT"]
+fn combat_checkpoints_before_first_difference() {
+    let root = game_root();
+    let dir = root.join(QA_FILMS).join("archive-qa-20261101");
+    let mut regressions = Vec::new();
+    for (name, floor) in [
+        ("Farmhouses4FFA_0", 250),
+        ("Comrades2v2_0", 335),
+        ("Kursk2v2_0", 282),
+        ("Berlin2v2_1", 277),
+    ] {
+        let path = dir.join(format!("{name}.RFM"));
+        let data = FilmData::for_film(&root, &path);
+        let (mut world, mut player) = open_film(&path, &data, SyncMode::Strict).unwrap();
+        for _ in 0..=player.film_ticks() {
+            player.step(&mut world);
+            if !player.film_running() || player.stats().first_mismatch.is_some() {
+                break;
+            }
+        }
+        let stats = player.stats();
+        let matched = stats.checkpoints_matched;
+        let total = player.film().checkpoints.len();
+        eprintln!("{name}: {matched}/{total}, first difference {:?}", stats.first_mismatch_details);
+        if matched < floor {
+            regressions.push(format!("{name} matched {matched} of {floor} previously verified checkpoints"));
+        }
+    }
+    assert!(regressions.is_empty(), "{}", regressions.join("\n"));
+}
+
 /// The viewer's world after each fight film and Berlin, played through the
 /// library, against the original's trace: actors alive by kingdom and how many
 /// reached zero health. A report, not a check, until the films pass.

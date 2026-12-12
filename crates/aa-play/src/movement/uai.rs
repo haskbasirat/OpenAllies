@@ -3,8 +3,8 @@
 //! (`aa_navigation::uai_collision`, `low_path`), over the tile lists of [`space`] and
 //! the element Mind's [`Host`]. Census cause M5.
 //!
-//! **Renditions:** `0x4F3C40`'s region and structure-crossing steps (no walls hosted)
-//! answer clear; `0x53CA30` (a destination moved around a blocking object,
+//! `0x4F3C40` shares the regiment's placement test. No walls are hosted, so
+//! `0x53CA30` (a destination moved around a blocking object,
 //! `aa_spatial::goal_displacement`) finds no tile owner.
 use super::element::Host;
 use super::*;
@@ -108,12 +108,9 @@ impl aa_navigation::endpoint::World for Endpoint<'_, '_, '_> {
         if blocked {
             return Ok(false);
         }
-        // 0x4F3C40: past its bounds, 0x553BA0 when the mask has 0x300.
-        if self.query.descriptor.mask & 0x300 != 0 {
-            let hit = space::first_hit(self.space, self.policy, &self.query);
-            return Ok(!hit.blocked());
-        }
-        Ok(true)
+        let result = route::local_placement(&mut self.space.index, &self.space.geometry, self.policy, &self.query)
+            .map_err(|e| aa_navigation::endpoint::Error::World(e.to_string()))?;
+        Ok(result == gp::Verdict::Clear)
     }
     /// `0x53CA30`.
     fn displace_blocked(&mut self, fallback: [u32; 2], candidate: &mut [u32; 2]) -> aa_navigation::endpoint::Result<bool> {
@@ -222,19 +219,12 @@ impl LowPathWorld for Uai<'_, '_> {
         let hit = aa_spatial::sweep::sweep(index, geometry, &mut query, goal, &mut policy).map_err(low)?;
         Ok(SpatialHit { kind: hit.kind, reference: hit.reference })
     }
-    /// `0x4F3C40`: 3 outside; 0 when the mask has no 0x300; 4 blocked by the first hit.
-    /// Rendition: its region (1) and structure-crossing (2) steps.
+    /// `0x4F3C40`: check the source and destination islands before first hit.
     fn placement_result(&mut self, _: Option<Object>, context: &CollisionContext) -> low_path::Result<u32> {
         let query = query_from_context(context);
-        let [x, y] = query.placement.position.map(f32::from_bits);
-        let extent = self.geometry.extent_bits;
-        if !(x >= 0.0 && y >= 0.0 && x < f32::from_bits(extent[0]) && y < f32::from_bits(extent[1])) {
-            return Ok(3);
-        }
-        if query.descriptor.mask & 0x300 == 0 {
-            return Ok(0);
-        }
-        Ok(if LowPathWorld::first_hit(self, context)?.kind != 0 { 4 } else { 0 })
+        let geometry = self.geometry;
+        let (index, mut policy) = self.policy_parts();
+        Ok(route::local_placement(index, geometry, &mut policy, &query).map_err(low)?.code())
     }
     fn resolve_actor(&mut self, reference: u32) -> Option<Object> {
         self.index.resolve_reference(reference).map(Object)
@@ -440,8 +430,7 @@ impl UaiCollisionWorld for Uai<'_, '_> {
         let actor_id = |o: Object| if space::is_trailer_key(o.0) { space::trailer_key_truck(o.0) } else { self.id(o) };
         let (a, b) = (actor_id(actor), actor_id(other));
         let (_, world) = self.host.parts_ref();
-        let kingdom = |t: ActorId| world.actors.get(t as usize).and_then(|x| x.kingdom);
-        Ok(kingdom_team(world, kingdom(a)) != kingdom_team(world, kingdom(b)))
+        Ok(actor_enemy(world, a, b))
     }
     /// `0x4D6940`: at the tail of the list.
     fn ignore_thing(&mut self, actor: Object, entry: uc::IgnoredThing) -> low_path::Result<()> {

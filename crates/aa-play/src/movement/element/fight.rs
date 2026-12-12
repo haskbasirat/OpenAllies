@@ -565,8 +565,7 @@ impl collision_thing::CollisionThingWorld for CollisionWorld<'_, '_, '_> {
     fn actor_accepts(&mut self, thing: u32) -> aa_mind::Result<bool> {
         let world = &*self.stack.host.world;
         let actor_id = if space::is_trailer(thing) { space::trailer_truck(thing) } else { thing };
-        let kingdom = |t: ActorId| world.actors.get(t as usize).and_then(|x| x.kingdom);
-        Ok(crate::setup::relation(world, kingdom(self.stack.host.id), kingdom(actor_id)) == crate::books::ENEMY)
+        Ok(actor_enemy(world, self.stack.host.id, actor_id))
     }
     /// `0x4D4FF0(thing, 1, 0)` on the element.
     fn relation(&mut self, thing: u32, _: u32, _: u32) -> aa_mind::Result<i32> {

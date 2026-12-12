@@ -512,6 +512,40 @@ fn fight_films_replay_into_aa_play() {
     }
 }
 
+/// Recruitment needs the exact structure axes and a new member's personal
+/// speed update after the regiment speed notifications. The early walk-out
+/// on Comrades used to reach a path node one tick early, shifting the RNG.
+#[test]
+#[ignore = "reads the Comrades QA film, native trace and original data; set AA_GAME_ROOT"]
+fn comrades_recruitment_preserves_movement_and_sync() {
+    let root = game_root();
+    let c = FILMS.iter().find(|c| c.label == "Comrades2v2_0").unwrap();
+    let registries = Registries::load_v14(&root, true).unwrap();
+    let film = Film::read(&film_path(c), &registries).unwrap();
+    let trace = NativeTrace::read(&trace_path(c)).unwrap();
+    let data = Arc::new(aa_play::GameData::load(&root).unwrap());
+    let map = Arc::new(aa_play::GameMap::load_with(&root, c.map, &data).unwrap());
+    let plan = replay::plan(&film, &data, &map).unwrap();
+    let mut world = replay::build(&plan, &root, data, map).unwrap();
+    let mut comparison = StateComparison::new();
+    let through = film.checkpoints[327].tick;
+    // No pairing or alias substitution. A mismatch in live ids must fail.
+    let report = replay::run_observed(
+        &film, &mut world, &registries, Some(through), false,
+        &replay::Aliases::new(), None, &mut |step, w, _| {
+            comparison.observe(step, w, &trace, None);
+            comparison.remember(step, w, &trace, None);
+        },
+    );
+    assert_eq!(report.matched, 328, "{:?}", report.first_difference);
+    assert!(report.unresolved.is_empty(), "{:?}", report.unresolved);
+    for name in ["movement", "rng"] {
+        let lane = &comparison.lanes[name];
+        assert!(lane.ticks_compared > 0);
+        assert!(lane.first.is_none(), "{name}: {:?}", lane.first);
+    }
+}
+
 /// Each trace belongs to its film: the getters the sampler saw account for every
 /// S entry of the film's checkpoints that is neither a clock nor a decree. Prints
 /// what the trace shows of the fighting.

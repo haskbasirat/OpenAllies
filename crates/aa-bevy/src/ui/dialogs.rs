@@ -362,7 +362,7 @@ const FD: &str = "Root/StagingFileDialog";
 
 impl FileDialog {
     /// Init 0x68D280 + Activate 0x68B6B0 + FillList / PopulateFromScan.
-    pub fn open(ui: &mut Ui, data: &GameData, current_map: Option<&str>, rules: Vec<RuleValue>) -> Self {
+    pub fn open(ui: &mut Ui, data: &GameData, current_map: Option<&str>, rules: Vec<RuleValue>, mut maps: Vec<MapInfo>) -> Self {
         let mut d = Widget::new(C::TopLevel, FILE_DIALOG, true);
         let mut sp = w(C::Panel, "SelectPanel");
         sp.add_child(listbox("SelectListBox"));
@@ -395,7 +395,6 @@ impl FileDialog {
         ui.viewport_add(&format!("{FD}/MapPreviewPanel/MapPreviewViewport"), label);
         // the scan (0x68E340): Maps/*.RMP, directories skipped; entry text
         // = the map name
-        let mut maps: Vec<MapInfo> = super::gamedata::list_maps(&ui.store.root).iter().filter_map(|p| super::gamedata::read_map(&ui.store.root, p)).collect();
         maps.sort_by_key(|m| m.name.to_lowercase());
         // duplicates get "%s [%s]" (text, file title)
         let names: Vec<String> = maps.iter().map(|m| m.name.clone()).collect();
@@ -528,15 +527,24 @@ pub struct FilmDialog {
 /// its own node: the list and preview are longer, the edit box and the three
 /// buttons have their places ([O] 03-film-file-dialog.png).
 pub const FILM_DIALOG: &str = "UI/Shared/staging_file_dialog.tgi:StagingFileLoadSavedDialog";
-const FILM_ROOT: &str = "StagingFileLoadSavedDialog";
-const FILM_FD: &str = "Root/StagingFileLoadSavedDialog";
-const FILM_LIST: &str = "Root/StagingFileLoadSavedDialog/SelectPanel/SelectListBox";
-const FILM_EDIT: &str = "Root/StagingFileLoadSavedDialog/DescriptionEditBox";
+pub(super) const FILM_ROOT: &str = "StagingFileLoadSavedDialog";
+pub(super) const FILM_FD: &str = "Root/StagingFileLoadSavedDialog";
+pub(super) const FILM_LIST: &str = "Root/StagingFileLoadSavedDialog/SelectPanel/SelectListBox";
+pub(super) const FILM_EDIT: &str = "Root/StagingFileLoadSavedDialog/DescriptionEditBox";
 
 impl FilmDialog {
     /// Init 0x68D280 + Activate 0x68B6B0 in mode 5: the Scenario Map dialog's
     /// widgets without its rules panel, with Delete and the edit box.
     pub fn open(ui: &mut Ui, data: &GameData, dirs: Vec<FilmDir>, game_root: std::path::PathBuf, staging: bool, remembered: Option<&std::path::Path>) -> Self {
+        Self::mount(ui, false);
+        let mut dlg = FilmDialog { dirs, game_root, staging, rows: Vec::new(), selected: None, typed: None };
+        dlg.fill(ui, data, remembered);
+        ui.layout();
+        dlg
+    }
+
+    /// The same file chooser is used for films and custom battle saves.
+    pub(super) fn mount(ui: &mut Ui, saving: bool) {
         let mut d = Widget::new(C::TopLevel, FILM_DIALOG, true);
         let mut sp = w(C::Panel, "SelectPanel");
         sp.add_child(listbox("SelectListBox"));
@@ -556,7 +564,7 @@ impl FilmDialog {
         notice.set_visible(false);
         d.add_child(notice);
         aa_ui::screens::show(ui, d);
-        let load = ui.strings.resolve("#staging_file_load_button");
+        let load = ui.strings.resolve(if saving { "#staging_file_save_button" } else { "#staging_file_load_button" });
         set_text(ui, &format!("{FILM_ROOT}/SelectButton/Client"), &load);
         let mut label = w(C::Label, "MapPreviewLabel");
         load_item(ui, &mut label, &format!("{FILM_DIALOG}/MapPreviewPanel/MapPreviewViewport/ItemPanel"));
@@ -564,10 +572,6 @@ impl FilmDialog {
         if let Some(e) = ui.widget_mut(FILM_EDIT).and_then(|x| x.editbox_mut()) {
             e.change_command = Some("EditBoxChanged".into());
         }
-        let mut dlg = FilmDialog { dirs, game_root, staging, rows: Vec::new(), selected: None, typed: None };
-        dlg.fill(ui, data, remembered);
-        ui.layout();
-        dlg
     }
 
     /// List 0x68E340, then the preselected row: the remembered name (+0x120)

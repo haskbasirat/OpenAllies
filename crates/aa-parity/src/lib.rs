@@ -27,6 +27,8 @@
 //!
 //! Nothing here reproduces a simulation; it measures one, or feeds the one the
 //! client runs a film's orders.
+#[cfg(feature = "play")]
+pub mod battle_save;
 pub mod chain;
 pub mod classify;
 pub mod decree;

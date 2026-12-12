@@ -31,7 +31,7 @@
 //! the approach re-thinks every 0.25 s; an actor target is aimed at its
 //! current position with the actor relation of a point (0x4D4FF0(target, 3,
 //! 1) through 0x57E920 is not ported).
-use super::{alive, deliver, targetable, turret_aim, turret_can_turn, turret_in_arc, CombatState, Projectile};
+use super::{alive, deliver, launch_projectile, targetable, turret_aim, turret_can_turn, turret_in_arc, CombatState};
 use crate::data::{DefId, Weapon};
 use crate::world::{AbilityTarget, Activity, ActorId, Command, Event, Order, OrgId, Unit, World};
 use glam::Vec2;
@@ -67,7 +67,7 @@ pub enum Aim {
 const REPAIR_WAIT_SECONDS: f32 = 0.6;
 
 /// An ability with a HEAL effect (the repair abilities of engineers).
-fn heals(w: &Weapon) -> bool {
+pub(super) fn heals(w: &Weapon) -> bool {
     w.effects.iter().any(|e| e.kind_name == "HEAL")
 }
 
@@ -146,7 +146,7 @@ fn max_health(world: &World, st: &CombatState, t: ActorId) -> f32 {
 /// construction that becomes whole is finished (0x566AC0 -> 0x565B00).
 /// Compare against the original: the source modifier's heal bonus
 /// (0x501B70) is not applied.
-fn heal(world: &mut World, st: &mut CombatState, shooter: ActorId, w: &Weapon, t: ActorId) {
+pub(super) fn heal(world: &mut World, st: &mut CombatState, shooter: ActorId, w: &Weapon, t: ActorId) {
     let amount: f32 = w.effects.iter().filter(|e| e.kind_name == "HEAL").map(|e| e.amount.max(0.0)).sum();
     let max = max_health(world, st, t);
     let before = world.actors[t as usize].health;
@@ -707,24 +707,38 @@ pub(super) fn lone_think(world: &mut World, st: &mut CombatState, a: ActorId) ->
     true
 }
 
-/// 0x5359D0 status 0: the performer uses the chosen repair ability on `t`
-/// (0x57F290), facing it.
+/// A repair can target a friendly structure under construction. Check its
+/// allowed effects again on the use frame, without a second range test.
+pub(super) fn repair_allowed(world: &World, st: &CombatState, a: ActorId, weapon: usize, t: ActorId, check_range: bool) -> bool {
+    if !matches!(st.actors[a as usize].aim, Some(Aim::Repair(target)) if t == target) || !alive(world, t) {
+        return false;
+    }
+    let w = &world.data.def(world.actors[a as usize].def).weapons[weapon];
+    let left = world.actors[a as usize].combat.recharge.get(weapon).copied().unwrap_or(0.0);
+    super::admits(world, st, a, w, t)
+        && (!check_range || super::weapon_status(w, left, reach(world, a, t)) == 0)
+}
+
+/// 0x5359D0 status 0: start the Performer's scheduled ability. The actual
+/// heal is delivered by 0x57E8C0 on the clip's use frame.
 fn repair_fire(world: &mut World, st: &mut CombatState, id: usize, t: ActorId) {
     if !alive(world, t) {
         st.actors[id].aim = None;
         return;
     }
-    let Some((weapon, 0)) = repair_choice(world, st, id as ActorId, t) else { return };
-    let data = world.data.clone();
-    let w = &data.def(world.actors[id].def).weapons[weapon];
-    let multiplier = crate::special_ops::mods(world, id as ActorId).map_or(1.0, |m| (1.0 + m.recharge).max(st.rules().clamp_multiply));
-    world.actors[id].combat.recharge[weapon] = w.recharge / multiplier;
-    world.set_activity(id as ActorId, Activity::Attacking);
-    let delta = world.actors[t as usize].pos.truncate() - world.actors[id].pos.truncate();
-    if world.actors[id].motion.velocity.length_squared() < 1e-4 && delta.length_squared() > 0.01 {
-        world.actors[id].facing = delta.y.atan2(delta.x);
+    if st.actors[id].performer.running() {
+        return;
     }
-    heal(world, st, id as ActorId, w, t);
+    let actor = id as ActorId;
+    let unit = world.actors[id].org.map_or(Unit::Actor(actor), Unit::Org);
+    if !world.orders.repair_kept.contains(&unit) && world.actors[t as usize].health >= max_health(world, st, t) {
+        return;
+    }
+    let Some((weapon, 0)) = repair_choice(world, st, actor, t) else { return };
+    if super::performer::start(world, st, actor, weapon, t) {
+        // 0x535AA6: no further element Think until the Performer finishes.
+        world.unschedule(crate::scheduler::Owner::Mind(actor));
+    }
 }
 
 /// Use the actor's task ability on its aim (a bombard: 0x5340C0 with the
@@ -766,6 +780,14 @@ pub(super) fn fire_aim(world: &mut World, st: &mut CombatState, id: usize, aim: 
     {
         return;
     }
+    perform_aim(world, st, id, weapon, target, point);
+}
+
+/// Apply a previously selected ability. Shared by the ground task and the
+/// aircraft mover so both paths record the same events and timed effects.
+pub(super) fn perform_aim(world: &mut World, st: &mut CombatState, id: usize, weapon: usize, target: Option<ActorId>, point: Vec2) {
+    let data = world.data.clone();
+    let w = &data.def(world.actors[id].def).weapons[weapon];
     let multiplier = crate::special_ops::mods(world, id as ActorId).map_or(1.0, |m| (1.0 + m.recharge).max(st.rules().clamp_multiply));
     world.actors[id].combat.recharge[weapon] = w.recharge / multiplier;
     match target {
@@ -780,8 +802,7 @@ pub(super) fn fire_aim(world: &mut World, st: &mut CombatState, id: usize, aim: 
     // 0x4C9550 -> 0x4C8CB0: the projectile is a thing, with its id and its draws.
     let thing = w.projectile.as_deref().and_then(|p| data.find(p)).and_then(|p| crate::creation::projectile(world, p));
     if w.projectile_speed > 0.0 || w.projectile_life > 0.0 {
-        let remaining = crate::combat::flight_seconds(world, id as ActorId, w, target, point);
-        st.projectiles.push(Projectile { shooter: id as ActorId, weapon, target, point, remaining, thing });
+        st.projectiles.push(launch_projectile(world, id as ActorId, weapon, target, point, thing));
     } else {
         if let Some(t) = thing {
             world.ids.removed_transient(t);

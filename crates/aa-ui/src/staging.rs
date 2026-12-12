@@ -448,7 +448,8 @@ impl Staging {
                 ui.with_widget("StagingMenu/StagingChatPanel/MessageLogPanel", |w| w.root.outer = nb);
             }
         }
-        for b in ["MapButton", "SaveButton", "FilmButton", "RMCButton"] {
+        ui.with_widget("StagingMenu/SaveButton", |w| w.set_enabled(!net && host));
+        for b in ["MapButton", "FilmButton", "RMCButton"] {
             ui.with_widget(&format!("StagingMenu/{b}"), |w| w.set_enabled(host));
         }
         for c in ["GameNameLabel", "NumPlayersLabel", "PasswordIndicatorDecal"] {
@@ -461,8 +462,47 @@ impl Staging {
         ui.with_widget("StagingMenu/ActionPanel/ScoreButton", |w| w.set_enabled(score));
         let online = self.state.online;
         ui.with_widget("StagingMenu/StagingChatPanel/PlayersListBoxPanel/FilterPanel/BuddyButton", |w| w.set_visible(online));
+        // Private chat has no supported transport. Never present a whisper
+        // selector that would let the text go out as a public message.
+        ui.with_widget("StagingMenu/StagingChatPanel/PlayersListBoxPanel/FilterPanel/WhisperToggle", |w| w.set_enabled(false));
         ui.set_flag("Root/StagingMenu/StagingChatPanel/PlayersListBoxPanel/FilterPanel/AllToggle", wf::SELECTED, true);
         ui.layout();
+        if net {
+            Self::fit_chat_log(ui);
+        }
+    }
+
+    /// The two chat panes share a tiled frame. The player list has a
+    /// vertical_item_offset in its template, but the adjacent message
+    /// viewport starts at the outer edge. Align its first row to the
+    /// list's content and stop the scrollable area at the entry bar.
+    fn fit_chat_log(ui: &mut Ui) {
+        const LOG: &str = "Root/StagingMenu/StagingChatPanel/MessageLogPanel/MessageLog";
+        let Some(players) = ui.widget("Root/StagingMenu/StagingChatPanel/PlayersListBoxPanel/PlayersListbox") else { return };
+        let Some(list) = players.listbox() else { return };
+        let (screen, reference, precision) = (ui.screen, ui.reference, ui.precision);
+        let sy = ui.geo().sy;
+        let first_row = players.root.outer.rect.t + list.vertical_item_offset * sy;
+        let Some(parent) = ui.widget("Root/StagingMenu/StagingChatPanel/MessageLogPanel") else { return };
+        let Some(bar) = parent.child("MessageLogSeparation") else { return };
+        let Some(log) = parent.child("MessageLog") else { return };
+        let top = first_row.max(log.root.outer.rect.t);
+        let bottom = bar.root.outer.rect.t.min(log.root.outer.rect.b);
+        let height = (bottom - top) / sy;
+        let y = (top - parent.root.outer.rect.t) / sy;
+        if height <= 0.0 {
+            return;
+        }
+        if let Some(w) = ui.widget_mut(LOG) {
+            crate::geometry::set_top(w, y, screen, reference, precision);
+            crate::geometry::set_height(w, height);
+            if let Some(panel) = w.child_mut("ItemPanel") {
+                let h = crate::geometry::height(panel, screen, reference, precision);
+                crate::geometry::set_height(panel, h.min(height));
+            }
+        }
+        ui.layout();
+        ui.viewport_refresh(LOG);
     }
 
     fn new_tag(&mut self) -> u64 {
@@ -473,9 +513,16 @@ impl Staging {
     /// Acquire a pooled slot widget (`0x6919D0`): reuse a free one of the
     /// kind, else create it and load it from the cloned `Slots/ItemPanel`
     /// node.
-    fn acquire(&mut self, ui: &mut Ui, kind: SlotKind) -> Widget {
+    fn acquire(&mut self, ui: &mut Ui, kind: SlotKind, templates: &mut Vec<(SlotKind, Widget)>) -> Widget {
         if let Some(i) = self.pools.iter().position(|(s, w)| s.kind == kind && w.is_some()) {
             return self.pools[i].1.take().unwrap();
+        }
+        // Load each row kind once per rebuild. Clone before refresh so a
+        // previous player's selections or focus never enter the template.
+        if let Some((_, template)) = templates.iter().find(|(k, _)| *k == kind) {
+            let mut wdg = template.clone();
+            wdg.tag = self.new_tag();
+            return wdg;
         }
         let mut wdg = match kind {
             SlotKind::Team => team_slot(),
@@ -489,6 +536,7 @@ impl Staging {
             let root = std::sync::Arc::new(n.clone());
             wdg.load(&mut ui.store, Some((&n, &root)), Some(10), &resolve);
         }
+        templates.push((kind, wdg.clone()));
         wdg.tag = self.new_tag();
         wdg
     }
@@ -518,18 +566,20 @@ impl Staging {
             order.push(Slot { tag: 0, kind: SlotKind::Observer, team: teams, index: i });
         }
         let mut first_team_tag = None;
-        let mut used = Vec::new();
+        let mut templates = Vec::new();
+        let mut used = Vec::with_capacity(order.len());
+        let mut rows = Vec::with_capacity(order.len());
         for mut slot in order {
-            let mut wdg = self.acquire(ui, slot.kind);
+            let mut wdg = self.acquire(ui, slot.kind, &mut templates);
             slot.tag = wdg.tag;
             if slot.kind == SlotKind::Team && first_team_tag.is_none() {
                 first_team_tag = Some(wdg.tag);
             }
             self.refresh(ui, &slot, &mut wdg);
-            ui.viewport_add(SLOTS, wdg);
+            rows.push(wdg);
             used.push(slot);
         }
-        ui.layout();
+        ui.viewport_fill_rows(SLOTS, rows);
         for slot in &used {
             self.fill_lists(ui, slot);
         }
@@ -545,8 +595,11 @@ impl Staging {
         }
         if let Some(t) = self.selected {
             if let Some(p) = ui.find_tag(t) {
+                // LAN pumps its session between mouse input and event dispatch.
+                // Discard only the synthetic selection made by this rebuild.
+                let pending = ui.events.len();
                 ui.select_panel(&p);
-                ui.take_events();
+                ui.events.truncate(pending);
             }
         }
         ui.layout();
@@ -619,9 +672,19 @@ impl Staging {
             (Occupant::None, None) => String::new(),
         };
         set_text(wdg, "Name", &name);
-        // AddAI: open slots and local AIs
+        // The host can change any seat. A guest can change their own seat
+        // and the AIs on their connection (Session::MayChange, 0x76C560).
+        let own = matches!(occupant, Occupant::Human { local: true, .. } | Occupant::Ai { local: true, .. });
+        let can_change = !st.networked || (!matches!(occupant, Occupant::None) && (st.local_is_host || own));
+        for name in ["Nation", "Faction", "Handicap", "AddAI"] {
+            if let Some(control) = wdg.child_mut(name) {
+                let can_add = name == "AddAI" && mode == Mode::Open;
+                control.set_enabled(!st.locked && !st.countdown && (can_change || can_add));
+            }
+        }
+        // AddAI: open slots and AIs the player can control.
         let ai_local = matches!(occupant, Occupant::Ai { local: true, .. });
-        let add_ai = mode == Mode::Open || (mode == Mode::Ai && ai_local);
+        let add_ai = mode == Mode::Open || (mode == Mode::Ai && (ai_local || st.local_is_host));
         visible(wdg, "AddAI", add_ai);
         visible(wdg, "Name", !add_ai);
         // editable 0x694860
@@ -740,7 +803,7 @@ impl Staging {
                 ui.listbox_add(&lb, text, id);
             }
             if let Some(i) = ui.listbox_entries(&lb).iter().position(|e| e.param == sel) {
-                ui.dropdown_select(&format!("{path}/{dd}"), i);
+                ui.dropdown_select_laid_out(&format!("{path}/{dd}"), i);
             }
         };
         // AddAI: "_open", then "_random" and the selectable SAIs
@@ -785,7 +848,7 @@ impl Staging {
         let tf_label = tf && ui.avars.flag("UIStagingUseTeamFormatLabel").unwrap_or(false);
         ui.with_widget("StagingMenu/InfoPanel/TeamFormatDropdown", |w| {
             w.set_visible(tf);
-            w.set_enabled(tf);
+            w.set_enabled(tf && st.local_is_host && !st.countdown);
         });
         ui.with_widget("StagingMenu/InfoPanel/TeamFormatLabel", |w| w.set_visible(tf_label));
         // 0x65C5B0: name, password, team formats, players label
@@ -796,7 +859,10 @@ impl Staging {
         ui.set_label("StagingMenu/InfoPanel/NumPlayersLabel", &players);
         let dd = "Root/StagingMenu/InfoPanel/TeamFormatDropdown";
         let lb = format!("{dd}/Listbox");
-        if ui.listbox_entries(&lb).len() != st.team_formats.len() + 1 {
+        let formats = ui.listbox_entries(&lb);
+        if formats.len() != st.team_formats.len() + 1
+            || st.team_formats.iter().any(|(id, text)| !formats.iter().any(|e| e.param == *id && e.text == *text))
+        {
             ui.listbox_clear(&lb);
             let custom = ui.strings.resolve("#team_format_custom");
             ui.listbox_add(&lb, &custom, "team_format_custom");
@@ -872,7 +938,7 @@ impl Staging {
         let st = &self.state;
         if sel.kind == SlotKind::Team {
             let observer_header = sel.team >= st.teams.len();
-            let enabled = if observer_header { st.local_has_kingdom } else { st.can_join_team.get(sel.team).copied().unwrap_or(false) };
+            let enabled = if observer_header { st.local_has_kingdom && st.observers_allowed } else { st.can_join_team.get(sel.team).copied().unwrap_or(false) };
             ui.with_widget(&format!("{tap}/ChangeTeamButton"), |w| w.set_enabled(enabled));
             return;
         }
@@ -897,9 +963,9 @@ impl Staging {
         let vis = [
             ("ChangeName", own && human_mode && !online),
             ("Kick", occupied && (!own || ai) && host),
-            ("Whisper", occupied && !own && !ai),
+            ("Whisper", false),
             ("Ban", human_mode && !own && host && online),
-            ("SwapWithAI", ai && own),
+            ("SwapWithAI", ai && own && st.local_has_kingdom),
             ("MoveHere", mode == Mode::Open),
             ("Observer", own && st.local_has_kingdom && st.observers_allowed && !ai),
             ("OfferSwap", occupied && !own && !swap_from && !swap_to),
@@ -922,10 +988,46 @@ impl Staging {
         }
     }
 
-    /// Replace the session state (dirty flags c8/c9: a full rebuild).
+    /// A roster update during a LAN pick should neither close the local
+    /// popup nor scroll its slot out from under the pointer. Reuse the
+    /// active controls when only other players' rows changed.
+    fn refresh_lan_rows(&self, ui: &mut Ui, old: &StagingState) -> bool {
+        let st = &self.state;
+        if !st.networked || !old.networked || st.launch_type != old.launch_type
+            || st.map_name != old.map_name || st.team_format != old.team_format
+            || st.locked != old.locked || st.countdown != old.countdown || st.local_is_host != old.local_is_host
+            || st.observers != old.observers || st.teams.len() != old.teams.len()
+            || st.teams.iter().zip(&old.teams).any(|(a, b)| a.name != b.name || a.kingdoms.len() != b.kingdoms.len())
+        {
+            return false;
+        }
+        for (slot, spare) in &self.pools {
+            if spare.is_some() || slot.kind != SlotKind::Player
+                || st.teams[slot.team].kingdoms[slot.index] == old.teams[slot.team].kingdoms[slot.index]
+            {
+                continue;
+            }
+            let Some(path) = ui.find_tag(slot.tag) else { return false };
+            // If the seat being edited itself changed, its old choices may
+            // no longer be valid. Fall back to a full rebuild in that case.
+            if ui.overlay.iter().any(|p| p.starts_with(&format!("{path}/"))) {
+                return false;
+            }
+            let Some(mut row) = ui.widget(&path).cloned() else { return false };
+            self.refresh(ui, slot, &mut row);
+            let Some(target) = ui.widget_mut(&path) else { return false };
+            *target = row;
+            self.fill_lists(ui, slot);
+        }
+        true
+    }
+
+    /// Replace the session state, rebuilding the viewport for layout changes.
     pub fn set_state(&mut self, ui: &mut Ui, state: StagingState) {
-        self.state = state;
-        self.rebuild(ui);
+        let old = std::mem::replace(&mut self.state, state);
+        if !self.refresh_lan_rows(ui, &old) {
+            self.rebuild(ui);
+        }
         self.update(ui);
     }
 }

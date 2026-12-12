@@ -97,6 +97,7 @@ use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub mod browse;
+pub mod flare;
 pub mod orders;
 pub mod registries;
 mod download;
@@ -128,6 +129,16 @@ const STALL: f32 = 1.0;
 pub const LEAVE_DELAY: f32 = 2.5;
 /// AdminConn +0x44 starts at 15 s of patience (0x75BD70 takes 1/s while lagging).
 pub const LOST_PATIENCE: f32 = 15.0;
+
+/// What this node can see of a player's connection. The countdown follows
+/// the same clock as liveness, including its allowance for a local stall.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionState {
+    Local,
+    Connected { ping_ms: u32 },
+    Waiting { seconds_left: u32 },
+    Disconnected,
+}
 
 /// The local player and build identity a node connects or hosts with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,8 +186,8 @@ pub enum LanEvent {
     /// 0x40BC50(&0xB399B0, kind, text) of a process: a localization key with
     /// its arguments (`|s` strings) or number (`|d`).
     Message { kind: u32, key: String, args: Vec<Vec<u16>>, number: Option<i32> },
-    /// TGC_PublicChatOrderDecree (77, 0x75E070 -> 0x755E00): its fields.
-    Chat { player: Option<u32>, fields: Vec<Field> },
+    /// Public (77) or team (79) chat visible to this player.
+    Chat { player: Option<u32>, fields: Vec<Field>, team: bool },
     /// KKC_Session::ChangeToState 0x77A750 posted its state event 0x7851C0.
     StateChanged { state: u32 },
     /// KKC_Session::Launch 0x77A950 created the launch task (0x775EE0): the
@@ -261,6 +272,10 @@ pub trait LanData {
 
 /// The world side of a session (aa-play in the client, a fake in tests).
 pub trait LanGame {
+    /// The host verifies the sending kingdom and target against its live world.
+    fn valid_team_flare(&self, _player: u32, _flare: flare::TeamFlare) -> bool {
+        false
+    }
     /// A decree with a gameplay effect, executed in an admin tick in the same
     /// order on every node: its descriptor, payload (references resolved as
     /// the host's reader resolved them) and the ordering SessionPlayer.
@@ -270,6 +285,11 @@ pub trait LanGame {
     fn thing(&self, check: ThingCheck, slot: u16) -> Option<u16>;
     /// g_gworld's clock, `None` before the world exists.
     fn world_clock(&self) -> Option<NativeClock>;
+    /// The staging screen owns the current seats and the running game owns
+    /// the live kingdoms. Without a team assignment this stays closed.
+    fn same_chat_team(&self, _session: &lobby::Session, _sender: u32, _recipient: u32) -> bool {
+        false
+    }
     /// One GWorld update 0x4F9970 (applying the commands of the decrees
     /// executed since the last one first). Returns the new clock and the
     /// world-RNG getter values GWorld::GetRNG 0x4F02B0 logged to
@@ -745,6 +765,10 @@ impl LanNode {
         let mut node = Self { admin: AdminNode::new(0)?, driver: new_driver(DriverRole::Host, pc)?, gate: Gate::default(), st, data, world_clock_hint: None, stopped: false };
         node.tick_time()?;
         node.start_host(config, options, launch)?;
+        // The staging UI can set the team format before the first frame.
+        // Write the new state's order-version ack ahead of those requests,
+        // otherwise the host drops its own initial setup order.
+        node.flush_deferred()?;
         Ok(node)
     }
 
@@ -856,6 +880,12 @@ impl LanNode {
         // Launch, so both hold the settings to stage).
         let mut staged = launch;
         staged.game_type = 1;
+        // Fresh random-map lobbies supply only the editable creator header.
+        // The kingdom setters validate against a distinct, unedited header,
+        // which must also travel in the snapshot sent to anyone joining.
+        if staged.mode == 0 && staged.game.header.kingdoms.is_empty() {
+            staged.game.header = staged.map_random.header.clone();
+        }
         st.session.launch = staged.clone();
         st.session.launch_88 = staged;
         // 0x75B387 KKC_Session::Launch into the staging state.
@@ -896,6 +926,26 @@ impl LanNode {
     /// The local SessionPlayer id (AdminNode+8).
     pub fn local_player(&self) -> Option<u32> {
         self.st.local_player
+    }
+    /// Live status for the battle's connection display. A remote player
+    /// without a direct connection has no measured latency on this node.
+    pub fn connection_state(&self, player: u32) -> Option<ConnectionState> {
+        let address = match self.st.player_link(player)? {
+            PeerLink::Node => return Some(ConnectionState::Local),
+            PeerLink::Conn(addr) => addr,
+            PeerLink::Null => return None,
+        };
+        let c = &self.st.conns[self.st.conn_index(address)?];
+        if let Some(at) = c.lost_at {
+            let seconds_left = (at + LOST_PATIENCE - self.st.now).ceil().clamp(0.0, LOST_PATIENCE) as u32;
+            return Some(ConnectionState::Waiting { seconds_left });
+        }
+        if c.timed_out || c.admin.disconnecting {
+            return Some(ConnectionState::Disconnected);
+        }
+        (c.admin.connected && c.admin.net.highest >= 0).then(|| ConnectionState::Connected {
+            ping_ms: (c.admin.net.rtt * 1000.0).round() as u32,
+        })
     }
     /// A player's map status as its staging row reads it (0x69D6B2):
     /// 0x74B050 tests +0x3C == 2 (downloading), 0x74B060 loads +0x40 (the
@@ -1586,6 +1636,43 @@ impl LanNode {
 }
 
 use aa_orders::commands::WireWriter;
+
+/// KKC_SetRMCOrder (117 / 122) carries both slider lists, world rules and
+/// map dimensions together. Reuse the snapshot codecs for the variable-width
+/// rule values so that a late join sees the same settings as a live peer.
+pub fn random_map_fields(
+    name: &[u16],
+    settings: &lobby::RmcSettings,
+    conditions: &lobby::WorldConditions,
+    size: (u32, u32),
+    data: &dyn LanData,
+) -> Result<Vec<Field>> {
+    let view = orders::DataView { data };
+    let mut w = WireWriter::new(aa_orders::Position::PACKET_START)?;
+    crate::session::write_text(&mut w, name)?;
+    settings.write(&mut w)?;
+    conditions.write(&mut w, &view)?;
+    w.write_uint(size.0, 32)?;
+    w.write_uint(size.1, 32)?;
+    let bytes = aa_orders::net::transport::finalize(&w)?;
+    let mut r = aa_orders::Cursor::for_packet(&bytes, None)?;
+    Ok(aa_orders::payload::decode(descriptor::SET_RANDOM_MAP_REQUEST, &mut r, &view)?)
+}
+
+/// Decode the complete order before changing any replicated settings.
+fn read_random_map_fields(fields: &[Field], data: &dyn LanData) -> Result<(lobby::RmcSettings, lobby::WorldConditions, u32, u32)> {
+    let view = orders::DataView { data };
+    let mut w = WireWriter::new(aa_orders::Position::PACKET_START)?;
+    aa_orders::payload::encode(descriptor::SET_RANDOM_MAP_DECREE, fields, &mut w, &view)?;
+    let bytes = aa_orders::net::transport::finalize(&w)?;
+    let mut r = aa_orders::Cursor::for_packet(&bytes, None)?;
+    let _name = crate::session::read_text(&mut r)?;
+    let mut settings = lobby::RmcSettings::default();
+    settings.read(&mut r, lobby::LobbyData::zero_width_list_budget(&view))?;
+    let mut conditions = lobby::WorldConditions::default();
+    conditions.read(&mut r, &view)?;
+    Ok((settings, conditions, r.read_uint(32)?, r.read_uint(32)?))
+}
 
 /// The fields of TGC_SetSessionLoadMapOrder (91 / 93) from a file, its header
 /// (0x5A1E90, the codec of [`lobby::GameSettings`]) and the crc: the payload

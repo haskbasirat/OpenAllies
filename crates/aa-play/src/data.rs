@@ -76,7 +76,7 @@ pub struct Weapon {
     pub fuzzy_range: f32,
     /// Every loaded effect in authored order.
     pub effects: Vec<WeaponEffect>,
-    /// Attack clip names of the first animation set (animation1..5).
+    /// Attack clip names of the base animation set (animation1..5).
     pub animations: Vec<String>,
     // ---- appended for combat (52ED30 decision weights) ----
     /// Ability use/wait/move weights and bonuses (template_actorability).
@@ -109,10 +109,14 @@ pub struct Weapon {
     /// names, in the base set; 0 without one. 0x563BA0 arms with it.
     #[serde(default)]
     pub idle_length: f32,
-    /// The attack animations of the first set (ability `+3C` table): each one's
+    /// The attack animations of the base set (ability `+3C` table): each one's
     /// length (`+10`) and use fraction (`+14`), which `0x57ED20` schedules by.
     #[serde(default)]
     pub attack_clips: Vec<[f32; 2]>,
+    /// Per-aspect overrides in Character set order. Clip names and lengths
+    /// agree across sets, but their use fractions can differ.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aspect_clips: Vec<Vec<[f32; 2]>>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -510,6 +514,9 @@ pub struct StatisticsTable {
 /// One Character's animation timing as the simulation needs it.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CharacterDef {
+    /// ActorData's model variants, followed implicitly by the base set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aspect_ids: Vec<String>,
     /// ActorData +0x12C / +0x130, View idle_loops_min / idle_loops_max (0x49B4D0:
     /// `draw % (max - min) + min`).
     pub idle_loops: [i32; 2],
@@ -1090,7 +1097,7 @@ pub(crate) mod loader {
     };
 
     pub(crate) const PC: Precision = Precision::Double53;
-    const CACHE_VERSION: &str = "aa-play-gamedata-v41";
+    const CACHE_VERSION: &str = "aa-play-gamedata-v42";
 
     fn f(bits: u32) -> f32 {
         f32::from_bits(bits)
@@ -1966,6 +1973,7 @@ pub(crate) mod loader {
             let view = node.child("View").ok().flatten();
             let loops = |k: &str| view.as_ref().and_then(|v| fx(v, k)).map(|v| v as i32);
             def.character = Some(CharacterDef {
+                aspect_ids: c.aspect_ids.iter().map(|id| id.to_ascii_lowercase()).collect(),
                 idle_loops: [loops("idle_loops_min").unwrap_or(0), loops("idle_loops_max").unwrap_or(0)],
                 base: set(c.for_aspect(None)),
                 aspects: c.aspects.iter().map(|(k, v)| (k.to_ascii_lowercase(), set(v))).collect(),
@@ -2361,7 +2369,7 @@ pub(crate) mod loader {
             priority: g(af, "priority"),
             fuzzy_range: g(af, "fuzzy_range"),
             effects: out_effects,
-            animations: a.animations.first().map(|s| s.attacks.iter().map(|b| b.name.clone()).collect()).unwrap_or_default(),
+            animations: a.animations.last().map(|s| s.attacks.iter().map(|b| b.name.clone()).collect()).unwrap_or_default(),
             use_weight: g(af, "use_weight"),
             wait_weight: g(af, "wait_weight"),
             move_weight: g(af, "move_weight"),
@@ -2378,7 +2386,9 @@ pub(crate) mod loader {
             mana_cost: g(d, "mana_cost"),
             idle_animation: s(af, "idle_animation"),
             idle_length: 0.0,
-            attack_clips: a.animations.first().map(|s| s.attacks.iter().map(|b| [f(b.length_bits), f(b.use_fraction_bits)]).collect()).unwrap_or_default(),
+            attack_clips: a.animations.last().map(|s| s.attacks.iter().map(|b| [f(b.length_bits), f(b.use_fraction_bits)]).collect()).unwrap_or_default(),
+            aspect_clips: a.animations.iter().take(a.animations.len().saturating_sub(1))
+                .map(|s| s.attacks.iter().map(|b| [f(b.length_bits), f(b.use_fraction_bits)]).collect()).collect(),
         }
     }
 }

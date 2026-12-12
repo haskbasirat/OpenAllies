@@ -118,6 +118,36 @@ pub struct Selecting {
     pub box_candidates: Vec<Unit>,
 }
 
+impl Selecting {
+    /// Escape, right-click, and choosing a new order all release the whole
+    /// targeting gesture. A mini's selected unit belongs to that gesture.
+    fn cancel_target(&mut self) {
+        self.armed = None;
+        self.armed_unit = None;
+        self.facing = None;
+        self.press = None;
+        self.drag = None;
+        self.box_candidates.clear();
+    }
+}
+
+#[test]
+fn cancelling_a_mini_order_releases_its_unit_and_facing_drag() {
+    let mut sel = Selecting {
+        armed: Some(TargetOrder::Run),
+        armed_unit: Some(Unit::Org(7)),
+        press: Some((Vec2::ZERO, 0.0)),
+        facing: Some(FacingDrag {
+            at: Vec2::ZERO, alt: false, queue: false, press: Vec2::ZERO,
+            dragging: true, aim: Vec2::X, left: true, command: Some((7, "waypoint_run_location")),
+        }),
+        ..Default::default()
+    };
+    sel.cancel_target();
+    assert!(sel.armed.is_none() && sel.armed_unit.is_none());
+    assert!(sel.press.is_none() && sel.facing.is_none());
+}
+
 /// The facing drag state GameInterface+0xE4 (ctor `0x6232F0`, vtable `0xA5C580`)
 /// with the order `0x620A90` hands it (+0x38).
 #[derive(Clone, Copy, Debug)]
@@ -416,14 +446,25 @@ fn same_definition(b: &Battle, picks: &[Pick], u: Unit, on_screen: impl Fn(&Pick
     let def = unit_def(b, u);
     let mut out: Vec<Unit> = Vec::new();
     for pk in picks.iter().filter(|pk| on_screen(pk)) {
-        // the object's own view (a soldier's +0x10 is the soldier's)
-        let x = Unit::Actor(pk.id);
-        let x = if unit_def(b, x) == def { x } else { match unit_of(b, pk.id) { Some(o) if unit_def(b, o) == def => o, _ => continue } };
-        if !out.contains(&x) {
+        let Some(x) = unit_of(b, pk.id) else { continue };
+        if unit_def(b, x) == def && !out.contains(&x) {
             out.insert(0, x);
         }
     }
     out
+}
+
+/// The first modified click toggles one selectable object. The second
+/// extends that operation to the same type, including a soldier's regiment.
+fn toggle_same_kind(b: &mut Battle, hit: ActorId, picks: &[Pick], on_screen: impl Fn(&Pick) -> bool) {
+    let Some(unit) = unit_of(b, hit) else { return };
+    if b.selection.contains(&unit) {
+        let list = same_definition(b, picks, unit, on_screen);
+        select_list(b, &list);
+    } else {
+        let def = unit_def(b, unit);
+        b.selection = b.selection.iter().copied().filter(|x| unit_def(b, *x) != def).collect();
+    }
 }
 
 fn unit_of(b: &Battle, id: ActorId) -> Option<Unit> {
@@ -449,6 +490,65 @@ fn unit_def(b: &Battle, u: Unit) -> Option<aa_play::DefId> {
     match u {
         Unit::Org(o) => b.world.orgs.get(o as usize).map(|o| o.def),
         Unit::Actor(a) => b.world.actor(a).map(|a| a.def),
+    }
+}
+
+fn group_member(b: &Battle, unit: Unit) -> bool {
+    match unit {
+        Unit::Org(id) => b.world.orgs.get(id as usize).is_some_and(|o| o.alive && o.kingdom == b.local),
+        Unit::Actor(id) => b.world.actor(id).is_some_and(|a| a.alive && !a.removed && a.kingdom == Some(b.local)),
+    }
+}
+
+/// Tab is a context command. With no single local object or no other
+/// matching object, keep both selection and camera unchanged.
+fn cycle_context(b: &mut Battle, backward: bool, requests: &mut CameraRequests) {
+    let [current] = b.selection.as_slice() else { return };
+    if !group_member(b, *current) {
+        return;
+    }
+    let def = unit_def(b, *current);
+    let candidates: Vec<Unit> = match current {
+        Unit::Org(_) => b.world.orgs.iter().map(|o| Unit::Org(o.id)).filter(|u| group_member(b, *u) && unit_def(b, *u) == def).collect(),
+        Unit::Actor(_) => b.world.actors.iter().filter(|a| a.org.is_none()).map(|a| Unit::Actor(a.id)).filter(|u| group_member(b, *u) && unit_def(b, *u) == def).collect(),
+    };
+    let Some(i) = candidates.iter().position(|u| u == current) else { return };
+    let count = candidates.len();
+    if count > 1 {
+        let next = candidates[if backward { (i + count - 1) % count } else { (i + 1) % count }];
+        b.selection[0] = next;
+        requests.look_at = unit_pos(b, next);
+    }
+}
+
+impl Selecting {
+    /// SaveGroup (0x439E90) links each local unit to only one named group.
+    fn save_group(&mut self, b: &Battle, index: usize) {
+        let members: Vec<_> = b.selection.iter().copied().filter(|u| group_member(b, *u)).collect();
+        self.groups.resize_with(10, Vec::new);
+        for group in &mut self.groups {
+            group.retain(|u| !members.contains(u));
+        }
+        self.groups[index] = members;
+        self.last_group = None;
+    }
+
+    /// Shared by the keyboard and group floater. A second tap centers only
+    /// on surviving units that are still controlled by the local player.
+    fn recall_group(&mut self, b: &mut Battle, index: usize, now: f64, timeout: f64, requests: &mut CameraRequests) {
+        self.groups.resize_with(10, Vec::new);
+        let group = &mut self.groups[index];
+        group.retain(|u| group_member(b, *u));
+        let again = self.last_group.is_some_and(|(g, t)| g == index && now - t < timeout)
+            && !group.is_empty() && *group == b.selection;
+        b.selection.clone_from(group);
+        if again {
+            let points: Vec<_> = group.iter().filter_map(|u| unit_pos(b, *u)).collect();
+            if !points.is_empty() {
+                requests.look_at = Some(points.iter().copied().sum::<Vec2>() / points.len() as f32);
+            }
+        }
+        self.last_group = Some((index, now));
     }
 }
 
@@ -519,6 +619,7 @@ pub fn battle_input(
     ),
     mut msg_cycle: Local<(usize, f64)>,
 ) {
+    let _profile = crate::frame_profile::span(crate::frame_profile::INPUT);
     let Some(mut b) = battle else {
         place.active = None;
         if *ghost != Ghost::default() {
@@ -531,6 +632,7 @@ pub fn battle_input(
     }
     let now = time.elapsed_secs_f64();
     let local = b.local;
+    let center_window = || front.ui.uvars.def("UICenterGroupTimeMS").map_or(1.0, |_| f64::from(front.ui.uvars.get_i32("UICenterGroupTimeMS")) * 0.001);
     // HUD actions first
     if let Some(g) = &game {
         for a in &g.actions {
@@ -588,6 +690,7 @@ pub fn battle_input(
                         b.pending.push(Command::Disband { kingdom: local, units });
                     }
                 }
+                GameAction::CycleContext { backward } => cycle_context(&mut b, *backward, &mut requests),
                 GameAction::CycleIdle(kind) => {
                     // the next idle unit of the kind, selected and centred
                     let list = crate::ui::hud::idle_units(&b, *kind);
@@ -616,8 +719,11 @@ pub fn battle_input(
                         b.selection = cap(&b, attached);
                     }
                 }
-                GameAction::Target(t) => sel.armed = Some(t.clone()),
-                GameAction::CancelTarget => sel.armed = None,
+                GameAction::Target(t) => {
+                    sel.cancel_target();
+                    sel.armed = Some(t.clone());
+                }
+                GameAction::CancelTarget => sel.cancel_target(),
                 // a +SELF general ability: the order without a target
                 GameAction::UseAbility(i) => b.pending.push(Command::UseAbility { kingdom: local, ability: *i as u32, target: None }),
                 GameAction::MinimapJump(u, v) => {
@@ -629,6 +735,10 @@ pub fn battle_input(
                     let dispatched = if let Some(order) = armed {
                         let target_units = sel.armed_unit.take().map(|u| vec![u]).unwrap_or_else(|| own_movable(&b));
                         match order {
+                            TargetOrder::TeamFlare(kind) => {
+                                crate::net::game::send_flare(&b, kind, pt);
+                                true
+                            }
                             TargetOrder::Move => {
                                 if !target_units.is_empty() {
                                     b.pending.push(Command::Move { kingdom: local, units: target_units, to: pt, attack_move: false });
@@ -708,20 +818,8 @@ pub fn battle_input(
                 GameAction::LookAt(pt) => {
                     requests.look_at = Some(*pt);
                 }
-                GameAction::SelectGroup(i) => {
-                    let i = *i;
-                    if sel.groups.len() < 10 {
-                        sel.groups.resize(10, Vec::new());
-                    }
-                    let group: Vec<Unit> = sel.groups[i].iter().copied().filter(|u| unit_pos(&b, *u).is_some()).collect();
-                    let again = sel.last_group.is_some_and(|(g, t)| g == i && now - t < 1.0);
-                    if again && !group.is_empty() {
-                        let pts: Vec<Vec2> = group.iter().filter_map(|u| unit_pos(&b, *u)).collect();
-                        requests.look_at = Some(pts.iter().copied().sum::<Vec2>() / pts.len() as f32);
-                    }
-                    b.selection = group;
-                    sel.last_group = Some((i, now));
-                }
+                GameAction::SaveGroup(i) => sel.save_group(&b, *i),
+                GameAction::SelectGroup(i) => sel.recall_group(&mut b, *i, now, center_window(), &mut requests),
                 GameAction::CenterOnSelection => {
                     let pts: Vec<Vec2> = b.selection.iter().filter_map(|u| unit_pos(&b, *u)).collect();
                     if !pts.is_empty() {
@@ -749,8 +847,11 @@ pub fn battle_input(
                     }
                 }
                 GameAction::TargetFor { gtid, order } => {
-                    sel.armed_unit = b.world.ids.thing(*gtid).and_then(aa_play::ids::unit);
-                    sel.armed = Some(order.clone());
+                    sel.cancel_target();
+                    if let Some(unit) = b.world.ids.thing(*gtid).and_then(aa_play::ids::unit) {
+                        sel.armed_unit = Some(unit);
+                        sel.armed = Some(order.clone());
+                    }
                 }
                 GameAction::TogglePause => b.paused = !b.paused,
                 // (the menu's pause is a single player's: a session goes on, 0x76AEE0)
@@ -789,39 +890,18 @@ pub fn battle_input(
                         requests.look_at = Some(Vec2::new(x, y));
                     }
                 }
-                // Tab / Shift+Tab: CycleSelection across idle units
+                // Fallback if the active hotkey table has no Tab binding.
                 KeyCode::Tab if b.local_kingdom().is_some() => {
                     let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
-                    let kind = if shift { 1u32 } else { 2u32 };
-                    let list = crate::ui::hud::idle_units(&b, kind);
-                    if !list.is_empty() {
-                        let k = (kind as usize).min(2);
-                        let i = sel.idle_cycle[k] % list.len();
-                        sel.idle_cycle[k] = i + 1;
-                        let u = list[i];
-                        b.selection = vec![u];
-                        if let Some(p) = unit_pos(&b, u) {
-                            requests.look_at = Some(p);
-                        }
-                    }
+                    cycle_context(&mut b, shift, &mut requests);
                 }
                 _ => {}
             }
             if let Some(i) = digit(*k).filter(|_| b.local_kingdom().is_some()) {
-                if sel.groups.len() < 10 {
-                    sel.groups.resize(10, Vec::new());
-                }
                 if ctrl {
-                    sel.groups[i] = b.selection.clone();
+                    sel.save_group(&b, i);
                 } else {
-                    let group: Vec<Unit> = sel.groups[i].iter().copied().filter(|u| unit_pos(&b, *u).is_some()).collect();
-                    let again = sel.last_group.is_some_and(|(g, t)| g == i && now - t < 1.0);
-                    if again && !group.is_empty() {
-                        let pts: Vec<Vec2> = group.iter().filter_map(|u| unit_pos(&b, *u)).collect();
-                        requests.look_at = Some(pts.iter().copied().sum::<Vec2>() / pts.len() as f32);
-                    }
-                    b.selection = group;
-                    sel.last_group = Some((i, now));
+                    sel.recall_group(&mut b, i, now, center_window(), &mut requests);
                 }
             }
         }
@@ -942,10 +1022,7 @@ pub fn battle_input(
     // order (SelectionSet and the world commands are rejected, 0x766C70); the
     // camera stays free
     if b.local_kingdom().is_none() {
-        sel.armed = None;
-        sel.press = None;
-        sel.drag = None;
-        sel.facing = None;
+        sel.cancel_target();
         sel.ability_valid = false;
         sel.bombard_invalid = false;
         sel.hover_cursor = None;
@@ -1085,6 +1162,11 @@ pub fn battle_input(
                 let target = hit.filter(|id| b.world.actor(*id).is_some_and(|a| a.kingdom.is_some() && a.kingdom != Some(local)));
                 let ground = ray.and_then(|r| ground_hit(&b, r));
                 match order {
+                    TargetOrder::TeamFlare(kind) => {
+                        if let Some(point) = ground {
+                            crate::net::game::send_flare(&b, kind, point.truncate());
+                        }
+                    }
                     TargetOrder::Attack => {
                         let units = own_movable(&b);
                         if !units.is_empty() {
@@ -1293,17 +1375,7 @@ pub fn battle_input(
                     // selected, else drop every selected one of its kind
                     (true, true) => {
                         if let Some(h) = hit {
-                            let raw = Unit::Actor(h);
-                            if b.selection.contains(&raw) {
-                                let list = same_definition(&b, &picks, raw, on_screen);
-                                if !list.is_empty() {
-                                    select_list(&mut b, &list);
-                                }
-                            } else {
-                                let def = unit_def(&b, raw);
-                                let keep: Vec<Unit> = b.selection.iter().copied().filter(|x| unit_def(&b, *x) != def).collect();
-                                b.selection = keep;
-                            }
+                            toggle_same_kind(&mut b, h, &picks, on_screen);
                         }
                     }
                 }
@@ -1317,8 +1389,8 @@ pub fn battle_input(
         _ => None,
     });
     if front.pointer.right_pressed && on_minimap.is_some() {
-        if sel.armed.take().is_some() || sel.drag.take().is_some() {
-            sel.press = None;
+        if sel.armed.is_some() || sel.drag.is_some() {
+            sel.cancel_target();
         } else if let Some((u, v)) = on_minimap.filter(|(u, v)| (0.0..=1.0).contains(u) && (0.0..=1.0).contains(v)) {
             if !b.selection.is_empty() {
                 let m = &b.world.map;
@@ -1345,7 +1417,9 @@ pub fn battle_input(
     }
     // the facing state (GameInterface+0xE4): a modal state, the press it holds
     // until its button comes up
-    if let Some(mut f) = sel.facing {
+    if front.pointer.right_pressed && sel.facing.is_some_and(|f| f.left) {
+        sel.cancel_target();
+    } else if let Some(mut f) = sel.facing {
         if let Some(c) = cursor {
             // 0x688AA0: past the threshold from the right press (tracker +0x14)
             if !f.dragging && (f.press - c).abs().element_sum() >= DRAG_THRESHOLD {
@@ -1388,8 +1462,8 @@ pub fn battle_input(
             }
         }
     } else if front.pointer.right_pressed && !front.pointer_over_ui {
-        if sel.armed.take().is_some() || sel.drag.take().is_some() {
-            sel.press = None;
+        if sel.armed.is_some() || sel.drag.is_some() {
+            sel.cancel_target();
         } else if !b.selection.is_empty() {
             // A selected recruiting building (including a deployed Division HQ
             // selected as Unit::Org) sets its rally point wherever the player
@@ -1690,6 +1764,63 @@ fn slab(o: Vec3, d: Vec3, min: Vec3, max: Vec3) -> Option<f32> {
 }
 
 pub struct InputPlugin;
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn modified_double_click_and_group_recall_use_living_regiments() {
+        let root = aa_ui::fs::DataRoot::reconstruction_dir().join("..");
+        if !root.join("Data.rwd").is_file() {
+            return;
+        }
+        let data = crate::preload::game_data(&root).unwrap();
+        let map = aa_play::GameMap::load_with(&root, "(2v2)Berlin", &data).unwrap();
+        let setup = aa_play::SkirmishSetup {
+            map_id: "(2v2)Berlin".into(),
+            players: vec![
+                aa_play::PlayerSetup { name: "Local".into(), nation: "rus".into(), team: 0, color: [255, 0, 0], controller: aa_play::Controller::Human, start: 0 },
+                aa_play::PlayerSetup { name: "Other".into(), nation: "ger".into(), team: 1, color: [0, 0, 255], controller: aa_play::Controller::Computer(1), start: 2 },
+            ],
+            starting_resources: None,
+            seed: 1,
+        };
+        let infantry = data.find("regiment_rus_infantry").unwrap();
+        let mut world = aa_play::World::new_skirmish(data, Arc::new(map), &setup).unwrap();
+        let [a, b, enemy] = [(0, 30.), (0, 55.), (1, 75.)].map(|(owner, x)| {
+            aa_play::production::spawn_organization(&mut world, infantry, owner, Vec2::new(x, 35.), 0., None)
+        });
+        let mut battle = Battle::new(world, 0);
+        let picks = [a, b, enemy].map(|id| Pick {
+            id: battle.world.orgs[id as usize].members[0], hit: false, dist: 0., screen: Some(Vec2::ZERO), rect: None
+        });
+        battle.selection = vec![Unit::Org(a)];
+        toggle_same_kind(&mut battle, picks[0].id, &picks, |_| true);
+        assert_eq!(battle.selection, [Unit::Org(b), Unit::Org(a)]);
+        let mut selecting = Selecting::default();
+        selecting.save_group(&battle, 9);
+        battle.selection.remove(1);
+        toggle_same_kind(&mut battle, picks[0].id, &picks, |_| true);
+        assert!(battle.selection.is_empty());
+        battle.world.orgs[b as usize].alive = false;
+        let mut camera = CameraRequests::default();
+        cycle_context(&mut battle, false, &mut camera);
+        assert!(battle.selection.is_empty());
+        assert!(camera.look_at.is_none());
+        selecting.recall_group(&mut battle, 9, 1., 1., &mut camera);
+        assert_eq!(battle.selection, [Unit::Org(a)]);
+        cycle_context(&mut battle, true, &mut camera);
+        assert_eq!(battle.selection, [Unit::Org(a)]);
+        assert!(camera.look_at.is_none());
+        selecting.recall_group(&mut battle, 9, 1.3, 1., &mut camera);
+        assert_eq!(camera.look_at, Some(battle.world.orgs[a as usize].anchor));
+        selecting.save_group(&battle, 0);
+        assert!(selecting.groups[9].is_empty());
+        assert_eq!(selecting.groups[0], [Unit::Org(a)]);
+    }
+}
 
 impl Plugin for InputPlugin {
     fn build(&self, app: &mut App) {

@@ -33,6 +33,8 @@ use std::collections::HashMap;
 pub struct Names {
     /// The battle the names were built for (map id, actor count).
     built: Option<(String, usize)>,
+    /// Scenario metadata is stable for the lifetime of the loaded map.
+    scenario_names: Option<HashMap<String, String>>,
     actors: HashMap<ActorId, String>,
     /// Kingdom name (aa-play id) -> display name.
     pub kingdoms: HashMap<String, String>,
@@ -68,24 +70,28 @@ impl Names {
     /// created since, e.g. a city rebuilt).
     pub fn update(&mut self, data: &DataRoot, strings: &aa_ui::resources::StringTable, b: &Battle) {
         let w = &b.world;
-        let key = (w.map.id.clone(), w.actors.len());
-        if self.built.as_ref() == Some(&key) {
-            return;
-        }
-        let first = self.built.as_ref().is_none_or(|(m, _)| *m != w.map.id);
-        self.built = Some(key);
-        if first {
-            self.actors.clear();
-        }
+        // World actor indices are append-only, so spawning a new recruit only
+        // requires examining the new actors, never reopening the map file.
+        let from = match &mut self.built {
+            Some((id, count)) if *id == w.map.id && *count <= w.actors.len() => {
+                if *count == w.actors.len() {
+                    return;
+                }
+                std::mem::replace(count, w.actors.len())
+            }
+            _ => {
+                self.actors.clear();
+                let path = format!("Maps/{}.RMP", w.map.id);
+                self.scenario_names = data.exists(&path).then(|| map_table(data, &path));
+                self.built = Some((w.map.id.clone(), w.actors.len()));
+                0
+            }
+        };
+        let added = &w.actors[from..];
         let resolve = |k: &str| if k.starts_with('#') { strings.resolve(k) } else { k.to_string() };
         // a scenario map's text table
-        let path = format!("Maps/{}.RMP", w.map.id);
-        if data.exists(&path) {
-            let table = map_table(data, &path);
-            for a in w.actors.iter().filter(|a| a.alive) {
-                if self.actors.contains_key(&a.id) {
-                    continue;
-                }
+        if let Some(table) = &self.scenario_names {
+            for a in added.iter().filter(|a| a.alive) {
                 let Some(p) = w.books.actor(a.id).and_then(|s| s.placed).and_then(|i| w.map.placed.get(i)) else { continue };
                 if let Some(n) = table.get(&format!("name_{}", p.serialized_id)) {
                     self.actors.insert(a.id, resolve(n));
@@ -94,11 +100,14 @@ impl Names {
             return;
         }
         // a random map: the city centers' name lists
+        if !added.iter().any(|a| a.alive && w.data.def(a.def).city) {
+            return;
+        }
         let (lists, centers) = name_lists(data);
         // names already given (also to cities named before)
         let mut used: std::collections::HashSet<String> = self.actors.values().cloned().collect();
         let seed = w.map.id.bytes().fold(0x9E37_79B9u64, |h, c| h.rotate_left(5) ^ u64::from(c));
-        for a in w.actors.iter().filter(|a| a.alive) {
+        for a in added.iter().filter(|a| a.alive) {
             let def = w.data.def(a.def);
             if !def.city {
                 continue;
@@ -112,10 +121,10 @@ impl Names {
             let mut x = seed ^ (u64::from(a.id).wrapping_mul(0x2545_F491_4F6C_DD1D));
             x ^= x >> 33;
             let drawn = (x % names.len() as u64) as usize;
-            let resolved: Vec<String> = names.iter().map(|k| resolve(k)).collect();
-            let index = (0..names.len()).map(|i| (drawn + i) % names.len()).find(|i| !used.contains(&resolved[*i])).unwrap_or(drawn);
-            used.insert(resolved[index].clone());
-            self.actors.insert(a.id, resolved[index].clone());
+            let chosen = (0..names.len()).map(|i| resolve(&names[(drawn + i) % names.len()]))
+                .find(|candidate| !used.contains(candidate)).unwrap_or_else(|| resolve(&names[drawn]));
+            used.insert(chosen.clone());
+            self.actors.insert(a.id, chosen);
         }
     }
 }
@@ -152,13 +161,12 @@ pub fn warm(root: DataRoot) {
 
 /// The NameLists (ids -> name keys) and every Thing's `name_list_ids`
 /// (Thing IDS -> list ids), parsed once.
-fn name_lists(data: &DataRoot) -> Lists {
+fn name_lists(data: &DataRoot) -> &'static Lists {
     CACHE
         .get_or_init(|| {
             let warmed = WARM.lock().ok().and_then(|mut g| g.take()).and_then(|h| h.join().ok());
             warmed.unwrap_or_else(|| parse_lists(data))
         })
-        .clone()
 }
 
 fn parse_lists(data: &DataRoot) -> Lists {

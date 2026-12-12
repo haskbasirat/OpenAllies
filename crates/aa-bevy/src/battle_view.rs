@@ -66,6 +66,9 @@ pub struct Extras {
 pub struct Library {
     store: Arc<AssetStore>,
     fixes: Arc<ModelFixes>,
+    /// World::spawn_actor_inner appends an actor and never reuses its slot.
+    /// Resume at the first unprocessed slot after a load-budget break.
+    next_actor: usize,
     /// Lower-case original NIF path -> rig file.
     rig_files: HashMap<String, PathBuf>,
     models: HashMap<(String, [u8; 3]), Option<Parts>>,
@@ -144,6 +147,7 @@ impl Library {
             fixes,
             rig_files,
             models: HashMap::new(),
+            next_actor: 0,
             rigs: HashMap::new(),
             textures: HashMap::new(),
             extras: HashMap::new(),
@@ -719,9 +723,9 @@ struct Held(Arc<Vec<Option<[u32; 8]>>>);
 #[derive(Clone, Debug)]
 enum Shown {
     /// A 20 Hz frame of a KF clip with the nodes it holds.
-    Kf { kf: String, frame: u32, held: Option<Held> },
+    Kf { anim: Anim, frame: u32, held: Option<Held> },
     /// A frame of a blend.
-    Blend { from: PoseBits, to: String, time: f32, frame: u32 },
+    Blend { from: PoseBits, anim: Anim, time: f32, frame: u32 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -760,8 +764,8 @@ fn line_track(a: Trs, b: Trs, time: f32) -> crate::effects::nif::Keyframes {
 /// The pose the parts show in `shown`, per scene node.
 fn pose_now(base: &BakeBase, shown: &Shown) -> Option<Vec<Trs>> {
     match shown {
-        Shown::Kf { kf, frame, held } => {
-            let nodes = base.driven(kf)?;
+        Shown::Kf { anim, frame, held } => {
+            let nodes = base.driven(&anim.kf)?;
             let t = *frame as f32 / crate::effects::anim::RATE;
             Some(
                 nodes
@@ -774,8 +778,8 @@ fn pose_now(base: &BakeBase, shown: &Shown) -> Option<Vec<Trs>> {
                     .collect(),
             )
         }
-        Shown::Blend { from, to, time, frame } => {
-            let nodes = base.driven(to)?;
+        Shown::Blend { from, anim, time, frame } => {
+            let nodes = base.driven(&anim.kf)?;
             let from = from.pose();
             let s = (*frame as f32 / crate::effects::anim::RATE / time.max(1.0e-6)).clamp(0.0, 1.0);
             Some(
@@ -875,7 +879,12 @@ pub struct CharacterDef {
 
 impl CharacterDef {
     fn new(fx: &crate::effects::data::ActorFx) -> Self {
-        let list = |l: &[AnimFx]| l.iter().cloned().map(Arc::new).collect::<Vec<_>>();
+        // All instances of this definition play cues in the same order.
+        // Keep file order for ties, just as the former per-frame sort did.
+        let list = |l: &[AnimFx]| l.iter().cloned().map(|mut a| {
+            a.at_time.sort_by(|x, y| x.time.total_cmp(&y.time));
+            Arc::new(a)
+        }).collect::<Vec<_>>();
         CharacterDef {
             base: list(&fx.view.animations),
             sets: fx.view.anim_sets.iter().map(|(a, l)| (a.clone(), list(l))).collect(),
@@ -941,6 +950,10 @@ struct Character {
     /// The set in use (None: the base set) and the animation playing.
     set: Option<usize>,
     current: Option<Anim>,
+    /// Shared regular clip, valid until the next animation switch. Blends
+    /// and held poses still use the library's timed cache.
+    ready_clip: Option<Arc<KfClip>>,
+    ready_frame: Option<usize>,
     mode: Mode,
     /// When the idle repetitions, the fidget or the ability use end.
     until: f32,
@@ -987,6 +1000,8 @@ impl Character {
             def,
             set: None,
             current: None,
+            ready_clip: None,
+            ready_frame: None,
             mode: Mode::None,
             until: 0.0,
             started: now,
@@ -1033,11 +1048,11 @@ impl Character {
     /// takes the speeds up to the mean of its walk_distance and the next
     /// one's; the last takes the rest.
     fn move_for(&self, speed: f32) -> Option<Anim> {
-        let moves: Vec<&Anim> = self.list().iter().filter(|a| a.kind == "MOVE").collect();
-        for (i, m) in moves.iter().enumerate() {
-            let threshold = moves.get(i + 1).map_or(f32::MAX, |n| (m.walk_distance + n.walk_distance) * 0.5);
+        let mut moves = self.list().iter().filter(|a| a.kind == "MOVE").peekable();
+        while let Some(m) = moves.next() {
+            let threshold = moves.peek().map_or(f32::MAX, |n| (m.walk_distance + n.walk_distance) * 0.5);
             if speed <= threshold {
-                return Some((*m).clone());
+                return Some(m.clone());
             }
         }
         None
@@ -1156,7 +1171,11 @@ impl Character {
                 (m, Mode::Move)
             }
             Activity::Attacking => {
-                let ability = self.weapon.and_then(|w| self.def.abilities.get(w as usize)).cloned().unwrap_or_default();
+                // The shared definition outlives the RNG draw and switch.
+                // Do not copy all the animation names on every attack frame.
+                let def = self.def.clone();
+                let empty = AbilityAnims::default();
+                let ability = self.weapon.and_then(|w| def.abilities.get(w as usize)).unwrap_or(&empty);
                 if fired.is_some() {
                     // 57ED20 / 4BE5C0: a random one of the ability's animations.
                     let found: Vec<Anim> = ability.animations.iter().filter_map(|i| self.lookup(i, "ABILITY")).collect();
@@ -1282,6 +1301,8 @@ impl Character {
             self.seq_new = true;
         }
         self.current = want;
+        self.ready_clip = None;
+        self.ready_frame = None;
         self.mode = mode;
         self.started = now;
         self.cues = 0;
@@ -1401,6 +1422,10 @@ pub struct ActorView {
     /// model origin and up vector.
     origin: (Vec3, Vec3),
     up: (Vec3, Vec3),
+    /// Last interpolated inputs and their native model matrix. The root
+    /// transform is owned here. Child animations keep running while it rests.
+    pose: (Vec3, Vec3, f32),
+    model_matrix: Mat4,
     tick: u64,
     look: Look,
 }
@@ -1731,7 +1756,7 @@ fn animate_character(
             );
         }
     }
-    let Some(a) = ch.current.clone() else { return false };
+    let Some(a) = ch.current.as_ref() else { return false };
     let all_meshes = rig.is_some();
     // The animation started: the pose on screen then is where the blend
     // starts, and the nodes the new KF does not drive keep it.
@@ -1753,17 +1778,26 @@ fn animate_character(
     }
     // WhenDoAtTime cues (gameplay seconds into the animation).
     let elapsed = now - ch.started;
-    let mut cues: Vec<&crate::effects::data::Fxc> = a.at_time.iter().collect();
-    cues.sort_by(|x, y| x.time.total_cmp(&y.time));
+    let cues = &a.at_time;
     while ch.cues < cues.len() && elapsed >= cues[ch.cues].time {
-        equipment(std::slice::from_ref(cues[ch.cues]), hidden);
+        equipment(std::slice::from_ref(&cues[ch.cues]), hidden);
         ch.cues += 1;
     }
     // 499FF0: idle and move loop, the other types play once.
     let looping = matches!(a.kind.as_str(), "MOVE" | "IDLE");
     let length = a.length.max(0.05);
     // The KF clip, asked for during a blend too so it is baked by its end.
-    let clip = if a.kf.is_empty() { None } else { library.kf_clip(model, &a.kf, looping, all_meshes, ch.held.as_ref().map(|h| (h, now)), meshes).flatten() };
+    let clip = if let Some(c) = &ch.ready_clip {
+        Some(c.clone())
+    } else if a.kf.is_empty() {
+        None
+    } else {
+        let clip = library.kf_clip(model, &a.kf, looping, all_meshes, ch.held.as_ref().map(|h| (h, now)), meshes).flatten();
+        if ch.held.is_none() {
+            ch.ready_clip.clone_from(&clip);
+        }
+        clip
+    };
     // 44F7B0 -> 7170F0 on every view update: the rate is KF length /
     // length x the state's rate; a new sequence, or a new start or rate of
     // the same one, puts the sequence offset at -start (KF time = rate x
@@ -1796,15 +1830,17 @@ fn animate_character(
         }
     }
     // 7170F0 / 884060: a blend into this animation is running.
-    let mut blended: Option<Arc<Vec<Handle<Mesh>>>> = None;
+    // Keep the shared clip alive and borrow its meshes. Copying every
+    // handle here used to allocate a fresh vector for every visible actor.
+    let mut blended = None;
     if let Some((from, start)) = ch.blend.clone() {
         let time = ch.def.blend_time;
         match library.blend_clip(model, &from, &a.kf, time, all_meshes, now, meshes) {
             Some(Some(c)) => {
                 let f = crate::effects::anim::frame_at(c.frames.len(), false, now - start);
-                blended = c.frames.get(f).map(|l| Arc::new(l.clone()));
-                if blended.is_some() {
-                    ch.shown = Some(Shown::Blend { from, to: a.kf.clone(), time, frame: f as u32 });
+                if f < c.frames.len() {
+                    blended = Some((c, f));
+                    ch.shown = Some(Shown::Blend { from, anim: a.clone(), time, frame: f as u32 });
                 }
             }
             // Still baking (a frame or two): the parts keep their pose.
@@ -1822,18 +1858,21 @@ fn animate_character(
             }
         }
     }
-    let frame: Option<Arc<Vec<Handle<Mesh>>>> = if blended.is_some() {
-        blended
+    let frame = if let Some((c, f)) = &blended {
+        c.frames.get(*f)
     } else {
-        clip.and_then(|c| {
-            let t = ch.seq_rate * (now + ch.offset);
-            let f = crate::effects::anim::frame_at(c.frames.len(), looping, t);
-            let l = c.frames.get(f).map(|l| Arc::new(l.clone()));
-            if l.is_some() {
-                ch.shown = Some(Shown::Kf { kf: a.kf.clone(), frame: f as u32, held: ch.held.clone() });
-            }
-            l
-        })
+        let Some(c) = clip.as_ref() else { return ch.drawn };
+        let t = ch.seq_rate * (now + ch.offset);
+        let f = crate::effects::anim::frame_at(c.frames.len(), looping, t);
+        if ch.ready_frame == Some(f) {
+            return true;
+        }
+        let frame = c.frames.get(f);
+        if frame.is_some() {
+            ch.ready_frame = ch.ready_clip.is_some().then_some(f);
+            ch.shown = Some(Shown::Kf { anim: a.clone(), frame: f as u32, held: ch.held.clone() });
+        }
+        frame
     };
     let Some(frame) = frame else { return ch.drawn };
     ch.drawn = true;
@@ -1863,22 +1902,17 @@ pub fn sync_actors(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<OriginalMaterial>>,
     mut images: ResMut<Assets<Image>>,
-    mut known: Local<HashMap<ActorId, Entity>>,
-    mut ignored: Local<std::collections::HashSet<ActorId>>,
     object_animations: Option<Res<crate::session::ObjectAnimations>>,
     time: Res<Time>,
     mut log_timer: Local<f32>,
 ) {
+    let _profile = crate::frame_profile::span(crate::frame_profile::VIEWS);
     *log_timer += time.delta_secs();
     let log_now = *log_timer >= 2.0 && std::env::var_os("AA_BEVY_FX_STATS").is_some();
     if *log_timer >= 2.0 {
         *log_timer = 0.0;
     }
     let (Some(battle), Some(mut library)) = (battle, library) else { return };
-    if battle.is_added() {
-        known.clear();
-        ignored.clear();
-    }
     let world = &battle.world;
     let object = |id: ActorId| object_animations.as_ref().and_then(|o| o.0.get(&id)).map(|(n, t)| (n.as_str(), *t));
     let alpha = tick_fraction(&battle);
@@ -1901,7 +1935,6 @@ pub fn sync_actors(
                 commands.entity(t.entity).despawn();
             }
             commands.entity(entity).despawn();
-            known.remove(&view.id);
             continue;
         };
         let view = &mut *view;
@@ -1943,13 +1976,18 @@ pub fn sync_actors(
         }
         let origin = origin - Vec3::Z * sink;
         let up = view.up.0.lerp(view.up.1, alpha).normalize_or(Vec3::Z);
-        let flat = Vec3::new(facing.cos(), facing.sin(), 0.0);
-        let forward = (flat - up * flat.dot(up)).normalize_or(flat);
-        let model = view::model_matrix(origin, forward, up);
-        let next_tf = view::render_transform(model);
-        if *transform != next_tf {
-            *transform = next_tf;
+        let pose = (origin, up, facing);
+        if view.pose != pose {
+            let flat = Vec3::new(facing.cos(), facing.sin(), 0.0);
+            let forward = (flat - up * flat.dot(up)).normalize_or(flat);
+            view.pose = pose;
+            view.model_matrix = view::model_matrix(origin, forward, up);
+            let next_tf = view::render_transform(view.model_matrix);
+            if *transform != next_tf {
+                *transform = next_tf;
+            }
         }
+        let model = view.model_matrix;
         let hidden = *visibility == Visibility::Hidden;
         let drawn_by_character = if hidden {
             false
@@ -2195,12 +2233,18 @@ pub fn sync_actors(
         // The towed trailer follows the truck's Hitch (45CC40).
         if let Some(t) = view.look.trailer.as_mut() {
             let h = model.transform_point3(t.truck_hitch);
-            let moved = t.state.mirror(h, flat.truncate(), |p| world.map.height_at(p), battle.paused);
+            let moved = t.state.mirror(h, Vec2::new(facing.cos(), facing.sin()), |p| world.map.height_at(p), battle.paused);
             let m = t.state.matrix();
             if let Ok((mut tf, mut vis)) = trailers.get_mut(t.entity) {
-                *tf = view::render_transform(m);
+                let next = view::render_transform(m);
+                if *tf != next {
+                    *tf = next;
+                }
                 let dead = matches!(actor.activity, Activity::Dying | Activity::Dead);
-                *vis = if dead { Visibility::Hidden } else { *visibility };
+                let want = if dead { Visibility::Hidden } else { *visibility };
+                if *vis != want {
+                    *vis = want;
+                }
             }
             if moved && let Some(r) = t.running.as_mut() {
                 let changes = r.update(m);
@@ -2216,29 +2260,32 @@ pub fn sync_actors(
     }
     // Spawn views for new actors.
     let spawn_started = std::time::Instant::now();
-    let new: Vec<ActorId> = world.actors.iter().filter(|a| !a.removed && !known.contains_key(&a.id) && !ignored.contains(&a.id)).map(|a| a.id).collect();
-    let new_count = new.len();
-    for (n, actor) in new.iter().map(|&id| &world.actors[id as usize]).enumerate() {
+    let mut new_count = 0;
+    while let Some(actor) = world.actors.get(library.next_actor) {
         // Loading a model is slow the first time: past a frame budget the
         // rest wait for the next frames (a battle's first actors appear
         // behind the loading screen).
-        if n > 0 && spawn_started.elapsed().as_secs_f32() > 0.008 {
+        if new_count > 0 && spawn_started.elapsed().as_secs_f32() > 0.008 {
             break;
         }
+        library.next_actor += 1;
+        if actor.removed {
+            continue;
+        }
+        new_count += 1;
         let def = world.data.def(actor.def);
         if def.invisible {
-            ignored.insert(actor.id);
             continue;
         }
         let Some(model) = def.model.clone() else {
-            ignored.insert(actor.id);
             continue;
         };
         let team = team_of(world, actor);
         let (origin, up) = placement(world, actor);
         let flat = Vec3::new(actor.facing.cos(), actor.facing.sin(), 0.0);
         let forward = (flat - up * flat.dot(up)).normalize_or(flat);
-        let transform = view::render_transform(view::model_matrix(origin, forward, up));
+        let model_matrix = view::model_matrix(origin, forward, up);
+        let transform = view::render_transform(model_matrix);
         let rig = library.rig(&model, team, &mut meshes, &mut materials, &mut images);
         let mut parts = Vec::new();
         let parent = commands.spawn((transform, Visibility::default())).id();
@@ -2266,10 +2313,11 @@ pub fn sync_actors(
             cur: (actor.pos, actor.facing),
             origin: (origin, origin),
             up: (up, up),
+            pose: (origin, up, actor.facing),
+            model_matrix,
             tick: world.tick,
             look,
         });
-        known.insert(actor.id, parent);
     }
     let spawn_ms = spawn_started.elapsed().as_secs_f32() * 1000.0;
     if spawn_ms > 20.0 && std::env::var_os("AA_BEVY_FX_FRAMES").is_some() {
@@ -2429,6 +2477,37 @@ mod blend_tests {
         assert_eq!(anim_type("SUMMON"), Some(5));
         assert_eq!(anim_type("HIT"), Some(6));
         assert_eq!(anim_type("null"), None);
+    }
+
+    #[test]
+    fn shared_cues_keep_ties_and_switching_invalidates_the_drawn_frame() {
+        use crate::effects::data::{ActorFx, Fxc};
+        let cue = |time, ids: &str| Fxc { time, ids: ids.to_owned(), ..Default::default() };
+        let mut fx = ActorFx::default();
+        fx.view.animations.push(AnimFx {
+            at_time: vec![cue(1.0, "last"), cue(0.5, "first"), cue(0.5, "second")],
+            ..Default::default()
+        });
+        let def = Arc::new(CharacterDef::new(&fx));
+        let anim = def.base[0].clone();
+        assert_eq!(anim.at_time.iter().map(|c| c.ids.as_str()).collect::<Vec<_>>(), ["first", "second", "last"]);
+        assert_eq!(fx.view.animations[0].at_time[0].ids, "last");
+        let mut ch = Character::new(def, 0, 0.0);
+        ch.ready_clip = Some(Arc::new(KfClip { frames: vec![Vec::new()], duration: 1.0 }));
+        ch.ready_frame = Some(0);
+        ch.switch(Some(anim), Mode::Idle, 1.0, &mut HashSet::new());
+        assert!(ch.ready_clip.is_none() && ch.ready_frame.is_none());
+    }
+
+    #[test]
+    fn move_selection_preserves_order_and_midpoint_ties() {
+        let mut fx = crate::effects::data::ActorFx::default();
+        for (kind, distance) in [("MOVE", 1.0), ("IDLE", 0.0), ("MOVE", 3.0)] {
+            fx.view.animations.push(AnimFx { kind: kind.into(), walk_distance: distance, ..Default::default() });
+        }
+        let ch = Character::new(Arc::new(CharacterDef::new(&fx)), 0, 0.0);
+        assert_eq!(ch.move_for(2.0).unwrap().walk_distance, 1.0);
+        assert_eq!(ch.move_for(2.01).unwrap().walk_distance, 3.0);
     }
 
     /// A blend from frame 7 of the rifleman's Walk into his Idle, baked on

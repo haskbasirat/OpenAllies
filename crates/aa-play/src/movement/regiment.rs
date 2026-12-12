@@ -581,7 +581,7 @@ impl cm::CompanyWorld for Regiment<'_> {
         self.group_offset_at(state, state.destination_bits)
     }
     fn actor_position(&mut self, id: u32) -> aa_navigation::Result<Option<[u32; 2]>> {
-        Ok(id.checked_sub(1).and_then(|t| self.world.actor(t)).filter(|x| !x.removed).map(|x| bits(x.pos.truncate())))
+        Ok(id.checked_sub(1).and_then(|t| self.world.actor(t)).filter(|x| !x.removed).map(|x| bits(self.walk_position(self.walked_thing(x.id)))))
     }
     fn set_mind_auxiliary(&mut self, auxiliary: [u32; 2]) -> aa_navigation::Result<()> {
         self.set_word(SLEEP_POINT, auxiliary[0]);
@@ -633,10 +633,7 @@ impl cm::CompanyThinkWorld for Regiment<'_> {
         Ok(())
     }
     fn target(&mut self, id: u32) -> aa_navigation::Result<Option<cm::Target>> {
-        let Some(t) = id.checked_sub(1).and_then(|t| self.world.actor(t)).filter(|x| !x.removed) else {
-            return Ok(None);
-        };
-        Ok(Some(cm::Target { position_bits: bits(t.pos.truncate()), is_self: false }))
+        Ok(cm::CompanyWorld::actor_position(self, id)?.map(|position_bits| cm::Target { position_bits, is_self: false }))
     }
     /// Mind +0x140 `0x521F90`.
     fn target_lost(&mut self, id: u32) -> aa_navigation::Result<()> {
@@ -1395,6 +1392,42 @@ pub(super) fn stop(ms: &mut MovementState, world: &mut World, rules: MoveRules, 
 /// `0x524B80(member)` from `0x57CBA0`: `0x522890(member, 0)`, then the member at the
 /// head of the arrival list +0x2BC.
 pub(super) fn member_added(ms: &mut MovementState, world: &mut World, rules: MoveRules, o: OrgId, member: ActorId) {
+    // 0x57CBA0 installs the primary member before notifying the regiment.
+    // For a staged arrival, such as a transport, another member may already
+    // occupy the origin. 0x579A00 only updates those two slots. Reassigning
+    // the whole formation here would also change the other members' paths.
+    let def = world.data.def(world.orgs[o as usize].def);
+    let slot = member_slot(world, o, member);
+    if Some(slot) == primary_slot(def)
+        && let Some(previous) = ms.orgs[o as usize].leader
+        && previous != member
+    {
+        let old_slot = member_slot(world, o, previous);
+        let om = &mut ms.orgs[o as usize];
+        om.leader = Some(member);
+        if let Some(entry) = om.slots.get_mut(slot) {
+            *entry = Vec2::ZERO;
+        }
+        if old_slot != slot && alive(world, previous) {
+            let formation = crate::player_orders::formation(world, o).and_then(|i| def.formations.get(i));
+            if let Some(entry) = om.slots.get_mut(old_slot) {
+                if let Some(f) = formation.filter(|f| f.organized) {
+                    if let Some(&offset) = f.positions.get(old_slot)
+                        && let Ok(pos) = aa_movement::formation::rotate_offset(offset, om.facing.to_array(), PC)
+                    {
+                        *entry = Vec2::from(pos);
+                    }
+                } else if element::element_attached(world, previous) {
+                    *entry = pos2(world, previous) - pos2(world, member);
+                }
+            }
+            // The former leader now has a place of its own to take on the
+            // next regiment update, after it has finished landing.
+            if !om.pending.contains(&previous) {
+                om.pending.insert(0, previous);
+            }
+        }
+    }
     let result = with_regiment(ms, world, rules, o, |host, a| host.member_command(member, 0, a));
     if let Err(e) = result {
         ms.note(format!("regiment {o} member: {e}"));

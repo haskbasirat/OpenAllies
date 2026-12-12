@@ -44,18 +44,23 @@ pub fn start(battle: Option<ResMut<Battle>>, pending: Option<Res<PendingGenerals
         return;
     }
     // a film's generals are the film's (`aa_parity::replay::build_with`)
-    if b.in_film() {
+    if b.in_film() || b.recorder.is_some() {
         commands.remove_resource::<PendingGenerals>();
         return;
     }
     let local = b.local;
-    let w = &mut b.world;
+    apply_generals(&mut b.world, local, pending.as_deref());
+    commands.remove_resource::<PendingGenerals>();
+}
+
+/// A resumed game needs the same opening draws before replaying its orders.
+pub(crate) fn apply_generals(w: &mut World, local: KingdomId, pending: Option<&PendingGenerals>) {
     if special_ops::data(w).is_none() {
         warn!("generals: no special operations data, no general abilities");
         return;
     }
     let mut chosen: Vec<(KingdomId, String)> = Vec::new();
-    if let Some(p) = pending.as_deref() {
+    if let Some(p) = pending {
         for (player, f) in &p.factions {
             if let Some(f) = f {
                 chosen.push((*player as KingdomId, f.clone()));
@@ -82,18 +87,17 @@ pub fn start(battle: Option<ResMut<Battle>>, pending: Option<Res<PendingGenerals
         }
     }
     special_ops::assign_missing_generals(w);
-    let xp = std::env::var("AA_BEVY_EXPERIENCE").ok().and_then(|v| v.trim().parse::<f32>().ok()).or(pending.as_deref().and_then(|p| p.starting_experience));
+    let xp = std::env::var("AA_BEVY_EXPERIENCE").ok().and_then(|v| v.trim().parse::<f32>().ok()).or(pending.and_then(|p| p.starting_experience));
     if let Some(v) = xp {
         special_ops::set_starting_experience(w, v);
     }
-    commands.remove_resource::<PendingGenerals>();
     let list: Vec<String> = w.kingdoms.iter().map(|k| format!("{}: {:?}", k.name, special_ops::general(w, k.id).map(|g| g.id.clone()))).collect();
     info!("generals: {}", list.join(", "));
 }
 
 /// The floater items (`0x6073C0`): icon, command, recharge bar.
-pub fn hud_items(w: &World, k: KingdomId) -> Vec<HudAbility> {
-    special_ops::abilities(w, k)
+pub fn hud_items(abilities: &[AbilityView]) -> Vec<HudAbility> {
+    abilities
         .iter()
         .map(|v| HudAbility {
             texture: v.icon.clone(),

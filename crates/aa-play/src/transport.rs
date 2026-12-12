@@ -60,6 +60,10 @@ fn gravity(world: &World) -> f32 {
 /// The TransportComponent while it holds a cargo.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Transport {
+    /// The paid recruit's original quote, held by the transport until the
+    /// first drop creates the actor or organization. Summons have no purchase.
+    #[serde(default)]
+    pub payment: Option<aa_production::purchases::TransportPayment>,
     /// +0x28.
     pub cargo: DefId,
     /// +0x2C, the layout: the cargo is an organization.
@@ -131,7 +135,8 @@ fn map_crossing(world: &World, from: Vec2, to: Vec2) -> Option<Vec2> {
 
 /// `0x582190`'s plane: `false` for a thing with no transport, which lands where it is
 /// recruited (`crate::production::land_recruit`).
-pub(crate) fn recruit(world: &mut World, kingdom: KingdomId, cargo: DefId, structure: Vec2, point: Vec2) -> bool {
+pub(crate) fn recruit(world: &mut World, kingdom: KingdomId, item: &crate::books::QueueItem, structure: Vec2, point: Vec2) -> bool {
+    let cargo = item.def;
     let Some(plane) = world.data.def(cargo).transport_actor.clone().and_then(|t| world.data.find(&t)) else { return false };
     if world.map.width == 0 {
         return false;
@@ -146,7 +151,16 @@ pub(crate) fn recruit(world: &mut World, kingdom: KingdomId, cargo: DefId, struc
     }
     let enter = Vec2::new(xy[0], xy[1]);
     let d = (point - enter).normalize_or_zero();
-    fly_in(world, kingdom, plane, cargo, enter, d, point, None);
+    let actor = fly_in(world, kingdom, plane, cargo, enter, d, point, None);
+    // Removal from the queue released its limited reservation. The transport
+    // now carries the full quote, including the chosen layout's elements.
+    if let Some(t) = &mut world.books.actor_mut(actor).transport {
+        t.payment = Some(aa_production::purchases::TransportPayment {
+            no_refund: false,
+            cost: item.paid.iter().map(|v| v.to_bits()).collect(),
+            upkeep: item.requested_upkeep.iter().map(|v| v.to_bits()).collect(),
+        });
+    }
     true
 }
 
@@ -170,7 +184,7 @@ pub(crate) fn summon(world: &mut World, kingdom: KingdomId, plane: DefId, cargo:
 
 /// `0x4F9C10` of the plane and `0x58BA90`.
 #[allow(clippy::too_many_arguments)]
-fn fly_in(world: &mut World, kingdom: KingdomId, plane: DefId, cargo: DefId, enter: Vec2, d: Vec2, point: Vec2, summon: Option<(bool, Option<String>)>) {
+fn fly_in(world: &mut World, kingdom: KingdomId, plane: DefId, cargo: DefId, enter: Vec2, d: Vec2, point: Vec2, summon: Option<(bool, Option<String>)>) -> ActorId {
     let pd = world.data.def(plane);
     let height = pd.aircraft.as_ref().map_or(0.0, |x| x.operational_height);
     let cd = world.data.def(cargo);
@@ -184,6 +198,7 @@ fn fly_in(world: &mut World, kingdom: KingdomId, plane: DefId, cargo: DefId, ent
     // 0x4D7287 -> 0x55E600 -> 0x576B20: requested 0.1, factor 1.
     world.schedule_periodic_at(sites::INIT_EXISTING_AIRCRAFT, EVERY_TICK, Owner::Mover(a), 0);
     world.books.actor_mut(a).transport = Some(Transport {
+        payment: None,
         cargo,
         organization,
         point: [point.x.to_bits(), point.y.to_bits()],
@@ -204,6 +219,7 @@ fn fly_in(world: &mut World, kingdom: KingdomId, plane: DefId, cargo: DefId, ent
         world.unschedule(Owner::Mind(a));
     }
     world.schedule_after(crate::scheduler::THINK, Owner::Mind(a), 0, f32::from_bits(0x38d1_b717));
+    a
 }
 
 /// A layout's slot with a thing in it.
@@ -400,6 +416,9 @@ pub(crate) fn drop_one(world: &mut World, a: ActorId) {
             }
         }
     }
+    // The deployed regiment pays for its full layout from the first member
+    // onward, even while the rest of its members are still leaving the plane.
+    t.payment = None;
     t.dropped += 1;
     let (speed, facing) = (t.speed, t.facing);
     world.books.actor_mut(a).transport = Some(t);

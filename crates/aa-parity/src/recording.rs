@@ -86,7 +86,10 @@ pub struct GameVersion {
 impl GameVersion {
     /// Read from the data the game runs on.
     pub fn load(game_root: &Path) -> anyhow::Result<Self> {
-        let mut sources = aa_play::data::Sources::open(game_root)?;
+        Self::read(&mut aa_play::data::Sources::open(game_root)?)
+    }
+
+    fn read(sources: &mut aa_play::data::Sources) -> anyhow::Result<Self> {
         let mut read = |file: &str, key: &str| -> anyhow::Result<String> {
             let bytes = sources
                 .files
@@ -133,10 +136,7 @@ pub type RuleRow = (String, u32, u32);
 
 /// The world rules whose definition says `always_editable` (`Game/world_rules*.tgi`):
 /// what a rule row's flag holds where no map gives it, a random map's.
-fn always_editable_rules(game_root: &Path) -> Vec<Rule> {
-    let Ok(mut sources) = aa_play::data::Sources::open(game_root) else {
-        return Vec::new();
-    };
+fn always_editable_rules(sources: &mut aa_play::data::Sources) -> Vec<Rule> {
     let mut out = Vec::new();
     for file in ["Game/world_rules.tgi", "Game/world_rules_aa.tgi"] {
         let Ok(found) = sources.files.read(file) else {
@@ -161,6 +161,27 @@ fn always_editable_rules(game_root: &Path) -> Vec<Rule> {
         }
     }
     out
+}
+
+/// Install-specific film header inputs. The client can read both in one
+/// verified archive pass on its loader thread, before entering a battle.
+pub struct FilmData {
+    pub version: GameVersion,
+    editable: Vec<Rule>,
+}
+
+impl FilmData {
+    pub fn load(root: &Path) -> anyhow::Result<Self> {
+        let mut sources = aa_play::data::Sources::open(root)?;
+        Ok(Self {
+            version: GameVersion::read(&mut sources)?,
+            editable: always_editable_rules(&mut sources),
+        })
+    }
+
+    pub fn prelude(&self, world: &World, root: &Path, session: &FilmSession) -> anyhow::Result<FilmPrelude> {
+        build_prelude(world, root, session, &self.editable)
+    }
 }
 
 /// The nine rules of the v14 world rule registry, in slot order, with the
@@ -642,6 +663,16 @@ fn session_players(world: &World, roster: &[RosterPlayer]) -> Vec<SessionPlayer>
 /// 5A23F0 / 5A26E0 with the creator of the session (the film header), the map
 /// text 59FDA0 and the session players of 0x76C310.
 pub fn prelude(world: &World, game_root: &Path, session: &FilmSession) -> anyhow::Result<FilmPrelude> {
+    let editable = match &session.source {
+        FilmSource::Random { .. } => aa_play::data::Sources::open(game_root)
+            .map(|mut sources| always_editable_rules(&mut sources))
+            .unwrap_or_default(),
+        FilmSource::Map { .. } => Vec::new(),
+    };
+    build_prelude(world, game_root, session, &editable)
+}
+
+fn build_prelude(world: &World, game_root: &Path, session: &FilmSession, editable: &[Rule]) -> anyhow::Result<FilmPrelude> {
     let roster = roster(world);
     let players = session_players(world, &roster);
     let entries: Vec<HeaderEntry> = roster
@@ -802,7 +833,7 @@ pub fn prelude(world: &World, game_root: &Path, session: &FilmSession) -> anyhow
                 .iter()
                 .find(|r| r.0.eq_ignore_ascii_case("DifficultyLevel"))
                 .map_or(1, |r| r.2);
-            let rules = rule_rows(&rows, &always_editable_rules(game_root));
+            let rules = rule_rows(&rows, editable);
             let templates: Vec<KingdomParameter> = parts
                 .kingdoms
                 .iter()
@@ -1105,8 +1136,15 @@ pub struct Recorder {
     outboxes: BTreeMap<u32, Outbox>,
     orders: OrdersWriter,
     /// `[0xB40904]`: admin ticks since the last checkpoint.
-    counter: u32,
-    due: bool,
+    pub(crate) counter: u32,
+    pub(crate) due: bool,
+    /// Sparse player input and actual checkpoint times for resumable battles.
+    pub(crate) journal: crate::battle_save::Journal,
+    /// Launch rule rows needed to reconstruct a resumed battle's movie header.
+    pub film_rules: Vec<RuleRow>,
+    /// The loader buffers encoded records until a restore has passed validation.
+    /// No film is created or rotated for a failed or cancelled load.
+    pub(crate) restored_film: Option<(Box<FilmPrelude>, Vec<u8>)>,
     /// The caller runs the admin clock with [`Recorder::admin_tick`].
     pub own_admin_clock: bool,
     /// The HUD's MoveOnto waits for the kill it goes with.
@@ -1144,6 +1182,9 @@ impl Recorder {
             outboxes: BTreeMap::new(),
             counter: 0,
             due: false,
+            journal: Default::default(),
+            film_rules: Vec::new(),
+            restored_film: None,
             own_admin_clock: false,
             move_onto: false,
             file,
@@ -1164,6 +1205,20 @@ impl Recorder {
     /// True while records go to a file (Admin+0x268 set).
     pub fn writing(&self) -> bool {
         self.file.is_some()
+    }
+
+    /// Called once, when the resumed battle enters play. The pre-save orders
+    /// and the continuing live stream go into the same film from tick zero.
+    pub fn open_restored_film(&mut self, target: &FilmTarget) -> anyhow::Result<Option<FilmOpened>> {
+        let Some((prelude, records)) = self.restored_film.take() else {
+            return Ok(None);
+        };
+        let (mut file, opened) = open_film_file(&prelude, target)
+            .map_err(|e| anyhow::anyhow!("{}: {}", e.name, e.error))?;
+        file.write_record(&records)?;
+        self.file = Some(file);
+        self.opened = Some(opened.clone());
+        Ok(Some(opened))
     }
 
     fn player_of(&self, kingdom: KingdomId) -> Option<&RosterPlayer> {
@@ -1314,6 +1369,7 @@ impl Recorder {
             self.admin_tick();
         }
         let record = self.stats.records;
+        self.journal.record(record, &commands, self.due);
         let mut requests: Vec<Pending> = Vec::new();
         // 0x74E670 captures S first of all: its value holds none of this tick's
         // decrees, though its decree runs after the requests already queued.
@@ -1372,6 +1428,9 @@ impl Recorder {
         // 0x74D640 at the start of 0x752AE0, then the update.
         match self.orders.record() {
             Ok(bytes) => {
+                if let Some((_, prefix)) = &mut self.restored_film {
+                    prefix.extend_from_slice(&bytes);
+                }
                 if let Some(file) = &mut self.file
                     && let Err(e) = file.write_record(&bytes)
                 {

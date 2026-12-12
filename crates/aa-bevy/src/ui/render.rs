@@ -115,6 +115,7 @@ pub fn add_grey(app: &mut App) {
     let _ = app.world_mut().resource_mut::<Assets<bevy::shader::Shader>>().insert(GREY_SHADER.id(), shader);
 }
 
+#[derive(PartialEq)]
 struct Batch {
     key: MatKey,
     image: Option<Handle<Image>>,
@@ -134,6 +135,7 @@ pub struct UiRenderer {
     last: Option<(DrawList, Vec<Option<AssetId<Image>>>, [u32; 2], Option<([(f32, f32); 3], bool)>, [Option<AssetId<Image>>; 2])>,
     last_group_banners: HashMap<u32, Handle<Image>>,
     pool: Vec<(Entity, Handle<Mesh>, UiMat, f32)>,
+    previous_batches: Vec<Batch>,
     materials: HashMap<MatKey, UiMat>,
     minimap_lines: Option<(Entity, Handle<Mesh>, f32)>,
     last_minimap_lines: Vec<((f32, f32), (f32, f32), [f32; 4])>,
@@ -155,6 +157,7 @@ impl UiRenderer {
             last: None,
             last_group_banners: HashMap::new(),
             pool: Vec::new(),
+            previous_batches: Vec::new(),
             materials: HashMap::new(),
             minimap_lines: None,
             last_minimap_lines: Vec::new(),
@@ -231,6 +234,10 @@ pub fn update_camera(
 }
 
 fn srgb_to_linear(c: [f32; 4]) -> [f32; 4] {
+    // Nearly every textured quad uses an unmodified white tint.
+    if c[0] == 1.0 && c[1] == 1.0 && c[2] == 1.0 {
+        return [1.0, 1.0, 1.0, c[3].clamp(0.0, 1.0)];
+    }
     let l = Color::srgba(c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0), c[3].clamp(0.0, 1.0)).to_linear();
     [l.red, l.green, l.blue, l.alpha]
 }
@@ -344,6 +351,7 @@ pub fn paint(
 ) {
     let Ok(window) = windows.single() else { return };
     let size = screen_size(window);
+    let _profile = crate::frame_profile::span(crate::frame_profile::PAINT);
     let list = &draw.list;
     let r = &mut *renderer;
     // cinematics advance every frame; their image handles change only once
@@ -362,30 +370,13 @@ pub fn paint(
         r.last_group_banners = draw.group_banners.clone();
     }
     let minimap_base = draw.minimap.as_ref().map(|m| (m.quad, m.has_terrain));
-    let main_dirty = group_changed || r.last.as_ref().is_none_or(|(l, v, s, m, e)| l != list || *v != video_ids || *s != size || *m != minimap_base || *e != extra);
+    let textures_ready = r.tex.poll(&mut images);
+    let main_dirty = textures_ready || group_changed || r.last.as_ref().is_none_or(|(l, v, s, m, e)| l != list || *v != video_ids || *s != size || *m != minimap_base || *e != extra);
     let mut minimap_batch_idx: Option<usize> = None;
     if main_dirty {
-    // textures first (decoded in parallel)
+    // Queue missing artwork while walking the list, without a second pass
+    // that allocates and sorts a key for every quad.
     let skin = list.skin.clone();
-    let mut keys = Vec::new();
-    for cmd in &list.commands {
-        match &cmd.kind {
-            DrawKind::Quad(q) => {
-                if let Some(t) = &q.texture {
-                    keys.push(Key { path: t.clone(), skin: skin.clone(), variant: variant(q.blend, q.address, q.effect) });
-                }
-            }
-            DrawKind::Text(t) => {
-                for g in &t.glyphs {
-                    if let Some(img) = &g.image {
-                        keys.push(Key { path: img.clone(), skin: skin.clone(), variant: Variant::default() });
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    r.tex.prepare(keys, &mut images);
     let mut b = Builder { batches: Vec::new(), half: [size[0] as f32 * 0.5, size[1] as f32 * 0.5] };
     let mut video_i = 0;
     for cmd in &list.commands {
@@ -403,7 +394,7 @@ pub fn paint(
                 match &q.texture {
                     Some(t) => {
                         let key = Key { path: t.clone(), skin: skin.clone(), variant: variant(q.blend, q.address, q.effect) };
-                        let Some(e) = r.tex.get(&key) else { continue };
+                        let Some(e) = r.tex.request(key, true) else { continue };
                         let image = e.image.clone();
                         // the tint as the 8-bit specular colour
                         let tint = q.tint.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
@@ -422,7 +413,7 @@ pub fn paint(
                     let (gw, gh) = (g.rect.r - g.rect.l, g.rect.b - g.rect.t);
                     if let Some(img) = &g.image {
                         let key = Key { path: img.clone(), skin: skin.clone(), variant: Variant::default() };
-                        let Some(e) = r.tex.get(&key) else { continue };
+                        let Some(e) = r.tex.request(key, true) else { continue };
                         let (iw, ih) = (e.size[0].max(1) as f32, e.size[1].max(1) as f32);
                         let uv = [g.cell[0] / iw, g.cell[1] / ih, (g.cell[0] + gw) / iw, (g.cell[1] + gh) / ih];
                         let image = e.image.clone();
@@ -491,16 +482,42 @@ pub fn paint(
             DrawKind::External { .. } => {}
         }
     }
-    r.glyphs.flush(&mut images);
+    // Queue common Corps controls after the visible HUD. Skins may override
+    // these files, so request the same keys the actual action buttons use.
+    if minimap_base.is_some() && r.last.as_ref().is_none_or(|(prev, _, _, map, _)| map.is_none() || prev.skin != skin) {
+        for path in [
+            "SharedTextures/ButtonUnfocused.PNG",
+            "ObjectDisplay/BorderUnfocusedPortrait.tga",
+            "ObjectDisplay/BackgroundDecalEconomyBarEnds.tga",
+            "ObjectDisplay/BackgroundDecalEconomyBarCenter.tga",
+            "ActionButtons/IconCommission.png",
+            "ActionButtons/IconSetRallyPoint.png",
+            "ActionButtons/IconResearch.png",
+            "ActionButtons/IconTeamCommands.png",
+            "ActionButtons/IconPack.png",
+            "ActionButtons/IconSell.png",
+            "BuildingButtons/IconHQInfantry.png",
+        ] {
+            r.tex.request(Key {
+                path: format!("/UI/Game/{path}"),
+                skin: skin.clone(),
+                variant: Variant { alpha_test: true, ..default() },
+            }, false);
+        }
+    }
+    r.glyphs.finish_frame();
     r.minimap_z = minimap_batch_idx.map(|i| i as f32 * 0.001 - 0.0005).unwrap_or(0.0);
     // write the batches into pooled entities without unnecessary archetype churn
     let used = b.batches.len();
-    for (i, batch) in b.batches.into_iter().enumerate() {
+    for (i, batch) in b.batches.iter().enumerate() {
+        // A changed timer or hover label doesn't mean every mesh changed.
+        // Only compare against last frame's active slots, never hidden ones.
+        if r.previous_batches.get(i) == Some(batch) { continue; }
         let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
-        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, batch.pos);
-        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, batch.uv);
-        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, batch.col);
-        mesh.insert_indices(Indices::U32(batch.idx));
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, batch.pos.clone());
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, batch.uv.clone());
+        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, batch.col.clone());
+        mesh.insert_indices(Indices::U32(batch.idx.clone()));
         let material = r
             .materials
             .entry(batch.key.clone())
@@ -566,6 +583,7 @@ pub fn paint(
             r.pool.push((entity, handle, material, z));
         }
     }
+    r.previous_batches = b.batches;
     r.last = Some((list.clone(), video_ids, size, minimap_base, extra));
     // hide the pool entries this frame did not use
     for (entity, _, _, _) in r.pool.iter().skip(used) {

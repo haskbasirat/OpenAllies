@@ -345,10 +345,8 @@ fn lan_transfer_host_without_a_channel_says_so() {
 /// (0x75AE8C, read by 0x766CD0). So SetMapTransferStatus(2) goes out with the
 /// joiner's own player, and the host starts the transfer.
 ///
-/// The host frames first: the staging launch of LanNode::host cleared its
-/// +0x6C (ResetOrderVersion 0x74DBC0(0)) and queued its OrderVersionAck for the
-/// first frame (0x766D40 after the state callback). A request written before
-/// that ack meets 0x766C40 with +0x6C = 0 and is refused without a decree.
+/// The host can order a map before its first frame. LanNode::host writes
+/// OrderVersionAck first so that 0x766C40 accepts the map request.
 #[test]
 fn lan_transfer_to_a_client_that_joins_later() {
     let (hd, cd) = (scratch("late-host"), scratch("late-client"));
@@ -361,13 +359,6 @@ fn lan_transfer_to_a_client_that_joins_later() {
         game.header.kingdoms.push(KingdomSetup { name: units(k), flag_28: true, ..Default::default() });
     }
     let fields = aa_netcode::lan::load_map_fields(&units(MAP), &game, aa_netcode::file::map_checksum(&bytes), host.data()).unwrap();
-    // two admin ticks (1/16 s each): the first frame's ack has been executed
-    let start = Instant::now();
-    while host.admin_time() < 0.125 {
-        assert!(start.elapsed() < Duration::from_secs(10), "the host's admin clock does not run");
-        note(&mut hs, host.frame(&mut aa_netcode::lan::NoWorld).unwrap());
-        std::thread::sleep(Duration::from_millis(2));
-    }
     assert!(host.request(descriptor::SET_SESSION_LOAD_MAP_REQUEST, &fields).unwrap());
     let start = Instant::now();
     while host.session().launch.mode != 2 {

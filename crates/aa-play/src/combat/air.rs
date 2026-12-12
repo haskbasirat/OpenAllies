@@ -37,8 +37,7 @@ use aa_numeric::{Binary, Precision};
 use glam::{Vec2, Vec3};
 use std::collections::BTreeMap;
 
-/// (core, temporary) the attack states while they are written.
-#[cfg(feature = "air-b2")]
+/// Aircraft mission states for actor and map-point targets.
 mod attack;
 /// (air) an air base's orders (0x56E730).
 pub(crate) mod base_orders;
@@ -168,13 +167,31 @@ fn destroy(world: &mut World, a: ActorId) {
 
 fn remove(world: &mut World, a: ActorId) {
     crate::combat::remove_actor_technologies(world, a);
-    if let Some(g) = group(world, a) {
-        set_group(world, a, None);
-        let _ = g;
-    }
+    release_mission(world, a);
     if let Some(x) = world.actors.get_mut(a as usize) {
         x.alive = false;
         x.removed = true;
+    }
+}
+
+/// Drop just this member's references on landing or death. In particular,
+/// losing a leader must not detach the other members from their mission.
+pub(crate) fn release_mission(world: &mut World, a: ActorId) {
+    if !is_aircraft(world, a) {
+        return;
+    }
+    if let Some(x) = world.books.actors.get_mut(a as usize).and_then(|b| b.aircraft.as_mut()) {
+        let fl = &mut x.flight;
+        let groups = [fl.group_a.take(), fl.group_b.take(), fl.group_c.take()];
+        for g in groups.into_iter().flatten() {
+            crate::denizen::release_group(world, g.0);
+        }
+    }
+    set_group(world, a, None);
+    let formation = world.books.minds.word(a, FORMATION_GROUP);
+    if formation != 0 {
+        world.books.minds.set_word(a, FORMATION_GROUP, 0);
+        crate::denizen::release_group(world, formation);
     }
 }
 
@@ -246,10 +263,13 @@ impl Host<'_> {
         aa_mind::activate(state, mode, arena, self)
     }
 
-    /// 0x55EB30(0) on the flight: leave the formation (the movement owner's
-    /// 0x55EDC0, `movement::join_formation(w, a, None)` once ported).
+    /// 0x55EB30(0) on the flight. Initialization and transport activation
+    /// also call this before there is a base flight mover to detach.
     fn leave_formation(&mut self, a: ActorId) -> Result<()> {
-        let _ = self.flight(a)?;
+        let fl = self.flight(a)?;
+        if fl.group_a.is_some() || fl.group_b.is_some() || fl.group_c.is_some() {
+            flight::join_formation(self.world, a, None);
+        }
         Ok(())
     }
 
@@ -307,14 +327,10 @@ impl Host<'_> {
     /// formation group (Mind+0x1D4) is joined (0x55EB30), or the flag clears
     /// when there is none; without it the formation is left.
     fn move_formation(&mut self, arena: &mut Arena, a: ActorId, flag: bool) -> Result<()> {
-        self.set_byte(a, MOVE_FORMATION, u8::from(flag));
-        if flag {
-            if self.word(arena, a, FORMATION_GROUP) == 0 {
-                self.set_byte(a, MOVE_FORMATION, 0);
-            }
-            // 0x55EB30(group): the movement owner's join_formation.
-        }
-        if self.byte(a, MOVE_FORMATION) == 0 {
+        let group = self.word(arena, a, FORMATION_GROUP);
+        let joined = flag && group != 0 && flight::join_formation(self.world, a, Some(group));
+        self.set_byte(a, MOVE_FORMATION, u8::from(joined));
+        if !joined {
             self.leave_formation(a)?;
         }
         Ok(())
@@ -442,37 +458,40 @@ impl Host<'_> {
     fn move_think(&mut self, arena: &mut Arena, a: ActorId) -> Result<()> {
         let state = self.state_at(a, off::MOVE)?;
         aa_mind::think_base(state, arena)?;
-        let formation = self.byte(a, MOVE_FORMATION) != 0 && self.word(arena, a, FORMATION_GROUP) != 0;
-        if !formation {
-            if self.lookup(self.word(arena, a, off::MOVE + 0x14)).is_some() {
-                // 0x518A30(0): following a moving target (attack); not
-                // reached by recon or join.
-                return Err(fail("0x518A30 (move to a moving target) is not ported"));
-            }
-            let (circling, segments) = {
-                let fl = self.flight(a)?;
-                (fl.byte(0x90).unwrap_or(0), fl.word(0x34).unwrap_or(0))
-            };
-            if (circling != 0 || segments == 0) && self.byte(a, off::MOVE + 0x10) != 0 {
-                let speed = self.word(arena, a, off::MOVE + 0x34);
-                let fl = self.flight_mut(a)?;
-                fl.set_word(0x14, speed);
-                fl.set_word(0x84, speed);
-                let goal = Vec3::new(f(self.word(arena, a, off::MOVE + 0x18)), f(self.word(arena, a, off::MOVE + 0x1c)), f(self.word(arena, a, off::MOVE + 0x20)));
-                let dir = (self.byte(a, off::MOVE + 0x30) != 0)
-                    .then(|| Vec3::new(f(self.word(arena, a, off::MOVE + 0x24)), f(self.word(arena, a, off::MOVE + 0x28)), f(self.word(arena, a, off::MOVE + 0x2c))));
-                // 0x560ED0 = 0x55EDC0 + 0x55E1B0 + 0x560DB0 (the movement owner's
-                // replace_path once it exists).
-                self.leave_formation(a)?;
-                self.clear_path(a)?;
-                flight::fly_to(self.world, a, goal, dir);
-                let (x, y) = (self.word(arena, a, off::MOVE + 0x18), self.word(arena, a, off::MOVE + 0x1c));
-                self.set_word(arena, a, off::MOVE + 0x40, x);
-                self.set_word(arena, a, off::MOVE + 0x44, y);
-            }
+        let group = self.word(arena, a, FORMATION_GROUP);
+        // Teardown on another member may already have detached this flight.
+        let formation = self.byte(a, MOVE_FORMATION) != 0 && group != 0 && self.flight(a)?.group_a.is_some();
+        if formation && flight::following_leader(self.world, a) {
+            // MoveTick plans the follower's individual path from the leader.
             return Ok(());
         }
-        Err(fail("0x51A720 formation branch (0x560F10) is not ported"))
+        if self.lookup(self.word(arena, a, off::MOVE + 0x14)).is_some() {
+            self.lead_target(arena, a, false)?;
+            let (x, y) = (self.word(arena, a, off::MOVE + 0x18), self.word(arena, a, off::MOVE + 0x1c));
+            self.set_word(arena, a, off::MOVE + 0x40, x);
+            self.set_word(arena, a, off::MOVE + 0x44, y);
+        }
+        let fl = self.flight(a)?;
+        if fl.circling == 0 && !fl.path.segments.is_empty() {
+            return Ok(());
+        }
+        let goal = Vec3::new(f(self.word(arena, a, off::MOVE + 0x18)), f(self.word(arena, a, off::MOVE + 0x1c)), f(self.word(arena, a, off::MOVE + 0x20)));
+        let dir = (self.byte(a, off::MOVE + 0x30) != 0)
+            .then(|| Vec3::new(f(self.word(arena, a, off::MOVE + 0x24)), f(self.word(arena, a, off::MOVE + 0x28)), f(self.word(arena, a, off::MOVE + 0x2c))));
+        if formation {
+            flight::fly_formation(self.world, a, group, goal, dir);
+        } else if self.byte(a, off::MOVE + 0x10) != 0 {
+            let speed = self.word(arena, a, off::MOVE + 0x34);
+            let fl = self.flight_mut(a)?;
+            fl.set_word(0x14, speed);
+            fl.set_word(0x84, speed);
+            self.leave_formation(a)?;
+            self.clear_path(a)?;
+            flight::fly_to(self.world, a, goal, dir);
+            self.set_word(arena, a, off::MOVE + 0x40, b(goal.x));
+            self.set_word(arena, a, off::MOVE + 0x44, b(goal.y));
+        }
+        Ok(())
     }
 
     /// The current state's Think by its Mind offset.
@@ -486,7 +505,6 @@ impl Host<'_> {
             off::JOIN => aai_join::think(state, arena, self, PC).map(|_| ()),
             off::LANDING => aai_landing::think(state, arena, self, PC).map(|_| ()),
             off::TRANSPORT => aai_transport::think(state, arena, self).map(|_| ()),
-            #[cfg(feature = "air-b2")]
             off::ATTACK => aa_mind::uai_thinks::aai_attack::think(state, arena, self, PC).map(|_| ()),
             _ => Err(fail(format!("aircraft state {offset:#x} Think is not hosted yet"))),
         }
@@ -543,21 +561,14 @@ impl Host<'_> {
     fn handle(&mut self, arena: &mut Arena, a: ActorId, slot: u32, cmd: &HostedCommand) -> Result<bool> {
         match slot {
             HANDLER_KILL => {
-                #[cfg(feature = "air-b2")]
-                {
-                    if cmd.flags & 1 != 0 {
-                        // 0x51B790(2, target, 1): attack an actor.
-                        let target = self.lookup(cmd.target);
-                        return self.attack_actor(arena, a, 2, target, true);
-                    }
-                    if cmd.flags & 4 != 0 {
-                        // 0x517360(2, point, 1): attack a point.
-                        return self.attack_point(arena, a, 2, cmd.point, true);
-                    }
+                if cmd.flags & 1 != 0 {
+                    // 0x51B790(2, target, 1): attack an actor.
+                    let target = self.lookup(cmd.target);
+                    return self.attack_actor(arena, a, 2, target, true);
                 }
-                #[cfg(not(feature = "air-b2"))]
-                if cmd.flags & 5 != 0 {
-                    return Err(fail("0x51B790 / 0x517360 (aircraft attack) are not switched on"));
+                if cmd.flags & 4 != 0 {
+                    // 0x517360(2, point, 1): attack a point.
+                    return self.attack_point(arena, a, 2, cmd.point, true);
                 }
                 Ok(false)
             }
@@ -838,8 +849,8 @@ impl AircraftWorld for Host<'_> {
     fn object_definition_word(&mut self, object: u32, offset: u32) -> Result<u32> {
         self.runway_word(object, offset)
     }
-    fn relation(&mut self, _mind: MindId, _object: Option<u32>, _a: u32, _b: u32) -> Result<i32> {
-        Err(fail("0x4D4FF0 on an aircraft is not ported"))
+    fn relation(&mut self, mind: MindId, object: Option<u32>, _a: u32, _b: u32) -> Result<i32> {
+        Ok(object.map_or(1, |t| self.relation_of(mind.0, t)))
     }
     fn object_position(&mut self, object: u32) -> Result<[u32; 2]> {
         let [x, y, _] = self.position3(object);

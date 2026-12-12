@@ -98,6 +98,7 @@ impl World {
         // (core) step 8 of 0x4F9970: the deferred +208 (the minds' "schedule
         // in" re-thinks), after the passes that stand for phases 4 and 5.
         crate::scheduler::think(self);
+        crate::morale::refresh_efficiency_targets(self);
         // (supplyfog owner) what the queue-4 Minds created has its zones from its
         // creation (0x4D7230), so the first Detection Tick finds them.
         crate::fog::observe_now(self);

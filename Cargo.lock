@@ -126,6 +126,7 @@ dependencies = [
  "aa-formats",
  "aa-mapworld",
  "aa-metagame",
+ "aa-play",
  "flate2",
 ]
 

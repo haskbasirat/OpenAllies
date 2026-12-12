@@ -28,13 +28,18 @@ fn data() -> Arc<GameData> {
 }
 
 fn berlin_world() -> aa_play::World {
+    berlin_world_for("ger")
+}
+
+fn berlin_world_for(nation: &str) -> aa_play::World {
     let data = data();
+    let opponent = if nation == "rus" { "ger" } else { "rus" };
     let map = Arc::new(GameMap::load_with(&root(), "(2v2)Berlin", &data).expect("Berlin"));
     let setup = aa_play::SkirmishSetup {
         map_id: "(2v2)Berlin".into(),
         players: vec![
-            aa_play::PlayerSetup { name: "Player".into(), nation: "rus".into(), team: 0, color: [0, 76, 255], controller: aa_play::Controller::Human, start: 0 },
-            aa_play::PlayerSetup { name: "Computer".into(), nation: "ger".into(), team: 1, color: [217, 0, 25], controller: aa_play::Controller::Computer(1), start: 2 },
+            aa_play::PlayerSetup { name: "Player".into(), nation: opponent.into(), team: 0, color: [0, 76, 255], controller: aa_play::Controller::Human, start: 0 },
+            aa_play::PlayerSetup { name: "Computer".into(), nation: nation.into(), team: 1, color: [217, 0, 25], controller: aa_play::Controller::Computer(1), start: 2 },
         ],
         starting_resources: None,
         seed: 1,
@@ -42,25 +47,25 @@ fn berlin_world() -> aa_play::World {
     aa_play::World::new_skirmish(data, map, &setup).expect("new_skirmish")
 }
 
-/// A ger_airfield next to the ger corps, its inventory ready, and the
+/// An airfield next to the second player's corps, its inventory ready, and the
 /// kingdom's money at 1000.
 fn airfield(w: &mut aa_play::World) -> (u32, aa_play::ActorId, Vec2, usize) {
-    let airfield = w.data.find("ger_airfield").expect("ger_airfield");
-    let ger = (0..w.kingdoms.len() as u32).find(|&k| w.kingdoms[k as usize].nation == "ger").expect("ger kingdom");
-    let corps = (0..w.actors.len() as u32).find(|&a| w.actors[a as usize].kingdom == Some(ger) && w.data.def(w.actors[a as usize].def).id.ends_with("_corps")).expect("ger corps");
+    let side = 1;
+    let airfield = w.data.find(&format!("{}_airfield", w.kingdoms[side as usize].nation)).expect("airfield");
+    let corps = (0..w.actors.len() as u32).find(|&a| w.actors[a as usize].kingdom == Some(side) && w.data.def(w.actors[a as usize].def).id.ends_with("_corps")).expect("corps");
     let base = w.actors[corps as usize].pos.truncate();
     let at = (0..40)
         .flat_map(|r| (0..8).map(move |k| base + Vec2::from_angle(k as f32 * std::f32::consts::FRAC_PI_4) * (40.0 + 2.0 * r as f32)))
         .find(|&p| aa_play::deploy::spot_clear(w, airfield, p, None).is_ok())
         .expect("a clear spot");
-    let a = aa_play::production::spawn_single(w, airfield, Some(ger), at, 0.0);
+    let a = aa_play::production::spawn_single(w, airfield, Some(side), at, 0.0);
     for _ in 0..20 {
         w.step(vec![]);
     }
     let money = w.data.resources.iter().position(|r| r.id.eq_ignore_ascii_case("money")).expect("money");
     let n = w.data.resources.len();
-    w.books.kingdom_mut(ger, n).stockpiled[money] = 1000.0;
-    (ger, a, at, money)
+    w.books.kingdom_mut(side, n).stockpiled[money] = 1000.0;
+    (side, a, at, money)
 }
 
 /// The HUD's air_recon on the airfield: 0x56DA00 pays the AirReconCost
@@ -274,7 +279,7 @@ fn queued_aircraft_with_a_path_stands() {
 }
 
 /// 0x56E730's refusals, each by its reason: air_recon carries a location
-/// only; air_attack is not switched on yet; 0x4D9B60's mask refuses another
+/// only; air_attack needs a live target; 0x4D9B60's mask refuses another
 /// kingdom's order and an airfield with no recon aircraft ready.
 #[test]
 #[ignore]
@@ -292,9 +297,9 @@ fn air_orders_refused() {
     w.step(vec![Command::AirRecon { kingdom: ger, building: a, target: AbilityTarget::Actor(corps) }]);
     let r = refusal(&w).expect("air_recon on an actor");
     assert!(r.contains("needs a location"), "{r}");
-    w.step(vec![Command::AirAttack { kingdom: ger, building: a, target: AbilityTarget::Point(Vec2::new(10.0, 10.0)) }]);
+    w.step(vec![Command::AirAttack { kingdom: ger, building: a, target: AbilityTarget::Actor(u32::MAX) }]);
     let r = refusal(&w).expect("air_attack");
-    assert!(r.contains("not ported"), "past the mask, the attack itself: {r}");
+    assert!(r.contains("no target"), "missing target: {r}");
     // Not the owner.
     let rus = (0..w.kingdoms.len() as u32).find(|&k| w.kingdoms[k as usize].nation == "rus").unwrap();
     w.step(vec![Command::AirRecon { kingdom: rus, building: a, target: AbilityTarget::Point(Vec2::new(10.0, 10.0)) }]);
@@ -319,6 +324,50 @@ fn air_orders_refused() {
     assert!(r.contains("does not take air_recon"), "{r}");
     let aircraft = (first..w.actors.len()).filter(|&x| w.data.def(w.actors[x].def).aircraft.is_some()).count();
     assert_eq!(aircraft, 0, "no aircraft created");
+}
+
+#[test]
+#[ignore = "requires AA_GAME_ROOT"]
+fn air_attack_actor_and_point_apply_effects_and_return() {
+    use aa_play::world::Event;
+    let cases = ["ger", "usa", "gbr", "rus", "jpn"].into_iter().flat_map(|n| [(n, false), (n, true)]);
+    for (nation, actor_target) in cases {
+        let mut w = berlin_world_for(nation);
+        let (kingdom, base, _, money) = airfield(&mut w);
+        let other = w.actors.iter().position(|x| x.kingdom.is_some_and(|k| k != kingdom) && w.data.def(x.def).id.ends_with("_corps")).unwrap();
+        let at = w.actors[other].pos.truncate();
+        let target = if actor_target { AbilityTarget::Actor(other as u32) } else { AbilityTarget::Point(at) };
+        let before = w.books.kingdom(kingdom).unwrap().stockpiled[money];
+        let expected_cost = w.data.def(w.actors[base as usize].def).air_attack_cost.as_ref().unwrap()[money];
+        let hp = w.actors[other].health;
+        let first = w.actors.len();
+        w.events.clear();
+        w.apply(Command::AirAttack { kingdom, building: base, target });
+        assert!(!w.events.iter().any(|x| matches!(x, Event::Refused { .. })), "{:?}", w.events);
+        assert_eq!(before - w.books.kingdom(kingdom).unwrap().stockpiled[money], expected_cost);
+        let group = (first..w.actors.len()).filter(|&x| air::flight::flies(&w, x as u32)).collect::<Vec<_>>();
+        assert!(!group.is_empty());
+        let mut fired = false;
+        let mut damaged = false;
+        for _ in 0..4000 {
+            w.step(vec![]);
+            fired |= w.events.iter().any(|e| match e {
+                Event::Fired { shooter, target, .. } => actor_target && group.contains(&(*shooter as usize)) && *target as usize == other,
+                Event::FiredAt { shooter, at: point, .. } => !actor_target && group.contains(&(*shooter as usize)) && point.distance(at) < 1.0,
+                _ => false,
+            });
+            damaged |= w.actors[other].health < hp;
+            if group.iter().all(|&a| w.actors[a].removed) || !w.books.minds.notes.is_empty() {
+                break;
+            }
+        }
+        let states = group.iter().map(|&a| (a, air::current_state(&w, a as u32), w.actors[a].pos, w.actors[a].removed)).collect::<Vec<_>>();
+        eprintln!("{nation} actor={actor_target} fired={fired} damaged={damaged} states={states:?} at={at:?} time={}", w.time);
+        assert!(w.books.minds.notes.is_empty(), "{:?}", w.books.minds.notes);
+        assert!(fired && damaged);
+        assert!(group.iter().all(|&a| w.actors[a].removed));
+        assert!(w.books.actor(base).unwrap().denizen.as_ref().unwrap().slots.iter().all(|s| s.occupant.is_none()));
+    }
 }
 
 /// 0x517C60 writes Mind+0x1D0 for a created aircraft: set when any ability

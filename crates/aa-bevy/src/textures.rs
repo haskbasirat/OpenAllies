@@ -19,7 +19,7 @@ use std::sync::{Mutex, RwLock};
 /// their texture variants.
 static SUBFOLDER: RwLock<String> = RwLock::new(String::new());
 
-/// Set at battle load, before any of the battle's textures are decoded.
+/// Only publish a battle's biome once it becomes the active scene.
 pub fn set_biome_subfolder(subfolder: Option<&str>) {
     if let Ok(mut current) = SUBFOLDER.write() {
         *current = subfolder.unwrap_or_default().to_owned();
@@ -27,8 +27,7 @@ pub fn set_biome_subfolder(subfolder: Option<&str>) {
 }
 
 /// The biome variant of `url`, when the current subfolder has one.
-fn biome_variant(store: &AssetStore, url: &str) -> Option<PathBuf> {
-    let subfolder = SUBFOLDER.read().ok()?;
+fn biome_variant(store: &AssetStore, url: &str, subfolder: &str) -> Option<PathBuf> {
     if subfolder.is_empty() {
         return None;
     }
@@ -62,11 +61,18 @@ pub struct Loaded {
 }
 
 pub fn decode(store: &AssetStore, requests: Requests) -> (Vec<((String, Kind), Image)>, Vec<String>) {
+    let active = SUBFOLDER.read().map(|s| s.clone()).unwrap_or_default();
+    decode_for_biome(store, requests, &active)
+}
+
+/// A background restore may still fail or be cancelled. Its texture lookup
+/// must not change the biome of the battle that the player can return to.
+pub fn decode_for_biome(store: &AssetStore, requests: Requests, subfolder: &str) -> (Vec<((String, Kind), Image)>, Vec<String>) {
     let results: Vec<_> = requests
         .0
         .into_par_iter()
         .map(|(url, kind)| {
-            let image = load(store, &url, kind).with_context(|| format!("texture {url}"));
+            let image = load_for_biome(store, &url, kind, subfolder).with_context(|| format!("texture {url}"));
             ((url, kind), image)
         })
         .collect();
@@ -123,7 +129,12 @@ pub fn stream(mut assets: ResMut<Assets<Image>>) {
 }
 
 pub fn load(store: &AssetStore, url: &str, kind: Kind) -> Result<Image> {
-    let path = match biome_variant(store, url) {
+    let active = SUBFOLDER.read().map(|s| s.clone()).unwrap_or_default();
+    load_for_biome(store, url, kind, &active)
+}
+
+fn load_for_biome(store: &AssetStore, url: &str, kind: Kind, subfolder: &str) -> Result<Image> {
+    let path = match biome_variant(store, url, subfolder) {
         Some(path) => path,
         None => store.resolve_url(url)?,
     };

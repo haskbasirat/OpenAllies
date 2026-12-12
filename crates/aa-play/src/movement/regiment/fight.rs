@@ -173,17 +173,22 @@ impl Regiment<'_> {
             }
         }
         // 0x51FD8F..0x51FE46: non-wall point distance (unstored PC53) and target->vt+0x130(zone 4, 0).
-        let p = match t {
-            TargetRef::Org(g) => self.world.orgs[g as usize].anchor,
-            TargetRef::Actor(a) => self.world.actors[a as usize].pos.truncate(),
-        };
+        let p = self.walk_position(t);
         let (dx, dy) = (f64::from(org.anchor.x) - f64::from(p.x), f64::from(org.anchor.y) - f64::from(p.y));
         let distance = (dx * dx + dy * dy).sqrt();
         let limit = f64::from(self.rules.target_in_range_zoc) * f64::from(zone);
         distance <= limit && combat::thing_in_zoc(self.world, self.o, t, false)
     }
-    /// The thing a Move's target id stands for: a Kill or a Chasing that names an
-    /// organization walks at one of its members ([`Self::walk_to`]).
+    /// A representative provides a live actor ID for the embedded Move.
+    /// The point it pursues belongs to the actual target of Kill or Chasing.
+    pub(super) fn walk_position(&self, t: TargetRef) -> Vec2 {
+        match t {
+            TargetRef::Org(g) => self.world.orgs[g as usize].anchor,
+            TargetRef::Actor(a) => pos2(self.world, a),
+        }
+    }
+
+    /// The thing a Move's target id stands for.
     pub(super) fn walked_thing(&self, member: ActorId) -> TargetRef {
         let org = self.world.actor(member).and_then(|x| x.org);
         for word in [KILL_TARGET, CHASING_TARGET] {
@@ -200,7 +205,7 @@ impl Regiment<'_> {
     /// is the live member that stands for it, renewed before each Think.
     fn walk_to(&mut self, t: TargetRef, a: &mut Arena) -> aa_mind::Result<()> {
         let Some(rep) = combat::representative(self.world, t) else { return Ok(()) };
-        let to = pos2(self.world, rep);
+        let to = self.walk_position(t);
         let unit = Unit::Org(self.o);
         let offset = crate::orders::group::member_offset(self.world, unit, to);
         start(self.ms, self.world, Owner::Org(self.o), to, offset, Some(rep), false, None, None);
@@ -1188,6 +1193,17 @@ pub(in crate::movement) fn kill_command(ms: &mut MovementState, world: &mut Worl
     let t = combat::target_ref(world, target);
     let result = with_regiment(ms, world, rules, o, |host, a| -> aa_mind::Result<bool> {
         let g = gtid(t);
+        let moved = crate::orders::take_move_onto(host.world, host.o);
+        // The Kill order can sit under Engage (0x522700). Repeating the
+        // current objective while attacking it must not tear down and re-enter
+        // every member's Engage state. In the Kursk trace a move on the
+        // existing target preserves the members' ongoing actions.
+        if host.is_top(a, ENGAGE)
+            && current_target(host, a) == Some(t)
+            && host.world.combat.org(host.o).and_then(|s| s.engage.last()).is_some_and(|e| e.target == t)
+        {
+            return Ok(true);
+        }
         if host.is_top(a, KILL) && host.word(KILL_TARGET) == g {
             if !host.world.is_scheduled(Sched::OrgMind(host.o)) {
                 think_in(host.world, host.o, f32::from_bits(POINT_SIX_BITS));
@@ -1199,7 +1215,6 @@ pub(in crate::movement) fn kill_command(ms: &mut MovementState, world: &mut Worl
         }
         host.set_word(KILL_TARGET, g);
         let kill = host.state(KILL)?;
-        let moved = crate::orders::take_move_onto(host.world, host.o);
         if let Some(s) = host.combat_org() {
             s.kill_is_move = moved;
         }
@@ -1979,8 +1994,10 @@ impl EngageWorld for Regiment<'_> {
     fn target_check130(&mut self, target: u32, _: u32) -> aa_mind::Result<bool> {
         Ok(combat::thing_in_zoc(self.world, self.o, thing(target), true))
     }
-    fn target_word90(&mut self, _: u32) -> aa_mind::Result<bool> {
-        Ok(false)
+    /// Actor +0x90 is the WallComponent, as in `thing_in_range`.
+    fn target_word90(&mut self, target: u32) -> aa_mind::Result<bool> {
+        let TargetRef::Actor(a) = thing(target) else { return Ok(false) };
+        Ok(self.world.actor(a).is_some_and(|x| self.world.data.def(x.def).has_component("WallComponent")))
     }
     fn related(&mut self, a: u32, b: u32) -> aa_mind::Result<bool> {
         Ok(combat::thing_attacks(self.world, &self.world.combat, thing(a), thing(b)))

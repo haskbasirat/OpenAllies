@@ -481,6 +481,8 @@ pub struct Cursors {
     entity: Option<Entity>,
     materials: HashMap<String, Handle<ColorMaterial>>,
     started: Option<std::time::Instant>,
+    requested: std::collections::HashSet<String>,
+    last_ready: Option<(String, super::tex::Entry, Vec2)>,
 }
 
 impl Cursors {
@@ -517,6 +519,7 @@ fn cursor_ids(front: &super::front::Front, sel: Option<&Selecting>, edge: Option
                 return "multiple_select".into();
             }
             match &s.armed {
+                Some(crate::ui::hud::TargetOrder::TeamFlare(_)) => return "move".into(),
                 Some(crate::ui::hud::TargetOrder::Attack) => return "attack".into(),
                 Some(crate::ui::hud::TargetOrder::Deploy(_)) => return "unpack".into(),
                 // the commands' cursor_ids (Data/Game/actor_commands*.tgi)
@@ -570,7 +573,6 @@ pub fn cursor(
     front: Res<super::front::Front>,
     sel: Option<Res<Selecting>>,
     mut windows: Query<(&Window, &mut CursorOptions), With<PrimaryWindow>>,
-    mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<ColorMaterial>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut sprite: Query<(&mut Transform, &mut MeshMaterial2d<ColorMaterial>, &mut Visibility), With<CursorSprite>>,
@@ -611,13 +613,24 @@ pub fn cursor(
         }
     });
     let ids = cursor_ids(&front, sel.as_deref(), edge.flatten());
+    let warm = cursors.requested.insert(ids.clone());
     let Some(def) = cursors.defs.get(&ids).or(cursors.defs.get("primary")) else { return };
     let frame = ((started.elapsed().as_millis() as u64 % def.loop_ms.max(1)) * def.frames.len() as u64 / def.loop_ms.max(1)) as usize;
     let path = def.frames[frame.min(def.frames.len() - 1)].clone();
     let hot = def.hotspot;
     let key = Key { path: path.clone(), skin: None, variant: Variant::default() };
-    renderer.tex.prepare([key.clone()], &mut images);
-    let Some(entry) = renderer.tex.get(&key).cloned() else { return };
+    let ready = renderer.tex.request(key, false).cloned();
+    if warm {
+        // Queue the animation as a unit. Keep moving the last ready cursor
+        // while its replacement arrives, and retain the OS cursor at startup.
+        for path in &def.frames {
+            renderer.tex.request(Key { path: path.clone(), skin: None, variant: Variant::default() }, false);
+        }
+    }
+    if let Some(entry) = ready {
+        cursors.last_ready = Some((path, entry, hot));
+    }
+    let Some((path, entry, hot)) = cursors.last_ready.clone() else { return };
     opts.visible = false;
     let mat = cursors
         .materials

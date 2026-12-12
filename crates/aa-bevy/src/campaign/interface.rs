@@ -567,7 +567,7 @@ impl MetaGameUi {
         // the battle block of the interface update (93694D..936A07): a
         // started, unresolved battle opens the Start Battle dialog unless the
         // driver answers it (MetaGameUIComputerQuickBattle, not involved)
-        let waiting = game.campaign.battle_waiting().unwrap_or(false);
+        let waiting = game.campaign.battle_needs_answer().unwrap_or(false);
         let auto = game.campaign.options.computer_quick_battle && !game.campaign.local_involved().unwrap_or(true);
         if waiting && !auto && self.dialog.is_none() {
             self.open(ui, game, Dialog::StartBattle);
@@ -1080,7 +1080,7 @@ impl MetaGameUi {
         self.set_text(ui, "MetaGamePurchasingDialog/MetaGamePurchasingToolTipPanel/Label", &text);
     }
 
-    fn close(&mut self, ui: &mut Ui) {
+    pub(super) fn close(&mut self, ui: &mut Ui) {
         self.tips.clear();
         if let Some(d) = self.dialog.take() {
             let name = match d {
@@ -1247,13 +1247,16 @@ impl MetaGameUi {
             }
             // 932A60: the Start Battle dialog
             "startbattle" => {
-                if game.campaign.battle_waiting().unwrap_or(false) {
+                if game.campaign.battle_needs_answer().unwrap_or(false) {
                     self.open(ui, game, Dialog::StartBattle);
                 }
                 Some(Out::None)
             }
             // 94D4F0 / 94D440: the local player's quickbattle / cancelbattle orders
             "quickbattle" => {
+                if !game.campaign.battle_needs_answer().unwrap_or(false) {
+                    return Some(Out::None);
+                }
                 self.close(ui);
                 if let Some(cmd) = Campaign::command("quickbattle") {
                     self.send_now(ui, game, cmd);
@@ -1261,17 +1264,20 @@ impl MetaGameUi {
                 Some(Out::None)
             }
             "cancel" => {
+                if !game.campaign.local_turn() || !game.campaign.battle_needs_answer().unwrap_or(false) {
+                    return Some(Out::None);
+                }
                 self.close(ui);
                 if let Some(cmd) = Campaign::command("cancelbattle") {
                     self.send_now(ui, game, cmd);
                 }
                 Some(Out::None)
             }
-            // 9336E0: the playbattle order, then the RTS launch 932210 (campaign/battle.rs)
+            // Stay on the dialog until campaign/battle.rs has prepared the
+            // map. A failed launch must still allow Quick Battle or a retry.
             "launchrtsgame" => {
-                self.close(ui);
-                if let Some(cmd) = Campaign::command("playbattle") {
-                    self.send_now(ui, game, cmd);
+                if !game.campaign.battle_needs_answer().unwrap_or(false) {
+                    return Some(Out::None);
                 }
                 Some(Out::LaunchBattle)
             }

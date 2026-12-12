@@ -3,13 +3,13 @@
 //! `0x57E8C0`, the animation's end, the reload, and `0x57DC90` telling the Mind.
 //!
 //! An element in the Kill state of its hosted Mind (`crate::movement`'s element fight)
-//! fights through this; a lone actor, a Defender and the tasks keep `combat::fire` and
-//! the Defender's Tick, whose ability use is immediate.
+//! and repair tasks use this scheduler. Lone-actor attacks, bombard and
+//! Defender actions retain their separate paths.
 //!
 //! The timed events (`0x50ACC0`, `0x50AD20`, `0x50AC00`) run on `world.sched`
 //! Queue 0 (`EVERY_TICK`, `0x57F8A0`) and Queue 3 (`DEFERRED`, `0x57F040`).
 //! **Renditions:** the actor is taken to have no animator (the view reads the
-//! events, not the cues), and the set of a model variant is the first one.
+//! events, not the cues). Ability timing uses the actor's current Character set.
 use super::{CombatState, alive};
 use crate::scheduler::{DEFERRED, EVERY_TICK, Owner};
 use crate::world::{ActorId, World};
@@ -78,6 +78,22 @@ struct Host<'a> {
     id: ActorId,
     current: bool,
     flushed_stance: bool,
+    variant: u32,
+}
+
+/// 0x4D0720 / 0x45E690. Resolve the stance while its organization and health
+/// modifiers are available, before an ability can flush a deferred change.
+fn actor_variant(world: &mut World, st: &mut CombatState, id: ActorId) -> u32 {
+    let def = world.actors[id as usize].def;
+    if world.data.def(def).character.as_ref().is_none_or(|c| c.aspect_ids.is_empty()) {
+        return u32::MAX;
+    }
+    std::mem::swap(&mut world.combat, st);
+    let variant = crate::movement::stance(world, id)
+        .and_then(|stance| stance.aspect.as_ref())
+        .and_then(|aspect| world.data.def(def).character.as_ref()?.aspect_ids.iter().position(|id| id == aspect));
+    std::mem::swap(&mut world.combat, st);
+    variant.map_or(u32::MAX, |i| i as u32)
 }
 
 impl Host<'_> {
@@ -108,6 +124,9 @@ impl port::World for Host<'_> {
     /// `0x4C8F20`; a target that has gone answers not eligible.
     fn can_use(&mut self, ability: u32, context: &mut Context, check_range: bool) -> aa_combat::Result<u32> {
         let Some(target) = context.target else { return Ok(1) };
+        if super::tasks::heals(self.weapon(ability)?) {
+            return Ok(u32::from(!super::tasks::repair_allowed(self.world, self.st, self.id, ability as usize, target, check_range)));
+        }
         Ok(super::admission_with(self.world, self.st, self.id, ability as usize, target, check_range))
     }
     /// `0x4DB0E0` -> `0x4CFC10(Performer)` -> `0x4DB080` (Character leaves) and `0x57DC60`:
@@ -159,26 +178,34 @@ impl port::World for Host<'_> {
         Ok(())
     }
     fn model_variant(&self, _: u32) -> aa_combat::Result<u32> {
-        Ok(0)
+        Ok(self.variant)
     }
-    /// `0x4C8170` -> `0x4BE5C0`: one draw whenever the set has an animation.
-    fn select_animation(&mut self, ability: u32, _: u32) -> aa_combat::Result<Option<u32>> {
-        let count = self.weapon(ability)?.attack_clips.len() as u32;
+    /// The animation lookup gets the world RNG before checking the clip
+    /// list. Only a nonempty list advances it. The saved-battle trace
+    /// shows consecutive getters with the same seed for the empty case.
+    fn select_animation(&mut self, ability: u32, variant: u32) -> aa_combat::Result<Option<u32>> {
+        let w = self.weapon(ability)?;
+        let count = w.aspect_clips.get(variant as usize).unwrap_or(&w.attack_clips).len() as u32;
+        self.world.trace.log(crate::trace::SKind::RngGetter(crate::trace::sites::ABILITY_ANIMATION), self.world.native_rng.state);
         if count == 0 {
             return Ok(None);
         }
-        let word = self.world.random_u32_at(crate::trace::sites::ABILITY_ANIMATION);
+        let word = self.world.native_rng.next_u32();
         Ok(Some(clip_handle(ability, word % count)))
     }
-    fn keep_previous_animation(&self, _: u32) -> aa_combat::Result<bool> {
-        Ok(false)
+    fn keep_previous_animation(&self, ability: u32) -> aa_combat::Result<bool> {
+        let flags = self.weapon(ability)?.flags;
+        Ok(aa_animation::runtime::AbilityAnimations::<u32> { flags, ..Default::default() }.keep_previous())
     }
-    fn animation_belongs_to(&self, _: u32, _: u32, _: u32) -> aa_combat::Result<bool> {
-        Ok(false)
+    fn animation_belongs_to(&self, ability: u32, variant: u32, animation: u32) -> aa_combat::Result<bool> {
+        let w = self.weapon(ability)?;
+        let clips = w.aspect_clips.get(variant as usize).unwrap_or(&w.attack_clips);
+        Ok(animation >> 16 == ability && ((animation & 0xffff) as usize) < clips.len())
     }
     fn animation(&self, animation: u32) -> aa_combat::Result<Animation> {
         let w = self.weapon(animation >> 16)?;
-        let Some(c) = w.attack_clips.get((animation & 0xffff) as usize) else { return invalid("animation outside its set") };
+        let clips = w.aspect_clips.get(self.variant as usize).unwrap_or(&w.attack_clips);
+        let Some(c) = clips.get((animation & 0xffff) as usize) else { return invalid("animation outside its set") };
         Ok(Animation { length: F32(c[0].to_bits()), use_fraction: F32(c[1].to_bits()), cues: Vec::new() })
     }
     fn has_animator(&self, _: u32) -> aa_combat::Result<bool> {
@@ -254,7 +281,8 @@ pub(crate) fn start(world: &mut World, st: &mut CombatState, id: ActorId, weapon
     let i = id as usize;
     let mut run = std::mem::take(&mut st.actors[i].performer);
     let mut state = run.state.take().unwrap_or_else(|| fresh(world, id));
-    let mut host = Host { world, st, id, current: run.current, flushed_stance: false };
+    let variant = actor_variant(world, st, id);
+    let mut host = Host { world, st, id, current: run.current, flushed_stance: false, variant };
     let result = port::start(&mut state, Start { ability: weapon as u32, event_kind: 1, target: Some(target), point: None }, &mut host, PC);
     run.current = host.current;
     run.state = Some(state);
@@ -357,7 +385,8 @@ pub(crate) fn deliver_deferred(world: &mut World, id: ActorId, event: i32) {
     let mut run = std::mem::take(&mut st.actors[i].performer);
     let mut state = run.state.take().unwrap_or_else(|| fresh(world, id));
     let prev_stage = state.stage;
-    let mut host = Host { world, st: &mut st, id, current: run.current, flushed_stance: false };
+    let variant = if event == 0 { actor_variant(world, &mut st, id) } else { u32::MAX };
+    let mut host = Host { world, st: &mut st, id, current: run.current, flushed_stance: false, variant };
     let r = port::timed_event(&mut state, event, &mut host, PC);
     run.current = host.current;
     let flushed_stance = host.flushed_stance;

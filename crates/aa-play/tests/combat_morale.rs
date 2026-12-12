@@ -609,6 +609,23 @@ fn explicit_attack_targets_the_order() {
     let _ = near;
 }
 
+/// The representative of the target regiment can stand away from its
+/// anchor. A pursuit must aim at the regiment even when issued on a member.
+#[test]
+fn pursuing_a_regiment_uses_its_anchor() {
+    let mut w = world_with(data());
+    let a = spawn_org(&mut w, 4, 0, o(0.0, 0.0), 0.0);
+    let b = spawn_org(&mut w, 4, 1, o(0.0, 60.0), 0.0);
+    step(&mut w);
+    let target = w.orgs[b as usize].members[0];
+    let anchor = w.orgs[b as usize].anchor;
+    w.actors[target as usize].pos.x = anchor.x + 3.0;
+    w.apply(Command::Attack { kingdom: 0, units: vec![Unit::Org(a)], target });
+    let leader = w.orgs[a as usize].members[0];
+    assert!(run_until(&mut w, 2.0, |w, _| w.actors[leader as usize].motion.goal.is_some()).is_some());
+    assert_eq!(w.actors[leader as usize].motion.goal, Some(anchor));
+}
+
 /// `0x51D1C0` stop: the sleep state replaces the engage state (`0x52A420`), whose
 /// exit `0x520FE0` empties the list (`0x51F040`). A thing that stands in the ZOC and
 /// does not shoot is not entered again, so the regiment stops for good.
@@ -647,6 +664,105 @@ fn a_new_attack_empties_the_engage_list() {
     assert_eq!(c.explicit, Some(combat::TargetRef::Org(far)));
     assert!(matches!(aa_play::morale::regiment_state(&w, a), aa_play::morale::RegimentState::Kill));
     let _ = near;
+}
+
+/// The attack clip has one duration but each aspect supplies its own key
+/// ratio. An absent variant falls back to the base clip without another draw.
+#[test]
+fn active_stance_controls_the_ability_use_frame() {
+    use aa_play::data::{AnimSet, CharacterDef, StanceDef};
+    let run = |aspect: &str| {
+        let mut d = data();
+        let unit = &mut d.defs[0];
+        unit.weapons[0].attack_clips = vec![[1.0, 0.5]];
+        unit.weapons[0].aspect_clips = vec![vec![[1.0, 0.5]], vec![[1.0, 0.6]]];
+        let idle = AnimSet { first_idle: 10.0, ..Default::default() };
+        unit.character = Some(CharacterDef {
+            idle_loops: [1, 2],
+            aspect_ids: vec!["normal".into(), "kneel".into()],
+            base: idle.clone(),
+            aspects: [("kneel".into(), idle)].into_iter().collect(),
+        });
+        unit.stances = vec![StanceDef { health: 1.0, aspect: Some(aspect.into()), ..Default::default() }];
+        let mut w = world_with(d);
+        spawn_org(&mut w, 4, 0, o(0.0, 0.0), 0.0);
+        spawn_org(&mut w, 4, 1, o(9.0, 0.0), 0.0);
+        let mut first = None;
+        run_until(&mut w, 5.0, |w, events| {
+            let Some(state) = w.combat.actors.iter().find_map(|a| a.performer.state.as_ref()) else { return false };
+            assert!(state.active_ability.is_some());
+            first.get_or_insert((w.clock.tick, w.native_rng.state));
+            events.iter().any(|e| matches!(e, Event::Fired { .. }))
+        }).expect("an ability reached its use frame");
+        let (start, rng) = first.unwrap();
+        (rng, w.clock.tick - start)
+    };
+    let normal = run("normal");
+    let kneel = run("kneel");
+    assert_eq!(normal.0, kneel.0, "the animation draws stay on the same stream");
+    assert_eq!(normal.1, 8);
+    assert_eq!(kneel.1, 10);
+    assert_eq!(run("missing"), normal);
+}
+
+/// Repeating a move onto the target already engaged must preserve each
+/// member's current action, as in the Kursk film at tick 4803.
+#[test]
+fn repeated_order_on_the_current_target_keeps_the_engagement() {
+    let mut w = world_with(data());
+    let a = spawn_org(&mut w, 4, 0, o(0.0, 0.0), 0.0);
+    let b = spawn_org(&mut w, 4, 1, o(9.0, 0.0), 0.0);
+    let target = w.orgs[b as usize].members[0];
+    let attack = Command::Attack { kingdom: 0, units: vec![Unit::Org(a)], target };
+    w.apply(attack.clone());
+    assert!(run_until(&mut w, 5.0, |w, _| {
+        combat::org_state(w, a).is_some_and(|s| s.explicit == Some(combat::TargetRef::Org(b)) && s.engaging())
+    }).is_some());
+    let targets = |w: &World| w.orgs[a as usize].members.iter().map(|&m| w.combat.actors[m as usize].engage_target).collect::<Vec<_>>();
+    let before = targets(&w);
+    assert!(before.iter().any(Option::is_some));
+    w.apply(Command::Order { kingdom: 0, units: vec![Unit::Org(a)], order: aa_play::orders::ActorOrder::MoveOnto });
+    w.apply(attack);
+    assert!(matches!(aa_play::morale::regiment_state(&w, a), aa_play::morale::RegimentState::Engage));
+    assert_eq!(targets(&w), before);
+    assert!(w.orders.move_onto.is_empty(), "the move marker must not leak into the next attack");
+}
+
+/// 0x523EA0 keeps a wall in the engagement list beyond the control zone.
+/// It still has to pass the operating-range check. Compare an otherwise
+/// identical target with no WallComponent.
+#[test]
+fn engagement_refresh_distinguishes_walls_from_ordinary_targets() {
+    let retained = |wall: bool, distance: f32| {
+        let mut d = data();
+        let target_def = &mut d.defs[3];
+        target_def.weapons.clear();
+        target_def.speed_max = 0.0;
+        target_def.destructible = true;
+        if wall {
+            target_def.components |= 1 << 12;
+        }
+        let mut w = world_with(d);
+        let org = spawn_org(&mut w, 4, 0, o(0.0, 0.0), 0.0);
+        let target = w.spawn_actor(3, Some(1), spot(9.0, 0.0), 0.0);
+        let t = combat::TargetRef::Actor(target);
+        let engaged = |w: &World| combat::org_state(w, org).is_some_and(|s| s.current_target() == Some(t));
+        run_until(&mut w, 3.0, |w, _| engaged(w)).expect("target enters control zone");
+        assert!(matches!(aa_play::morale::regiment_state(&w, org), aa_play::morale::RegimentState::Engage));
+        // Isolate the check from the separate exception for reciprocal targeting.
+        for &m in &w.orgs[org as usize].members {
+            w.actors[m as usize].combat.target = None;
+        }
+        w.actors[target as usize].pos = spot(distance, 0.0);
+        aa_play::fog::key_moved(&mut w, aa_play::zones::Key::Actor(target));
+        let engine = aa_play::fog::engine(&w).unwrap();
+        assert!(!engine.holds_zoc_of(&w, aa_play::zones::Key::Actor(target), org, true));
+        aa_play::movement::org_mind_tick(&mut w, org);
+        engaged(&w)
+    };
+    assert!(!retained(false, 26.0));
+    assert!(retained(true, 26.0));
+    assert!(!retained(true, 40.0));
 }
 
 /// `0x521F90` with no Kill state under the Engage state: when the list has emptied, the
@@ -811,6 +927,33 @@ fn death_clip_choice() {
     assert_eq!(w.actors[a as usize].activity, Activity::Dying);
     run_until(&mut w, 0.6, |_, _| false);
     assert_eq!(w.actors[a as usize].activity, Activity::Dead);
+}
+
+/// A one-fragment life reaches zero on the next update, then lands on
+/// the target's near side. Moving the shooter cannot change that side.
+#[test]
+fn projectile_splash_uses_the_original_launch_direction_and_waits_past_zero() {
+    let mut d = data();
+    d.defs[9].weapons[1].projectile_life = DT;
+    d.defs[3].soft_shape = [1, 0.5f32.to_bits(), 0, 0, 0, 0];
+    let mut w = world_with(d);
+    let shooter = w.spawn_actor(9, Some(0), spot(0.0, 0.0), 0.0);
+    let target = w.spawn_actor(3, Some(1), spot(8.0, 0.0), 0.0);
+    let edge = w.spawn_actor(3, Some(1), spot(10.25, 0.0), 0.0);
+    let side = w.spawn_actor(3, Some(1), spot(8.0, 2.0), 0.0);
+    let fired = run_until(&mut w, 1.0, |_, events| {
+        events.iter().any(|e| matches!(e, Event::Fired { shooter: a, target: b, weapon: 1 } if *a == shooter && *b == target))
+    });
+    assert!(fired.is_some());
+    assert_eq!(w.combat.projectiles[0].remaining, DT);
+    w.actors[shooter as usize].pos.x += 16.0;
+    step(&mut w);
+    assert_eq!(w.combat.projectiles[0].remaining, 0.0);
+    assert_eq!(w.combat.projectiles[0].point, o(7.5, 0.0));
+    step(&mut w);
+    assert!(w.actors[target as usize].health < 200.0);
+    assert!(w.actors[side as usize].health < 200.0);
+    assert_eq!(w.actors[edge as usize].health, 200.0);
 }
 
 /// Projectiles land after distance / projectile_speed.

@@ -84,6 +84,7 @@ fn data() -> (GameData, Ids) {
         name: "repair".into(),
         range: 1.0,
         recharge: 1.0,
+        recharge_time: 1.0,
         flags: 1 << 14,
         turret: -1,
         use_weight: 1.0,
@@ -250,6 +251,44 @@ fn an_immobile_bombarder_fires_only_in_range_and_outside_its_minimum() {
     }
     assert!((2..=3).contains(&shots), "{shots} shots in 5 s with a 2 s recharge");
     let _ = (ids.gunner, Vec3::ZERO);
+}
+
+#[test]
+fn repair_uses_its_animation_frame_and_rechecks_the_task() {
+    let (mut w, ids) = world();
+    let engineer = w.data.find("engineer").unwrap();
+    // The shipped engineers use a one-second build clip, a 0.1 key
+    // ratio and a 1.5 s recharge measured from the start of the action.
+    let ability = &mut Arc::make_mut(&mut w.data).defs[engineer as usize].weapons[0];
+    ability.attack_clips = vec![[1.0, 0.1]];
+    ability.animations = vec!["build1".into()];
+    ability.recharge_time = 1.5;
+    ability.recharge = 1.5;
+    let actor = aa_play::production::spawn_single(&mut w, engineer, Some(0), Vec2::new(97.5, 100.0), 0.0);
+    let depot = aa_play::production::spawn_single(&mut w, ids.depot, Some(0), Vec2::new(100.0, 100.0), 0.0);
+    w.actors[depot as usize].health = 150.0;
+    w.trace.record(true);
+    w.step(vec![Command::Repair { kingdom: 0, units: vec![Unit::Actor(actor)], target: depot }]);
+    let starts = |world: &World| world.trace.entries().filter(|(_, k, _)| {
+        matches!(k, aa_play::trace::SKind::RngGetter(aa_play::trace::sites::ABILITY_ANIMATION))
+    }).count();
+    assert_eq!(starts(&w), 1);
+    assert_eq!(w.actors[depot as usize].health, 150.0);
+    w.step(vec![]);
+    assert_eq!(w.actors[depot as usize].health, 150.0);
+    w.step(vec![]);
+    assert_eq!(w.actors[depot as usize].health, 155.0);
+    assert!(w.events.contains(&Event::Healed { shooter: actor, target: depot, amount: 5.0 }));
+    assert!(!w.events.iter().any(|e| matches!(e, Event::Fired { .. } | Event::Hit { .. })));
+    for _ in 0..21 {
+        w.step(vec![]);
+    }
+    assert_eq!(starts(&w), 1);
+    w.step(vec![]);
+    assert_eq!(starts(&w), 2);
+    w.step(vec![Command::Stop { kingdom: 0, units: vec![Unit::Actor(actor)] }]);
+    w.step(vec![]);
+    assert_eq!(w.actors[depot as usize].health, 155.0, "stopped before the use frame");
 }
 
 #[test]

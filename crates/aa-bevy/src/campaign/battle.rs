@@ -230,8 +230,27 @@ pub fn from_orders(setup: &BattleSetup, parts: &aa_play::mapgen::CreatorParts, d
     (battle, pending, meta)
 }
 
+/// Only queue playbattle once RequestGame has a playable battle. Otherwise
+/// the next strategic tick consumes it and waits forever for an RTS result.
+pub fn launch(game: &mut Game, root: &Path, seed: u64) -> Result<(BattleLaunch, PendingBattle, MetaBattle), String> {
+    if !game.campaign.battle_needs_answer().map_err(|e| e.to_string())? {
+        return Err("No battle is awaiting a decision".into());
+    }
+    let cmd = aa_metagame::driver::Campaign::command("playbattle").expect("built-in order");
+    if game.campaign.validate_local(&cmd).map_err(|e| e.to_string())? != 0 {
+        return Err("This battle cannot be played now".into());
+    }
+    let prepared = prepare(game, root, seed)?;
+    let players = &prepared.0.setup.players;
+    if !players.iter().any(|p| p.team == 0) || !players.iter().any(|p| p.team == 1) {
+        return Err("The battle map needs both an attacking and a defending side".into());
+    }
+    game.campaign.send_local(cmd).map_err(|e| e.to_string())?;
+    Ok(prepared)
+}
+
 /// 9336E0's RequestGame for the pending battle.
-pub fn launch(game: &Game, root: &Path, seed: u64) -> Result<(BattleLaunch, PendingBattle, MetaBattle), String> {
+fn prepare(game: &Game, root: &Path, seed: u64) -> Result<(BattleLaunch, PendingBattle, MetaBattle), String> {
     let t = game.campaign.pending_battle().map_err(|e| e.to_string())?.ok_or("no pending battle")?;
     let data = crate::preload::game_data(root).map_err(|e| format!("{e:#}"))?;
     let resources: Vec<String> = data.resources.iter().map(|r| r.id.clone()).collect();

@@ -9,6 +9,7 @@ mod effects;
 mod film_record;
 mod model_fixes;
 mod net;
+mod frame_profile;
 mod look;
 mod input;
 mod preload;
@@ -70,6 +71,7 @@ fn main() -> anyhow::Result<()> {
     .add_plugins(campaign::CampaignPlugin)
     .add_plugins(tracks::TracksPlugin);
     app.add_plugins(screenshot::ScreenshotPlugin);
+    frame_profile::install(&mut app);
     app.run();
     Ok(())
 }

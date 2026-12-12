@@ -216,8 +216,9 @@ impl Ui {
     }
 
     /// CreateWidget `0x671050`: a hidden row loaded from the cloned node.
-    fn log_new_row(&mut self, path: &str) -> Option<Widget> {
-        let st = self.log_state(path)?.clone();
+    fn log_row_template(&mut self, path: &str) -> Option<Widget> {
+        let st = self.log_state(path)?;
+        let fades = st.fades;
         let node = st.node.clone()?;
         let mut row = Widget::new(C::Panel, "MessageWidget", false);
         row.add_child(Widget::new(C::Decal, "MessageWidgetBackground", false));
@@ -236,11 +237,8 @@ impl Ui {
         // LoadData 0x66F8E0: transparency clamped to [0, 1]
         let t = node.child("MessageWidget").and_then(|n| n.float("transparency").ok()).unwrap_or(0.0);
         let t = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t };
-        row.control = Some(Box::new(crate::controls::Control::MessageRow(MessageRow { transparency: t, fades: st.fades, ..Default::default() })));
+        row.control = Some(Box::new(crate::controls::Control::MessageRow(MessageRow { transparency: t, fades, ..Default::default() })));
         row.set_visible(false);
-        let s = self.log_state_mut(path)?;
-        row.tag = s.next_tag;
-        s.next_tag += 1;
         Some(row)
     }
 
@@ -260,7 +258,11 @@ impl Ui {
 
     /// Per-frame update (`0x671230`).
     pub fn message_log_update(&mut self, path: &str) {
-        let Some(st) = self.log_state(path).cloned() else { return };
+        // Borrow the state. Cloning it copies the entire spare widget pool
+        // (up to 50 complete rows in the lobby) even on an idle frame.
+        let Some(st) = self.log_state(path) else { return };
+        let n = self.uvars.get_i32(&st.max_lines_var).max(0) as usize;
+        let (auto_height, height_limit) = (st.auto_height, st.auto_height_limit);
         let sys_gen = self.messages.generation;
         // 1. generation
         if st.generation != sys_gen {
@@ -288,14 +290,15 @@ impl Ui {
             }
         }
         // 3. the row pool follows the max-lines UVar
-        let n = self.uvars.get_i32(&st.max_lines_var).max(0) as usize;
-        loop {
-            let count = self.log_state(path).map(|s| s.lru.len()).unwrap_or(0);
-            if count >= n {
-                break;
-            }
-            let Some(row) = self.log_new_row(path) else { break };
-            if let Some(s) = self.log_state_mut(path) {
+        if self.log_state(path).is_some_and(|s| s.lru.len() < n)
+            && let Some(template) = self.log_row_template(path)
+            && let Some(s) = self.log_state_mut(path)
+        {
+            // All spare rows start from the same unbound widget tree.
+            while s.lru.len() < n {
+                let mut row = template.clone();
+                row.tag = s.next_tag;
+                s.next_tag += 1;
                 s.lru.push(row.tag);
                 s.spare.push(row);
             }
@@ -312,12 +315,12 @@ impl Ui {
         let mut last = self.log_state(path).map(|s| s.last_id).unwrap_or(0);
         while let Some(m) = self.messages.next_after(last).cloned() {
             let show = {
-                let st = self.log_state(path).cloned().unwrap_or_default();
-                let filter = self.messages.types.get(&m.kind).and_then(|t| t.filter.clone());
-                match filter.as_ref().and_then(|f| st.overrides.get(f)) {
+                let Some(st) = self.log_state(path) else { return };
+                let filter = self.messages.types.get(&m.kind).and_then(|t| t.filter.as_deref());
+                match filter.and_then(|f| st.overrides.get(f)) {
                     Some(0) => true,
                     Some(1) => false,
-                    _ => match &filter {
+                    _ => match filter {
                         None => true,
                         Some(f) => st.use_filters && (self.uvars.def(f).is_none() || self.uvars.get_bool(f)),
                     },
@@ -332,8 +335,8 @@ impl Ui {
             }
         }
         // 5. auto height (0x671230): B = the HUD limit as a size
-        if st.auto_height {
-            if let Some(limit) = st.auto_height_limit {
+        if auto_height {
+            if let Some(limit) = height_limit {
                 let g = self.geo();
                 let v1 = self.widget(path).map(|w| w.root.outer.rect.b / g.sy).unwrap_or(0.0);
                 if v1 != limit {
@@ -415,8 +418,14 @@ impl Ui {
                 d.texture = ty.as_ref().and_then(|t| t.icon.clone());
                 d.color[3] = 1.0;
             }
-            if b.root.outer.flags & 0x200 != 0 {
+            // SharedClickableMessageLog offsets its fixed-size decal inside a
+            // full-row button. Reserve the entire icon, including that inset.
+            use crate::layout::unit::{B_SIZE, T_FROM_BOTTOM, T_PERCENT};
+            if b.root.outer.flags & B_SIZE != 0 {
                 icon_h = b.root.outer.raw[3];
+                if b.root.outer.flags & (T_FROM_BOTTOM | T_PERCENT) == 0 {
+                    icon_h += b.root.outer.raw[1].max(0.0);
+                }
             }
         }
         let h = if icon_h > text_h { icon_h } else { text_h };

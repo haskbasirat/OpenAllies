@@ -232,9 +232,8 @@ pub struct AiState {
     pub profiles: BTreeMap<KingdomId, String>,
     /// The SAI's one stream (`[B36528]+2C`).
     pub(crate) rng: Option<SaiRng>,
-    /// `Command::AirAttack` / `AirRecon` reach an aircraft. Until
-    /// `crate::combat::tasks` stops refusing them the air goals take no
-    /// airfield and reserve no money (tests of the goals turn it on).
+    /// Enabled with the SAI data. Air goals may reserve only a ready
+    /// airfield and use the same command path as human players.
     pub air_orders: bool,
     /// The player's structures under construction, watched for
     /// `OnConstructionFinished` (`565B00` -> `7B2350`).
@@ -270,6 +269,7 @@ impl std::fmt::Debug for AiState {
 /// Install the original SAI data (from [`AiData::load`]).
 pub fn attach(world: &mut World, data: Arc<AiData>) {
     world.ai.data = Some(data);
+    world.ai.air_orders = true;
 }
 
 /// The value the SAI RNG is seeded with (0x7A0AA0: 0x85D8A0 of 0x59ABA0,

@@ -555,6 +555,40 @@ fn far_target_leaves_defenders_at_home() {
 }
 
 #[test]
+fn reactive_defense_retries_the_next_target_when_the_first_is_ineligible() {
+    let (mut w, defs) = world();
+    let at = Vec2::new(500.0, 500.0);
+    let defender = org(&mut w, defs.infantry, defs.rifle, 6, 1, at);
+    let first = org(&mut w, defs.infantry, defs.rifle, 1, 0, at + Vec2::X * 8.0);
+    let second = org(&mut w, defs.infantry, defs.rifle, 1, 0, at + Vec2::X * 12.0);
+    let first_actor = w.orgs[first as usize].members[0];
+    let second_actor = w.orgs[second as usize].members[0];
+    // Build the region and influence tables. Give a fresh player just one
+    // defender, so the second candidate needs to reuse the deferred regiment.
+    run(&mut w, 1.0);
+    let choose = |w: &World| {
+        let regions = w.ai.regions.as_ref().unwrap();
+        let region = regions.region_at(at);
+        let view = ai::view::View::build(w, &w.ai.bound, 1);
+        let mut player = ai::Player { kingdom: 1, ..Default::default() };
+        player.memory.assigned.insert(defender, ai::goals::Assignment {
+            key: ai::goals::Key::Defend(region), target: at, target_actor: None, thing: None,
+            region, since: 0.0, combat: true, hold: 0.0,
+        });
+        ai::rai::think(&view, &w.ai.bound, w.ai.data.as_ref().unwrap(), regions, &w.ai.influence, &mut player, &mut ai::SaiRng::from_seed(1), &mut Vec::new());
+        player.queue.iter().find_map(|(_, cmd)| match cmd {
+            Command::Attack { target, .. } => Some(*target),
+            _ => None,
+        })
+    };
+    assert_eq!(choose(&w), Some(first_actor));
+    w.books.actor_mut(first_actor).disabled = true;
+    assert_eq!(choose(&w), Some(second_actor));
+    w.books.actor_mut(second_actor).disabled = true;
+    assert_eq!(choose(&w), None);
+}
+
+#[test]
 fn threatened_base_is_defended() {
     let (mut w, defs) = world();
     building(&mut w, defs.corps, Some(0), Vec2::new(60.0, 60.0));
@@ -880,7 +914,7 @@ fn airfield_air_attacks_a_damaged_target_once_per_attack_delay() {
     // airfield's air_attack order follows (7C79C0), and the goal waits
     // min_time_between_attacks before the next one.
     let (mut w, defs) = world();
-    w.ai.air_orders = true;
+    assert!(w.ai.air_orders);
     let field_def = {
         let data = Arc::get_mut(&mut w.data).expect("unique data");
         let id = data.defs.len() as u32;
@@ -894,6 +928,11 @@ fn airfield_air_attacks_a_damaged_target_once_per_attack_delay() {
     let base = Vec2::new(650.0, 650.0);
     building(&mut w, defs.corps, Some(1), base);
     let field = building(&mut w, field_def, Some(1), base + Vec2::new(0.0, 60.0));
+    w.books.actor_mut(field).denizen = Some(aa_play::books::DenizenBooks {
+        behaviors: aa_play::denizen::AIR_OFFENSIVE,
+        ready: aa_play::denizen::AIR_OFFENSIVE,
+        ..Default::default()
+    });
     let air = |cmds: &[Command]| cmds.iter().filter(|c| matches!(c, Command::AirAttack { building, target: aa_play::world::AbilityTarget::Actor(t), .. } if *building == field && *t == enemy)).count();
     let cmds = run(&mut w, 1.0);
     assert_eq!(air(&cmds), 1, "{:#?}", w.ai.log);
@@ -902,9 +941,9 @@ fn airfield_air_attacks_a_damaged_target_once_per_attack_delay() {
 }
 
 #[test]
-fn air_goals_hold_nothing_back_while_the_air_orders_are_refused() {
-    // Command::AirAttack is refused until the aircraft orders are wired, so
-    // the airfield is not taken, nothing is sent and no money is reserved.
+fn air_goals_hold_nothing_back_while_no_aircraft_are_ready() {
+    // A building with an air order's cost but no ready inventory must
+    // not reserve the player's money or consume the goal cooldown.
     let (mut w, defs) = world();
     let field_def = {
         let data = Arc::get_mut(&mut w.data).expect("unique data");

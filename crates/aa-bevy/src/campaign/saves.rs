@@ -295,19 +295,33 @@ impl Dialog {
         }
         ui.listbox_clear(&self.list_path());
         self.rows = rows.iter().map(|(n, p, _)| (n.clone(), p.clone())).collect();
-        for (n, p) in &self.rows {
-            ui.listbox_add(&self.list_path(), n, &p.to_string_lossy());
+        // UIs can chain commands with ';', a legal character in save names.
+        // Only pass a row number through the command parser.
+        for (i, (name, _)) in self.rows.iter().enumerate() {
+            ui.listbox_add(&self.list_path(), name, &i.to_string());
         }
         // the load mode selects the newest (+0x11C set in mode 3)
         self.selected = None;
         if !self.save && !self.rows.is_empty() {
             ui.listbox_select(&self.list_path(), 0, false);
             self.select(ui, 0);
+        } else {
+            self.update_delete(ui);
         }
+    }
+
+    fn writable_row(&self, index: usize) -> Option<&(String, PathBuf)> {
+        self.rows.get(index).filter(|(_, p)| p.parent() == Some(self.dir.as_path()))
+    }
+
+    fn update_delete(&self, ui: &mut Ui) {
+        let enabled = self.selected.and_then(|i| self.writable_row(i)).is_some();
+        ui.with_widget(&format!("{}/DeleteButton", root(self.save)), |w| w.set_enabled(enabled));
     }
 
     fn select(&mut self, ui: &mut Ui, i: usize) {
         self.selected = Some(i);
+        self.update_delete(ui);
         if let Some((n, _)) = self.rows.get(i) {
             let edit = format!("Root/{}/DescriptionEditBox", root(self.save));
             ui.editbox_set_text(&edit, n);
@@ -326,33 +340,26 @@ impl Dialog {
 
     /// A command of the dialog; `None` when it is not one.
     pub fn command(&mut self, ui: &mut Ui, cmd: &str) -> Option<Outcome> {
-        let arg = cmd.split_once(' ').map(|(_, a)| a.trim().trim_matches('"').to_string());
-        let row_of = |rows: &[(String, PathBuf)], p: &str| rows.iter().position(|r| r.1.to_string_lossy() == p);
-        if cmd.starts_with("SelectFromDouble") {
-            if let Some(i) = arg.and_then(|p| row_of(&self.rows, &p)) {
+        let (verb, arg) = cmd.split_once(' ').unwrap_or((cmd, ""));
+        let index = arg.trim().trim_matches('"').parse::<usize>().ok().filter(|i| *i < self.rows.len());
+        if matches!(verb, "SelectFromDouble" | "Select") {
+            if let Some(i) = index {
                 self.select(ui, i);
-            }
-            return Some(self.commit(ui));
-        }
-        if cmd.starts_with("Select ") {
-            if let Some(i) = arg.and_then(|p| row_of(&self.rows, &p)) {
-                self.select(ui, i);
+                if verb == "SelectFromDouble" {
+                    return Some(self.commit(ui));
+                }
             }
             return Some(Outcome::Open);
         }
-        if cmd.starts_with("CampaignFileDelete") {
-            if let Some(p) = arg {
-                let path = PathBuf::from(p);
-                if path.parent() == Some(self.dir.as_path()) {
-                    if let Err(e) = std::fs::remove_file(&path) {
-                        bevy::log::warn!("saved campaign delete {}: {e}", path.display());
-                        let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                        let text = ui.strings.resolve("#ui_file_dialog_file_delete_failed|s").replacen("%s", &name, 1);
-                        let ok = ui.strings.resolve("#button_ok");
-                        Self::message(ui, text, vec![(ok, String::new())]);
-                    }
-                    self.fill(ui);
+        if verb == "CampaignFileDelete" {
+            if let Some((name, path)) = index.filter(|&i| self.selected == Some(i)).and_then(|i| self.writable_row(i)) {
+                if let Err(e) = std::fs::remove_file(path) {
+                    bevy::log::warn!("saved campaign delete {}: {e}", path.display());
+                    let text = ui.strings.resolve("#ui_file_dialog_file_delete_failed|s").replacen("%s", name, 1);
+                    let ok = ui.strings.resolve("#button_ok");
+                    Self::message(ui, text, vec![(ok, String::new())]);
                 }
+                self.fill(ui);
             }
             return Some(Outcome::Open);
         }
@@ -368,11 +375,11 @@ impl Dialog {
                 Some(Outcome::Save(target))
             }
             "Delete" => {
-                if let Some((n, p)) = self.selected.and_then(|i| self.rows.get(i)).cloned() {
-                    let text = ui.strings.resolve("#delete_confirm|s").replacen("%s", &n, 1);
+                if let Some(i) = self.selected && let Some((name, _)) = self.writable_row(i) {
+                    let text = ui.strings.resolve("#delete_confirm|s").replacen("%s", name, 1);
                     let ok = ui.strings.resolve("#button_ok");
                     let cancel = ui.strings.resolve("#button_cancel");
-                    Self::message(ui, text, vec![(ok, format!("CampaignFileDelete \"{}\"", p.to_string_lossy())), (cancel, String::new())]);
+                    Self::message(ui, text, vec![(ok, format!("CampaignFileDelete {i}")), (cancel, String::new())]);
                 }
                 Some(Outcome::Open)
             }
@@ -424,6 +431,30 @@ pub fn save(game: &Game, target: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn load_uses_the_chosen_row_even_with_duplicate_names_and_semicolons() {
+        let mut ui = Ui::new(aa_ui::fs::DataRoot::workspace_default(), aa_ui::layout::Screen { width: 1024, height: 768 });
+        let dir = PathBuf::from("profile");
+        let original = PathBuf::from("original");
+        let name = "Turn 3; Europe";
+        let file = format!("{name}.{EXTENSION}");
+        let mut dialog = Dialog {
+            save: false,
+            rows: vec![(name.into(), dir.join(&file)), (name.into(), original.join(&file))],
+            dir,
+            original: Some(original.clone()),
+            selected: Some(0),
+            confirming: None,
+        };
+        assert!(dialog.writable_row(0).is_some());
+        assert!(dialog.writable_row(1).is_none());
+        assert!(matches!(dialog.command(&mut ui, "SelectFromDouble 3"), Some(Outcome::Open)));
+        assert!(matches!(
+            dialog.command(&mut ui, "SelectFromDouble \"1\""),
+            Some(Outcome::Load(path)) if path == original.join(&file)
+        ));
+    }
 
     /// The original's saved campaigns on this computer (read-only): its profile's
     /// folder and the hidden-desktop test copies' profiles. None: nothing to read.

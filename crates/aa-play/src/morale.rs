@@ -148,6 +148,11 @@ pub fn regiment_state(world: &World, id: OrgId) -> RegimentState {
 
 /// [`regiment_state`] while the combat state is taken out of the world.
 fn state_in(world: &World, st: &CombatState, id: OrgId) -> RegimentState {
+    if world.books.minds.top_offset(crate::minds::ORGANIZATION_MIND | id)
+        == Some(aa_mind::cai_thinks::RAMPAGE_OFFSET)
+    {
+        return RegimentState::Rampage;
+    }
     let Some(o) = st.org(id) else { return RegimentState::Sleep };
     if o.routing.is_some() {
         return RegimentState::Rout;
@@ -335,6 +340,21 @@ fn desired_efficiency(world: &World, st: &mut CombatState, id: OrgId) -> f32 {
         Some(v) if v > 0.0 => v,
         _ => 1.0,
     }
+}
+
+/// State and formation changes publish a new target immediately. The
+/// Organization's periodic update alone advances the actual efficiency.
+/// The final Mind updates of a tick can still change the formation after
+/// the periodic queues and the morale pass have run.
+pub(crate) fn refresh_efficiency_targets(world: &mut World) {
+    let mut st = std::mem::take(&mut world.combat);
+    for (i, org) in world.orgs.iter().enumerate().take(st.orgs.len()) {
+        if org.alive && !st.orgs[i].destroyed {
+            let desired = desired_efficiency(world, &mut st, i as OrgId);
+            st.orgs[i].attack_efficiency_desired = desired;
+        }
+    }
+    world.combat = st;
 }
 
 /// Native `0x502750` + `0x57D805` -> `0x57BFF0` -> `0x57BF50` on saved-game load:

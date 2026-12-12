@@ -563,8 +563,7 @@ impl Ui {
     pub fn layout(&mut self) {
         self.root.update_effective(true, true);
         let (screen, reference, p) = (self.screen, self.reference, self.precision);
-        let pressed = self.pressed.clone();
-        layout_widget(&mut self.root, None, screen, reference, p, "", pressed.as_deref());
+        layout_widget(&mut self.root, None, screen, reference, p);
     }
 
     // ------------------------------------------------------------ drawing
@@ -911,21 +910,14 @@ fn layout_widget(
     screen: Screen,
     reference: Reference,
     p: Precision,
-    parent_path: &str,
-    pressed: Option<&str>,
 ) {
-    let path = if parent_path.is_empty() {
-        w.name.trim_start_matches('/').to_string()
-    } else {
-        format!("{parent_path}/{}", w.name.trim_start_matches('/'))
-    };
     // a pressed button's client takes the pressed client bounds (0x5F2DF0)
     if w.class.is_button() {
-        let _ = pressed;
         let is_pressed = w.flags & widget_flag::PRESSED != 0;
         let b = if is_pressed { w.pressed_client } else { w.client_bounds };
-        let client = w.client_name.clone();
-        if let (Some(b), Some(c)) = (b, w.children.iter_mut().find(|c| c.name == client)) {
+        if let Some(b) = b
+            && let Some(c) = w.children.iter_mut().find(|c| c.name == w.client_name)
+        {
             c.root.outer.raw = b.raw;
             c.root.outer.flags = b.flags;
         }
@@ -942,7 +934,7 @@ fn layout_widget(
     for c in &mut w.children {
         // an active drop-down's list box belongs to the UI overlay (0x5D4430)
         let parent = if dropdown_active && c.class == WidgetClass::Listbox { None } else { Some(&me) };
-        layout_widget(c, parent, screen, reference, p, &path, pressed);
+        layout_widget(c, parent, screen, reference, p);
     }
 }
 

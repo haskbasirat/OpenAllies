@@ -565,7 +565,7 @@ pub fn tints(
     let pos = front.pointer.pos;
     if pos != scene.focus_at {
         scene.focus_at = pos;
-        let over = super::map_pointer_over_world(&front) && front.ui.message_box.is_none() && front.campaign.iface.dialog.is_none();
+        let over = super::map_pointer_over_world(&front) && front.ui.message_box.is_none() && !front.campaign.dialog_open() && !front.options_open();
         scene.focus = if over {
             pos.and_then(|p| cams.single().ok().and_then(|(c, tf)| pointer_ground(c, tf, p))).and_then(|g| territory_at(&scene, game, g))
         } else {
@@ -1166,6 +1166,11 @@ pub fn pick(
     }
     let front = &mut *front;
     let (left, right) = (front.pointer.left_pressed, front.pointer.right_pressed);
+    if front.ui.message_box.is_some() || front.campaign.dialog_open() || front.options_open() {
+        scene.press = None;
+        scene.dragging = false;
+        return;
+    }
     // 957130: the pointer moved far enough from the press: the army is dragged
     if let (Some((start, _)), Some(pos)) = (scene.press, front.pointer.pos)
         && !scene.dragging
@@ -1184,7 +1189,7 @@ pub fn pick(
     let left = left && !dropped;
     let right = right || dropped;
     // 957540 / 5CD190: only while the world is the input target ([B3653C]+60)
-    if !(left || right) || !super::map_pointer_over_world(&*front) || front.ui.message_box.is_some() || front.campaign.iface.dialog.is_some() || front.campaign.iface.help.shown() {
+    if !(left || right) || !super::map_pointer_over_world(&*front) {
         return;
     }
     let Some(pos) = front.pointer.pos else { return };

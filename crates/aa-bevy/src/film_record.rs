@@ -15,8 +15,7 @@ use crate::session::{Battle, own_profile};
 use crate::ui::front::Front;
 use crate::ui::gamedata::GameData;
 use aa_parity::playback::{FilmDir, FilmRow, list_films_named};
-use aa_parity::recording::{self, BattleExtras, FilmOpened, FilmSession, FilmSource, FilmTarget, GameVersion, Recorder, RuleRow};
-use aa_parity::registries::Registries;
+use aa_parity::recording::{self, BattleExtras, FilmOpened, FilmSession, FilmSource, FilmTarget, Recorder, RuleRow};
 use aa_play::mapgen::RandomMapParams;
 use aa_play::SkirmishSetup;
 use aa_ui::controls::ListCallback;
@@ -25,7 +24,6 @@ use aa_ui::widget::{Widget, WidgetClass as C};
 use bevy::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 /// What the launch knows that the world does not (the staging screen's state at
 /// 0x7757F0). Its presence asks for a film of the coming battle.
@@ -98,12 +96,29 @@ pub fn start(mut commands: Commands, battle: Option<ResMut<Battle>>, session: Op
     if let Some(f) = front.as_deref_mut() {
         f.session_film = None;
     }
-    if b.in_film() || b.recorder.is_some() {
+    if b.in_film() {
+        return;
+    }
+    if let Some(recorder) = b.recorder.as_mut() {
+        // A validated resume has already replayed through this recorder. Only
+        // now rotate the film, after the player has committed to the new game.
+        if let Some(f) = front.as_deref_mut()
+            && let Some(target) = film_target(&f.ui)
+        {
+            match recorder.open_restored_film(&target) {
+                Ok(Some(opened)) => {
+                    store_last_film_index(opened.next_index);
+                    f.session_film = Some(opened);
+                }
+                Ok(None) => {}
+                Err(e) => warn!("film: cannot record the resumed battle: {e:#}"),
+            }
+        }
         return;
     }
     let Some(root) = front.as_deref().map(|f| f.root.parent().map_or_else(|| f.root.clone(), Path::to_path_buf)) else { return };
-    let registries = match Registries::cached(&root, None) {
-        Ok(r) => Arc::new(r),
+    let registries = match crate::preload::registries(&root) {
+        Ok(r) => r,
         Err(e) => {
             warn!("film: the registries did not load, the battle has no decree stream: {e:#}");
             return;
@@ -133,6 +148,9 @@ pub fn start(mut commands: Commands, battle: Option<ResMut<Battle>>, session: Op
         }
     }
     let mut recorder = Recorder::new(&battle.world, registries, film);
+    if let Some(info) = session.as_deref() {
+        recorder.film_rules = info.rules.clone();
+    }
     recorder.own_admin_clock = true;
     battle.recorder = Some(recorder);
 }
@@ -145,16 +163,27 @@ enum FilmOpenError {
 }
 
 fn open_session_film(world: &aa_play::World, info: &PendingFilmSession, extras: BattleExtras, root: &Path, ui: &Ui) -> Result<(aa_parity::film_writer::FilmFile, FilmOpened), FilmOpenError> {
-    use FilmOpenError::{File, Header};
-    let folder = own_film_folder(ui).ok_or_else(|| File("no profile folder".into()))?;
+    let target = film_target(ui).ok_or_else(|| FilmOpenError::File("no profile folder".into()))?;
+    let prelude = session_prelude(world, info, extras, root).map_err(FilmOpenError::Header)?;
+    recording::open_film_file(&prelude, &target).map_err(|e| FilmOpenError::File(format!("{}: {}", e.name, e.error)))
+}
+
+fn film_target(ui: &Ui) -> Option<FilmTarget> {
+    let folder = own_film_folder(ui)?;
+    let queue = ui.avars.get("FilmRotationQueueSize").and_then(|v| aa_ui::node::unquote(v).trim().parse::<i32>().ok()).unwrap_or(5);
+    Some(FilmTarget { folder, base: rotation_base(ui), last_film_index: load_last_film_index(), queue })
+}
+
+fn session_prelude(world: &aa_play::World, info: &PendingFilmSession, extras: BattleExtras, root: &Path) -> Result<recording::FilmPrelude, String> {
     let source = match &info.random {
         None => FilmSource::Map { id: info.setup.map_id.clone() },
         Some(params) => {
-            let maps = crate::preload::random_maps(root).map_err(|e| Header(format!("{e:#}")))?;
-            let parts = maps.creator_parts(params).map_err(|e| Header(format!("{e:#}")))?;
+            let maps = crate::preload::random_maps(root).map_err(|e| format!("{e:#}"))?;
+            let parts = maps.creator_parts(params).map_err(|e| format!("{e:#}"))?;
             FilmSource::Random { params: params.clone(), parts }
         }
     };
+    let film = crate::preload::film(root).map_err(|e| format!("{e:#}"))?;
     let session = FilmSession {
         source,
         seed: info.setup.seed,
@@ -164,14 +193,36 @@ fn open_session_film(world: &aa_play::World, info: &PendingFilmSession, extras: 
         random_nations: BTreeSet::new(),
         sai_profiles: info.profiles.iter().map(|(k, p)| (*k as u32, p.clone())).collect(),
         player_names: info.setup.players.iter().enumerate().map(|(k, p)| (k as u32, p.name.clone())).collect::<BTreeMap<_, _>>(),
-        version: GameVersion::load(root).map_err(|e| Header(format!("{e:#}")))?,
+        version: film.version.clone(),
         filetime: recording::filetime_now(),
         extras,
     };
-    let prelude = recording::prelude(world, root, &session).map_err(|e| Header(format!("{e:#}")))?;
-    let queue = ui.avars.get("FilmRotationQueueSize").and_then(|v| aa_ui::node::unquote(v).trim().parse::<i32>().ok()).unwrap_or(5);
-    let target = FilmTarget { folder, base: rotation_base(ui), last_film_index: load_last_film_index(), queue };
-    recording::open_film_file(&prelude, &target).map_err(|e| File(format!("{}: {}", e.name, e.error)))
+    film.prelude(world, root, &session).map_err(|e| format!("{e:#}"))
+}
+
+/// Build the header from the initial world, before replaying the saved inputs.
+/// As for a new battle, a missing film header never prevents play.
+pub(crate) fn restore(
+    save: &aa_parity::battle_save::BattleSave,
+    world: &mut aa_play::World,
+    root: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> anyhow::Result<Recorder> {
+    let launch = &save.launch;
+    let info = PendingFilmSession {
+        setup: launch.setup.clone(),
+        random: launch.random.clone(),
+        profiles: launch.profiles.clone(),
+        rules: save.film_rules.clone(),
+        random_generals: (0..launch.setup.players.len())
+            .filter(|i| !launch.factions.iter().any(|(p, f)| p == i && f.is_some()))
+            .collect(),
+    };
+    aa_play::fog::set_mode(world, save.fog_mode());
+    aa_play::fog::ensure(world);
+    let prelude = session_prelude(world, &info, BattleExtras::default(), root)
+        .map_err(|e| warn!("film: no film of this resumed battle: {e}")).ok();
+    save.restore_interruptible(world, root, cancel, prelude)
 }
 
 /// 0x772BB0: Session+0x150 is set and `<PathFilms><name>.RFM` exists.

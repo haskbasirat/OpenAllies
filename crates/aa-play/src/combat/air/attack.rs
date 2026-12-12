@@ -53,7 +53,20 @@ impl Host<'_> {
 
     /// Actor virtual +0x18: its current speed.
     fn speed_now(&self, a: ActorId) -> f32 {
-        self.world.actors[a as usize].motion.speed
+        // The ground pass can clear Actor::motion between scheduled
+        // updates. The aircraft Mover keeps its own current speed.
+        self.world.books.actor(a).and_then(|b| b.flight_mover.as_ref())
+            .map_or_else(|| self.world.actors[a as usize].motion.speed, |m| m.speed)
+    }
+
+    /// The Think's +1C distance and +38 cruise are per actor, not part
+    /// of the shared zero-initialized state created by the arena.
+    fn init_attack(&mut self, arena: &mut Arena, a: ActorId) -> Result<()> {
+        let range = self.def(a).weapons.iter().filter(|w| !w.defender).map(|w| w.range).fold(0.0f32, f32::max);
+        let cruise = self.definition_word_of(a, 0x414)?;
+        self.set_attack(arena, a, 0x1c, b(range));
+        self.set_attack(arena, a, 0x38, cruise);
+        Ok(())
     }
 
     /// 0x51B790(mode, target, formation): an actor with a Performer aims at
@@ -64,6 +77,7 @@ impl Host<'_> {
         if !self.def(a).has_component("PerformerComponent") {
             return Ok(false);
         }
+        self.init_attack(arena, a)?;
         let gtid = target.map_or(0, |t| self.gtid(t));
         self.set_attack(arena, a, 0x10, gtid);
         self.set_attack(arena, a, 0x18, 0);
@@ -91,6 +105,7 @@ impl Host<'_> {
         if !self.def(a).has_component("PerformerComponent") {
             return Ok(false);
         }
+        self.init_attack(arena, a)?;
         let mut p = Vec2::new(f(point[0]), f(point[1]));
         let size = Vec2::new(self.world.map.width as f32, self.world.map.height as f32) * self.world.map.cell_size;
         if !(p.x >= 0.0 && p.x < size.x && p.y >= 0.0 && p.y < size.y) {
@@ -226,7 +241,8 @@ impl Host<'_> {
         let tp = self.world.actors[t as usize].pos;
         let me = self.world.actors[a as usize].pos;
         let (dy, dx) = (tp.y - me.y, tp.x - me.x);
-        let time = (dy * dy + dx * dx).sqrt() / self.speed_now(a);
+        let speed = self.speed_now(a);
+        let time = if speed > 0.0 { (dy * dy + dx * dx).sqrt() / speed } else { 0.0 };
         let ts = self.speed_now(t);
         let facing = self.world.actors[t as usize].facing;
         let px = ts * facing.cos() * time + tp.x;
@@ -287,33 +303,6 @@ impl Host<'_> {
         aa_mind::aai_attack_release::release(&mut Release { host: self, arena, a }, PC)
     }
 
-    /// 0x4C8F20(context, 1) for ability `i` of `a` at `target` / `point`,
-    /// reduced to aa-play's ability values: 1 a target its filter refuses,
-    /// 5 out of range, 7 too little mana, 8 recharging, else 0.
-    pub(super) fn ability_status(&self, a: ActorId, i: usize, target: Option<ActorId>, point: Vec3) -> u32 {
-        let def = self.def(a);
-        let w = &def.weapons[i];
-        if let Some(t) = target
-            && crate::combat::admits(self.world, &self.world.combat, a, w, t) == false
-        {
-            return 1;
-        }
-        let me = self.world.actors[a as usize].pos;
-        let at = target.map_or(point, |t| self.world.actors[t as usize].pos);
-        let d = (at - me).truncate().length();
-        if d > w.range {
-            return 5;
-        }
-        let mana = self.world.books.actor(a).and_then(|x| x.aircraft.as_ref()).map_or(0.0, |x| x.mana);
-        if mana < w.mana_cost {
-            return 7;
-        }
-        if self.world.actors[a as usize].combat.recharge.get(i).copied().unwrap_or(0.0) > 0.0 {
-            return 8;
-        }
-        0
-    }
-
     /// 0x51A260 GetValidAbility: every ability's 0x4C8F20 outcome as 0 use,
     /// 1 wait (recharging, or out of mana with mana regeneration), 2 move
     /// (out of range, with a Mover), 3 never; the best kept: a usable one
@@ -328,7 +317,7 @@ impl Host<'_> {
             if bombard_only && w.flags & 0x8 == 0 {
                 continue;
             }
-            let s = match self.ability_status(a, i, target, point) {
+            let s = match flight::ability_status(self.world, a, i, target, point) {
                 0 => 0,
                 5 if self.def(a).has_component("MoverComponent") => 2,
                 6 | 8 => 1,
@@ -412,10 +401,9 @@ impl aai_attack::AirAttackThinkWorld for Host<'_> {
     fn mind_byte(&mut self, mind: MindId, offset: u32) -> Result<u8> {
         Ok(self.byte(mind.0, offset))
     }
-    /// 0x55E660: a formation follower; no formation is joined yet.
+    /// 0x55E660: a formation follower, excluding the leader itself.
     fn flight_airborne(&mut self, mind: MindId) -> Result<bool> {
-        let fl = self.flight(mind.0)?;
-        Ok(fl.group_a.is_some() && fl.on_ground == 0)
+        Ok(flight::following_leader(self.world, mind.0))
     }
     fn flight_reset_28(&mut self, mind: MindId) -> Result<()> {
         self.clear_path(mind.0)

@@ -67,6 +67,7 @@ pub mod descriptor {
     pub const SELECTION_REMOVE_DECREE: usize = 17;
     pub const SELECTION_CLEAR_DECREE: usize = 18;
     pub const SELECTION_CLEAR_NAMED_DECREE: usize = 19;
+    pub const TEAM_COMMAND_REQUEST: usize = 22;
     pub const TEAM_COMMAND_DECREE: usize = 23;
     pub const TELL_ACTOR_ATTACK_DECREE: usize = 65;
     pub const TELL_ACTOR_MOVE_DECREE: usize = 66;
@@ -80,6 +81,8 @@ pub mod descriptor {
     pub const SET_PAUSED_REQUEST: usize = 57;
     pub const PUBLIC_CHAT_REQUEST: usize = 58;
     pub const PUBLIC_CHAT_DECREE: usize = 77;
+    pub const TEAM_CHAT_REQUEST: usize = 60;
+    pub const TEAM_CHAT_DECREE: usize = 79;
     pub const TELL_SELECTED_REQUEST: usize = 84;
     pub const TELL_ACTOR_REQUEST: usize = 85;
     pub const TELL_SELECTED_DECREE: usize = 86;
@@ -106,9 +109,11 @@ pub mod descriptor {
     pub const SET_ALLOW_OBSERVERS_DECREE: usize = 113;
     pub const SET_MAP_SIZE_REQUEST: usize = 114;
     pub const SET_RMC_REQUEST: usize = 115;
+    pub const SET_RANDOM_MAP_REQUEST: usize = 117;
     pub const SET_RMC_SETTINGS_REQUEST: usize = 118;
     pub const SET_MAP_SIZE_DECREE: usize = 119;
     pub const SET_RMC_DECREE: usize = 120;
+    pub const SET_RANDOM_MAP_DECREE: usize = 122;
     pub const SET_RMC_SETTINGS_DECREE: usize = 123;
     pub const KICK_PLAYER_REQUEST: usize = 133;
     pub const KICK_PLAYER_DECREE: usize = 144;
@@ -122,11 +127,13 @@ pub mod descriptor {
     pub const STOP_COUNTDOWN_DECREE: usize = 105;
     pub const CREATE_EXPLICIT_AI_REQUEST: usize = 132;
     pub const SET_PLAYER_KINGDOM_REQUEST: usize = 135;
+    pub const SWAP_PLAYER_KINGDOMS_REQUEST: usize = 136;
     pub const SET_KINGDOM_NATION_REQUEST: usize = 137;
     pub const SET_KINGDOM_FACTION_REQUEST: usize = 138;
     pub const SET_AI_HANDICAP_REQUEST: usize = 140;
     pub const CREATE_EXPLICIT_AI_DECREE: usize = 143;
     pub const SET_PLAYER_KINGDOM_DECREE: usize = 146;
+    pub const SWAP_PLAYER_KINGDOMS_DECREE: usize = 147;
     pub const SET_KINGDOM_NATION_DECREE: usize = 148;
     pub const SET_KINGDOM_FACTION_DECREE: usize = 149;
     pub const SET_AI_HANDICAP_DECREE: usize = 151;
@@ -197,8 +204,10 @@ fn has_process(decree: usize) -> bool {
                 | d::SET_NEW_STATE_DECREE
                 | d::SET_READY_DECREE
                 | d::PUBLIC_CHAT_DECREE
+                | d::TEAM_CHAT_DECREE
                 | d::SET_MAP_SEED_DECREE
                 | d::SET_PLAYER_KINGDOM_DECREE
+                | d::SWAP_PLAYER_KINGDOMS_DECREE
                 | d::CREATE_EXPLICIT_AI_DECREE
                 | d::SET_KINGDOM_NATION_DECREE
                 | d::SET_KINGDOM_FACTION_DECREE
@@ -221,6 +230,7 @@ fn has_process(decree: usize) -> bool {
                 | d::SET_ALLOW_OBSERVERS_DECREE
                 | d::SET_MAP_SIZE_DECREE
                 | d::SET_RMC_DECREE
+                | d::SET_RANDOM_MAP_DECREE
                 | d::SET_RMC_SETTINGS_DECREE
                 | d::KICK_PLAYER_DECREE
         )
@@ -313,8 +323,8 @@ impl SchemaContext for DataView<'_> {
             aa_orders::Error::SchemaSource(format!("count of definition registry {:#x} not loaded", registry.0))
         })
     }
-    fn team_command_flags(&self, _index: u32) -> aa_orders::Result<u32> {
-        Err(aa_orders::Error::SchemaContext("TeamCommand definition flags are not loaded"))
+    fn team_command_flags(&self, index: u32) -> aa_orders::Result<u32> {
+        super::flare::flags(index)
     }
     fn definition_kind(&self, registry: Registry, index: u32) -> aa_orders::Result<u32> {
         if registry == super::registries::WORLD_RULES {
@@ -814,6 +824,12 @@ impl RequestHost for SessionHost<'_> {
     fn admin_is_host_2c4(&self) -> bool {
         self.view.we_are_host()
     }
+    fn ordering_is_host(&self, slot: usize) -> bool {
+        // Every peer runs the same decree. A host editing a guest's seat
+        // must be recognized by the guests as well as by the host itself.
+        let player = &self.session.players[slot];
+        !player.ai && self.view.is_host(&player.link)
+    }
     fn player_slot(&self, id: u32) -> Option<usize> {
         self.session.players.iter().position(|p| p.id == id)
     }
@@ -874,7 +890,17 @@ impl RequestHost for SessionHost<'_> {
         Ok(())
     }
     fn set_text_30(&mut self, slot: usize, nation: &[u16]) -> Result<()> {
-        self.player_mut(slot)?.text_30 = nation.to_vec();
+        // A nation change can clear an incompatible faction. MoveHere and
+        // team changes restore both choices from the player, so retain the
+        // validated pair rather than reviving the previous general later.
+        let kingdom = self.player_kingdom(slot);
+        let faction = match self.row_index(&kingdom)? {
+            Some(index) => self.row(index)?.faction_1c,
+            None => Vec::new(),
+        };
+        let player = self.player_mut(slot)?;
+        player.text_30 = nation.to_vec();
+        player.text_34 = faction;
         Ok(())
     }
     fn set_text_34(&mut self, slot: usize, faction: &[u16]) -> Result<()> {
@@ -1090,12 +1116,16 @@ impl OrderingHost for Orders<'_, '_, '_, '_> {
         let st = self.st.try_borrow().map_err(orders_err)?;
         Ok(st.session.state == 4)
     }
-    fn valid(&mut self, _slot: &mut u32, _client: &CurrentClient, validity: Validity, request: usize, _fields: &[Field]) -> aa_orders::Result<bool> {
+    fn valid(&mut self, slot: &mut u32, _client: &CurrentClient, validity: Validity, request: usize, fields: &[Field]) -> aa_orders::Result<bool> {
         Ok(match validity {
             Validity::None => true,
             // [[0xB39AB0]+0x10C] cheats enabled: never in a LAN session here,
             // and a cheat request without the permission writes no decree.
             Validity::CheatsEnabled => false,
+            Validity::Function(_) if request == d::TEAM_COMMAND_REQUEST => {
+                let game = self.game.try_borrow().map_err(orders_err)?;
+                nonnull(*slot).zip(super::flare::TeamFlare::decode(fields)).is_some_and(|(p, flare)| game.valid_team_flare(p, flare))
+            }
             Validity::Function(address) => {
                 return Err(aa_orders::Error::Handler {
                     index: request,
@@ -1290,11 +1320,23 @@ impl Orders<'_, '_, '_, '_> {
                     st.events.push(LanEvent::Message { kind: 0x11, key: "set_player_ready_failed".into(), args: Vec::new(), number: None });
                 }
             }
-            d::PUBLIC_CHAT_DECREE => {
-                // 0x755E00: nothing without an ordering and a local player.
-                if ordering.is_some() && st.local_player.is_some() {
-                    st.events.push(LanEvent::Chat { player: ordering, fields: fields.to_vec() });
+            d::PUBLIC_CHAT_DECREE | d::TEAM_CHAT_DECREE => {
+                let (Some(sender), Some(recipient)) = (ordering, st.local_player) else { return Ok(()) };
+                let team = decree == d::TEAM_CHAT_DECREE;
+                if team {
+                    let game = self.game.try_borrow().map_err(super::err)?;
+                    let observer = |id| st.session.players.iter().find(|p| p.id == id && !p.ai && !p.film)
+                        .map(|p| c_string(&p.kingdom).is_empty());
+                    let visible = match (observer(sender), observer(recipient)) {
+                        (Some(true), Some(true)) => st.session.state == 1 || game.world_clock().is_some(),
+                        (Some(false), Some(false)) => game.same_chat_team(&st.session, sender, recipient),
+                        _ => false,
+                    };
+                    if !visible {
+                        return Ok(());
+                    }
                 }
+                st.events.push(LanEvent::Chat { player: ordering, fields: fields.to_vec(), team });
             }
             d::SET_MAP_SEED_DECREE => {
                 // 0x7710E0: +0x100 = seed unless a countdown runs.
@@ -1342,6 +1384,37 @@ impl Orders<'_, '_, '_, '_> {
                         requests::check_nation_777cd0(&mut host, &name, &nation, &mut fx)?;
                         requests::check_faction_777610(&mut host, &name, &faction, &mut fx)?;
                         destroy_kingdomless_ais_7744c0(&mut host)?;
+                        st.events.extend(fx.messages);
+                        st.events.push(LanEvent::PlayersChanged);
+                    }
+                }
+            }
+            d::SWAP_PLAYER_KINGDOMS_DECREE => {
+                // StagingSwapWithAI. Use one decree so neither seat is ever
+                // advertised as free and the AI keeps its ID and difficulty.
+                let (human, computer) = (uint(fields, 0)?, uint(fields, 1)?);
+                let mut fx = RequestMessages::default();
+                let mut host = self.session_host(st, ordering);
+                if host.countdown_118() <= 0 && ordering == Some(human)
+                    && let (Some(a), Some(b)) = (host.player_slot(human), host.player_slot(computer))
+                    && !host.player_ai(a) && host.player_ai(b)
+                    && host.player_link(a) == host.player_link(b)
+                    && host.player_link(a) != PeerLink::Null
+                {
+                    let (from, to) = (host.player_kingdom(a), host.player_kingdom(b));
+                    if !crate::session::wcs_eq(&from, &to)
+                        && let (Some(src), Some(dst)) = (host.row_index(&from)?, host.row_index(&to)?)
+                        && host.row(src)?.playable_28 && host.row(dst)?.playable_28
+                    {
+                        // Move the AI first so the human does not clear its
+                        // handicap before SetPlayerKingdom transfers it.
+                        for (slot, kingdom) in [(b, from), (a, to)] {
+                            requests::set_player_kingdom_777f00(&mut host, slot, &kingdom, true, &mut fx)?;
+                            let p = &host.session.players[slot];
+                            let (nation, faction) = (p.text_30.clone(), p.text_34.clone());
+                            requests::check_nation_777cd0(&mut host, &kingdom, &nation, &mut fx)?;
+                            requests::check_faction_777610(&mut host, &kingdom, &faction, &mut fx)?;
+                        }
                         st.events.extend(fx.messages);
                         st.events.push(LanEvent::PlayersChanged);
                     }
@@ -1489,6 +1562,25 @@ impl Orders<'_, '_, '_, '_> {
                 st.events.push(LanEvent::PlayersChanged);
             }
             d::SET_RMC_DECREE => self.set_rmc(st, fields, ordering)?,
+            d::SET_RANDOM_MAP_DECREE => {
+                if !ordering.and_then(|p| st.player_link(p)).is_some_and(|l| view.is_host(&l)) || self.counting_down(st, ordering) {
+                    return Ok(());
+                }
+                let (settings, conditions, width, height) = super::read_random_map_fields(fields, self.data)?;
+                let name = text_field(fields, 0)?;
+                // Moving sliders on the current map must not evict the AIs,
+                // clear countries, or move the human players to different seats.
+                if st.session.launch.mode != 0 || !st.session.launch.random_map.as_ref().is_some_and(|n| crate::session::wcsicmp_c(n, &name)) {
+                    self.set_rmc(st, fields, ordering)?;
+                }
+                let launch = &mut st.session.launch;
+                launch.rmc_settings = settings;
+                launch.map_random.conditions = conditions;
+                launch.map_random.size_x = width;
+                launch.map_random.size_y = height;
+                st.session.changed = true;
+                st.events.push(LanEvent::PlayersChanged);
+            }
             d::SET_RMC_SETTINGS_DECREE => {
                 // 0x75D8C0 -> 0x5065C0: the settings of the random-map creator.
                 if self.counting_down(st, ordering) {
@@ -1619,20 +1711,25 @@ impl Orders<'_, '_, '_, '_> {
         }
         let (file, game, crc) = super::read_load_map_fields(fields, self.data, &st.session.launch.game)?;
         let session = &mut st.session;
-        session.field_154 = session.field_154.wrapping_add(1);
-        session.launch.game_type = 2;
-        session.launch.mode = 2;
-        session.launch.file = file.clone();
-        session.launch.field_0c = 2;
-        session.map_crc = crc;
-        // 0x5144A0: the scenario creator takes the header.
-        session.launch.map_scenario.header = game.header.clone();
+        // Keep seats and any transfer already in progress for a rules edit.
+        // A failed transfer can still be retried by choosing this file again.
+        let same = session.launch.mode == 2 && session.launch.file == file && session.map_crc == crc && session.launch.game.header == game.header;
+        if !same {
+            session.field_154 = session.field_154.wrapping_add(1);
+            session.launch.game_type = 2;
+            session.launch.mode = 2;
+            session.launch.file = file.clone();
+            session.launch.field_0c = 2;
+            session.map_crc = crc;
+            // 0x5144A0: the scenario creator takes the header.
+            session.launch.map_scenario.header = game.header.clone();
+            session.launch.scenario = Some(file.clone());
+            // 0x781DD0.
+            session.info_text.clear();
+        }
         session.launch.map_scenario.conditions = game.conditions.clone();
-        session.launch.scenario = Some(file.clone());
         session.launch.game = game;
-        // 0x781DD0.
-        session.info_text.clear();
-        if st.role != Role::Host {
+        if st.role != Role::Host && (!same || st.own_identity.field_3c == 3) {
             st.expect_download(&[], 0);
             // 0x779780 -> 0x770B70(file, crc, 0).
             let mut effects = Vec::new();
@@ -1641,7 +1738,13 @@ impl Orders<'_, '_, '_, '_> {
                 st.apply_snapshot_effect(effect);
             }
         }
-        self.reseat(st)
+        if same {
+            st.session.changed = true;
+            st.events.push(LanEvent::PlayersChanged);
+            Ok(())
+        } else {
+            self.reseat(st)
+        }
     }
 
     /// TGC_SetRMCOrder 0x75D970: the random-map configuration, mode 0, its
@@ -1660,8 +1763,15 @@ impl Orders<'_, '_, '_, '_> {
         session.launch.field_0c = 1;
         session.launch.file.clear();
         session.launch.random_map = Some(name);
+        // Drop the previous scenario's fixed countries and generals. Keep
+        // this copy separate from the editable records just as on host setup.
+        session.launch.game.header = header.clone();
         session.launch.map_random.header = header;
         session.info_text.clear();
+        // A previous scenario download failure must not block a random map.
+        if st.role != Role::Host {
+            st.report_map_status(Vec::new(), 1);
+        }
         self.reseat(st)
     }
 
@@ -1671,7 +1781,12 @@ impl Orders<'_, '_, '_, '_> {
         if self.counting_down(st, ordering) {
             return Ok(());
         }
-        st.session.info_text = text_field(fields, 0)?;
+        let format = text_field(fields, 0)?;
+        if st.session.info_text == format {
+            // The map dialog resends its format even for rules-only edits.
+            return Ok(());
+        }
+        st.session.info_text = format;
         self.reseat(st)
     }
 

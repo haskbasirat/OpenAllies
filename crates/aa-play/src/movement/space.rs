@@ -792,7 +792,7 @@ impl se::World for Exclusion<'_> {
     fn accepts_owner(&mut self, _: (), actor: u32, owner: Option<u32>) -> collision::Result<bool> {
         let id = if is_trailer_key(actor) { trailer_key_truck(actor) } else { key_actor(actor) };
         let own = self.world.actors.get(id as usize).and_then(|a| a.kingdom);
-        se::ordinary_accepts_owner(own, owner, || Ok(u32::from(kingdom_team(self.world, own) == kingdom_team(self.world, owner))))
+        se::ordinary_accepts_owner(own, owner, || Ok(u32::from(crate::setup::relation(self.world, own, owner))))
     }
     /// Element +0x10.
     fn organization(&self, actor: u32) -> collision::Result<Option<u32>> {
@@ -816,6 +816,45 @@ impl se::World for Exclusion<'_> {
     }
     fn parent_collision_required(&mut self, _: u32, _: Option<u32>) -> collision::Result<bool> {
         Ok(false)
+    }
+}
+
+#[test]
+fn collision_and_formation_checks_use_directional_diplomacy() {
+    use crate::books::{ENEMY, FRIEND, NEUTRAL, SELF};
+    use crate::data::GameData;
+    use crate::world::{Controller, Kingdom};
+    use glam::Vec3;
+    use std::sync::Arc;
+
+    let data = GameData { defs: vec![Default::default()], ..Default::default() };
+    let mut world = World::empty(Arc::new(data), Default::default(), 1);
+    world.kingdoms = (0..2).map(|id| Kingdom {
+        id,
+        name: format!("side{id}"),
+        nation: String::new(),
+        team: id,
+        color: [0; 3],
+        controller: Controller::Human,
+        stockpile: [0.0; 3],
+        income: [0.0; 3],
+        unit_limit: 0.0,
+        units_used: 0.0,
+        defeated: false,
+        independent: false,
+    }).collect();
+    let a = world.spawn_actor(0, Some(0), Vec3::ZERO, 0.0);
+    let b = world.spawn_actor(0, Some(1), Vec3::X, 0.0);
+    let grid = collision::Grid { dimensions: [1, 1], coordinate_shift: 1, cell_size_bits: 2.0f32.to_bits() };
+    let index = SpatialIndex::new(grid, vec![0], PC).unwrap();
+    // Allied moving formations may overlap. A neutral is neither an ally
+    // for that check nor an enemy for the stationary contact check.
+    for relation in [FRIEND, NEUTRAL, ENEMY] {
+        world.books.relations = vec![vec![SELF, relation], vec![ENEMY, SELF]];
+        let mut policy = Exclusion { ms: &world.movement, world: &world, index: &index };
+        assert_eq!(se::World::accepts_owner(&mut policy, (), actor_key(a), Some(1)).unwrap(), relation == FRIEND);
+        assert_eq!(actor_enemy(&world, a, b), relation == ENEMY);
+        assert!(actor_enemy(&world, b, a));
     }
 }
 

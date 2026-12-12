@@ -13,4 +13,5 @@ aa-mapworld = { path = "../aa-mapworld" }
 aa-metagame = { path = "../aa-metagame" }
 
 [dev-dependencies]
+aa-play = { path = "../aa-play" }
 flate2 = "1"

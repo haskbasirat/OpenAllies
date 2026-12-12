@@ -20,6 +20,7 @@ aa-play = { path = "../aa-play" }
 aa-ui = { path = "../aa-ui" }
 # Scenario map headers for the staging map list and preview.
 aa-mapworld = { path = "../aa-mapworld" }
+aa-editor = { path = "../aa-editor" }
 # Embedded NIF images (health / morale bar frames).
 aa-formats = { path = "../aa-formats" }
 ab_glyph = "0.2"

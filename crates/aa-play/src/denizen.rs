@@ -34,10 +34,9 @@
 //! - an aircraft landing back into its slot (OnIdentityTaken 0x56A980);
 //! - the aircraft Mind (AAI.cpp).
 //!
-//! The HUD's air_recon reaches [`purchase`] through 0x56E730
-//! (`crate::combat::air::base_orders`) and its fighter flies
-//! (`crate::combat::air::flight`); air_attack stays refused until the
-//! attack state and its release are on.
+//! Both air_recon and air_attack reach [`purchase`] through 0x56E730
+//! (`crate::combat::air::base_orders`). The aircraft Mind and Mover
+//! run the mission and return surviving aircraft to their slots.
 use crate::books::{AirOrder, DenizenBooks, DenizenSlot, Mission, Notice};
 use crate::data::{DefId, DenizenDef};
 use crate::scheduler::{DEFERRED, Owner};
@@ -260,7 +259,9 @@ pub fn group_disbanded(world: &mut World, id: u32) -> bool {
     let Some(m) = world.books.groups.get(&id) else { return true };
     let (base, group) = (m.base, m.group);
     let members = m.members.clone();
-    let live: Vec<ActorId> = members.iter().copied().filter(|&x| world.actor(x).is_some()).collect();
+    // A dying aircraft may still have a registry slot for its animation.
+    // The survivors need a live leader as soon as its mover stops.
+    let live: Vec<ActorId> = members.iter().copied().filter(|&x| world.actor(x).is_some_and(|a| a.alive)).collect();
     let formation = world.actors.get(base as usize).and_then(|b| world.data.def(b.def).denizen.as_ref()).and_then(|d| d.groups.get(group)).map(|g| g.formation.clone());
     if let Some(m) = world.books.groups.get_mut(&id) {
         let removed = live.len() != members.len();
@@ -601,6 +602,7 @@ pub fn purchase(world: &mut World, base: ActorId, order: AirOrder) -> (bool, Opt
 /// there) frees its slot with no health, to be rebuilt from nothing
 /// (0x569440's second pass).
 pub fn died(world: &mut World, a: ActorId) {
+    crate::combat::air::release_mission(world, a);
     let Some(home) = crate::combat::air::home(world, a) else { return };
     if let Some(s) = books_mut(world, home).and_then(|d| d.slots.iter_mut().find(|s| s.occupant == Some(a))) {
         s.occupant = None;

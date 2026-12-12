@@ -334,7 +334,17 @@ const SNAPSHOT_TICKS: u32 = 3000;
 fn record(mut world: World, session: &FilmSession, name: &str, ticks: u32, scripted: bool) -> Recorded {
     let dir = scratch(name);
     println!("record start: rng {:#x}, S {:?}, generals {:?}", world.native_rng.state, world.trace.checkpoint(), (0..world.kingdoms.len() as u32).map(|k| aa_play::special_ops::general(&world, k).map(|g| g.id.clone())).collect::<Vec<_>>());
-    let prelude = recording::prelude(&world, &game_root(), session).unwrap();
+    // The client's background preloader must produce the same bytes as
+    // opening each input at launch, on both generated and stock maps.
+    static METADATA: OnceLock<recording::FilmData> = OnceLock::new();
+    let metadata = METADATA.get_or_init(|| recording::FilmData::load(&game_root()).unwrap());
+    assert_eq!(metadata.version, session.version);
+    let prelude = metadata.prelude(&world, &game_root(), session).unwrap();
+    let reference = recording::prelude(&world, &game_root(), session).unwrap();
+    assert_eq!(film_writer::map_header_bytes(&prelude.header, &prelude.creator),
+               film_writer::map_header_bytes(&reference.header, &reference.creator));
+    assert_eq!(prelude.map_strings, reference.map_strings);
+    assert_eq!(film_writer::session_players_bytes(&prelude.players), film_writer::session_players_bytes(&reference.players));
     let target = FilmTarget {
         folder: dir,
         base: "LastFilm".into(),
@@ -455,6 +465,200 @@ fn check_film(recorded: &Recorded, ticks: u32) -> Film {
 }
 
 const MAP: &str = "(2v2)Berlin";
+
+fn live_launch(setup: SkirmishSetup) -> aa_parity::battle_save::Launch {
+    aa_parity::battle_save::Launch {
+        setup,
+        random: None,
+        profiles: Vec::new(),
+        factions: Vec::new(),
+        sun_rule: None,
+        fog: None,
+        difficulty: None,
+        starting_experience: None,
+        kingdom_names: Default::default(),
+    }
+}
+
+/// A resumable game needs the AI, player orders and admin clock to continue
+/// exactly the same after the checkpoint, including a second save and load.
+#[test]
+#[ignore = "reads the original data; set AA_GAME_ROOT"]
+fn resume_live_battle_twice() {
+    use aa_parity::battle_save::{BattleSave, Launch, save};
+    let root = game_root();
+    let map = Arc::new(GameMap::load_with(&root, MAP, &data()).unwrap());
+    let setup = setup(&map, Controller::Human, 0x1234_5678, 1);
+    let picks = vec![StartPick { random_nation: false, random_general: true }; setup.players.len()];
+    let launch = live_launch(setup);
+    let fresh = |launch: &Launch| {
+        let mut world = build(map.clone(), &launch.setup, &picks);
+        aa_play::ai::set_seed(&mut world, launch.setup.seed as u32);
+        world
+    };
+    let mut original = fresh(&launch);
+    let mut source = Recorder::new(&original, registries(), None);
+    source.own_admin_clock = true;
+    let mut resumed: Option<(World, Recorder)> = None;
+    let dir = scratch("live-save");
+    let path = dir.join("slot.oab");
+    for tick in 0..800 {
+        // Vary the admin tick cadence, as the client does during speed changes.
+        for _ in 0..(tick % 4) {
+            source.admin_tick();
+            if let Some((_, r)) = &mut resumed {
+                r.admin_tick();
+            }
+        }
+        let commands = Script::commands(&original, tick, 0);
+        let mut pending = commands.clone();
+        if tick == 40 || tick == 550 {
+            let (world, recorder) = resumed.as_ref().map_or((&original, &source), |(w, r)| (w, r));
+            if tick == 40 {
+                assert!(!commands.is_empty(), "the save must include a pending player order");
+            }
+            save(&path, &launch, world, recorder, 0, &commands).unwrap();
+            let saved = BattleSave::read(&path).unwrap();
+            assert_eq!(saved.local, 0);
+            assert_eq!(saved.tick, tick);
+            assert_eq!(saved.pending, commands);
+            let mut loaded = fresh(&saved.launch);
+            let restored = saved.restore(&mut loaded, &root).unwrap();
+            assert_eq!(digest(&loaded), digest(world));
+            assert_eq!(restored.stats(), recorder.stats());
+            pending = saved.pending;
+            resumed = Some((loaded, restored));
+        }
+        source.step(&mut original, commands);
+        if let Some((world, recorder)) = &mut resumed {
+            recorder.step(world, pending);
+            assert_eq!(digest(world), digest(&original), "after tick {tick}");
+            assert_eq!(world.sai_orders, original.sai_orders, "AI at {tick}");
+            assert_eq!(recorder.stats(), source.stats());
+        }
+    }
+    let mut incompatible = BattleSave::read(&path).unwrap();
+    incompatible.launch.setup.starting_resources = Some(17.0);
+    assert!(incompatible.restore(&mut fresh(&incompatible.launch), &root).is_err());
+    let mut bad = launch.clone();
+    bad.setup.map_id = "../other".into();
+    assert!(save(&path, &bad, &original, &source, 0, &[]).is_err());
+    assert_eq!(BattleSave::read(&path).unwrap().tick, 550, "failed save kept the previous slot");
+    let mut damaged = std::fs::read(&path).unwrap();
+    damaged.pop();
+    std::fs::write(&path, damaged).unwrap();
+    assert!(BattleSave::read(&path).is_err());
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+/// Regenerate terrain from the settings on disk, with a non-first human seat
+/// and a non-default fog rule. No original map or film survives this reload.
+#[test]
+#[ignore = "reads the original data; set AA_GAME_ROOT"]
+fn resume_generated_battle() {
+    use aa_parity::battle_save::{BattleSave, Launch, save};
+    use aa_play::fog::FogMode;
+    let root = game_root();
+    let maps = aa_play::mapgen::RandomMapData::load(&root).unwrap();
+    let catalog = maps.catalog();
+    let info = catalog.rmcs.iter().find(|r| r.ids == catalog.default_rmc).unwrap();
+    let params = aa_play::mapgen::RandomMapParams::defaults(info, 3, 0x0BAD_F00D);
+    let mut setup = setup(&maps.generate(&params).unwrap().map, Controller::Computer(1), params.seed, 1);
+    setup.map_id = params.rmc.clone();
+    setup.players[1].controller = Controller::Human;
+    let mut launch = live_launch(setup);
+    launch.random = Some(params);
+    let fresh = |l: &Launch| {
+        let generated = recording::random_battle(&maps, &data(), l.random.as_ref().unwrap(), &l.setup, &l.factions).unwrap();
+        let mut world = World::new_skirmish(data(), Arc::new(generated.generated.map), &l.setup).unwrap();
+        aa_play::ai::attach(&mut world, ai());
+        aa_play::ai::set_seed(&mut world, l.setup.seed as u32);
+        aa_play::special_ops::attach(&mut world, generals());
+        for (k, general) in generated.generals.iter().enumerate() {
+            aa_play::special_ops::set_general(&mut world, k as u32, general.as_deref());
+        }
+        world
+    };
+    let mut original = fresh(&launch);
+    aa_play::fog::set_mode(&mut original, FogMode::Full);
+    aa_play::fog::ensure(&mut original);
+    let mut source = Recorder::new(&original, registries(), None);
+    for tick in 0..240 {
+        let commands = Script::commands(&original, tick, 1);
+        source.step(&mut original, commands);
+    }
+    let dir = scratch("generated-save");
+    let path = dir.join("slot.oab");
+    assert!(save(&path, &launch, &original, &source, 0, &[]).is_err());
+    save(&path, &launch, &original, &source, 1, &[]).unwrap();
+    let saved = BattleSave::read(&path).unwrap();
+    assert_eq!(saved.fog_mode(), FogMode::Full);
+    assert_eq!(saved.local, 1);
+    let mut loaded = fresh(&saved.launch);
+    let mut recorder = saved.restore(&mut loaded, &root).unwrap();
+    assert_eq!(loaded.fog.mode, original.fog.mode);
+    for _ in 0..120 {
+        source.step(&mut original, Vec::new());
+        recorder.step(&mut loaded, Vec::new());
+        assert_eq!(digest(&loaded), digest(&original));
+    }
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+#[ignore = "reads the original data; set AA_GAME_ROOT"]
+fn resume_export_includes_the_entire_game() {
+    use aa_parity::battle_save::{BattleSave, save};
+    use std::sync::atomic::AtomicBool;
+    let root = game_root();
+    let map = Arc::new(GameMap::load_with(&root, MAP, &data()).unwrap());
+    let launch = live_launch(setup(&map, Controller::Human, 0x1234_5678, 1));
+    let picks = vec![StartPick { random_nation: false, random_general: true }; launch.setup.players.len()];
+    let fresh = || build(map.clone(), &launch.setup, &picks);
+    let session = session(FilmSource::Map { id: MAP.into() }, &launch.setup, &picks, Some(0));
+    let dir = scratch("resumed-movie");
+    let slot = dir.join("slot.oab");
+    let mut world = fresh();
+    let mut recorder = Recorder::new(&world, registries(), None);
+    let mut digests = Vec::new();
+    for _ in 0..200 {
+        recorder.step(&mut world, vec![]);
+        digests.push(digest(&world));
+    }
+    save(&slot, &launch, &world, &recorder, 0, &[]).unwrap();
+    let save = BattleSave::read(&slot).unwrap();
+    let mut world = fresh();
+    let cancelled = save.restore_interruptible(&mut world, &root, &AtomicBool::new(true), None);
+    assert!(cancelled.is_err());
+    assert_eq!(world.clock.tick, 0);
+    let prelude = recording::prelude(&world, &root, &session).unwrap();
+    let mut recorder = save.restore_interruptible(&mut world, &root, &AtomicBool::new(false), Some(prelude)).unwrap();
+    assert!(!recorder.writing());
+    let target = FilmTarget { folder: dir.clone(), base: "Resumed".into(), last_film_index: 0, queue: 5 };
+    let path = recorder.open_restored_film(&target).unwrap().unwrap().path;
+    assert!(recorder.writing());
+    for _ in 0..200 {
+        recorder.step(&mut world, vec![]);
+        digests.push(digest(&world));
+    }
+    recorder.close().unwrap();
+    let recorded = Recorded {
+        path: path.clone(),
+        digests,
+        snapshots: Vec::new(),
+        world,
+        stats: recorder.stats().clone(),
+        kinds: BTreeSet::new(),
+    };
+    check_film(&recorded, 400);
+    replay_film(&path, &recorded);
+    std::fs::remove_file(slot).unwrap();
+    std::fs::remove_file(path.with_extension("TGI")).unwrap();
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
 
 /// A stock map: three computers and a human on the script, every Command kind.
 #[test]

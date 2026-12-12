@@ -578,6 +578,11 @@ pub struct Hud {
     group_offset: f32,
     selection: Option<&'static str>,
     groups_placed: bool,
+    /// Insets from the action-button template, normal and pressed.
+    action_insets: [[f32; 4]; 2],
+    empty_group: Option<String>,
+    /// Number of visible ability rows and their last screen size.
+    ability_layout: Option<(usize, i32, i32)>,
     /// Registry IDS the EconomyBar / EconomicImpact children were built for.
     built_ids: Vec<String>,
     /// The VWorld widget `0xB36538` (UI+0xD0), built by the UI
@@ -735,6 +740,12 @@ impl Hud {
         // only the widget names are needed to build the tree; the update
         // reads the entries bound by `bind_resources`
         let built = resource_ids.len();
+        let action_node = ui.store.node("UI/Game/action_buttons.tgi:ActionButtons/ActionButtonsButton").ok();
+        let action_insets = ["action_button_unpressed_client_", "action_button_pressed_client_"].map(|prefix| {
+            ["L", "T", "R", "B"].map(|side| action_node.as_ref().and_then(|n| n.int(&format!("{prefix}{side}")).ok()).unwrap_or(0) as f32)
+        });
+        let empty_group = ui.store.node("UI/Game/floaters.tgi:GroupFloater/Groups").ok()
+            .and_then(|n| n.string("empty_group_texture").ok()).map(|e| format!("/{}", e.trim_start_matches('/')));
         let mut hud = Hud {
             resources: Vec::new(),
             bar_values: Vec::new(),
@@ -747,6 +758,9 @@ impl Hud {
             group_offset: 0.0,
             selection: None,
             groups_placed: false,
+            action_insets,
+            empty_group,
+            ability_layout: None,
             built_ids: resource_ids.to_vec(),
             vworld: None,
             diagnostics: Vec::new(),
@@ -878,17 +892,23 @@ impl Hud {
     /// Per-frame update.
     pub fn update(&mut self, ui: &mut Ui, world: &dyn HudWorld) {
         let world = Infallible(world);
-        self.update_children_inner(ui, &world, true);
+        self.update_children_inner(ui, &world, true, None);
+    }
+
+    /// A client may already have computed these values for its command
+    /// bindings and tooltips. Consume them directly, without querying again.
+    pub fn update_prepared(&mut self, ui: &mut Ui, world: &dyn HudWorld, selection: HudSelection, actions: Vec<Option<HudAction>>) {
+        self.update_children_inner(ui, &Infallible(world), true, Some((selection, actions)));
     }
 
     /// The children's own per-frame updates for a live world, after the
     /// Game interface update `0x612010` (`crate::game_interface_update`)
     /// owns TimeMessage attachment and the label/icon visibilities.
     pub fn update_children(&mut self, ui: &mut Ui, world: &dyn LiveWorld) {
-        self.update_children_inner(ui, world, false);
+        self.update_children_inner(ui, world, false, None);
     }
 
-    fn update_children_inner(&mut self, ui: &mut Ui, world: &dyn LiveWorld, placeholder_interface: bool) {
+    fn update_children_inner(&mut self, ui: &mut Ui, world: &dyn LiveWorld, placeholder_interface: bool, prepared: Option<(HudSelection, Vec<Option<HudAction>>)>) {
         let now = ui.now_ms;
         self.update_economy(ui, world);
         // FactionExperience 0x604130: every 1000 ms
@@ -940,8 +960,13 @@ impl Hud {
             ui.with_widget("Game/CameraInformationLabel", |x| x.set_visible(cam));
         }
         self.update_floaters(ui, world);
-        self.update_selection(ui, world);
-        self.update_actions(ui, world);
+        if let Some((selection, actions)) = prepared {
+            self.update_selection(ui, Ok(selection));
+            self.update_actions(ui, Ok(actions));
+        } else {
+            self.update_selection(ui, world.selection());
+            self.update_actions(ui, world.action_buttons());
+        }
         ui.layout();
     }
 
@@ -992,7 +1017,7 @@ impl Hud {
         };
         let n = self.resources.len();
         let get = |v: &Vec<f32>, i: usize| v.get(i).copied().unwrap_or(0.0);
-        let zero = HudImpact { upkeep: vec![0.0; n], cost: vec![0.0; n] };
+        let zero = HudImpact::default();
         let imp = impact.unwrap_or(&zero);
         let upkeep_changes = imp.upkeep.iter().any(|v| *v != 0.0);
         let cost_changes = imp.cost.iter().any(|v| *v != 0.0);
@@ -1001,7 +1026,7 @@ impl Hud {
             if !upkeep_changes {
                 net[i] = get(&econ.production, i) - get(&econ.upkeep, i);
             } else {
-                let r = self.resources[i].clone();
+                let r = &self.resources[i];
                 let v = (get(&econ.preview_production, i) - get(&econ.upkeep, i)) + get(&imp.upkeep, i);
                 net[i] = v;
                 if r.limit_provider {
@@ -1050,7 +1075,7 @@ impl Hud {
         }
         let invalid = ui.uvars.get_point3("UIColorOptionInvalid");
         for i in 0..n {
-            let r = self.resources[i].clone();
+            let r = &self.resources[i];
             let wpath = format!("{path}/{}", r.ids);
             ui.with_widget(rel(&wpath), |x| x.set_visible(vis[i]));
             if !vis[i] || r.limit_provider {
@@ -1189,15 +1214,10 @@ impl Hud {
             }
         }
         // group textures: assigned group art or empty_group_texture
-        let empty = ui
-            .store
-            .node("UI/Game/floaters.tgi:GroupFloater/Groups")
-            .ok()
-            .and_then(|n| n.string("empty_group_texture").ok());
         match world.group_textures() {
             Ok(tex) => {
                 for i in 0..10 {
-                    let t = tex.get(i).cloned().flatten().or_else(|| empty.clone().map(|e| format!("/{}", e.trim_start_matches('/'))));
+                    let t = tex.get(i).cloned().flatten().or_else(|| self.empty_group.clone());
                     set_decal_texture(ui, &format!("{groups}/{}/GroupDecal", seg("GroupButton", i)), t);
                 }
             }
@@ -1235,7 +1255,8 @@ impl Hud {
             }
             // 0x606820: EndDecal y = content top + end_decal_offset + item heights
             let open = ui.uvars.get_bool("UIAbilityFloaterIsOpen");
-            if open && !abilities.is_empty() {
+            let layout = (open && !abilities.is_empty()).then_some((abilities.len(), ui.screen.width, ui.screen.height));
+            if layout.is_some() && (self.ability_layout != layout || have != abilities.len()) {
                 ui.layout();
                 let off = ui.store.node("UI/Game/floaters.tgi:FactionAbilitiesFloater").ok().and_then(|n| n.float("end_decal_offset").ok()).unwrap_or(0.0);
                 let items: f32 = ui
@@ -1248,14 +1269,15 @@ impl Hud {
                     ui.set_position(&ed, x, top + off + items);
                 }
             }
+            self.ability_layout = layout;
         }
     }
 
     // ------------------------------------------------------------ selection
 
-    fn update_selection(&mut self, ui: &mut Ui, world: &dyn LiveWorld) {
+    fn update_selection(&mut self, ui: &mut Ui, selection: Result<HudSelection, String>) {
         let od = format!("{GAME}/ControlPanel/ObjectDisplay");
-        let sel = match world.selection() {
+        let sel = match selection {
             Ok(v) => v,
             Err(e) => {
                 self.diagnostics_once(&e);
@@ -1665,9 +1687,9 @@ impl Hud {
 
     // ------------------------------------------------------------ actions
 
-    fn update_actions(&mut self, ui: &mut Ui, world: &dyn LiveWorld) {
+    fn update_actions(&mut self, ui: &mut Ui, actions: Result<Vec<Option<HudAction>>, String>) {
         let ab = format!("{GAME}/ControlPanel/ActionButtons");
-        let acts = match world.action_buttons() {
+        let acts = match actions {
             Ok(v) => v,
             Err(e) => {
                 self.diagnostics_once(&e);
@@ -1676,7 +1698,7 @@ impl Hud {
         };
         for i in 0..12 {
             let bp = format!("{ab}/{}", seg("ActionButtonsButton", i));
-            let a = acts.get(i).cloned().flatten();
+            let a = acts.get(i).and_then(Option::as_ref);
             match a {
                 Some(a) => {
                     ui.with_widget(rel(&bp), |w| {
@@ -1692,10 +1714,7 @@ impl Hud {
                     // texel starts 4 pixels into the button at 1920x1080);
                     // pressed while selected (INFERRED: the state hook was not
                     // traced)
-                    let key = if a.selected { "action_button_pressed_client_" } else { "action_button_unpressed_client_" };
-                    let node = ui.store.node("UI/Game/action_buttons.tgi:ActionButtons/ActionButtonsButton").ok();
-                    let px = |s: &str| node.as_ref().and_then(|n| n.int(&format!("{key}{s}")).ok()).unwrap_or(0) as f32;
-                    let (l, t, r, b) = (px("L"), px("T"), px("R"), px("B"));
+                    let insets = self.action_insets[usize::from(a.selected)];
                     ui.with_widget(rel(&bp), |w| {
                         if let Some(d) = &mut w.sub_ve {
                             if let crate::ve::VeKind::Decal(dd) = &mut d.kind {
@@ -1706,7 +1725,8 @@ impl Hud {
                                 dd.effect = u8::from(!a.enabled) + 2 * u8::from(a.tint.is_some());
                                 dd.tint = a.tint.unwrap_or_default();
                             }
-                            crate::layout::parse_bounds(&mut d.layout.outer, &format!("{l}"), &format!("{t}"), &format!("{r}r"), &format!("{b}b"));
+                            d.layout.outer.raw = insets;
+                            d.layout.outer.flags = crate::layout::unit::R_FROM_RIGHT | crate::layout::unit::B_FROM_BOTTOM;
                         }
                     });
                 }

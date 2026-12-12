@@ -470,7 +470,7 @@ fn blocks_movers(def: &Def) -> bool {
 }
 /// Facing unit vector for a definition (`0x4EF2A0`): an `axis_locked` thing
 /// stands on exact `(0.0, -1.0)`, which `Actor::facing` (`-FRAC_PI_2`) cannot hold.
-fn def_facing_vector(def: &Def, angle: f32) -> Vec2 {
+pub(crate) fn def_facing_vector(def: &Def, angle: f32) -> Vec2 {
     if def.axis_locked {
         Vec2::new(0.0, -1.0)
     } else {
@@ -1196,9 +1196,11 @@ fn owner_position(world: &World, owner: Owner) -> Vec2 {
         Owner::Actor(a) => pos2(world, a),
     }
 }
-fn kingdom_team(world: &World, kingdom: Option<KingdomId>) -> Option<u32> {
-    let k = kingdom?;
-    world.kingdoms.iter().find(|x| x.id == k).map(|x| x.team)
+/// Actor +0x16C queries the current diplomatic relation, including alliances
+/// between different teams. Neutral actors are not enemies.
+fn actor_enemy(world: &World, actor: ActorId, other: ActorId) -> bool {
+    let kingdom = |id: ActorId| world.actors.get(id as usize).and_then(|a| a.kingdom);
+    crate::setup::relation(world, kingdom(actor), kingdom(other)) == crate::books::ENEMY
 }
 /// Shortest of the members' longest weapon ranges: where every member has
 /// a weapon that reaches.
@@ -2098,18 +2100,23 @@ fn member_cap_steps(ms: &mut MovementState, world: &World, o: OrgId, member: Act
             cap = cap.min(max_speed(&mut ms.speeds, world, m));
         }
     }
-    if !cap.is_finite() {
-        return;
-    }
     let bare = max_speed_with(&mut ms.speeds, world, member, false);
     let formed = max_speed(&mut ms.speeds, world, member);
-    let first = cap.min(bare);
-    if (first - cap).abs() >= EPSILON {
-        org_cap_changed(ms, world, o, cap, first);
+    if cap.is_finite() {
+        let first = cap.min(bare);
+        if (first - cap).abs() >= EPSILON {
+            org_cap_changed(ms, world, o, cap, first);
+        }
+        let second = cap.min(formed);
+        if (second - first).abs() >= EPSILON {
+            org_cap_changed(ms, world, o, first, second);
+        }
     }
-    let second = cap.min(formed);
-    if (second - first).abs() >= EPSILON {
-        org_cap_changed(ms, world, o, first, second);
+    // 0x576C70 notifies the organization before the member's own Mind.
+    // Each notification stores a binary32 speed, including the new
+    // member's Deploy, so collapsing the ratios changes arrival ticks.
+    if ms.actors[member as usize].walk.is_some() && (formed - bare).abs() >= EPSILON {
+        max_speed_changed(ms, member, bare, formed, formed, true);
     }
 }
 

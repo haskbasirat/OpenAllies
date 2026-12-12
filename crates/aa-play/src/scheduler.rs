@@ -521,6 +521,7 @@ pub fn run_queue(world: &mut World, id: u8) {
 /// COMPONENTS slots of the queue-1 leaves.
 pub const ORGANIZATION_SLOT: u8 = 7;
 pub const SUPPLY_SLOT: u8 = 11;
+pub const CONSTRUCTION_SLOT: u8 = 15;
 pub const CITY_SLOT: u8 = 29;
 
 fn deliver(world: &mut World, event: Delivery) {
@@ -553,6 +554,12 @@ fn deliver(world: &mut World, event: Delivery) {
         Some(Owner::OrgComponent(o, crate::zones::DETECTION_SLOT)) => crate::fog::detection_delivery(world, crate::zones::Key::Org(o)),
         // (supplyfog owner) the Element's queue-1 Tick 0x570B90 (component slot 8).
         Some(Owner::Component(a, 8)) => crate::fog::element_delivery(world, a),
+        // ConstructionComponent::Tick refreshes state 20 before its upgrade
+        // checks. Its bucket can follow the Properties heal in the same second.
+        Some(Owner::Component(a, CONSTRUCTION_SLOT)) if event.queue == EVERY_SECOND => {
+            let wanted = crate::supply::siege_now(world, &world.combat, a);
+            crate::movement::update_actor_siege(world, a, wanted);
+        }
         // (combat owner) the Defender's deferred 0x567BF0 and its Tick 0x567960.
         Some(Owner::Component(a, crate::combat::defender::SLOT)) if event.queue == DEFERRED => crate::combat::defender::deferred(world, a),
         Some(Owner::Component(a, crate::combat::defender::SLOT)) => crate::combat::defender::tick(world, a),

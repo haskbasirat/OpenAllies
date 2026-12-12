@@ -10,3 +10,4 @@
 #![forbid(unsafe_code)]
 pub use aa_formats::zlib_deflate as deflate;
 pub mod map_file;
+pub mod terrain;

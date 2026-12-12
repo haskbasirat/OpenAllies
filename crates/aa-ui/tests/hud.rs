@@ -39,6 +39,24 @@ fn glyph(ui: &Ui, ids: &str) -> char {
 }
 
 #[test]
+fn prepared_controls_match_regular_updates_across_selection_changes() {
+    use PlaceholderScene::*;
+    let (mut regular, mut prepared) = (new_ui(), new_ui());
+    let mut world = PlaceholderWorld { scene: Ingame };
+    let mut a = Hud::show(&mut regular, &world);
+    let mut b = Hud::show(&mut prepared, &world);
+    for (frame, scene) in [Ingame, Regiment, Corps, Recruit, RecruitMenu, Regiment, Ingame].into_iter().enumerate() {
+        world.scene = scene;
+        let ms = frame as u64 * 75;
+        regular.update(ms);
+        prepared.update(ms);
+        a.update(&mut regular, &world);
+        b.update_prepared(&mut prepared, &world, world.selection(), world.action_buttons());
+        assert!(regular.draw_list() == prepared.draw_list(), "different HUD after switching to {scene:?}");
+    }
+}
+
+#[test]
 fn economy_bar_texts_and_the_impact_slide() {
     let mut ui = new_ui();
     let world = PlaceholderWorld { scene: PlaceholderScene::Ingame };

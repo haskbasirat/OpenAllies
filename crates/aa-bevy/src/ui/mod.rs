@@ -7,6 +7,7 @@ pub mod banners;
 pub mod custom;
 pub mod datafile;
 pub mod dialogs;
+mod editor;
 pub mod fog;
 pub mod front;
 pub mod game_events;
@@ -146,14 +147,14 @@ pub struct Quit {
 }
 
 /// A frame longer than 150 ms in the program log (the stalls players see).
-fn long_frames(time: Res<Time>, front: Res<front::Front>) {
+fn long_frames(time: Res<Time<Real>>, front: Res<front::Front>) {
     let dt = time.delta_secs();
     if dt > 0.15 {
         info!("long frame: {:.0} ms (page {:?})", dt * 1000.0, front.page);
     }
 }
 
-fn quit(mut q: ResMut<Quit>, windows: Query<(), With<bevy::window::PrimaryWindow>>, mut exit: MessageWriter<AppExit>) {
+pub(crate) fn quit(mut q: ResMut<Quit>, windows: Query<(), With<bevy::window::PrimaryWindow>>, mut exit: MessageWriter<AppExit>) {
     let window = !windows.is_empty();
     let closed = q.had_window && !window;
     q.had_window |= window;
@@ -221,6 +222,7 @@ fn minimap_update(
     windows: Query<&bevy::window::Window, With<bevy::window::PrimaryWindow>>,
     cameras: Query<(&Camera, &GlobalTransform), With<crate::camera::NativeCamera>>,
 ) {
+    let _profile = crate::frame_profile::span(crate::frame_profile::MAP);
     // the strategic map's minimap is campaign/map.rs's
     if front.page == front::Page::Campaign && front.campaign.game.is_some() {
         return;

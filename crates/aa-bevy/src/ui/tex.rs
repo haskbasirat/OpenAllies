@@ -15,7 +15,7 @@ use bevy::asset::RenderAssetUsages;
 use bevy::image::{Image, ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
-use rayon::prelude::*;
+use std::sync::{Arc, Mutex, mpsc};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -40,10 +40,49 @@ pub struct Entry {
     pub size: [u32; 2],
 }
 
+type Pixels = (u32, u32, Vec<u8>);
+
+enum TextureState {
+    Waiting { in_draw_list: bool },
+    Ready(Entry),
+    Missing,
+}
+
 pub struct UiTextures {
-    root: PathBuf,
-    entries: HashMap<Key, Option<Entry>>,
+    entries: HashMap<Key, TextureState>,
     missing_logged: std::collections::HashSet<String>,
+    requests: mpsc::Sender<Key>,
+    decoded: Mutex<mpsc::Receiver<(Key, Option<Pixels>)>>,
+    warm: Mutex<mpsc::Receiver<Key>>,
+    pending: usize,
+}
+
+/// Prefetch the common menu button states and backgrounds. The file names
+/// and available resolutions come from the installed data. Actual draw-list
+/// requests always take priority over further speculation.
+fn menu_keys(root: &Path, tx: mpsc::Sender<Key>) {
+    let dirs = [
+        ("Default/PushButton", false),
+        ("Default/Menus/MainMenu", false),
+        ("1280/Default/Menus/MainMenu", false),
+        ("800/Default/Menus/MainMenu", false),
+        ("Default/Menus/Lobby", true),
+        ("1280/Default/Menus/Lobby", true),
+        ("Default/DropDown", true),
+        ("Default/Menus/Staging", true),
+        ("1280/Default/Menus/Staging", true),
+    ];
+    for (dir, alpha_test) in dirs {
+        let Ok(files) = std::fs::read_dir(root.join("assets/original/Data/UI").join(dir)) else { continue };
+        for entry in files.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
+            if !name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("tga") || ext.eq_ignore_ascii_case("png")) {
+                continue;
+            }
+            let key = Key { path: format!("/UI/{dir}/{name}"), skin: None, variant: Variant { alpha_test, ..default() } };
+            if tx.send(key).is_err() { return; }
+        }
+    }
 }
 
 fn png_name(rel: &str) -> String {
@@ -56,7 +95,28 @@ fn png_name(rel: &str) -> String {
 impl UiTextures {
     /// `root` is the reconstruction folder.
     pub fn new(root: &Path) -> Self {
-        Self { root: root.to_path_buf(), entries: HashMap::new(), missing_logged: Default::default() }
+        // Don't join the shared Rayon pool here. During startup it is busy
+        // loading the battlefield, even when the UI asks for one tiny icon.
+        let (requests, jobs) = mpsc::channel::<Key>();
+        let jobs = Arc::new(Mutex::new(jobs));
+        let (results, decoded) = mpsc::sync_channel(32);
+        for worker in 0..2 {
+            let (root, jobs, results) = (root.to_owned(), jobs.clone(), results.clone());
+            std::thread::Builder::new().name(format!("ui-textures-{worker}")).spawn(move || loop {
+                // Hold the receiver only while taking a job, never during I/O.
+                let job = jobs.lock().expect("UI texture queue").recv();
+                let Ok(key) = job else { break };
+                let pixels = Self::decode(&root, &key);
+                if results.send((key, pixels)).is_err() { break; }
+            }).expect("UI texture worker");
+        }
+        let (tx, warm) = mpsc::channel();
+        let source = root.to_owned();
+        std::thread::spawn(move || menu_keys(&source, tx));
+        Self {
+            entries: HashMap::new(), missing_logged: Default::default(), requests,
+            decoded: Mutex::new(decoded), warm: Mutex::new(warm), pending: 0,
+        }
     }
 
     fn candidates(root: &Path, path: &str, skin: Option<&str>) -> Vec<PathBuf> {
@@ -102,7 +162,7 @@ impl UiTextures {
                 }
                 let Ok(bytes) = std::fs::read(&c) else { continue };
                 let Ok(img) = image::load_from_memory(&bytes) else { continue };
-                let mut rgba = img.to_rgba8();
+                let mut rgba = img.into_rgba8();
                 if key.variant.alpha_test {
                     for p in rgba.pixels_mut() {
                         p[3] = if p[3] > 0 { 255 } else { 0 };
@@ -114,40 +174,55 @@ impl UiTextures {
         None
     }
 
-    /// Decode every key not seen yet (in parallel) and upload it.
-    pub fn prepare(&mut self, keys: impl IntoIterator<Item = Key>, images: &mut Assets<Image>) {
-        let mut missing: Vec<Key> = keys.into_iter().filter(|k| !self.entries.contains_key(k)).collect();
-        missing.sort_by(|a, b| a.path.cmp(&b.path));
-        missing.dedup();
-        if missing.is_empty() {
-            return;
-        }
-        let root = self.root.clone();
-        let t0 = std::time::Instant::now();
-        let count = missing.len();
-        let decoded: Vec<(Key, Option<(u32, u32, Vec<u8>)>)> =
-            missing.into_par_iter().map(|k| {
-                let d = Self::decode(&root, &k);
-                (k, d)
-            }).collect();
-        for (key, d) in decoded {
-            let entry = d.map(|(w, h, data)| {
-                let image = images.add(make_image(w, h, data, key.variant, false));
-                Entry { image, size: [w, h] }
-            });
-            if entry.is_none() && self.missing_logged.insert(key.path.clone()) {
-                warn!("UI image not found: {}", key.path);
+    /// A miss queues exactly one decode. A later visible lookup can promote
+    /// an already queued prefetch without duplicating it.
+    pub fn request(&mut self, key: Key, visible: bool) -> Option<&Entry> {
+        let state = self.entries.entry(key).or_insert_with_key(|key| {
+            if self.requests.send(key.clone()).is_err() {
+                error!("UI texture workers stopped");
+                return TextureState::Missing;
             }
-            self.entries.insert(key, entry);
-        }
-        let ms = t0.elapsed().as_secs_f32() * 1000.0;
-        if ms > 20.0 {
-            info!("UI textures: {count} decoded in {ms:.0} ms");
+            self.pending += 1;
+            TextureState::Waiting { in_draw_list: visible }
+        });
+        match state {
+            TextureState::Ready(entry) => Some(entry),
+            TextureState::Waiting { in_draw_list } => {
+                *in_draw_list |= visible;
+                None
+            }
+            TextureState::Missing => None,
         }
     }
 
-    pub fn get(&self, key: &Key) -> Option<&Entry> {
-        self.entries.get(key).and_then(|e| e.as_ref())
+    /// Poll even on a static menu. A visible texture arrival invalidates the
+    /// cached geometry, whereas a cursor frame or a speculative fetch does not.
+    pub fn poll(&mut self, images: &mut Assets<Image>) -> bool {
+        let mut redraw = false;
+        let mut upload_bytes = 0;
+        let rx = self.decoded.get_mut().expect("UI texture results");
+        for _ in 0..64 {
+            let Ok((key, decoded)) = rx.try_recv() else { break };
+            self.pending -= 1;
+            let Some(state) = self.entries.get_mut(&key) else { continue };
+            *state = if let Some((w, h, data)) = decoded {
+                redraw |= matches!(state, TextureState::Waiting { in_draw_list: true });
+                upload_bytes += data.len();
+                let image = images.add(make_image(w, h, data, key.variant, false));
+                TextureState::Ready(Entry { image, size: [w,h] })
+            } else {
+                if self.missing_logged.insert(key.path.clone()) {
+                    warn!("UI image not found: {}", key.path);
+                }
+                TextureState::Missing
+            };
+            if upload_bytes >= 4 * 1024 * 1024 { break; }
+        }
+        while self.pending < 8 {
+            let Ok(key) = self.warm.get_mut().expect("menu artwork queue").try_recv() else { break };
+            self.request(key, false);
+        }
+        redraw
     }
 }
 
@@ -175,4 +250,56 @@ pub fn make_image(w: u32, h: u32, data: Vec<u8>, variant: Variant, dynamic: bool
     );
     image.sampler = sampler(variant);
     image
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queued_texture_promotes_prefetch_and_invalidates_a_static_draw_once() {
+        let root = std::env::temp_dir().join(format!(
+            "aa-texture-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let data = root.join("assets/original/Data");
+        std::fs::create_dir_all(&data).unwrap();
+        let file = data.join("test.png");
+        image::RgbaImage::from_pixel(2, 1, image::Rgba([11, 12, 13, 127])).save(&file).unwrap();
+        let mut textures = UiTextures::new(&root);
+        let mut images = Assets::<Image>::default();
+        let key = Key { path: "/test.png".into(), skin: None, variant: Variant::default() };
+        assert!(textures.request(key.clone(), false).is_none());
+        assert!(textures.request(key.clone(), true).is_none());
+        assert_eq!(textures.pending, 1);
+        let mut opaque = key.clone();
+        opaque.variant.alpha_test = true;
+        assert!(textures.request(opaque.clone(), false).is_none());
+        let missing = Key { path: "/absent.png".into(), ..key.clone() };
+        assert!(textures.request(missing.clone(), true).is_none());
+        assert_eq!(textures.pending, 3);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut redraws = 0;
+        while textures.pending != 0 {
+            assert!(std::time::Instant::now() < deadline, "decode worker stalled");
+            redraws += usize::from(textures.poll(&mut images));
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(redraws, 1);
+        for (lookup, alpha) in [(key, 127), (opaque, 255)] {
+            let entry = textures.request(lookup, true).unwrap();
+            assert_eq!(entry.size, [2, 1]);
+            assert_eq!(images.get(&entry.image).unwrap().data.as_ref().unwrap()[3], alpha);
+        }
+        assert!(textures.request(missing, true).is_none());
+        assert_eq!(textures.pending, 0);
+        assert!(!textures.poll(&mut images));
+        drop(textures);
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(data).unwrap();
+        std::fs::remove_dir(root.join("assets/original")).unwrap();
+        std::fs::remove_dir(root.join("assets")).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
 }

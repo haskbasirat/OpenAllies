@@ -72,12 +72,6 @@ impl Regions {
         let here = self.region_at(point);
         here == target || (here >= 0 && self.neighbors(here as u32).contains(&word18))
     }
-    /// `0x54ECF0` on the tile: rectangle +8, its island (0 for a null rectangle).
-    fn tile_island(&self, tile: usize) -> Option<u32> {
-        let rectangle = (*self.topology.tile_rectangles.get(tile)?)?;
-        let island = self.topology.rectangles.get(rectangle as usize)?.island;
-        (island != 0).then_some(island as u32)
-    }
 }
 
 /// `0x7ACB00` on the map's tile flags, what `0x5925E0` runs for a generated map.
@@ -160,15 +154,34 @@ impl<'q> Host<'_, 'q> {
         }
         Ok(true)
     }
-    /// `0x4F3C40(GWorld, source, query)`.
+    fn placement_host(&mut self) -> PlacementHost<'_, 'q> {
+        PlacementHost { index: self.index, geometry: self.geometry, policy: self.policy, topology: self.regions.as_deref().map(|r| &r.topology) }
+    }
     fn placement(&mut self, query: &PreparedQuery) -> gp::Result<u32> {
-        let source = query.descriptor.source_actor;
         let map = self.map;
-        Ok(gp::placement_result(&map, source, query, self)?.code())
+        Ok(gp::placement_result(&map, query.descriptor.source_actor, query, &mut self.placement_host())?.code())
     }
 }
 
-impl gp::CrossingWorld for Host<'_, '_> {
+/// The regiment and the element both ask GWorld whether their proposed end
+/// point is reachable. In particular a clear tile can be on another island.
+struct PlacementHost<'a, 'q> {
+    index: &'a mut SpatialIndex,
+    geometry: &'a QueryGeometry,
+    policy: &'a mut Policy<'q>,
+    topology: Option<&'a Topology>,
+}
+
+pub(super) fn local_placement(index: &mut SpatialIndex, geometry: &QueryGeometry, policy: &mut Policy<'_>, query: &PreparedQuery) -> gp::Result<gp::Verdict> {
+    let g = index.grid();
+    let map = gp::GMapView { width: g.dimensions[0], height: g.dimensions[1], coordinate_shift: g.coordinate_shift, cell_size_bits: g.cell_size_bits, extent_bits: geometry.extent_bits };
+    let topology = policy.ms.regions.as_deref().map(|r| &r.topology)
+        .or_else(|| policy.world.map.saved_topology.as_deref().filter(|t| t.enabled));
+    let mut host = PlacementHost { index, geometry, policy, topology };
+    gp::placement_result(&map, query.descriptor.source_actor, query, &mut host)
+}
+
+impl gp::CrossingWorld for PlacementHost<'_, '_> {
     fn actor_virtual_b4(&mut self, _: ActorKey) -> gp::Result<bool> {
         Ok(true)
     }
@@ -198,16 +211,19 @@ impl gp::CrossingWorld for Host<'_, '_> {
         Ok(true)
     }
 }
-impl gp::PlacementWorld for Host<'_, '_> {
+impl gp::PlacementWorld for PlacementHost<'_, '_> {
     fn actor_position(&mut self, actor: ActorKey) -> gp::Result<[u32; 2]> {
         Ok(self.index.member(actor).map_err(gpe)?.actor.position)
     }
-    /// The tile index stands for the tile's rectangle: [`Regions::tile_island`].
+    /// The tile index stands for the tile's rectangle.
     fn tile_region_node(&mut self, tile: usize) -> gp::Result<Option<u32>> {
         Ok(Some(tile as u32))
     }
     fn region_node_region(&mut self, node: u32) -> gp::Result<Option<u32>> {
-        Ok(self.regions.as_ref().and_then(|r| r.tile_island(node as usize)))
+        let Some(topology) = self.topology else { return Ok(None) };
+        let island = topology.tile_rectangles.get(node as usize).copied().flatten()
+            .and_then(|r| topology.rectangles.get(r as usize)).map(|r| r.island as u32);
+        Ok(island.filter(|&x| x != 0))
     }
     fn first_hit(&mut self, query: &PreparedQuery) -> gp::Result<Hit> {
         let geometry = self.geometry;
@@ -260,7 +276,7 @@ impl gd::DisplacementWorld for Host<'_, '_> {
     /// answers None, because no hosted thing has a Structure or Wall parent. Unreachable
     /// while `tile_owner` is None; port `0x4CED60` before hosting wall things.
     fn owner_virtual_100(&mut self, owner: ActorKey) -> gp::Result<bool> {
-        Ok(gp::CrossingWorld::actor_virtual_100(self, owner)?.is_some())
+        Ok(gp::CrossingWorld::actor_virtual_100(&mut self.placement_host(), owner)?.is_some())
     }
     /// `0x552340` on Solve's descriptor.
     fn excludes(&mut self, owner: ActorKey) -> gp::Result<bool> {
@@ -558,4 +574,41 @@ pub(super) fn query_of(ms: &mut MovementState, world: &World, actor: ActorId, ig
     query.descriptor.ignore_actor = ignore;
     query.descriptor.collision_owner = (word28 != 0).then_some(word28);
     Some(query)
+}
+
+#[test]
+fn local_goal_uses_islands_even_when_both_tiles_are_clear() {
+    use aa_navigation::topology::Rectangle;
+    use crate::data::{Def, GameData};
+    use crate::map::GameMap;
+    use std::sync::Arc;
+
+    let rectangle = |x, island| Rectangle { region: 0, island, bounds: [0, x + 7, 15, x], sides: Default::default() };
+    let topology = Topology {
+        layout: GridLayout { width: 16, height: 16, coordinate_shift: 1, extent_bits: [32.0f32.to_bits(); 2] },
+        enabled: true,
+        regions: vec![],
+        rectangles: vec![rectangle(0, 0), rectangle(8, 1)],
+        region_rectangles: vec![],
+        tile_rectangles: (0..256).map(|i| Some((i % 16) / 8)).collect(),
+    };
+    let map = GameMap {
+        width: 16, height: 16, cell_size: 2.0, flags: vec![0x200; 256], heights: vec![0.0; 17 * 17],
+        saved_topology: Some(Arc::new(topology)), ..Default::default()
+    };
+    let def = Def { speed_max: 1.0, ..Default::default() };
+    let data = GameData { defs: vec![def], ..Default::default() };
+    let mut world = World::empty(Arc::new(data), Arc::new(map), 1);
+    let actor = world.spawn_actor(0, None, glam::Vec3::new(11.0, 11.0, 0.0), 0.0);
+    let mut ms = MovementState::default();
+    ms.ensure(&world);
+    let mut space = Space::new(&world).unwrap();
+    space.add_new(&ms, &world);
+    let mut policy = Policy { ms: &ms, world: &world };
+    let mut query = space::query_for(&space, &policy, actor, false).unwrap();
+    for (x, mask, expected) in [(15.0, 0x100, gp::Verdict::Clear), (17.0, 0x100, gp::Verdict::RegionChange), (17.0, 0, gp::Verdict::Clear)] {
+        query.descriptor.mask = mask;
+        query.set_position(&space.index, bits2(Vec2::new(x, 11.0)), &policy).unwrap();
+        assert_eq!(local_placement(&mut space.index, &space.geometry, &mut policy, &query).unwrap(), expected);
+    }
 }

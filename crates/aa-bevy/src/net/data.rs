@@ -52,6 +52,7 @@ impl GameParts {
 /// What the session's data view holds, cheap to clone into a node.
 pub struct Data {
     pub registries: NativeRegistries,
+    pub depot_checksums: Vec<u16>,
     pub strings: StringTable,
     pub rmcs: HashMap<String, Vec<RecordInfo>>,
     pub rmc_teams: HashMap<String, usize>,
@@ -105,7 +106,7 @@ pub fn rmc_records(r: &Rmc) -> Vec<RecordInfo> {
 }
 
 impl Data {
-    pub fn new(reg: NativeRegistries, game: GameParts, maps: &[MapInfo], root: DataRoot, strings: StringTable, countdown: i32, rule: impl Fn(&str, f32) -> f32) -> Arc<Self> {
+    pub fn new(reg: NativeRegistries, game: GameParts, maps: &[MapInfo], root: DataRoot, strings: StringTable, countdown: i32, rule: impl Fn(&str, f32) -> f32, depot_checksums: Vec<u16>) -> Arc<Self> {
         let speed = SpeedSettings {
             game_speed_min: FloatBits::from_f32(rule("GameSpeedMin", -2.0)),
             game_speed_max: FloatBits::from_f32(rule("GameSpeedMax", 2.0)),
@@ -115,6 +116,7 @@ impl Data {
         };
         Arc::new(Self {
             registries: reg,
+            depot_checksums,
             strings,
             rmcs: game.rmcs,
             rmc_teams: game.rmc_teams,

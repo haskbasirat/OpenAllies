@@ -286,13 +286,20 @@ impl Files {
         }
     }
     fn locate(&self, path: &str) -> Option<PathBuf> {
-        if let Some(own) = self.own(path) {
-            return Some(own);
-        }
-        if let Some(bank) = &self.bank {
-            return bank.files.get(&path.replace('\\', "/").to_ascii_lowercase()).cloned();
-        }
-        self.roots.iter().find_map(|r| crate::effects::bones::find_file(r, path))
+        let find = |name: &str| self.own(name).or_else(|| {
+            if let Some(bank) = &self.bank {
+                return bank.files.get(&name.replace('\\', "/").to_ascii_lowercase()).cloned();
+            }
+            self.roots.iter().find_map(|r| crate::effects::bones::find_file(r, name))
+        });
+        // music_aa.tgi spells these two entries "Fall", while the installed
+        // music archive uses "Falls". Always honor an exact (including mod)
+        // match before resolving the stock catalogue's alternate spelling.
+        find(path).or_else(|| match path.replace('\\', "/").to_ascii_lowercase().as_str() {
+            "audio/music/cinematicaxismoscowfall.mp3" => find("Audio/Music/CinematicAxisMoscowFalls.mp3"),
+            "audio/music/cinematicaxislondonfall.mp3" => find("Audio/Music/CinematicAxisLondonFalls.mp3"),
+            _ => None,
+        })
     }
     /// The sound as the battle's data folder holds it (`bones::folder`).
     fn own(&self, path: &str) -> Option<PathBuf> {
@@ -306,6 +313,25 @@ impl Files {
             self.streams.insert(path, pcm);
         }
     }
+}
+
+#[test]
+fn original_music_list_resolves_both_cinematic_spellings() {
+    let mut bank = SoundBank { vars: Vars::default(), files: HashMap::new(), pcm: HashMap::new() };
+    for city in ["London", "Moscow"] {
+        let name = format!("Audio/Music/CinematicAxis{city}Falls.mp3");
+        bank.files.insert(name.to_ascii_lowercase(), PathBuf::from(name));
+    }
+    let mut files = Files::new(std::path::Path::new(""), Some(Arc::new(bank)));
+    for city in ["London", "Moscow"] {
+        let request = format!("Audio/Music/CinematicAxis{city}Fall.mp3");
+        let installed = PathBuf::from(format!("Audio/Music/CinematicAxis{city}Falls.mp3"));
+        assert_eq!(files.locate(&request), Some(installed));
+    }
+    let exact = "audio/music/cinematicaxislondonfall.mp3";
+    Arc::get_mut(files.bank.as_mut().unwrap()).unwrap().files.insert(exact.into(), "custom.mp3".into());
+    assert_eq!(files.locate(exact), Some("custom.mp3".into()));
+    assert!(files.locate("Audio/Music/UnknownFall.mp3").is_none());
 }
 
 impl manager::Files for Files {

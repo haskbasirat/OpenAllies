@@ -50,6 +50,7 @@ version = "0.1.0"
 dependencies = [
  "aa-animation",
  "aa-assets",
+ "aa-editor",
  "aa-eos",
  "aa-formats",
  "aa-mapworld",
@@ -102,6 +103,15 @@ dependencies = [
  "num-bigint",
  "num-traits",
  "serde",
+]
+
+[[package]]
+name = "aa-editor"
+version = "0.1.0"
+dependencies = [
+ "aa-formats",
+ "aa-mapworld",
+ "aa-metagame",
 ]
 
 [[package]]

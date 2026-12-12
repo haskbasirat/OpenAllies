@@ -18,8 +18,15 @@ use glam::Vec2;
 /// Native 0x4FAD28 / 0x578250 rotation of a local offset (X right, Y forward)
 /// by a facing angle (0 = native +X).
 pub fn rotate(offset: [f32; 2], facing: f32) -> Vec2 {
-    let (s, c) = facing.sin_cos();
-    Vec2::new(s * offset[0] + c * offset[1], s * offset[1] - c * offset[0])
+    crate::formation::rotate_offset(Vec2::from(offset), crate::formation::facing_vector(facing))
+}
+
+/// Use the structure's direction vector for the door, walk-out goal and
+/// placement search. Reconstructing an axis-locked direction with sin/cos
+/// introduces a small sideways component that can round the goal one ULP off.
+fn deployment_points(origin: Vec2, direction: Vec2, creation: [f32; 2], deployment: [f32; 2]) -> (Vec2, Vec2) {
+    let point = |offset| origin + crate::formation::rotate_offset(Vec2::from(offset), direction);
+    (point(creation), point(deployment))
 }
 
 fn angle_of(v: Vec2) -> Option<f32> {
@@ -298,8 +305,8 @@ pub fn spawn_member(world: &mut World, o: OrgId, slot: usize) -> Option<ActorId>
         Some(b) => {
             let s = &world.actors[b as usize];
             let sd = world.data.def(s.def);
-            let door = s.pos.truncate() + rotate(sd.creation_offset.unwrap_or([0.0, 0.0]), s.facing);
-            let to = s.pos.truncate() + rotate(sd.deployment_offset.unwrap_or([0.0, 0.0]), s.facing);
+            let direction = crate::movement::def_facing_vector(sd, s.facing);
+            let (door, to) = deployment_points(s.pos.truncate(), direction, sd.creation_offset.unwrap_or_default(), sd.deployment_offset.unwrap_or_default());
             (door, angle_of(to - door).unwrap_or(s.facing), (to != door).then_some(to))
         }
         None => match crate::movement::member_place(world, o, slot, member_def) {
@@ -319,13 +326,15 @@ pub fn spawn_member(world: &mut World, o: OrgId, slot: usize) -> Option<ActorId>
         },
     };
     let a = spawn_single_no_overlaps(world, member_def, Some(kingdom), pos, facing);
+    if let Some(to) = walk_to {
+        // 0x4FACA0 starts Deploy before 0x57CBA0 adds the member. Its
+        // embedded Move reads the pre-formation speed on entry.
+        walk_out(world, a, to);
+    }
     world.actors[a as usize].org = Some(o);
     world.actors[a as usize].slot = Some(slot as u16);
     world.orgs[o as usize].members.push(a);
-    if let Some(to) = walk_to {
-        // 0x4FACA0 sets create_params+0x52 = 1 (non-blocking), so 0x4D7230 skips 0x4D67F0.
-        walk_out(world, a, to);
-    } else {
+    if walk_to.is_none() {
         crate::movement::actor_created_overlaps(world, a);
     }
     // 0x57CBA0's 0x524B80, after 4FACA0's Deploy.
@@ -788,7 +797,7 @@ fn fulfill(world: &mut World, building: ActorId, item: &QueueItem) -> bool {
         let facing = b.facing;
         let origin = b.pos.truncate();
         let def = item.def;
-        if !crate::transport::recruit(world, kingdom, def, origin, at) {
+        if !crate::transport::recruit(world, kingdom, item, origin, at) {
             land_recruit(world, kingdom, def, at, facing);
         }
         return true;
@@ -798,8 +807,8 @@ fn fulfill(world: &mut World, building: ActorId, item: &QueueItem) -> bool {
     let facing = b.facing;
     let creation = bdef.creation_offset.unwrap_or([0.0, 0.0]);
     let deployment = bdef.deployment_offset.unwrap_or(creation);
-    let start = origin + rotate(creation, facing);
-    let end = origin + rotate(deployment, facing);
+    let direction = crate::movement::def_facing_vector(bdef, facing);
+    let (start, end) = deployment_points(origin, direction, creation, deployment);
     let heading = angle_of(end - start).unwrap_or(facing);
     let def = item.def;
     let rally = crate::player_orders::rally_point(world, building);
@@ -829,7 +838,7 @@ fn fulfill(world: &mut World, building: ActorId, item: &QueueItem) -> bool {
         let anchor = match leader_def {
             Some(ld) => {
                 let radius = soft_shape_radius(world.data.def(world.actors[building as usize].def)) + soft_shape_radius(d);
-                open_position(world, ld, end, origin, Vec2::new(facing.cos(), facing.sin()), radius)
+                open_position(world, ld, end, origin, direction, radius)
             }
             None => end,
         };
@@ -930,5 +939,34 @@ pub fn process(world: &mut World, building: ActorId) {
     let left = world.books.actor(building).map_or(0, |x| x.queue.items.len());
     if left != items || things != (world.actors.len(), world.orgs.len()) {
         crate::economy::refresh(world);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locked_structure_recruits_use_exact_map_axes() {
+        let def = crate::data::Def { axis_locked: true, ..Default::default() };
+        let direction = crate::movement::def_facing_vector(&def, -std::f32::consts::FRAC_PI_2);
+        // Observed recruitment positions on Comrades and Farmhouses.
+        for (y, forward, expected) in [(29.0, 1.3, 0x41dd_999a), (21.0, 0.3, 0x41a5_999a)] {
+            let (door, goal) = deployment_points(Vec2::new(20.0, y), direction, [0.0, forward], [-10.0, forward]);
+            assert_eq!(door.y.to_bits(), expected);
+            assert_eq!(goal.y.to_bits(), expected);
+            assert_eq!(goal - door, Vec2::new(10.0, 0.0));
+        }
+    }
+
+    #[test]
+    fn unlocked_structure_recruits_keep_the_building_rotation() {
+        let angle = 0.35;
+        let def = crate::data::Def { axis_locked: false, ..Default::default() };
+        let direction = crate::movement::def_facing_vector(&def, angle);
+        let origin = Vec2::new(19.0, 31.0);
+        let (door, goal) = deployment_points(origin, direction, [1.0, 4.0], [-5.0, 3.0]);
+        assert_eq!(door, origin + rotate([1.0, 4.0], angle));
+        assert_eq!(goal, origin + rotate([-5.0, 3.0], angle));
     }
 }

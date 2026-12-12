@@ -40,6 +40,9 @@ use aa_ui::ui::Ui;
 use aa_ui::widget::{Widget, WidgetClass as C};
 use bevy::prelude::*;
 
+mod connection;
+mod chat;
+
 /// What the HUD asks the battle side to do (consumed by `input.rs`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum GameAction {
@@ -74,6 +77,8 @@ pub enum GameAction {
     /// An idle button / F5-F6 (`CycleSelection 1` idle builder, `2` idle
     /// detached organization): select the next one and centre on it.
     CycleIdle(u32),
+    /// Tab and Shift-Tab cycle the selection context, independent of idle units.
+    CycleContext { backward: bool },
     /// Arm a targeted order: the next left click picks its target.
     Target(TargetOrder),
     /// ActorCommandCancel: drop the armed order (and its placement).
@@ -84,6 +89,8 @@ pub enum GameAction {
     LookAt(Vec2),
     /// Select control group `0..10` (clickable `GroupFloater` slot).
     SelectGroup(usize),
+    /// Save the selected local units in a control group.
+    SaveGroup(usize),
     /// Center camera on the currently selected unit(s) (`PortraitButton` click).
     CenterOnSelection,
     /// Cycle camera across recent located message-log events (`Space`).
@@ -109,6 +116,7 @@ pub enum GameAction {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TargetOrder {
+    TeamFlare(aa_netcode::lan::flare::Kind),
     /// `kill`: attack the clicked enemy.
     Attack,
     /// Truck `unpack`: deploy at the clicked ground point.
@@ -172,10 +180,24 @@ struct FormationInfo {
 /// Team commands (Data/Game/team_commands.tgi) for the team page.
 #[derive(Clone, Debug)]
 struct TeamCommand {
+    id: String,
     icon: String,
     position: i32,
     name: String,
     tooltip: String,
+}
+
+impl TeamCommand {
+    fn flare(&self) -> Option<aa_netcode::lan::flare::Kind> {
+        use aa_netcode::lan::flare::Kind;
+        match self.id.as_str() {
+            "team_attack" => Some(Kind::Attack),
+            "team_defend" => Some(Kind::Defend),
+            "team_explore" => Some(Kind::Explore),
+            "team_build" => Some(Kind::Build),
+            _ => None,
+        }
+    }
 }
 
 /// An ActionButtonInfo of UI/Game/action_buttons.tgi (CommandAll...).
@@ -238,11 +260,38 @@ fn observer_kingdoms(w: &World, page: usize) -> (Vec<aa_play::KingdomId>, Option
     (shown, None)
 }
 
+/// Changes that can affect the HUD between fixed simulation updates. Selection
+/// and control groups are compared separately to avoid cloning their vectors.
+#[derive(PartialEq)]
+struct HudInputs {
+    tick: u64,
+    actors: usize,
+    local: aa_play::KingdomId,
+    observer: bool,
+    observer_page: usize,
+    page: ActionPage,
+    hover: Option<usize>,
+    placing: Option<(aa_play::DefId, bool)>,
+    armed: Option<TargetOrder>,
+    tint: Option<[f32; 3]>,
+    ally: bool,
+    groups_open: bool,
+    abilities_open: bool,
+    show_time: bool,
+    camera_info: bool,
+}
+
 pub struct GameHud {
     /// The commands run this frame for the script listeners (5C44D0,
     /// ui/objectives.rs reads them).
     pub heard: Vec<String>,
     hud: Hud,
+    inputs: Option<HudInputs>,
+    refreshed_ms: u64,
+    message_state: Option<(u64, usize, aa_play::KingdomId, u32)>,
+    /// The current battle's localization. New skins and film overlays rebuild
+    /// the game interface before reaching this cache.
+    strings: aa_ui::resources::StringTable,
     resources: Vec<HudResource>,
     commands: Vec<ActorCommand>,
     formations: std::collections::HashMap<String, FormationInfo>,
@@ -257,7 +306,7 @@ pub struct GameHud {
     research_art: std::collections::HashMap<String, ResearchArt>,
     /// The command of the action button under the pointer (the economic
     /// impact preview of 0x602640).
-    hovered: Option<String>,
+    hovered: Option<usize>,
     /// The structure the placement mode is placing and whether it is a
     /// construct item (its impact is previewed: Unpack `0x603A00` ->
     /// `0x603620` -> `0x602640`, a construct item `0x603B50` -> `0x603A00`).
@@ -265,14 +314,16 @@ pub struct GameHud {
     /// Verification aid (script step tint_actions): every action button
     /// drawn tinted.
     pub debug_tint: Option<[f32; 3]>,
-    /// Tooltip (name, text) of each action slot and formation button.
-    slot_tips: Vec<Option<(String, String)>>,
+    /// Only the hovered action needs its requirements and price formatted.
+    slot_tip: Option<(String, String)>,
     formation_tips: Vec<String>,
     page: ActionPage,
+    /// A submenu belongs to the selection that opened it.
+    page_selection: Vec<Unit>,
     /// Action slot commands of the current page (slot -> command string).
     slot_commands: Vec<Option<String>>,
     /// Control groups mirrored from `input::Selecting` for `GroupFloater` icons.
-    pub groups: Vec<Vec<Unit>>,
+    groups: Vec<Vec<Unit>>,
     /// Currently armed targeted order mirrored from `input::Selecting` for active highlight.
     pub armed: Option<TargetOrder>,
     /// Last selected HQ building (used by `BannerButton` `"CommandAll"`).
@@ -280,8 +331,10 @@ pub struct GameHud {
     /// Current wall-clock ms (for 1000 ms `DisplayPause` blink).
     pub now_ms: u64,
     menu_open: bool,
+    connections: connection::Status,
+    pub(super) chat: chat::Chat,
+    pub(super) battle_files_enabled: bool,
     game_over: bool,
-    last_events: usize,
     /// Economy notices already announced (books.notices accumulates).
     seen_notices: usize,
     /// The game speed of the last frame (the change message).
@@ -421,32 +474,20 @@ fn load_formations(ui: &mut Ui) -> std::collections::HashMap<String, FormationIn
     out
 }
 
-/// Properties/*.tgi: property IDS (lower case) -> icon (Data path).
-fn load_property_icons(ui: &mut Ui) -> std::collections::HashMap<String, String> {
-    let mut out = std::collections::HashMap::new();
-    for f in ui.store.root.list_dir("Properties").into_iter().filter(|f| f.to_ascii_lowercase().ends_with(".tgi")) {
-        for n in super::datafile::load(&ui.store.root, &format!("Properties/{f}")).iter() {
-            let (Some(ids), Some(icon)) = (n.get("IDS"), n.get("icon")) else { continue };
-            let icon = icon.trim_matches('"').trim().to_string();
-            if !icon.is_empty() && !icon.eq_ignore_ascii_case("null") {
-                // a relative icon is below Properties/ (TechIcons/...,
-                // PropertyIcons/...)
-                let icon = if icon.starts_with('/') { icon } else { format!("/Properties/{icon}") };
-                out.insert(ids.to_ascii_lowercase(), icon);
-            }
-        }
-    }
-    out
-}
-
-/// Properties/*.tgi: property IDS (lower case) -> its research button icon
-/// (action_button_icon, below Properties/ when relative) and description.
-fn load_research_art(ui: &mut Ui) -> std::collections::HashMap<String, ResearchArt> {
+/// The property and research buttons share a data source. Read each file
+/// once when the player's HUD skin is loaded.
+fn load_property_art(ui: &Ui) -> (std::collections::HashMap<String, String>, std::collections::HashMap<String, ResearchArt>) {
+    let mut icons = std::collections::HashMap::new();
     let mut out = std::collections::HashMap::new();
     for f in ui.store.root.list_dir("Properties").into_iter().filter(|f| f.to_ascii_lowercase().ends_with(".tgi")) {
         for n in super::datafile::load(&ui.store.root, &format!("Properties/{f}")).iter() {
             let Some(ids) = n.get("IDS") else { continue };
             let clean = |s: Option<&str>| s.unwrap_or_default().trim_matches('"').trim().to_string();
+            let icon = clean(n.get("icon"));
+            if !icon.is_empty() && !icon.eq_ignore_ascii_case("null") {
+                let icon = if icon.starts_with('/') { icon } else { format!("/Properties/{icon}") };
+                icons.insert(ids.to_ascii_lowercase(), icon);
+            }
             let icon = clean(n.get("action_button_icon"));
             let icon = if icon.is_empty() || icon.eq_ignore_ascii_case("null") || icon.starts_with('/') { icon } else { format!("/Properties/{icon}") };
             let description = clean(n.get("description"));
@@ -454,7 +495,7 @@ fn load_research_art(ui: &mut Ui) -> std::collections::HashMap<String, ResearchA
             out.insert(ids.to_ascii_lowercase(), ResearchArt { icon, description, repair });
         }
     }
-    out
+    (icons, out)
 }
 
 fn load_team_commands(ui: &mut Ui) -> Vec<TeamCommand> {
@@ -462,6 +503,7 @@ fn load_team_commands(ui: &mut Ui) -> Vec<TeamCommand> {
         .iter()
         .filter(|n| n.name.eq_ignore_ascii_case("TeamCommand"))
         .map(|n| TeamCommand {
+            id: n.get("IDS").unwrap_or_default().to_ascii_lowercase(),
             icon: n.get("icon").unwrap_or_default().split(';').next().unwrap_or_default().trim().to_string(),
             position: n.int("preferred_position").unwrap_or(-1),
             name: n.get("name").unwrap_or_default().trim_matches('"').to_string(),
@@ -475,8 +517,7 @@ fn load_team_commands(ui: &mut Ui) -> Vec<TeamCommand> {
 /// objectives' `native_text`, and the buttons it does not spell (the
 /// button data of `CommandAll`, `ActorCommandCancel`, `CancelTeamCommands`,
 /// the `structure_cancel_queued`, `construction_cancel`, `escort_on`,
-/// `escort_off` and `rout` actor commands). A team command (disabled in
-/// this client) has no text.
+/// `escort_off` and `rout` actor commands).
 fn button_command_text(world: &World, command: &str, _team: &[TeamCommand]) -> Option<String> {
     if let Some(rest) = command.strip_prefix("AAPlay ") {
         let verb = rest.split_whitespace().next().unwrap_or("");
@@ -643,6 +684,17 @@ pub fn local_nation(b: &Battle) -> Option<String> {
     b.world.kingdoms.iter().find(|k| k.id == b.local).map(|k| k.nation.to_ascii_uppercase())
 }
 
+/// The floater uses zero-based slots while hotkeys_groups.txt names them
+/// group_1 through group_10 (the 0 key).
+fn group_slot(text: &str) -> Option<usize> {
+    let text = text.trim();
+    let slot = match text.strip_prefix("group_") {
+        Some(n) => n.parse::<usize>().ok()?.checked_sub(1)?,
+        None => text.parse().ok()?,
+    };
+    (slot < 10).then_some(slot)
+}
+
 impl GameHud {
     pub fn show(ui: &mut Ui, battle: Option<&Battle>) -> Self {
         let resources = load_resources(ui);
@@ -658,8 +710,7 @@ impl GameHud {
             page: load_button_info(ui, "SelectObservingKingdomPage"),
         };
         let team_commands = load_team_commands(ui);
-        let property_icons = load_property_icons(ui);
-        let research_art = load_research_art(ui);
+        let (property_icons, research_art) = load_property_art(ui);
         let names = super::names::Names::default();
         let view = View {
             battle,
@@ -685,12 +736,17 @@ impl GameHud {
             names: &names,
             groups: &[],
             armed: None,
+            abilities: &[],
         };
         let hud = Hud::show(ui, &view);
         drop(view);
         let mut g = GameHud {
             heard: Vec::new(),
             hud,
+            inputs: None,
+            refreshed_ms: 0,
+            message_state: None,
+            strings: ui.strings.clone(),
             resources,
             commands,
             formations,
@@ -704,17 +760,20 @@ impl GameHud {
             hovered: None,
             placing: None,
             debug_tint: None,
-            slot_tips: vec![None; 12],
+            slot_tip: None,
             formation_tips: Vec::new(),
             page: ActionPage::Main,
+            page_selection: Vec::new(),
             slot_commands: vec![None; 12],
             groups: Vec::new(),
             armed: None,
             last_hq: None,
             now_ms: 0,
             menu_open: false,
+            connections: Default::default(),
+            chat: Default::default(),
+            battle_files_enabled: false,
             game_over: false,
-            last_events: 0,
             seen_notices: 0,
             last_speed: None,
             panels: Default::default(),
@@ -747,8 +806,59 @@ impl GameHud {
 
     /// Per-frame update from the battle.
     pub fn update(&mut self, ui: &mut Ui, b: &Battle) {
+        // Changing directly between builders, or clearing the selection on the
+        // team page, must rebuild the new selection's normal command grid.
+        if self.page_selection != b.selection {
+            self.page_selection.clone_from(&b.selection);
+            self.page = ActionPage::Main;
+            self.hovered = None;
+            self.inputs = None;
+        }
         self.observing = b.local_kingdom().is_none();
         self.in_film = b.in_film();
+        // Real-time widgets, input and network status stay responsive even
+        // when paused or rendering several frames between world updates.
+        self.connections.update(ui, b.lan.as_ref(), self.now_ms);
+        self.chat.bind(ui, b.lan.as_ref());
+        let blink_pause = b.paused && !self.menu_open && (self.now_ms / 1000) % 2 == 0;
+        ui.with_widget("Game/DisplayPause", |w| w.set_visible(blink_pause));
+        ui.set_flag("Root/Game/ControlPanel/ButtonPause", aa_ui::state::widget_flag::SELECTED, b.paused);
+        ui.set_flag("Root/Game/ControlPanel/ButtonSupplyBorder", aa_ui::state::widget_flag::SELECTED, ui.uvars.get_bool("ViewShowZoneFriendlySupply"));
+        let configuration = ui.uvars.get_str("HotkeyConfiguration");
+        if configuration != self.hotkey_configuration {
+            self.hotkeys = ui.hotkey_table();
+            self.hotkey_configuration = configuration;
+            self.inputs = None;
+        }
+        self.names.update(&ui.store.root, &ui.strings, b);
+        let messages = (b.world.tick, b.world.actors.len(), b.local, b.speed.to_bits());
+        if self.message_state != Some(messages) || self.seen_notices != b.world.books.notices.len() {
+            self.messages(ui, b);
+            self.message_state = Some(messages);
+        }
+        self.panels.update(ui, b, &self.property_icons);
+        let inputs = HudInputs {
+            tick: b.world.tick,
+            actors: b.world.actors.len(),
+            local: b.local,
+            observer: self.observing,
+            observer_page: self.observer_page,
+            page: self.page.clone(),
+            hover: self.hovered,
+            placing: self.placing,
+            armed: self.armed.clone(),
+            tint: self.debug_tint,
+            ally: crate::net::game::has_human_ally(b),
+            groups_open: ui.uvars.get_bool("UIGroupFloaterIsOpen"),
+            abilities_open: ui.uvars.get_bool("UIAbilityFloaterIsOpen"),
+            show_time: ui.uvars.get_bool("ViewShowElapsedGameTime"),
+            camera_info: ui.uvars.get_bool("CameraInformation"),
+        };
+        if self.inputs.as_ref() == Some(&inputs) && self.heard.is_empty() && ui.now_ms.saturating_sub(self.refreshed_ms) < 1000 {
+            return;
+        }
+        self.refreshed_ms = ui.now_ms;
+        self.inputs = Some(inputs);
         if self.observing {
             self.observer_list = observer_kingdoms(&b.world, self.observer_page).0;
         }
@@ -773,11 +883,7 @@ impl GameHud {
                 self.page = ActionPage::Main;
             }
         }
-        self.names.update(&ui.store.root, &ui.strings, b);
-        self.messages(ui, b);
-        self.panels.update(ui, b, &self.property_icons);
         self.game_over = b.world.winner.is_some();
-        let strings = ui.strings.clone();
         // a selected division HQ shows its kingdom's general
         let general_portrait = match b.selection.as_slice() {
             [Unit::Org(o)] => b.world.orgs.get(*o as usize).filter(|o| hq_structure(&b.world, o).is_some()).and_then(|o| self.general_portrait(ui, b, o.kingdom)),
@@ -788,12 +894,13 @@ impl GameHud {
             [Unit::Actor(a)] => b.world.actor(*a).filter(|x| b.world.data.def(x.def).class == Some(DefClass::Building) && aa_play::production::hq_org(&b.world, x.id).is_some()).map(|x| x.id),
             _ => None,
         };
-        let view = View {
+        self.abilities = aa_play::special_ops::abilities(&b.world, b.local);
+        let mut view = View {
             battle: Some(b),
             resources: &self.resources,
             commands: &self.commands,
             page: &self.page,
-            ui_strings: Some(&strings),
+            ui_strings: Some(&self.strings),
             formations: &self.formations,
             command_all: &self.command_all,
             team_go: &self.team_go,
@@ -804,7 +911,7 @@ impl GameHud {
             team_commands: &self.team_commands,
             property_icons: &self.property_icons,
             research_art: &self.research_art,
-            hovered: self.hovered.as_deref(),
+            hovered: None,
             placing: self.placing,
             debug_tint: self.debug_tint,
             starting_experience: self.starting_experience,
@@ -812,33 +919,21 @@ impl GameHud {
             names: &self.names,
             groups: &self.groups,
             armed: self.armed.as_ref(),
+            abilities: &self.abilities,
         };
         let buttons = view.action_buttons();
         self.slot_commands = buttons.iter().map(|a| a.as_ref().map(|a| a.command.clone())).collect();
         self.slot_native = buttons.iter().map(|a| a.as_ref().filter(|a| a.enabled).and_then(|a| button_command_text(&b.world, &a.command, &self.team_commands))).collect();
         self.slot_enabled = buttons.iter().map(|a| a.as_ref().is_some_and(|a| a.enabled)).collect();
-        self.slot_tips = buttons.iter().map(|a| a.as_ref().and_then(|a| view.tip(ui, &a.command))).collect();
-        (self.formation_tips, self.formation_widget) = match view.selection() {
+        view.hovered = self.hovered.and_then(|i| self.slot_commands.get(i)).and_then(Option::as_deref);
+        self.slot_tip = view.hovered.and_then(|cmd| view.tip(ui, cmd));
+        let selection = view.selection();
+        (self.formation_tips, self.formation_widget) = match &selection {
             HudSelection::Company(c) => (c.formations.iter().map(|f| view.formation_name(f.id as usize)).collect(), Some("CompanyFormationButtons")),
             HudSelection::Group(g) => (g.formations.iter().map(|f| view.formation_name(f.id as usize)).collect(), Some("GroupFormationButtons")),
             _ => (Vec::new(), None),
         };
-        // OptionsHotkeySelect (0x67B650): a new configuration replaces the
-        // action and formation hotkeys
-        let configuration = ui.uvars.get_str("HotkeyConfiguration");
-        if configuration != self.hotkey_configuration {
-            self.hotkeys = ui.hotkey_table();
-            self.hotkey_configuration = configuration;
-        }
-        self.hud.update(ui, &view);
-        // Sync HUD status indicators (`game_interface_update` 0x612010):
-        // blinking DisplayPause, ButtonPause / ButtonSupplyBorder toggle highlights,
-        // UpkeepShortageIcon, and collapsible Group/Ability floaters.
-        let blink_pause = b.paused && !self.menu_open && (self.now_ms / 1000) % 2 == 0;
-        ui.with_widget("Game/DisplayPause", |w| w.set_visible(blink_pause));
-        ui.set_flag("Root/Game/ControlPanel/ButtonPause", aa_ui::state::widget_flag::SELECTED, b.paused);
-        let supply_on = ui.uvars.get_bool("ViewShowZoneFriendlySupply");
-        ui.set_flag("Root/Game/ControlPanel/ButtonSupplyBorder", aa_ui::state::widget_flag::SELECTED, supply_on);
+        self.hud.update_prepared(ui, &view, selection, buttons);
         let shortage = b.world.books.kingdom(b.local).is_some_and(|k| k.shortage_ratio > 0.0);
         ui.with_widget("Game/EconomyBar/UpkeepShortageIcon", |w| w.set_visible(shortage));
         if self.observing {
@@ -847,16 +942,8 @@ impl GameHud {
             for floater in ["Game/GroupFloater", "Game/FactionAbilitiesFloater"] {
                 ui.with_widget(floater, |w| w.set_visible(false));
             }
-        } else {
-            let g_open = ui.uvars.get_bool("UIGroupFloaterIsOpen");
-            ui.set_flag("Root/Game/GroupFloater/ShowButton", aa_ui::state::widget_flag::SELECTED, g_open);
-            ui.with_widget("Game/GroupFloater/Groups", |w| w.set_visible(g_open));
-            let a_open = ui.uvars.get_bool("UIAbilityFloaterIsOpen");
-            ui.set_flag("Root/Game/FactionAbilitiesFloater/ShowButton", aa_ui::state::widget_flag::SELECTED, a_open);
-            ui.with_widget("Game/FactionAbilitiesFloater/Abilities", |w| w.set_visible(a_open));
         }
         // the generals' ability buttons: enabled state and tooltips
-        self.abilities = aa_play::special_ops::abilities(&b.world, b.local);
         self.ability_tips = self.abilities.iter().map(|v| super::abilities::tip(ui, v)).collect();
         super::abilities::apply_enabled(ui, &self.abilities);
         // a truck is a simple actor in the original (SimpleActorDisplay: no
@@ -1124,7 +1211,6 @@ impl GameHud {
             .filter(|a| a.alive && w.data.def(a.def).captureable)
             .filter_map(|a| a.kingdom.map(|k| (a.id, k)))
             .collect();
-        self.last_events = b.frame_events.len();
     }
 
     /// Original `Esc` priority in battle: cancel armed order -> leave action sub-page
@@ -1149,9 +1235,19 @@ impl GameHud {
     /// HUD commands: action buttons, control panel buttons, game menu.
     /// `None` = not a HUD command; `Some(actions)` = handled.
     pub fn command(&mut self, ui: &mut Ui, cmd: &str) -> Option<Vec<GameAction>> {
+        // A toggle changes its own flags on release, even if the command is
+        // handled by chat and never reaches the script listeners. Refresh the
+        // authoritative button states without waiting for a simulation tick.
+        self.inputs = None;
+        if self.chat.command(ui, cmd) {
+            return Some(Vec::new());
+        }
         self.heard.push(cmd.to_string());
         if let Some(rest) = cmd.strip_prefix("SelectGroup ") {
-            return Some(rest.trim().parse::<usize>().ok().filter(|&i| i < 10).map(GameAction::SelectGroup).into_iter().collect());
+            return Some(group_slot(rest).map(GameAction::SelectGroup).into_iter().collect());
+        }
+        if let Some(rest) = cmd.strip_prefix("SaveGroup ") {
+            return Some(group_slot(rest).map(GameAction::SaveGroup).into_iter().collect());
         }
         if cmd == "CenterOnSelection" {
             return Some(vec![GameAction::CenterOnSelection]);
@@ -1209,7 +1305,13 @@ impl GameHud {
         }
         // the idle buttons (0x623520): "CycleSelection <kind>"
         if let Some(rest) = cmd.strip_prefix("CycleSelection") {
-            return Some(rest.trim().parse::<u32>().ok().map(GameAction::CycleIdle).into_iter().collect());
+            return Some(match rest.trim() {
+                "0" => vec![GameAction::CycleContext { backward: false }],
+                "100" => vec![GameAction::CycleContext { backward: true }],
+                "1" => vec![GameAction::CycleIdle(1)],
+                "2" => vec![GameAction::CycleIdle(2)],
+                _ => Vec::new(),
+            });
         }
         // the owned displays' toggles and close buttons
         if self.panels.command(ui, cmd) {
@@ -1250,6 +1352,11 @@ impl GameHud {
                 self.close_menu(ui);
                 vec![GameAction::SetPaused(false)]
             }
+            "DisplayConnectionStatus" => {
+                self.connections.show(ui);
+                vec![]
+            }
+            connection::CLOSE => vec![],
             "GamePause" => vec![GameAction::TogglePause],
             // ControlPanel ButtonSupplyBorder / ctrl-s: UVar
             // ViewShowZoneFriendlySupply (the button shows it selected,
@@ -1288,8 +1395,19 @@ impl GameHud {
                 self.page = ActionPage::Research(arg?);
                 None
             }
-            "recruit" => Some(GameAction::Recruit { building: arg?, def: arg2? }),
-            "research" => Some(GameAction::Research { building: arg?, index: arg2? as usize }),
+            // A purchase returns the selected building to its normal buttons
+            // immediately. Its production queue stays active. Both mouse and
+            // keyboard dispatch use this path. A location order still needs
+            // the map click, and cancelling a queue entry is a separate action.
+            "recruit" | "research" => {
+                let (building, item) = (arg?, arg2?);
+                self.page = ActionPage::Main;
+                Some(if verb == "recruit" {
+                    GameAction::Recruit { building, def: item }
+                } else {
+                    GameAction::Research { building, index: item as usize }
+                })
+            }
             "cancel_recruit" => Some(GameAction::CancelRecruit { building: arg?, index: arg2? as usize }),
             "stop" => Some(GameAction::Stop),
             "kill" => Some(GameAction::Target(TargetOrder::Attack)),
@@ -1328,9 +1446,10 @@ impl GameHud {
                 self.page = ActionPage::Team;
                 None
             }
+            "team_command" => Some(GameAction::Target(TargetOrder::TeamFlare(self.team_commands.get(arg? as usize)?.flare()?))),
             "team_back" => {
                 self.page = ActionPage::Main;
-                None
+                Some(GameAction::CancelTarget)
             }
             "command_cancel" => Some(GameAction::CancelTarget),
             _ => None,
@@ -1338,10 +1457,11 @@ impl GameHud {
     }
 
     /// The in-game menu dialog (`0x5C0C40` -> `0x61D3B0`, Init `0x61D5D0`).
-    fn open_menu(&mut self, ui: &mut Ui) {
+    pub(super) fn open_menu(&mut self, ui: &mut Ui) {
         if self.menu_open {
             return;
         }
+        self.chat.close(ui);
         let w = |c: C, n: &str| Widget::new(c, n, false);
         let mut d = Widget::new(C::TopLevel, "UI/Game/game_menu.tgi:GameMenuDialog", true);
         d.add_child(w(C::Label, "GamePausedLabel"));
@@ -1368,12 +1488,11 @@ impl GameHud {
         };
         let text = ui.strings.resolve(key);
         ui.set_label("GameMenuDialog/ButtonFinished", &text);
-        // 0x61D5D0 enables them from the session (0x76AD40); a battle cannot be saved
-        // or loaded in this port yet, so both stay disabled, as an unavailable item is.
+        // Only live, single-player custom battles can be resumed.
         for button in ["GameMenuDialog/ButtonLoad", "GameMenuDialog/ButtonSave"] {
-            ui.with_widget(button, |w| w.set_enabled(false));
+            ui.with_widget(button, |w| w.set_enabled(self.battle_files_enabled));
         }
-        ui.with_widget("GameMenuDialog/ButtonConnectionStatus", |w| w.set_enabled(false));
+        ui.with_widget("GameMenuDialog/ButtonConnectionStatus", |w| w.set_enabled(self.connections.enabled()));
         ui.layout();
         self.menu_open = true;
     }
@@ -1496,6 +1615,14 @@ impl GameHud {
         self.slot_commands.clone()
     }
 
+    pub(super) fn set_groups(&mut self, groups: &[Vec<Unit>]) {
+        if self.groups != groups {
+            self.groups.resize_with(groups.len(), Vec::new);
+            self.groups.clone_from_slice(groups);
+            self.inputs = None;
+        }
+    }
+
     /// The widget under the pointer: an action button's command is
     /// previewed in the economic impact bar.
     pub fn set_hover(&mut self, path: Option<&str>) {
@@ -1505,7 +1632,7 @@ impl GameHud {
                 Some(n) => n.split('/').next()?.parse::<usize>().ok()?,
                 None => 0,
             };
-            self.slot_commands.get(i).cloned().flatten()
+            Some(i)
         });
     }
 
@@ -1534,10 +1661,10 @@ impl GameHud {
         };
         if path.contains("ActionButtons/ActionButtonsButton") {
             let i = index("ActionButtonsButton")?;
-            return self.slot_tips.get(i).cloned().flatten();
+            return (self.hovered == Some(i)).then(|| self.slot_tip.clone()).flatten();
         }
         if path.contains("FormationButtons/FormationButton") {
-            let i = index("FormationButton")?;
+            let i = index("FormationButtons/FormationButton")?;
             return self.formation_tips.get(i).map(|n| (String::new(), n.clone()));
         }
         // the general ability items (0x6081B0)
@@ -1922,6 +2049,7 @@ struct View<'a> {
     names: &'a super::names::Names,
     groups: &'a [Vec<Unit>],
     armed: Option<&'a TargetOrder>,
+    abilities: &'a [aa_play::special_ops::AbilityView],
 }
 
 impl View<'_> {
@@ -2442,6 +2570,10 @@ impl View<'_> {
             });
             return Some((name.unwrap_or_else(|| self.name_or_empty(&info.name)), self.name_or_empty(&info.tooltip)));
         }
+        if cmd == "ChatActivateTeam" {
+            let chat = self.team_commands.iter().find(|t| t.id == "team_chat")?;
+            return Some((self.name_or_empty(&chat.name), self.name_or_empty(&chat.tooltip)));
+        }
         let rest = cmd.strip_prefix("AAPlay ")?;
         let mut it = rest.split_whitespace();
         let verb = it.next()?;
@@ -2764,7 +2896,7 @@ impl HudWorld for View<'_> {
 
     fn faction_abilities(&self) -> Vec<aa_ui::hud::HudAbility> {
         // the local general's special operations (ui/abilities.rs)
-        self.battle.map(|b| super::abilities::hud_items(&b.world, b.local)).unwrap_or_default()
+        super::abilities::hud_items(self.abilities)
     }
 
     fn group_textures(&self) -> Vec<Option<String>> {
@@ -2952,14 +3084,16 @@ impl HudWorld for View<'_> {
                     v
                 }
                 ActionPage::Team => {
-                    // the team commands (Data/Game/team_commands.tgi); flares to
-                    // allies are not implemented, so they stay disabled
+                    let allies = crate::net::game::has_human_ally(b);
                     let mut acts: Vec<(i32, HudAction)> = Vec::new();
                     for (i, t) in self.team_commands.iter().enumerate().filter(|(_, t)| !t.icon.is_empty()) {
                         if acts.iter().any(|(p, _)| *p == t.position) {
                             continue;
                         }
-                        acts.push((t.position, HudAction { texture: t.icon.clone(), command: format!("AAPlay team_command {i}"), enabled: false, selected: false, targeted: false, tint: None }));
+                        let chat = t.id == "team_chat";
+                        let command = if chat { "ChatActivateTeam".into() } else { format!("AAPlay team_command {i}") };
+                        let enabled = allies && (chat || t.flare().is_some());
+                        acts.push((t.position, HudAction { texture: t.icon.clone(), command, enabled, selected: false, targeted: false, tint: None }));
                     }
                     if !self.team_cancel.texture.is_empty() {
                         acts.push((self.team_cancel.index, HudAction { texture: self.team_cancel.texture.clone(), command: "AAPlay team_back".into(), enabled: true, selected: false, targeted: false, tint: None }));
@@ -3055,7 +3189,8 @@ impl HudWorld for View<'_> {
                     if (!own_orgs.is_empty() && fighting) || selected_structure(b).is_some() && !self.team_go.texture.is_empty() {
                         let building = selected_structure(b).is_some_and(|id| w.actor(id).is_some_and(|a| own(a.kingdom) && w.data.def(a.def).class == Some(DefClass::Building)));
                         if (!own_orgs.is_empty() && fighting) || building {
-                            acts.push((self.team_go.index, HudAction { texture: self.team_go.texture.clone(), command: "AAPlay team_page".into(), enabled: true, selected: false, targeted: false, tint: None }));
+                            let enabled = crate::net::game::has_human_ally(b);
+                            acts.push((self.team_go.index, HudAction { texture: self.team_go.texture.clone(), command: "AAPlay team_page".into(), enabled, selected: false, targeted: false, tint: None }));
                         }
                     }
                     // one regiment that attaches to HQs: hq_attach / hq_detach
@@ -3143,6 +3278,7 @@ impl HudWorld for View<'_> {
         })();
         if let Some(armed) = self.armed {
             let match_cmd: Option<String> = match armed {
+                TargetOrder::TeamFlare(kind) => self.team_commands.iter().position(|t| t.flare() == Some(*kind)).map(|i| format!("AAPlay team_command {i}")),
                 TargetOrder::Attack => Some("AAPlay kill".into()),
                 TargetOrder::Deploy(id) => Some(format!("AAPlay unpack {id}")),
                 TargetOrder::Move => Some("AAPlay move".into()),
@@ -3178,6 +3314,78 @@ impl HudWorld for View<'_> {
 #[cfg(test)]
 mod hotkey_tests {
     use super::*;
+
+    #[test]
+    fn formation_tips_follow_the_button_index_in_both_panels() {
+        let mut ui = Ui::new(aa_ui::fs::DataRoot::workspace_default(), aa_ui::layout::Screen { width: 1280, height: 720 });
+        let mut hud = GameHud::show(&mut ui, None);
+        hud.formation_tips = vec!["First".into(), "Second".into(), "Third".into()];
+        for panel in ["CompanyDisplay/FormationButtons", "GroupDisplay/GroupFormationButtons"] {
+            let path = format!("Root/Game/ControlPanel/ObjectDisplay/{panel}/FormationButton");
+            assert_eq!(hud.tooltip(&path).unwrap().1, "First");
+            assert_eq!(hud.tooltip(&format!("{path}#1")).unwrap().1, "Second");
+            assert_eq!(hud.tooltip(&format!("{path}#2/FormationButtonDecal")).unwrap().1, "Third");
+            assert!(hud.tooltip(&format!("{path}#3")).is_none());
+        }
+    }
+
+    #[test]
+    fn purchases_close_the_submenu_and_keep_the_order() {
+        let mut ui = Ui::new(aa_ui::fs::DataRoot::workspace_default(), aa_ui::layout::Screen { width: 1280, height: 720 });
+        let mut hud = GameHud::show(&mut ui, None);
+        for def in [23, 24] {
+            assert_eq!(hud.command(&mut ui, "AAPlay recruit_page 9"), Some(vec![]));
+            assert_eq!(hud.page, ActionPage::Recruit(9));
+            assert!(hud.action("recruit 9").is_none());
+            assert_eq!(hud.page, ActionPage::Recruit(9));
+            assert_eq!(hud.command(&mut ui, &format!("AAPlay recruit 9 {def}")),
+                       Some(vec![GameAction::Recruit { building: 9, def }]));
+            assert_eq!(hud.page, ActionPage::Main);
+        }
+        hud.action("research_page 9");
+        assert_eq!(hud.page, ActionPage::Research(9));
+        assert_eq!(hud.action("research 9 3"), Some(GameAction::Research { building: 9, index: 3 }));
+        assert_eq!(hud.page, ActionPage::Main);
+        hud.action("recruit_page 9");
+        assert_eq!(hud.action("cancel_recruit 9 0"), Some(GameAction::CancelRecruit { building: 9, index: 0 }));
+        assert_eq!(hud.page, ActionPage::Recruit(9));
+    }
+
+    #[test]
+    fn named_and_numbered_group_slots_agree() {
+        for i in 0..10 {
+            assert_eq!(group_slot(&format!("group_{}", i + 1)), Some(i));
+            assert_eq!(group_slot(&i.to_string()), Some(i));
+        }
+        for invalid in ["", "group_0", "group_11", "group_x", "10", "-1"] {
+            assert_eq!(group_slot(invalid), None);
+        }
+    }
+
+    #[test]
+    fn group_hotkeys_and_floater_issue_the_same_actions() {
+        let data = aa_ui::fs::DataRoot::workspace_default();
+        if !data.root().is_dir() {
+            return;
+        }
+        let mut ui = Ui::new(data, aa_ui::layout::Screen { width: 1024, height: 768 });
+        let mut hud = GameHud::show(&mut ui, None);
+        for backward in [false, true] {
+            hud.set_key_modifiers(false, backward, false);
+            assert_eq!(hud.hotkey(&mut ui, KeyCode::Tab), Some(vec![GameAction::CycleContext { backward }]));
+        }
+        hud.set_key_modifiers(false, false, false);
+        assert_eq!(hud.hotkey(&mut ui, KeyCode::F5), Some(vec![GameAction::CycleIdle(2)]));
+        assert_eq!(hud.hotkey(&mut ui, KeyCode::F6), Some(vec![GameAction::CycleIdle(1)]));
+        for (key, slot) in [(KeyCode::Digit1, 0), (KeyCode::Digit0, 9)] {
+            hud.set_key_modifiers(true, false, false);
+            assert_eq!(hud.hotkey(&mut ui, key), Some(vec![GameAction::SaveGroup(slot)]));
+            hud.set_key_modifiers(false, false, false);
+            let click = hud.command(&mut ui, &format!("SelectGroup {slot}"));
+            assert_eq!(click, Some(vec![GameAction::SelectGroup(slot)]));
+            assert_eq!(hud.hotkey(&mut ui, key), click);
+        }
+    }
 
     /// Every key the client maps has a name in the original's key table,
     /// and the action hotkeys' letters and digits are the table's.

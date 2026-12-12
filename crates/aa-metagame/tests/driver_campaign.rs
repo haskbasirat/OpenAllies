@@ -221,8 +221,7 @@ fn fast_mgai_option_reaches_the_state() {
     assert_eq!(c.state.fast_ai, 1);
 }
 
-#[test]
-fn a_waiting_battle_answers_the_dialog_queries() {
+fn campaign_awaiting_battle() -> Campaign {
     let data = data();
     let local = data.campaigns[0].default_kingdom;
     let mut c = Campaign::new(data, 0, Some(local), None, 5, Options::default()).unwrap();
@@ -237,6 +236,12 @@ fn a_waiting_battle_answers_the_dialog_queries() {
         ticks += 1;
         assert!(ticks < 100_000, "no battle in round {}", c.state.round);
     }
+    c
+}
+
+#[test]
+fn a_waiting_battle_answers_the_dialog_queries() {
+    let mut c = campaign_awaiting_battle();
     let t = c.pending_battle().unwrap().expect("a waiting battle has its territory");
     assert!(!c.side_armies(t, Side::Attacker).is_empty());
     assert!(!c.side_armies(t, Side::Defender).is_empty());
@@ -244,9 +249,56 @@ fn a_waiting_battle_answers_the_dialog_queries() {
     assert!((0.0..=1.0).contains(&odds), "{odds}");
     // 94D620: part of it only as the defender or on the local turn
     let defender = c.defending_kingdom(t).unwrap();
-    assert_eq!(c.local_involved().unwrap(), defender == Some(local) || c.local_turn());
+    assert_eq!(c.local_involved().unwrap(), defender == c.local || c.local_turn());
+    // Several UI frames can precede the next strategic tick. The dialog
+    // must not ask again, even if the campaign is paused on that frame.
+    assert!(c.battle_needs_answer().unwrap());
+    for action in ["playbattle", "cancelbattle", "quickbattle"] {
+        c.send_local(Campaign::command(action).unwrap()).unwrap();
+        assert!(c.battle_waiting().unwrap());
+        assert!(!c.battle_needs_answer().unwrap(), "duplicate {action}");
+        c.sent.pop();
+    }
     // the answer of the dialog ends the wait
     c.send_local(Campaign::command("quickbattle").unwrap()).unwrap();
     c.tick(&never_busy).unwrap();
     assert!(!c.battle_waiting().unwrap());
+}
+
+#[test]
+fn an_interrupted_battle_can_be_retried_or_resolved_after_reloading() {
+    let mut c = campaign_awaiting_battle();
+    let before = c.state.clone();
+    let territory = c.pending_battle().unwrap().unwrap();
+    let play = Campaign::command("playbattle").unwrap();
+    let quick = Campaign::command("quickbattle").unwrap();
+    c.send_local(play.clone()).unwrap();
+    c.cancel_rts_launch();
+    assert_eq!(c.state, before);
+    assert!(c.battle_needs_answer().unwrap());
+    c.send_local(play).unwrap();
+    c.tick(&never_busy).unwrap();
+    assert!(c.state.battle_play_requested);
+    let mut loaded = Campaign::from_state(c.data.clone(), c.state.clone(), c.local, 5, Options::default());
+    c.cancel_rts_launch();
+    for campaign in [&mut c, &mut loaded] {
+        assert!(campaign.battle_needs_answer().unwrap());
+        assert_eq!(campaign.pending_battle().unwrap(), Some(territory));
+        assert_eq!(campaign.state.rng, before.rng);
+        campaign.send_local(quick.clone()).unwrap();
+        campaign.tick(&never_busy).unwrap();
+        assert!(!campaign.battle_waiting().unwrap());
+        assert_eq!(campaign.state.results.len(), before.results.len() + 1);
+    }
+}
+
+#[test]
+fn computer_campaigns_reach_the_end_of_the_war() {
+    for ci in 0..5 {
+        let (c, t) = headless(ci, 1234, 100);
+        eprintln!("campaign {ci}: round {} {t:?}", c.state.round);
+        assert!(c.state.game_over && !c.won.is_empty(), "campaign {ci} has no winner");
+        assert!(t.ai_failed.is_empty(), "campaign {ci}: {:?}", t.ai_failed);
+        assert!(t.battles > 0 && t.kills > 0, "campaign {ci} skipped battles");
+    }
 }

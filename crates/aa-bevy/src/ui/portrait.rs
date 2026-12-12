@@ -44,9 +44,19 @@ struct PortraitModel {
     max: Vec3,
 }
 
+/// The worker never touches the renderer. Only the finished meshes and decoded
+/// textures are handed back to Bevy, with one texture per model URL and kind.
+struct PreparedPortrait {
+    parts: Vec<(Mesh, aa_assets::Material, Option<usize>)>,
+    textures: Vec<Image>,
+    camera: Option<NifCamera>,
+    min: Vec3,
+    max: Vec3,
+}
+
 #[derive(Resource, Default)]
 pub struct Portraits {
-    store: Option<Option<aa_assets::AssetStore>>,
+    loading: Option<(String, std::thread::JoinHandle<Option<PreparedPortrait>>)>,
     models: HashMap<String, Option<Arc<PortraitModel>>>,
     shown: Option<(String, UVec2)>,
     entities: Vec<Entity>,
@@ -105,46 +115,77 @@ fn nif_camera(bytes: &[u8]) -> Option<NifCamera> {
     Some(NifCamera { eye: to_render(pos), dir, up, fov, near: near.max(0.01), far: far.max(near + 1.0) })
 }
 
-impl Portraits {
-    fn load(&mut self, path: &str, data: &aa_ui::fs::DataRoot, meshes: &mut Assets<Mesh>, materials: &mut Assets<OriginalMaterial>, images: &mut Assets<Image>) -> Option<Arc<PortraitModel>> {
-        if let Some(m) = self.models.get(path) {
-            return m.clone();
+impl PreparedPortrait {
+    fn decode(path: &str, root: &std::path::Path, data: &aa_ui::fs::DataRoot) -> Option<Self> {
+        let store = crate::preload::store(root).ok()?;
+        let model = store.load_model(path).ok()?.prepare().ok()?;
+        let mut parts = Vec::new();
+        let mut textures = Vec::new();
+        let mut slots = HashMap::new();
+        let (mut min, mut max) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        for mesh in model.meshes.into_iter().filter(|m| !m.indices.is_empty()) {
+            for v in &mesh.vertices {
+                let p = Vec3::from(v.position);
+                min = min.min(p);
+                max = max.max(p);
+            }
+            let texture = mesh.material.texture.as_ref().and_then(|url| {
+                let kind = crate::scene::kind(&mesh.material, crate::scene::NEUTRAL_TEAM);
+                *slots.entry((url.clone(), kind)).or_insert_with(|| {
+                    let image = crate::textures::load(&store, url, kind).ok()?;
+                    textures.push(image);
+                    Some(textures.len() - 1)
+                })
+            });
+            parts.push((crate::scene::model_mesh(&mesh), mesh.material, texture));
         }
-        let store = self.store.get_or_insert_with(|| super::reconstruction_root().and_then(|r| aa_assets::AssetStore::open(r).ok())).clone();
-        let loaded = (|| {
-            let store = store?;
-            let model = store.load_model(path).ok()?.prepare().ok()?;
-            let mut parts = Vec::new();
-            let (mut min, mut max) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-            for mesh in model.meshes.iter().filter(|m| !m.indices.is_empty()) {
-                for v in &mesh.vertices {
-                    let p = Vec3::from(v.position);
-                    min = min.min(p);
-                    max = max.max(p);
-                }
-                let texture = mesh.material.texture.as_ref().and_then(|t| crate::textures::load(&store, t, crate::scene::kind(&mesh.material, crate::scene::NEUTRAL_TEAM)).ok()).map(|i| images.add(i));
-                let mut mat = crate::scene::standard(&mesh.material, texture);
-                // the HUD's own lighting, no fog
-                mat.extension.params.flags.w = 1.0;
-                mat.extension.params.sun.w = 1.0;
-                parts.push((meshes.add(crate::scene::model_mesh(mesh)), materials.add(mat)));
+        if parts.is_empty() {
+            return None;
+        }
+        // The truck NIF, for example, has an unrelated camera.
+        let camera = path.to_ascii_lowercase().contains("portrait").then(|| data.find(path)).flatten()
+            .and_then(|p| std::fs::read(p).ok()).and_then(|b| nif_camera(&b));
+        Some(Self { parts, textures, camera, min, max })
+    }
+
+    fn upload(self, meshes: &mut Assets<Mesh>, materials: &mut Assets<OriginalMaterial>, images: &mut Assets<Image>) -> PortraitModel {
+        let textures: Vec<_> = self.textures.into_iter().map(|i| images.add(i)).collect();
+        let parts = self.parts.into_iter().map(|(mesh, material, slot)| {
+            let mut mat = crate::scene::standard(&material, slot.map(|i| textures[i].clone()));
+            mat.extension.params.flags.w = 1.0;
+            mat.extension.params.sun.w = 1.0;
+            (meshes.add(mesh), materials.add(mat))
+        }).collect();
+        PortraitModel { parts, camera: self.camera, min: self.min, max: self.max }
+    }
+}
+
+impl Portraits {
+    fn request(&mut self, path: &str, front: &super::front::Front) {
+        // One outstanding decode bounds memory while rapidly changing units.
+        // When it completes only the currently selected portrait is shown.
+        if self.loading.is_some() || self.models.contains_key(path) {
+            return;
+        }
+        let root = front.root.clone();
+        let data = front.ui.store.root.clone();
+        let model = path.to_owned();
+        match std::thread::Builder::new().name("portrait".into()).spawn(move || PreparedPortrait::decode(&model, &root, &data)) {
+            Ok(job) => self.loading = Some((path.to_owned(), job)),
+            Err(e) => {
+                warn!("portrait {path}: {e}");
+                self.models.insert(path.to_owned(), None);
             }
-            if parts.is_empty() {
-                return None;
-            }
-            // a portrait model's own NiCamera frames it; other models (a
-            // truck: USATruck.nif carries an unrelated camera) are framed
-            // from their bounds
-            let portrait = path.to_ascii_lowercase().contains("portrait");
-            let camera = data.find(path).filter(|_| portrait).and_then(|p| std::fs::read(p).ok()).and_then(|b| nif_camera(&b));
-            debug!("portrait {path}: {} parts, bounds {min} .. {max}, camera {camera:?}", parts.len());
-            Some(Arc::new(PortraitModel { parts, camera, min, max }))
-        })();
-        if loaded.is_none() {
+        }
+    }
+
+    fn poll(&mut self, meshes: &mut Assets<Mesh>, materials: &mut Assets<OriginalMaterial>, images: &mut Assets<Image>) {
+        let Some((path, job)) = self.loading.take_if(|(_, job)| job.is_finished()) else { return };
+        let model = job.join().ok().flatten().map(|p| Arc::new(p.upload(meshes, materials, images)));
+        if model.is_none() {
             warn!("portrait model {path} did not load");
         }
-        self.models.insert(path.to_string(), loaded.clone());
-        loaded
+        self.models.insert(path, model);
     }
 
     fn clear(&mut self, commands: &mut Commands) {
@@ -163,6 +204,8 @@ impl Portraits {
 pub fn update(
     mut commands: Commands,
     mut p: ResMut<Portraits>,
+    battle: Option<Res<crate::session::Battle>>,
+    mut initial: Local<Option<String>>,
     mut draw: ResMut<UiDraw>,
     front: Res<super::front::Front>,
     time: Res<Time>,
@@ -173,29 +216,74 @@ pub fn update(
     mut images: ResMut<Assets<Image>>,
     mut cameras: Query<&mut Camera>,
 ) {
-    // the banner preview: the selected organization's composed banner
-    draw.banner = banners.selected.as_ref().and_then(|m| std_materials.get(m)).and_then(|m| m.base_color_texture.clone());
-    let group: std::collections::HashMap<u32, Handle<Image>> = banners.by_org.iter().filter_map(|(o, m)| Some((*o, std_materials.get(m)?.base_color_texture.clone()?))).collect();
-    if draw.group_banners != group {
-        draw.group_banners = group;
+    // Prime the first offscreen 3D view while the battlefield is opening.
+    // The local Corps is usually the first selection. Resolve the model from
+    // this battle, and never publish a portrait until the HUD asks for it.
+    if let Some(b) = battle.as_ref().filter(|b| b.is_added()) {
+        *initial = b.world.actors.iter().find_map(|a| {
+            if !a.alive || a.kingdom != Some(b.local) || a.org.is_some() {
+                return None;
+            }
+            let def = b.world.data.def(a.def);
+            (def.class == Some(aa_play::DefClass::Building) && !def.recruits.is_empty()).then(|| def.model.clone()).flatten()
+        });
+        if let Some(model) = initial.as_deref() {
+            p.request(model, &front);
+        }
+    } else if battle.is_none() {
+        *initial = None;
     }
-    let found = draw.list.commands.iter().find_map(|c| match &c.kind {
-        aa_ui::draw::DrawKind::External { rect, model: Some(model), .. } if c.widget.ends_with("PortraitButton/Portrait") => Some((*rect, model.clone())),
-        _ => None,
-    });
+    if p.loading.is_some() {
+        p.poll(&mut meshes, &mut materials, &mut images);
+    }
+    // the banner preview: the selected organization's composed banner
+    let draw = draw.as_mut();
+    draw.banner = banners.selected.as_ref().and_then(|m| std_materials.get(m)).and_then(|m| m.base_color_texture.clone());
+    // Only the selected minis need banner handles, not the whole army.
+    draw.group_banners.clear();
+    let mut found = None;
+    for c in &draw.list.commands {
+        let aa_ui::draw::DrawKind::External { rect, model: Some(model), .. } = &c.kind else { continue };
+        if c.widget.ends_with("PortraitButton/Portrait") {
+            found = Some((*rect, model));
+        } else if let Some(id) = model.strip_prefix("banner:").and_then(|o| o.parse::<u32>().ok())
+            && let Some(image) = banners.by_org.get(&id).and_then(|m| std_materials.get(m)).and_then(|m| m.base_color_texture.as_ref())
+        {
+            draw.group_banners.insert(id, image.clone());
+        }
+    }
+    let visible = found.is_some();
+    if visible {
+        *initial = None;
+    } else if front.page == super::front::Page::Game
+        && let Some(model) = initial.as_ref()
+        && let Some(widget) = front.ui.widget("Root/Game/ControlPanel/ObjectDisplay/CompanyDisplay/PortraitButton/Portrait")
+    {
+        let rect = widget.root.outer.rect;
+        if rect.r > rect.l && rect.b > rect.t {
+            found = Some((rect, model));
+        }
+    }
     let Some((rect, model)) = found.filter(|_| matches!(front.page, super::front::Page::Game | super::front::Page::Campaign)) else {
-        if p.shown.is_some() {
+        // Keep one completed static view in the battle. Reselecting the
+        // same model can reuse the image without another 3D render pass.
+        let complete = p.camera.is_some_and(|e| cameras.get(e).is_ok_and(|cam| !cam.is_active));
+        if p.shown.is_some() && !(front.page == super::front::Page::Game && complete) {
             p.clear(&mut commands);
         }
         draw.portrait = None;
         return;
     };
     let size = UVec2::new(((rect.r - rect.l).round() as u32).max(1), ((rect.b - rect.t).round() as u32).max(1));
-    let key = (model.clone(), size);
-    if p.shown.as_ref() != Some(&key) {
+    if p.shown.as_ref().is_none_or(|(path, old_size)| path != model || size != *old_size) {
         p.clear(&mut commands);
-        let data = front.ui.store.root.clone();
-        let Some(m) = p.load(&model, &data, &mut meshes, &mut materials, &mut images) else {
+        let Some(m) = p.models.get(model).cloned() else {
+            p.request(model, &front);
+            draw.portrait = None;
+            return;
+        };
+        let key = (model.clone(), size);
+        let Some(m) = m else {
             draw.portrait = None;
             p.shown = Some(key);
             return;
@@ -275,7 +363,8 @@ pub fn update(
             && cam.is_active
         {
             cam.is_active = false;
+            *initial = None;
         }
     }
-    draw.portrait = p.image.clone().filter(|_| !p.entities.is_empty());
+    draw.portrait = p.image.clone().filter(|_| visible && !p.entities.is_empty());
 }

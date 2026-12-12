@@ -411,9 +411,10 @@ fn assign(c: &Ctx<'_, '_>, player: &mut Player, hostile: &mut [Hostile], actors:
         if h.assigned > need {
             continue;
         }
-        for d in deferred.drain(..) {
-            actors.insert(0, d);
-        }
+        let target = match h.thing {
+            Unit::Actor(a) => TargetRef::Actor(a),
+            Unit::Org(o) => TargetRef::Org(o),
+        };
         actors.sort_by(|&a, &b| {
             let (a, b) = (c.view.orgs[a].pos.distance_squared(h.pos), c.view.orgs[b].pos.distance_squared(h.pos));
             a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal)
@@ -422,11 +423,18 @@ fn assign(c: &Ctx<'_, '_>, player: &mut Player, hostile: &mut [Hostile], actors:
             let o = actors.remove(0);
             let ov = &c.view.orgs[o];
             if ov.cv <= 0.0 {
-                deferred.insert(0, o);
+                deferred.push(o);
                 continue;
             }
             let state = player.rai.states.get(&ov.id).copied();
             if state.is_some_and(|s| s.kind == StateKind::Attack && s.target == Some(h.thing)) {
+                continue;
+            }
+            // 4D4FF0 checks all members on both sides. Settlements use
+            // a move onto the target and do not require an attack ability.
+            let w = c.view.world;
+            if !h.city && !crate::combat::any_member_ability(w, &w.combat, ov.id, target) {
+                deferred.push(o);
                 continue;
             }
             h.assigned += ov.cv;
@@ -435,6 +443,9 @@ fn assign(c: &Ctx<'_, '_>, player: &mut Player, hostile: &mut [Hostile], actors:
             let units = vec![Unit::Org(ov.id)];
             commands.push(if h.city { Command::Follow { kingdom: me, units, target: h.actor } } else { Command::Attack { kingdom: me, units, target: h.actor } });
         }
+        // Preserve their order for the next thing or the caller's next pass,
+        // even if every candidate was deferred.
+        actors.splice(..0, deferred.drain(..));
     }
 }
 

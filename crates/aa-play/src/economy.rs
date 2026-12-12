@@ -344,10 +344,22 @@ impl values::World for Values<'_> {
         }
         Ok(Modifier { flags, factor4c: F32::ZERO, factor60: F32::ZERO, production_adjustments: table.into_iter().map(f).collect() })
     }
-    /// TransportComponent +C0 (what a transport carries): aa-play transports
-    /// carry nothing it accounts for.
-    fn transport_vector(&self, _transport: u32, _kind: VectorKind) -> Result<Vec<F32>, values::Error> {
-        Ok(vec![F32::ZERO; self.world.data.resources.len()])
+    /// The TransportComponent caches the paid cost and the full upkeep of
+    /// a recruit while it is carried. An empty or summoned flight pays zero.
+    fn transport_vector(&self, transport: u32, kind: VectorKind) -> Result<Vec<F32>, values::Error> {
+        let Some(Thing::Actor(a)) = Thing::of(Id::from_raw(transport)) else {
+            return Err(err("not a transport actor"));
+        };
+        let payment = self.world.books.actor(a).and_then(|b| b.transport.as_ref()).and_then(|t| t.payment.as_ref());
+        let Some(payment) = payment else {
+            return Ok(vec![F32::ZERO; self.world.data.resources.len()]);
+        };
+        let values = match kind {
+            VectorKind::Cost => &payment.cost,
+            VectorKind::Upkeep => &payment.upkeep,
+            VectorKind::Production => return Err(err("no transport production vector")),
+        };
+        Ok(values.iter().copied().map(F32).collect())
     }
     fn layout_slot_count(&self, organization: u32) -> Result<usize, values::Error> {
         let o = self.org_of(organization)?;
@@ -449,6 +461,9 @@ fn key(world: &World, t: Thing) -> u64 {
             mix(x.slot.map_or(u64::MAX, u64::from));
             mix(b.map_or(0, |b| u64::from(b.out_of_supply) | u64::from(b.supply_stock > 0.0) << 1 | u64::from(b.constructing) << 3 | u64::from(b.disabled) << 4));
             mix(b.map_or(0, |b| b.properties.len() as u64));
+            if let Some(transport) = b.and_then(|b| b.transport.as_ref()).filter(|t| t.payment.is_some()) {
+                mix(u64::from(transport.cargo));
+            }
             let (rev, hc) = tech(x.kingdom);
             mix(rev);
             mix(hc);

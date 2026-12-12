@@ -374,6 +374,11 @@ fn replace(world: &mut World, old: ActorId, def: DefId, pos: Vec2, facing: f32) 
         n.slot = slot;
     }
     if let Some(o) = org {
+        // Member removal checks the departing leader's unpacked flag.
+        // Installing the replacement first reverses the gate for both
+        // deploying a truck and packing an HQ back into one.
+        let old_def = world.actors[old as usize].def;
+        crate::combat::member_replaced(world, o, old_def);
         for m in world.orgs[o as usize].members.iter_mut() {
             if *m == old {
                 *m = new;
@@ -384,9 +389,6 @@ fn replace(world: &mut World, old: ActorId, def: DefId, pos: Vec2, facing: f32) 
         // goal follows it (0x57C800 -> 0x57C680), the regiment's unpack state
         // still current.
         crate::movement::member_replaced(world, o, old, new);
-        // (combat) 0x4F6760 destroys the old thing: 0x57CD70's morale loss.
-        let old_def = world.actors[old as usize].def;
-        crate::combat::member_replaced(world, o, old_def);
     }
     for r in world.orgs.iter_mut() {
         if r.hq == Some(old) {

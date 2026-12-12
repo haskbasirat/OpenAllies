@@ -26,7 +26,6 @@ pub const PAGE: u32 = 1024;
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 struct CellKey {
-    face: String,
     px: i32,
     gdiplus: bool,
     bold: bool,
@@ -49,7 +48,6 @@ pub struct Cell {
 
 struct Page {
     image: Handle<Image>,
-    pixels: Vec<u8>,
     x: u32,
     y: u32,
     row: u32,
@@ -59,7 +57,7 @@ struct Page {
 pub struct GlyphAtlas {
     data: aa_ui::fs::DataRoot,
     fonts: HashMap<(String, bool, bool), Option<FontArc>>,
-    cells: HashMap<CellKey, Option<Cell>>,
+    cells: HashMap<String, HashMap<CellKey, Option<Cell>>>,
     pages: Vec<Page>,
 }
 
@@ -112,7 +110,6 @@ impl GlyphAtlas {
     /// The atlas cell of a glyph, rendered on first use.
     pub fn cell(&mut self, face: &FontFace, c: u32, images: &mut Assets<Image>) -> Option<Cell> {
         let key = CellKey {
-            face: face.face.to_ascii_lowercase(),
             px: face.px,
             gdiplus: face.gdiplus,
             bold: face.bold,
@@ -123,12 +120,13 @@ impl GlyphAtlas {
             brightness: (face.shadow_brightness * 255.0) as u8,
             c,
         };
-        if let Some(cell) = self.cells.get(&key) {
+        // Don't allocate a lowercase copy of the face name per visible glyph.
+        if let Some(cell) = self.cells.get(&face.face).and_then(|cells| cells.get(&key)) {
             return *cell;
         }
         let rendered = self.font(face).and_then(|f| render(&f, face, c));
         let cell = rendered.map(|(w, h, rgba)| self.place(w, h, &rgba, images));
-        self.cells.insert(key, cell);
+        self.cells.entry(face.face.clone()).or_default().insert(key, cell);
         cell
     }
 
@@ -140,8 +138,8 @@ impl GlyphAtlas {
         };
         if !self.pages.last().is_some_and(fits) {
             let pixels = vec![0u8; (PAGE * PAGE * 4) as usize];
-            let image = images.add(make_image(PAGE, PAGE, pixels.clone(), Variant::default(), true));
-            self.pages.push(Page { image, pixels, x: 0, y: 0, row: 0, dirty: false });
+            let image = images.add(make_image(PAGE, PAGE, pixels, Variant::default(), true));
+            self.pages.push(Page { image, x: 0, y: 0, row: 0, dirty: false });
         }
         let index = self.pages.len() - 1;
         let p = self.pages.last_mut().unwrap();
@@ -151,10 +149,19 @@ impl GlyphAtlas {
             p.row = 0;
         }
         let (x, y) = (p.x, p.y);
+        // Dynamic pages retain their CPU data. Write the small cell directly
+        // instead of cloning all 4 MiB every time a new character appears.
+        // One tracked access per page is enough to schedule the GPU upload.
+        let image = if p.dirty {
+            images.get_mut_untracked(&p.image)
+        } else {
+            images.get_mut(&p.image).map(|image| image.into_inner())
+        }.expect("glyph atlas image");
+        let pixels = image.data.as_mut().expect("glyph atlas pixels");
         for row in 0..h {
             let src = (row * w * 4) as usize;
             let dst = (((y + row) * PAGE + x) * 4) as usize;
-            p.pixels[dst..dst + (w * 4) as usize].copy_from_slice(&rgba[src..src + (w * 4) as usize]);
+            pixels[dst..dst + (w * 4) as usize].copy_from_slice(&rgba[src..src + (w * 4) as usize]);
         }
         p.x += w + 1;
         p.row = p.row.max(h);
@@ -162,12 +169,9 @@ impl GlyphAtlas {
         Cell { page: index, x, y, w, h }
     }
 
-    /// Upload the pages that received glyphs this frame.
-    pub fn flush(&mut self, images: &mut Assets<Image>) {
-        for p in self.pages.iter_mut().filter(|p| p.dirty) {
-            if let Some(mut img) = images.get_mut(&p.image) {
-                img.data = Some(p.pixels.clone());
-            }
+    /// Start a fresh change-tracking interval for the next draw list.
+    pub fn finish_frame(&mut self) {
+        for p in &mut self.pages {
             p.dirty = false;
         }
     }
@@ -233,4 +237,29 @@ fn render(font: &FontArc, face: &FontFace, c: u32) -> Option<(u32, u32, Vec<u8>)
         }
     }
     Some((w, h, rgba))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atlas_edits_reuse_page_storage_and_keep_previous_cells() {
+        let mut glyphs = GlyphAtlas::new(aa_ui::fs::DataRoot::new("."));
+        let mut images = Assets::<Image>::default();
+        let first = glyphs.place(1, 1, &[11; 4], &mut images);
+        let image = glyphs.page_image(first.page).unwrap();
+        let start = images.get(&image).unwrap().data.as_ref().unwrap().as_ptr();
+        let second = glyphs.place(1, 1, &[22; 4], &mut images);
+        glyphs.finish_frame();
+        let third = glyphs.place(1, 1, &[33; 4], &mut images);
+        glyphs.finish_frame();
+        let pixels = images.get(&image).unwrap().data.as_ref().unwrap();
+        assert_eq!(pixels.as_ptr(), start);
+        for (cell, byte) in [(first, 11), (second, 22), (third, 33)] {
+            let at = ((cell.y * PAGE + cell.x) * 4) as usize;
+            assert_eq!(cell.page, first.page);
+            assert_eq!(&pixels[at..at + 4], &[byte; 4]);
+        }
+    }
 }

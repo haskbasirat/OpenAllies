@@ -99,6 +99,52 @@ fn set_ve_active(w: &mut Widget, on: bool) {
     }
 }
 
+// Borrow the path as we walk. Only a control being updated or a picked
+// widget needs a string. Count all earlier siblings of its name, even
+// hidden or detached ones, exactly as child_segments does.
+enum Path<'a> {
+    Base(&'a str),
+    Child(&'a Self, &'a str, &'a [Widget]),
+}
+impl Path<'_> {
+    fn append(&self, out: &mut String) {
+        use std::fmt::Write;
+        match self {
+            Self::Base(prefix) => out.push_str(prefix),
+            Self::Child(parent, name, earlier) => {
+                parent.append(out);
+                let name = name.trim_start_matches('/');
+                out.push('/');
+                out.push_str(name);
+                let k = earlier.iter().filter(|c| c.name.trim_start_matches('/').eq_ignore_ascii_case(name)).count();
+                if k != 0 {
+                    write!(out, "#{k}").unwrap();
+                }
+            }
+        }
+    }
+}
+
+impl Path<'_> {
+    fn owned(&self) -> String {
+        let mut path = String::with_capacity(96);
+        self.append(&mut path);
+        path
+    }
+}
+
+/// Visit active controls in tree order. An active dropdown's list lives
+/// in the overlay, but a closed one can still have pending row updates.
+fn visit_controls(w: &Widget, path: &Path<'_>, overlay: bool, visit: &mut impl FnMut(&Widget, &Path<'_>, bool)) {
+    if w.flags & wf::ACTIVE != 0 && matches!(w.class, C::Listbox | C::Editbox | C::MessageLog) {
+        visit(w, path, overlay);
+    }
+    for (i, c) in w.children.iter().enumerate() {
+        let child = Path::Child(path, &c.name, &w.children[..i]);
+        visit_controls(c, &child, overlay || detached(w, c), visit);
+    }
+}
+
 impl Ui {
     pub fn geo(&self) -> Geo {
         let (sx, sy) = ui_scale(self.screen, self.reference, self.precision);
@@ -165,6 +211,10 @@ impl Ui {
     }
 
     fn activate_rec(&mut self, path: &str) {
+        self.activate_subtree(path, false);
+    }
+
+    fn activate_subtree(&mut self, path: &str, laid_out: bool) {
         let Some(w) = self.widget(path) else { return };
         let class = w.class;
         let kids: Vec<(String, bool)> = w
@@ -191,7 +241,7 @@ impl Ui {
         }
         for (kid, skip) in kids {
             if !skip {
-                self.activate_rec(&kid);
+                self.activate_subtree(&kid, laid_out);
             }
         }
         match class {
@@ -205,7 +255,11 @@ impl Ui {
             }
             C::DropDown => {
                 self.dropdown_place(path);
-                self.dropdown_update_selected(path);
+                if laid_out {
+                    self.dropdown_bind_selected(path);
+                } else {
+                    self.dropdown_update_selected(path);
+                }
             }
             C::Viewport | C::MessageLog => self.viewport_update(path, false),
             _ => {}
@@ -485,8 +539,8 @@ impl Ui {
 
     /// Per-frame update (`0x5D4A30`) with Refresh `0x5D42C0` and the
     /// scroll range `0x5D31B0`.
-    fn listbox_update(&mut self, path: &str) {
-        let Some(lb) = self.widget(path).and_then(|w| w.listbox()).cloned() else { return };
+    fn listbox_update(&mut self, path: &str) -> bool {
+        let Some(lb) = self.widget(path).and_then(|w| w.listbox()).cloned() else { return false };
         let count = lb.items.len();
         let mut created = false;
         let mut slots = lb.slots;
@@ -549,6 +603,7 @@ impl Ui {
                 k::set_max(w, (count as i32 - lb.num_visible) as f32, g);
             }
         }
+        created
     }
 
     /// Add an entry (text, param); returns its index.
@@ -676,12 +731,16 @@ impl Ui {
 
     /// `UpdateSelected` (`0x5D4390`).
     fn dropdown_update_selected(&mut self, path: &str) {
+        self.layout();
+        self.dropdown_bind_selected(path);
+    }
+
+    fn dropdown_bind_selected(&mut self, path: &str) {
         let lbp = format!("{path}/Listbox");
         let entry = self
             .widget(&lbp)
             .and_then(|l| l.listbox())
             .and_then(|l| l.selection.first().map(|&i| (i, l.items[i].clone())));
-        self.layout();
         self.bind_item(&format!("{path}/SelectedItem"), entry);
     }
 
@@ -761,6 +820,13 @@ impl Ui {
     pub fn dropdown_select(&mut self, path: &str, idx: usize) {
         self.listbox_select(&format!("{path}/Listbox"), idx, false);
         self.dropdown_update_selected(path);
+    }
+
+    /// Staging fills four lists per player after laying out the whole roster.
+    /// Updating an entry leaves the selected item's bounds unchanged.
+    pub(crate) fn dropdown_select_laid_out(&mut self, path: &str, idx: usize) {
+        self.listbox_select(&format!("{path}/Listbox"), idx, false);
+        self.dropdown_bind_selected(path);
     }
 
     /// Select and notify (`0x5D5230` -> `0x5D50A0` -> `0x5D0B10`).
@@ -864,6 +930,24 @@ impl Ui {
             v.total += h;
         }
         self.viewport_update(path, false);
+    }
+
+    /// Populate a cleared viewport of fixed-height staging rows. Attach all
+    /// rows before activating their controls, so their label widths and the
+    /// scrollbar's range require one measurement pass for the entire roster.
+    pub(crate) fn viewport_fill_rows(&mut self, path: &str, rows: Vec<Widget>) {
+        let panel_path = format!("{path}/ItemPanel");
+        let Some(panel) = self.widget_mut(&panel_path) else { return };
+        let active = panel.flags & wf::ACTIVE != 0;
+        for row in rows {
+            panel.add_child(row);
+        }
+        self.layout();
+        if active {
+            self.activate_subtree(&panel_path, true);
+        }
+        self.viewport_refresh(path);
+        self.layout();
     }
 
     /// AddChild (`0x5F0080`, append) to the widget at `parent`; a child
@@ -1504,8 +1588,12 @@ impl Ui {
     /// Per-frame update (`vtable+0x0C` of the controls), then the queue.
     pub fn update(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
-        self.update_controls();
-        self.run_queue();
+        // All ordinary rows have already been rebound. Only new widgets,
+        // dirty detached rows or callbacks can require another walk.
+        let recheck = self.update_controls();
+        if recheck || !self.queue.is_empty() {
+            self.run_queue();
+        }
         self.layout();
     }
 
@@ -1564,43 +1652,40 @@ impl Ui {
         self.layout();
     }
 
-    fn update_controls(&mut self) {
+    fn update_controls(&mut self) -> bool {
         if !self.movers.is_empty() {
             self.update_movers();
         }
         let mut lists = Vec::new();
         let mut edits = Vec::new();
         let mut logs = Vec::new();
-        fn walk(w: &Widget, p: String, lists: &mut Vec<String>, edits: &mut Vec<String>, logs: &mut Vec<String>) {
-            if w.flags & wf::ACTIVE != 0 {
-                match w.class {
-                    C::Listbox => lists.push(p.clone()),
-                    C::Editbox => edits.push(p.clone()),
-                    C::MessageLog => logs.push(p.clone()),
-                    _ => {}
-                }
+        let mut recheck = false;
+        let root = Path::Base(self.root.name.trim_start_matches('/'));
+        visit_controls(&self.root, &root, false, &mut |w, path, overlay| {
+            if overlay {
+                recheck |= w.listbox().is_some_and(|l| l.first_dirty >= 0);
+                return;
             }
-            for (c, s) in w.children.iter().zip(child_segments(w)) {
-                if detached(w, c) {
-                    continue;
-                }
-                walk(c, format!("{p}/{s}"), lists, edits, logs);
+            match w.class {
+                C::Listbox => lists.push(path.owned()),
+                C::Editbox => edits.push(path.owned()),
+                C::MessageLog => logs.push(path.owned()),
+                _ => {}
             }
-        }
-        let root = self.root.name.trim_start_matches('/').to_string();
-        walk(&self.root, root, &mut lists, &mut edits, &mut logs);
+        });
         for p in logs {
             self.message_log_update(&p);
         }
-        for dd in self.overlay.clone() {
+        for dd in &self.overlay {
             lists.push(format!("{dd}/Listbox"));
         }
         for p in lists {
-            self.listbox_update(&p);
+            recheck |= self.listbox_update(&p);
         }
         for p in edits {
             self.editbox_update(&p);
         }
+        recheck
     }
 
     /// Run the deferred callbacks (`0x5C3EB0` queue).
@@ -1652,20 +1737,13 @@ impl Ui {
 
     /// Rebind list rows after callbacks changed them.
     fn update_controls_light(&mut self) {
-        let dirty: Vec<String> = {
-            let mut v = Vec::new();
-            fn walk(w: &Widget, p: String, out: &mut Vec<String>) {
-                if w.class == C::Listbox && w.listbox().is_some_and(|l| l.first_dirty >= 0) && w.flags & wf::ACTIVE != 0 {
-                    out.push(p.clone());
-                }
-                for (c, s) in w.children.iter().zip(child_segments(w)) {
-                    walk(c, format!("{p}/{s}"), out);
-                }
+        let mut dirty = Vec::new();
+        let root = Path::Base(self.root.name.trim_start_matches('/'));
+        visit_controls(&self.root, &root, false, &mut |w, path, _| {
+            if w.class == C::Listbox && w.listbox().is_some_and(|l| l.first_dirty >= 0) {
+                dirty.push(path.owned());
             }
-            let root = self.root.name.trim_start_matches('/').to_string();
-            walk(&self.root, root, &mut v);
-            v
-        };
+        });
         for p in dirty {
             self.listbox_update(&p);
         }
@@ -1673,131 +1751,76 @@ impl Ui {
 
     // ------------------------------------------------------------ pointer
 
-    /// Topmost widget taking input under the point (respecting render_threshold,
-    /// `intercept_pick` modal blockers, and ignoring tooltip overlays).
+    /// The topmost interactive widget. Tooltip overlays never take input.
     pub fn pick(&self, x: f32, y: f32) -> Option<String> {
-        enum Hit {
-            None,
-            Blocked,
-            Widget(String),
-        }
-        fn rec(w: &Widget, p: String, x: f32, y: f32, render_level: i32) -> Hit {
-            if !crate::state::widget_shown(w.flags, w.render_threshold, render_level) || !w.loaded || w.name == "ToolTipGame" || w.name == "ToolTipShared" {
-                return Hit::None;
-            }
-            if w.class.internals_ported() {
-                let segs = child_segments(w);
-                for (c, seg) in w.children.iter().zip(segs).rev() {
-                    if detached(w, c) {
-                        continue;
-                    }
-                    match rec(c, format!("{p}/{seg}"), x, y, render_level) {
-                        Hit::None => {}
-                        hit => return hit,
-                    }
-                }
-            }
-            if w.root.outer.rect.contains(x, y) {
-                if interactive(w) {
-                    // the minimap picks only inside its diamond (0x5E9400)
-                    if let Some(crate::controls::Control::MiniMap(m)) = w.control.as_deref() {
-                        let rect = w.sub_ve.as_ref().map(|v| v.layout.outer.rect).unwrap_or(w.root.outer.rect);
-                        if !crate::minimap::inside(&crate::minimap::quad(m, rect), (x, y)) {
-                            return Hit::None;
-                        }
-                    }
-                    return Hit::Widget(p);
-                }
-                if w.flags & crate::press_pick::INTERCEPT_PICK != 0 {
-                    return Hit::Blocked;
-                }
-            }
-            Hit::None
-        }
-        for dd in self.overlay.iter().rev() {
-            if let Some(lb) = self.widget(dd).and_then(|d| d.child("Listbox")) {
-                match rec(lb, format!("{dd}/Listbox"), x, y, self.render_level) {
-                    Hit::Widget(hit) => return Some(hit),
-                    Hit::Blocked => return None,
-                    Hit::None => {}
-                }
-            }
-        }
-        let root = self.root.name.trim_start_matches('/').to_string();
-        let hit = match &self.modal {
-            Some(m) => {
-                let w = self.root.children.iter().find(|c| c.name.trim_start_matches('/') == m.trim_start_matches('/'))?;
-                rec(w, format!("{root}/{}", w.name.trim_start_matches('/')), x, y, self.render_level)
-            }
-            None => rec(&self.root, root, x, y, self.render_level),
-        };
-        match hit {
-            Hit::Widget(p) => Some(p),
-            _ => None,
-        }
+        self.pick_at(x, y, false)
     }
 
-    /// Topmost widget eligible for a tooltip under `(x, y)`: includes non-interactive
-    /// widgets (`Decal`, `Label`, `StatusBar`, `Panel`) that carry a tooltip or dynamic
-    /// tooltip, while still respecting `render_threshold`, `overlay`, `modal`, and
-    /// `intercept_pick` blockers.
+    /// Also consider non-interactive widgets with static or dynamic tooltips.
     pub fn pick_tooltip(&self, x: f32, y: f32) -> Option<String> {
+        self.pick_at(x, y, true)
+    }
+
+    fn pick_at(&self, x: f32, y: f32, tooltips: bool) -> Option<String> {
         enum Hit {
             None,
             Blocked,
             Widget(String),
         }
-        fn has_tip(w: &Widget) -> bool {
-            !w.tooltip.is_empty() || !w.tooltip_name.is_empty()
-        }
-        fn rec(w: &Widget, p: String, x: f32, y: f32, render_level: i32) -> Hit {
+        fn rec(w: &Widget, path: &Path<'_>, x: f32, y: f32, render_level: i32, tooltips: bool) -> Hit {
             if !crate::state::widget_shown(w.flags, w.render_threshold, render_level) || !w.loaded || w.name == "ToolTipGame" || w.name == "ToolTipShared" {
                 return Hit::None;
             }
             if w.class.internals_ported() {
-                let segs = child_segments(w);
-                for (c, seg) in w.children.iter().zip(segs).rev() {
+                for (i, c) in w.children.iter().enumerate().rev() {
                     if detached(w, c) {
                         continue;
                     }
-                    match rec(c, format!("{p}/{seg}"), x, y, render_level) {
+                    let child = Path::Child(path, &c.name, &w.children[..i]);
+                    match rec(c, &child, x, y, render_level, tooltips) {
                         Hit::None => {}
                         hit => return hit,
                     }
                 }
             }
-            if w.root.outer.rect.contains(x, y) {
-                if interactive(w) || has_tip(w) {
-                    if let Some(crate::controls::Control::MiniMap(m)) = w.control.as_deref() {
-                        let rect = w.sub_ve.as_ref().map(|v| v.layout.outer.rect).unwrap_or(w.root.outer.rect);
-                        if !crate::minimap::inside(&crate::minimap::quad(m, rect), (x, y)) {
-                            return Hit::None;
-                        }
+            if !w.root.outer.rect.contains(x, y) {
+                return Hit::None;
+            }
+            if interactive(w) || (tooltips && (!w.tooltip.is_empty() || !w.tooltip_name.is_empty())) {
+                // The minimap picks only inside its diamond (0x5E9400).
+                if let Some(crate::controls::Control::MiniMap(m)) = w.control.as_deref() {
+                    let rect = w.sub_ve.as_ref().map(|v| v.layout.outer.rect).unwrap_or(w.root.outer.rect);
+                    if !crate::minimap::inside(&crate::minimap::quad(m, rect), (x, y)) {
+                        return Hit::None;
                     }
-                    return Hit::Widget(p);
                 }
-                if w.flags & crate::press_pick::INTERCEPT_PICK != 0 {
-                    return Hit::Blocked;
-                }
+                let mut out = String::with_capacity(96);
+                path.append(&mut out);
+                return Hit::Widget(out);
+            }
+            if w.flags & crate::press_pick::INTERCEPT_PICK != 0 {
+                return Hit::Blocked;
             }
             Hit::None
         }
         for dd in self.overlay.iter().rev() {
             if let Some(lb) = self.widget(dd).and_then(|d| d.child("Listbox")) {
-                match rec(lb, format!("{dd}/Listbox"), x, y, self.render_level) {
+                let prefix = Path::Base(dd);
+                let path = Path::Child(&prefix, "Listbox", &[]);
+                match rec(lb, &path, x, y, self.render_level, tooltips) {
                     Hit::Widget(hit) => return Some(hit),
                     Hit::Blocked => return None,
                     Hit::None => {}
                 }
             }
         }
-        let root = self.root.name.trim_start_matches('/').to_string();
+        let root = Path::Base(self.root.name.trim_start_matches('/'));
         let hit = match &self.modal {
             Some(m) => {
                 let w = self.root.children.iter().find(|c| c.name.trim_start_matches('/') == m.trim_start_matches('/'))?;
-                rec(w, format!("{root}/{}", w.name.trim_start_matches('/')), x, y, self.render_level)
+                rec(w, &Path::Child(&root, &w.name, &[]), x, y, self.render_level, tooltips)
             }
-            None => rec(&self.root, root, x, y, self.render_level),
+            None => rec(&self.root, &root, x, y, self.render_level, tooltips),
         };
         match hit {
             Hit::Widget(p) => Some(p),

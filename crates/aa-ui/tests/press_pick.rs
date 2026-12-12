@@ -70,3 +70,55 @@ fn a_hidden_widget_does_not_shadow_the_world() {
     ui.layout();
     assert_eq!(ui.press_target_5c3bc0(x, y), PressTarget::VWorld);
 }
+
+#[test]
+fn world_hover_matches_native_press_on_real_hud_grids_and_edges() {
+    for (width, height) in [(1024, 768), (1280, 720), (1920, 1080)] {
+        let (mut ui, _hud) = hud(width, height);
+        let compare = |ui: &Ui| {
+            let arena = ui.press_pick();
+            let compare_at = |x: i16, y: i16| {
+                let expected = arena.target(arena.press(None, x, y)) == PressTarget::VWorld;
+                assert_eq!(ui.over_world_5c3bc0(x, y), expected, "{width}x{height} ({x},{y})");
+            };
+            for y in (-1..=height).step_by(19) {
+                for x in (-1..=width).step_by(23) {
+                    compare_at(x as i16, y as i16);
+                }
+            }
+            for ve in &arena.arena.ves {
+                for [l, t, r, b] in [ve.outer_20, ve.client_54] {
+                    compare_at(l as i16, t as i16);
+                    compare_at(r as i16, b as i16);
+                }
+            }
+        };
+        compare(&ui);
+        // Hidden interfaces remain in the focus list while active.
+        let mut top = aa_ui::widget::Widget::new(aa_ui::widget::WidgetClass::TopLevel, "Focus", false);
+        top.flags |= aa_ui::state::widget_flag::ACTIVE;
+        ui.root.children.push(top);
+        compare(&ui);
+    }
+}
+
+#[test]
+#[ignore = "benchmark the per-frame world check with original HUD assets"]
+fn compare_world_hover_time() {
+    let (ui, _hud) = hud(1280, 720);
+    let measure = |f: &dyn Fn(i16, i16) -> bool| {
+        let mut hits = Vec::with_capacity(3600);
+        let start = std::time::Instant::now();
+        for y in (8..720).step_by(16) {
+            for x in (8..1280).step_by(16) {
+                hits.push(f(x, y));
+            }
+        }
+        (hits, start.elapsed())
+    };
+    let (expected, before) = measure(&|x, y| ui.press_target_5c3bc0(x, y) == PressTarget::VWorld);
+    let (actual, after) = measure(&|x, y| ui.over_world_5c3bc0(x, y));
+    assert_eq!(expected, actual);
+    assert!(actual.contains(&true) && actual.contains(&false));
+    eprintln!("{} identical world checks in {after:?} vs {before:?} with arena reconstruction", actual.len());
+}

@@ -143,11 +143,6 @@ pub enum Action {
     SessionLost,
 }
 
-#[derive(Default)]
-struct Warm {
-    data: Option<Arc<Data>>,
-}
-
 /// Makes the path of a join again: a game with a password asks, and the next
 /// attempt is a new connection.
 pub type TransportMaker = Box<dyn FnMut() -> aa_netcode::Result<Box<dyn Transport>> + Send + Sync>;
@@ -179,18 +174,17 @@ pub struct Lan {
     pub node: SharedNode,
     events: Arc<Mutex<Vec<LanEvent>>>,
     root: PathBuf,
-    data: Arc<Mutex<Warm>>,
+    data: Arc<std::sync::OnceLock<Result<Arc<Data>, String>>>,
     warming: bool,
     /// The lobby's dialog on show.
     dialog: Option<&'static str>,
     /// The staging screen shows this session (rebuild on change).
     dirty: bool,
-    /// The source the host's `Custom` was last synchronized to.
-    source: Option<NetSource>,
+    /// Last map and rule values applied to this peer's staging screen.
+    source: Option<(NetSource, Vec<lobby::WorldRule>)>,
     /// A battle is linked to the node.
     pub in_battle: bool,
     pub local_name: String,
-    pub own_ready: bool,
     /// The file the digest of every world tick goes to (`AA_LAN_DIGEST`).
     digest_path: Option<PathBuf>,
     resolving: Option<Resolving>,
@@ -284,7 +278,6 @@ impl Lan {
             source: None,
             in_battle: false,
             local_name: String::new(),
-            own_ready: false,
             digest_path: std::env::var_os("AA_LAN_DIGEST").map(PathBuf::from),
             resolving: None,
             joining: None,
@@ -308,7 +301,7 @@ impl Lan {
     /// The registries and maps of a session, in the background from the moment
     /// the multiplayer menu opens (`RequestMultiplayer`).
     pub fn warm(&mut self, ui: &Ui, custom: &mut Custom) {
-        if self.warming {
+        if self.warming || custom.warming() {
             return;
         }
         self.warming = true;
@@ -318,47 +311,47 @@ impl Lan {
         let strings = ui.strings.clone();
         let countdown = ui.avars.get("LaunchCountdownTime").and_then(|v| aa_ui::node::unquote(v).trim().parse().ok()).unwrap_or(5);
         let game = data::GameParts::of(custom.game_data(ui));
+        let maps = custom.map_loader(store.clone());
         std::thread::spawn(move || {
+            let started = std::time::Instant::now();
             let cache = crate::session::own_profile().map(|p| p.join("lan-registries.json"));
             let reg = match NativeRegistries::load_v14(&root, cache.as_deref()) {
                 Ok(r) => r,
                 Err(e) => {
                     warn!("lan: the registries did not load: {e}");
+                    let _ = slot.set(Err(e.to_string()));
                     return;
                 }
             };
-            let maps: Vec<_> = crate::ui::gamedata::list_maps(&store).iter().filter_map(|p| crate::ui::gamedata::read_map(&store, p)).collect();
+            let maps = maps();
             let rules = crate::preload::game_data(&root).ok();
             let rule = |name: &str, default: f32| rules.as_ref().and_then(|d| d.rule_ci(name)).unwrap_or(default);
-            let data = Data::new(reg, game, &maps, store, strings, countdown, rule);
-            if let Ok(mut s) = slot.lock() {
-                s.data = Some(data);
-            }
+            let data = Data::new(reg, game, &maps, store, strings, countdown, rule, units(&depot_checksums(&root)));
+            info!("lan: session data prepared in {} ms", started.elapsed().as_millis());
+            let _ = slot.set(Ok(data));
         });
     }
 
-    fn wait_data(&self) -> Option<Arc<Data>> {
-        for _ in 0..600 {
-            if let Ok(s) = self.data.lock()
-                && let Some(d) = &s.data
-            {
-                return Some(d.clone());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        None
+    pub fn preparation(&self) -> Option<Result<(), &str>> {
+        self.data.get().map(|ready| ready.as_ref().map(|_| ()).map_err(String::as_str))
     }
 
-    fn config(&self, password: Vec<u16>) -> LanConfig {
-        let version = aa_parity::recording::GameVersion::load(&self.game_root()).ok();
-        let (v, b) = version.map_or((String::new(), String::new()), |g| (g.version, g.application));
+    fn session_data(&self) -> Option<Arc<Data>> {
+        self.data.get()?.as_ref().ok().cloned()
+    }
+
+    fn config(&self, ui: &Ui, data: &Data, password: Vec<u16>) -> LanConfig {
+        // These are the same AVars_version and AVars_AA values already
+        // loaded by the UI. Opening the archive here rehashes all of Data.rwd
+        // on the render thread every time the player connects or hosts.
+        let avar = |key| units(&ui.avars.get(key).map(aa_ui::node::unquote).unwrap_or_default());
         LanConfig {
             name: units(&self.local_name),
             password,
-            version: units(&v),
-            build: units(&b),
+            version: avar("Version"),
+            build: avar("ApplicationIDS"),
             data_checksum: STOCK_DATA_CHECKSUM,
-            depot_checksums: units(&depot_checksums(&self.game_root())),
+            depot_checksums: data.depot_checksums.clone(),
             mods: Vec::new(),
             player_id: PlayerId { name: units(&self.local_name), serial: player_serial(), a: 0, b: 0, c: 0 },
         }
@@ -507,7 +500,7 @@ impl Lan {
     /// fresh profile): RMC `StagingMultiPlayerDefaultRMCIds`, its size and team
     /// format.
     fn create(&mut self, ui: &mut Ui, custom: &mut Custom) -> Action {
-        let Some(data) = self.wait_data() else {
+        let Some(data) = self.session_data() else {
             warn!("lan: no session data");
             return Action::None;
         };
@@ -541,7 +534,7 @@ impl Lan {
             ports_to_try: tries,
             bind,
         };
-        let config = self.config(Vec::new());
+        let config = self.config(ui, &data, Vec::new());
         match LanNode::host(&config, &options, launch, Box::new(ArcData(data.clone()))) {
             Ok(node) => self.hosted(node, &format),
             Err(e) => {
@@ -572,7 +565,7 @@ impl Lan {
     /// lobby; everything else is [`Self::create`]'s. The staging opens on the
     /// action this returns (`Front::lan_action`, `Action::Staging`).
     pub fn host_with(&mut self, ui: &mut Ui, transport: Box<dyn Transport>, game_name: &str, password: &str, max_players: i32, allow_observers: bool) -> Result<Action, String> {
-        let data = self.wait_data().ok_or("no session data")?;
+        let data = self.session_data().ok_or("no session data")?;
         let rmc = ui.avars.get("StagingMultiPlayerDefaultRMCIds").map(aa_ui::node::unquote).unwrap_or_default();
         let w = ui.avars.float("StagingMultiPlayerDefaultRMCWidth").unwrap_or(384.0);
         let h = ui.avars.float("StagingMultiPlayerDefaultRMCHeight").unwrap_or(384.0);
@@ -585,7 +578,7 @@ impl Lan {
         launch.state.field_18 = 4;
         launch.state.field_1c = 1;
         let options = HostOptions { game_name: units(game_name), password: units(password), max_players, allow_observers, port: 0, ports_to_try: 0, bind: Ipv4Addr::UNSPECIFIED };
-        let config = self.config(Vec::new());
+        let config = self.config(ui, &data, Vec::new());
         let node = LanNode::host_on(transport, &config, &options, launch, Box::new(ArcData(data))).map_err(|e| e.to_string())?;
         Ok(self.hosted(node, &format))
     }
@@ -629,11 +622,11 @@ impl Lan {
     /// `0x651A10` / `0x6523C0`: TGC_AdminNode::RequestJoin 0x75D390 and the box
     /// `0x64A350`.
     fn start_join(&mut self, ui: &mut Ui, addr: SocketAddr, label: String, mut maker: Option<TransportMaker>, password: String) -> Action {
-        let Some(data) = self.wait_data() else {
+        let Some(data) = self.session_data() else {
             warn!("lan: no session data");
             return Action::None;
         };
-        let config = self.config(units(&password));
+        let config = self.config(ui, &data, units(&password));
         let node = match maker.as_mut() {
             Some(make) => make().and_then(|t| LanNode::join_on(t, &config, addr, Box::new(ArcData(data)))),
             None => LanNode::join(&config, addr, Box::new(ArcData(data))),
@@ -794,26 +787,24 @@ impl Lan {
     /// The staging commands of a networked session; `None` passes it on to
     /// `Custom` (dialogs, the exit box).
     pub fn staging_command(&mut self, ui: &mut Ui, custom: &mut Custom, cmd: &str, widget: &str) -> Option<Action> {
-        // the map dialogs' choice: the host's orders (0x75EEB0, 0x75F760)
-        if let Some(rest) = cmd.strip_prefix("StagingReady ") {
-            // 0x65CFD0: TGC_SetPlayerReadyStatusOrderRequest
-            let on = rest.trim() != "0";
-            self.with_node(|node| {
-                if let Some(me) = node.local_player() {
-                    let _ = node.request(d::SET_READY_REQUEST, &[Field::Player(me), Field::Uint { width: 32, value: u32::from(on) }]);
-                }
-            });
-            self.own_ready = on;
+        if matches!(cmd, "ChatToggleWhisper" | "StagingWhisper") || cmd.starts_with("ChatOpenPlayer ") {
+            // A double/right click also requests a whisper. Leave no active
+            // channel until the player explicitly picks All or Team.
+            for name in ["AllToggle", "TeamToggle", "WhisperToggle"] {
+                ui.set_flag(&format!("{FILTERS}/{name}"), aa_ui::state::widget_flag::SELECTED, false);
+            }
+            send_message(ui, "Whisper is unavailable. Select All or Team to send.");
             return Some(Action::None);
         }
-        if cmd == "StagingReady %d" || cmd == "StagingReady" {
-            let on = !self.own_ready;
+        if cmd == "StagingReady" || cmd.starts_with("StagingReady ") {
+            // The two no_auto_toggle buttons dispatch the literal "%d".
+            // Base their next state on the server-confirmed status.
             self.with_node(|node| {
-                if let Some(me) = node.local_player() {
-                    let _ = node.request(d::SET_READY_REQUEST, &[Field::Player(me), Field::Uint { width: 32, value: u32::from(on) }]);
-                }
+                let Some(me) = node.local_player() else { return };
+                let Some(player) = node.session().players.iter().find(|p| p.id == me) else { return };
+                let Some(on) = ready_choice(cmd, player.status) else { return };
+                let _ = node.request(d::SET_READY_REQUEST, &[Field::Player(me), Field::Uint { width: 32, value: u32::from(on) }]);
             });
-            self.own_ready = on;
             return Some(Action::None);
         }
         match cmd {
@@ -824,43 +815,100 @@ impl Lan {
                 return Some(Action::None);
             }
             // 0x69D6C0 MoveHere: this player into the slot's kingdom
-            "StagingMoveHere" => {
-                if let Some(ids) = custom.selected_net_slot_ids().or_else(|| custom.net_slot_ids(ui, widget)) {
+            "StagingMoveHere" | "StagingMoveToTeam" | "StagingMoveToObserver" => {
+                let target = match cmd {
+                    "StagingMoveToTeam" => custom.selected_net_team_seat(),
+                    "StagingMoveToObserver" => Some(String::new()),
+                    _ => custom.selected_net_slot_ids().or_else(|| custom.net_slot_ids(ui, widget)),
+                };
+                if let Some(ids) = target {
                     self.with_node(|node| {
-                        if let Some(me) = node.local_player() {
+                        if let Some(me) = node.local_player() && (!ids.is_empty() || node.session().options.allow_observers) {
                             let _ = node.request(d::SET_PLAYER_KINGDOM_REQUEST, &[Field::Player(me), Field::Text(units(&ids))]);
                         }
                     });
                 }
                 return Some(Action::None);
             }
-            "StagingMoveToObserver" => {
+            "StagingKick" | "StagingSwapWithAI" => {
+                let kingdom = custom.selected_net_slot_ids();
+                let observer = custom.selected_net_observer();
                 self.with_node(|node| {
-                    if let Some(me) = node.local_player() {
-                        let _ = node.request(d::SET_PLAYER_KINGDOM_REQUEST, &[Field::Player(me), Field::Text(Vec::new())]);
+                    let Some(me) = node.local_player() else { return };
+                    let people = &node.session().players;
+                    let selected = if let Some(ids) = &kingdom {
+                        people.iter().find(|p| text(&p.kingdom).eq_ignore_ascii_case(ids))
+                    } else {
+                        observer.and_then(|i| people.iter().filter(|p| !p.ai && !p.film && p.kingdom.is_empty()).nth(i))
+                    };
+                    let Some((id, ai)) = selected.map(|p| (p.id, p.ai)) else { return };
+                    if cmd == "StagingSwapWithAI" && ai {
+                        let _ = node.request(d::SWAP_PLAYER_KINGDOMS_REQUEST, &[Field::Player(me), Field::Player(id)]);
+                    } else if cmd == "StagingKick" && node.role() == lan::Role::Host && id != me {
+                        if ai {
+                            // Releasing an AI removes it without disconnecting its owner.
+                            let _ = node.request(d::SET_PLAYER_KINGDOM_REQUEST, &[Field::Player(id), Field::Text(Vec::new())]);
+                        } else {
+                            let _ = node.request(d::KICK_PLAYER_REQUEST, &[Field::Player(id)]);
+                        }
                     }
                 });
                 return Some(Action::None);
             }
-            // the chat line (`ChatMessage`, public 0x755E00)
+            "ChatToggleAll" | "ChatToggleTeam" => {
+                ui.focus_editbox(STAGING_EDIT);
+                return Some(Action::None);
+            }
             "ChatMessage" => {
-                let path = "Root/StagingMenu/StagingChatPanel/MessageLogPanel/MessageEditbox";
-                let line = ui.editbox_text(path).unwrap_or_default();
-                if !line.is_empty() {
-                    ui.editbox_set_text(path, "");
+                let line = ui.editbox_text(STAGING_EDIT).unwrap_or_default();
+                if !line.trim().is_empty() {
+                    let Some(kind) = staging_chat_scope(ui) else {
+                        send_message(ui, "Message not sent. Select All or Team.");
+                        return Some(Action::None);
+                    };
+                    let mut sent = false;
                     self.with_node(|node| {
-                        let _ = node.request(d::PUBLIC_CHAT_REQUEST, &[Field::Uint { width: 32, value: 0 }, Field::Uint { width: 32, value: 0 }, Field::Text(units(&line))]);
+                        if kind == d::TEAM_CHAT_REQUEST {
+                            let Some(me) = node.session().players.iter().find(|p| Some(p.id) == node.local_player()) else { return };
+                            if !me.kingdom.is_empty() && !StagingFrame(custom).same_team(node.session(), me.id, me.id) {
+                                return;
+                            }
+                        }
+                        sent = matches!(node.request(kind, &[Field::Uint { width: 32, value: 0 }, Field::Uint { width: 32, value: 0 }, Field::Text(units(&line))]), Ok(true));
                     });
+                    if sent {
+                        ui.editbox_set_text(STAGING_EDIT, "");
+                    } else {
+                        send_message(ui, "Message not sent. Check your team and connection.");
+                    }
                 }
                 return Some(Action::None);
             }
             _ => {}
+        }
+        if let Some(name) = cmd.strip_prefix("StagingSetPlayerName ") {
+            let name = name.trim().trim_matches('"').trim();
+            if !name.is_empty() {
+                self.with_node(|node| {
+                    if let Some(me) = node.local_player() {
+                        let _ = node.request(d::SET_PLAYER_NAME_REQUEST, &[Field::Player(me), Field::Text(units(name))]);
+                    }
+                });
+            }
+            return Some(Action::None);
         }
         if let Some(arg) = cmd.strip_prefix("StagingSelectSAI ") {
             // 0x69CDC0: an AI in the slot (TGC_CreateExplicitAIOrder), `_open`
             // takes its kingdom, and 0x7744C0 destroys an AI without one
             let arg = arg.trim().trim_matches('"').to_string();
             if let Some(ids) = custom.net_slot_ids(ui, widget) {
+                let game = custom.game_data(ui);
+                let sai = game.sais.iter().find(|s| s.ids.eq_ignore_ascii_case(&arg) && s.selectable);
+                let nation = sai.and_then(|s| s.nation.as_deref()).and_then(|id| game.nation(id));
+                let faction = sai.and_then(|s| s.faction.as_deref());
+                if arg != "_open" && arg != "_random" && sai.is_none() {
+                    return Some(Action::None);
+                }
                 self.with_node(|node| {
                     let session = node.session();
                     let holder = session.players.iter().find(|p| text(&p.kingdom).eq_ignore_ascii_case(&ids)).map(|p| (p.id, p.ai));
@@ -874,16 +922,50 @@ impl Lan {
                         }
                         let profile = if arg == "_random" { Vec::new() } else { units(&arg) };
                         let name = units("Computer");
-                        let _ = node.request(d::CREATE_EXPLICIT_AI_REQUEST, &[Field::Text(units(&ids)), Field::Text(profile), Field::Text(name)]);
+                        if matches!(node.request(d::CREATE_EXPLICIT_AI_REQUEST, &[Field::Text(units(&ids)), Field::Text(profile), Field::Text(name)]), Ok(true)) {
+                            // The profile ID alone does not set the country's
+                            // record. Replicate its defaults just like a pick.
+                            if let Some(n) = nation {
+                                request_choice(node, &ids, "Nation", &n.ids);
+                            }
+                            if let Some(f) = faction {
+                                request_choice(node, &ids, "Faction", f);
+                            }
+                        }
                     }
                 });
             }
             return Some(Action::None);
         }
-        if let Some(format) = cmd.strip_prefix("TeamFormatDropdown ") {
-            let format = format.trim().trim_matches('"').to_string();
+        if let Some(value) = cmd.strip_prefix("TeamFormatDropdown ").or_else(|| cmd.strip_prefix("StagingCustomTeams ")) {
+            let value = value.trim().trim_matches('"');
+            let custom_entry = cmd.starts_with("StagingCustomTeams ");
+            if value == "team_format_custom" && !custom_entry {
+                // "Custom" opens an editor. It is not itself a format to
+                // send to the session (which would close every seat).
+                let ok = ui.strings.resolve("#button_ok");
+                let cancel = ui.strings.resolve("#button_cancel");
+                let prompt = aa_ui::message_box::MessageBoxRequest {
+                    text: "Enter team sizes separated by v, such as 1v1 or 2v2.".into(),
+                    buttons: vec![(ok, "StagingCustomTeams \"%s\"".into()), (cancel, String::new())],
+                };
+                ui.show_prompt_box(aa_ui::message_box::SHARED, prompt, &custom.net_format());
+                self.dirty = true;
+                return Some(Action::None);
+            }
+            let format = if custom_entry {
+                let Some(format) = custom.net_custom_format(value) else {
+                    box_ok(ui, "Those teams do not fit this map. Choose at least two sides and check the available seats.".into());
+                    return Some(Action::None);
+                };
+                format
+            } else {
+                value.to_string()
+            };
             self.with_node(|node| {
-                let _ = node.request(d::SET_TEAMS_REQUEST, &[Field::Text(units(&format))]);
+                if node.role() == lan::Role::Host {
+                    let _ = node.request(d::SET_TEAMS_REQUEST, &[Field::Text(units(&format))]);
+                }
             });
             return Some(Action::None);
         }
@@ -892,22 +974,9 @@ impl Lan {
 
     /// Nation, faction, handicap of a slot (0x69E080 / 0x69C1E0 / 0x69C2F0).
     pub fn staging_select(&mut self, ui: &mut Ui, custom: &mut Custom, widget: &str, param: &str) {
-        let which = widget.rsplit('/').find(|s| matches!(*s, "Nation" | "Faction" | "Handicap")).unwrap_or("").to_string();
+        let Some(which) = widget.rsplit('/').find(|s| matches!(*s, "Nation" | "Faction" | "Handicap")) else { return };
         let Some(ids) = custom.net_slot_ids(ui, widget) else { return };
-        let def = (!param.starts_with('_')).then(|| param.to_string());
-        let data = self.data.lock().ok().and_then(|s| s.data.clone());
-        let Some(data) = data else { return };
-        let (descriptor, registry) = match which.as_str() {
-            "Nation" => (d::SET_KINGDOM_NATION_REQUEST, registries::NATIONS),
-            "Faction" => (d::SET_KINGDOM_FACTION_REQUEST, registries::FACTIONS),
-            "Handicap" => (d::SET_AI_HANDICAP_REQUEST, registries::HANDICAPS),
-            _ => return,
-        };
-        let Some(count) = data.registries.count(registry) else { return };
-        let index = def.as_deref().and_then(|v| data.registries.slots.get(&registry.0).and_then(|s| s.iter().position(|x| x.eq_ignore_ascii_case(v)))).map_or(count as u32, |i| i as u32);
-        self.with_node(|node| {
-            let _ = node.request(descriptor, &[Field::Text(units(&ids)), Field::Def { registry, index }]);
-        });
+        self.with_node(|node| request_choice(node, &ids, which, param));
     }
 
     fn with_node(&mut self, f: impl FnOnce(&mut LanNode)) {
@@ -922,10 +991,11 @@ impl Lan {
     /// The host's order for it (the choice shows when its decree comes back).
     pub fn after_custom_command(&mut self, custom: &mut Custom) {
         let Some(wanted) = custom.net_source() else { return };
-        if self.source.as_ref() == Some(&wanted) {
-            return;
-        }
-        let data = self.data.lock().ok().and_then(|s| s.data.clone());
+        // A dialog can change only the rules. Restore the authoritative
+        // session even if the command fails or a non-host closes the dialog.
+        self.source = None;
+        self.dirty = true;
+        let data = self.session_data();
         let Some(data) = data else { return };
         let rules = custom.film_rule_rows();
         let conditions = conditions_of(&data, &rules);
@@ -933,7 +1003,6 @@ impl Lan {
         if !host {
             return;
         }
-        self.source = Some(wanted.clone());
         match wanted {
             NetSource::Map { path, size } => {
                 // KKC_HostSetLoadMapOrder::Process 0x75EEB0: the file dialog's
@@ -943,13 +1012,11 @@ impl Lan {
                 let file = units(&path);
                 let Some(bytes) = data.map_bytes(&file) else {
                     warn!("lan: map {path} could not be read; no order sent");
-                    self.source = None;
                     return;
                 };
                 let crc = aa_netcode::file::map_checksum(&bytes);
                 let Some(map) = crate::ui::gamedata::read_map_bytes(&data.root, &path, bytes) else {
                     warn!("lan: cannot read the header of {path}");
-                    self.source = None;
                     return;
                 };
                 let game = lobby::GameSettings { header: data.header(&data::map_records(&map)), conditions, ..Default::default() };
@@ -958,7 +1025,11 @@ impl Lan {
                     match lan::load_map_fields(&file, &game, crc, node.data()) {
                         Ok(fields) => {
                             let sent = node.request(d::SET_SESSION_LOAD_MAP_REQUEST, &fields);
-                            info!("lan: SetSessionLoadMap {} crc {crc:#x}: {sent:?}", text(&file));
+                            if !matches!(sent, Ok(true)) {
+                                warn!("lan: SetSessionLoadMap {} crc {crc:#x} failed: {sent:?}", text(&file));
+                                return;
+                            }
+                            info!("lan: SetSessionLoadMap {} crc {crc:#x}", text(&file));
                             let _ = node.request(d::SET_MAP_SIZE_REQUEST, &[Field::Uint { width: 32, value: size.0 as u32 }, Field::Uint { width: 32, value: size.1 as u32 }]);
                             if !format.is_empty() {
                                 let _ = node.request(d::SET_TEAMS_REQUEST, &[Field::Text(units(&format))]);
@@ -968,20 +1039,20 @@ impl Lan {
                     };
                 });
             }
-            NetSource::Random { rmc, size, terrain } => {
+            NetSource::Random { rmc, size, terrain, objects } => {
                 let format = custom.net_format();
-                let settings = lobby::RmcSettings { list_4: terrain.iter().map(|(n, v)| lobby::NamedWord { name: units(n), value: v.to_bits() }).collect(), ..Default::default() };
+                let settings = lobby::RmcSettings {
+                    list_4: terrain.iter().map(|(n, v)| lobby::NamedWord { name: units(n), value: v.to_bits() }).collect(),
+                    list_10: objects.iter().map(|(n, v)| lobby::NamedWord { name: units(n), value: v.to_bits() }).collect(),
+                    ..Default::default()
+                };
                 self.with_node(|node| {
-                    let _ = node.request(d::SET_RMC_REQUEST, &[Field::Named { kind: aa_orders::payload::NameKind::RandomMapConfig, units: units(&rmc) }]);
-                    let _ = node.request(d::SET_MAP_SIZE_REQUEST, &[Field::Uint { width: 32, value: size.0 as u32 }, Field::Uint { width: 32, value: size.1 as u32 }]);
-                    let mut fields = vec![Field::Uint { width: 32, value: settings.field_0 }, Field::Uint { width: 32, value: settings.list_4.len() as u32 }];
-                    for row in &settings.list_4 {
-                        fields.push(Field::Text(row.name.clone()));
-                        fields.push(Field::Uint { width: 32, value: row.value });
+                    let fields = lan::random_map_fields(&units(&rmc), &settings, &conditions, (size.0 as u32, size.1 as u32), node.data());
+                    let sent = fields.and_then(|fields| node.request(d::SET_RANDOM_MAP_REQUEST, &fields));
+                    if !matches!(sent, Ok(true)) {
+                        warn!("lan: setting random map {rmc} failed: {sent:?}");
+                        return;
                     }
-                    fields.push(Field::Uint { width: 32, value: 0 });
-                    fields.push(Field::Uint { width: 32, value: settings.field_1c });
-                    let _ = node.request(d::SET_RMC_SETTINGS_REQUEST, &fields);
                     if !format.is_empty() {
                         let _ = node.request(d::SET_TEAMS_REQUEST, &[Field::Text(units(&format))]);
                     }
@@ -992,7 +1063,7 @@ impl Lan {
 
     /// The staging's view of the session.
     pub fn sync_staging(&mut self, ui: &mut Ui, custom: &mut Custom, show: bool) {
-        let data = self.data.lock().ok().and_then(|s| s.data.clone());
+        let data = self.session_data();
         let Some(data) = data else { return };
         let guard = self.node.lock();
         let Ok(guard) = guard else { return };
@@ -1000,13 +1071,13 @@ impl Lan {
         let s = node.session();
         // the source
         let format = text(&s.info_text);
-        let source = source_of(s);
+        let source = source_of(s).map(|src| (src, s.launch.active_map().conditions.rules.clone()));
         // a map this node lacks is staged once it has arrived (the transfer
         // ends with an UpdateMapStatus, which marks the staging dirty)
         let changed = self.source.as_ref() != source.as_ref() || custom.net_format() != format;
         if changed {
             debug!("lan: the session stages mode {} file {:?}", s.launch.mode, text(&s.launch.file));
-            if source.as_ref().is_none_or(|src| custom.net_set_source(ui, src, &format, &rule_rows(&data, &s.launch.active_map().conditions))) {
+            if source.as_ref().is_none_or(|(src, _)| custom.net_set_source(ui, src, &format, &rule_rows(&data, &s.launch.active_map().conditions))) {
                 self.source = source;
             }
         }
@@ -1016,13 +1087,12 @@ impl Lan {
         let mut rows = Vec::new();
         for k in &s.launch.active_map().header.kingdoms {
             let ids = text(&k.name);
-            let def = |r: aa_orders::payload::Registry, i: Option<u32>| i.and_then(|i| data.registries.slots.get(&r.0)?.get(i as usize).cloned());
+            let def = |r: aa_orders::payload::Registry, i: Option<u32>| i.and_then(|i| data.registries.ids(r, i)).map(str::to_ascii_lowercase);
             let nation = def(registries::NATIONS, k.nation);
             let faction = def(registries::FACTIONS, k.faction);
             let handicap = def(registries::HANDICAPS, k.ai_handicap);
             let occupant = s.players.iter().find(|p| p.kingdom == k.name).map(|p| occupant_of(p, local, we_host, s, downloading(node, p.id)));
-            let ai = s.players.iter().find(|p| p.kingdom == k.name).filter(|p| p.ai).map(|p| (!p.text_14.is_empty()).then(|| text(&p.text_14)));
-            rows.push(NetRow { ids, occupant, ai, nation, faction, handicap });
+            rows.push(NetRow { ids, occupant, nation, faction, handicap });
         }
         custom.net_rows(rows);
         let mut state = custom.net_state(ui);
@@ -1038,7 +1108,6 @@ impl Lan {
         state.local_has_kingdom = me.is_some_and(|p| !p.kingdom.is_empty());
         state.local_ready = me.is_some_and(|p| p.status == 1 || p.status == 2);
         state.observers = s.players.iter().filter(|p| !p.ai && !p.film && p.kingdom.is_empty()).map(|p| occupant_of(p, local, we_host, s, downloading(node, p.id))).collect();
-        state.can_join_team = vec![true; state.teams.len()];
         // 0x6673A0: PlayersListbox, the people of the session
         let people: Vec<(String, u32)> = s.players.iter().filter(|p| !p.ai && !p.film).map(|p| (text(&p.name), p.id)).collect();
         drop(guard);
@@ -1064,7 +1133,7 @@ impl Lan {
         if !self.in_battle {
             let events = self.node.lock().ok().and_then(|mut n| {
                 let node = n.as_mut()?;
-                match node.frame(&mut NoWorld) {
+                match node.frame(&mut StagingFrame(custom)) {
                     Ok(e) => Some(e),
                     Err(e) => {
                         warn!("lan: the session's frame failed: {e}");
@@ -1117,12 +1186,23 @@ impl Lan {
                     send_message(ui, &format!("Could not download {name}."));
                     self.dirty = true;
                 }
-                LanEvent::Chat { player, fields } => {
+                LanEvent::Chat { player, fields, team } => {
                     let line = fields.iter().find_map(|f| if let Field::Text(t) = f { Some(text(t)) } else { None }).unwrap_or_default();
                     let name = player
                         .and_then(|id| self.node.lock().ok().and_then(|n| n.as_ref().and_then(|n| n.session().players.iter().find(|p| p.id == id).map(|p| text(&p.name)))))
                         .unwrap_or_default();
-                    let line = ui.strings.format("public_chat|ss", &[&name, &line]);
+                    let key = if team { "team_chat|ss" } else { "public_chat|ss" };
+                    let clean = |s: &str| s.chars().filter(|c| !c.is_control() && !matches!(*c, '<' | '>')).take(128).collect::<String>();
+                    let mut line = ui.strings.format(key, &[&clean(&name), &clean(&line)]);
+                    if team {
+                        let observer = self.node.lock().ok().and_then(|n| {
+                            let node = n.as_ref()?;
+                            let me = node.local_player()?;
+                            node.session().players.iter().find(|p| p.id == me).map(|p| p.kingdom.is_empty())
+                        }).unwrap_or(false);
+                        let scope = ui.strings.resolve(if observer { "#ui_game_chat_filter_observers" } else { "#ui_game_chat_filter_allies" });
+                        line = format!("[{scope}] {line}");
+                    }
                     send_message(ui, &line);
                 }
                 LanEvent::SyncFailure { player } => {
@@ -1132,12 +1212,13 @@ impl Lan {
                     let line = ui.strings.format("public_chat|ss", &[&name, &status]);
                     send_message(ui, &line);
                 }
-                // 0x75BD70: the silence is counted down (the connection dialog's
-                // text; the dialog itself is not built)
+                // In battle the HUD shows the live countdown and recovery.
                 LanEvent::PeerTimedOut { address } => {
                     warn!("lan: no datagram from {address:?}");
-                    let line = ui.strings.format("csd_disconnecting_in_seconds|d", &[&(lan::LOST_PATIENCE as i32).to_string()]);
-                    send_message(ui, &line);
+                    if !self.in_battle {
+                        let line = ui.strings.format("csd_disconnecting_in_seconds|d", &[&(lan::LOST_PATIENCE as i32).to_string()]);
+                        send_message(ui, &line);
+                    }
                 }
                 LanEvent::ConnectRefused { reason, info } => warn!("lan: refused {} (reason {reason})", text(&info.name)),
                 LanEvent::BadDatagram { address, error } => warn!("lan: a datagram from {address:?} refused: {error}"),
@@ -1191,7 +1272,6 @@ impl Lan {
     /// closes when the delay ran out (`LanEvent::Left`).
     pub fn leave(&mut self) {
         self.in_battle = false;
-        self.own_ready = false;
         self.source = None;
         self.with_node(LanNode::leave);
     }
@@ -1243,7 +1323,7 @@ impl Lan {
     /// The battle the loader built joins the session: what its decrees need,
     /// and the task report (304).
     pub fn attach(&mut self, battle: &mut Battle, kingdoms: BTreeMap<u32, aa_play::KingdomId>) {
-        let reg = aa_parity::registries::Registries::cached(&self.game_root(), None);
+        let reg = crate::preload::registries(&self.game_root());
         let tables: Tables = match reg {
             Ok(r) => aa_parity::recording::wire_tables(&r),
             Err(e) => {
@@ -1261,6 +1341,7 @@ impl Lan {
             outbox: Outbox::default(),
             replay: Replay::default(),
             pending: Vec::new(),
+            flares: Vec::new(),
             refused: 0,
             events: self.events.clone(),
             failed: false,
@@ -1279,6 +1360,47 @@ impl Lan {
 
 const SERVER_LIST: &str = "Root/LobbyMenu/ServerBrowserPanel/ServerListBox";
 const PLAYERS_LIST: &str = "Root/StagingMenu/StagingChatPanel/PlayersListBoxPanel/PlayersListbox";
+const STAGING_EDIT: &str = "Root/StagingMenu/StagingChatPanel/MessageLogPanel/MessageEditbox";
+const FILTERS: &str = "Root/StagingMenu/StagingChatPanel/PlayersListBoxPanel/FilterPanel";
+
+fn staging_chat_scope(ui: &Ui) -> Option<usize> {
+    use aa_ui::state::widget_flag as wf;
+    let selected = |name| ui.widget(&format!("{FILTERS}/{name}")).map(|w| w.flags & wf::SELECTED != 0);
+    match (selected("AllToggle")?, selected("TeamToggle")?, selected("WhisperToggle")?) {
+        (true, false, false) => Some(d::PUBLIC_CHAT_REQUEST),
+        (false, true, false) => Some(d::TEAM_CHAT_REQUEST),
+        _ => None,
+    }
+}
+
+/// The map's seat assignment is available before a battle world exists.
+/// Read current player seats at decree time and reject stale layout data.
+struct StagingFrame<'a>(&'a Custom);
+impl StagingFrame<'_> {
+    fn same_team(&self, s: &Session, sender: u32, recipient: u32) -> bool {
+        if s.state != 1 || self.0.net_format() != text(&s.info_text) {
+            return false;
+        }
+        let team = |id| {
+            let p = s.players.iter().find(|p| p.id == id && !p.ai && !p.film)?;
+            self.0.net_chat_team(&text(&p.kingdom))
+        };
+        matches!((team(sender), team(recipient)), (Some(a), Some(b)) if a == b)
+    }
+}
+impl lan::LanGame for StagingFrame<'_> {
+    fn same_chat_team(&self, session: &Session, sender: u32, recipient: u32) -> bool {
+        self.same_team(session, sender, recipient)
+    }
+    fn decree(&mut self, player: Option<u32>, descriptor: usize, fields: &[Field]) -> aa_netcode::Result<()> {
+        lan::LanGame::decree(&mut NoWorld, player, descriptor, fields)
+    }
+    fn thing(&self, _: aa_orders::payload::ThingCheck, _: u16) -> Option<u16> { None }
+    fn world_clock(&self) -> Option<aa_simulation::NativeClock> { None }
+    fn world_update(&mut self) -> aa_netcode::Result<(aa_simulation::NativeClock, Vec<u32>)> {
+        lan::LanGame::world_update(&mut NoWorld)
+    }
+}
 
 fn box_ok(ui: &mut Ui, text: String) {
     let ok = ui.strings.resolve("#button_ok");
@@ -1309,11 +1431,100 @@ fn downloading(node: &LanNode, player: u32) -> Option<f32> {
     node.map_status(player).filter(|s| s.0 == 2).map(|s| s.1)
 }
 
+fn request_choice(node: &mut LanNode, ids: &str, which: &str, param: &str) {
+    let (descriptor, registry) = match which {
+        "Nation" => (d::SET_KINGDOM_NATION_REQUEST, registries::NATIONS),
+        "Faction" => (d::SET_KINGDOM_FACTION_REQUEST, registries::FACTIONS),
+        "Handicap" => (d::SET_AI_HANDICAP_REQUEST, registries::HANDICAPS),
+        _ => return,
+    };
+    let regs = node.data().registries();
+    let index = if param == "_random" {
+        regs.count(registry).map(|n| n as u32)
+    } else {
+        regs.index(registry, param)
+    };
+    let Some(index) = index else {
+        warn!("lan: unrecognized {which} choice {param:?} for {ids}");
+        return;
+    };
+    let fields = [Field::Text(units(ids)), Field::Def { registry, index }];
+    if let Err(err) = node.request(descriptor, &fields) {
+        warn!("lan: {which} change for {ids} failed: {err}");
+    }
+}
+
+fn ready_choice(cmd: &str, status: u32) -> Option<bool> {
+    match cmd.strip_prefix("StagingReady")?.trim() {
+        "1" => Some(true),
+        "0" => Some(false),
+        "" | "%d" => Some(!matches!(status, 1 | 2)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod staging_tests {
+    use super::*;
+
+    #[test]
+    fn staging_chat_keeps_team_and_unavailable_whisper_out_of_public_chat() {
+        use aa_ui::{fs::DataRoot, layout::Screen, staging, state::widget_flag as wf, ui::MouseButton};
+        let mut ui = Ui::new(DataRoot::workspace_default(), Screen { width: 1280, height: 720 });
+        let mut state = staging::placeholder_state();
+        state.networked = true;
+        let _staging = staging::Staging::show(&mut ui, state);
+        let filter = |name| format!("{FILTERS}/{name}");
+        assert_eq!(staging_chat_scope(&ui), Some(d::PUBLIC_CHAT_REQUEST));
+        assert_eq!(ui.widget(&filter("WhisperToggle")).unwrap().flags & wf::ENABLED, 0);
+        for (name, kind) in [("TeamToggle", d::TEAM_CHAT_REQUEST), ("AllToggle", d::PUBLIC_CHAT_REQUEST)] {
+            let r = ui.widget(&filter(name)).unwrap().root.outer.rect;
+            let (x, y) = ((r.l + r.r) * 0.5, (r.t + r.b) * 0.5);
+            ui.mouse_down(x, y, MouseButton::Left);
+            ui.mouse_up(x, y, MouseButton::Left);
+            assert_eq!(staging_chat_scope(&ui), Some(kind));
+        }
+        ui.set_flag(&filter("WhisperToggle"), wf::SELECTED, true);
+        assert_eq!(staging_chat_scope(&ui), None);
+        ui.set_flag(&filter("AllToggle"), wf::SELECTED, false);
+        assert_eq!(staging_chat_scope(&ui), None);
+        ui.set_flag(&filter("WhisperToggle"), wf::SELECTED, false);
+        assert_eq!(staging_chat_scope(&ui), None);
+    }
+
+    #[test]
+    fn ready_toggle_uses_the_replicated_status() {
+        assert_eq!(ready_choice("StagingReady %d", 0), Some(true));
+        assert_eq!(ready_choice("StagingReady %d", 1), Some(false));
+        assert_eq!(ready_choice("StagingReady 0", 0), Some(false));
+        assert_eq!(ready_choice("StagingReady 1", 1), Some(true));
+    }
+
+    #[test]
+    fn guest_controls_the_ai_on_the_same_connection() {
+        let addr = aa_netcode::session::PeerAddress { ip: 0x7f00_0001, port: 7290 };
+        let view = lobby::NodeView { host: lobby::PeerLink::Conn(addr) };
+        let host = lobby::SessionPlayer::new(view.host, 1, false, false, false, &view);
+        let mut guest = lobby::SessionPlayer::new(lobby::PeerLink::Node, 2, false, false, false, &view);
+        guest.name = units("Guest");
+        let ai = lobby::SessionPlayer::new(guest.link, 3, true, false, false, &view);
+        let other_ai = lobby::SessionPlayer::new(host.link, 4, true, false, false, &view);
+        let s = Session { players: vec![host, guest, ai, other_ai], ..Default::default() };
+        let ai = occupant_of(&s.players[2], Some(2), false, &s, None);
+        assert!(matches!(ai, Occupant::Ai { local: true, client, .. } if client == "Guest"));
+        let other = occupant_of(&s.players[3], Some(2), false, &s, None);
+        assert!(matches!(other, Occupant::Ai { local: false, .. }));
+    }
+}
+
 fn occupant_of(p: &lobby::SessionPlayer, local: Option<u32>, we_host: bool, s: &Session, download: Option<f32>) -> Occupant {
     let is_local = Some(p.id) == local;
     let on_host = matches!(p.link, lobby::PeerLink::Node) && we_host || (!we_host && s.players.iter().next().is_some_and(|h| h.id == p.id));
     if p.ai {
-        Occupant::Ai { name: text(&p.name), client: String::new(), sai: (!p.text_14.is_empty()).then(|| text(&p.text_14)), local: we_host }
+        let owner = s.players.iter().find(|human| !human.ai && !human.film && human.link == p.link);
+        let client = owner.map(|h| text(&h.name)).unwrap_or_default();
+        let local = owner.is_some_and(|h| Some(h.id) == local);
+        Occupant::Ai { name: text(&p.name), client, sai: (!p.text_14.is_empty()).then(|| text(&p.text_14)), local }
     } else {
         Occupant::Human { name: text(&p.name), local: is_local, on_host, ready: p.status == 1 || p.status == 2, ping_ms: 0, download, swap_from: false, swap_to: false }
     }
@@ -1326,7 +1537,8 @@ fn source_of(s: &Session) -> Option<NetSource> {
         0 => {
             let rmc = text(s.launch.random_map.as_deref()?);
             let terrain = s.launch.rmc_settings.list_4.iter().map(|r| (text(&r.name), f32::from_bits(r.value))).collect();
-            Some(NetSource::Random { rmc, size: (map.size_x as f32, map.size_y as f32), terrain })
+            let objects = s.launch.rmc_settings.list_10.iter().map(|r| (text(&r.name), f32::from_bits(r.value))).collect();
+            Some(NetSource::Random { rmc, size: (map.size_x as f32, map.size_y as f32), terrain, objects })
         }
         // Keep the full depot path: installed and received maps can share a basename.
         2 => Some(NetSource::Map { path: text(&s.launch.file).replace('\\', "/"), size: (map.size_x as i32, map.size_y as i32) }),

@@ -16,6 +16,8 @@ static FIXES: Shared<crate::model_fixes::ModelFixes> = OnceLock::new();
 static GAME: Shared<aa_play::GameData> = OnceLock::new();
 static AI: Shared<aa_play::ai::AiData> = OnceLock::new();
 static RANDOM: Shared<aa_play::mapgen::RandomMapData> = OnceLock::new();
+static FILM: Shared<aa_parity::recording::FilmData> = OnceLock::new();
+static REGISTRIES: Shared<aa_parity::registries::Registries> = OnceLock::new();
 // appended by the combat owner: the generals and their special operations
 static GENERALS: Shared<aa_play::special_ops::GeneralData> = OnceLock::new();
 
@@ -39,6 +41,12 @@ pub fn ai_data(root: &Path) -> Result<Arc<aa_play::ai::AiData>> {
 }
 pub fn random_maps(root: &Path) -> Result<Arc<aa_play::mapgen::RandomMapData>> {
     get(&RANDOM, || aa_play::mapgen::RandomMapData::load(root))
+}
+pub fn film(root: &Path) -> Result<Arc<aa_parity::recording::FilmData>> {
+    get(&FILM, || aa_parity::recording::FilmData::load(root))
+}
+pub fn registries(root: &Path) -> Result<Arc<aa_parity::registries::Registries>> {
+    get(&REGISTRIES, || aa_parity::registries::Registries::cached(root, None))
 }
 /// The generals (Data/Generals) with their special operations and the SAI
 /// GeneralPowers (needs the GameData; cached after the first load).
@@ -258,6 +266,13 @@ pub fn start(reconstruction: PathBuf) {
             let root = root.clone();
             Box::new(move || {
                 let _ = random_maps(&root);
+            })
+        },
+        {
+            let root = root.clone();
+            Box::new(move || {
+                let _ = film(&root);
+                let _ = registries(&root);
             })
         },
         // appended by the effects and sound owner

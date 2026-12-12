@@ -478,8 +478,24 @@ pub fn update(
     if notices.len() < s.seen {
         s.seen = 0;
     }
-    let new = notices[s.seen..].to_vec();
+    let mut new = notices[s.seen..].to_vec();
     s.seen = notices.len();
+    // Team pings share the map's flare rendering and minimap effects but are
+    // local view events and must never be written back into the world.
+    let scripted = new.len();
+    if let Some(link) = b.lan.as_mut() {
+        for (kingdom, flare) in link.flares.drain(..) {
+            use aa_netcode::lan::flare::Kind;
+            let ids = match flare.kind {
+                Kind::Attack => "attack_location_flare",
+                Kind::Defend => "defend_location_flare",
+                Kind::Build => "build_location_flare",
+                Kind::Explore => "explore_flare",
+            };
+            let [x, y] = flare.at;
+            new.push(aa_play::triggers::Notice::Flare { kingdom, ids: ids.into(), at: [x, y, 0.0], actor: None, seconds: -1.0 });
+        }
+    }
     // verification aid: AA_BEVY_TRIGGER_LOG=1 logs each trigger that turns on or off
     if std::env::var_os("AA_BEVY_TRIGGER_LOG").is_some() {
         let states = aa_play::triggers::trigger_states(&b.world);
@@ -502,7 +518,7 @@ pub fn update(
             aa_play::triggers::script_heard(&mut b.world, &text);
         }
     }
-    for n in &new {
+    for (notice_index, n) in new.iter().enumerate() {
         match n {
             aa_play::triggers::Notice::UiCommand(command) => {
                 let word = command.split_whitespace().next().unwrap_or("");
@@ -625,7 +641,7 @@ pub fn update(
                     let offset = if actor.is_some() { data.actor_offset } else { [0.0; 3] };
                     marks.transports.push(super::order_marks::TransportRun { kingdom: *kingdom, ids: ids.clone(), from, to: [from[0], from[1]], seconds: time.unwrap_or(0.0), follow: *actor, offset });
                 }
-                if own {
+                if own || (ally && notice_index >= scripted) {
                     let flare = b.world.data.find(ids).map(|d| front.ui.strings.resolve(&b.world.data.def(d).name)).unwrap_or_else(|| ids.clone());
                     let target = actor.and_then(|u| match u {
                         aa_play::Unit::Actor(a) => b.world.actor(a).map(|x| x.def),
@@ -635,6 +651,10 @@ pub fn update(
                     let spot = Some(Vec2::new(at[0], at[1]));
                     if let Some(h) = front.hud.as_mut() {
                         match target {
+                            None if !own => {
+                                let name = b.world.kingdoms.get(*kingdom as usize).map_or("", |k| k.name.as_str());
+                                h.events.fire(&mut front.ui, "ally_flare_created", &[flare.as_str(), name], spot, Some(*kingdom));
+                            }
                             None => h.events.fire(&mut front.ui, "my_flare_created", &[flare.as_str()], spot, Some(*kingdom)),
                             Some(t) => h.events.fire(&mut front.ui, "my_flare_created_on_actor", &[flare.as_str(), t.as_str()], spot, Some(*kingdom)),
                         }

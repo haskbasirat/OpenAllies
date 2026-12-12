@@ -88,6 +88,11 @@ pub struct Interval {
 
 /// Prepare every checkpoint interval of a film.
 pub fn prepare(film: &Film) -> Vec<Interval> {
+    prepare_at(film, 0)
+}
+
+/// Saved battles continue the world clock while film records start at zero.
+pub(crate) fn prepare_at(film: &Film, clock_offset: u32) -> Vec<Interval> {
     let mut out = Vec::new();
     let mut prev = (0u32, 0i32);
     for (accounted, c) in account(film).into_iter().zip(&film.checkpoints) {
@@ -111,7 +116,7 @@ pub fn prepare(film: &Film) -> Vec<Interval> {
         };
         decrees(prev.0, &mut steps, &mut slots);
         for k in prev.0 + 1..=c.tick {
-            steps.push(clock_bits_before_update(k) & MASK);
+            steps.push(clock_bits_before_update(k.wrapping_add(clock_offset)) & MASK);
             slots.push((Slot::Update { update: k }, steps.len()));
             if k < c.tick {
                 decrees(k, &mut steps, &mut slots);
@@ -252,6 +257,69 @@ pub fn solve(iv: &Interval, pick: &[usize], draws: u32) -> Vec<u32> {
     (0..g).map(|k| (x0 + k * modulus) & MASK).collect()
 }
 
+/// Locate a one-getter count difference under the one-draw-per-getter
+/// hypothesis. Every returned slot would explain the recorded low 16 bits
+/// if that one getter were added to or removed from the local sequence.
+/// This is a diagnostic only. A 16-bit hash can have multiple explanations.
+#[cfg(feature = "play")]
+pub(crate) fn one_getter_candidates(iv: &Interval, pick: &[usize], start: u32) -> Vec<Slot> {
+    let wanted = iv.residual as usize;
+    if wanted.abs_diff(pick.len()) != 1 {
+        return Vec::new();
+    }
+    let missing = wanted > pick.len();
+    let mut counts = vec![0usize; iv.slots.len()];
+    for &slot in pick {
+        counts[slot] += 1;
+    }
+    // One forward pass hashes the local prefix through every slot. Each
+    // segment holds its fixed contribution and the number of words after it.
+    let mut prefix = Vec::with_capacity(counts.len());
+    let mut h = iv.start_hash;
+    let mut x = start & MASK;
+    let mut remaining = iv.fixed_steps;
+    for (&count, &(value, after)) in counts.iter().zip(&iv.segments) {
+        let factor = pow37(remaining - after);
+        remaining = after;
+        h = (h * factor + value) & MASK;
+        for _ in 0..count {
+            h = (h * 37 + x) & MASK;
+            x = lcg16(x);
+        }
+        prefix.push((h, factor));
+    }
+    // Walk back from the film checkpoint. The RNG index in the suffix
+    // differs by one from the local index, whichever slot changed.
+    let seeds: Vec<_> = std::iter::successors(Some(start & MASK), |&v| Some(lcg16(v)))
+        .take(wanted.max(pick.len()))
+        .collect();
+    let undo = |hash: u32, v: u32| hash.wrapping_sub(v).wrapping_mul(inverse_odd(37)) & MASK;
+    let mut candidates = Vec::new();
+    let mut end = wanted;
+    let mut target = iv.target;
+    for i in (0..counts.len()).rev() {
+        let (local, factor) = prefix[i];
+        let changed = if missing {
+            Some((local * 37 + seeds[end - 1]) & MASK)
+        } else if counts[i] > 0 {
+            Some(undo(local, seeds[end]))
+        } else {
+            None
+        };
+        if changed == Some(target) {
+            candidates.push(iv.slots[i]);
+        }
+        let Some(begin) = end.checked_sub(counts[i]) else { break };
+        for &v in seeds[begin..end].iter().rev() {
+            target = undo(target, v);
+        }
+        end = begin;
+        target = target.wrapping_sub(iv.segments[i].0).wrapping_mul(inverse_odd(factor)) & MASK;
+    }
+    candidates.reverse();
+    candidates
+}
+
 /// Every placement (up to `limit`) explaining `iv` when its first getter's
 /// state has low half `x`.
 pub fn placements(iv: &Interval, x: u32, draws: u32, limit: usize) -> Vec<Vec<Slot>> {
@@ -326,4 +394,46 @@ pub fn search(film: &Film, intervals: usize, draws: u32) -> Vec<(u32, Vec<Explai
         out.push((x, explained));
     }
     out
+}
+
+#[cfg(all(test, feature = "play"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_getter_localization_agrees_with_the_full_hash_for_insertions_and_deletions() {
+        let mut iv = Interval {
+            from_tick: 0,
+            to_tick: 2,
+            residual: 0,
+            slots: vec![
+                Slot::Update { update: 1 },
+                Slot::Decree { record: 1, index: 0, descriptor: 86 },
+                Slot::Update { update: 2 },
+            ],
+            start_hash: 0xf789,
+            target: 0,
+            after_slot: vec![35, 1, 0],
+            segments: vec![(0, 35), (0x1234, 1), (0x4567, 0), (0, 0)],
+            fixed_steps: 36,
+        };
+        for seed in [0, 0x8073, 0xffff] {
+            for recorded in [vec![], vec![0], vec![1], vec![2], vec![0, 1, 1, 2]] {
+                let (alpha, beta) = affine(&iv, &recorded, 1);
+                iv.target = (alpha * seed + beta) & MASK;
+                iv.residual = recorded.len() as u32;
+                for i in 0..iv.slots.len() {
+                    let mut local = recorded.clone();
+                    local.insert(local.partition_point(|&s| s < i), i);
+                    assert!(one_getter_candidates(&iv, &local, seed).contains(&iv.slots[i]));
+                    if let Some(j) = recorded.iter().position(|&s| s == i) {
+                        let mut local = recorded.clone();
+                        local.remove(j);
+                        assert!(one_getter_candidates(&iv, &local, seed).contains(&iv.slots[i]));
+                    }
+                }
+                assert!(one_getter_candidates(&iv, &recorded, seed).is_empty());
+            }
+        }
+    }
 }

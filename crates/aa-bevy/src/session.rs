@@ -253,6 +253,7 @@ pub struct PendingFilm(pub std::sync::Mutex<Option<(World, FilmPlayer)>>);
 
 /// Fixed 16 Hz simulation, decoupled from the frame rate.
 pub fn step_battle(time: Res<Time>, battle: Option<ResMut<Battle>>) {
+    let _profile = crate::frame_profile::span(crate::frame_profile::SIM);
     let Some(mut battle) = battle else { return };
     // a LAN battle: the session's frame driver (0x75CA70) runs it
     if battle.lan.is_some() {

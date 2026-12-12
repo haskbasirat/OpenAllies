@@ -88,6 +88,39 @@ fn berlin() -> World {
     w
 }
 
+/// The installed carpet bomb permits both friend and enemy actors. The
+/// same tank at the same distance takes the same splash, including when
+/// only the edge of its shape is inside the area.
+#[test]
+#[ignore]
+fn carpet_bomb_falloff_uses_tank_size_on_both_sides() {
+    let mut w = berlin();
+    let g = generals();
+    let (general, ability) = g.generals.iter().find_map(|g| g.abilities.iter().position(|op| op.id == "usa_carpet_bomb").map(|idx| (g, idx))).unwrap();
+    let op = &general.abilities[ability];
+    special_ops::set_general(&mut w, 0, Some(&general.id)).unwrap();
+    special_ops::set_starting_experience(&mut w, general.experience_max);
+    let center = glam::Vec2::splat(120.0);
+    let def = w.data.find("ger_tank_medium").unwrap();
+    let own = w.spawn_actor(def, Some(0), (center + glam::Vec2::X * 17.0).extend(0.0), 0.0);
+    let foe = w.spawn_actor(def, Some(1), (center - glam::Vec2::X * 17.0).extend(0.0), 0.0);
+    let outside = w.spawn_actor(def, Some(1), (center + glam::Vec2::Y * 18.0).extend(0.0), 0.0);
+    w.apply(Command::UseAbility { kingdom: 0, ability: ability as u32, target: Some(AbilityTarget::Point(center)) });
+    assert!(w.events.iter().any(|e| matches!(e, Event::SpecialOperation { kingdom: 0, .. })));
+    for _ in 0..(op.projectile_life / aa_play::DT) as usize + 2 {
+        w.clock.advance_fragment();
+        special_ops::tick(&mut w);
+    }
+    // 17 minus 1.7 m gives 15.3. Linear falloff from 4 to 16 m leaves
+    // 29.375% of power, minus defense and then the explosive type factor.
+    let tank = w.data.def(def);
+    let expected = tank.health - (op.power * 0.29375 - tank.defense) * tank.damage_factor[2];
+    let health = |id: u32| w.actors[id as usize].health;
+    assert!((health(own) - expected).abs() < 0.001, "{} vs {expected}", health(own));
+    assert_eq!(health(own), health(foe));
+    assert_eq!(health(outside), tank.health);
+}
+
 /// One side of the battle, for before/after comparisons.
 #[derive(Debug, Default, PartialEq)]
 struct Side {

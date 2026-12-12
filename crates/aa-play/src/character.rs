@@ -191,15 +191,10 @@ pub fn deliver(world: &mut World, a: ActorId, data: u32) {
             // The Performer test of 0x563E10: an active Performer skips the fidget.
             fidget(world, a)
         }
-        1 | 5 => default_stance_at(world, a, sites::CHARACTER_TICK_STANCE),
-        // A landing's end (0x4D64F0(33, 0)), and the Mind's think of 0x529CE0 finds its
-        // place in the organization.
-        2 => {
-            default_stance_at(world, a, sites::CHARACTER_TICK_STANCE);
-            if let Some(o) = world.actors[a as usize].org.filter(|&o| world.orgs.get(o as usize).is_some_and(|x| x.alive)) {
-                crate::movement::member_added(world, o, a);
-            }
-        }
+        // The transport already added a falling member to its organization.
+        // At the end of landing (2), let the scheduled Mind update run the
+        // ordinary overlap escape before the regiment assigns its next move.
+        1 | 2 | 5 => default_stance_at(world, a, sites::CHARACTER_TICK_STANCE),
         _ => {}
     }
 }

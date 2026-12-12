@@ -1197,16 +1197,14 @@ fn build_islands(world: &World, key: usize) -> Islands {
     out
 }
 
-/// The 4C9C90 area query: every actor and organization whose position lies
-/// in the circle, in id order (actors, then organizations).
-fn in_area(world: &World, center: Vec2, radius: f32) -> Vec<OpTarget> {
-    let r2 = f64::from(radius) * f64::from(radius);
-    let d2 = |p: Vec2| {
-        let (dx, dy) = (f64::from(p.x) - f64::from(center.x), f64::from(p.y) - f64::from(center.y));
-        dx * dx + dy * dy
-    };
-    let mut out: Vec<OpTarget> = world.actors.iter().filter(|a| a.alive && !a.removed && d2(a.pos.truncate()) <= r2).map(|a| OpTarget::Actor(a.id)).collect();
-    out.extend(world.orgs.iter().filter(|o| o.alive).map(|o| OpTarget::Org(o.id)).filter(|&t| alive(world, t) && d2(position(world, t)) <= r2));
+/// 4C9C90 includes organization actors (e.g. resupply). Both kinds use
+/// the definition's soft shape at their current position.
+fn in_area(world: &World, area: &combat::AbilityArea) -> Vec<OpTarget> {
+    let mut out: Vec<OpTarget> = world.actors.iter().filter(|a| a.alive && !a.removed && area.contains_actor(world, a.id)).map(|a| OpTarget::Actor(a.id)).collect();
+    out.extend(world.orgs.iter().filter_map(|o| {
+        let t = OpTarget::Org(o.id);
+        (alive(world, t) && area.contains(world.data.def(o.def), position(world, t), o.heading)).then_some(t)
+    }));
     out
 }
 
@@ -1253,7 +1251,8 @@ fn impact(world: &mut World, kingdom: KingdomId, gi: usize, index: usize, center
     if op.area > 0.0 {
         // 4C9C90: each eligible target (4C8740) at once, or with
         // max_targets the prepended selection sorted nearest first.
-        let eligible: Vec<OpTarget> = in_area(world, center, op.area).into_iter().filter(|&t| eligible(world, kingdom, op, t)).collect();
+        let area = combat::AbilityArea::new(world, center, op.area);
+        let eligible: Vec<OpTarget> = in_area(world, &area).into_iter().filter(|&t| eligible(world, kingdom, op, t)).collect();
         let order: Vec<OpTarget> = if op.max_targets > 0 {
             let mut selected: Vec<OpTarget> = eligible.into_iter().rev().collect();
             sort_nearest(world, &mut selected, center);
@@ -1269,7 +1268,7 @@ fn impact(world: &mut World, kingdom: KingdomId, gi: usize, index: usize, center
                 continue;
             }
             let Some(t) = on else { continue };
-            let scale = attenuation(world, op, center, t);
+            let scale = area.scale(position(world, t), world.data.def(def_of(world, t)).soft_radius, op.attenuation_min, op.attenuation_factor);
             effects_on(world, kingdom, gi, index, Some(t), center, scale);
         }
         return;
@@ -1279,35 +1278,6 @@ fn impact(world: &mut World, kingdom: KingdomId, gi: usize, index: usize, center
         return;
     }
     effects_on(world, kingdom, gi, index, target, center, 1.0);
-}
-
-/// `4C9550` phase 3: with attenuation_range_min < area and
-/// attenuation_factor_max < 0.9999, the scale from the target's distance
-/// (stored binary32) less its radius, not below zero:
-/// `1 - (1 - factor) * (d - min) / (area - min)` in the register, stored,
-/// clamped to [factor, 1].
-fn attenuation(world: &World, op: &SpecialOp, center: Vec2, t: OpTarget) -> f32 {
-    if !(op.attenuation_min < op.area && op.attenuation_factor < f32::from_bits(0x3f7f_f972)) {
-        return 1.0;
-    }
-    // Target virtual +0 (4D1E30): its target / soft shape radius; aa-play
-    // keeps no soft shape and uses the DefaultRadius rule.
-    let radius = f64::from(world.data.rule_ci("DefaultRadius").unwrap_or(0.5));
-    let distance = squared(center, position(world, t)).sqrt() as f32;
-    let distance = (f64::from(distance) - radius).max(0.0);
-    let (min, area, factor) = (f64::from(op.attenuation_min), f64::from(op.area), f64::from(op.attenuation_factor));
-    let width = area - min;
-    let mut scale = 1.0f32;
-    if distance > min && width > 0.0 {
-        scale = (1.0 - (1.0 - factor) * ((distance - min) / width)) as f32;
-        if scale < op.attenuation_factor {
-            scale = op.attenuation_factor;
-        }
-        if scale > 1.0 {
-            scale = 1.0;
-        }
-    }
-    scale
 }
 
 /// The non-self effects whose own target filter accepts the target
