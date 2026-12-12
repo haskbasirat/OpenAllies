@@ -2,7 +2,7 @@
 //! the gate, against the native stop, and over every real film.
 //!
 //! ```text
-//! AA_GAME_ROOT=<game root> cargo test -p aa-parity --release --test playback -- --ignored --nocapture
+//! AA_EXPANDED_VERSION=14 AA_GAME_ROOT=<game root> cargo test -p aa-parity --release --test playback -- --ignored --nocapture
 //! ```
 //! `AA_FILM_SWEEP_ONLY=<sha prefix>,...` limits the sweep. `AA_FILM_SWEEP_OUT=<file>`
 //! writes its aggregates as Markdown. Set AA_FILM_SWEEP_UNTIL_MISMATCH=1 to stop
@@ -397,7 +397,8 @@ fn sweep_every_film_of_the_corpus() {
         }
         eprintln!("{label}: {row:?}");
         // The failures the census knows of must come out as the native ones.
-        if film["v14_check"].as_str().is_some_and(|c| c.starts_with("WrongVersion")) {
+        let gate = film["target_check"].as_str().or_else(|| film["v14_check"].as_str());
+        if gate.is_some_and(|c| c.starts_with("WrongVersion")) {
             assert_eq!(row.result, "failed_film_wrong_version|s", "{label}");
         }
         if film["status"].as_str().is_some_and(|c| c.starts_with("unreadable")) {
@@ -578,10 +579,10 @@ fn combat_checkpoints_before_first_difference() {
     let dir = root.join(QA_FILMS).join("archive-qa-20261101");
     let mut regressions = Vec::new();
     for (name, floor) in [
-        ("Farmhouses4FFA_0", 250),
-        ("Comrades2v2_0", 335),
-        ("Kursk2v2_0", 282),
-        ("Berlin2v2_1", 277),
+        ("Farmhouses4FFA_0", 286),
+        ("Comrades2v2_0", 395),
+        ("Kursk2v2_0", 289),
+        ("Berlin2v2_1", 339),
     ] {
         let path = dir.join(format!("{name}.RFM"));
         let data = FilmData::for_film(&root, &path);

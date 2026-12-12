@@ -209,6 +209,54 @@ fn supply_range_follows_the_technologies() {
     assert_eq!(radius(&w), 65.0);
 }
 
+/// LastFilm_0 at tick 2603. Logistics was already researched when the HQ
+/// finished unpacking. Detection existed for the bonus, but Supply did not.
+#[test]
+fn late_supply_component_keeps_base_radius_until_supply_modifier_changes() {
+    use aa_play::books::{DeployKind, Deployment};
+    use aa_play::zones::{Key, modifier_add};
+
+    let (mut w, ids) = world(&[0]);
+    w.books.kingdom_mut(0, 0).technologies.push("tech_improved_logistics".into());
+    w.ids.unpack_scope = true;
+    let hq = aa_play::production::spawn_single(&mut w, ids.hq, Some(0), Vec2::new(100., 100.), 0.);
+    w.ids.unpack_scope = false;
+    w.books.actor_mut(hq).deploy = Some(Deployment {
+        kind: DeployKind::Unpacking, into: ids.hq, started: 0., done_at: 1.,
+    });
+    aa_play::supply::tick(&mut w);
+    assert!(fog::engine(&w).unwrap().supply_zone(hq).is_none());
+
+    w.books.actor_mut(hq).deploy = None;
+    aa_play::creation::unpack_end(&mut w, hq);
+    let radius = |w: &World| f32::from_bits(fog::engine(w).unwrap().supply_zone(hq).unwrap().radius_bits);
+    assert_eq!(radius(&w), 60.);
+    assert_eq!(modifier_add(&w, Key::Actor(hq), "DETECTION_RANGE"), Some(5.));
+    w.books.kingdom_mut(0, 0).tech_revision += 1;
+    seconds(&mut w, 2);
+    assert_eq!(radius(&w), 60., "unrelated research must not change the radius");
+    w.books.kingdom_mut(0, 0).technologies.clear();
+    seconds(&mut w, 2);
+    assert_eq!(radius(&w), 60.);
+    w.books.kingdom_mut(0, 0).technologies.push("tech_improved_logistics".into());
+    seconds(&mut w, 2);
+    assert_eq!(radius(&w), 65.);
+}
+
+#[test]
+fn old_actor_books_deserialize_without_a_deferred_supply_modifier() {
+    use aa_play::books::ActorBooks;
+
+    let mut record = ActorBooks::default();
+    let old = serde_json::to_value(&record).unwrap();
+    assert!(old.get("deferred_supply_modifier").is_none());
+    let restored: ActorBooks = serde_json::from_value(old).unwrap();
+    assert!(restored.deferred_supply_modifier.is_none());
+    record.deferred_supply_modifier = Some((6, 5f32.to_bits()));
+    let restored: ActorBooks = serde_json::from_value(serde_json::to_value(&record).unwrap()).unwrap();
+    assert_eq!(restored.deferred_supply_modifier, record.deferred_supply_modifier);
+}
+
 /// 0x56EA10 / 0x45D790 / 0x501C30: the recon property adds 12 m to the ZOD,
 /// a technology 5 m more.
 #[test]
@@ -261,8 +309,14 @@ fn an_attacker_is_revealed_to_its_target() {
     // a weapon target is no engager (0x4D3990 is the organization's engage
     // list and the Defender's), so the shooter's side does not see the target
     assert!(!fog::actor_visible(&w, target, Some(0)));
-    // the reveal mask drops at the next Detection Tick: visible, never explored
+    // Losing the current weapon target doesn't end the Mind's engagement.
     w.actors[shooter as usize].combat.target = None;
+    seconds(&mut w, 1);
+    fog::tick(&mut w);
+    assert!(fog::actor_visible(&w, shooter, Some(1)), "the engagement still names this side");
+    // 0x535F10 reads Engage +13C. Once that reference is cleared the
+    // next Detection Tick drops the reveal mask without exploring the tile.
+    w.combat.actors[shooter as usize].engage_target = None;
     seconds(&mut w, 1);
     fog::tick(&mut w);
     assert!(!fog::actor_visible(&w, shooter, Some(1)));

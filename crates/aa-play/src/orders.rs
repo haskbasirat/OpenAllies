@@ -183,13 +183,22 @@ pub fn exploring(world: &World, org: OrgId) -> bool {
 
 /// Clear the side state when a unit replaces its current order.
 pub(crate) fn supersede_unit(world: &mut World, unit: Unit) {
+    supersede_for_order(world, unit, false);
+}
+
+/// Move Enter reads the current command kind before the new destination
+/// is published. Replacing a retreat with another point retreat keeps
+/// kind 7 throughout that transition (0x51D1E0 -> 0x5202DD).
+pub(crate) fn supersede_for_order(world: &mut World, unit: Unit, retreat_move: bool) {
     crate::combat::tasks::superseded(world, unit);
     world.orders.repair_kept.retain(|u| *u != unit);
     let org = match unit {
         Unit::Org(o) => Some(o),
         Unit::Actor(a) => world.actors.get(a as usize).and_then(|x| x.org),
     };
-    if let Some(o) = org {
+    if let Some(o) = org
+        && !(retreat_move && retreating(world, o))
+    {
         world.orders.orgs.remove(&o);
     }
 }
@@ -197,8 +206,8 @@ pub(crate) fn supersede_unit(world: &mut World, unit: Unit) {
 /// Movement commands perform supersession themselves once validated.
 pub(crate) fn superseded(world: &mut World, command: &Command) {
     match command {
-        Command::Bombard { units, .. }
-        | Command::Repair { units, .. }
+        // Bombard checks the regiment's live state before superseding it.
+        Command::Repair { units, .. }
         | Command::Construct { units, .. }
         | Command::Disband { units, .. } => {
             for &u in units {
@@ -438,28 +447,47 @@ fn denizen_flag(world: &mut World, kingdom: KingdomId, units: &[Unit], set: impl
     if any { Ok(()) } else { Err("no denizen component selected".into()) }
 }
 
+/// 0x521E10 tests the front of the Mind stack, including when a target
+/// list survives under another state. A held arena uses the combat view.
+fn regiment_order_states(world: &World, o: OrgId) -> (bool, bool) {
+    let minds = &world.books.minds;
+    let key = crate::minds::ORGANIZATION_MIND | o;
+    if minds.arena.minds.contains_key(&crate::minds::mind_id(key)) {
+        let top = minds.top_offset(key);
+        return (top == Some(0x20c), top == Some(0x1cc));
+    }
+    let state = crate::morale::regiment_state(world, o);
+    (state == crate::morale::RegimentState::Rout, state == crate::morale::RegimentState::Engage)
+}
+
+/// Both regiments and defenders contribute to the actor's +0x118 list.
+pub(crate) fn retreat_penalty_applies(world: &World, o: OrgId) -> bool {
+    let (_, engaging) = regiment_order_states(world, o);
+    engaging && world.combat.org(o).is_some_and(|c| c.is_engaged())
+}
+
 /// 0x51D1E0: the engage state is current and 0x4D0D10 finds an enemy engaged
 /// with this actor, then the move handler 0x527E30, then 0x579AB0.
 fn retreat(world: &mut World, kingdom: KingdomId, units: &[Unit], target: Option<ActorId>, at: Vec2) -> Result<(), String> {
     let orgs: Vec<OrgId> = units.iter().filter_map(|&u| own_org(world, kingdom, u)).collect();
     let mut st = std::mem::take(&mut world.combat);
     st.prepare(world);
-    let engaged: Vec<OrgId> = orgs.iter().copied().filter(|&o| st.orgs[o as usize].engaging() && !st.orgs[o as usize].engaged_by.is_empty()).collect();
     world.combat = st;
-    let result = match target {
-        Some(t) if hostile_to(world, kingdom, t) => crate::movement::command(world, &Command::Attack { kingdom, units: units.to_vec(), target: t }),
-        Some(t) => crate::movement::command(world, &Command::Follow { kingdom, units: units.to_vec(), target: t }),
-        None => crate::movement::command(world, &Command::Move { kingdom, units: units.to_vec(), to: at, attack_move: false }),
+    let engaged: Vec<OrgId> = orgs.iter().copied().filter(|&o| retreat_penalty_applies(world, o)).collect();
+    let command = match target {
+        Some(t) if hostile_to(world, kingdom, t) => Command::Attack { kingdom, units: units.to_vec(), target: t },
+        Some(t) => Command::Follow { kingdom, units: units.to_vec(), target: t },
+        None => Command::Move { kingdom, units: units.to_vec(), to: at, attack_move: false },
     };
-    result?;
+    crate::movement::command_with_retreat(world, &command, true)?;
     // 0x5202DD: actor state 13 is the move state's under a retreat command; the
     // kill path of a hostile target is the kill state.
     for &o in &orgs {
         let order = world.orgs[o as usize].order.clone();
         if matches!(order, Order::Move { .. }) {
             world.orders.orgs.insert(o, MindState::Retreat { order });
-            // 0x5202DD -> 0x57C400 -> 0x57BFF0: switch to retreat formation immediately
-            // (Enter saw MindState before Retreat was inserted after supersede_unit).
+            // 0x5202DD -> 0x57C400 -> 0x57BFF0: take the retreat formation
+            // on first entry. Reissuing a retreat already has that formation.
             crate::movement::formation_follow(world, o);
         }
     }
@@ -560,12 +588,13 @@ fn give_actor(world: &mut World, to: KingdomId, actor: Unit) -> Result<(), Strin
     }
     match actor {
         Unit::Org(o) => {
-            let Some(org) = world.orgs.get_mut(o as usize).filter(|x| x.alive) else { return Err("no such organization".into()) };
-            org.kingdom = to;
-            org.hq = None;
-            for m in org.members.clone() {
+            if !world.orgs.get(o as usize).is_some_and(|x| x.alive) {
+                return Err("no such organization".into());
+            }
+            crate::hq::transfer(world, o, to);
+            for m in world.orgs[o as usize].members.clone() {
                 crate::combat::remove_actor_technologies(world, m);
-                world.actors[m as usize].kingdom = Some(to);
+                crate::supply::assign_owner(world, m, to);
                 crate::combat::add_actor_technologies(world, m);
             }
         }
@@ -574,7 +603,7 @@ fn give_actor(world: &mut World, to: KingdomId, actor: Unit) -> Result<(), Strin
                 return Err("no such actor".into());
             }
             crate::combat::remove_actor_technologies(world, a);
-            world.actors[a as usize].kingdom = Some(to);
+            crate::supply::assign_owner(world, a, to);
             crate::combat::add_actor_technologies(world, a);
         }
     }

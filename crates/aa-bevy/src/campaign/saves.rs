@@ -481,7 +481,7 @@ mod tests {
         }
         let data = super::super::data::load(&game_root).expect("the campaign data");
         let reconstruction = game_root.join("reconstruction");
-        let root = aa_ui::fs::DataRoot::with_overlay(reconstruction.join("assets/original/Data"), reconstruction.join("native-game/runtime-expanded-v14/Data"));
+        let root = aa_ui::fs::DataRoot::expanded(&reconstruction);
         let help: Vec<String> = crate::ui::datafile::load(&root, "MetaGame/mg_help_popup.tgi")
             .iter()
             .filter(|c| c.name.eq_ignore_ascii_case("MGHelpPopup"))

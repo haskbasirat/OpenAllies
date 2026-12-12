@@ -39,6 +39,11 @@ pub const OIL: usize = 2;
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Weapon {
     pub name: String,
+    /// Localized ability name and decal used by the object display.
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub display_icon: Option<String>,
     pub range: f32,
     pub min_range: f32,
     /// Seconds between shots (the original derived recharge).
@@ -72,6 +77,9 @@ pub struct Weapon {
     pub attenuation_range_min: f32,
     pub attenuation_factor_max: f32,
     pub impact_impulse: f32,
+    /// Authored radius of impulse physics. Zero uses the ability area.
+    #[serde(default)]
+    pub impulse_area: f32,
     pub priority: f32,
     pub fuzzy_range: f32,
     /// Every loaded effect in authored order.
@@ -189,6 +197,17 @@ pub struct Def {
     pub id: String,
     /// Display name key from the rules (localized by the UI).
     pub name: String,
+    /// ActorData +0x1B0: the owner assigns this definition ordinal names.
+    #[serde(default)]
+    pub numbered: bool,
+    /// Display the owner's faction portrait instead of the building model.
+    #[serde(default)]
+    pub show_faction_portrait: bool,
+    /// View.portrait_ids can refer to another unit's portrait.
+    #[serde(default)]
+    pub portrait_ids: Option<String>,
+    #[serde(default)]
+    pub defense_icon: Option<String>,
     pub class: Option<DefClass>,
     pub nation: Option<String>,
     // Body
@@ -198,6 +217,9 @@ pub struct Def {
     pub armor_type: u32,
     // Mover
     pub speed_max: f32,
+    /// MoverComponent collision impulse. Zero never breaks dynamic scenery.
+    #[serde(default)]
+    pub collision_impulse: f32,
     pub acceleration: f32,
     pub turn_radius: f32,
     // Performer
@@ -248,7 +270,7 @@ pub struct Def {
     /// OR of the properties' enabled_target_flags (bits of `GameData::target_types`).
     pub target_flags: u32,
     /// Damage multiplier per `GameData::damage_types` entry from the
-    /// RESIST_DAMAGE modifiers of the properties (502440: max(1 - sum, clamp)).
+    /// RESIST_DAMAGE factors of the properties (0x502440).
     pub damage_factor: Vec<f32>,
     pub captureable: bool,
     pub destructible: bool,
@@ -363,6 +385,9 @@ pub struct Def {
     pub performer_move_bonus: f32,
     pub performer_use_bonus: f32,
     pub performer_wait_bonus: f32,
+    /// PerformerComponent +0x214: weight ability decisions by target resistance.
+    #[serde(default)]
+    pub check_damage_resistance: bool,
     pub cv_bias: f32,
     pub attack_height: f32,
     pub mana_max: f32,
@@ -548,6 +573,10 @@ pub struct DoodadDef {
     pub component_mask: u32,
     pub disturbable: Option<DisturbableDef>,
     pub breakable: Option<BreakableDef>,
+    #[serde(default)]
+    pub trampled_aspect: Option<String>,
+    #[serde(default)]
+    pub trampled_model: Option<String>,
 }
 
 /// DisturbableData +10..+1C.
@@ -565,6 +594,12 @@ pub struct DisturbableDef {
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct BreakableDef {
     pub update_time: f32,
+    #[serde(default)]
+    pub break_impulse: f32,
+    #[serde(default)]
+    pub toppled: bool,
+    #[serde(default)]
+    pub bounce_percentage: f32,
     /// +1C topple_duration, +20 bounce_duration.
     pub topple_duration: f32,
     pub bounce_duration: f32,
@@ -773,6 +808,10 @@ pub struct PropertyDef {
     /// Actors must have every one of these properties to be affected.
     pub required_properties: Vec<String>,
     pub modifiers: Vec<Modifier>,
+    /// The template defaults pass_down_members to true. Older records
+    /// without this opt-out therefore keep the inherited behavior.
+    #[serde(default)]
+    pub exclude_members: bool,
 }
 
 /// An ActorState definition (Data/Game/actor_states*.tgi).
@@ -851,6 +890,9 @@ pub struct NationDef {
     /// placeholder Thing IDS (lower case) -> nation Thing.
     pub placeholders: BTreeMap<String, DefId>,
     pub factions: Vec<String>,
+    /// Division HQ textures, in badge index order (including empty entries).
+    #[serde(default)]
+    pub badges: Vec<String>,
     /// The factions 474B40 can pick at random (FactionData +0x18, the
     /// `public` flag), in nation order.
     #[serde(default)]
@@ -951,7 +993,7 @@ impl GameData {
             .unwrap_or(1.0)
     }
 
-    /// Load from the user's installed original data (Data.rwd + the v14
+    /// Load from the user's installed original data (Data.rwd + the selected
     /// overlay). Implemented by the core owner on top of aa-rules typed
     /// readers (native_ground_definition, native_performer_inputs,
     /// native_economy_inputs, recruit targets, organization component).
@@ -1068,7 +1110,7 @@ impl Sources {
     /// `folder`'s loose files over the archive (`V14Sources::open_over_folder`).
     pub fn open_on(game_root: &std::path::Path, folder: &std::path::Path) -> anyhow::Result<Self> {
         let files = aa_rules::sources::V14Sources::open_over_folder(
-            game_root.join("Data.rwd"),
+            aa_rules::runtime::archive(game_root),
             folder,
             aa_rules::sources::SourceLimits { max_member_bytes: 64 << 20 },
         )
@@ -1076,9 +1118,8 @@ impl Sources {
         Ok(Self { files })
     }
     pub fn open(game_root: &std::path::Path) -> anyhow::Result<Self> {
-        let files = aa_rules::sources::V14Sources::open(
-            game_root.join("Data.rwd"),
-            game_root.join("reconstruction").join("native-game").join("runtime-expanded-v14"),
+        let files = aa_rules::runtime::open(
+            game_root,
             aa_rules::sources::SourceLimits { max_member_bytes: 64 << 20 },
         )
         .map_err(|e| anyhow::anyhow!("opening the original data in {}: {e}", game_root.display()))?;
@@ -1097,7 +1138,7 @@ pub(crate) mod loader {
     };
 
     pub(crate) const PC: Precision = Precision::Double53;
-    const CACHE_VERSION: &str = "aa-play-gamedata-v42";
+    const CACHE_VERSION: &str = "aa-play-gamedata-v52";
 
     fn f(bits: u32) -> f32 {
         f32::from_bits(bits)
@@ -1212,17 +1253,19 @@ pub(crate) mod loader {
         if let Ok(p) = std::env::var("AA_PLAY_DATA_CACHE") {
             return p.into();
         }
-        game_root.join("rust-rebuild").join("assets-cache").join("aa-play").join("gamedata.json")
+        let name = if aa_rules::runtime::historical() { "gamedata.json" } else { "gamedata-1.0.5.16.json" };
+        game_root.join("rust-rebuild").join("assets-cache").join("aa-play").join(name)
     }
 
     pub(crate) fn load(game_root: &std::path::Path) -> anyhow::Result<GameData> {
-        let key = format!("{CACHE_VERSION}:{}", aa_rules::sources::BASELINE_LEDGER_SHA256);
+        let key = format!("{CACHE_VERSION}:{}", aa_rules::runtime::cache_tag());
         let path = cache_path(game_root);
         let use_cache = std::env::var("AA_PLAY_NO_CACHE").map_or(true, |v| v.is_empty() || v == "0");
         if use_cache
             && let Ok(bytes) = std::fs::read(&path)
             && let Ok(data) = serde_json::from_slice::<GameData>(&bytes)
             && data.source_key == key
+            && (aa_rules::runtime::historical() || complete_badges(&data))
         {
             return Ok(data);
         }
@@ -1230,6 +1273,7 @@ pub(crate) mod loader {
         let catalog = ActorCatalog::load_v14(&mut sources.files)
             .map_err(|e| anyhow::anyhow!("loading the original rules catalog: {e}"))?;
         let mut data = build(&mut sources, &catalog)?;
+        anyhow::ensure!(aa_rules::runtime::historical() || complete_badges(&data), "Expanded 16.1 HQ badge catalog is incomplete");
         data.source_key = key;
         if use_cache {
             if let Some(dir) = path.parent() {
@@ -1244,6 +1288,15 @@ pub(crate) mod loader {
             }
         }
         Ok(data)
+    }
+
+    // A truncated cache with empty badge arrays refuses even a side's first
+    // division. The stock Expanded game has five complete badge collections.
+    // Explicit mods continue to define their own countries and limits.
+    fn complete_badges(data: &GameData) -> bool {
+        ["gbr", "ger", "jpn", "rus", "usa"].iter().all(|nation| {
+            data.nation(nation).is_some_and(|n| n.badges.len() == 40 && n.badges.iter().all(|b| !b.is_empty()))
+        })
     }
 
     /// [`load`] on a loose folder: its own cache, its own catalog.
@@ -1490,8 +1543,12 @@ pub(crate) mod loader {
             let denizen_slots: Vec<DefId> = p.denizen_slots.iter().filter_map(|r| resolve(&data, r)).collect();
             let denizen_groups: Vec<DefId> = p.denizen_groups.iter().map(|r| resolve(&data, r).unwrap_or(u32::MAX)).collect();
             let mut factor = vec![1.0f32; data.damage_types.len()];
-            for (i, sum) in data.damage_types.iter().enumerate().map(|(i, _)| (i, p.resists.iter().filter(|r| r.0 == i).map(|r| r.1).sum::<f32>())) {
-                factor[i] = (1.0 - sum).max(clamp);
+            // 0x5020A0 starts the accumulator at one and stores every
+            // addition. 0x502440 subtracts that stored value from two.
+            // Starting at zero changes the rounding of a 0.2 resistance.
+            for (i, f) in factor.iter_mut().enumerate() {
+                let sum = p.resists.iter().filter(|r| r.0 == i).fold(1.0_f32, |sum, r| sum + r.1);
+                *f = (2.0 - sum).max(clamp);
             }
             let armor = match profiles.iter().position(|(_, v)| *v == factor) {
                 Some(i) => i,
@@ -1588,6 +1645,7 @@ pub(crate) mod loader {
                     ids: ids.clone(),
                     name: node.localized("name").ok().flatten().map(|l| l.text).unwrap_or_default(),
                     factions: st(&node, "factions").map(|s| s.split(',').map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()).collect()).unwrap_or_default(),
+                    badges: node.children("Badge").unwrap_or_default().into_iter().map(|b| st(&b, "badge_texture").unwrap_or_default()).collect(),
                     ..Default::default()
                 };
                 nation.eligible_factions = nation
@@ -1618,6 +1676,7 @@ pub(crate) mod loader {
                 let def = PropertyDef {
                     name: node.localized("name").ok().flatten().map(|l| l.text).unwrap_or_default(),
                     is_technology: bl(&node, "is_technology").unwrap_or(false),
+                    exclude_members: !bl(&node, "pass_down_members").unwrap_or(true),
                     required_properties: required,
                     modifiers: modifiers(&node, &data.damage_types, &resource_ids),
                     id: id.clone(),
@@ -1788,6 +1847,9 @@ pub(crate) mod loader {
                 }),
                 breakable: dd.components[1].as_ref().map(|c| BreakableDef {
                     update_time: scalar(c, "update_time"),
+                    break_impulse: scalar(c, "break_impulse"),
+                    toppled: boolean(c, "toppled"),
+                    bounce_percentage: scalar(c, "bounce_percentage"),
                     topple_duration: scalar(c, "topple_duration"),
                     bounce_duration: scalar(c, "bounce_duration"),
                     regrow: boolean(c, "regrow"),
@@ -1795,6 +1857,12 @@ pub(crate) mod loader {
                     regrow_dead_duration: scalar(c, "regrow_dead_duration"),
                     regrow_grow_duration: scalar(c, "regrow_grow_duration"),
                 }),
+                trampled_aspect: dd.components[1].as_ref()
+                    .and_then(|c| c.fields.get("trampled_aspect_ids"))
+                    .and_then(text)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"))
+                    .map(str::to_owned),
+                trampled_model: None,
             });
         }
         // The soft shape's radius (0x558280 reads it through Thing vf+0).
@@ -1825,6 +1893,10 @@ pub(crate) mod loader {
         };
         let folder = source_path.replace('\\', "/").rsplit_once('/').map_or(String::new(), |(f, _)| f.to_owned());
         def.name = node.localized("name").ok().flatten().map(|l| l.text).unwrap_or_default();
+        def.numbered = bl(&node, "numbered").unwrap_or(false);
+        def.show_faction_portrait = bl(&node, "show_faction_portrait").unwrap_or(false);
+        def.defense_icon = node.child("BodyComponent").ok().flatten()
+            .and_then(|b| st(&b, "defense_icon")).and_then(|p| relative(&folder, &p));
         for (name, bit) in aa_rules::native::COMPONENTS {
             if node.child(name).ok().flatten().is_some() {
                 def.components |= 1 << bit;
@@ -1838,7 +1910,17 @@ pub(crate) mod loader {
         }
         // View: model and icons.
         if let Ok(Some(view)) = node.child("View") {
+            def.portrait_ids = st(&view, "portrait_ids").filter(|id| !id.is_empty() && !id.eq_ignore_ascii_case("null"));
             let prefix = st(&view, "resource_prefix").unwrap_or_default();
+            if let Some(dd) = &mut def.doodad
+                && let Some(target) = &dd.trampled_aspect
+                && let Ok(aspects) = view.children("Aspect")
+                && let Some(aspect) = aspects.iter().find(|a| st(a, "ids").is_some_and(|id| id.eq_ignore_ascii_case(target)))
+            {
+                let suffix = st(aspect, "aspect_prefix").unwrap_or_default();
+                let format = st(aspect, "model").unwrap_or_else(|| "%s.nif".into());
+                dd.trampled_model = model_path(&folder, &prefix, &suffix, &format);
+            }
             let variations = bl(&view, "aspects_as_variations").unwrap_or(false);
             let aspect = if !variations { view.child("AspectNormal").ok().flatten() } else { None }
                 .or_else(|| view.children("Aspect").ok().and_then(|v| v.into_iter().next()));
@@ -1981,14 +2063,35 @@ pub(crate) mod loader {
         }
         let resolver = character.as_ref().map(|c| c as &dyn AnimationResolver);
         match catalog.native_loaded_performer(id, PC, resolver) {
-            Ok(Some(perf)) => def.weapons.extend(perf.abilities().iter().map(|a| weapon(a, false, damage_types))),
-            Ok(None) => {}
+            Ok(performer) => {
+                if let Some(perf) = performer {
+                    def.weapons.extend(perf.abilities().iter().map(|a| weapon(a, false, damage_types)));
+                }
+                // The loader drops an empty Performer except on aircraft
+                // and defenders. Apply the filter before the second table.
+                def.components = aa_rules::native::finalize_component_mask(def.components, def.weapons.len() as u32);
+            }
             Err(e) => note("performer abilities", &e),
         }
         match catalog.native_loaded_defender(id, PC, resolver) {
             Ok(Some(d)) => def.weapons.extend(d.abilities().iter().map(|a| weapon(a, true, damage_types))),
             Ok(None) => {}
             Err(e) => note("defender abilities", &e),
+        }
+        // The simulation's ability inputs omit presentation fields. Resolve
+        // the same local or shared definitions in their authored order.
+        for (component, defender) in [("PerformerComponent", false), ("DefenderComponent", true)] {
+            let Some(c) = node.child(component).ok().flatten() else { continue };
+            let Ok(abilities) = c.children("Ability") else { continue };
+            for (a, w) in abilities.into_iter().zip(def.weapons.iter_mut().filter(|w| w.defender == defender)) {
+                let definition = a.child("AbilityDefinition").ok().flatten().or_else(|| {
+                    let id = st(&a, "ability_IDS")?;
+                    catalog.resolved_definition("AbilityDefinition", &id, PC).ok()
+                });
+                let Some(d) = definition else { continue };
+                w.display_icon = st(&d, "icon").and_then(|p| relative(&folder, &p));
+                w.display_name = d.localized("name").ok().flatten().map(|v| v.text).unwrap_or_default();
+            }
         }
         // Each ability's idle_animation, through the base set.
         if let Some(c) = &character {
@@ -2052,6 +2155,7 @@ pub(crate) mod loader {
             }
         }
         if let Ok(Some(mover)) = node.child("MoverComponent") {
+            def.collision_impulse = fx(&mover, "collision_impulse").unwrap_or(0.0);
             p.trailer = st(&mover, "trailer_actor").filter(|s| !s.eq_ignore_ascii_case("null"));
             if let Ok(Some(hitch)) = mover.child("TrailerHitch") {
                 def.trailer_hitch = pt3(&hitch, "node_offset").unwrap_or([0.0; 3]);
@@ -2085,6 +2189,7 @@ pub(crate) mod loader {
             def.performer_move_bonus = fx(&perf, "move_bonus").unwrap_or(0.0);
             def.performer_use_bonus = fx(&perf, "use_bonus").unwrap_or(0.0);
             def.performer_wait_bonus = fx(&perf, "wait_bonus").unwrap_or(0.0);
+            def.check_damage_resistance = bl(&perf, "check_damage_resistance").unwrap_or(false);
             def.cv_bias = fx(&perf, "cv_bias").unwrap_or(0.0);
             def.attack_height = fx(&perf, "attack_height").unwrap_or(0.0);
             def.mana_max = fx(&perf, "mana_max").unwrap_or(0.0);
@@ -2344,6 +2449,8 @@ pub(crate) mod loader {
             });
         }
         Weapon {
+            display_name: String::new(),
+            display_icon: None,
             name: s(d, "IDS").or_else(|| a.ability_type.as_ref().map(|t| t.id.clone())).unwrap_or_else(|| if defender { "defender".into() } else { "ability".into() }),
             id: s(d, "IDS").unwrap_or_default(),
             range: g(d, "range"),
@@ -2366,6 +2473,7 @@ pub(crate) mod loader {
             attenuation_range_min: f(a.geometry.attenuation_min_bits),
             attenuation_factor_max: f(a.geometry.attenuation_factor_bits),
             impact_impulse: g(d, "impact_impulse"),
+            impulse_area: g(d, "impulse_area"),
             priority: g(af, "priority"),
             fuzzy_range: g(af, "fuzzy_range"),
             effects: out_effects,

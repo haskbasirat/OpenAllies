@@ -137,6 +137,20 @@ pub(crate) fn extra_placed(entry: &SavedEntry) -> crate::map::PlacedThing {
     }
 }
 
+/// 4D8CF0 reads +170 first. Older versions can store the number at
+/// the start of a saved localized name instead (aa-actors/actor_names).
+pub(crate) fn name_number(thing: &SavedThing) -> u32 {
+    let Some(tail) = thing.tail.as_ref() else { return 0 };
+    if let Some(n) = tail.word_170.filter(|&n| n != 0) { return n; }
+    if thing.record.actor.as_ref().is_some_and(|a| a.version < 14)
+        && tail.localized_name_key_utf16.as_ref().is_some_and(|key| !key.is_empty())
+        && let Some(text) = &tail.localized_name_text_utf16
+    {
+        return aa_actors::actor_names::scan_decimal(text).ok().flatten().unwrap_or(0);
+    }
+    0
+}
+
 /// What `crate::movement::restore_saved_minds` reads of a saved thing: its Mind, its
 /// other components (the Mover, the Character) and, of an organization, the words its
 /// Move state goes by.
@@ -147,6 +161,7 @@ pub(crate) fn saved_mind_parts(placed: &mut crate::map::PlacedThing, index: usiz
     placed.current_component = thing.tail.as_ref().map(|t| t.current_component);
     if let Some(o) = &thing.organization {
         placed.organization = Some(crate::map::PlacedOrganization {
+            name_number: name_number(thing),
             members: things.entries.iter().enumerate().filter_map(|(m, e)| e.organization.filter(|(of, _)| *of == index).map(|(_, slot)| (slot, m))).collect(),
             leader: o.leader,
             morale_bits: o.morale_bits,
@@ -183,6 +198,7 @@ const STATE_FALLING: u32 = 1 << 24;
 const STATE_UNPACKING: u32 = 1 << 26;
 const STATE_MIND_EXHAUSTED: u32 = 1 << 5;
 const STATE_ENTRENCHED: u32 = 1 << 22;
+const STATE_HIGH_ACTIVE_CONSTRUCTION: u32 = 1 << (aa_production::construction::STATE_RECENTLY_STARTED - 32);
 const STATE_HIGH_DISABLED: u32 = 1 << (39 - 32);
 const STATE_HIGH_TARGETED: u32 = 1 << (40 - 32);
 
@@ -285,6 +301,7 @@ pub fn restore(
             independent,
         });
         let kb = world.books.kingdom_mut(k, resources);
+        kb.name_counts.clone_from(&map.slots[slot].name_counts);
         for r in &record.payload.resources_1c4.values {
             let name = utf16(&r.reference_utf16);
             if let Some(i) = data.resource_index(&name) {
@@ -350,6 +367,11 @@ pub fn restore(
         }
         if thing.record.actor.is_none() || !d.actor_data {
             world.books.scenery.push(index);
+            // Permanent trampled objects have no updater left to publish
+            // their appearance. Restore them immediately, without replaying FX.
+            if let Some(words) = map.placed.get(index).and_then(|p| p.breakable).filter(|w| w[0] != 0) {
+                world.books.doodad_breakable.insert(index as u32, crate::doodad::BreakableWords::from_saved(words));
+            }
             scenery += 1;
             continue;
         }
@@ -388,6 +410,8 @@ pub fn restore(
             world.ids.request_placed(index);
             world.ids.restore_scope = true;
             let o = crate::production::new_organization(&mut world, def, k, at, yaw, None);
+            crate::creation::number_org(&mut world, o, k, name_number(thing));
+            crate::hq::restore(&mut world, o, &thing.components);
             crate::player_orders::restore_formation(&mut world, o, org.formation)?;
             kept.insert(index, Kept::Org(o));
             world.orgs[o as usize].anchor = at;
@@ -932,10 +956,82 @@ fn restore_performers(world: &mut World, st: &mut crate::combat::CombatState, th
     }
 }
 
+/// `0x567020` inserts each pair at the head. PostLoad `0x5676B0` drops
+/// invalid keys and recovers missing values using `0x4CE6C0(key)`.
+fn defender_entries(
+    world: &World,
+    pairs: Option<&[[u32; 2]]>,
+    targets: &[(usize, Option<crate::world::ActorId>)],
+) -> Vec<(crate::world::ActorId, crate::combat::TargetRef)> {
+    use crate::combat::{TargetRef, alive, target_ref};
+    use crate::ids::Thing;
+    if let Some(pairs) = pairs {
+        pairs.iter().rev().filter_map(|&[key, value]| {
+            let Thing::Actor(actor) = world.ids.thing(key)? else { return None };
+            if !alive(world, actor) {
+                return None;
+            }
+            let holder = match world.ids.thing(value) {
+                Some(Thing::Actor(a)) if alive(world, a) => TargetRef::Actor(a),
+                Some(Thing::Org(o)) if world.orgs.get(o as usize).is_some_and(|org| org.alive) => TargetRef::Org(o),
+                _ => target_ref(world, actor),
+            };
+            Some((actor, holder))
+        }).collect()
+    } else {
+        // Before version 2 the list was built from each Ability +0x14.
+        targets.iter().rev().filter_map(|&(_, target)| {
+            let actor = target.filter(|&a| alive(world, a))?;
+            Some((actor, target_ref(world, actor)))
+        }).collect()
+    }
+}
+
+#[test]
+fn defender_save_load_preserves_target_and_registered_holder() {
+    use crate::combat::TargetRef;
+    use crate::data::Def;
+    use crate::world::{Order, Organization};
+    use aa_mapworld::actor_payload::{CountedList, UpdatablePayload};
+    use aa_mapworld::saved_components::DefenderPayload;
+    use glam::{Vec2, Vec3};
+
+    let mut data = GameData::default();
+    data.defs.push(Def { health: 10.0, ..Default::default() });
+    let mut world = World::empty(Arc::new(data), Default::default(), 1);
+    let a = world.spawn_actor(0, None, Vec3::X, 0.0);
+    let b = world.spawn_actor(0, None, Vec3::Y, 0.0);
+    world.orgs.push(Organization {
+        id: 0, def: 0, kingdom: 0, members: vec![b], hq: None, order: Order::Idle, anchor: Vec2::Y, heading: 0.0, morale: 1.0, experience: 0.0, alive: true,
+    });
+    world.actors[b as usize].org = Some(0);
+    world.ids.created_org(0);
+    let org = world.ids.org(0).unwrap().raw();
+    let first = world.ids.actor(a).unwrap().raw();
+    let second = world.ids.actor(b).unwrap().raw();
+    // a has already left the organization. b's missing holder is rebuilt.
+    let saved = SavedComponent::Defender(DefenderPayload {
+        updatable: UpdatablePayload { version: 1, serialized_id: Some(10) },
+        version: 2,
+        abilities: Some(CountedList { serialized_count: 0, values: vec![] }),
+        pairs: Some(CountedList { serialized_count: 3, values: vec![[first, org], [second, 0], [0, org]] }),
+    });
+    let mut bytes = crate::saved_write::Out::default();
+    bytes.component(&saved).unwrap();
+    let (decoded, used) = SavedComponent::decode_prefix(20, &bytes.0).unwrap();
+    assert_eq!(used, bytes.0.len());
+    assert_eq!(decoded, saved);
+    let SavedComponent::Defender(payload) = decoded else { unreachable!() };
+    let entries = defender_entries(&world, Some(&payload.pairs.unwrap().values), &[]);
+    assert_eq!(entries, [(b, TargetRef::Org(0)), (a, TargetRef::Org(0))]);
+    let legacy = defender_entries(&world, None, &[(0, Some(a)), (1, Some(b))]);
+    assert_eq!(legacy, [(b, TargetRef::Org(0)), (a, TargetRef::Actor(a))]);
+}
+
 /// `Defender::Load` (`0x567020..0x567139`): restore per-ability recharge and target
-/// (`+0x14`) plus the `+0x24` engaged-target `(gtid, count)` list.
+/// (`+0x14`) plus the `+0x24` target and registration holder pairs.
 fn restore_defenders(world: &mut World, st: &mut crate::combat::CombatState, things: &SavedThings, kept: &BTreeMap<usize, Kept>) {
-    use crate::combat::{TargetRef, x87};
+    use crate::combat::x87;
     let data = world.data.clone();
     let now = world.time;
     for (&index, k) in kept {
@@ -969,30 +1065,7 @@ fn restore_defenders(world: &mut World, st: &mut crate::combat::CombatState, thi
                 };
             }
         }
-        let mut engaged: Vec<(TargetRef, u32)> = Vec::new();
-        if let Some(pairs) = &d.pairs {
-            for &[gtid, count] in &pairs.values {
-                let target = match world.ids.thing(gtid) {
-                    Some(crate::ids::Thing::Actor(t)) => Some(TargetRef::Actor(t)),
-                    Some(crate::ids::Thing::Org(o)) => Some(TargetRef::Org(o)),
-                    _ => None,
-                };
-                if let Some(t) = target {
-                    engaged.push((t, count));
-                }
-            }
-        } else {
-            // `0x5670FF..0x567132`: version < 2 populates `+0x24` from ability `+0x14`.
-            for &(_, target) in &targets {
-                if let Some(t) = target {
-                    let tr = match world.actors.get(t as usize).and_then(|x| x.org) {
-                        Some(o) => TargetRef::Org(o),
-                        None => TargetRef::Actor(t),
-                    };
-                    engaged.push((tr, 0));
-                }
-            }
-        }
+        let engaged = defender_entries(world, d.pairs.as_ref().map(|pairs| pairs.values.as_slice()), &targets);
         if let Some(c) = st.actors.get_mut(i) {
             c.defender.targets = targets;
             c.defender.engaged = engaged;
@@ -1245,6 +1318,7 @@ fn apply_actor(world: &mut World, a: u32, thing: &SavedThing, _index: usize, _no
     actor.pos = glam::Vec3::new(position[0], position[1], z);
     let state = thing.record.actor.as_ref().map_or(0, |p| p.state_low);
     let state_high = thing.record.actor.as_ref().and_then(|p| p.state_high).unwrap_or(0);
+    let mut last_heal_time = None;
     for (slot, component) in &thing.components {
         if *slot == 0
             && let SavedComponent::Body(body) = component
@@ -1252,6 +1326,7 @@ fn apply_actor(world: &mut World, a: u32, thing: &SavedThing, _index: usize, _no
             // 0x561D10: the saved multiplier of the maximum (level and all: see
             // `saved_component_values`).
             actor.health = max * f32::from_bits(body.health_multiplier_bits);
+            last_heal_time = body.last_heal_time_bits.map(f32::from_bits);
         }
     }
     // The saved list also holds what the kingdom's properties gave the thing (0x4E3AD0
@@ -1276,6 +1351,8 @@ fn apply_actor(world: &mut World, a: u32, thing: &SavedThing, _index: usize, _no
     books.saved_siege = state & STATE_UNDER_SIEGE != 0;
     books.out_of_supply = state & STATE_OUT_OF_SUPPLY != 0;
     books.constructing = state & STATE_CONSTRUCTION != 0;
+    books.active_construction = state_high & STATE_HIGH_ACTIVE_CONSTRUCTION != 0;
+    books.last_heal_time = last_heal_time;
     books.disabled = books.deploy.is_none() && state_high & STATE_HIGH_DISABLED != 0;
     books.properties = thing
         .properties

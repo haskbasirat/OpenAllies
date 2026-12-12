@@ -114,14 +114,57 @@ pub enum ShadowType {
     Stencil,
 }
 
+/// The parts of View.Swivel used by rooted wind-driven scenery (49DC40).
+/// Motion and impact impulses on actors use separate systems.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct WindSwivel {
+    pub inertia: f32,
+    pub spring: f32,
+    pub speed: f32,
+    pub strength: f32,
+}
+
+impl WindSwivel {
+    fn parse(doc: &aa_rules::tgi::Document, node: &aa_rules::tgi::Node) -> Option<Self> {
+        let value = |field: &str| node.items.iter().find_map(|item| {
+            let aa_rules::tgi::Item::Property(p) = item else { return None };
+            if !doc.property_name(p)?.eq_ignore_ascii_case(field) { return None; }
+            Some(doc.property_value(p)?.split(';').next()?.trim().trim_matches('"'))
+        });
+        let number = |field| value(field)?.parse::<f32>().ok().filter(|v| v.is_finite());
+        if !value("wind_sway")?.eq_ignore_ascii_case("true") || !value("swivel_node_ids")?.eq_ignore_ascii_case("base")
+            || number("swivel_mass")? <= 0.0
+        {
+            return None;
+        }
+        let strength = number("sway_strength").unwrap_or(1.0);
+        (strength > 0.0).then_some(Self {
+            inertia: number("swivel_inertia")?,
+            spring: number("spring_constant")?,
+            speed: number("sway_speed").unwrap_or(1.0),
+            strength,
+        })
+    }
+}
+
 /// Thing IDS (lower case) -> its View shadow type, with the template chain
 /// resolved (`[template X Template=Y]`, `[Template X Inherit=Y]`, a thing's
 /// `Template=`).
-pub struct ShadowTypes(std::collections::HashMap<String, ShadowType>);
+pub struct ShadowTypes {
+    kinds: std::collections::HashMap<String, ShadowType>,
+    textures: std::collections::HashMap<String, String>,
+    swivels: std::collections::HashMap<String, WindSwivel>,
+}
 
 impl ShadowTypes {
     pub fn get(&self, ids: &str) -> Option<ShadowType> {
-        self.0.get(&ids.to_ascii_lowercase()).copied()
+        self.kinds.get(&ids.to_ascii_lowercase()).copied()
+    }
+    pub fn texture(&self, ids: &str) -> Option<&str> {
+        self.textures.get(&ids.to_ascii_lowercase()).map(String::as_str)
+    }
+    pub(crate) fn wind(&self, ids: &str) -> Option<WindSwivel> {
+        self.swivels.get(&ids.to_ascii_lowercase()).copied()
     }
 }
 
@@ -131,8 +174,7 @@ impl ShadowTypes {
 /// with a texture becomes TEXTURE.
 pub fn shadow_types(reconstruction: &Path) -> Result<Arc<ShadowTypes>> {
     get(&SHADOWS, || {
-        let install = reconstruction.parent().unwrap_or(reconstruction);
-        let roots = [install.join("reconstruction/native-game/runtime-expanded-v14/Data"), reconstruction.join("assets/original/Data")];
+        let roots = [aa_rules::runtime::data_dir(reconstruction), reconstruction.join("assets/original/Data")];
         // relative path -> file, the first root winning
         let mut files: std::collections::BTreeMap<String, PathBuf> = std::collections::BTreeMap::new();
         for root in &roots {
@@ -160,8 +202,8 @@ impl ShadowTypes {
     /// The table from the TGI sources (one chain resolves across files).
     fn parse(sources: Vec<Vec<u8>>) -> Self {
         use aa_rules::tgi::{Document, Item, Limits, Node, TokenKind};
-        // (parent template, shadow_type, shadow_texture) of templates and things
-        type Entry = (Option<String>, Option<String>, Option<String>);
+        // (parent template, shadow_type, shadow_texture, optional Swivel)
+        type Entry = (Option<String>, Option<String>, Option<String>, Option<Option<WindSwivel>>);
         let mut templates: std::collections::HashMap<String, Entry> = std::collections::HashMap::new();
         let mut things: Vec<(String, Entry)> = Vec::new();
         for bytes in sources {
@@ -173,14 +215,20 @@ impl ShadowTypes {
                 // a header's parent: `Template=Y` or `Inherit=Y`, past the
                 // kind and a template's own name
                 let parent_after = |skip: usize| atoms.iter().skip(skip).zip(atoms.iter().skip(skip + 1)).find(|(k, _)| k.eq_ignore_ascii_case("template") || k.eq_ignore_ascii_case("inherit")).map(|(_, v)| v.to_ascii_lowercase());
-                let view = |node: &Node| -> (Option<String>, Option<String>) {
-                    let mut out = (None, None);
+                let view = |node: &Node| {
+                    let mut out = (None, None, None);
                     for item in &node.items {
                         let Item::Node(child) = item else { continue };
                         if !doc.header_name(&child.header).is_some_and(|h| h.eq_ignore_ascii_case("View")) {
                             continue;
                         }
                         for item in &child.items {
+                            if let Item::Node(n) = item
+                                && doc.header_name(&n.header).is_some_and(|h| h.eq_ignore_ascii_case("Swivel"))
+                            {
+                                // An explicit disabled block overrides inherited motion.
+                                out.2 = Some(WindSwivel::parse(&doc, n));
+                            }
                             let Item::Property(p) = item else { continue };
                             let (Some(name), Some(value)) = (doc.property_name(p), doc.property_value(p)) else { continue };
                             let value = value.split(';').next().unwrap_or("").trim().trim_matches('"').to_owned();
@@ -195,29 +243,37 @@ impl ShadowTypes {
                 };
                 if kind.eq_ignore_ascii_case("template") {
                     let Some(name) = atoms.get(1) else { continue };
-                    let (t, x) = view(node);
-                    templates.insert(name.to_ascii_lowercase(), (parent_after(2), t, x));
+                    let (t, x, s) = view(node);
+                    templates.insert(name.to_ascii_lowercase(), (parent_after(2), t, x, s));
                 } else {
                     let ids = node.items.iter().find_map(|item| match item {
                         Item::Property(p) if doc.property_name(p).is_some_and(|n| n.eq_ignore_ascii_case("ids")) => doc.property_value(p).map(|v| v.trim().trim_matches('"').to_ascii_lowercase()),
                         _ => None,
                     });
                     if let Some(ids) = ids.filter(|s| !s.is_empty()) {
-                        let (t, x) = view(node);
-                        things.push((ids, (parent_after(1), t, x)));
+                        let (t, x, s) = view(node);
+                        things.push((ids, (parent_after(1), t, x, s)));
                     }
                 }
             }
         }
         let mut out = std::collections::HashMap::new();
-        for (ids, (mut parent, mut kind, mut texture)) in things {
+        let mut textures = std::collections::HashMap::new();
+        let mut swivels = std::collections::HashMap::new();
+        for (ids, (mut parent, mut kind, mut texture, mut swivel)) in things {
             let mut depth = 0;
-            while (kind.is_none() || texture.is_none()) && depth < 32 {
+            while (kind.is_none() || texture.is_none() || swivel.is_none()) && depth < 32 {
                 let Some(p) = parent.as_ref().and_then(|p| templates.get(p)) else { break };
                 kind = kind.or_else(|| p.1.clone());
                 texture = texture.or_else(|| p.2.clone());
+                swivel = swivel.or(p.3);
                 parent = p.0.clone();
                 depth += 1;
+            }
+            if let Some(s) = swivel.flatten() {
+                swivels.insert(ids.clone(), s);
+            } else {
+                swivels.remove(&ids);
             }
             let mut shadow = match kind.as_deref().map(str::to_ascii_uppercase).as_deref() {
                 Some("NONE") => Some(ShadowType::None),
@@ -232,9 +288,18 @@ impl ShadowTypes {
             } else if shadow == Some(ShadowType::None) {
                 shadow = Some(ShadowType::Texture);
             }
+            if shadow == Some(ShadowType::Texture) && let Some(path) = texture {
+                let path = path.replace('\\', "/");
+                let stem = path.trim_start_matches('/').rsplit_once('.').map(|(s, _)| s);
+                if let Some(stem) = stem.filter(|p| !p.contains('%')) {
+                    textures.insert(ids.clone(), format!("/assets/converted/textures/{stem}.png"));
+                }
+            } else {
+                textures.remove(&ids);
+            }
             out.insert(ids, shadow.unwrap_or(ShadowType::None));
         }
-        ShadowTypes(out)
+        ShadowTypes { kinds: out, textures, swivels }
     }
 }
 
@@ -315,6 +380,16 @@ mod tests {
         ShadowTypes::parse(vec![source.as_bytes().to_vec()])
     }
 
+    #[test]
+    fn wind_swivel_inherits_only_an_enabled_base_pivot() {
+        let t = table("[Template Pine]\n{\n[View]\n{\n[Swivel]\n{\nswivel_node_ids = base\nwind_sway = true\nswivel_inertia = 2.0\nspring_constant = .1\nswivel_mass = 1500\nsway_speed = .75\nsway_strength = 10\n}\n}\n}\n\
+                       [Thing Template=Pine]\n{\nIDS = tree\n}\n\
+                       [Thing Template=Pine]\n{\nIDS = stump\n[View]\n{\n[Swivel]\n{\nwind_sway = false\n}\n}\n}\n");
+        assert_eq!(t.wind("Tree"), Some(WindSwivel { inertia: 2.0, spring: 0.1, speed: 0.75, strength: 10.0 }));
+        assert_eq!(t.wind("stump"), None);
+        assert_eq!(t.wind("house"), None);
+    }
+
     /// The field rules of 0x49DC40 over a template chain.
     #[test]
     fn shadow_types_follow_the_chain_and_the_native_rules() {
@@ -336,6 +411,8 @@ mod tests {
         assert_eq!(t.get("grass"), Some(ShadowType::None));
         // NONE with an inherited texture becomes TEXTURE
         assert_eq!(t.get("docks"), Some(ShadowType::Texture));
+        assert_eq!(t.texture("DOCKS"), Some("/assets/converted/textures/effects/shadows/UnitShadow.png"));
+        assert!(t.texture("stone").is_none());
         // a shadow without a texture has none
         assert_eq!(t.get("stone"), Some(ShadowType::None));
         assert_eq!(t.get("unknown"), None);

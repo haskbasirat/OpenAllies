@@ -25,6 +25,7 @@ crates/aa-client/src/vfx/nif_effects.json
 !/research/**/*.py
 !/research/**/*.ps1
 !/research/**/*.md
+!/research/fidelity/review.html
 !/research/**/*.txt
 !/research/**/*.rs
 !/research/**/Cargo.toml

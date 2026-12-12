@@ -138,6 +138,49 @@ pub struct NativeTrace {
     pub creations: Vec<NativeCreation>,
 }
 
+/// The sampler scans stack words. Paired Q ActionGo records show that up to
+/// two stale leaves can precede the caller in a G record. Only skip known
+/// leaves, and only when a confirmed call immediately follows them.
+fn action_go_caller(chain: &[u32]) -> u32 {
+    let raw = chain.first().copied().unwrap_or(0);
+    for &word in chain.iter().take(3) {
+        match word {
+            0x5372A3 | 0x537A71 | 0x536DBA => return word,
+            0x4CEE78 | 0x4D0C07 | 0x4D1178 | 0x4D56B3 | 0x4D56C7 | 0x4E1E7D
+            | 0x4EABEE | 0x4EAC0F | 0x50ABC7 | 0x50ADAC | 0x50AF65 | 0x50BB15
+            | 0x5227CC | 0x52DC7A | 0x52FD80 | 0x537A2C | 0x537FC5 | 0x566D9A
+            | 0x57E68B | 0x58AD01 | 0x58B015 | 0x6F73DD | 0x6F77EF | 0x6F7835 => {}
+            _ => break,
+        }
+    }
+    raw
+}
+
+/// Both 536AD0 (stop_distance) and 536F40 (collision_plan) can use
+/// 534A40's static avoidance. The former calls it at 536B12 when the other
+/// actor is stationary. Preserve that outer group only on this nested path.
+fn queue_wait_avoidance(chain: &[u32]) -> bool {
+    let callers = match chain {
+        [0x533699, 0x46F0F5, 0x53505C, callers @ ..]
+        | [0x533699, 0x53505C, callers @ ..]
+        | [0x5350AA | 0x535190, 0x535198, callers @ ..] => callers,
+        _ => return false,
+    };
+    // Two passes over the same 16.1 recording, paired by getter and RNG
+    // state, differed by one stale word before the same outer frame.
+    // Only accept these observed insertions on the nested avoidance path.
+    if matches!(callers,
+        [0x552390, 0x78B5DC, 0x536B12, ..]
+        | [0x55239E, 0x70FC7C, 0x536B12, ..]
+        | [0x70FC7C, 0x536B12, ..]
+    ) {
+        return true;
+    }
+    callers.iter().take(4).copied()
+        .find(|word| !matches!(*word, 0x552390 | 0x55239E | 0x85C37D | 0x8AA13C))
+        == Some(0x536B12)
+}
+
 /// What a world-RNG getter belongs to, from its call site and the nearest
 /// return addresses. The Berlin film has exactly nine getter sites:
 /// * 0x50B2E4 periodic registration 0x50B2C0, by queue and registrant;
@@ -157,6 +200,7 @@ pub fn getter_group(site: u32, chain: &[u32]) -> String {
                 0x5894AD => "production start 589420 -> queue 0".into(),
                 0x57C751 => "organization goal 57C680 -> queue 0".into(),
                 0x580BE1 => "projectile launch 580BC0 -> queue 0".into(),
+                0x567908 => "defender 567840 -> queue 0".into(),
                 o => format!("queue 0 from {o:x}"),
             },
             0x50AC87 => match c(1) {
@@ -171,7 +215,8 @@ pub fn getter_group(site: u32, chain: &[u32]) -> String {
             },
             o => format!("periodic registration from {o:x}"),
         },
-        0x530384 => match c(0) {
+        0x530384 if queue_wait_avoidance(chain) => "ActionGo from queue wait 536AD0".into(),
+        0x530384 => match action_go_caller(chain) {
             0x537251 | 0x5372A3 | 0x53728B | 0x53725F => "ActionGo from 537150".into(),
             0x537A71 | 0x537A9B | 0x5379F7 | 0x537A8F | 0x537AE4 => {
                 "ActionGo from continuation 5379C0".into()
@@ -179,25 +224,29 @@ pub fn getter_group(site: u32, chain: &[u32]) -> String {
             0x5330DA => "ActionGo from get-back-to-path 532B50".into(),
             0x533699 => "ActionGo from 533140".into(),
             0x533C10 => "ActionGo from low path 5336B0".into(),
+            0x5314FE => "ActionGo from continue turn 5313F0".into(),
             0x537005 | 0x537106 | 0x53713A | 0x537142 | 0x5370A4 => "ActionGo from 536F40".into(),
             0x531766 => "ActionGo from 531520".into(),
             0x536DBA | 0x536BEE => "ActionGo from queue wait 536AD0".into(),
-            // The stack scan's first words are stale leaves of 0x4EAB.. and 0x6F77..: the
-            // return address of the first ActionGo of 0x537150 stands behind them.
-            0x4EABEE | 0x6F77EF if chain.get(..3).is_some_and(|c| c.contains(&0x5372A3)) => "ActionGo from 537150".into(),
             o => format!("ActionGo from {o:x}"),
         },
         0x4E9FF8 => "random scale InitCreate 4E9FC0".into(),
         0x530E5F => "element mind jitter 530E50".into(),
         0x50AB60 => "mover countdown phase 50AB10".into(),
         0x4E2663 => "HQ number 4E2640".into(),
+        0x4C8190 => "ability animation 4C8170".into(),
+        0x52E890 => "engage reaction delay".into(),
         0x563C59 => match c(0) {
             0x4D6FE0 => "character 563BA0 at creation".into(),
             0x530DA9 => "character 563BA0 from node reached 530AE0".into(),
             0x563EB9 => "character 563BA0 queue 1 tick 563E10".into(),
+            0x52FC45 | 0x52DC68 | 0x5324AF | 0x52D69F | 0x531EF1 => {
+                "character 563BA0 from Mind states".into()
+            }
             o => format!("character 563BA0 from {o:x}"),
         },
         0x563D12 => "character 563CA0 queue 1 tick 563E10".into(),
+        0x563B43 if c(0) == 0x4D7B7E => "death clip".into(),
         0x590323 => "disturbable delay 5902C0".into(),
         0x5798BB | 0x5798CD => "organization scatter 5797E0".into(),
         s => format!("site {s:x}"),
@@ -480,5 +529,45 @@ G 5 t1 tick 4 gw 2 state 21e5d5bb site 530384 chain 537251,53725f
         assert_eq!(group(1), "production start 589420 -> queue 0");
         assert_eq!(group(2), "ActionGo from 537150");
         assert_eq!(getter_group(0x590323, &[]), "disturbable delay 5902C0");
+        assert_eq!(getter_group(0x50B2E4, &[0x50AC27, 0x567908]), "defender 567840 -> queue 0");
+        assert_eq!(getter_group(0x563C59, &[0x5324AF]), "character 563BA0 from Mind states");
+        assert_eq!(getter_group(0x563C59, &[0x42]), "character 563BA0 from 42");
+    }
+
+    #[test]
+    fn action_go_skips_only_confirmed_stack_leaves() {
+        let group = |chain: &[u32]| getter_group(0x530384, chain);
+        assert_eq!(group(&[0x58B015, 0x537A71, 0x537FC5]), "ActionGo from continuation 5379C0");
+        assert_eq!(group(&[0x58AD01, 0x58B015, 0x537A71]), "ActionGo from continuation 5379C0");
+        assert_eq!(group(&[0x50ADAC, 0x5372A3, 0x52DC7A]), "ActionGo from 537150");
+        assert_eq!(group(&[0x4EABEE, 0x4EAC0F, 0x5372A3]), "ActionGo from 537150");
+        assert_eq!(group(&[0x4CEE78, 0x536DBA]), "ActionGo from queue wait 536AD0");
+        assert_eq!(group(&[0x58B015]), "ActionGo from 58b015");
+        assert_eq!(group(&[0x42, 0x5372A3]), "ActionGo from 42");
+        assert_eq!(group(&[0x58AD01, 0x58B015, 0x52DC7A, 0x537A71]), "ActionGo from 58ad01");
+    }
+
+    #[test]
+    fn action_go_keeps_a_valid_nearest_frame() {
+        let group = |chain: &[u32]| getter_group(0x530384, chain);
+        assert_eq!(group(&[0x5330DA, 0x537A71]), "ActionGo from get-back-to-path 532B50");
+        assert_eq!(group(&[0x537A71, 0x5372A3]), "ActionGo from continuation 5379C0");
+        assert_eq!(group(&[0x533699, 0x53505C, 0x537106, 0x537292, 0x537AE4]), "ActionGo from 533140");
+        assert_eq!(group(&[0x5314FE, 0x533848, 0x537A71]), "ActionGo from continue turn 5313F0");
+        assert_eq!(getter_group(0x563B43, &[0x4D7B7E]), "death clip");
+        assert_eq!(getter_group(0x563B43, &[]), "site 563b43");
+    }
+
+    #[test]
+    fn queue_wait_needs_a_nested_avoidance_call() {
+        let group = |chain: &[u32]| getter_group(0x530384, chain);
+        assert_eq!(group(&[0x533699, 0x46F0F5, 0x53505C, 0x552390, 0x55239E, 0x536B12]), "ActionGo from queue wait 536AD0");
+        assert_eq!(group(&[0x535190, 0x535198, 0x536B12]), "ActionGo from queue wait 536AD0");
+        assert_eq!(group(&[0x535190, 0x535198, 0x552390, 0x78B5DC, 0x536B12]), "ActionGo from queue wait 536AD0");
+        assert_eq!(group(&[0x535190, 0x535198, 0x78B5DC, 0x536B12]), "ActionGo from 535190");
+        assert_eq!(group(&[0x533699, 0x46F0F5, 0x53505C, 0x55239E, 0x70FC7C, 0x536B12]), "ActionGo from queue wait 536AD0");
+        assert_eq!(group(&[0x533699, 0x53505C, 0x70FC7C, 0x536B12]), "ActionGo from queue wait 536AD0");
+        assert_eq!(group(&[0x533699, 0x53505C, 0x537106, 0x536B12]), "ActionGo from 533140");
+        assert_eq!(group(&[0x533699, 0x536B12]), "ActionGo from 533140");
     }
 }

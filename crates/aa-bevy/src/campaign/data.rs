@@ -417,7 +417,7 @@ fn cache_path(game_root: &Path) -> std::path::PathBuf {
 /// The data from the cache when it matches the sources, else from the
 /// original catalog (seconds), then cached.
 pub fn load(game_root: &Path) -> anyhow::Result<CampaignData> {
-    let key = format!("{CACHE_VERSION}:{}", aa_rules::sources::BASELINE_LEDGER_SHA256);
+    let key = format!("{CACHE_VERSION}:{}", aa_rules::runtime::cache_tag());
     let path = cache_path(game_root);
     if std::env::var_os("AA_BEVY_CAMPAIGN_NO_CACHE").is_none()
         && let Ok(bytes) = std::fs::read(&path)

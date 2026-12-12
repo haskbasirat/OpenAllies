@@ -455,24 +455,38 @@ pub fn rot2d(a: Vec2, f: Vec2) -> Vec2 {
 
 /// The 90° limit of `45CA00`: a facing pointing backward from the truck's
 /// is turned to the nearer side.
-fn clamp_facing(fc: Vec3, f: Vec2) -> Vec3 {
-    if fc.truncate().dot(f) >= 0.0 {
+fn clamp_facing(fc: Vec2, f: Vec2) -> Vec2 {
+    let fc = fc.normalize_or(f);
+    if fc.dot(f) >= 0.0 {
         return fc;
     }
-    let p = Vec2::new(f.y, -f.x).normalize_or_zero();
-    let side = if fc.truncate().dot(p) >= 0.0 { p } else { -p };
-    Vec3::new(side.x, side.y, fc.z).normalize_or(Vec3::new(side.x, side.y, 0.0))
+    let side = Vec2::new(f.y, -f.x);
+    if fc.dot(side) >= 0.0 { side } else { -side }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct TrailerPose {
+    pos: Vec3,
+    facing: Vec3,
+    up: Vec3,
+}
+
+impl TrailerPose {
+    fn at_hitch(h: Vec3, hitch: Vec3, facing: Vec3, up: Vec3) -> Self {
+        let basis = model_matrix(Vec3::ZERO, facing, up);
+        Self { pos: h - basis.transform_vector3(hitch), facing, up: basis.z_axis.truncate() }
+    }
 }
 
 /// A towed trailer's view placement (KKC_VTrailer::MirrorPosition).
 pub struct Trailer {
-    pub pos: Vec3,
-    pub facing: Vec3,
-    pub up: Vec3,
     /// The trailer model's Hitch node translation (model space, NIF frame).
     pub hitch: Vec3,
     /// Soft-shape rear corners in data space (x right, y forward).
     pub rear: [Vec2; 2],
+    previous: TrailerPose,
+    current: TrailerPose,
+    shown: TrailerPose,
 }
 
 impl Trailer {
@@ -480,45 +494,184 @@ impl Trailer {
     /// offsets, with the truck's height and facing.
     pub fn spawn(truck_pos: Vec3, truck_facing: Vec2, truck_offset: [f32; 3], trailer_offset: [f32; 3], hitch: Vec3, rear: [Vec2; 2]) -> Self {
         let d = rot2d(Vec2::new(truck_offset[0] - trailer_offset[0], truck_offset[1] - trailer_offset[1]), truck_facing);
-        Trailer { pos: Vec3::new(truck_pos.x + d.x, truck_pos.y + d.y, truck_pos.z), facing: truck_facing.extend(0.0), up: Vec3::Z, hitch, rear }
+        let initial = TrailerPose { pos: truck_pos + d.extend(0.0), facing: truck_facing.extend(0.0), up: Vec3::Z };
+        Trailer { hitch, rear, previous: initial, current: initial, shown: initial }
     }
 
-    /// One frame: `h` the truck's Hitch point (world), `f` the truck's
-    /// facing (xy), `ground` the terrain height, `paused` no time passed.
-    pub fn mirror(&mut self, h: Vec3, f: Vec2, ground: impl Fn(Vec2) -> f32, paused: bool) -> bool {
-        let model = model_matrix(self.pos, self.facing, self.up);
-        let t = model.transform_point3(self.hitch);
-        if (t - h).abs().element_sum() < 0.01 {
-            return false;
-        }
-        let fc = clamp_facing(self.facing, f);
-        let u = self.up;
-        let hz = self.hitch.z;
-        let mut p = h - u * hz;
-        p.z = ground(p.truncate());
-        let d = (h - p).dot(u) - hz;
-        let q = Vec3::new(p.x, p.y, p.z + d);
+    /// Start a view (including a restored game) from the registered trailer.
+    pub fn seed(&mut self, h: Vec3, f: Vec2, pose: Option<(Vec2, Vec2)>, ground: impl Fn(Vec2) -> f32) {
+        let f = f.normalize_or(Vec2::Y);
+        let (center, heading) = pose.unwrap_or((self.current.pos.truncate(), f));
+        self.pivot(h, f, (center, heading), ground);
+        self.previous = self.current;
+        self.shown = self.current;
+    }
+
+    /// A pivot changes the end orientation while retaining the preceding
+    /// drawbar pose for the same interpolation as the truck.
+    pub(crate) fn pivot(&mut self, h: Vec3, f: Vec2, (center, heading): (Vec2, Vec2), ground: impl Fn(Vec2) -> f32) {
+        self.previous = self.current;
+        self.current = self.grounded(h, center, clamp_facing(heading, f), ground);
+    }
+
+    fn grounded(&self, h: Vec3, center: Vec2, dir: Vec2, ground: impl Fn(Vec2) -> f32) -> TrailerPose {
         let corner = |c: Vec2| {
-            let w = self.pos.truncate() + rot2d(c, fc.truncate().normalize_or(Vec2::Y));
-            Vec3::new(w.x, w.y, ground(w))
+            let p = center + rot2d(c, dir);
+            p.extend(ground(p))
         };
-        let c1 = corner(self.rear[0]);
-        let c2 = corner(self.rear[1]);
-        let m = (c1 + c2) * 0.5;
-        if paused {
-            return false;
+        let [left, right] = self.rear.map(corner);
+        let axle = (left + right) * 0.5;
+        let span = -self.hitch.y - (self.rear[0].y + self.rear[1].y) * 0.5;
+        let forward = (dir * span.max(1e-4)).extend(h.z - self.hitch.z - axle.z).normalize_or(dir.extend(0.0));
+        // Use the same heading for the axle and pitch. Mixing the previous
+        // axle with a new heading inverted the normal on sharp turns.
+        let up = (right - left).cross(forward).normalize_or(Vec3::Z);
+        TrailerPose::at_hitch(h, self.hitch, forward, up)
+    }
+
+    /// 45CC40 steers from the previous rear edge to the new truck hitch.
+    /// The collision body instead turns about its centre (5771B0). Sample
+    /// this once per world tick so pauses and extra draws cannot steer it.
+    pub fn advance(&mut self, h: Vec3, f: Vec2, ground: impl Fn(Vec2) -> f32) {
+        self.previous = self.current;
+        let old = self.previous;
+        let last_h = model_matrix(old.pos, old.facing, old.up).transform_point3(self.hitch);
+        let f = f.normalize_or(Vec2::Y);
+        if (last_h - h).abs().element_sum() < 0.01 && old.facing.truncate().dot(f) >= 0.0 {
+            return;
         }
-        let fn_ = clamp_facing((q - m).normalize_or(fc), f);
-        let up = (c2 - c1).cross(fn_).normalize_or(Vec3::Z);
-        let rt = fn_.cross(up);
-        self.pos = h + self.hitch.x * rt + self.hitch.y * fn_ - self.hitch.z * up;
-        self.facing = fn_;
-        self.up = up;
-        true
+        let before = clamp_facing(old.facing.truncate(), f);
+        let axle = old.pos.truncate() + rot2d((self.rear[0] + self.rear[1]) * 0.5, before);
+        let pivot = (h - old.up * self.hitch.z).truncate();
+        let dir = clamp_facing(pivot - axle, f);
+        let center = pivot + rot2d(self.hitch.truncate(), dir);
+        self.current = self.grounded(h, center, dir, ground);
+    }
+
+    /// Draw between the last two completed ticks on the visible truck hitch.
+    pub fn mirror(&mut self, h: Vec3, f: Vec2, alpha: f32) -> bool {
+        let f = f.normalize_or(Vec2::Y);
+        let forward = self.previous.facing.lerp(self.current.facing, alpha);
+        let dir = clamp_facing(forward.truncate(), f);
+        let forward = (dir * forward.truncate().length().max(1e-6)).extend(forward.z).normalize_or(f.extend(0.0));
+        let up = self.previous.up.lerp(self.current.up, alpha).normalize_or(Vec3::Z);
+        let pose = TrailerPose::at_hitch(h, self.hitch, forward, up);
+        let moved = self.shown != pose;
+        self.shown = pose;
+        moved
     }
 
     pub fn matrix(&self) -> Mat4 {
-        model_matrix(self.pos, self.facing, self.up)
+        model_matrix(self.shown.pos, self.shown.facing, self.shown.up)
+    }
+
+    /// Interpolated origin for the strip, completed tick for its history.
+    pub(crate) fn track_positions(&self) -> (Vec3, Vec2) {
+        (self.shown.pos, self.current.pos.truncate())
+    }
+}
+
+#[cfg(test)]
+mod trailer_tests {
+    use super::*;
+
+    fn trailer() -> Trailer {
+        Trailer::spawn(
+            Vec3::ZERO, Vec2::Y, [0.0, -1.8, 0.5], [0.0, 1.0, 0.5],
+            Vec3::new(0.0, -1.03, 0.5), [Vec2::new(-0.75, -1.25), Vec2::new(0.75, -1.25)],
+        )
+    }
+
+    #[test]
+    fn parked_trailer_survives_a_skipped_turn_and_stays_on_the_hitch() {
+        let mut t = trailer();
+        let h = Vec3::new(15.0, 10.0, 2.5);
+        t.seed(h, Vec2::NEG_Y, Some((Vec2::new(15.0, 11.0), Vec2::NEG_Y)), |_| 2.0);
+        t.advance(h, Vec2::NEG_Y, |_| panic!("a stationary hitch resampled the ground"));
+        t.mirror(h, Vec2::NEG_Y, 1.0);
+        assert!(t.matrix().transform_point3(t.hitch).distance(h) < 1e-5);
+        assert!(t.shown.up.dot(Vec3::Z) > 0.999);
+        assert!(t.shown.pos.y > h.y && t.shown.facing.y < -0.999);
+        assert!(!t.mirror(h, Vec2::NEG_Y, 1.0));
+    }
+
+    #[test]
+    fn turning_trailer_pivots_about_its_rear_edge() {
+        let mut t = trailer();
+        t.seed(Vec3::Z * 0.5, Vec2::Y, None, |_| 0.0);
+        let h = Vec3::new(1.0, 0.0, 0.5);
+        t.advance(h, Vec2::X, |_| 0.0);
+        t.mirror(h, Vec2::X, 1.0);
+        // Hitch to centre 1.03 m, centre to rear 1.25 m.
+        let expected = Vec3::new(1.0, 2.28, 0.0).normalize();
+        assert!(t.shown.facing.distance(expected) < 1e-5);
+        assert!(t.matrix().transform_point3(t.hitch).distance(h) < 1e-5);
+    }
+
+    #[test]
+    fn trailer_tracks_follow_the_drawn_origin_and_keep_the_completed_tick() {
+        let mut t = trailer();
+        t.seed(Vec3::Z * 0.5, Vec2::Y, None, |_| 0.0);
+        let end = Vec3::new(1.0, 0.0, 0.5);
+        t.advance(end, Vec2::X, |_| 0.0);
+        t.mirror(Vec3::new(0.5, 0.0, 0.5), Vec2::X, 0.5);
+        let (mid, completed) = t.track_positions();
+        assert_eq!(mid, t.matrix().w_axis.truncate());
+        assert_ne!(mid.truncate(), completed);
+        t.mirror(end, Vec2::X, 1.0);
+        let (final_pos, history) = t.track_positions();
+        assert_eq!(completed, history);
+        assert!(final_pos.truncate().distance(history) < 1e-5);
+    }
+
+    #[test]
+    fn trailer_tracks_turns_and_slopes_without_frame_history() {
+        let mut t = trailer();
+        let h = Vec3::new(4.0, 7.5, 1.5);
+        let ground = |p: Vec2| 0.15 * p.x + 0.04 * p.y;
+        t.seed(Vec3::new(4.0, 5.0, 1.3), Vec2::X, Some((Vec2::new(3.0, 5.0), Vec2::X)), ground);
+        t.advance(h, Vec2::Y, ground);
+        t.mirror(h, Vec2::Y, 0.5);
+        let middle = t.matrix();
+        assert!(t.shown.facing.x > 0.0 && t.shown.facing.y > 0.0);
+        assert!(t.shown.up.z > 0.9 && t.shown.up.z < 1.0);
+        assert!(middle.transform_point3(t.hitch).distance(h) < 1e-5);
+        t.mirror(h, Vec2::Y, 1.0);
+        t.mirror(h, Vec2::Y, 0.5);
+        assert_eq!(middle, t.matrix());
+    }
+
+    #[test]
+    fn fast_playback_and_extra_draws_produce_the_same_parked_trailer() {
+        let ground = |p: Vec2| 0.1 * p.x - 0.06 * p.y;
+        let run = |draws: usize| {
+            let mut t = trailer();
+            t.seed(Vec3::Z * 0.5, Vec2::Y, None, ground);
+            for (x, y, f) in [(0.0, 1.0, Vec2::Y), (1.0, 1.0, Vec2::X), (0.0, 0.0, Vec2::NEG_X)] {
+                let h = Vec3::new(x, y, 0.5);
+                t.advance(h, f, ground);
+                for i in 0..draws {
+                    t.mirror(h, f, i as f32 / draws as f32);
+                    assert!(t.shown.up.z > 0.0);
+                    assert!(t.matrix().transform_point3(t.hitch).distance(h) < 1e-5);
+                }
+            }
+            t.mirror(Vec3::Z * 0.5, Vec2::NEG_X, 1.0);
+            t.matrix()
+        };
+        assert_eq!(run(0), run(8));
+    }
+
+    #[test]
+    fn missing_or_zero_trailer_direction_falls_back_to_the_truck() {
+        let mut t = trailer();
+        let h = Vec3::new(5.0, 3.0, 0.5);
+        for sample in [None, Some((h.truncate(), Vec2::ZERO))] {
+            t.seed(h, Vec2::X, sample, |_| 0.0);
+            t.mirror(h, Vec2::X, 1.0);
+            assert!(t.shown.pos.x < h.x && t.shown.up.z > 0.999);
+            assert!(t.matrix().transform_point3(t.hitch).distance(h) < 1e-5);
+        }
     }
 }
 
@@ -569,7 +722,7 @@ impl AnimatedModels {
         let (store, fixes, root, path) = (self.store.clone(), self.fixes.clone(), self.data_root.clone(), path.to_owned());
         rayon::spawn(move || {
             let decoded = (|| -> Option<Decoded> {
-                let mut model = store.load_model(&path).ok()?.prepare().ok()?;
+                let mut model = store.load_model(&path).ok()?.prepare_serial().ok()?;
                 let _ = fixes.apply(&store, &mut model);
                 let meshes: Vec<&aa_assets::PreparedMesh> = model.meshes.iter().filter(|m| !m.indices.is_empty()).collect();
                 let converted: Vec<(String, usize)> = meshes.iter().map(|m| (m.name.clone(), m.vertices.len())).collect();

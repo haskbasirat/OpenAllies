@@ -102,6 +102,22 @@ fn static_analysis(world: &World) -> Option<Topology> {
     build(&grid, &params, PC).ok().map(|a| a.topology)
 }
 
+/// Count rectangles, regions and distinct islands for comparison with the
+/// game's StaticMapAnalysis log. Use the same graph source as the solver.
+pub fn navigation_counts(world: &World) -> Option<[usize; 3]> {
+    let generated;
+    let topology = match world.map.saved_topology.as_deref() {
+        Some(saved) if saved.enabled => saved,
+        _ => {
+            generated = static_analysis(world)?;
+            &generated
+        }
+    };
+    let islands = topology.rectangles.iter().map(|r| r.island)
+        .filter(|&i| i >= 0).collect::<std::collections::BTreeSet<_>>();
+    Some([topology.rectangles.len(), topology.regions.len(), islands.len()])
+}
+
 /// `TAIUseRegionPathPlanner` (shipped true).
 fn region_planner(world: &World) -> bool {
     world.data.rule_ci("TAIUseRegionPathPlanner").is_none_or(|v| v != 0.0)

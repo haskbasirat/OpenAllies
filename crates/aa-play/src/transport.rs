@@ -111,26 +111,15 @@ fn map_bounds(world: &World) -> MapBounds {
     MapBounds { cell_size: c, extent: [c * world.map.width as f32, c * world.map.height as f32] }
 }
 
-/// `0x53A3A0`: `from -> to` against the segment `a -> b`, the parameter along `from -> to`.
-fn crossing(from: Vec2, to: Vec2, a: Vec2, b: Vec2) -> Option<f32> {
-    let d = (to.x - from.x) * (b.y - a.y) - (b.x - a.x) * (to.y - from.y);
-    if d == 0.0 {
-        return None;
-    }
-    let inverse = 1.0 / d;
-    let t = ((from.y - a.y) * (b.x - a.x) - (from.x - a.x) * (b.y - a.y)) * inverse;
-    let u = ((from.y - a.y) * (to.x - from.x) - (from.x - a.x) * (to.y - from.y)) * inverse;
-    ((0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u)).then_some(t)
-}
-
-/// `0x53A820` over the map's rectangle, the four sides in the native order; the point of
-/// `(1 - t) * from + t * to`.
-fn map_crossing(world: &World, from: Vec2, to: Vec2) -> Option<Vec2> {
-    let MapBounds { extent: [w, h], .. } = map_bounds(world);
-    let corners = [Vec2::ZERO, Vec2::new(w, 0.0), Vec2::new(w, h), Vec2::new(0.0, h)];
-    let t = (0..4).find_map(|i| crossing(from, to, corners[i], corners[(i + 1) % 4]))?;
-    let r = 1.0 - t;
-    Some(Vec2::new(t * to.x + r * from.x, r * from.y + t * to.y))
+/// The same rectangle clip as a path window. A rounded inverse in the
+/// segment test can shift the entry by several thousandths on a long ray.
+fn map_crossing(bounds: MapBounds, from: Vec2, to: Vec2) -> Option<[f32; 2]> {
+    let [w, h] = bounds.extent;
+    let bits = |v: Vec2| v.to_array().map(f32::to_bits);
+    let hit = aa_navigation::low_path::rectangle_intersection_53a820(
+        [0, 0, w.to_bits(), h.to_bits()], bits(from), bits(to), PC,
+    ).ok()??;
+    Some(hit.map(f32::from_bits))
 }
 
 /// `0x582190`'s plane: `false` for a thing with no transport, which lands where it is
@@ -144,14 +133,16 @@ pub(crate) fn recruit(world: &mut World, kingdom: KingdomId, item: &crate::books
     let bounds = map_bounds(world);
     let longest = if bounds.extent[1] < bounds.extent[0] { bounds.extent[0] } else { bounds.extent[1] };
     let far = (structure - point) * longest;
-    let Some(enter) = map_crossing(world, far, point) else { return false };
-    let mut xy = [enter.x, enter.y];
+    let Some(mut xy) = map_crossing(bounds, far, point) else { return false };
     if falling::clamp_to_interior(bounds, &mut xy, PC).is_err() {
         return false;
     }
     let enter = Vec2::new(xy[0], xy[1]);
-    let d = (point - enter).normalize_or_zero();
-    let actor = fly_in(world, kingdom, plane, cargo, enter, d, point, None);
+    let mut d = (point - enter).to_array();
+    if aa_movement::transport_drop::normalize2(&mut d, PC).is_err() {
+        return false;
+    }
+    let actor = fly_in(world, kingdom, plane, cargo, enter, Vec2::from_array(d), point, None);
     // Removal from the queue released its limited reservation. The transport
     // now carries the full quote, including the chosen layout's elements.
     if let Some(t) = &mut world.books.actor_mut(actor).transport {
@@ -369,8 +360,10 @@ pub(crate) fn drop_one(world: &mut World, a: ActorId) {
             let at = crate::production::open_position(world, leader, point, plane.pos.truncate(), Vec2::new(fx, fy), 4.0);
             let o = crate::production::new_organization(world, t.cargo, kingdom, at, heading, None);
             t.org = Some(o);
-            crate::statistics::recruited(world, kingdom, t.cargo, Some(o));
-            world.events.push(Event::Recruited { kingdom, org: Some(o), actor: None });
+            if world.orgs[o as usize].alive {
+                crate::statistics::recruited(world, kingdom, t.cargo, Some(o));
+                world.events.push(Event::Recruited { kingdom, org: Some(o), actor: None });
+            }
         }
         let Some(o) = t.org.filter(|&o| world.orgs.get(o as usize).is_some_and(|x| x.alive)) else {
             t.dropped = t.count;
@@ -454,6 +447,11 @@ fn begin_fall(world: &mut World, m: ActorId, facing: [f32; 3], speed: f32) {
     let mut host = FallHost { world, a: m };
     if falling::begin_aimed_fall(&mut mover, &mut state, &mut motion, drag, xy, 0, PC, &mut host).is_ok() {
         let facing = motion.facing;
+        // A drop can be issued after the ground movement pass. Its initial
+        // velocity is already visible before the first scheduled fall tick.
+        let shared = &mut world.actors[m as usize].motion;
+        shared.speed = mover.speed;
+        shared.velocity = Vec2::new(state.direction[0], state.direction[1]) * mover.speed;
         world.books.actor_mut(m).fall = Some(Fall { speed: mover.speed, state, facing });
     }
 }
@@ -762,6 +760,21 @@ pub fn flight_tick(world: &mut World, a: ActorId) {
 #[cfg(test)]
 mod tests {
     use super::aim_point;
+
+    #[test]
+    fn long_entry_ray_rounds_the_parameter_only_after_division() {
+        let bounds = super::MapBounds { cell_size: 2.0, extent: [384.0, 320.0] };
+        let from = glam::Vec2::new(47625.0, 23579.0);
+        let to = glam::Vec2::new(127.25, 163.125);
+        let point = super::map_crossing(bounds, from, to).unwrap();
+        // The right edge is the only intersection. Store the two y products
+        // separately, keeping both x products extended until the final sum.
+        let t = ((47625.0f64 - 384.0) / (47625.0 - 127.25)) as f32;
+        let x = ((1.0 - f64::from(t)) * 47625.0 + f64::from(t) * 127.25) as f32;
+        let y = (1.0 - t) * 23579.0 + t * 163.125;
+        assert_eq!(point, [x, y]);
+        assert!(super::map_crossing(bounds, to, to).is_none());
+    }
 
     /// The x87 sequence of 0x517A8A..0x517B09 at 53 bits, one step per instruction.
     fn listing(plane: [f32; 2], point: [f32; 2], lead: f32) -> ([f32; 2], [f32; 2]) {

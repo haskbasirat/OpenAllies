@@ -110,7 +110,7 @@ impl GameVersion {
 }
 
 /// `string <key> = <value>` of an AVars file (`;;` comments skipped).
-fn avar(bytes: &[u8], key: &str) -> Option<String> {
+pub(crate) fn avar(bytes: &[u8], key: &str) -> Option<String> {
     let text = String::from_utf8_lossy(bytes);
     for line in text.lines() {
         let line = line.trim();

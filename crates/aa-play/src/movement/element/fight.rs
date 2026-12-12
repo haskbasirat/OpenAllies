@@ -17,6 +17,9 @@ use crate::combat::{self, TargetRef};
 use aa_mind::uai_kill::{self, KillDecision, PerformerState};
 use aa_mind::uai_thinks::{result_collision_thing as collision_thing, uai_avoid, uai_engage};
 
+mod bombard;
+pub(in crate::movement) use bombard::bombard_in;
+
 /// Engage +0x10 and +0x18, Kill +0x10, as Mind offsets.
 const ENGAGE_TARGET: u32 = offsets::ENGAGE + 0x10;
 const RESELECT: u32 = offsets::ENGAGE + 0x18;
@@ -52,7 +55,11 @@ pub(in crate::movement) fn engage_event(ms: &mut MovementState, world: &mut Worl
         let engage = host.state(offsets::ENGAGE)?;
         let current = host.is_current(a, offsets::ENGAGE)?;
         if current && host.word(ENGAGE_TARGET) == g {
-            if !host.world.is_scheduled(Sched::Mind(id)) {
+            // The regiment repeats its target each second. The fallback
+            // wake must not precede the active Performer's completion.
+            if !host.world.is_scheduled(Sched::Mind(id))
+                && !host.world.combat.actor(id).is_some_and(|c| c.performer.running())
+            {
                 host.schedule_mind(POINT_SIX_BITS);
             }
             return Ok(true);
@@ -62,11 +69,22 @@ pub(in crate::movement) fn engage_event(ms: &mut MovementState, world: &mut Worl
         }
         // 0x52E7B0(2, target).
         host.set_word(ENGAGE_TARGET, g);
-        if !aa_mind::activate(engage, 2, a, &mut Stack { host, p })? {
+        // 0x52A420 leaves the old state even when re-entering Engage.
+        // Retargeting alone never transfers the active component to a Mover.
+        host.retargeting_engage = current;
+        let activated = aa_mind::activate(engage, 2, a, &mut Stack { host, p });
+        host.retargeting_engage = false;
+        if !activated? {
             return Ok(false);
         }
+        // Enter schedules an immediate Think. If a previous action is still
+        // running, its completion (0x57DC90) owns that wake. Choosing another
+        // target here would start the Engage reaction delay too early.
+        if host.world.combat.actor(id).is_some_and(|c| c.performer.running()) {
+            host.world.unschedule(Sched::Mind(id));
+        }
         // 0x53215B: 0x530E50, the abilities' range jitter.
-        let word = host.world.random_u32_at(crate::trace::sites::MIND_JITTER);
+        let word = host.world.random_u32_for_actor(crate::trace::sites::MIND_JITTER, id);
         host.world.books.actor_mut(id).ability_jitter = combat::mind_jitter(word);
         if let Some(c) = host.world.combat.actors.get_mut(id as usize) {
             c.engage_target = Some(target);
@@ -81,6 +99,89 @@ pub(in crate::movement) fn engage_event(ms: &mut MovementState, world: &mut Worl
             false
         }
     }
+}
+
+#[test]
+fn a_running_ability_wakes_the_new_engage_state_when_it_finishes() {
+    use aa_body::F32;
+    use crate::data::{Def, GameData, Weapon};
+
+    let def = Def { health: 100.0, speed_max: 2.0, weapons: vec![Weapon::default()], ..Default::default() };
+    let data = GameData { defs: vec![def], ..Default::default() };
+    let mut world = World::empty(std::sync::Arc::new(data), Default::default(), 1);
+    let id = world.spawn_actor(0, None, glam::Vec3::ZERO, 0.0);
+    let idle = world.spawn_actor(0, None, glam::Vec3::X, 0.0);
+    let target = world.spawn_actor(0, None, glam::Vec3::Y, 0.0);
+    let mut ms = MovementState::default();
+    ms.ensure(&world);
+    let rules = ms.prepare(&world);
+    let run = &mut world.combat.actors[id as usize].performer;
+    run.current = true;
+    run.state = Some(aa_combat::performer::Performer {
+        owner: id, stage: 3, abilities: vec![0], mana: F32(0), target_id: idle + 1,
+        target_position: [F32(0); 2], active_ability: Some(0), active_index: 0,
+        started_at: F32(0), animation_length: F32(0), event_kind: 1, animation: None, turret_index: -1,
+    });
+    for member in [id, idle] {
+        assert!(engage_event(&mut ms, &mut world, rules, member, TargetRef::Actor(target)));
+        assert_eq!(world.books.minds.top_offset(member), Some(offsets::ENGAGE));
+    }
+    assert!(world.is_scheduled(Sched::Mind(idle)));
+    assert!(!world.is_scheduled(Sched::Mind(id)));
+    // Repeat the order while both Minds are unscheduled. Only the idle
+    // actor needs a fallback wake. The active actor waits for its event.
+    world.unschedule(Sched::Mind(idle));
+    for member in [id, idle] {
+        assert!(engage_event(&mut ms, &mut world, rules, member, TargetRef::Actor(target)));
+    }
+    assert!(world.is_scheduled(Sched::Mind(idle)));
+    assert!(!world.is_scheduled(Sched::Mind(id)));
+    assert!(world.combat.actors[id as usize].performer.running());
+    combat::performer::deliver_deferred(&mut world, id, 3);
+    assert!(world.is_scheduled(Sched::Mind(id)));
+}
+
+#[test]
+fn retargeting_engage_keeps_the_active_performer_until_a_real_exit() {
+    use aa_body::F32;
+    use crate::data::{Def, GameData, Weapon};
+
+    let def = Def { health: 100.0, speed_max: 2.0, weapons: vec![Weapon::default()], ..Default::default() };
+    let data = GameData { defs: vec![def], ..Default::default() };
+    let mut world = World::empty(std::sync::Arc::new(data), Default::default(), 1);
+    let id = world.spawn_actor(0, None, glam::Vec3::ZERO, 0.0);
+    let first = world.spawn_actor(0, None, glam::Vec3::X, 0.0);
+    let next = world.spawn_actor(0, None, glam::Vec3::Y, 0.0);
+    let mut ms = MovementState::default();
+    ms.ensure(&world);
+    let rules = ms.prepare(&world);
+    assert!(engage_event(&mut ms, &mut world, rules, id, TargetRef::Actor(first)));
+    let run = &mut world.combat.actors[id as usize].performer;
+    run.current = true;
+    run.state = Some(aa_combat::performer::Performer {
+        owner: id, stage: 1, abilities: vec![0], mana: F32(0), target_id: first + 1,
+        target_position: [F32(0); 2], active_ability: Some(0), active_index: 0,
+        started_at: F32(0), animation_length: F32(1.0f32.to_bits()), event_kind: 1, animation: None, turret_index: -1,
+    });
+    let owner = Sched::Component(id, combat::performer::SLOT);
+    world.schedule_after(crate::scheduler::DEFERRED, owner, 1, 0.5);
+    assert!(engage_event(&mut ms, &mut world, rules, id, TargetRef::Actor(next)));
+    let c = &world.combat.actors[id as usize];
+    assert_eq!(c.engage_target, Some(TargetRef::Actor(next)));
+    assert_eq!(c.performer.state.as_ref().unwrap().target_id, first + 1);
+    assert!(c.performer.running());
+    assert!(world.is_scheduled(owner));
+    assert!(!world.is_scheduled(Sched::Mind(id)));
+    assert!(engage_event(&mut ms, &mut world, rules, id, TargetRef::Actor(next)));
+    assert!(world.is_scheduled(owner));
+    assert!(!world.is_scheduled(Sched::Mind(id)));
+
+    let mut arena = std::mem::take(&mut world.books.minds.arena);
+    regiment_left_engage(&mut ms, &mut world, rules, id, &mut arena);
+    world.books.minds.arena = arena;
+    assert!(!world.combat.actors[id as usize].performer.running());
+    assert_eq!(world.combat.actors[id as usize].engage_target, Some(TargetRef::Actor(next)));
+    assert!(!world.is_scheduled(owner));
 }
 
 /// Member Mind +0x194 `0x52DBB0` in the regiment's Engage exit.
@@ -140,16 +241,28 @@ pub(super) fn leave(stack: &mut Stack<'_, '_>, state: StateId, offset: u32, a: &
             }
             a.state_mut(state)?.status = 0;
             let id = stack.host.id;
-            if let Some(c) = stack.host.world.combat.actors.get_mut(id as usize) {
-                c.engage_target = None;
+            // 0x536DD0 leaves the target at +13C intact. Detection still
+            // reads it through 0x535F10 while the member rejoins the unit.
+            // A genuine exit hands off the active component (0x4CFC80).
+            // Engage re-entry keeps the existing action and its timed event.
+            if !stack.host.retargeting_engage {
+                crate::combat::performer::cancel_world(stack.host.world, id);
             }
-            // The state that follows takes the actor's active component (0x4CFC80, a
-            // Mover's activation): the Performer is left with its ability unused.
-            crate::combat::performer::cancel_world(stack.host.world, id);
         }
         // 0x533F00: 0x533D90(0), then its status.
         offsets::KILL => {
             set_kill_target(stack, None, a)?;
+            a.state_mut(state)?.status = 0;
+        }
+        offsets::BOMBARD => {
+            let mv = stack.host.state(offsets::MOVE)?;
+            if a.state(mv)?.status == 2 {
+                aa_mind::World::leave(stack, mv, a)?;
+            }
+            let id = stack.host.id;
+            // 0x5382E0 ends tracking (0x57DEA0) while an action already
+            // under way retains its scheduled use and finish callbacks.
+            performer_halt(stack.host.world, id);
             a.state_mut(state)?.status = 0;
         }
         _ => return Ok(false),
@@ -170,7 +283,7 @@ fn set_kill_target(stack: &mut Stack<'_, '_>, object: Option<ActorId>, a: &mut A
 /// the kingdom knows the object (virtual +0x58 `0x4EE3C0`: visible, or seen and static or
 /// remembered); then where the kingdom has it (`0x4EABD0`): its place when visible or a
 /// static map object, else the remembered place.
-fn seen_point(world: &World, object: ActorId, kingdom: Option<crate::world::KingdomId>) -> Option<Vec2> {
+pub(super) fn seen_point(world: &World, object: ActorId, kingdom: Option<crate::world::KingdomId>) -> Option<Vec2> {
     let here = world.actors.get(object as usize)?.pos.truncate();
     let Some(k) = kingdom else { return Some(here) };
     if !crate::ai::view::knows(world, object, k) {
@@ -184,12 +297,21 @@ fn seen_point(world: &World, object: ActorId, kingdom: Option<crate::world::King
 
 /// `0x57DEA0` on the element's performer: byte +0xC of each of its turret entries (actor
 /// +0x1FC of them) goes, the turrets' other targets.
-fn performer_halt(world: &mut World, id: ActorId) {
+pub(super) fn performer_halt(world: &mut World, id: ActorId) {
     if let Some(c) = world.combat.actors.get_mut(id as usize) {
         for s in &mut c.turrets {
             s.aim = None;
         }
     }
+}
+
+/// `0x57DD90` from both Kill and Move. Performer +0x34 leaves the active
+/// ability out while its other turrets follow the known point.
+pub(super) fn approach(world: &mut World, id: ActorId, event_kind: u32, object: Option<ActorId>, point: Vec2) {
+    let mut st = std::mem::take(&mut world.combat);
+    let active = st.actor(id).and_then(|c| c.performer.active());
+    combat::other_turrets_aim(world, &mut st, id, active, event_kind, object, point);
+    world.combat = st;
 }
 
 impl uai_avoid::KillSelectWorld for Stack<'_, '_> {
@@ -251,11 +373,7 @@ impl uai_avoid::KillSelectWorld for Stack<'_, '_> {
         let id = self.host.id;
         let world = &mut *self.host.world;
         let Some(point) = seen_point(world, object, world.actors[id as usize].kingdom) else { return Ok(()) };
-        let mut st = std::mem::take(&mut world.combat);
-        // Performer +0x34: the ability in use is left out.
-        let active = st.actor(id).and_then(|c| c.performer.active());
-        combat::other_turrets_aim(world, &mut st, id, active, Some(object), point);
-        world.combat = st;
+        approach(world, id, 1, Some(object), point);
         Ok(())
     }
 }
@@ -269,6 +387,7 @@ pub(super) fn think(stack: &mut Stack<'_, '_>, offset: u32, a: &mut Arena) -> Op
     Some(match offset {
         offsets::ENGAGE => uai_engage::think(state, a, stack, PC).map(|_| ()),
         offsets::KILL => kill_think(stack, state, a),
+        offsets::BOMBARD => aa_mind::uai_thinks::uai_bombard::think(state, a, stack, PC).map(|_| ()),
         _ => return None,
     })
 }
@@ -293,7 +412,13 @@ fn kill_think(stack: &mut Stack<'_, '_>, state: StateId, a: &mut Arena) -> aa_mi
     if waiting(&mut world)? || record.status == 0 {
         return Ok(());
     }
-    K::stop(&mut world)
+    // 0x53538E consults the target's visibility for the actual owner.
+    // A remembered position is also valid here, like the Kill entry.
+    if K::in_range(&mut world, target)? {
+        K::approach(&mut world, target)
+    } else {
+        K::stop(&mut world)
+    }
 }
 
 fn waiting(world: &mut KillWorld<'_, '_, '_>) -> aa_mind::Result<bool> {
@@ -338,53 +463,15 @@ impl uai_kill::KillThinkWorld for KillWorld<'_, '_, '_> {
     }
     /// `0x5307A0(&record, 0)`.
     fn apply(&mut self, record: &mut KillDecision) -> aa_mind::Result<()> {
-        let id = self.stack.host.id;
-        let (weapon, target) = (record.ability as usize, record.target);
-        if record.status == 0 {
-            let mut st = std::mem::take(&mut self.stack.host.world.combat);
-            let started = crate::combat::performer::start(self.stack.host.world, &mut st, id, weapon, target);
-            self.stack.host.world.combat = st;
-            if started {
-                // `0x57EDC2` -> `0x563770`: commit any deferred stance on attack start.
-                crate::movement::flush_deferred_stance_in(self.stack.host.ms, self.stack.host.world, id);
-                record.status = 1;
-                // The Performer is the active component: 0x576B60(0) of the Mover, without Character.
-                self.stack.host.leave_mover();
-                self.stack.host.am().chase = None;
-                // 0x52ED30 below 0x57E670: a better ability could be used: choose again.
-                if combat::better_ability(self.stack.host.world, id, weapon) {
-                    reconsider(self.stack.host.world, id);
-                }
-                // 0x50B250: no Think until the Performer says (0x57DC90).
-                if self.stack.host.world.is_scheduled(Sched::Mind(id)) {
-                    self.stack.host.world.unschedule(Sched::Mind(id));
-                }
-                return Ok(());
-            }
-            record.status = 3;
-        }
-        match record.status {
-            3 => uai_kill::KillThinkWorld::target_lost(self, thing_gtid(target)),
-            1 => {
-                // 0x52D820: the recharge left below 0.6 s, else 0.6 s (0x52D8A0 -> 0x4CFC80).
-                crate::combat::performer::left_current(self.stack.host.world, id);
-                let left = self.stack.host.world.actors[id as usize].combat.recharge.get(weapon).copied().unwrap_or(0.0);
-                let delay = if left > 0.0 && left < f32::from_bits(POINT_SIX_BITS) { left.to_bits() } else { POINT_SIX_BITS };
-                self.stack.host.stop();
-                self.stack.host.schedule_mind(delay);
-                if combat::better_ability(self.stack.host.world, id, weapon) {
-                    reconsider(self.stack.host.world, id);
-                }
-                Ok(())
-            }
-            _ => self.pursue(weapon, target),
-        }
+        self.apply_decision(record, false, None)
     }
-    fn in_range(&mut self, _: u32) -> aa_mind::Result<bool> {
-        Ok(false)
+    fn in_range(&mut self, target: u32) -> aa_mind::Result<bool> {
+        let mind = MindId(self.stack.host.id);
+        uai_avoid::KillSelectWorld::kill_in_reach(self.stack, mind, target)
     }
-    fn approach(&mut self, _: u32) -> aa_mind::Result<()> {
-        Ok(())
+    fn approach(&mut self, target: u32) -> aa_mind::Result<()> {
+        let mind = MindId(self.stack.host.id);
+        uai_avoid::KillSelectWorld::kill_approach(self.stack, mind, target)
     }
     /// `0x57DEA0`: the turrets' other targets go.
     fn stop(&mut self) -> aa_mind::Result<()> {
@@ -404,6 +491,68 @@ impl uai_kill::KillThinkWorld for KillWorld<'_, '_, '_> {
 }
 
 impl KillWorld<'_, '_, '_> {
+    /// 0x5307A0 uses the same start/wait lifecycle for Kill and Bombard.
+    fn apply_decision(&mut self, record: &mut KillDecision, bombard: bool, point: Option<[u32; 2]>) -> aa_mind::Result<()> {
+        let id = self.stack.host.id;
+        let (weapon, target) = (record.ability as usize, record.target);
+        if record.status == 0 {
+            let mut st = std::mem::take(&mut self.stack.host.world.combat);
+            let started = if bombard {
+                combat::performer::start_bombard(self.stack.host.world, &mut st, id, weapon, point.is_none().then_some(target), point)
+            } else {
+                combat::performer::start(self.stack.host.world, &mut st, id, weapon, target)
+            };
+            self.stack.host.world.combat = st;
+            if started {
+                // `0x57EDC2` -> `0x563770`: commit any deferred stance on attack start.
+                crate::movement::flush_deferred_stance_in(self.stack.host.ms, self.stack.host.world, id);
+                record.status = 1;
+                // The Performer is the active component: 0x576B60(0) of the Mover, without Character.
+                self.stack.host.leave_mover();
+                self.stack.host.am().chase = None;
+                // 0x52ED30 below 0x57E670: a better ability could be used: choose again.
+                if combat::better_ability(self.stack.host.world, id, weapon, true) {
+                    self.reconsider()?;
+                }
+                // 0x50B250: no Think until the Performer says (0x57DC90).
+                if self.stack.host.world.is_scheduled(Sched::Mind(id)) {
+                    self.stack.host.world.unschedule(Sched::Mind(id));
+                }
+                return Ok(());
+            }
+            record.status = 3;
+        }
+        match record.status {
+            3 if bombard => {
+                let Stack { host, p } = &mut *self.stack;
+                host.target_lost_52d9c0(p, self.a).map(|_| ())
+            }
+            3 => uai_kill::KillThinkWorld::target_lost(self, thing_gtid(target)),
+            1 => {
+                // 0x52D820: the recharge left below 0.6 s, else 0.6 s (0x52D8A0 -> 0x4CFC80).
+                crate::combat::performer::left_current(self.stack.host.world, id);
+                let left = self.stack.host.world.actors[id as usize].combat.recharge.get(weapon).copied().unwrap_or(0.0);
+                let delay = if left > 0.0 && left < f32::from_bits(POINT_SIX_BITS) { left.to_bits() } else { POINT_SIX_BITS };
+                self.stack.host.stop();
+                self.stack.host.schedule_mind(delay);
+                if combat::better_ability(self.stack.host.world, id, weapon, false) {
+                    self.reconsider()?;
+                }
+                Ok(())
+            }
+            _ => self.pursue(weapon, target),
+        }
+    }
+    /// with_mind has moved the arena out of World while the embedded
+    /// Kill runs. Check the live parent stack for 0x52DB10.
+    fn reconsider(&mut self) -> aa_mind::Result<()> {
+        if self.stack.host.is_current(self.a, offsets::ENGAGE)? {
+            let id = self.stack.host.id;
+            self.stack.host.world.books.minds.set_byte(id, RESELECT, 1);
+        }
+        Ok(())
+    }
+
     /// `0x52EF40`: the Move thinks; with the Mover the active component it stops at the
     /// ability's range (`0x576AD0`: range less 1e-4, less a step of a target moving the
     /// same way, clamped below by `dt * requested_speed`); a target below priority 5
@@ -456,7 +605,7 @@ impl KillWorld<'_, '_, '_> {
             }
         }
         if combat::member_priority(self.stack.host.world, id, target) < 5 {
-            reconsider(self.stack.host.world, id);
+            self.reconsider()?;
         }
         Ok(())
     }
@@ -519,7 +668,7 @@ impl uai_engage::EngageThinkWorld for Stack<'_, '_> {
         element_move::think(mv, p, a, PC, *host)
     }
     fn world_random(&mut self) -> aa_mind::Result<u32> {
-        Ok(self.host.world.random_u32_at(crate::trace::sites::ENGAGE_REACTION))
+        Ok(self.host.world.random_u32_for_actor(crate::trace::sites::ENGAGE_REACTION, self.host.id))
     }
     fn engage_reaction_range(&mut self) -> aa_mind::Result<u32> {
         Ok(self.host.world.combat.rules.as_deref().map_or(0.3f32, |r| r.engage_reaction_range).to_bits())
@@ -672,6 +821,11 @@ pub(in crate::movement) fn damaged(ms: &mut MovementState, world: &mut World, ru
         if let Some(o) = host.org() {
             let attached = element_attached(host.world, id);
             if !(dl && !attached) && !combat::within_operating(host.world, &host.world.combat, o, TargetRef::Actor(attacker)) {
+                if let Some(log) = &mut host.world.trace.observations
+                    && let (Some(unit), Some(source)) = (host.world.ids.actor(id), host.world.ids.actor(attacker))
+                {
+                    log.push(crate::trace::Observation::OutsideRange { id: unit.raw(), attacker: source.raw() });
+                }
                 return Ok(());
             }
         }
@@ -687,6 +841,11 @@ pub(in crate::movement) fn damaged(ms: &mut MovementState, world: &mut World, ru
         // 0x53618E..0x5361D5: neither Engage nor Kill active => kill_select(mode=2, attacker).
         let engage_active = a.state(host.state(offsets::ENGAGE)?)?.status == 2;
         let kill_active = a.state(host.state(offsets::KILL)?)?.status == 2;
+        // 0x5361A3 clears Mind +1AC after the operating-radius check and
+        // before even the unchanged-target early return.
+        if let Some(c) = host.world.combat.actors.get_mut(id as usize) {
+            c.roe_retry_at = 0.0;
+        }
         if !engage_active && !kill_active {
             if !suppress {
                 let mut stack = Stack { host, p };
@@ -782,6 +941,9 @@ pub(in crate::movement) fn detached_tick(ms: &mut MovementState, world: &mut Wor
     let Some(p) = find_org_place(ms, world, id, point, o) else {
         return false;
     };
+    if let Some(log) = &mut world.trace.observations && let Some(unit) = world.ids.actor(id) {
+        log.push(crate::trace::Observation::Reattach { id: unit.raw(), point: p.to_array() });
+    }
     // 0x4EEB40: the height query 0x4F0E50 reads the actor's position before the commit.
     let from = world.actors[id as usize].pos.truncate();
     let z = world.map.height_at(from);

@@ -41,17 +41,46 @@ pub(crate) fn ray_into_fog(world: &World, o: OrgId, waypoint: Vec2, direction: V
     let kingdom = world.orgs[o as usize].kingdom;
     let width = world.map.width as f32 * world.map.cell_size;
     let (mut near, mut far) = (waypoint, waypoint + direction * width * RAY_WIDTHS);
-    let mut mid = near;
     for _ in 0..24 {
-        mid = (far + near) * 0.5;
+        let mid = (far + near) * 0.5;
         if !in_map(world, mid) || !open(world, mid) {
             far = mid;
             continue;
         }
         if fog_count(world, kingdom, mid) == 2 {
-            break;
+            return Some(mid);
         }
         near = mid;
     }
-    (in_map(world, mid) && open(world, mid)).then_some(mid)
+    // An open tile at the end of the search may still be explored.
+    // Only a ray into unexplored territory gets a candidate score and draw.
+    None
+}
+
+#[test]
+fn a_clear_ray_must_actually_enter_unexplored_territory() {
+    use crate::fog::{self, FogMode};
+    use crate::map::GameMap;
+    use crate::world::{Controller, Kingdom, Order, Organization};
+    let map = GameMap { width: 32, height: 32, cell_size: 2.0, flags: vec![0x200; 32 * 32], ..Default::default() };
+    let mut world = World::empty(Default::default(), std::sync::Arc::new(map), 1);
+    world.kingdoms.push(Kingdom {
+        id: 0, name: String::new(), nation: String::new(), team: 0, color: [0; 3], controller: Controller::Human,
+        stockpile: [0.0; 3], income: [0.0; 3], unit_limit: 0.0, units_used: 0.0, defeated: false, independent: false,
+    });
+    let origin = Vec2::splat(8.0);
+    for mode in [FogMode::None, FogMode::Explored, FogMode::Full] {
+        fog::set_mode(&mut world, mode);
+        fog::ensure(&mut world);
+        world.orgs.push(Organization {
+            id: 0, def: 0, kingdom: 0, members: vec![], hq: None, order: Order::Idle, anchor: origin,
+            heading: 0.0, morale: 1.0, experience: 0.0, alive: true,
+        });
+        let point = ray_into_fog(&world, 0, origin, Vec2::X);
+        assert_eq!(point.is_some(), mode == FogMode::Full, "{mode:?}");
+        if let Some(p) = point {
+            assert_eq!(fog_count(&world, 0, p), 2);
+        }
+        world.orgs.clear();
+    }
 }

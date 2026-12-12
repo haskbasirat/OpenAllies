@@ -47,12 +47,14 @@ pub struct UiBatch;
 #[derive(Resource, Default)]
 pub struct UiDraw {
     pub list: DrawList,
+    /// VFX city captions are enlarged on screen, not in the font atlas.
+    pub city_scale: [f32; 2],
     /// The minimap content (drawn at the GameMiniMap view element).
     pub minimap: Option<super::minimap::MinimapDraw>,
     pub minimap_image: Option<Handle<Image>>,
     /// The object display's portrait render and banner image.
     pub portrait: Option<Handle<Image>>,
-    /// The banners of a group selection's organizations.
+    /// Regiment banners for a group selection or the selected HQ's attachments.
     pub group_banners: std::collections::HashMap<u32, Handle<Image>>,
     pub banner: Option<Handle<Image>>,
 }
@@ -149,7 +151,7 @@ impl UiRenderer {
             .map(|d| d.subsec_nanos() as usize)
             .unwrap_or(0);
         Self {
-            tex: UiTextures::new(reconstruction),
+            tex: UiTextures::new(reconstruction, data.clone()),
             glyphs: GlyphAtlas::new(data),
             videos: HashMap::new(),
             video_root,
@@ -331,7 +333,7 @@ impl Builder {
 /// BLENDTEXTUREALPHA) lay the texture over the tint by the whole of its alpha,
 /// with the alpha test off (`ui_grey.wgsl`): not the ALPHATEST variant, whose
 /// alpha is 0/255.
-fn variant(blend: Blend, address: [Address; 2], effect: u8) -> Variant {
+pub(super) fn variant(blend: Blend, address: [Address; 2], effect: u8) -> Variant {
     Variant { alpha_test: blend != Blend::Alpha && effect < 2, wrap_u: address[0] == Address::Wrap, wrap_v: address[1] == Address::Wrap }
 }
 
@@ -405,12 +407,17 @@ pub fn paint(
                 }
             }
             DrawKind::Text(t) => {
+                let city = cmd.widget == super::names::CITY_WIDGET;
                 for g in t.glyphs.iter().filter(|g| g.highlight) {
                     // <h_on> background list as a solid fill (INFERRED in aa-ui)
                     b.quad(None, g.rect, [0.0, 0.0, 1.0, 1.0], g.color, t.clip);
                 }
                 for g in t.glyphs.iter().filter(|g| !g.highlight) {
-                    let (gw, gh) = (g.rect.r - g.rect.l, g.rect.b - g.rect.t);
+                    let (mut gw, mut gh) = (g.rect.r - g.rect.l, g.rect.b - g.rect.t);
+                    if city {
+                        gw /= draw.city_scale[0];
+                        gh /= draw.city_scale[1];
+                    }
                     if let Some(img) = &g.image {
                         let key = Key { path: img.clone(), skin: skin.clone(), variant: Variant::default() };
                         let Some(e) = r.tex.request(key, true) else { continue };
@@ -461,8 +468,9 @@ pub fn paint(
                     b.quad(Some(img.clone()), *rect, [0.0, 0.0, 1.0, 1.0], [1.0; 4], None);
                 }
             }
-            // a GroupDisplay mini's banner (0x62F1B0)
-            DrawKind::External { rect, model: Some(model), .. } if cmd.widget.ends_with("PortraitButton/ModelPortrait") => {
+            // GroupDisplay minis (0x62F1B0) and completed HQ slots (0x62D9D0).
+            DrawKind::External { rect, model: Some(model), .. }
+                if cmd.widget.ends_with("PortraitButton/ModelPortrait") || cmd.widget.ends_with("Button/ButtonModel") => {
                 if let Some(img) = model.strip_prefix("banner:").and_then(|o| o.parse::<u32>().ok()).and_then(|o| draw.group_banners.get(&o)) {
                     let (w, h) = (rect.r - rect.l, rect.b - rect.t);
                     let s = w.min(h);
@@ -480,29 +488,6 @@ pub fn paint(
                 }
             }
             DrawKind::External { .. } => {}
-        }
-    }
-    // Queue common Corps controls after the visible HUD. Skins may override
-    // these files, so request the same keys the actual action buttons use.
-    if minimap_base.is_some() && r.last.as_ref().is_none_or(|(prev, _, _, map, _)| map.is_none() || prev.skin != skin) {
-        for path in [
-            "SharedTextures/ButtonUnfocused.PNG",
-            "ObjectDisplay/BorderUnfocusedPortrait.tga",
-            "ObjectDisplay/BackgroundDecalEconomyBarEnds.tga",
-            "ObjectDisplay/BackgroundDecalEconomyBarCenter.tga",
-            "ActionButtons/IconCommission.png",
-            "ActionButtons/IconSetRallyPoint.png",
-            "ActionButtons/IconResearch.png",
-            "ActionButtons/IconTeamCommands.png",
-            "ActionButtons/IconPack.png",
-            "ActionButtons/IconSell.png",
-            "BuildingButtons/IconHQInfantry.png",
-        ] {
-            r.tex.request(Key {
-                path: format!("/UI/Game/{path}"),
-                skin: skin.clone(),
-                variant: Variant { alpha_test: true, ..default() },
-            }, false);
         }
     }
     r.glyphs.finish_frame();
@@ -659,4 +644,5 @@ pub fn paint(
             }
         }
     }
+    r.tex.prefetch_idle();
 }

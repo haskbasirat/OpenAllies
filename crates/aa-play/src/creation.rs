@@ -27,9 +27,8 @@
 //! The queue-1 registrations are real entries of `World::sched`
 //! (`crate::scheduler`): the bucket is the draw % 16, inserted at the head.
 //! The other draws register nothing: the HQ InitCreate's 0x4E2640 picks the
-//! kingdom's random free HQ number (draw % kingdom+0x234+0x40 count, list
-//! +0x36C) and 0x50AB10 a random countdown phase (-(draw % rule +0x28));
-//! aa-play keeps neither value.
+//! kingdom's random free HQ number (see `crate::hq`) and 0x50AB10 a
+//! random countdown phase (-(draw % rule +0x28)).
 use crate::data::{Def, DefId};
 use crate::scheduler::{Owner, EVERY_SECOND};
 use crate::trace::sites;
@@ -78,6 +77,33 @@ pub fn queue_one_slots(d: &Def) -> impl Iterator<Item = u32> + '_ {
     (0..31).filter(move |&bit| has(d, bit) && (QUEUE_ONE.contains(&bit) || (bit == ECONOMY && d.supply_required)))
 }
 
+/// 0x530E50: only an element Mind draws (0x4CF480 case 4 takes
+/// ActorData+0x174 bit 7, then 23, then 8).
+fn create_mind(world: &mut World, d: &Def, made: Made) {
+    if has(d, ELEMENT) && !has(d, ORGANIZATION) && !has(d, AIRCRAFT) {
+        let word = world.random_u32_at(sites::MIND_JITTER);
+        if let Made::Actor(a) = made {
+            world.books.actor_mut(a).ability_jitter = crate::combat::mind_jitter(word);
+        }
+    }
+}
+
+/// 4D6F10, 4D8CF0 and 4E4980. A saved +170 is already counted in the
+/// kingdom's restored +35C table. Only an absent number advances it.
+pub(crate) fn number_org(world: &mut World, org: OrgId, owner: crate::KingdomId, saved: u32) {
+    let def = world.orgs[org as usize].def;
+    if !world.data.def(def).numbered { return; }
+    let number = if saved != 0 {
+        saved
+    } else {
+        let counts = &mut world.books.kingdom_mut(owner, world.data.resources.len()).name_counts;
+        let n = counts.entry(def).or_default();
+        *n = n.wrapping_add(1).max(1);
+        *n
+    };
+    world.books.org_mut(org).name_number = number;
+}
+
 /// The draws and registrations of creating a thing of `def` (0x4F9C10) as
 /// `made`; an actor's trailer then takes its own GTID.
 pub fn created(world: &mut World, def: DefId, made: Made) {
@@ -85,17 +111,18 @@ pub fn created(world: &mut World, def: DefId, made: Made) {
     let d = data.def(def);
     // 1. 0x49B440 random scale.
     world.random_u32_at(sites::RANDOM_SCALE);
-    // 2. 0x530E50 mind jitter: only an element Mind draws (0x4CF480 case 4
-    // takes ActorData+0x174 bit 7, then 23, then 8: an organization makes a
-    // regiment Mind and an aircraft an aircraft Mind, neither drawing).
-    if has(d, ELEMENT) && !has(d, ORGANIZATION) && !has(d, AIRCRAFT) {
-        let word = world.random_u32_at(sites::MIND_JITTER);
-        if let Made::Actor(a) = made {
-            world.books.actor_mut(a).ability_jitter = crate::combat::mind_jitter(word);
-        }
+    if let Made::Org(o) = made {
+        let owner = world.orgs[o as usize].kingdom;
+        number_org(world, o, owner, 0);
+    }
+    // 2. State 21 leaves the Mind out until built (e.g. ger_bunker_artillery).
+    let constructing = matches!(made, Made::Actor(a) if world.books.actor(a).is_some_and(|b| b.constructing));
+    if !constructing {
+        create_mind(world, d, made);
     }
     // 0x4D6FE0 -> 0x4CFC80: a Character starts its default stance.
     if let Made::Actor(a) = made
+        && !constructing
         && has(d, CHARACTER)
     {
         crate::character::created(world, a);
@@ -107,13 +134,18 @@ pub fn created(world: &mut World, def: DefId, made: Made) {
         }
         created(world, t, Made::Other);
     }
-    // 4. The component InitCreates, slot order. An in-place unpack (state bit 26)
-    // assembles only what `aa_actors` `assemble_initial` allows; the rest comes when
-    // the unpacking ends ([`unpack_end`]).
+    // 4. Component InitCreates in slot order. BuildActor (state 21) and
+    // in-place unpack (state 26) add the missing components at completion.
     let unpacking = world.ids.unpack_scope;
     for bit in 0..31 {
-        if !has(d, bit) || (unpacking && !assembled_while_unpacking(bit)) {
+        if !has(d, bit) || ((constructing || unpacking) && !initial_building_slot(bit, unpacking)) {
             continue;
+        }
+        // A new Supply is visible to later callbacks in this same update.
+        // During setup the initial supply pass visits restored and newly
+        // created actors together in creation order.
+        if bit == SUPPLY && world.session_started && let Made::Actor(a) = made {
+            crate::supply::register_source(world, a);
         }
         if bit == BODY {
             // 0x562310 with a record (record +0x40 and +0x48 are 0 for a lone
@@ -137,7 +169,12 @@ pub fn created(world: &mut World, def: DefId, made: Made) {
         } else if bit == HQ {
             let draw = world.random_u32_at(sites::HQ_NUMBER);
             if let Made::Org(o) = made {
-                world.books.org_mut(o).hq_draw = Some(draw);
+                let kingdom = world.orgs[o as usize].kingdom;
+                if !crate::hq::assign(world, o, kingdom, draw) {
+                    world.orgs[o as usize].alive = false;
+                    world.events.push(crate::world::Event::Refused { kingdom, reason: format!("No available badge for {}", d.id) });
+                    return;
+                }
             }
         } else if bit == DENIZEN {
             // 0x568750 (with the InitExisting 0x5687E0 a created actor also
@@ -159,13 +196,14 @@ pub fn created(world: &mut World, def: DefId, made: Made) {
     }
     // 5. 0x50AB10, from 0x4D7450 only when a TrackInfo is CONTINUOUS (the Berlin
     // film: trucks and trailers draw it, infantry do not).
-    if has(d, MOVER) && d.continuous_tracks {
+    if !constructing && has(d, MOVER) && d.continuous_tracks {
         world.random_u32_at(sites::MOVER_COUNTDOWN);
     }
     // The AircraftComponent (constructor 0x55E8E0: definition speed
     // 0x45D6F0(0), turn radius +0x234) and the aircraft Mind (0x4CF480
     // case 4); neither draws.
     if let Made::Actor(a) = made
+        && !constructing
         && has(d, AIRCRAFT)
     {
         let flight = aa_movement::aircraft::AircraftState::new(d.speed_max, d.turn_radius);
@@ -177,12 +215,11 @@ pub fn created(world: &mut World, def: DefId, made: Made) {
     }
 }
 
-/// Whether 0x4D21A0 makes component `bit` of a thing in state bit 26, an in-place
-/// unpack (`aa_actors` `assemble_initial`): Construction, Body, Properties, Wall,
-/// Structure, Detection, Element, Economy, MobileDeployment and City, as far as the
-/// definition has them.
-fn assembled_while_unpacking(bit: u32) -> bool {
-    matches!(bit, BODY | 6 | ELEMENT | ECONOMY | 12 | 13 | 15 | 19 | 22 | 29)
+/// 0x4D21A0 (`aa_actors::components::assemble_initial`). Unlike an
+/// unpacking building, a construction lacks Element, Economy and
+/// MobileDeployment until finished. City eligibility is definition-driven.
+fn initial_building_slot(bit: u32, unpacking: bool) -> bool {
+    matches!(bit, BODY | 6 | 12 | 13 | 15 | 22 | 29) || (unpacking && matches!(bit, ELEMENT | ECONOMY | 19))
 }
 
 /// The deferred end of an unpacking, 0x576319 -> 0x4D21A0(1): the components left out
@@ -190,23 +227,40 @@ fn assembled_while_unpacking(bit: u32) -> bool {
 /// Berlin film's Supply; a depot's Supply and Lair, two draws at (2v2)Kursk 1352 and
 /// (4FFA)Farmhouses 1209). InitExisting follows, as for any made component.
 pub fn unpack_end(world: &mut World, a: ActorId) {
+    complete_building(world, a, true);
+}
+
+/// OnConstructionFinished 0x565B00: after clearing state 21, CreateComponents
+/// (0x4D21A0 mode 1), then 0x4CF0F0 refreshes the economy before the event.
+pub(crate) fn construction_end(world: &mut World, a: ActorId) {
+    complete_building(world, a, false);
+    crate::economy::refresh(world);
+}
+
+fn complete_building(world: &mut World, a: ActorId, unpacking: bool) {
     let data = world.data.clone();
     let d = data.def(world.actors[a as usize].def);
+    if !unpacking {
+        create_mind(world, d, Made::Actor(a));
+    }
+    let site = if unpacking { sites::UNPACK_END } else { sites::COMPONENT_INIT };
     for bit in 0..31 {
-        if !has(d, bit) || assembled_while_unpacking(bit) {
+        if !has(d, bit) || initial_building_slot(bit, unpacking) {
             continue;
         }
         if QUEUE_ONE.contains(&bit) {
             let owner = Owner::Component(a, bit as u8);
-            world.schedule_periodic_at(sites::UNPACK_END, EVERY_SECOND, owner, 0);
+            world.schedule_periodic_at(site, EVERY_SECOND, owner, 0);
+        } else if bit == ECONOMY && d.supply_required {
+            world.schedule_periodic_at(sites::ECONOMY_INIT, EVERY_SECOND, Owner::Component(a, bit as u8), 0);
         } else if bit == HQ {
             world.random_u32_at(sites::HQ_NUMBER);
         } else if bit == DENIZEN && crate::denizen::created(world, a) {
-            world.schedule_periodic_at(sites::UNPACK_END, EVERY_SECOND, Owner::Component(a, bit as u8), 0);
+            world.schedule_periodic_at(site, EVERY_SECOND, Owner::Component(a, bit as u8), 0);
         }
     }
     if has(d, SUPPLY) {
-        crate::supply::supplier_tick(world, a, 0.0);
+        crate::supply::building_completed(world, a);
     }
 }
 
@@ -218,8 +272,17 @@ pub fn unpack_end(world: &mut World, a: ActorId) {
 pub fn projectile(world: &mut World, def: DefId) -> Option<crate::ids::Gtid> {
     let id = world.ids.created_transient(def);
     created(world, def, Made::Other);
-    world.random_u32_at(sites::PROJECTILE_LAUNCH);
+    if let Some(t) = id {
+        world.schedule_periodic_at(sites::PROJECTILE_LAUNCH, crate::scheduler::EVERY_TICK, Owner::Projectile(t.raw()), 0);
+    } else {
+        world.random_u32_at(sites::PROJECTILE_LAUNCH);
+    }
     id
+}
+
+pub(crate) fn remove_projectile(world: &mut World, id: crate::ids::Gtid) {
+    world.unschedule(Owner::Projectile(id.raw()));
+    world.ids.removed_transient(id);
 }
 
 /// What lands from a recruit at a location with no transport starts to fall (0x5770A0 ->

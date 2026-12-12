@@ -189,13 +189,16 @@ fn core_step(w: &mut aa_play::World, commands: Vec<aa_play::Command>) {
     for c in commands {
         w.apply(c);
     }
-    aa_play::scheduler::periodic(w);
-    aa_play::deploy::tick(w);
-    aa_play::supply::tick(w);
-    aa_play::victory::tick(w);
+    // Match World::update. The clock advances before the queues, and
+    // MobileDeployment completes in the deferred queue after periodic work.
     w.clock.advance_fragment();
     w.tick = u64::from(w.clock.tick);
     w.time = f32::from_bits(w.clock.end.0);
+    aa_play::scheduler::periodic(w);
+    aa_play::scheduler::deferred(w);
+    aa_play::deploy::tick(w);
+    aa_play::supply::tick(w);
+    aa_play::victory::tick(w);
 }
 
 fn recruited(w: &mut aa_play::World, seconds: u32) -> Option<(Option<u32>, Option<u32>)> {
@@ -307,15 +310,24 @@ fn berlin_two_players_start_recruit_and_economy() {
     core_step(&mut w, vec![Command::Deploy { kingdom: 0, truck, at, facing }]);
     assert!(!w.events.iter().any(|e| matches!(e, Event::Refused { .. })), "{:?}", w.events);
     aa_play::deploy::unpack_now(&mut w, truck);
-    let mut hq = None;
-    for _ in 0..(16 * 20) {
+    let hq = w.orgs[o as usize].members[0];
+    assert!(w.actors[truck as usize].removed);
+    assert_eq!(w.actors[hq as usize].def, rhq);
+    // The Berlin recording's infantry HQ is created at 587 and comes
+    // online at 715, eight seconds (128 ticks) later.
+    let started = w.tick;
+    let mobile = aa_play::scheduler::Owner::Component(hq, 19);
+    assert!(w.is_scheduled(mobile));
+    for _ in 1..128 {
         core_step(&mut w, vec![]);
-        if let Some(Event::Deployed { building }) = w.events.iter().find(|e| matches!(e, Event::Deployed { .. })) {
-            hq = Some(*building);
-            break;
-        }
+        assert!(w.books.actor(hq).unwrap().deploy.is_some());
+        assert!(!w.events.iter().any(|e| matches!(e, Event::Deployed { .. })));
     }
-    let hq = hq.expect("division HQ unpacked");
+    core_step(&mut w, vec![]);
+    assert_eq!(w.tick - started, 128);
+    assert!(!w.is_scheduled(mobile));
+    assert!(w.books.actor(hq).unwrap().deploy.is_none());
+    assert!(w.events.iter().any(|e| matches!(e, Event::Deployed { building } if *building == hq)), "division HQ unpacked");
     eprintln!("unpacked {} at {} s, in supply {}", data.def(w.actors[hq as usize].def).id, w.time, !w.books.out_of_supply(hq));
     let regiment = data.find("regiment_rus_infantry").unwrap();
     for _ in 0..16 {
@@ -1485,6 +1497,7 @@ fn start_stockpiles_trailer_ids_and_unpack_identity() {
         }
     }
     let o = got.expect("HQ regiment");
+    let badge = w.books.org(o).unwrap().hq_badge.expect("division number");
     let truck = w.orgs[o as usize].members[0];
     let (org_id, truck_id, trailer_id) = (w.ids.org(o).unwrap().raw(), w.ids.actor(truck).unwrap().raw(), w.ids.trailer(truck).expect("trailer id").raw());
     eprintln!("regiment {org_id:#x} truck {truck_id:#x} trailer {trailer_id:#x}");
@@ -1502,6 +1515,8 @@ fn start_stockpiles_trailer_ids_and_unpack_identity() {
     let unpacking = w.actors.iter().position(|a| !a.removed && w.ids.actor(a.id).map(|g| g.raw()) == Some(truck_id)).map(|i| i as u32);
     eprintln!("deployed {hq} id {:?}; the truck's id is held by {unpacking:?}", w.ids.actor(hq).map(|g| g.raw()));
     assert_eq!(w.ids.actor(hq).map(|g| g.raw()), Some(truck_id), "the HQ keeps its truck's GTID");
+    assert_eq!(w.actors[hq as usize].org, Some(o));
+    assert_eq!(w.books.org(o).unwrap().hq_badge, Some(badge), "the deployed HQ keeps its number");
     assert_eq!(w.ids.thing(trailer_id), None, "the trailer is gone");
 }
 
@@ -1675,6 +1690,44 @@ fn trace_first_34_ticks() {
             w.native_rng.state,
             w.trace.digests.last().unwrap().world
         );
+    }
+}
+
+/// The Kursk trace's BuildActor at 18317 (usa_bunker) makes one scale
+/// draw, then three queue-1 draws. State 21 has no Mind even for the stock
+/// artillery bunker whose finished definition includes Element.
+#[test]
+#[ignore]
+fn engineer_placement_assembles_only_the_initial_bunker_components() {
+    use aa_play::scheduler::{EVERY_SECOND, Owner};
+    use aa_play::trace::{SKind, sites};
+    for (engineers, bunker) in [("regiment_usa_engineer", "usa_bunker"), ("regiment_ger_engineer", "ger_bunker_artillery")] {
+        let mut w = berlin_world();
+        let corps = w.actors.iter().find(|a| a.kingdom == Some(0) && w.data.def(a.def).id == "rus_corps").unwrap().id;
+        let base = w.actors[corps as usize].pos.truncate();
+        let (engineers, bunker) = (w.data.find(engineers).unwrap(), w.data.find(bunker).unwrap());
+        let crew = aa_play::production::spawn_organization(&mut w, engineers, 0, base + glam::Vec2::new(0.0, -30.0), 0.0, None);
+        let builder = w.orgs[crew as usize].members.iter().copied().find(|&m| w.data.def(w.actors[m as usize].def).builds.contains(&bunker)).unwrap();
+        let at = (0..40)
+            .map(|i| base + glam::Vec2::new(0.0, -30.0 - 2.0 * i as f32))
+            .find(|&p| aa_play::deploy::spot_clear(&w, bunker, p, None).is_ok())
+            .unwrap();
+        w.trace.record(true);
+        let start = w.trace.entries().count();
+        let actor = aa_play::construct::build_actor(&mut w, builder, bunker, at, 0.0).expect("engineer placed its bunker");
+        let getters: Vec<_> = w.trace.entries().skip(start).filter_map(|(_, kind, _)| match kind {
+            SKind::RngGetter(site) => Some(site),
+            _ => None,
+        }).collect();
+        assert_eq!(getters, [sites::RANDOM_SCALE, sites::COMPONENT_INIT, sites::COMPONENT_INIT, sites::COMPONENT_INIT]);
+        let mut slots: Vec<_> = w.sched.entries(EVERY_SECOND).into_iter().flatten().filter_map(|owner| match owner {
+            Owner::Component(id, slot) if id == actor => Some(slot),
+            _ => None,
+        }).collect();
+        slots.sort_unstable();
+        assert_eq!(slots, [6, 15, 22]);
+        assert_eq!(w.actors[actor as usize].health, 1.0);
+        assert!(w.books.actor(actor).unwrap().constructing);
     }
 }
 

@@ -359,7 +359,7 @@ pub struct WaterView {
     batches: Vec<(Handle<Mesh>, Batch)>,
     /// Per material, the WaterInfo's curve.
     curves: Vec<Vec<[f32; 5]>>,
-    clock: f32,
+    scroll_enabled: bool,
 }
 
 /// The meshes and materials of a battle's water. `order` is the layer after the terrain's.
@@ -381,32 +381,33 @@ pub fn spawn(commands: &mut Commands, water: Water, handles: &HashMap<(String, K
     commands.insert_resource(view);
 }
 
-/// The cloud map's motion, repeats per second (`look::GroundMaps::cloud_motion`).
-#[derive(Resource, Default, Clone, Copy)]
-pub struct WaterScroll(pub Vec2);
+fn changed_frame(clock: f32, seconds: f32, count: usize, shown: usize) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    let frame = (clock / seconds) as usize % count;
+    (frame != shown).then_some(frame)
+}
 
-/// The NiFlipController of 0x7377F0, looping, a frame per 1 / anim_fps, and the texture
-/// translation 0x736D50. The translation changes the materials' uniform each frame; there are
-/// as few of them as the map has water terrains.
-pub fn flip(time: Res<Time>, view: Option<ResMut<WaterView>>, scroll: Option<Res<WaterScroll>>, mut materials: ResMut<Assets<OriginalMaterial>>) {
-    let Some(mut view) = view else { return };
-    view.clock += time.delta_secs();
-    let clock = view.clock;
-    let motion = scroll.map_or(Vec2::ZERO, |s| s.0);
-    let offset = (motion * clock).fract_gl();
+/// The NiFlipController of 0x7377F0 loops at anim_fps. Once the terrain
+/// supplies a scroll offset, the shader reads it directly. The enable bit
+/// keeps maps without clouds independent of the previous battle's buffer.
+pub fn flip(battle: Option<Res<crate::session::Battle>>, view: Option<ResMut<WaterView>>, scroll: Option<Res<crate::terrain::CloudScroll>>, mut materials: ResMut<Assets<OriginalMaterial>>) {
+    let (Some(mut view), Some(battle)) = (view, battle) else { return };
+    let clock = battle.world.time + crate::session::tick_fraction(&battle) * aa_play::DT;
+    let enabled = scroll.is_some_and(|s| s.offset.is_some());
+    let toggled = view.scroll_enabled != enabled;
+    view.scroll_enabled = enabled;
     for (handle, frames, seconds, shown) in &mut view.flips {
-        let next_frame = (!frames.is_empty()).then(|| (clock / *seconds) as usize % frames.len());
-        let frame_changed = next_frame.is_some_and(|f| f != *shown);
-        if motion == Vec2::ZERO && !frame_changed {
+        let next_frame = changed_frame(clock, *seconds, frames.len(), *shown);
+        if !toggled && next_frame.is_none() {
             continue;
         }
         let Some(mut m) = materials.get_mut(handle.id()) else { continue };
-        if motion != Vec2::ZERO {
-            m.base.uv_transform = bevy::math::Affine2::from_translation(offset);
+        if toggled {
+            m.extension.params.cloud.w = if enabled { 1.0 } else { 0.0 };
         }
-        if let Some(frame) = next_frame
-            && frame != *shown
-        {
+        if let Some(frame) = next_frame {
             *shown = frame;
             m.base.base_color_texture = Some(frames[frame].clone());
         }
@@ -451,6 +452,17 @@ pub fn saved_cells_of(store: &AssetStore, map: &TerrainMap) -> Option<SavedCells
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn water_frame_changes_only_at_flip_boundaries() {
+        assert_eq!(changed_frame(1.0, 0.25, 0, 0), None);
+        assert_eq!(changed_frame(2.0, 0.25, 1, 0), None);
+        assert_eq!(changed_frame(0.249, 0.25, 4, 0), None);
+        assert_eq!(changed_frame(0.25, 0.25, 4, 0), Some(1));
+        assert_eq!(changed_frame(0.25, 0.25, 4, 1), None);
+        assert_eq!(changed_frame(2.75, 0.25, 4, 1), Some(3));
+        assert_eq!(changed_frame(3.0, 0.25, 4, 3), Some(0));
+    }
 
     #[derive(Deserialize)]
     struct Vectors {

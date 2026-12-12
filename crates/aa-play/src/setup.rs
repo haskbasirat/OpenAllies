@@ -79,6 +79,9 @@ impl World {
         if setup.players.is_empty() {
             anyhow::bail!("a custom battle needs at least one player");
         }
+        if let Some(limit) = data.rule_ci("KingdomsMax").filter(|&n| n > 0.0) {
+            anyhow::ensure!(setup.players.len() <= limit as usize, "this ruleset supports at most {limit} players");
+        }
         let start = setup.starting_resources.or_else(|| data.rule_ci("ResourceStockpileDefault")).unwrap_or(0.0);
         // StartMission 0x4E6DB0 (aa-economy kingdom_start): every stockpile
         // row of every kingdom is reset to the starting value (+0 unless
@@ -185,7 +188,10 @@ impl World {
         // kingdoms of unused slots are destroyed with their things.
         for (s, k) in slot_kingdom.iter().enumerate() {
             match k {
-                Some(k) => world.ids.bind_kingdom(*k, s),
+                Some(k) => {
+                    world.ids.bind_kingdom(*k, s);
+                    world.books.kingdom_mut(*k, data.resources.len()).name_counts.clone_from(&map.slots[s].name_counts);
+                }
                 None => world.ids.destroy_map_kingdom(&map, s),
             }
         }
@@ -453,9 +459,12 @@ fn keep_placed(world: &mut World, def: crate::data::DefId, kingdom: Option<u32>,
 /// A placed organization and the members its record holds, each under its saved id
 /// (57D130 -> 4FC200 -> 4FAE80) where it was saved, no creation draws: those of the
 /// Load are `creation::restored_organization`, in the record pass.
-fn restore_organization(world: &mut World, def: crate::data::DefId, kingdom: u32, pos: glam::Vec2, facing: f32, saved: &crate::map::PlacedOrganization) -> anyhow::Result<()> {
+fn restore_organization(world: &mut World, def: crate::data::DefId, kingdom: u32, pos: glam::Vec2, facing: f32, index: usize, saved: &crate::map::PlacedOrganization) -> anyhow::Result<()> {
     let data = world.data.clone();
     let o = crate::production::new_organization(world, def, kingdom, pos, facing, None);
+    let map = world.map.clone();
+    crate::creation::number_org(world, o, kingdom, saved.name_number);
+    crate::hq::restore(world, o, &map.placed[index].components);
     crate::player_orders::restore_formation(world, o, saved.formation)?;
     let mut morale = 0.0f32;
     for &(slot, m) in &saved.members {
@@ -481,9 +490,12 @@ fn spawn_placed(world: &mut World, def: crate::data::DefId, kingdom: Option<u32>
     if data.def(def).class == Some(crate::data::DefClass::Organization) {
         if let Some(k) = kingdom {
             if let Some(saved) = world.map.placed[index].organization.clone() {
-                return restore_organization(world, def, k, pos, facing, &saved);
+                return restore_organization(world, def, k, pos, facing, index, &saved);
             }
             let o = crate::production::spawn_organization(world, def, k, pos, facing, None);
+            if world.ids.restore_scope {
+                crate::creation::number_org(world, o, k, 0);
+            }
             let properties = world.map.placed[index].properties.clone();
             for m in world.orgs[o as usize].members.clone() {
                 world.books.actor_mut(m).placed = Some(index);

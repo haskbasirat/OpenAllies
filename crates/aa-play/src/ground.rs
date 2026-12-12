@@ -180,8 +180,19 @@ pub fn doodads_under(map: &crate::map::GameMap, data: &crate::data::GameData, sc
 fn clear_doodads(world: &mut World, place: &Placement) {
     let data = world.data.clone();
     let gone = doodads_under(&world.map, &data, &world.books.scenery, place);
+    if gone.is_empty() {
+        return;
+    }
+    // doodads_under walks scenery in order. Remove the whole footprint in
+    // one pass and keep the spatial index for the rest of the battlefield.
+    let mut pending = gone.iter().copied().peekable();
+    world.books.scenery.retain(|i| pending.next_if_eq(i).is_none());
     for &index in &gone {
-        world.books.scenery.retain(|&i| i != index);
+        if let Some(cells) = world.books.breakable_cells.as_mut() {
+            cells.remove(index, world.map.placed[index].position);
+        }
+        world.books.doodad_breakable.remove(&(index as u32));
+        world.books.doodad_next.remove(&(index as u32));
         world.ids.destroy_placed(index);
         for slot in 0..2 {
             world.unschedule(crate::scheduler::Owner::Doodad(index as u32, slot));

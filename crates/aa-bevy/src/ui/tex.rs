@@ -3,7 +3,8 @@
 //! Paths arrive from aa-ui's draw list already resolved (`/UI/%s/...` ->
 //! the resolution folder). Lookup order follows the egui client
 //! (aa-client `ui_tex.rs`): the nation skin (`Skins/<NATION>/...`) first
-//! when the draw list names one, then the original Data file, its converted
+//! when the draw list names one, then the selected loose Data overlay,
+//! the original Data file, its converted
 //! PNG copy (TGAs), and the 1280/800 resolution folders.
 //!
 //! Sampling is POINT with clamp addressing like the original UI samplers
@@ -11,13 +12,14 @@
 //! drawn without `alpha_blending` use the ALPHATEST variant: texels with
 //! alpha 0 are discarded and the rest drawn opaque (0x742CC0 / 0x743750),
 //! which a 0/255 alpha drawn with blending reproduces exactly.
+use aa_ui::fs::DataRoot;
 use bevy::asset::RenderAssetUsages;
 use bevy::image::{Image, ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use std::sync::{Arc, Mutex, mpsc};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub struct Variant {
@@ -54,13 +56,32 @@ pub struct UiTextures {
     requests: mpsc::Sender<Key>,
     decoded: Mutex<mpsc::Receiver<(Key, Option<Pixels>)>>,
     warm: Mutex<mpsc::Receiver<Key>>,
+    upcoming: Mutex<mpsc::Receiver<Key>>,
+    pub(super) prefetch: Prefetch,
     pending: usize,
+}
+
+/// Detached widget loaders can suggest textures without ever waiting on
+/// the renderer. A full queue discards hints, never a visible request.
+#[derive(Clone)]
+pub(super) struct Prefetch(mpsc::SyncSender<Key>);
+
+impl Prefetch {
+    pub(super) fn prepared(&self, loader: &mut aa_ui::ui::Ui) {
+        let skin = loader.store.root.skin().map(str::to_owned);
+        for (path, blend, effect) in loader.take_prepared_art() {
+            let variant = super::render::variant(blend, Default::default(), effect);
+            if self.0.try_send(Key { path, skin: skin.clone(), variant }).is_err() {
+                break;
+            }
+        }
+    }
 }
 
 /// Prefetch the common menu button states and backgrounds. The file names
 /// and available resolutions come from the installed data. Actual draw-list
 /// requests always take priority over further speculation.
-fn menu_keys(root: &Path, tx: mpsc::Sender<Key>) {
+fn menu_keys(data: &DataRoot, tx: mpsc::Sender<Key>) {
     let dirs = [
         ("Default/PushButton", false),
         ("Default/Menus/MainMenu", false),
@@ -73,9 +94,7 @@ fn menu_keys(root: &Path, tx: mpsc::Sender<Key>) {
         ("1280/Default/Menus/Staging", true),
     ];
     for (dir, alpha_test) in dirs {
-        let Ok(files) = std::fs::read_dir(root.join("assets/original/Data/UI").join(dir)) else { continue };
-        for entry in files.flatten() {
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
+        for name in data.list_dir(&format!("UI/{dir}")) {
             if !name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("tga") || ext.eq_ignore_ascii_case("png")) {
                 continue;
             }
@@ -83,6 +102,18 @@ fn menu_keys(root: &Path, tx: mpsc::Sender<Key>) {
             if tx.send(key).is_err() { return; }
         }
     }
+}
+
+/// TGA lacks an identifying signature. Loose files need the same decoder
+/// as stock banner layers, even when no converted PNG exists for them.
+pub(super) fn read_art(file: &Path) -> Option<image::RgbaImage> {
+    let bytes = std::fs::read(file).ok()?;
+    let decoded = if file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("tga")) {
+        image::load_from_memory_with_format(&bytes, image::ImageFormat::Tga)
+    } else {
+        image::load_from_memory(&bytes)
+    };
+    decoded.ok().map(|img| img.into_rgba8())
 }
 
 fn png_name(rel: &str) -> String {
@@ -94,84 +125,74 @@ fn png_name(rel: &str) -> String {
 
 impl UiTextures {
     /// `root` is the reconstruction folder.
-    pub fn new(root: &Path) -> Self {
+    pub fn new(root: &Path, data: DataRoot) -> Self {
         // Don't join the shared Rayon pool here. During startup it is busy
         // loading the battlefield, even when the UI asks for one tiny icon.
         let (requests, jobs) = mpsc::channel::<Key>();
         let jobs = Arc::new(Mutex::new(jobs));
         let (results, decoded) = mpsc::sync_channel(32);
+        let data = Arc::new(data);
         for worker in 0..2 {
-            let (root, jobs, results) = (root.to_owned(), jobs.clone(), results.clone());
+            let (root, data, jobs, results) = (root.to_owned(), data.clone(), jobs.clone(), results.clone());
             std::thread::Builder::new().name(format!("ui-textures-{worker}")).spawn(move || loop {
                 // Hold the receiver only while taking a job, never during I/O.
                 let job = jobs.lock().expect("UI texture queue").recv();
                 let Ok(key) = job else { break };
-                let pixels = Self::decode(&root, &key);
+                let pixels = Self::decode(&root, &data, &key);
                 if results.send((key, pixels)).is_err() { break; }
             }).expect("UI texture worker");
         }
         let (tx, warm) = mpsc::channel();
-        let source = root.to_owned();
-        std::thread::spawn(move || menu_keys(&source, tx));
+        std::thread::spawn(move || menu_keys(&data, tx));
+        let (tx, upcoming) = mpsc::sync_channel(128);
         Self {
             entries: HashMap::new(), missing_logged: Default::default(), requests,
             decoded: Mutex::new(decoded), warm: Mutex::new(warm), pending: 0,
+            upcoming: Mutex::new(upcoming), prefetch: Prefetch(tx),
         }
     }
 
-    fn candidates(root: &Path, path: &str, skin: Option<&str>) -> Vec<PathBuf> {
-        let rel = path.trim_start_matches('/').replace('\\', "/");
-        let mut out = Vec::new();
+    fn artwork(root: &Path, data: &DataRoot, path: &str, skin: Option<&str>) -> Option<image::RgbaImage> {
+        let rel = path.trim_start_matches(['/', '\\']).replace('\\', "/");
         if let Some(s) = skin {
-            out.push(root.join("assets/original/Skins").join(s).join(&rel));
-            out.push(root.join("assets/converted/skins").join(s).join(png_name(&rel)));
-            out.push(root.join("assets/original/Skins").join(s).join(png_name(&rel)));
-        }
-        let png = png_name(&rel);
-        // a PNG is read as shipped; a TGA / DDS from its converted copy
-        // (the converted folder holds PNG conversions of TGAs that can share
-        // a shipped PNG's name, e.g. SliderBar/GripUnpressed.tga/.png)
-        if rel.to_ascii_lowercase().ends_with(".png") {
-            out.push(root.join("assets/original/Data").join(&rel));
-            out.push(root.join("assets/converted/textures").join(&png));
-        } else {
-            out.push(root.join("assets/converted/textures").join(&png));
-            out.push(root.join("assets/original/Data").join(&rel));
-            out.push(root.join("assets/original/Data").join(&png));
-        }
-        if let Some(r) = rel.strip_prefix("UI/") {
-            for res in ["1280/Default", "800/Default"] {
-                out.push(root.join("assets/converted/textures/UI").join(res).join(png_name(r)));
-                out.push(root.join("assets/original/Data/UI").join(res).join(r));
+            let original = root.join("assets/original/Skins").join(s);
+            let png = png_name(&rel);
+            if let Some(img) = read_art(&original.join(&rel))
+                .or_else(|| read_art(&root.join("assets/converted/skins").join(s).join(&png)))
+                .or_else(|| read_art(&original.join(&png)))
+            {
+                return Some(img);
             }
         }
-        out
+        // A converted archive texture can share the name of a different
+        // shipped PNG. Resolve the active layer before considering that copy.
+        let lookup = |rel: &str| {
+            let source = data.locate(rel);
+            let png = png_name(rel);
+            let converted = root.join("assets/converted/textures").join(&png);
+            let is_png = rel.eq_ignore_ascii_case(&png);
+            let img = match source {
+                Some((layer, file)) if layer != "data" || is_png => read_art(&file).or_else(|| read_art(&converted)),
+                Some((_, file)) => read_art(&converted).or_else(|| read_art(&file)),
+                None => read_art(&converted),
+            };
+            if img.is_some() || is_png { img } else { data.find(&png).and_then(|file| read_art(&file)) }
+        };
+        lookup(&rel).or_else(|| {
+            let r = rel.strip_prefix("UI/")?;
+            let r = r.strip_prefix("Default/").unwrap_or(r);
+            ["1280/Default", "800/Default"].into_iter().find_map(|res| lookup(&format!("UI/{res}/{r}")))
+        })
     }
 
-    fn decode(root: &Path, key: &Key) -> Option<(u32, u32, Vec<u8>)> {
-        // a skinned path only when the skin has the file (aa-client get_skinned)
-        let mut lists = Vec::new();
-        if key.skin.is_some() {
-            lists.push(Self::candidates(root, &key.path, key.skin.as_deref()).into_iter().take(3).collect::<Vec<_>>());
-        }
-        lists.push(Self::candidates(root, &key.path, None));
-        for list in lists {
-            for c in list {
-                if !c.is_file() {
-                    continue;
-                }
-                let Ok(bytes) = std::fs::read(&c) else { continue };
-                let Ok(img) = image::load_from_memory(&bytes) else { continue };
-                let mut rgba = img.into_rgba8();
-                if key.variant.alpha_test {
-                    for p in rgba.pixels_mut() {
-                        p[3] = if p[3] > 0 { 255 } else { 0 };
-                    }
-                }
-                return Some((rgba.width(), rgba.height(), rgba.into_raw()));
+    fn decode(root: &Path, data: &DataRoot, key: &Key) -> Option<Pixels> {
+        let mut rgba = Self::artwork(root, data, &key.path, key.skin.as_deref())?;
+        if key.variant.alpha_test {
+            for p in rgba.pixels_mut() {
+                p[3] = if p[3] > 0 { 255 } else { 0 };
             }
         }
-        None
+        Some((rgba.width(), rgba.height(), rgba.into_raw()))
     }
 
     /// A miss queues exactly one decode. A later visible lookup can promote
@@ -218,11 +239,20 @@ impl UiTextures {
             };
             if upload_bytes >= 4 * 1024 * 1024 { break; }
         }
-        while self.pending < 8 {
-            let Ok(key) = self.warm.get_mut().expect("menu artwork queue").try_recv() else { break };
+        redraw
+    }
+
+    /// Called after visible requests. Bound both the number of keys visited
+    /// (including cache hits) and outstanding work, leaving a decoder free.
+    pub(super) fn prefetch_idle(&mut self) {
+        for _ in 0..8 {
+            if self.pending != 0 {
+                break;
+            }
+            let Ok(key) = self.upcoming.get_mut().expect("widget artwork queue").try_recv()
+                .or_else(|_| self.warm.get_mut().expect("menu artwork queue").try_recv()) else { break };
             self.request(key, false);
         }
-        redraw
     }
 }
 
@@ -257,6 +287,87 @@ mod tests {
     use super::*;
 
     #[test]
+    fn loose_art_precedes_converted_data_and_supports_tga() {
+        let temp = std::env::temp_dir().join(format!(
+            "aa-loose-art-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let base = temp.join("assets/original/Data");
+        let converted = temp.join("assets/converted/textures");
+        let loose = temp.join("loose");
+        for dir in [&base, &converted, &loose] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let data = DataRoot::with_overlay(&base, &loose);
+        let key = Key { path: "/TEST.tga".into(), skin: None, variant: Variant::default() };
+        let shipped = converted.join("TEST.png");
+        let replacement = loose.join("test.tga");
+        image::RgbaImage::from_pixel(1, 1, image::Rgba([1, 2, 3, 255])).save(&shipped).unwrap();
+        image::RgbaImage::from_pixel(1, 1, image::Rgba([7, 8, 9, 127])).save(&replacement).unwrap();
+        assert_eq!(UiTextures::decode(&temp, &data, &key), Some((1, 1, vec![7, 8, 9, 127])));
+        std::fs::remove_file(replacement).unwrap();
+        assert_eq!(UiTextures::decode(&temp, &data, &key), Some((1, 1, vec![1, 2, 3, 255])));
+        std::fs::remove_file(shipped).unwrap();
+        for dir in [base, converted, loose, temp.join("assets/original"), temp.join("assets/converted"), temp.join("assets"), temp] {
+            std::fs::remove_dir(dir).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the supplied Expanded-v16.1 files"]
+    fn expanded_lobby_art_is_decoded_from_the_selected_layer() {
+        let root = DataRoot::reconstruction_dir();
+        let loose = root.join("release/Expanded-v16.1/game/Data");
+        let base = root.join("assets/original/Data");
+        let data = DataRoot::with_overlay(&base, &loose);
+        let name = "UI/Default/LobbyButtons/GamespyLogo.png";
+        let key = Key { path: name.to_ascii_lowercase(), skin: None, variant: Variant::default() };
+        let img = read_art(&loose.join(name)).unwrap();
+        assert_ne!(img.as_raw(), read_art(&base.join(name)).unwrap().as_raw());
+        assert_eq!(UiTextures::decode(&root, &data, &key), Some((img.width(), img.height(), img.into_raw())));
+    }
+
+    #[test]
+    fn prepared_art_uses_the_skin_and_resolution_and_yields_to_visible_requests() {
+        use aa_ui::{layout::Screen, ui::Ui};
+        let mut ui = Ui::new(DataRoot::workspace_default(), Screen { width: 1280, height: 720 });
+        ui.set_skin(Some("JPN"), DataRoot::workspace_skins());
+        let mut loader = ui.widget_loader();
+        let path = "/UI/%s/Game/ControlPanel/Background.tga";
+        loader.prepare_texture(path);
+        loader.prepare_texture(path);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let queue = Prefetch(tx);
+        queue.prepared(&mut loader);
+        let key = rx.try_recv().unwrap();
+        assert_eq!(key.skin.as_deref(), Some("JPN"));
+        assert!(key.path.eq_ignore_ascii_case("/UI/1280/Game/ControlPanel/Background.tga"));
+        assert_eq!(key.variant, Variant { alpha_test: true, ..default() });
+        assert!(rx.try_recv().is_err());
+
+        let root = DataRoot::reconstruction_dir();
+        let mut textures = UiTextures::new(&root, DataRoot::workspace_default());
+        let visible = Key { path: key.path.clone(), skin: None, variant: Variant::default() };
+        textures.request(visible, true);
+        textures.prefetch.0.try_send(key.clone()).unwrap();
+        textures.prefetch_idle();
+        assert_eq!(textures.pending, 1);
+        assert!(!textures.entries.contains_key(&key));
+        let mut images = Assets::<Image>::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while textures.pending > 0 {
+            assert!(std::time::Instant::now() < deadline);
+            textures.poll(&mut images);
+            std::thread::yield_now();
+        }
+        textures.prefetch_idle();
+        assert!(matches!(textures.entries.get(&key), Some(TextureState::Waiting { in_draw_list: false })));
+        textures.request(key.clone(), true);
+        assert!(matches!(textures.entries.get(&key), Some(TextureState::Waiting { in_draw_list: true })));
+        assert_eq!(textures.pending, 1);
+    }
+
+    #[test]
     fn queued_texture_promotes_prefetch_and_invalidates_a_static_draw_once() {
         let root = std::env::temp_dir().join(format!(
             "aa-texture-{}-{}",
@@ -267,7 +378,7 @@ mod tests {
         std::fs::create_dir_all(&data).unwrap();
         let file = data.join("test.png");
         image::RgbaImage::from_pixel(2, 1, image::Rgba([11, 12, 13, 127])).save(&file).unwrap();
-        let mut textures = UiTextures::new(&root);
+        let mut textures = UiTextures::new(&root, DataRoot::new(&data));
         let mut images = Assets::<Image>::default();
         let key = Key { path: "/test.png".into(), skin: None, variant: Variant::default() };
         assert!(textures.request(key.clone(), false).is_none());

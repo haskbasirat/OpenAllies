@@ -15,7 +15,7 @@
 //! `0x6919D0`): a pooled widget keeps its identity ([`Widget::tag`]) while
 //! it moves in and out of the Slots viewport.
 
-use crate::screens::{composite, show};
+use crate::screens::composite;
 use crate::state::widget_flag as wf;
 use crate::ui::Ui;
 use crate::ve::VeKind;
@@ -191,6 +191,30 @@ pub struct Staging {
     /// Localized WP texts (`0x69FAF0`).
     texts: WpTexts,
     pub diagnostics: Vec<String>,
+}
+
+/// A loaded menu and pristine slot templates. No session, selection,
+/// layout, tags or input callbacks have been activated on the worker.
+pub struct PreparedStaging {
+    loader: Ui,
+    menu: Widget,
+    slots: Vec<(SlotKind, Widget)>,
+}
+
+impl PreparedStaging {
+    pub fn load(mut loader: Ui, artwork: impl FnOnce(&mut Ui)) -> Self {
+        let mut menu = build_tree(&loader);
+        loader.load_widget(&mut menu, None);
+        loader.prepare_widget_textures(&menu);
+        let mut slots = Vec::new();
+        for kind in [SlotKind::Team, SlotKind::Player, SlotKind::Observer] {
+            let template = Staging::load_slot(&mut loader, kind);
+            loader.prepare_widget_textures(&template);
+            slots.push((kind, template));
+        }
+        artwork(&mut loader);
+        Self { loader, menu, slots }
+    }
 }
 
 #[derive(Default, Clone)]
@@ -409,9 +433,21 @@ impl Staging {
     /// Build, load and connect the staging menu, then run Activate and the
     /// first rebuild.
     pub fn show(ui: &mut Ui, state: StagingState) -> Self {
+        Self::show_prepared(ui, state, None)
+    }
+
+    pub fn show_prepared(ui: &mut Ui, state: StagingState, prepared: Option<PreparedStaging>) -> Self {
         ui.clear();
-        let st = build_tree(ui);
-        show(ui, st);
+        let (menu, slots) = if let Some(mut prepared) = prepared
+            && ui.accept_widget_loader(&mut prepared.loader)
+        {
+            (prepared.menu, prepared.slots)
+        } else {
+            let mut menu = build_tree(ui);
+            ui.load_widget(&mut menu, None);
+            (menu, Vec::new())
+        };
+        ui.connect(menu);
         let node = ui.store.node("UI/Menus/staging.tgi:StagingMenu/WorldParamsPanel").ok();
         let txt = |k: &str| node.as_ref().map(|n| ui.strings.resolve(&n.string_or_empty(k))).unwrap_or_default();
         let texts = WpTexts {
@@ -425,7 +461,7 @@ impl Staging {
         };
         let mut s = Staging { state, pools: Vec::new(), next_tag: 1000, selected: None, texts, diagnostics: Vec::new() };
         s.activate(ui);
-        s.rebuild(ui);
+        s.rebuild_with(ui, slots);
         s.update(ui);
         s
     }
@@ -524,6 +560,13 @@ impl Staging {
             wdg.tag = self.new_tag();
             return wdg;
         }
+        let mut wdg = Self::load_slot(ui, kind);
+        templates.push((kind, wdg.clone()));
+        wdg.tag = self.new_tag();
+        wdg
+    }
+
+    fn load_slot(ui: &mut Ui, kind: SlotKind) -> Widget {
         let mut wdg = match kind {
             SlotKind::Team => team_slot(),
             SlotKind::Player => player_slot("PlayerSlot", ui),
@@ -533,16 +576,18 @@ impl Staging {
         if let Some(n) = node {
             let strings = &ui.strings;
             let resolve = |v: &str| strings.resolve(v);
-            let root = std::sync::Arc::new(n.clone());
-            wdg.load(&mut ui.store, Some((&n, &root)), Some(10), &resolve);
+            let root = std::sync::Arc::new(n);
+            wdg.load(&mut ui.store, Some((&root, &root)), Some(10), &resolve);
         }
-        templates.push((kind, wdg.clone()));
-        wdg.tag = self.new_tag();
         wdg
     }
 
     /// Rebuild (`0x69A120`) and viewport fill (`0x69F950`).
     pub fn rebuild(&mut self, ui: &mut Ui) {
+        self.rebuild_with(ui, Vec::new());
+    }
+
+    fn rebuild_with(&mut self, ui: &mut Ui, mut templates: Vec<(SlotKind, Widget)>) {
         // return every slot to the pools
         let items = ui.viewport_clear(SLOTS);
         for it in items {
@@ -550,7 +595,7 @@ impl Staging {
                 p.1 = Some(it);
             }
         }
-        let state = self.state.clone();
+        let state = &self.state;
         let film = state.launch_type == LaunchType::LoadFilm;
         let teams = if film { 0 } else { state.teams.len() };
         let mut order: Vec<Slot> = Vec::new();
@@ -566,7 +611,6 @@ impl Staging {
             order.push(Slot { tag: 0, kind: SlotKind::Observer, team: teams, index: i });
         }
         let mut first_team_tag = None;
-        let mut templates = Vec::new();
         let mut used = Vec::with_capacity(order.len());
         let mut rows = Vec::with_capacity(order.len());
         for mut slot in order {
@@ -802,7 +846,7 @@ impl Staging {
             for (id, text) in items {
                 ui.listbox_add(&lb, text, id);
             }
-            if let Some(i) = ui.listbox_entries(&lb).iter().position(|e| e.param == sel) {
+            if let Some(i) = ui.listbox_items(&lb).iter().position(|e| e.param == sel) {
                 ui.dropdown_select_laid_out(&format!("{path}/{dd}"), i);
             }
         };
@@ -842,7 +886,7 @@ impl Staging {
     /// Per-frame update (`0x661A80` with InfoPanel `0x6916B0`/`0x65C5B0`,
     /// ActionPanel `0x689700`, action panels `0x694B40`).
     pub fn update(&mut self, ui: &mut Ui) {
-        let st = self.state.clone();
+        let st = &self.state;
         // InfoPanel per launch type
         let tf = matches!(st.launch_type, LaunchType::RandomMap | LaunchType::LoadMap | LaunchType::LoadSavedGame | LaunchType::LoadSavedMission);
         let tf_label = tf && ui.avars.flag("UIStagingUseTeamFormatLabel").unwrap_or(false);
@@ -859,7 +903,7 @@ impl Staging {
         ui.set_label("StagingMenu/InfoPanel/NumPlayersLabel", &players);
         let dd = "Root/StagingMenu/InfoPanel/TeamFormatDropdown";
         let lb = format!("{dd}/Listbox");
-        let formats = ui.listbox_entries(&lb);
+        let formats = ui.listbox_items(&lb);
         if formats.len() != st.team_formats.len() + 1
             || st.team_formats.iter().any(|(id, text)| !formats.iter().any(|e| e.param == *id && e.text == *text))
         {
@@ -871,7 +915,7 @@ impl Staging {
             }
         }
         let want = st.team_format.clone().unwrap_or_else(|| "team_format_custom".into());
-        if let Some(i) = ui.listbox_entries(&lb).iter().position(|e| e.param == want) {
+        if let Some(i) = ui.listbox_items(&lb).iter().position(|e| e.param == want) {
             if ui.listbox_selected(&lb) != Some(i) {
                 ui.dropdown_select(dd, i);
             }
@@ -885,12 +929,12 @@ impl Staging {
             if let Ok(n) = ui.store.node("UI/Menus/staging.tgi:StagingMenu/MapPreviewPanel/MapPreviewViewport/ItemPanel") {
                 let strings = &ui.strings;
                 let resolve = |v: &str| strings.resolve(v);
-                let root = std::sync::Arc::new(n.clone());
-                label.load(&mut ui.store, Some((&n, &root)), Some(10), &resolve);
+                let root = std::sync::Arc::new(n);
+                label.load(&mut ui.store, Some((&root, &root)), Some(10), &resolve);
             }
             ui.viewport_add(mpv, label);
         }
-        let text = map_preview_text(ui, &st);
+        let text = map_preview_text(ui, st);
         ui.set_label(&lp["Root/".len()..], &text);
         label_fit_height(ui, &lp);
         ui.viewport_refresh(mpv);

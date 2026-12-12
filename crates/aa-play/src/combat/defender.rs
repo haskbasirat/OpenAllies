@@ -45,9 +45,10 @@ pub struct DefenderState {
     /// Ability `+0x14` per ability of the definition's Defender list: the weapon
     /// index in `Def::weapons` and the target.
     pub targets: Vec<(usize, Option<ActorId>)>,
-    /// `+0x24`: engaged target (actor or its organization) refcounts (`0x567140` / `0x567020`),
-    /// read by `Detection::RevealSources` (`0x56EECF..0x56EF34`).
-    pub engaged: Vec<(TargetRef, u32)>,
+    /// `+0x24`: {target actor, holder of its +0x118 registration}, newest
+    /// first. The holder is fixed when the ability acquires its target.
+    /// See `aa_actors::post_load::defender_clear_ability_target` (`0x567140`).
+    pub engaged: Vec<(ActorId, TargetRef)>,
 }
 
 impl DefenderState {
@@ -55,16 +56,9 @@ impl DefenderState {
     /// with `0x4D3990`, the target's organization or the target, skipping targets
     /// that are dead or removed.
     pub fn engaged_with(&self, world: &World) -> Vec<TargetRef> {
-        self.targets
+        self.engaged
             .iter()
-            .filter_map(|&(_, t)| {
-                let t = t?;
-                let x = world.actors.get(t as usize).filter(|x| x.alive && !x.removed)?;
-                match x.org {
-                    Some(o) => world.orgs.get(o as usize).filter(|g| g.alive).map(|_| TargetRef::Org(o)),
-                    None => Some(TargetRef::Actor(t)),
-                }
-            })
+            .filter_map(|&(actor, holder)| (super::alive(world, actor) && target_exists(world, holder)).then_some(holder))
             .collect()
     }
 }
@@ -256,10 +250,6 @@ impl aa_combat::defender::DefenderWorld for Host<'_> {
     }
     fn set_target(&mut self, ability: u32, target: Option<u32>) -> aa_combat::Result<()> {
         let target = target.and_then(actor_of);
-        let target_ref = |a: ActorId| match self.world.actors.get(a as usize).and_then(|x| x.org) {
-            Some(o) => TargetRef::Org(o),
-            None => TargetRef::Actor(a),
-        };
         let old = {
             let def = &mut self.st.actors[self.a as usize].defender;
             let Some(row) = def.targets.get_mut(ability as usize) else { return Ok(()) };
@@ -268,33 +258,20 @@ impl aa_combat::defender::DefenderWorld for Host<'_> {
         if old == target {
             return Ok(());
         }
-        let prev = old.map(target_ref);
-        let next = target.map(target_ref);
-        {
-            let def = &mut self.st.actors[self.a as usize].defender;
-            if let Some(prev) = prev
-                && let Some(pos) = def.engaged.iter().position(|(t, _)| *t == prev)
-            {
-                if def.engaged[pos].1 <= 1 {
-                    def.engaged.remove(pos);
-                } else {
-                    def.engaged[pos].1 -= 1;
-                }
-            }
-            if let Some(next) = next {
-                if let Some((_, count)) = def.engaged.iter_mut().find(|(t, _)| *t == next) {
-                    *count += 1;
-                } else {
-                    def.engaged.push((next, 1));
-                }
-            }
-        }
         // `0x567140` -> `0x4D0CD0` / `0x4D3990`: sync target's `defended_by` (`+0x118`) immediately.
-        if let Some(prev) = prev {
-            remove_defended_by(self.st, self.a, prev);
+        // Member removal can already have cleared the old target's org.
+        // Drop exactly one registration using the stored pair.
+        let entries = &mut self.st.actors[self.a as usize].defender.engaged;
+        if let Some(old) = old
+            && let Some(pos) = entries.iter().position(|&(actor, _)| actor == old)
+        {
+            let (_, holder) = entries.remove(pos);
+            remove_defended_by(self.st, self.a, holder);
         }
-        if let Some(next) = next {
-            add_defended_by(self.st, self.a, next);
+        if let Some(actor) = target {
+            let holder = super::target_ref(self.world, actor);
+            self.st.actors[self.a as usize].defender.engaged.insert(0, (actor, holder));
+            add_defended_by(self.st, self.a, holder);
         }
         Ok(())
     }
@@ -342,7 +319,7 @@ impl aa_combat::defender::DefenderWorld for Host<'_> {
         if w.area > 0.0 && w.projectile.is_none() {
             self.st.grid.build(self.world);
         }
-        super::use_weapon(self.world, self.st, self.a, weapon, t);
+        super::use_weapon(self.world, self.st, self.a, weapon, t, context.event_kind);
         Ok(())
     }
     // The Tick moves the zone itself before the port runs.
@@ -357,31 +334,40 @@ impl aa_combat::defender::DefenderWorld for Host<'_> {
 /// and the world is not loading (`0x4F0460`).
 pub(crate) fn entered(world: &mut World, owner: Key, who: Key) {
     let Key::Actor(a) = owner else { return };
-    let mut st = std::mem::take(&mut world.combat);
-    entered_with(world, &mut st, a, who);
-    world.combat = st;
+    let register = admit_entry(world, a, who);
+    // 0x4F0460: saved maps restore their own queues during loading.
+    if register && world.session_started {
+        let owner = crate::scheduler::Owner::Component(a, SLOT);
+        world.schedule_periodic_at(crate::trace::sites::DEFENDER_ENTERED, crate::scheduler::EVERY_TICK, owner, 0);
+        world.schedule_after(crate::scheduler::DEFERRED, owner, 0, LIST_SECONDS);
+    }
 }
 
-fn entered_with(world: &mut World, st: &mut CombatState, a: ActorId, who: Key) {
+/// The generator already registered the first intruder and took its draw.
+/// Recover both callbacks at that position in the lists, before session start.
+pub(crate) fn replay_entry(world: &mut World, defender: ActorId, intruder: ActorId) {
+    if admit_entry(world, defender, Key::Actor(intruder)) {
+        let owner = crate::scheduler::Owner::Component(defender, SLOT);
+        world.sched.replay_periodic(crate::scheduler::EVERY_TICK, owner, world.native_rng);
+        world.schedule_after(crate::scheduler::DEFERRED, owner, 0, LIST_SECONDS);
+    }
+}
+
+fn admit_entry(world: &mut World, a: ActorId, who: Key) -> bool {
     if !world.actors.get(a as usize).is_some_and(|x| x.alive && !x.removed) {
-        return;
+        return false;
     }
     let t = to_ref(who);
-    if st.actors.get(a as usize).is_some_and(|s| s.defender.intruders.contains(&t)) || !reachable(world, st, a, t) {
-        return;
+    if world.combat.actors.get(a as usize).is_some_and(|s| s.defender.intruders.contains(&t)) || !reachable(world, &world.combat, a, t) {
+        return false;
     }
     let row = abilities(world, a);
-    let s = &mut st.actors[a as usize].defender;
+    let s = &mut world.combat.actors[a as usize].defender;
     if s.targets.len() != row.len() {
         s.targets = row.into_iter().map(|w| (w, None)).collect();
     }
     s.intruders.insert(0, t);
-    let owner = crate::scheduler::Owner::Component(a, SLOT);
-    // 0x4F0460: not while the world loads (GWorld +28's mode, gone once it runs).
-    if !world.is_scheduled(owner) && world.session_started {
-        world.schedule_periodic_at(crate::trace::sites::DEFENDER_ENTERED, crate::scheduler::EVERY_TICK, owner, 0);
-        world.schedule_after(crate::scheduler::DEFERRED, owner, 0, LIST_SECONDS);
-    }
+    !world.is_scheduled(crate::scheduler::Owner::Component(a, SLOT))
 }
 
 /// The deferred `0x567BF0` of actor `a`'s Defender.
@@ -397,18 +383,13 @@ pub(crate) fn deferred(world: &mut World, a: ActorId) {
         s.defender.intruders = list;
         if empty {
             for row in &mut s.defender.targets {
-                if let Some(t) = row.1.take() {
-                    cleared.push(match world.actors.get(t as usize).and_then(|x| x.org) {
-                        Some(o) => TargetRef::Org(o),
-                        None => TargetRef::Actor(t),
-                    });
-                }
+                row.1 = None;
             }
-            s.defender.engaged.clear();
+            cleared = std::mem::take(&mut s.defender.engaged);
         }
     }
-    for prev in cleared {
-        remove_defended_by(&mut st, a, prev);
+    for (_, holder) in cleared {
+        remove_defended_by(&mut st, a, holder);
     }
     world.combat = st;
     let owner = crate::scheduler::Owner::Component(a, SLOT);
@@ -488,4 +469,44 @@ pub(crate) fn tick(world: &mut World, a: ActorId) {
     let done = aa_combat::defender::tick(&mut state, &mut host, PC);
     debug_assert!(done.is_ok(), "defender update: {done:?}");
     world.combat = st;
+}
+
+#[test]
+fn a_dead_member_releases_the_original_defender_registration() {
+    use aa_combat::defender::DefenderWorld;
+    use crate::data::{Def, GameData};
+    use crate::world::{Order, Organization};
+    use glam::{Vec2, Vec3};
+    use std::sync::Arc;
+
+    let mut data = GameData::default();
+    data.defs.push(Def { health: 10.0, ..Default::default() });
+    let mut world = World::empty(Arc::new(data), Default::default(), 1);
+    let defender = world.spawn_actor(0, None, Vec3::ZERO, 0.0);
+    let first = world.spawn_actor(0, None, Vec3::X, 0.0);
+    let second = world.spawn_actor(0, None, Vec3::Y, 0.0);
+    world.orgs.push(Organization {
+        id: 0, def: 0, kingdom: 0, members: vec![first, second], hq: None, order: Order::Idle, anchor: Vec2::X, heading: 0.0, morale: 1.0, experience: 0.0, alive: true,
+    });
+    for a in [first, second] {
+        world.actors[a as usize].org = Some(0);
+    }
+    let mut st = CombatState::default();
+    st.orgs.push(Default::default());
+    st.actors[defender as usize].defender.targets = vec![(0, None), (1, None)];
+    let mut host = Host { world: &mut world, st: &mut st, a: defender };
+    host.set_target(0, Some(handle(first))).unwrap();
+    host.set_target(1, Some(handle(second))).unwrap();
+    assert_eq!(host.st.orgs[0].defended_by, [defender, defender]);
+
+    // BeginDeath removes org membership before the next Defender tick.
+    host.world.actors[first as usize].alive = false;
+    host.world.actors[first as usize].org = None;
+    host.world.orgs[0].members.remove(0);
+    host.set_target(0, None).unwrap();
+    assert_eq!(host.st.orgs[0].defended_by, [defender]);
+    assert_eq!(host.st.actors[defender as usize].defender.engaged, [(second, TargetRef::Org(0))]);
+    host.set_target(1, None).unwrap();
+    assert!(host.st.actors[defender as usize].defender.engaged.is_empty());
+    assert!(host.st.orgs[0].defended_by.is_empty());
 }

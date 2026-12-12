@@ -221,6 +221,7 @@ impl Scope {
 }
 
 /// Loaded UI data: template registry and parsed files.
+#[derive(Clone)]
 pub struct TgiStore {
     pub root: DataRoot,
     registry: HashMap<String, Arc<UiNode>>,

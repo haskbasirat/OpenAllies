@@ -103,8 +103,7 @@ impl NativeRegistries {
         self.slots.get(&registry.0)?.get(index as usize).map(String::as_str)
     }
 
-    /// The native-order catalog of the installed original data (Data.rwd and
-    /// the v14 overlay `reconstruction/native-game/runtime-expanded-v14`).
+    /// The native-order catalog of the selected Expanded edition.
     pub fn from_catalog(catalog: &aa_rules::actors::ActorCatalog) -> Result<Self> {
         let mut out = Self::default();
         out.slots.insert(OBJECT_DEFINITIONS.0, catalog.actors.iter().map(|a| a.id.clone()).collect());
@@ -142,18 +141,29 @@ impl NativeRegistries {
         Ok(out)
     }
 
-    /// Load from the original install, cached as JSON at `cache` (keyed by
-    /// the source ledger) because the native-order catalog load is slow.
+    /// Explicit historical loader for tests that use the original v14 wire fixtures.
     pub fn load_v14(game_root: &std::path::Path, cache: Option<&std::path::Path>) -> Result<Self> {
+        Self::load_catalog(game_root, cache, true)
+    }
+
+    pub fn load_runtime(game_root: &std::path::Path, cache: Option<&std::path::Path>) -> Result<Self> {
+        Self::load_catalog(game_root, cache, aa_rules::runtime::historical())
+    }
+
+    fn load_catalog(game_root: &std::path::Path, cache: Option<&std::path::Path>, legacy: bool) -> Result<Self> {
         let open = || {
-            aa_rules::sources::V14Sources::open(
-                game_root.join("Data.rwd"),
-                game_root.join("reconstruction").join("native-game").join("runtime-expanded-v14"),
-                aa_rules::sources::SourceLimits { max_member_bytes: 64 << 20 },
-            )
-            .map_err(|e| Error::Protocol(format!("opening the original data in {}: {e}", game_root.display())))
+            let limits = aa_rules::sources::SourceLimits { max_member_bytes: 64 << 20 };
+            let files = if legacy {
+                aa_rules::sources::V14Sources::open(
+                    game_root.join("Data.rwd"), game_root.join("reconstruction/native-game/runtime-expanded-v14"), limits,
+                )
+            } else {
+                aa_rules::runtime::open(game_root, limits)
+            };
+            files.map_err(|e| Error::Protocol(format!("opening the original data in {}: {e}", game_root.display())))
         };
-        let key = format!("lan-registries-2:{}", aa_rules::sources::BASELINE_LEDGER_SHA256);
+        let tag = if legacy { aa_rules::sources::BASELINE_LEDGER_SHA256 } else { aa_rules::runtime::cache_tag() };
+        let key = format!("lan-registries-2:{tag}");
         if let Some(path) = cache
             && let Ok(bytes) = std::fs::read(path)
             && let Ok(cached) = serde_json::from_slice::<Self>(&bytes)

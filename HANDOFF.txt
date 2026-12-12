@@ -1,4 +1,9 @@
 
+Current comparison target, December 2026
+Use reconstruction/release/Expanded-v16.1/game (game 1.0.5.16).
+Read docs/BASELINE.txt, docs/parity-plan.md and research/fidelity/README.md.
+Older handoff entries below describe their respective historical targets.
+
 
 ## Development-10 Animations-01 SEALED — 2026-10-18
 Current inspector task completed in release/Development-10-Animations-01. 786 rigs /3316 clips; all20HQ+5Corps/77building deaths represented. 240 animated sources and47 nonlinear quaternion clips remain unsupported. GUI/CPU/GPU/package checks passed; battle UNAVAILABLE, nonstandalone.

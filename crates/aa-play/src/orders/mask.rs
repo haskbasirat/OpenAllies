@@ -133,6 +133,9 @@ fn actor_state_bits(world: &World, a: ActorId) -> u64 {
     if book.is_some_and(|b| b.constructing) {
         bits |= 1 << state::CONSTRUCTION;
     }
+    if book.is_some_and(|b| b.active_construction) {
+        bits |= 1 << aa_production::construction::STATE_RECENTLY_STARTED;
+    }
     if actor_unpacked(world, a) {
         bits |= 1 << state::UNPACKED;
     }
@@ -163,6 +166,12 @@ pub fn state_bits(world: &World, unit: Unit) -> u64 {
         Unit::Org(o) => org_state_bits(world, o),
         Unit::Actor(a) => actor_state_bits(world, a),
     }
+}
+
+/// The registered state IDs in native index order. The HUD (0x4D1510)
+/// retains the first state on equal priority, so order matters.
+pub fn state_names(bits: u64) -> impl Iterator<Item = &'static str> {
+    aa_actors::state::DESCRIPTORS.iter().filter_map(move |d| (bits & (1u64 << d.index) != 0).then_some(d.name))
 }
 
 /// `0x4D12C0` (`0x4D10A0`): true when the unit is immobile (Thing flag 29 static,
@@ -227,7 +236,10 @@ struct Host<'a> {
     states: std::cell::RefCell<BTreeMap<Key, u64>>,
 }
 
-impl Host<'_> {
+impl<'a> Host<'a> {
+    fn new(world: &'a World) -> Self {
+        Self { world, masks: BTreeMap::new(), open: Vec::new(), states: Default::default() }
+    }
     fn states_of(&self, of: Key) -> u64 {
         *self.states.borrow_mut().entry(of).or_insert_with(|| state_bits(self.world, unit(of)))
     }
@@ -266,13 +278,14 @@ impl Host<'_> {
     }
 }
 
-/// `assemble_initial`: while a thing unpacks or is under construction it has only Construction,
-/// Body, Properties, Wall, Structure, Detection, Element, Economy, MobileDeployment
-/// and City; the rest come with the deferred end.
+/// `assemble_initial`: a construction also waits for its Mind, Element
+/// and MobileDeployment, which an unpacking structure has from the start.
 fn actor_component(world: &World, a: ActorId, def: DefId, slot: Slot) -> bool {
     let d = world.data.def(def);
-    let late = world.books.actor(a).is_some_and(|b| b.constructing) || crate::production::busy(world, a);
+    let constructing = world.books.actor(a).is_some_and(|b| b.constructing);
+    let late = constructing || crate::production::busy(world, a);
     let name = match slot {
+        Slot::Element | Slot::Mind | Slot::MobileDeployment if constructing => return false,
         Slot::Element => "ElementComponent",
         Slot::Wall => "WallComponent",
         Slot::Structure => "StructureComponent",
@@ -624,6 +637,17 @@ impl mobile_deployment_actions::World for Host<'_> {
     }
 }
 
+/// Direct commands and a regiment acting through its leader share the same
+/// component predicates. The command numbers differ for a Mind (11/12)
+/// and a standalone MobileDeployment (34), so check the component itself.
+pub(crate) fn can_unpack(world: &World, truck: ActorId) -> bool {
+    mobile_deployment_actions::can_unpack(&Host::new(world), key(Unit::Actor(truck)), true).unwrap_or(false)
+}
+
+pub(crate) fn can_pack(world: &World, building: ActorId) -> bool {
+    mobile_deployment_actions::can_pack(&Host::new(world), key(Unit::Actor(building)), true, Precision::Double53).unwrap_or(false)
+}
+
 fn set(host: &mut Host, of: Key, index: u32, value: bool) {
     let bits = host.masks.entry(of).or_default();
     if value {
@@ -643,17 +667,15 @@ fn immobile(host: &Host, of: Key) -> Result<bool> {
 fn regiment_mind(host: &mut Host, of: Key, o: OrgId) -> Result<()> {
     let world = host.world;
     let org = world.orgs.get(o as usize).ok_or(Error::Missing("organization"))?;
-    let regiment = crate::morale::regiment_state(world, o);
-    // 0x578140, with what `crate::morale::state` holds of it.
-    let status = world.combat.org(o).map_or(2, |c| crate::morale::state(c, org.morale));
-    if regiment == RegimentState::Rout || status == 0 {
+    let (routed, engaged) = super::regiment_order_states(world, o);
+    let status = world.combat.org(o).map_or(2, |c| crate::morale::order_status(world, o, c, org.morale));
+    if routed || status == 0 {
         for index in 0..13 {
             set(host, of, index, false);
         }
         return Ok(());
     }
-    // +1CC is the engage state.
-    let not_engage = regiment != RegimentState::Engage;
+    let not_engage = !engaged;
     let attackers = world.combat.org(o).is_some_and(|c| c.is_engaged());
     let sells = flags::available(host.masks.get(&of).copied().unwrap_or(0), 20)?;
     // Properties +1C bit 11 is off: no stock property sets it. 0x44E340 is the HQ at +D0.
@@ -752,5 +774,5 @@ pub fn action_bits(world: &World, unit: Unit) -> u64 {
     if !alive {
         return 0;
     }
-    Host { world, masks: BTreeMap::new(), open: Vec::new(), states: Default::default() }.mask(of)
+    Host::new(world).mask(of)
 }

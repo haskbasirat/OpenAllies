@@ -5,9 +5,9 @@
 //! `result_plan` over [`MovementState`]. Census cause M4 (and M2, M3).
 //!
 //! Hosted states: Move (Mind+7C), Sleep (+68, `uai_sleep`), Deploy (+48), Unpack
-//! (+188), Reattach (+178, `uai_reattach`), Engage (+12C) and Kill (+F8) ([`fight`]), and the
+//! (+188), Reattach (+178, `uai_reattach`), Engage (+12C), Bombard (+10C) and Kill (+F8) ([`fight`]), and the
 //! commands Move and Stop through `0x52C320` (`aa_mind::command`, `element_command`), which a
-//! state of a higher priority defers. The element states of other systems (Bombard, Repair,
+//! state of a higher priority defers. The element states of other systems (Repair,
 //! Join, Unload) still live in `crate::combat` and reach the Mind as plain moves.
 //!
 //! **Renditions, each marked at its place.** `0x5709D0`'s Element +1C byte is read
@@ -45,6 +45,7 @@ const GO_SITE_RESULT: &str = "ActionGo from 536F40";
 const GO_SITE_AVOID: &str = "ActionGo from 533140";
 const GO_SITE_WAIT: &str = "ActionGo from queue wait 536AD0";
 const GO_SITE_LOW: &str = "ActionGo from 531520";
+const GO_SITE_TURN: &str = "ActionGo from continue turn 5313F0";
 const ORDER_SITE: &str = "mover order 5773C0 -> queue 0";
 
 
@@ -119,11 +120,11 @@ pub(super) fn restore(ms: &mut MovementState, world: &mut World, id: ActorId, sa
     let applied = world.books.minds.install_saved(id, HostedKind::Element, built, saved)?;
     // An element outside an organization still fights through `crate::combat`.
     let hosted: &[u32] = if world.actors[id as usize].org.is_some() {
-        &[offsets::MOVE, offsets::SLEEP, offsets::DEPLOY, offsets::UNPACK, offsets::REATTACH, offsets::ENGAGE, offsets::KILL]
+        &[offsets::MOVE, offsets::SLEEP, offsets::DEPLOY, offsets::UNPACK, offsets::REATTACH, offsets::ENGAGE, offsets::KILL, offsets::BOMBARD]
     } else {
         &[offsets::MOVE, offsets::SLEEP, offsets::DEPLOY, offsets::UNPACK, offsets::REATTACH]
     };
-    for offset in [offsets::ENGAGE + 0x10, offsets::KILL + 0x10] {
+    for offset in [offsets::ENGAGE + 0x10, offsets::KILL + 0x10, offsets::BOMBARD + 0x10] {
         let g = world.books.minds.word(id, offset);
         let thing = super::saved_thing(world, g);
         world.books.minds.set_word(id, offset, thing);
@@ -132,6 +133,8 @@ pub(super) fn restore(ms: &mut MovementState, world: &mut World, id: ActorId, sa
     if world.books.minds.sleep_unless_hosted(id, hosted, offsets::SLEEP) {
         ms.note(format!("element {id}: the saved Mind state is not hosted, it sleeps"));
     }
+    let engaged = matches!(world.books.minds.top_offset(id), Some(offsets::KILL | offsets::ENGAGE));
+    world.books.actor_mut(id).element_engaged = Some(engaged);
     let minds = &world.books.minds;
     let word = |offset: u32| minds.word(id, offset);
     let nodes = applied.element_path.unwrap_or_default();
@@ -228,6 +231,7 @@ pub(super) fn ensure_mind(ms: &mut MovementState, world: &mut World, id: ActorId
                     s.status = 2;
                 }
             }
+            world.books.actor_mut(id).element_engaged = Some(false);
             // Mind +8 `0x529EC0` -> +0x1A0 at creation: the Sleep thinks in this pass.
             if !world.is_scheduled(Sched::Mind(id)) {
                 think_mind_in(world, id, 0.0);
@@ -263,6 +267,8 @@ pub struct Host<'w> {
     died: bool,
     /// [B3D2D4]: the Mind default `0x52D7C0` is running.
     resetting: bool,
+    /// `0x532070` is replacing Engage with Engage for a new target.
+    retargeting_engage: bool,
     /// The census name of the ActionGo a port is about to run.
     go_site: &'static str,
 }
@@ -284,7 +290,7 @@ pub(super) fn with_mind_in<T>(ms: &mut MovementState, world: &mut World, rules: 
     std::mem::swap(&mut world.books.minds.arena, arena);
     let mut p = ms.actors[id as usize].payload.take().unwrap_or_else(new_payload);
     let (r, unpack, died) = {
-        let mut host = Host { ms, world, rules, id, unpack: None, died: false, resetting: false, go_site: GO_SITE };
+        let mut host = Host { ms, world, rules, id, unpack: None, died: false, resetting: false, retargeting_engage: false, go_site: GO_SITE };
         let r = f(&mut host, &mut p, arena);
         (r, host.unpack, host.died)
     };
@@ -389,7 +395,7 @@ impl aa_mind::World for Stack<'_, '_> {
                 }
                 Ok(())
             }
-            offsets::ENGAGE | offsets::KILL => {
+            offsets::ENGAGE | offsets::KILL | offsets::BOMBARD => {
                 let offset = self.host.offset_of(state);
                 fight::leave(self, state, offset, a).map(|_| ())
             }
@@ -429,8 +435,20 @@ impl aa_mind::World for Stack<'_, '_> {
         activated?;
         command::set_current(mind, None, a, self)
     }
-    /// Mind virtual +1A4 `0x52D710`: the actor state the view reads.
-    fn state_changed(&mut self, _: MindId, _: &mut Arena) -> aa_mind::Result<()> {
+    /// 0x52D710 -> 0x52F350 -> 0x4D64F0. The new state has already
+    /// entered, so its speed can be changed by its own property updates.
+    fn state_changed(&mut self, mind: MindId, a: &mut Arena) -> aa_mind::Result<()> {
+        let engaged = a.mind(mind)?.stack.front().copied().flatten()
+            .is_some_and(|top| matches!(self.host.offset_of(top), offsets::KILL | offsets::ENGAGE));
+        let id = self.host.id;
+        if self.host.world.books.actor(id).and_then(|b| b.element_engaged) != Some(engaged) {
+            // The live Move payload is borrowed from the movement store.
+            // Publish its request before +0x118 and keep the resulting value.
+            let am = &mut self.host.ms.actors[id as usize];
+            am.requested = f32::from_bits(self.p.plan.movement.requested_speed_bits);
+            update_element_engagement(self.host.ms, self.host.world, id, engaged);
+            self.p.plan.movement.requested_speed_bits = self.host.ms.actors[id as usize].requested.to_bits();
+        }
         Ok(())
     }
 }
@@ -1094,6 +1112,12 @@ impl Host<'_> {
     /// when the Mind waits (delay above 0, `0x4CFC80`), then `0x50AD80`.
     fn schedule_mind(&mut self, delay: u32) {
         let id = self.id;
+        // 0x52DC10 returns before scheduling while the Performer owns
+        // the actor and its stage is not Done. Completion wakes the Mind
+        // through 0x52D9B0, including after an intervening order change.
+        if self.world.combat.actor(id).is_some_and(|c| c.performer.running()) {
+            return;
+        }
         if f32::from_bits(delay) > 0.0 && self.am().mover.active && !self.world.is_scheduled(Sched::Mover(id)) {
             self.deactivate();
         }
@@ -1472,13 +1496,23 @@ impl aa_navigation::TryActionWorld for GoHost<'_, '_> {
     fn actor_or_leader_handle_valid(&mut self, _: &mut MoveState, _: &mut ActorState) -> aa_navigation::Result<bool> {
         Ok(actor_or_leader_in_group(self.host.world, self.host.id))
     }
-    /// `0x578E90`: neither the regiment's Mind +64 nor +7C.
     /// Mind +0xA4 `0x52D780`: its Reattach (+0x178) is current (+0x184 is 2).
     fn organization_ready(&mut self, _: &mut MoveState, _: &mut ActorState) -> aa_navigation::Result<bool> {
         Ok(self.host.am().reattaching)
     }
+    /// `0x5302F8` queries the organization actor (+10), unlike formation
+    /// follow at `0x52FFC5` which queries its individual leader (+40).
+    /// The leader can still be walking after Guard abandons its Move.
     fn leader_is_moving(&mut self, _: &mut MoveState, _: &mut ActorState) -> aa_navigation::Result<bool> {
-        Ok(leader_moving(self.host))
+        let Some(o) = self.host.org() else { return Ok(false) };
+        if !self.host.world.books.minds.is_hosted(ORG | o, HostedKind::Regiment) {
+            return Ok(false);
+        }
+        // 0x4CEDE0: Mind +74 == 2 with a moving leader, or !0x578E10.
+        // The arena is borrowed by the caller. order.active mirrors +74.
+        let org = &self.host.ms.orgs[o as usize];
+        Ok((org.order.active && leader_moving(self.host))
+            || org.goal.is_some_and(|goal| goal != self.host.world.orgs[o as usize].anchor))
     }
     fn stop_action(&mut self, _: &mut MoveState, _: &mut ActorState) -> aa_navigation::Result<()> {
         self.host.stop();
@@ -1512,8 +1546,8 @@ impl aa_navigation::TryActionWorld for GoHost<'_, '_> {
         if self.host.world.is_scheduled(Sched::Mover(id)) {
             self.host.world.unschedule(Sched::Mover(id));
         }
-        // `0x57784D` -> `0x4CE715` -> `0x563770`: flush any deferred stance when Mover starts.
-        crate::movement::flush_deferred_stance_in(self.host.ms, self.host.world, id);
+        // Character switches its clip on the first actual speed change,
+        // after that step has been calculated (MoverHost::notify).
         crate::character::mover_started(self.host.world, id);
         // 0x5773D5 -> 0x4DB0E0 -> 0x4CFC10: the Performer stops being the active component.
         crate::combat::performer::left_current(self.host.world, id);
@@ -1522,7 +1556,7 @@ impl aa_navigation::TryActionWorld for GoHost<'_, '_> {
     }
     fn next_world_random_u32(&mut self, _: &mut MoveState, _: &mut ActorState) -> aa_navigation::Result<u32> {
         let site = self.host.go_site;
-        Ok(self.host.world.random_u32_at(site))
+        Ok(self.host.world.random_u32_for_actor(site, self.host.id))
     }
     fn schedule(&mut self, delay: u32, _: &mut MoveState, _: &mut ActorState) -> aa_navigation::Result<()> {
         self.host.schedule_mind(delay);
@@ -1602,6 +1636,57 @@ fn leader_moving(host: &Host<'_>) -> bool {
     host.org().and_then(|o| host.ms.orgs[o as usize].leader).is_some_and(|l| host.ms.actors.get(l as usize).is_some_and(|a| a.mover.active))
 }
 
+#[test]
+fn reattach_speed_follows_regiment_motion_after_guard_path_failure() {
+    let data = GameData { defs: vec![Def { health: 100.0, speed_max: 2.5, ..Default::default() }], ..Default::default() };
+    let mut world = World::empty(std::sync::Arc::new(data), Default::default(), 1);
+    let leader = world.spawn_actor(0, None, glam::Vec3::X, 0.0);
+    let id = world.spawn_actor(0, None, glam::Vec3::ZERO, 0.0);
+    for member in [leader, id] {
+        world.actors[member as usize].org = Some(0);
+    }
+    world.orgs.push(crate::world::Organization {
+        id: 0, def: 0, kingdom: 0, members: vec![leader, id], hq: None, order: Order::Idle,
+        anchor: Vec2::ZERO, heading: 0.0, morale: 1.0, experience: 0.0, alive: true,
+    });
+    let mut ms = MovementState::default();
+    ms.ensure(&world);
+    let rules = ms.prepare(&world);
+    regiment::ensure(&mut ms, &mut world, 0);
+    ms.orgs[0].leader = Some(leader);
+    with_mind(&mut ms, &mut world, rules, id, |host, p, arena| {
+        host.am().reattaching = true;
+        let state = &mut p.plan.movement;
+        state.requested_speed_bits = 2.5f32.to_bits();
+        state.path.nodes.push(node_words(Vec2::new(6.0, 0.0), Vec2::X, 1));
+        state.path.kind1_count = 1;
+        let context = aa_navigation::ActionContext {
+            precision: PC,
+            group_speed_minimum_bits: rules.group_speed_minimum.to_bits(),
+            catchup_speed_factor_bits: rules.catchup.to_bits(),
+        };
+        let mv = host.world.books.minds.state(ORG, regiment::MOVE).unwrap();
+        // A leader finishing its previous leg alone gives no boost. An
+        // active regiment move or an interpolating banner still does.
+        for (moving, walking, goal, expected) in [
+            (false, true, Vec2::ZERO, 2.5),
+            (true, true, Vec2::ZERO, 4.375),
+            (true, false, Vec2::ZERO, 2.5),
+            (false, false, Vec2::X, 4.375),
+        ] {
+            arena.state_mut(mv).unwrap().status = u32::from(moving) * 2;
+            host.ms.orgs[0].order.active = moving;
+            host.ms.orgs[0].goal = Some(goal);
+            host.ms.actors[leader as usize].mover.active = walking;
+            let mut actor = host.action_actor();
+            actor.organization_special = false;
+            let mut go = GoHost { host, after: After::None };
+            assert!(aa_navigation::try_action_go(state, &mut actor, 2.5f32.to_bits(), context, &mut go).unwrap());
+            assert_eq!(host.am().mover.requested, expected);
+        }
+    });
+}
+
 /// The regiment path as the port's collection (Regiment Mind+9C).
 fn regiment_path(om: &OrgMove) -> OwnedPath {
     regiment::owned_path(&om.order)
@@ -1633,6 +1718,67 @@ fn follow_element(host: &Host<'_>, state: &MoveState) -> Option<follow::FollowEl
     })
 }
 
+#[test]
+fn movement_tracks_the_regiment_target_with_one_turret_registration() {
+    use crate::combat::{TargetRef, TurretState};
+    use crate::data::{TurretDef, Weapon};
+    use aa_mind::element_move::World as MoveWorld;
+
+    let turret = |can_preaim| TurretDef { can_preaim, yaw_rate: 1.0, yaw_half_range: 3.0, ..Default::default() };
+    let def = Def {
+        health: 100.0, speed_max: 2.0, turrets: vec![turret(true), turret(false)],
+        weapons: vec![Weapon { turret: 0, ..Default::default() }, Weapon { turret: 1, ..Default::default() }],
+        ..Default::default()
+    };
+    let data = GameData { defs: vec![def], ..Default::default() };
+    let mut world = World::empty(std::sync::Arc::new(data), Default::default(), 1);
+    let id = world.spawn_actor(0, None, glam::Vec3::ZERO, 0.0);
+    let target = world.spawn_actor(0, None, glam::Vec3::Y, 0.0);
+    world.actors[id as usize].org = Some(0);
+    world.orgs.push(crate::world::Organization {
+        id: 0, def: 0, kingdom: 0, members: vec![id], hq: None, order: Order::Attack { target },
+        anchor: Vec2::ZERO, heading: 0.0, morale: 1.0, experience: 0.0, alive: true,
+    });
+    world.combat.orgs[0].explicit = Some(TargetRef::Actor(target));
+    world.combat.actors[id as usize].turrets = vec![TurretState::default(); 2];
+    let mut ms = MovementState::default();
+    ms.ensure(&world);
+    let rules = ms.prepare(&world);
+    with_mind(&mut ms, &mut world, rules, id, |host, p, a| {
+        let performer = MoveWorld::actor(host, id).unwrap().component74.unwrap();
+        let org = MoveWorld::element(host, id).unwrap().organization_actor.unwrap();
+        let mind = MoveWorld::actor(host, org).unwrap().mind.unwrap();
+        let aim = host.mind_target(mind, 0x4c, p, a).unwrap().unwrap();
+        assert_eq!(aim, target);
+        let mut point = [0; 2];
+        assert!(host.target_point(aim, u32::MAX, &mut point, p, a).unwrap());
+        assert_eq!(point, bits(Vec2::Y));
+        host.component74_target(performer, 1, Some(aim), point, p, a).unwrap();
+        assert!(host.world.is_scheduled(Sched::Component(id, crate::combat::performer::SLOT)));
+        let turrets = &host.world.combat.actors[id as usize].turrets;
+        assert_eq!(turrets[0].aim, Some(Vec2::Y));
+        assert_eq!(turrets[1].aim, None);
+        let after_first = host.world.native_rng.state;
+        host.component74_target(performer, 1, Some(aim), point, p, a).unwrap();
+        assert_eq!(host.world.native_rng.state, after_first);
+        host.clear_component74(performer, p, a).unwrap();
+        assert_eq!(host.world.combat.actors[id as usize].turrets[0].aim, None);
+    });
+}
+
+/// The alternate Mind target (+50/+54) is its active Bombard order.
+fn moving_bombard(world: &World, mind: MindId) -> Option<crate::world::AbilityTarget> {
+    let task = if mind.0 & ORG != 0 {
+        world.combat.org(mind.0 & !ORG)?.task.as_ref()
+    } else {
+        world.combat.actor(mind.0)?.task.as_ref()
+    };
+    match task {
+        Some(crate::combat::tasks::Task::Bombard(target)) => Some(*target),
+        _ => None,
+    }
+}
+
 impl element_move::World for Host<'_> {
     fn actor(&self, actor: u32) -> aa_mind::Result<element_move::Actor> {
         if actor & ORG != 0 {
@@ -1640,7 +1786,7 @@ impl element_move::World for Host<'_> {
             let org = self.world.orgs.get(o as usize).ok_or_else(|| err("organization absent"))?;
             // Organization +0x148[4]: its zone 4, read only with more than four slots.
             let zone_slots = if self.world.fog.engine.as_ref().is_some_and(|e| e.has_zoc(o)) { vec![None, None, None, None, Some(actor)] } else { Vec::new() };
-            return Ok(element_move::Actor { flags: 0, position: bits(org.anchor), mover: None, mind: None, component74: None, organization: Some(actor), element: None, component88: None, component_d0: false, kingdom_slots: zone_slots });
+            return Ok(element_move::Actor { flags: 0, position: bits(org.anchor), mover: None, mind: Some(MindId(actor)), component74: None, organization: Some(actor), element: None, component88: None, component_d0: false, kingdom_slots: zone_slots });
         }
         // An object of the map or a towed trailer: Thing +8 and its place, no Mind or active Mover.
         if space::is_scenery(actor) || space::is_trailer(actor) {
@@ -1656,7 +1802,8 @@ impl element_move::World for Host<'_> {
             position: bits(a.pos.truncate()),
             mover: Some(actor),
             mind: Some(MindId(actor)),
-            component74: None,
+            // Move uses +74 only to track and release pending turret aims.
+            component74: (!self.world.data.def(a.def).turrets.is_empty()).then_some(actor),
             organization: None,
             element: a.org.map(|_| actor),
             component88: None,
@@ -1757,7 +1904,7 @@ impl element_move::World for Host<'_> {
         let own = f32::from_bits(def_of(self.world, self.id).soft_shape[1]);
         let mut gap = (f64::from(root) - f64::from(own) - f64::from(target_radius)) as f32;
         if self.is_current(a, offsets::KILL)? {
-            gap = (f64::from(gap) - f64::from(longest_range(def_of(self.world, self.id)))) as f32;
+            gap = (f64::from(gap) - f64::from(longest_range(self.world, self.id))) as f32;
         }
         let previous = vec2(p.plan.previous_destination_bits);
         let (my, mx) = (f64::from(previous.y) - f64::from(point.y), f64::from(previous.x) - f64::from(point.x));
@@ -1781,8 +1928,8 @@ impl element_move::World for Host<'_> {
         let r = def.map_or(0, |d| self.world.data.def(d).soft_shape[1]);
         Binary::from_f32_bits(r).map_err(err)
     }
-    fn property(&mut self, _: u32, _: &mut Payload, _: &mut Arena) -> aa_mind::Result<u32> {
-        Ok(0)
+    fn property(&mut self, actor: u32, _: &mut Payload, _: &mut Arena) -> aa_mind::Result<u32> {
+        Ok(self.world.actors.get(actor as usize).and_then(|a| a.kingdom).unwrap_or(u32::MAX))
     }
     fn accepts_target_property(&mut self, _: u32, _: u32, _: &mut Payload, _: &mut Arena) -> aa_mind::Result<bool> {
         Ok(false)
@@ -1798,22 +1945,42 @@ impl element_move::World for Host<'_> {
         let (from, to) = (place(source)?, place(target)?);
         aa_spatial::range::shapes_in_range(&to, &from, range, false, PC).map_err(err)
     }
-    fn mind_target(&mut self, _: MindId, _: u32, _: &mut Payload, _: &mut Arena) -> aa_mind::Result<Option<u32>> {
-        Ok(None)
+    // Move Think `0x537F0B` asks the regiment's +4C (`0x522700`) for its
+    // explicit order, before the next ActionGo. A lone element uses its own.
+    fn mind_target(&mut self, mind: MindId, slot: u32, _: &mut Payload, _: &mut Arena) -> aa_mind::Result<Option<u32>> {
+        let target = match slot {
+            0x4c if mind.0 & ORG != 0 => self.world.combat.org(mind.0 & !ORG)
+                .and_then(|s| s.explicit)
+                .and_then(|t| crate::combat::representative(self.world, t)),
+            0x4c => self.world.actors.get(mind.0 as usize).and_then(|a| a.combat.target),
+            0x50 => match moving_bombard(self.world, mind) {
+                Some(crate::world::AbilityTarget::Actor(id)) => Some(id),
+                _ => None,
+            },
+            _ => None,
+        };
+        Ok(target.filter(|&id| alive(self.world, id)))
     }
-    fn mind_has_location(&mut self, _: MindId, _: &mut Payload, _: &mut Arena) -> aa_mind::Result<bool> {
-        Ok(false)
+    fn mind_has_location(&mut self, mind: MindId, _: &mut Payload, _: &mut Arena) -> aa_mind::Result<bool> {
+        Ok(moving_bombard(self.world, mind).is_some())
     }
-    fn mind_location(&mut self, _: MindId, _: &mut Payload, _: &mut Arena) -> aa_mind::Result<[u32; 2]> {
-        Ok([0, 0])
+    fn mind_location(&mut self, mind: MindId, _: &mut Payload, _: &mut Arena) -> aa_mind::Result<[u32; 2]> {
+        Ok(match moving_bombard(self.world, mind) {
+            Some(crate::world::AbilityTarget::Point(point)) => bits(point),
+            _ => [0, 0],
+        })
     }
-    fn target_point(&mut self, _: u32, _: u32, _: &mut [u32; 2], _: &mut Payload, _: &mut Arena) -> aa_mind::Result<bool> {
-        Ok(false)
+    fn target_point(&mut self, target: u32, property: u32, point: &mut [u32; 2], _: &mut Payload, _: &mut Arena) -> aa_mind::Result<bool> {
+        let Some(seen) = fight::seen_point(self.world, target, (property != u32::MAX).then_some(property)) else { return Ok(false) };
+        *point = bits(seen);
+        Ok(true)
     }
-    fn component74_target(&mut self, _: u32, _: u32, _: Option<u32>, _: [u32; 2], _: &mut Payload, _: &mut Arena) -> aa_mind::Result<()> {
+    fn component74_target(&mut self, id: u32, event_kind: u32, target: Option<u32>, point: [u32; 2], _: &mut Payload, _: &mut Arena) -> aa_mind::Result<()> {
+        fight::approach(self.world, id, event_kind, target, vec2(point));
         Ok(())
     }
-    fn clear_component74(&mut self, _: u32, _: &mut Payload, _: &mut Arena) -> aa_mind::Result<()> {
+    fn clear_component74(&mut self, id: u32, _: &mut Payload, _: &mut Arena) -> aa_mind::Result<()> {
+        fight::performer_halt(self.world, id);
         Ok(())
     }
     fn region_at(&self, point: [u32; 2]) -> aa_mind::Result<u32> {
@@ -1912,7 +2079,10 @@ impl Host<'_> {
             path.kind1_count = path.kind1_count.wrapping_add(1);
         }
         path.dirty = true;
-        self.action_go(state, 0, p, a)?;
+        let previous = std::mem::replace(&mut self.go_site, GO_SITE_TURN);
+        let result = self.action_go(state, 0, p, a);
+        self.go_site = previous;
+        result?;
         Ok(())
     }
 }
@@ -2082,6 +2252,13 @@ impl cont::World for Host<'_> {
         })
     }
     fn resolve(&self, id: u32) -> aa_mind::Result<Option<u32>> {
+        // 0x536F56..7C checks the saved reference, not the current
+        // blocking flag. Target admission separately requires a live actor.
+        if let Some(key) = self.ms.space.as_ref().and_then(|s| s.index.resolve_reference(id))
+            && self.world.actor(space::key_actor(key)).is_some()
+        {
+            return Ok(Some(space::key_actor(key)));
+        }
         element_move::World::resolve(self, id)
     }
     fn world_step_bits(&self) -> aa_mind::Result<u32> {
@@ -2786,6 +2963,14 @@ impl ThinkWorld for Stack<'_, '_> {
         }
     }
     fn resolve(&mut self, gtid: u32) -> aa_mind::Result<Option<u32>> {
+        // 536E10 checks the registry before it calls the embedded Kill.
+        // A dying actor is still registered until corpse removal. Kill
+        // rejects it separately and schedules target selection on +140.
+        if let Some(id) = gtid.checked_sub(1)
+            && self.host.world.actor(id).is_some()
+        {
+            return Ok(Some(id));
+        }
         element_move::World::resolve(&*self.host, gtid)
     }
     fn object_gtid(&mut self, object: u32) -> aa_mind::Result<u32> {
@@ -2796,6 +2981,9 @@ impl ThinkWorld for Stack<'_, '_> {
     }
     fn mind_virtual_140(&mut self, _: MindId, _: u32, a: &mut Arena) -> aa_mind::Result<()> {
         let Stack { host, p } = self;
+        if host.is_current(a, offsets::BOMBARD)? {
+            return host.target_lost_52d9c0(p, a).map(|_| ());
+        }
         host.completed(p, a).map(|_| ())
     }
     fn current_performer(&mut self, _: MindId) -> aa_mind::Result<Option<u32>> {

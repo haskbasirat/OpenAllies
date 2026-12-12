@@ -268,6 +268,8 @@ pub enum Event {
     /// one was finished (OnConstructionFinished 0x565B00).
     ConstructionStarted { actor: ActorId, kingdom: KingdomId },
     ConstructionFinished { actor: ActorId, kingdom: KingdomId },
+    /// Alert 0x26. An accepted bombardment lost sight of its target.
+    BombardTargetLost { kingdom: KingdomId, unit: Unit, at: Vec2 },
 }
 
 pub struct World {
@@ -338,6 +340,12 @@ pub struct World {
     pub sai_orders: Vec<Command>,
 }
 
+enum ActorSpawn {
+    Normal,
+    DeferOverlaps,
+    Construction,
+}
+
 impl World {
     pub fn empty(data: Arc<GameData>, map: Arc<GameMap>, seed: u64) -> Self {
         let ids = crate::ids::NativeIds::load(&map, &data);
@@ -402,6 +410,14 @@ impl World {
         self.trace.log(crate::trace::SKind::RngGetter(site), self.native_rng.state);
         self.native_rng.next_u32()
     }
+    /// As above, with a game ID for comparing observed per-actor decisions.
+    pub(crate) fn random_u32_for_actor(&mut self, site: &'static str, actor: ActorId) -> u32 {
+        let word = self.random_u32_at(site);
+        if self.trace.recording() {
+            self.trace.attribute_getter(self.ids.actor(actor).map(|id| id.raw()));
+        }
+        word
+    }
     /// 0x40C8A0 after the getter: one draw `% n`, no rejection (0 for n = 0).
     #[track_caller]
     pub fn random_below(&mut self, n: u32) -> u32 {
@@ -409,18 +425,30 @@ impl World {
         if n == 0 { 0 } else { v % n }
     }
     pub fn spawn_actor(&mut self, def: DefId, kingdom: Option<KingdomId>, pos: Vec3, facing: f32) -> ActorId {
-        self.spawn_actor_inner(def, kingdom, pos, facing, true)
+        self.spawn_actor_inner(def, kingdom, pos, facing, ActorSpawn::Normal)
+    }
+    /// BuildActor mode 1. Component assembly and PostCreate must see state
+    /// 21 and the initial one point of body health from the start.
+    pub(crate) fn spawn_construction(&mut self, def: DefId, kingdom: Option<KingdomId>, pos: Vec3, facing: f32) -> ActorId {
+        self.spawn_actor_inner(def, kingdom, pos, facing, ActorSpawn::Construction)
     }
     /// Create an actor without running `0x4D7230 -> 0x4D67F0` (`actor_created_overlaps`)
     /// immediately: used for `0x4FACA0` door-deploying spawns (`create_params + 0x52 = 1`,
     /// which start non-blocking before `InitCreate`) and callers that must attach `org` or
     /// remove a replaced actor before collecting initial overlaps.
     pub(crate) fn spawn_actor_no_overlaps(&mut self, def: DefId, kingdom: Option<KingdomId>, pos: Vec3, facing: f32) -> ActorId {
-        self.spawn_actor_inner(def, kingdom, pos, facing, false)
+        self.spawn_actor_inner(def, kingdom, pos, facing, ActorSpawn::DeferOverlaps)
     }
-    fn spawn_actor_inner(&mut self, def: DefId, kingdom: Option<KingdomId>, pos: Vec3, facing: f32, collect_overlaps: bool) -> ActorId {
+    fn spawn_actor_inner(&mut self, def: DefId, kingdom: Option<KingdomId>, pos: Vec3, facing: f32, mode: ActorSpawn) -> ActorId {
         let id = self.actors.len() as ActorId;
-        let health = self.data.def(def).health;
+        let health = if matches!(mode, ActorSpawn::Construction) {
+            let books = self.books.actor_mut(id);
+            books.created_at = self.time;
+            books.constructing = true;
+            1.0
+        } else {
+            self.data.def(def).health
+        };
         let weapons = self.data.def(def).weapons.len();
         self.actors.push(Actor {
             id,
@@ -445,7 +473,7 @@ impl World {
         if self.ids.created_actor(id) {
             crate::creation::created(self, def, crate::creation::Made::Actor(id));
             crate::ground::post_create(self, id);
-            if collect_overlaps {
+            if !matches!(mode, ActorSpawn::DeferOverlaps) {
                 crate::movement::actor_created_overlaps(self, id);
             }
         }

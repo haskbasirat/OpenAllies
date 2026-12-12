@@ -25,6 +25,22 @@ use glam::Vec2;
 
 type R<T> = aa_production::Result<T>;
 
+/// Tail of 0x566880 (aa_production::construction::construction_tick).
+/// Active work is sampled on the building's one-second bucket, from the
+/// world's begin time and Body +0x20. The timeout comparison is strict.
+pub(crate) fn update_active(world: &mut World, a: ActorId) {
+    let Some(b) = world.books.actor(a) else { return };
+    let active = b.constructing && {
+        let now = f32::from_bits(world.clock.begin.0);
+        let last = b.last_heal_time.unwrap_or(f32::from_bits(0xc479_c000));
+        let timeout = world.data.rule_ci("ActiveConstructionTimeout").unwrap_or(2.5);
+        f64::from(now) - f64::from(last) < f64::from(timeout)
+    };
+    if b.active_construction != active {
+        world.books.actor_mut(a).active_construction = active;
+    }
+}
+
 fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|x| x.to_bits()).collect()
 }
@@ -158,10 +174,7 @@ impl BuildActorWorld for Host<'_> {
             return Ok(None);
         }
         let kingdom = params.owner;
-        let a = crate::production::spawn_single(self.world, def, kingdom, at, facing);
-        // State 21 at creation; the Body InitCreate 0x562310 -> 0x561E50(1.0).
-        self.world.books.actor_mut(a).constructing = true;
-        self.world.actors[a as usize].health = 1.0;
+        let a = self.world.spawn_construction(def, kingdom, self.world.ground(at), facing);
         if let Some(k) = kingdom {
             self.world.events.push(Event::ConstructionStarted { actor: a, kingdom: k });
         }

@@ -30,9 +30,9 @@
 //! The kingdom ticks are queue-0 deliveries (`crate::scheduler`), among the
 //! production queues, newest registration first.
 //!
-//! Not native here: aa-play refreshes the contributions once per tick, before
-//! the queue-0 deliveries, and after a production delivery that completed an
-//! item, for every thing whose inputs changed since the last refresh, in
+//! Death immediately withdraws the actor's own contributions. For other
+//! changes aa-play refreshes before the queue-0 deliveries and after a
+//! production delivery that completed an item, for every dirty thing in
 //! ascending native id order; the original refreshes at each state change as
 //! it happens. The modifier context of an actor is its
 //! definition's and map properties plus the kingdom technologies and
@@ -566,6 +566,18 @@ fn refresh_thing(world: &mut World, t: Thing) {
     store(world, t, c);
 }
 
+/// BeginDeath 0x4D7960 sets flag 0 and state 23. The state change calls
+/// 0x4D4A90 -> 0x570020 immediately. A kingdom that already ticked keeps
+/// that credit, but this actor stops contributing to the displayed rates.
+pub(crate) fn actor_died(world: &mut World, actor: ActorId) {
+    let Some(k) = world.books.actor(actor).and_then(|b| {
+        let c = &b.economy;
+        c.kingdom.filter(|_| c.provides || c.pays)
+    }) else { return };
+    refresh_thing(world, Thing::Actor(actor));
+    publish(world, k);
+}
+
 /// The contributions of every economy thing whose inputs changed since its
 /// last refresh, in ascending native id order; a member's refresh is
 /// followed by its organization's (4CF0F0), as natively.
@@ -822,4 +834,44 @@ pub fn rates(world: &World, k: KingdomId, resource: &str) -> Option<(f32, f32)> 
     let i = index(world, resource)?;
     let kb = world.books.kingdom(k)?;
     Some((kb.provided.get(i).copied()?, kb.consumed.get(i).copied()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::{Def, GameData, ResourceDef};
+    use crate::world::{Controller, Kingdom};
+
+    #[test]
+    fn death_after_kingdom_tick_ends_income_immediately_and_keeps_the_last_credit() {
+        let mut data = GameData::default();
+        data.resources.push(ResourceDef {
+            id: "money".into(), kind: ResourceKind::Stockpiled, purchase_cost: vec![0.0], limited_by: None, limited_provider: false,
+        });
+        for rate in [60.0, 1000.0] {
+            data.defs.push(Def {
+                health: 6.0, destructible: true, components: 1 << ECONOMY_COMPONENT, production_all: vec![rate], ..Default::default()
+            });
+        }
+        let mut world = World::empty(data.into(), Default::default(), 1);
+        world.kingdoms.push(Kingdom {
+            id: 0, name: String::new(), nation: String::new(), team: 0, color: [0; 3], controller: Controller::Human,
+            stockpile: [0.0; 3], income: [0.0; 3], unit_limit: 0.0, units_used: 0.0, defeated: false, independent: false,
+        });
+        world.spawn_actor_no_overlaps(0, Some(0), glam::Vec3::ZERO, 0.0);
+        let temporary = world.spawn_actor_no_overlaps(1, Some(0), glam::Vec3::X, 0.0);
+        refresh(&mut world);
+        kingdom_tick(&mut world, 0, 0.0625_f32.to_bits());
+        let stock = world.books.kingdom(0).unwrap().stockpiled[0];
+        // 0x4E9C40 rounds the minute fraction to binary32 before multiplying.
+        assert_eq!(stock, 1060.0 * (0.0625_f32 / 60.0));
+        crate::combat::script_kill(&mut world, temporary);
+        crate::combat::tick(&mut world);
+        assert_eq!(rates(&world, 0, "money"), Some((60.0, 0.0)));
+        assert_eq!(world.kingdoms[0].income[0], 60.0);
+        assert_eq!(world.books.kingdom(0).unwrap().stockpiled[0], stock);
+        refresh(&mut world);
+        kingdom_tick(&mut world, 0, 0.0625_f32.to_bits());
+        assert_eq!(world.books.kingdom(0).unwrap().stockpiled[0], stock + 0.0625);
+    }
 }

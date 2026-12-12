@@ -44,6 +44,7 @@ pub use continuation::{
 pub use goal::Goal;
 pub use search::SearchState;
 pub use window::{Window, WindowCell, WindowConfig};
+pub use window::intersect as rectangle_intersection_53a820;
 ///Exact53A3A0 finite segment parameter, also reached by terrain ray clipping.
 pub use window::segment as segment_parameter_53a3a0;
 

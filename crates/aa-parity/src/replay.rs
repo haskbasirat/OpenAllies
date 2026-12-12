@@ -687,6 +687,7 @@ pub fn thing_definition(world: &World, thing: aa_play::ids::Thing) -> String {
             .get(a as usize)
             .and_then(|x| world.data.def(x.def).trailer)
             .map_or(String::new(), id_of),
+        Thing::Transient(def) => id_of(def),
         _ => String::new(),
     }
 }

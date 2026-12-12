@@ -416,13 +416,42 @@ fn at_vs_tank_and_scratches() {
     eprintln!("AT+rifle+pistol vs tank: dead at {:.2}s; AT hits {}, rifle hits {}, pistol hits {}", died.unwrap(), per_shooter[&at].len(), per_shooter[&rifle].len(), per_shooter[&pistol].len());
 }
 
-/// A medium tank regiment (4) against a 6-man rifle regiment at 18 m: the
-/// rifles (10 m) cannot answer, the guns (18 m) can; the infantry routs.
-#[test]
-fn tank_regiment_vs_infantry_regiment() {
-    let mut w = world_with(data());
+/// Both weapons have no animation clips in this fixture. Their authored
+/// RechargeTime therefore equals their whole cycle (3 s for rus_infantry,
+/// 6 s for rus_tank_medium). Performer reads this field when a shot fires.
+fn tank_regiment_battle() -> (World, OrgId, OrgId) {
+    let mut d = data();
+    for i in [0, 1] {
+        let weapon = &mut d.defs[i].weapons[0];
+        weapon.recharge_time = weapon.recharge;
+    }
+    let mut w = world_with(d);
     let inf = spawn_org(&mut w, 4, 0, o(0.0, 0.0), 0.0);
     let tanks = spawn_org(&mut w, 5, 1, o(18.0, 0.0), 0.0);
+    (w, inf, tanks)
+}
+
+#[test]
+fn uncommanded_tanks_rout_infantry_and_break_off_when_it_escapes() {
+    let (mut w, inf, tanks) = tank_regiment_battle();
+    let routed = run_until(&mut w, 300.0, |_, ev| {
+        ev.iter().any(|e| matches!(e, Event::Routed { org } if *org == inf))
+    });
+    assert!(routed.is_some());
+    run_until(&mut w, 60.0, |_, _| false);
+    assert!(w.orgs[inf as usize].alive);
+    assert!(w.orgs[inf as usize].members.len() < 6);
+    assert_eq!(w.orgs[tanks as usize].order, Order::Idle);
+    assert_eq!(w.orgs[inf as usize].order, Order::Idle);
+}
+
+/// Four medium tanks against six riflemen at 18 m. The explicit attack
+/// keeps the tanks pursuing their target after the infantry routs.
+#[test]
+fn tank_regiment_vs_infantry_regiment() {
+    let (mut w, inf, tanks) = tank_regiment_battle();
+    let target = w.orgs[inf as usize].members[0];
+    w.apply(Command::Attack { kingdom: 1, units: vec![Unit::Org(tanks)], target });
     let mut routed = None;
     let mut destroyed = None;
     let mut deaths = Vec::new();
@@ -591,6 +620,54 @@ fn grenade_area_damage() {
     assert!((d2 - 15.0).abs() < 1e-4, "{d2}");
 }
 
+/// The tile list inserts the newest actor first. Visiting in spawn order
+/// reverses OnDamaged notifications and changes the victims' movement queue.
+#[test]
+fn area_hits_follow_the_tile_list_order() {
+    let mut w = world_with(data());
+    w.spawn_actor(9, Some(0), spot(0.0, 0.0), 0.0);
+    let first = w.spawn_actor(3, Some(1), spot(8.0, 0.0), 0.0);
+    let second = w.spawn_actor(3, Some(1), spot(8.0, 0.0), 0.0);
+    let mut hits = Vec::new();
+    run_until(&mut w, 1.0, |_, events| {
+        for event in events {
+            if let Event::Hit { target, .. } = *event {
+                hits.push(target);
+            }
+        }
+        !hits.is_empty()
+    });
+    assert_eq!(hits, [second, first]);
+}
+
+/// Each member in range contributes its own scaled loss to the regiment.
+/// A morale effect has its own target filter, separate from the main hit.
+#[test]
+fn area_morale_scales_for_each_eligible_member() {
+    let run = |filter| {
+        let mut d = data();
+        d.defs[8].slots = vec![(3, [0.0, 0.0]), (3, [0.0, 2.0])];
+        d.defs[3].speed_max = 0.0;
+        d.defs[9].weapons[1].effects.push(aa_play::data::WeaponEffect {
+            kind: aa_play::special_ops::MORALE_LOSS,
+            amount: 1.0,
+            targets_required: filter,
+            ..Default::default()
+        });
+        let mut w = world_with(d);
+        let shooter = w.spawn_actor(9, Some(0), spot(0.0, 0.0), 0.0);
+        let org = spawn_org(&mut w, 8, 1, o(8.0, 0.0), 0.0);
+        run_until(&mut w, 1.0, |_, events| {
+            events.iter().any(|e| matches!(e, Event::Fired { shooter: a, weapon: 1, .. } if *a == shooter))
+        }).expect("area ability fired");
+        assert!(w.orgs[org as usize].members.iter().all(|&a| w.actors[a as usize].health < 200.0));
+        w.orgs[org as usize].morale
+    };
+    let rejected = run(1 << 31);
+    let applied = run(0);
+    assert_eq!(rejected - applied, 1.75);
+}
+
 /// Explicit attack orders override acquisition and follow the target's organization.
 #[test]
 fn explicit_attack_targets_the_order() {
@@ -666,6 +743,53 @@ fn a_new_attack_empties_the_engage_list() {
     let _ = near;
 }
 
+/// A Construction hit updates state 20 immediately, even if the
+/// Properties healing tick runs later in the same fragment.
+#[test]
+fn construction_is_under_siege_on_the_first_hit() {
+    use aa_play::scheduler::{CONSTRUCTION_SLOT, EVERY_SECOND, Owner};
+    let mut d = data();
+    d.rules.insert("UnderSiegeRecentlyDamagedSeconds".into(), 7.0);
+    d.defs[3].class = Some(DefClass::Building);
+    d.defs[3].speed_max = 0.0;
+    d.defs[3].weapons.clear();
+    let mut w = world_with(d);
+    let building = w.spawn_actor(3, Some(1), spot(8.0, 0.0), 0.0);
+    w.schedule_periodic(EVERY_SECOND, Owner::Component(building, CONSTRUCTION_SLOT), 0);
+    w.spawn_actor(0, Some(0), spot(0.0, 0.0), 0.0);
+    run_until(&mut w, 1.0, |w, _| w.actors[building as usize].health < 200.0).expect("building hit");
+    assert_eq!(w.actors[building as usize].health, 191.0);
+    assert!(aa_play::supply::under_siege(&w, building));
+}
+
+/// Element state 20 changes at the member's periodic refresh. A second
+/// hit before its bucket runs still leaves the existing stance active.
+#[test]
+fn repeated_hits_wait_for_the_members_siege_refresh() {
+    let mut d = data();
+    d.rules.insert("UnderSiegeRecentlyDamagedSeconds".into(), 7.0);
+    d.defs[4].slots = vec![(0, [0.0, 0.0])];
+    let mut w = world_with(d);
+    let victim = spawn_org(&mut w, 4, 1, o(0.0, 0.0), 0.0);
+    let a = w.orgs[victim as usize].members[0];
+    w.spawn_actor(0, Some(0), spot(8.0, 0.0), 0.0);
+    w.spawn_actor(0, Some(0), spot(0.0, 8.0), 0.0);
+    // Drive fire independently of the periodic queue.
+    for _ in 0..32 {
+        w.clock.advance_fragment();
+        w.time = f32::from_bits(w.clock.end.0);
+        w.tick = u64::from(w.clock.tick);
+        combat::tick(&mut w);
+        if w.actors[a as usize].health <= 182.0 {
+            break;
+        }
+    }
+    assert_eq!(w.actors[a as usize].health, 182.0);
+    assert!(!aa_play::supply::under_siege(&w, a));
+    aa_play::fog::element_delivery(&mut w, a);
+    assert!(aa_play::supply::under_siege(&w, a));
+}
+
 /// The attack clip has one duration but each aspect supplies its own key
 /// ratio. An absent variant falls back to the base clip without another draw.
 #[test]
@@ -703,6 +827,92 @@ fn active_stance_controls_the_ability_use_frame() {
     assert_eq!(normal.1, 8);
     assert_eq!(kneel.1, 10);
     assert_eq!(run("missing"), normal);
+}
+
+/// A higher-utility ability with the same target mask is excluded when
+/// an attack starts. It participates when the unit waits for recharge.
+#[test]
+fn engage_reconsiders_the_target_while_waiting_for_recharge() {
+    let mut d = data();
+    d.defs[4].slots = vec![(9, [0.0, 0.0])];
+    d.defs[8].slots = vec![(3, [0.0, 0.0])];
+    d.defs[4].morale_breakpoint = 1.0;
+    d.defs[8].morale_breakpoint = 1.0;
+    d.defs[3].weapons[0].range = 10.0;
+    d.defs[3].weapons[0].recharge_time = 3.0;
+    for ability in &mut d.defs[9].weapons {
+        ability.recharge_time = ability.recharge;
+        ability.attack_clips = vec![[1.0, 0.2]];
+    }
+    let mut w = world_with(d);
+    let a = spawn_org(&mut w, 4, 0, o(0.0, 0.0), 0.0);
+    spawn_org(&mut w, 8, 1, o(8.0, 0.0), 0.0);
+    let actor = w.orgs[a as usize].members[0];
+    let fired = |events: &[Event], index| events.iter().any(|e| matches!(e, Event::Fired { shooter, weapon, .. } if *shooter == actor && *weapon == index));
+    run_until(&mut w, 3.0, |_, events| fired(events, 1)).expect("first ability used");
+    run_until(&mut w, 3.0, |_, events| fired(events, 0)).expect("second ability used");
+    // Element Engage +18, queried on the next 536E10.
+    let reconsider = |w: &World| w.books.minds.byte(actor, 0x144) != 0;
+    assert!(!reconsider(&w));
+    run_until(&mut w, 2.0, |w, _| reconsider(w)).expect("waiting for recharge must reconsider");
+}
+
+/// A repeated MoveOnto can refer to the Kill below the current Engage.
+/// Refreshing that command must keep an intervening enemy under attack.
+#[test]
+fn repeated_destination_preserves_the_intervening_engagement() {
+    let mut w = world_with(data());
+    let a = spawn_org(&mut w, 4, 0, o(0.0, 0.0), 0.0);
+    let b = spawn_org(&mut w, 4, 1, o(12.0, 0.0), 0.0);
+    let target = w.spawn_actor(3, Some(1), spot(65.0, 0.0), 0.0);
+    let move_onto = |w: &mut World| {
+        w.apply(Command::Order { kingdom: 0, units: vec![Unit::Org(a)], order: aa_play::orders::ActorOrder::MoveOnto });
+        w.apply(Command::Attack { kingdom: 0, units: vec![Unit::Org(a)], target });
+    };
+    move_onto(&mut w);
+    let fighting = |w: &World| combat::org_state(w, a).is_some_and(|s| {
+        s.explicit == Some(combat::TargetRef::Actor(target)) && s.current_target() == Some(combat::TargetRef::Org(b))
+    });
+    run_until(&mut w, 5.0, |w, _| fighting(w)).expect("intervening regiment enters combat");
+    move_onto(&mut w);
+    assert!(fighting(&w));
+    assert!(w.orders.move_onto.is_empty());
+}
+
+/// A group reissues its saved goal when the leader receives a separate
+/// order. Its outlying regiment should keep fighting the intervening enemy.
+#[test]
+fn replacing_a_group_leader_preserves_move_onto_during_an_engagement() {
+    use aa_play::orders::{ActorOrder, group};
+    let mut d = data();
+    let components = |names: &[&str]| aa_rules::native::COMPONENTS.iter()
+        .filter(|(name, _)| names.contains(name)).fold(0, |bits, (_, bit)| bits | (1u32 << bit));
+    d.defs[0].components = components(&["BodyComponent", "ElementComponent", "MoverComponent", "PerformerComponent"]);
+    d.defs[4].components = components(&["OrganizationComponent"]);
+    d.rules.insert("GroupZoneRangeMin".into(), 18.0);
+    let mut w = world_with(d);
+    let leader = spawn_org(&mut w, 4, 0, o(-90.0, 0.0), 0.0);
+    let next = spawn_org(&mut w, 4, 0, o(-80.0, 0.0), 0.0);
+    let member = spawn_org(&mut w, 4, 0, o(0.0, 0.0), 0.0);
+    let enemy = spawn_org(&mut w, 4, 1, o(12.0, 0.0), 0.0);
+    let target = w.spawn_actor(3, Some(1), spot(65.0, 0.0), 0.0);
+    let units = vec![Unit::Org(leader), Unit::Org(next), Unit::Org(member)];
+    w.step(vec![
+        Command::Order { kingdom: 0, units: units.clone(), order: ActorOrder::GroupBehavior { enable: true, boolean: Some(true) } },
+        Command::Order { kingdom: 0, units: units.clone(), order: ActorOrder::MoveOnto },
+        Command::Attack { kingdom: 0, units, target },
+    ]);
+    aa_play::fog::observe_now(&mut w);
+    let fighting = |w: &World| w.combat.org(member).is_some_and(|c| {
+        c.kill_is_move && c.current_target() == Some(combat::TargetRef::Org(enemy))
+    });
+    assert!(fighting(&w), "the distant regiment has engaged");
+    let key = *w.orders.groups.live.keys().next().unwrap();
+    w.apply(Command::Stop { kingdom: 0, units: vec![Unit::Org(leader)] });
+    assert!(!group::in_group(&w, Unit::Org(leader)));
+    group::update(&mut w, key);
+    assert!(fighting(&w), "leadership changed without a new attack order");
+    assert!(w.orders.move_onto.is_empty());
 }
 
 /// Repeating a move onto the target already engaged must preserve each
@@ -899,6 +1109,20 @@ fn shortfall_death_takes_the_death_path() {
     assert_eq!(w.actors[hq as usize].health, 0.0);
 }
 
+#[test]
+fn simultaneous_deaths_use_the_most_recently_queued_body_first() {
+    let mut w = world_with(data());
+    let first = w.spawn_actor(0, Some(0), spot(0.0, 0.0), 0.0);
+    let second = w.spawn_actor(0, Some(0), spot(15.0, 0.0), 0.0);
+    w.actors[first as usize].health = 0.0;
+    w.actors[second as usize].health = 0.0;
+    let deaths: Vec<_> = step(&mut w).into_iter().filter_map(|event| match event {
+        Event::Died { actor } => Some(actor),
+        _ => None,
+    }).collect();
+    assert_eq!(deaths, [second, first]);
+}
+
 /// Die clip choice (DieAnimation): threshold, damage filter group, 666 for a
 /// death without a damage type, weighted pick.
 #[test]
@@ -907,10 +1131,16 @@ fn death_clip_choice() {
     let clips = vec![clip("die1", 1.0, 1.0, -1.0, 0.0), clip("die_big", 4.0, 1.0, -1.0, 50.0), clip("die_fire", 3.0, 1.0, 1.0, 0.0), clip("bleed", 2.0, 1.0, 666.0, 0.0)];
     // Gunfire (group 0) for 9: only the generic clip.
     assert_eq!(combat::choose_death_clip(&clips, 9.0, Some(0), 0.99), Some(0));
-    // Explosive group 2 for 55: generic or big, by weight.
-    assert_eq!(combat::choose_death_clip(&clips, 55.0, Some(2), 0.1), Some(0));
+    // The highest matching threshold excludes all lower thresholds.
+    assert_eq!(combat::choose_death_clip(&clips, 49.0, Some(2), 0.1), Some(0));
+    assert_eq!(combat::choose_death_clip(&clips, 50.0, Some(2), 0.1), Some(1));
+    assert_eq!(combat::choose_death_clip(&clips, 55.0, Some(2), 0.1), Some(1));
     assert_eq!(combat::choose_death_clip(&clips, 55.0, Some(2), 0.9), Some(1));
+    assert_eq!(combat::choose_death_clip(&clips, -1.0, None, 0.0), None);
+    assert_eq!(combat::choose_death_clip(&clips[1..2], 1.0, Some(1), 0.0), Some(0));
+    assert_eq!(combat::choose_death_clip(&clips[2..3], 1.0, Some(2), 0.0), None);
     // Flame: generic or fire.
+    assert_eq!(combat::choose_death_clip(&clips, 5.0, Some(1), 0.5), Some(0));
     assert_eq!(combat::choose_death_clip(&clips, 5.0, Some(1), 0.9), Some(2));
     // No damage type (shortfall): generic or bleeding.
     assert_eq!(combat::choose_death_clip(&clips, 0.0, None, 0.9), Some(3));
@@ -927,6 +1157,42 @@ fn death_clip_choice() {
     assert_eq!(w.actors[a as usize].activity, Activity::Dying);
     run_until(&mut w, 0.6, |_, _| false);
     assert_eq!(w.actors[a as usize].activity, Activity::Dead);
+}
+
+/// Two simultaneous queued effects test queue cancellation. Unlinking the
+/// currently delivered entry also skips its successor for this pass.
+#[test]
+fn scheduled_impacts_advance_the_periodic_cursor_and_release_their_ids() {
+    use aa_play::scheduler::Owner;
+    let mut d = data();
+    let effect = d.defs.len() as u32;
+    d.defs.push(Def { id: "effect".into(), ..Default::default() });
+    let mut w = world_with(d);
+    let shooter = w.spawn_actor(0, Some(0), spot(0.0, 0.0), 0.0);
+    let mut launch = || {
+        let id = aa_play::creation::projectile(&mut w, effect).unwrap();
+        w.combat.projectiles.push(combat::Projectile {
+            event_kind: 1, shooter, weapon: 0, target: None, origin: o(0.0, 0.0),
+            launched_tick: w.clock.tick, point: o(8.0, 0.0), remaining: DT, thing: Some(id),
+        });
+        id.raw()
+    };
+    let older = launch();
+    let newer = launch();
+    assert!(w.is_scheduled(Owner::Projectile(older)));
+    assert!(w.is_scheduled(Owner::Projectile(newer)));
+    step(&mut w);
+    assert_eq!(w.combat.projectiles.len(), 2);
+    assert!(w.combat.projectiles.iter().all(|p| p.remaining == 0.0));
+    step(&mut w);
+    assert_eq!(w.combat.projectiles.len(), 1);
+    assert!(w.is_scheduled(Owner::Projectile(older)));
+    assert!(!w.is_scheduled(Owner::Projectile(newer)));
+    assert!(w.ids.thing(newer).is_none());
+    step(&mut w);
+    assert!(w.combat.projectiles.is_empty());
+    assert!(!w.is_scheduled(Owner::Projectile(older)));
+    assert!(w.ids.thing(older).is_none());
 }
 
 /// A one-fragment life reaches zero on the next update, then lands on
@@ -954,6 +1220,48 @@ fn projectile_splash_uses_the_original_launch_direction_and_waits_past_zero() {
     assert!(w.actors[target as usize].health < 200.0);
     assert!(w.actors[side as usize].health < 200.0);
     assert_eq!(w.actors[edge as usize].health, 200.0);
+}
+
+/// Start outside combat range and advance the projectile to its original
+/// target's near side. A witness on the far side is inside only if the
+/// impact moves to the center on the next tick.
+fn splash_after_target_death(removed: bool) -> f32 {
+    let mut d = data();
+    d.defs[3].soft_shape = [1, 0.5f32.to_bits(), 0, 0, 0, 0];
+    let effect = d.defs.len() as u32;
+    d.defs.push(Def { id: "effect".into(), ..Default::default() });
+    let mut w = world_with(d);
+    let shooter = w.spawn_actor(9, Some(0), spot(-30.0, 0.0), 0.0);
+    let target = w.spawn_actor(3, Some(1), spot(8.0, 0.0), 0.0);
+    let near = w.spawn_actor(3, Some(1), spot(6.5, 0.0), 0.0);
+    let far = w.spawn_actor(3, Some(1), spot(10.25, 0.0), 0.0);
+    let id = aa_play::creation::projectile(&mut w, effect).unwrap();
+    w.combat.projectiles.push(combat::Projectile {
+        event_kind: 1, shooter, weapon: 1, target: Some(target), origin: o(-30.0, 0.0),
+        launched_tick: w.clock.tick, point: o(8.0, 0.0), remaining: DT, thing: Some(id),
+    });
+    step(&mut w);
+    assert_eq!(w.combat.projectiles[0].point, o(7.5, 0.0));
+    let corpse = &mut w.actors[target as usize];
+    corpse.alive = false;
+    corpse.health = 0.0;
+    corpse.removed = removed;
+    step(&mut w);
+    assert!(w.combat.projectiles.is_empty());
+    assert!(w.ids.thing(id.raw()).is_none());
+    assert_eq!(w.actors[near as usize].health, 181.0);
+    w.actors[far as usize].health
+}
+
+#[test]
+fn a_resolved_dead_target_moves_splash_to_its_center() {
+    // 2.25 from center minus the 0.5 soft radius gives 0.625 power.
+    assert_eq!(splash_after_target_death(false), 188.5);
+}
+
+#[test]
+fn a_removed_target_leaves_splash_at_the_last_surface_point() {
+    assert_eq!(splash_after_target_death(true), 200.0);
 }
 
 /// Projectiles land after distance / projectile_speed.
@@ -1052,6 +1360,27 @@ fn real() -> Option<Arc<GameData>> {
             eprintln!("GameData::load failed: {e}");
             None
         }
+    }
+}
+
+/// Captured +1E4 words from the source-load receipt, development10
+/// native-source-capture-03. These depend on the global trimmed means.
+#[test]
+#[ignore]
+fn installed_combat_values_match_source_load() {
+    let data = real().expect("original data");
+    let values = combat::combat_values(&data, &combat::Rules::from_data(&data));
+    let has_performer = |name| data.def(data.find(name).unwrap()).has_component("PerformerComponent");
+    assert!(!has_performer("ger_truck_infantry"));
+    assert!(has_performer("usa_transport_air"));
+    for (name, expected) in [
+        ("usa_infantry", 0x41aa_0398),
+        ("rus_infantry", 0x41a6_7f36),
+        ("rus_infantry_mg", 0x41bb_865a),
+        ("usa_tank_medium", 0x423e_0569),
+        ("ger_tank_medium", 0x4246_f7fb),
+    ] {
+        assert_eq!(values[data.find(name).unwrap() as usize].to_bits(), expected, "{name}");
     }
 }
 
@@ -1759,16 +2088,30 @@ fn real_map_artillery_shells() {
     watch(&mut w, &mut f, 2.0, |_| false);
     let target = w.orgs[b as usize].members[0];
     let from = combat::org_state(&w, a).unwrap().position;
-    w.step(vec![aa_play::Command::Bombard { kingdom: 0, units: vec![aa_play::Unit::Org(a)], target: aa_play::AbilityTarget::Actor(target) }]);
+    let bombard = || aa_play::Command::Bombard {
+        kingdom: 0, units: vec![aa_play::Unit::Org(a)], target: aa_play::AbilityTarget::Actor(target),
+    };
+    // The two regiments start 80 m apart without a spotter. At 0x5207F0
+    // a mobile objective in fog gives alert 0x26 and ends the order.
+    assert!(!aa_play::fog::org_visible(&w, b, Some(0)));
+    w.step(vec![bombard()]);
+    assert!(w.events.iter().any(|e| matches!(e, Event::BombardTargetLost {
+        kingdom: 0, unit: aa_play::Unit::Org(o), ..
+    } if *o == a)), "{:?}", w.events);
+    assert!(!w.events.iter().any(|e| matches!(e, Event::Fired { .. } | Event::Refused { .. })));
+    // Give the same battery sight of the same target and verify it fires.
+    aa_play::fog::set_mode(&mut w, aa_play::fog::FogMode::None);
+    aa_play::fog::ensure(&mut w);
+    assert!(aa_play::fog::org_visible(&w, b, Some(0)));
+    w.step(vec![bombard()]);
     watch(&mut w, &mut f, 60.0, |w| !w.orgs[a as usize].alive || !w.orgs[b as usize].alive);
     eprintln!("--- artillery: bombard layout {indirect}, walked {}, state {:?}", combat::org_state(&w, a).unwrap().position.distance(from), aa_play::morale::regiment_state(&w, a));
     show(&w, &f, &[a, b]);
     assert!(f.shots.keys().any(|k| k.starts_with("k0")), "the artillery fires");
 }
 
-/// `0x51D1C0` (stop: the sleep state) and the kill at a location (`0x520440`) replace
-/// the engage state (`0x52A420`), whose exit `0x520FE0` empties the list: the regiment
-/// leaves a target that does not move and does not shoot.
+/// `0x51D1C0` (stop) exits Engage. A kill at a location (`0x520440`) can
+/// also replace Engage when the desired formation allows the command.
 #[test]
 #[ignore]
 fn real_map_stop_leaves_a_harmless_target() {
@@ -1794,14 +2137,34 @@ fn real_map_stop_leaves_a_harmless_target() {
     eprintln!("after stop: {:?} order {:?} engage {:?}", after.shots, w.orgs[a as usize].order, combat::org_state(&w, a).unwrap().engage);
     assert!(after.shots.is_empty(), "stop ends the shooting");
     assert_eq!(w.orgs[a as usize].order, Order::Idle);
-    // The kill at a location leaves it too, and a new attack from outside the ZOC
+    // An admitted kill at a location leaves it too, and a new attack from outside the ZOC
     // brings it back in (a thing already in the ZOC is not entered again: only
     // 0x57AB70 and 0x579490 fill the list).
     w.step(vec![aa_play::Command::Attack { kingdom: 0, units: own.clone(), target: t }]);
     let mut again = Fight::default();
     watch(&mut w, &mut again, 2.0, |_| false);
     let from = combat::org_state(&w, a).unwrap().position;
-    w.step(vec![aa_play::Command::Move { kingdom: 0, units: own.clone(), to: c - Vec2::new(30.0, 0.0), attack_move: true }]);
+    // native-company-permission.json, checked by move_permission_matches_the_company_cases:
+    // current 0x1CC, status 2, non-retreat. Organization +8C = 1 blocks the
+    // command, +8C = 0 allows it. This is the desired formation's aggressive
+    // byte, even while Engage keeps the current formation in combat.
+    let mind = aa_play::minds::ORGANIZATION_MIND | a;
+    let engage = w.books.minds.state(mind, 0x1cc).unwrap();
+    assert_eq!(w.books.minds.top_offset(mind), Some(0x1cc));
+    assert_eq!(w.books.minds.arena.states[&engage].status, 2);
+    let formations = &d.def(w.orgs[a as usize].def).formations;
+    assert!(formations[aa_play::player_orders::desired_formation(&w, a).unwrap()].aggressive);
+    let attack_move = aa_play::Command::Move { kingdom: 0, units: own.clone(), to: c - Vec2::new(30.0, 0.0), attack_move: true };
+    w.apply(attack_move.clone());
+    assert_eq!(w.orgs[a as usize].order, Order::Attack { target: t });
+    assert_eq!(w.books.minds.top_offset(mind), Some(0x1cc));
+    let column = formations.iter().position(|f| f.id == "regiment_column").unwrap();
+    assert!(!formations[column].aggressive);
+    w.apply(aa_play::Command::SetFormation { kingdom: 0, orgs: vec![a], formation: column });
+    assert_eq!(aa_play::player_orders::desired_formation(&w, a), Some(column));
+    assert_eq!(w.books.minds.top_offset(mind), Some(0x1cc));
+    w.step(vec![attack_move]);
+    assert!(matches!(w.orgs[a as usize].order, Order::Move { attack_move: true, .. }));
     watch(&mut w, &mut again, 30.0, |w| w.orgs[a as usize].order == Order::Idle);
     let walked = combat::org_state(&w, a).unwrap().position.distance(from);
     eprintln!("kill at a location: walked {walked}, order {:?}", w.orgs[a as usize].order);

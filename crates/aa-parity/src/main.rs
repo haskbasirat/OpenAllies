@@ -2,7 +2,7 @@
 //! [--inferred-registries] [--checkpoints <n>] [--json]`
 //!
 //! Prints a film's header, its S checkpoints and the decree histogram. The
-//! native definition counts some decree payloads need come from the v14 data
+//! native definition counts some decree payloads need come from the selected game data
 //! under `--game-root` (or `AA_GAME_ROOT`), or from the loose data folder
 //! `--data` over its `Data.rwd`; without one only the built-in ActorCommand
 //! registry is known and payloads that reference other registries stop with an
@@ -25,6 +25,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "play")]
+mod diagnostics;
+
 struct Args {
     film: PathBuf,
     game_root: Option<PathBuf>,
@@ -37,7 +40,7 @@ struct Args {
     chain: Option<usize>,
     /// `--draws <n>`: draws per getter for `--chain` (default 1).
     draws: u32,
-    /// `--data <dir>`: a loose data folder over `Data.rwd` instead of v14.
+    /// `--data <dir>`: a loose data folder over the selected `Data.rwd`.
     data: Option<PathBuf>,
 }
 
@@ -91,6 +94,10 @@ fn args() -> Result<Args> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(feature = "play")]
+    if std::env::args().nth(1).as_deref() == Some("trace") {
+        return diagnostics::run(std::env::args().skip(2));
+    }
     if std::env::args().nth(1).as_deref() == Some("corpus") {
         return corpus_main(corpus_args(std::env::args().skip(2))?);
     }
@@ -98,8 +105,8 @@ fn main() -> Result<()> {
     let registries = match (&args.game_root, &args.data) {
         (Some(root), Some(data)) => Registries::load_overlay(root, Some(data))
             .with_context(|| format!("loading the registries of {}", data.display()))?,
-        (Some(root), None) => Registries::load_v14(root, args.inferred)
-            .with_context(|| format!("loading the v14 registries from {}", root.display()))?,
+        (Some(root), None) => Registries::load_runtime(root, args.inferred)
+            .with_context(|| format!("loading the selected registries from {}", root.display()))?,
         (None, _) => Registries::builtin(),
     };
     let film = Film::read(&args.film, &registries)?;
@@ -358,7 +365,7 @@ fn print_text(film: &Film, registries: &Registries, shown: usize) {
 
 /// `--source <label>=<folder>`: a profile folder with `data/Films` (or
 /// `Data/Films`) and, when it holds an index, its own data.
-/// `--films <label>=<dir>`: a films folder recorded on the v14 data.
+/// `--films <label>=<dir>`: a films folder without a separate overlay.
 struct CorpusArgs {
     game_root: PathBuf,
     out: PathBuf,
@@ -373,8 +380,16 @@ fn corpus_args(mut it: impl Iterator<Item = String>) -> Result<CorpusArgs> {
     let mut sources = Vec::new();
     let mut films = Vec::new();
     let mut aggregate = None;
-    let pair = |text: String| -> Result<(String, PathBuf)> {
+    let mut labels = BTreeSet::new();
+    let mut pair = |text: String| -> Result<(String, PathBuf)> {
         let (label, path) = text.split_once('=').context("expected <label>=<path>")?;
+        let key = label.to_ascii_lowercase();
+        if label.is_empty() || label.contains(['/', '\\', ':'])
+            || matches!(key.as_str(), "." | ".." | "v14" | "v16.1" | "none" | "widths" | "frozen")
+            || !labels.insert(key)
+        {
+            bail!("expected a unique, non-reserved source label, got {label:?}");
+        }
         Ok((label.to_owned(), path.into()))
     };
     while let Some(a) = it.next() {
@@ -497,24 +512,13 @@ fn scan_corpus(args: &CorpusArgs) -> Result<Vec<CorpusFilm>> {
     Ok(by_hash.into_values().collect())
 }
 
-/// A data set's registries, computed once and kept under `<out>/registries`:
-/// the 12,000 TGI files of a large mod take a while to load.
-fn data_set(out: &Path, label: &str, load: impl FnOnce() -> Result<Registries>) -> Result<Registries> {
-    let dir = out.join("registries");
+/// The cached registry key includes the selected game and, for mods, the
+/// overlay. A previous census in this directory cannot supply stale slots.
+fn data_set(args: &CorpusArgs, label: &str, overlay: Option<&Path>) -> Result<Registries> {
+    let registries = Registries::cached(&args.game_root, overlay)?;
+    let dir = args.out.join("registries");
     std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{label}.json"));
-    if let Ok(bytes) = std::fs::read(&path)
-        && let Ok(cached) = serde_json::from_slice::<Registries>(&bytes)
-    {
-        return Ok(cached);
-    }
-    let start = std::time::Instant::now();
-    let registries = load()?;
-    eprintln!(
-        "data set {label}: computed in {:.1} s",
-        start.elapsed().as_secs_f32()
-    );
-    std::fs::write(&path, serde_json::to_vec(&registries)?)?;
+    std::fs::write(dir.join(format!("{label}.json")), serde_json::to_vec(&registries)?)?;
     Ok(registries)
 }
 
@@ -765,7 +769,7 @@ struct FilmRow {
     header_mode: u32,
     version: String,
     build: f32,
-    v14_check: String,
+    target_check: String,
     players: Vec<(u32, String, Option<u32>, bool)>,
     ticks: usize,
     non_empty_ticks: usize,
@@ -778,8 +782,8 @@ struct FilmRow {
     widths: Vec<BTreeMap<&'static str, u32>>,
     counts: BTreeMap<&'static str, usize>,
     missing_in_data_set: Vec<String>,
-    decodes_on_v14: bool,
-    missing_on_v14: Vec<String>,
+    decodes_on_target: bool,
+    missing_on_target: Vec<String>,
     research_named: (usize, usize),
     faction_abilities_named: (usize, usize),
     /// `(kingdom, name)` of the 328 renames.
@@ -793,8 +797,8 @@ struct FilmRow {
     kingdoms: Vec<(String, String, String, String)>,
     /// The map or saved game a `KKC_WorldCreatorLoad` loads.
     source_map: String,
-    /// Whether the v14 target has it.
-    source_on_v14: bool,
+    /// Whether the selected installation has it.
+    source_on_target: bool,
     /// Whether a folder the film was found in has it.
     source_in_folder: bool,
     /// Sync intervals with only clock and decree entries, recomputed from the
@@ -808,10 +812,49 @@ struct FilmRow {
     per_player: Vec<(u32, bool, u32, u32, u32, u32)>,
 }
 
-/// The v14 target's version string and build (`[0xB3888C]` is the data's
-/// `Version` var, `[0xB27A80]` is 4129.7 in every AA.exe of the project).
-const TARGET_VERSION: &str = "1.0.5.0";
+/// Both editions use the same build number. The film gate checks the
+/// version text first, even when each registry can decode the entire film.
 const TARGET_BUILD: f32 = 4129.7;
+
+#[derive(Clone, Copy, serde::Serialize)]
+struct CorpusTarget {
+    edition: &'static str,
+    version: &'static str,
+    build: f32,
+    data: &'static str,
+}
+
+impl CorpusTarget {
+    fn selected() -> Self {
+        let (edition, version) = if aa_rules::runtime::historical() {
+            ("v14", "1.0.5.0")
+        } else {
+            ("v16.1", aa_rules::runtime::CURRENT)
+        };
+        Self { edition, version, build: TARGET_BUILD, data: aa_rules::runtime::cache_tag() }
+    }
+
+    /// The census retains rotated recordings. Never pick up a historical
+    /// directory as a current run, even if the old report predates this field.
+    fn check_folder(self, out: &Path) -> Result<()> {
+        let path = out.join("corpus.json");
+        if path.try_exists()? {
+            let prior: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+            if prior["target"].is_null() {
+                if self.edition == "v14" && prior["data_sets"][0]["label"] == "v14" {
+                    return Ok(());
+                }
+            } else if prior["target"] == serde_json::to_value(self)? {
+                return Ok(());
+            }
+            bail!("existing census has a different baseline, choose a new --out folder for {}", self.edition);
+        }
+        if out.join("films").try_exists()? {
+            bail!("frozen films without a baseline, choose a new --out folder");
+        }
+        Ok(())
+    }
+}
 
 #[derive(Default)]
 struct Totals {
@@ -902,6 +945,8 @@ fn add_film_totals(film: &Film, r: &Registries, totals: &mut Totals) {
 
 fn corpus_main(args: CorpusArgs) -> Result<()> {
     std::fs::create_dir_all(&args.out)?;
+    let target = CorpusTarget::selected();
+    target.check_folder(&args.out)?;
     let films = scan_corpus(&args)?;
     eprintln!("{} unique films", films.len());
     let registry = aa_orders::native::registry()?;
@@ -909,10 +954,7 @@ fn corpus_main(args: CorpusArgs) -> Result<()> {
     // The data sets, in the order they are tried after the film's own.
     let mut sets: Vec<(String, Registries)> = Vec::new();
     let root = args.game_root.clone();
-    sets.push((
-        "v14".into(),
-        data_set(&args.out, "v14", || Registries::load_v14(&root, true))?,
-    ));
+    sets.push((target.edition.into(), data_set(&args, target.edition, None)?));
     let mut own: BTreeMap<String, String> = BTreeMap::new();
     for (label, folder) in &args.sources {
         let Some(data) = data_folder(folder) else {
@@ -926,7 +968,7 @@ fn corpus_main(args: CorpusArgs) -> Result<()> {
             eprintln!("{label}: no index in its data folder, no data set of its own");
             continue;
         }
-        let r = data_set(&args.out, label, || Registries::load_overlay(&root, Some(&data)))?;
+        let r = data_set(&args, label, Some(&data))?;
         sets.push((label.clone(), r));
         own.insert(label.clone(), label.clone());
     }
@@ -939,7 +981,8 @@ fn corpus_main(args: CorpusArgs) -> Result<()> {
     }
 
     let context = SourceContext {
-        v14_resources: registries::v14_resources(&root)?,
+        target,
+        runtime_resources: registries::runtime_resources(&root)?,
         folders: args
             .sources
             .iter()
@@ -974,6 +1017,7 @@ fn corpus_main(args: CorpusArgs) -> Result<()> {
         rows.push(row);
     }
     let json = serde_json::json!({
+        "target": target,
         "films": rows,
         "decrees": totals.decrees,
         "commands": totals.commands,
@@ -995,10 +1039,10 @@ fn corpus_main(args: CorpusArgs) -> Result<()> {
     )?;
     std::fs::write(
         args.out.join("CORPUS.md"),
-        corpus_report(&rows, &sets, &totals, true),
+        corpus_report(target, &rows, &sets, &totals, true),
     )?;
     if let Some(path) = &args.aggregate {
-        let text = corpus_report(&rows, &sets, &totals, false);
+        let text = corpus_report(target, &rows, &sets, &totals, false);
         std::fs::write(path, text.replace("\r\n", "\n"))?;
     }
     Ok(())
@@ -1006,7 +1050,8 @@ fn corpus_main(args: CorpusArgs) -> Result<()> {
 
 /// What the census knows about where a film's source can come from.
 struct SourceContext {
-    v14_resources: BTreeSet<String>,
+    target: CorpusTarget,
+    runtime_resources: BTreeSet<String>,
     /// Label -> the source's data folder.
     folders: BTreeMap<String, PathBuf>,
 }
@@ -1038,7 +1083,7 @@ fn corpus_film(
         header_mode: 0,
         version: String::new(),
         build: 0.0,
-        v14_check: String::new(),
+        target_check: String::new(),
         players: Vec::new(),
         ticks: 0,
         non_empty_ticks: 0,
@@ -1051,8 +1096,8 @@ fn corpus_film(
         widths: Vec::new(),
         counts: BTreeMap::new(),
         missing_in_data_set: Vec::new(),
-        decodes_on_v14: false,
-        missing_on_v14: Vec::new(),
+        decodes_on_target: false,
+        missing_on_target: Vec::new(),
         research_named: (0, 0),
         faction_abilities_named: (0, 0),
         renames: Vec::new(),
@@ -1060,7 +1105,7 @@ fn corpus_film(
         rules: Vec::new(),
         kingdoms: Vec::new(),
         source_map: String::new(),
-        source_on_v14: true,
+        source_on_target: true,
         source_in_folder: false,
         sync_proof: (0, 0, 0, 0),
         sync_clock_offset: None,
@@ -1092,7 +1137,7 @@ fn corpus_film(
         }
     }
     row.decodes_with = decoding.iter().map(|&i| sets[i].0.clone()).collect();
-    row.decodes_on_v14 = decoding.iter().any(|&i| sets[i].0 == "v14");
+    row.decodes_on_target = decoding.contains(&0);
     // Among the data sets that decode, the one whose header ids and research
     // references fit best; the film's own data set wins a tie.
     let mut choice: Option<(usize, usize, usize)> = None;
@@ -1176,9 +1221,9 @@ fn corpus_film(
     row.header_mode = m.rules.mode;
     row.version = utf16(&m.string_58);
     row.build = f32::from_bits(m.word_50);
-    row.v14_check = format!(
+    row.target_check = format!(
         "{:?}",
-        aa_parity::film::film_version_check(m, TARGET_VERSION, TARGET_BUILD)
+        aa_parity::film::film_version_check(m, context.target.version, context.target.build)
     );
     if let aa_mapworld::header::DerivedCreator::Load {
         source_resource_ids, ..
@@ -1186,7 +1231,7 @@ fn corpus_film(
     {
         row.source_map = utf16(source_resource_ids);
         let key = row.source_map.replace('\\', "/").to_ascii_lowercase();
-        row.source_on_v14 = key.is_empty() || context.v14_resources.contains(&key);
+        row.source_on_target = key.is_empty() || context.runtime_resources.contains(&key);
         row.source_in_folder = film.names.iter().any(|(label, _)| {
             context
                 .folders
@@ -1283,7 +1328,7 @@ fn corpus_film(
     }
     row.failure_causes = causes.into_iter().collect();
     if let Some((_, set)) = sets.first() {
-        row.missing_on_v14 = missing_ids(&parsed, set);
+        row.missing_on_target = missing_ids(&parsed, set);
     }
     if let Some((parsed, set)) = &film_parsed {
         row.counts = set
@@ -1402,6 +1447,7 @@ fn map_label(r: &FilmRow, private: bool) -> String {
 /// The census as Markdown. `private` is CORPUS.md (file names, player names); the
 /// other form holds only anonymous aggregates.
 fn corpus_report(
+    target: CorpusTarget,
     rows: &[FilmRow],
     sets: &[(String, Registries)],
     totals: &Totals,
@@ -1416,7 +1462,9 @@ fn corpus_report(
     let widths_only = readable.iter().filter(|r| r.data_set == "widths").count();
     let unfinished = rows.iter().filter(|r| r.ticks == 0).count();
     let failures: usize = readable.iter().map(|r| r.failures).sum();
-    let _ = writeln!(out, "# Film corpus census\n");
+    let edition = target.edition;
+    let _ = writeln!(out, "# Film corpus census - Expanded {edition} - game {}\n", target.version);
+    let _ = writeln!(out, "This report measures file compatibility. A separate replay must check the simulation.\n");
     let _ = writeln!(
         out,
         "Generated by `aa-parity corpus` over the unique real films (by sha256). {} films: {} decode on a data set computed from game data, {} decode only with reference widths because their data is not in the corpus, {} without a chunk directory cannot be opened (the game never closed them). {} world ticks, {} decrees, {} records that do not decode to their exact end.",
@@ -1439,7 +1487,7 @@ fn corpus_report(
         )
     });
     let _ = writeln!(out, "- Decree identity, against the recording: the film's own 311 checkpoints hash every S-logging decree's name and id. Of {} checkpoint intervals, {} hold only clock and decree entries, so their hash can be recomputed from the decode alone: {} of them equal the recorded hash ({} film(s) of a saved game fit at the clock offset their intervals agree on). {} intervals hold fewer entries than the decoded decrees account for.", proof.2, proof.1, proof.0, readable.iter().filter(|r| r.sync_clock_offset.is_some()).count(), proof.3);
-    let _ = writeln!(out, "- Counts on v14: the computed ActorCommand, ThingData, Formation, OrganizationLayout, SharedProperty and AbilityDefinition counts equal what NativeSampler read from the running original, and the SharedProperty slots equal its 194 live IDS in order (`tests/registry_counts.rs`).");
+    let _ = writeln!(out, "- Registry counts come from the selected installation. Historical samples of other editions cannot verify these counts.");
     let _ = writeln!(out, "- Counts on the mods: computed by the same rules, with no live reading to compare. The evidence is that the films recorded on them decode, their header ids exist, and the references name what they should (the last two columns of the data set table).");
     let abilities = readable.iter().fold((0, 0), |a, r| {
         (a.0 + r.faction_abilities_named.0, a.1 + r.faction_abilities_named.1)
@@ -1455,11 +1503,11 @@ fn corpus_report(
         .filter(|(k, _)| k.trim_start().starts_with("23 "))
         .map(|(_, t)| t.count)
         .sum();
-    let _ = writeln!(out, "Every failure of the first pass had one of these causes, all fixed in the reader:\n");
+    let _ = writeln!(out, "The reader handles these cases.\n");
     let _ = writeln!(out, "- A film of a saved game ({saved} films) has its creator's rules in mode `savegame`, which aa-mapworld refuses although 0x512420 only stores the word. `film::decode_film_header` reads them.");
     let _ = writeln!(out, "- 23 KKC_TeamCommand ({team} decrees) needs the flags of its definition. They are code-defined (0x475590) and now known: `registries::TEAM_COMMANDS`.");
-    let _ = writeln!(out, "- Every other record that stopped had its references read at the wrong width, because the counts of its data were not those of v14. A mod's ThingData takes 14 bits against 11. The counts now come from the data the film was recorded with.");
-    let _ = writeln!(out, "- {widths_only} films are on a data set the corpus does not hold (`widths`): their references fit the stock widths, but some index is above the v14 count, so they decode only with counts opened to the width. Their definition references have no names here.");
+    let _ = writeln!(out, "- Reference widths depend on the number of definitions. A mod can use a wider field than the installed game.");
+    let _ = writeln!(out, "- {widths_only} film(s) decode only with inferred field widths. Their definition names remain unknown.");
     let _ = writeln!(out, "- {unfinished} film(s) were never closed: no chunk directory, so the original cannot open them. The zlib streams are all there except the end of Orders.");
     for (i, r) in rows.iter().enumerate() {
         if r.names.iter().any(|(label, _)| label == "salvaged") {
@@ -1502,18 +1550,21 @@ fn corpus_report(
         );
     }
 
-    let _ = writeln!(out, "\n## The film version check (0x5A3980) on the v14 target\n");
-    let _ = writeln!(out, "With `FilmForcePlayback` false (UVars default) the original compares the header's version string (+0x58, the recording game's `Version` var) with its own by `wcscmp`, then the build (+0x50) with 4129.7 as binary32, and throws `failed_film_wrong_version|s` or `failed_film_wrong_build|g` before CreateGWorld. The v14 target has version 1.0.5.0 and build 4129.7, like every AA.exe of the project.\n");
+    let _ = writeln!(out, "\n## The film version check (0x5A3980) on Expanded {edition}\n");
+    let _ = writeln!(out, "Normal playback checks the header version against {} and then the binary32 build against {} before world creation.\n", target.version, target.build);
     let mut checks: BTreeMap<String, usize> = BTreeMap::new();
     for r in &readable {
-        let check = if r.v14_check == "Accepted" {
+        let check = if r.target_check == "Accepted" {
             "accepted".to_owned()
         } else if private {
-            r.v14_check.clone()
+            r.target_check.clone()
         } else {
-            // A mod's version text may hold a name: its first word says enough.
-            let version = r.version.split([' ', '/']).next().unwrap_or("");
-            format!("`failed_film_wrong_version`: {version}")
+            // The recording's arbitrary version string can contain player names.
+            if r.target_check.starts_with("WrongBuild") {
+                "failed_film_wrong_build".into()
+            } else {
+                "failed_film_wrong_version".into()
+            }
         };
         *checks.entry(check).or_default() += 1;
     }
@@ -1525,16 +1576,16 @@ fn corpus_report(
         let _ = writeln!(out, "| no chunk directory: nothing to open (MAP_HEADER is not found) | {unfinished} |");
     }
     let builds: BTreeSet<u32> = readable.iter().map(|r| r.build.to_bits()).collect();
-    let _ = writeln!(out, "\n{} build value(s) in the corpus. Passing the check does not mean the data is there: the next section lists what the target would still lack. Every data set in the corpus has `Version = 1.0.5.0` now, so a film with another version string was recorded on a data set that is no longer in the corpus as it was.", builds.len());
+    let _ = writeln!(out, "\n{} distinct build value(s). Map and definition availability is checked separately below.", builds.len());
 
     let _ = writeln!(out, "\n## Films that need data the installed game does not have\n");
     let needs: Vec<&&FilmRow> = readable
         .iter()
-        .filter(|r| !r.decodes_on_v14 || !r.missing_on_v14.is_empty() || !r.source_on_v14)
+        .filter(|r| !r.decodes_on_target || !r.missing_on_target.is_empty() || !r.source_on_target)
         .collect();
     let _ = writeln!(
         out,
-        "{} of {} readable films: the v14 registries do not decode their references, their header names ids v14 lacks, or the map or saved game their creator loads is not on v14. A film holds no map: `KKC_WorldCreatorLoad` opens its source by name when the film plays. The `folder` column says whether a folder the film was found in holds that source.\n",
+        "{} of {} readable films need different registries, definitions, maps or saves. The folder column indicates whether a source folder contains the map or save.\n",
         needs.len(),
         readable.len()
     );
@@ -1548,36 +1599,36 @@ fn corpus_report(
             )
         }
     };
-    let _ = writeln!(out, "| film | decodes on v14 | data it decodes on | ids v14 lacks | source | on v14 | folder |\n|---|---|---|---:|---|---|---|");
+    let _ = writeln!(out, "| film | decodes on {edition} | data it decodes on | ids {edition} lacks | source | on {edition} | folder |\n|---|---|---|---:|---|---|---|");
     for r in &needs {
         let set = sets
             .iter()
             .position(|s| s.0 == r.data_set)
             .map_or(r.data_set.clone(), |p| set_name(sets, p, private));
-        let (on_v14, folder) = if r.source_map.is_empty() {
+        let (on_target, folder) = if r.source_map.is_empty() {
             ("-", "-")
         } else {
             (
-                if r.source_on_v14 { "yes" } else { "no" },
+                if r.source_on_target { "yes" } else { "no" },
                 if r.source_in_folder { "yes" } else { "no" },
             )
         };
         let _ = writeln!(
             out,
-            "| {} | {} | {set} | {} | {} | {on_v14} | {folder} |",
+            "| {} | {} | {set} | {} | {} | {on_target} | {folder} |",
             id_of(r),
-            r.decodes_on_v14,
-            r.missing_on_v14.len(),
+            r.decodes_on_target,
+            r.missing_on_target.len(),
             map_label(r, private),
         );
     }
 
     let _ = writeln!(out, "\n## Films\n");
     if private {
-        let _ = writeln!(out, "| film | names | creator | map or rmc | biome / weather | size | heroes | seed | modes creator/header | version | players human+computer+none | ticks | checkpoints | decrees | failures | data set | decodes on v14 | status |");
+        let _ = writeln!(out, "| film | names | creator | map or rmc | biome / weather | size | heroes | seed | modes creator/header | version | players human+computer+none | ticks | checkpoints | decrees | failures | data set | decodes on {edition} | status |");
         let _ = writeln!(out, "|---|---|---|---|---|---|---:|---:|---|---|---|---:|---:|---:|---:|---|---|---|");
     } else {
-        let _ = writeln!(out, "| film | creator | map or rmc | biome / weather | size | heroes | modes creator/header | players human+computer+none | ticks | checkpoints | decrees | failures | set | 0x5A3980 on v14 |");
+        let _ = writeln!(out, "| film | creator | map or rmc | biome / weather | size | heroes | modes creator/header | players human+computer+none | ticks | checkpoints | decrees | failures | set | 0x5A3980 on {edition} |");
         let _ = writeln!(out, "|---|---|---|---|---|---:|---|---|---:|---:|---:|---:|---|---|");
     }
     for r in rows {
@@ -1603,14 +1654,16 @@ fn corpus_report(
                 id_of(r),
                 r.biome, r.weather, r.extents[0], r.extents[1],
                 r.seed, r.creator_mode, r.header_mode, r.version, r.build,
-                r.ticks, r.checkpoints, r.decrees, r.failures, r.decodes_on_v14,
+                r.ticks, r.checkpoints, r.decrees, r.failures, r.decodes_on_target,
                 r.status.replace('|', "/")
             );
         } else {
             let check = if r.ticks == 0 {
                 "no chunk directory".to_owned()
-            } else if r.v14_check == "Accepted" {
+            } else if r.target_check == "Accepted" {
                 "accepted".to_owned()
+            } else if r.target_check.starts_with("WrongBuild") {
+                "wrong build".to_owned()
             } else {
                 "wrong version".to_owned()
             };
@@ -1661,7 +1714,7 @@ fn corpus_report(
     tally_table(&mut out, "Objects named by commands", &totals.objects, 40);
 
     if private {
-        let _ = writeln!(out, "\n## Proof per film\n\n| film | sync intervals recomputed | of | checkpoint intervals | short intervals | clock offset | research naming a tech | faction abilities naming the player's own | ids missing in its data set | ids missing on v14 |\n|---|---:|---:|---:|---:|---:|---:|---:|---|---|");
+        let _ = writeln!(out, "\n## Proof per film\n\n| film | sync intervals recomputed | of | checkpoint intervals | short intervals | clock offset | research naming a tech | faction abilities naming the player's own | ids missing in its data set | ids missing on {edition} |\n|---|---:|---:|---:|---:|---:|---:|---:|---|---|");
         for r in rows {
             if r.ticks == 0 {
                 continue;
@@ -1680,7 +1733,7 @@ fn corpus_report(
                 r.faction_abilities_named.0,
                 r.faction_abilities_named.1,
                 r.missing_in_data_set.join(", "),
-                r.missing_on_v14.join(", "),
+                r.missing_on_target.join(", "),
             );
         }
         let _ = writeln!(out, "\n## Random-map settings\n");
@@ -1755,7 +1808,7 @@ fn corpus_report(
 /// The name of data set `i` in a report: its label, or an anonymous one.
 fn set_name(sets: &[(String, Registries)], i: usize, private: bool) -> String {
     let label = &sets[i].0;
-    if private || label == "v14" {
+    if private || i == 0 {
         return label.clone();
     }
     format!("mod {i}")

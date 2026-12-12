@@ -36,7 +36,7 @@ fn data() -> Arc<GameData> {
 }
 fn registries() -> Arc<Registries> {
     static R: OnceLock<Arc<Registries>> = OnceLock::new();
-    R.get_or_init(|| Arc::new(Registries::load_v14(&game_root(), true).unwrap())).clone()
+    R.get_or_init(|| Arc::new(Registries::load_runtime(&game_root(), true).unwrap())).clone()
 }
 fn ai() -> Arc<aa_play::ai::AiData> {
     static A: OnceLock<Arc<aa_play::ai::AiData>> = OnceLock::new();

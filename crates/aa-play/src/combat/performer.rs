@@ -2,8 +2,8 @@
 //! `0x57F290` start, `0x57ED20` begin (the animation draw `0x4C8170`), the use frame
 //! `0x57E8C0`, the animation's end, the reload, and `0x57DC90` telling the Mind.
 //!
-//! An element in the Kill state of its hosted Mind (`crate::movement`'s element fight)
-//! and repair tasks use this scheduler. Lone-actor attacks, bombard and
+//! An element in the Kill or Bombard state of its hosted Mind (`crate::movement`'s
+//! element fight) and repair tasks use this scheduler. Lone-actor attacks and
 //! Defender actions retain their separate paths.
 //!
 //! The timed events (`0x50ACC0`, `0x50AD20`, `0x50AC00`) run on `world.sched`
@@ -20,6 +20,8 @@ use aa_numeric::Precision;
 const PC: Precision = Precision::Double53;
 /// Component slot of the PerformerComponent (`aa-rules` COMPONENTS bit 5).
 pub const SLOT: u8 = 5;
+/// Performer update +8, queue 0 data=1 (0x57F8A0 -> 0x57EF00).
+const TURRETS: u32 = 1;
 /// binary32 `+10`: nothing is running.
 pub const DONE: i32 = 4;
 
@@ -110,6 +112,54 @@ fn clip_handle(ability: u32, clip: u32) -> u32 {
     (ability << 16) | (clip & 0xffff)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aa_combat::performer::World as _;
+    use crate::data::{Def, GameData, Weapon};
+    use glam::Vec3;
+    use std::sync::Arc;
+
+    #[test]
+    fn area_use_after_target_death_uses_center_until_removal_then_saved_point() {
+        let weapons = vec![
+            Weapon { area: 2.0, ..Default::default() },
+            Weapon { volley_area: 0.1, ..Default::default() },
+            Weapon { flags: 0x20, ..Default::default() },
+            Weapon::default(),
+        ];
+        let defs = vec![Def { weapons, health: 20.0, ..Default::default() }];
+        let data = Arc::new(GameData { defs, ..Default::default() });
+        let mut world = World::empty(data, Arc::default(), 1);
+        let id = world.spawn_actor(0, None, Vec3::ZERO, 0.0);
+        let target = world.spawn_actor(0, None, Vec3::new(6.0, 9.0, 2.0), 0.0);
+        let mut state = fresh(&world, id);
+        state.target_id = target + 1;
+        state.target_position = [2.0f32, 7.0].map(|v| F32(v.to_bits()));
+        let mut st = std::mem::take(&mut world.combat);
+        world.actors[target as usize].alive = false;
+        let mut host = Host { world: &mut world, st: &mut st, id, current: true, flushed_stance: false, variant: u32::MAX };
+        for removed in [false, true] {
+            host.world.actors[target as usize].removed = removed;
+            for ability in 0..4 {
+                let mut context = Context::new(1);
+                port::fill_context(&state, &mut context, &host).unwrap();
+                assert_eq!(context.target, (!removed).then_some(target));
+                assert_ne!(host.can_use(ability, &mut context, true).unwrap(), 0);
+                let result = host.can_use(ability, &mut context, false).unwrap();
+                if ability == 3 {
+                    assert_ne!(result, 0);
+                } else {
+                    assert_eq!(result, 0);
+                    assert_eq!(context.target, None);
+                    let xy = if removed { [2.0, 7.0] } else { [6.0, 9.0] };
+                    assert_eq!(context.target_position.map(|f| f32::from_bits(f.0)), [xy[0], xy[1], 0.0]);
+                }
+            }
+        }
+    }
+}
+
 impl port::World for Host<'_> {
     fn enabled(&self, _: u32) -> aa_combat::Result<bool> {
         Ok(true)
@@ -119,12 +169,27 @@ impl port::World for Host<'_> {
         Ok(Actor { id: handle + 1, position: [F32(a.pos.x.to_bits()), F32(a.pos.y.to_bits()), F32(a.pos.z.to_bits())] })
     }
     fn resolve_id(&self, id: u32) -> aa_combat::Result<Option<u32>> {
-        Ok(id.checked_sub(1).filter(|&t| alive(self.world, t)))
+        // A dying body still resolves until its removal. fill_context needs
+        // the current center, falling back to the stored point after removal.
+        Ok(id.checked_sub(1).filter(|&t| self.world.actors.get(t as usize).is_some_and(|a| !a.removed)))
     }
-    /// `0x4C8F20`; a target that has gone answers not eligible.
+    /// 0x4C8F20 converts a dead target into a point for area abilities.
     fn can_use(&mut self, ability: u32, context: &mut Context, check_range: bool) -> aa_combat::Result<u32> {
+        let w = self.weapon(ability)?;
+        if check_range && context.event_kind == 3 && context.target.is_none() {
+            let [x, y, _] = context.target_position.map(|v| f32::from_bits(v.0));
+            let recharging = self.world.actors[self.id as usize].combat.recharge.get(ability as usize).is_some_and(|&r| r > 0.0);
+            return Ok(u32::from(recharging || !super::tasks::bombard_at(self.world, self.id, w, glam::Vec2::new(x, y))));
+        }
+        if !check_range && context.target.is_none_or(|t| !alive(self.world, t)) {
+            if !super::accepts_location(w) || super::tasks::heals(w) {
+                return Ok(1);
+            }
+            context.target = None;
+            return Ok(0);
+        }
         let Some(target) = context.target else { return Ok(1) };
-        if super::tasks::heals(self.weapon(ability)?) {
+        if super::tasks::heals(w) {
             return Ok(u32::from(!super::tasks::repair_allowed(self.world, self.st, self.id, ability as usize, target, check_range)));
         }
         Ok(super::admission_with(self.world, self.st, self.id, ability as usize, target, check_range))
@@ -135,15 +200,19 @@ impl port::World for Host<'_> {
         let i = self.id as usize;
         crate::character::mover_started(self.world, self.id);
         self.world.set_activity(self.id, crate::world::Activity::Attacking);
-        if !std::mem::replace(&mut self.current, true) && super::turrets_pending(&self.st.actors[i]) {
-            self.world.random_u32_at("queue 0 from 57dc7e");
+        // 0x57DC60 clears the previous registrations before re-arming +5C.
+        if !std::mem::replace(&mut self.current, true) {
+            self.world.unschedule(Owner::Component(self.id, SLOT));
+            if super::turrets_pending(&self.st.actors[i]) {
+                schedule_turrets(self.world, self.id, "queue 0 from 57dc7e");
+            }
         }
         Ok(true)
     }
     /// `0x57DD90`.
     fn track_target(&mut self, _: &mut port::Performer, start: Start, point: [F32; 2]) -> aa_combat::Result<()> {
         let at = glam::Vec2::new(f32::from_bits(point[0].0), f32::from_bits(point[1].0));
-        super::other_turrets_aim(self.world, self.st, self.id, Some(start.ability as usize), start.target, at);
+        super::other_turrets_aim(self.world, self.st, self.id, Some(start.ability as usize), start.event_kind, start.target, at);
         Ok(())
     }
     fn ability_turret(&self, ability: u32) -> aa_combat::Result<i32> {
@@ -158,7 +227,11 @@ impl port::World for Host<'_> {
         let def = self.world.data.def(self.world.actors[owner as usize].def);
         Ok(usize::try_from(index).ok().and_then(|i| def.turrets.get(i)).is_some_and(super::turret_can_turn))
     }
-    fn clear_turret_pending(&mut self, _: &mut port::Performer, _: i32) -> aa_combat::Result<()> {
+    fn clear_turret_pending(&mut self, _: &mut port::Performer, index: i32) -> aa_combat::Result<()> {
+        // 0x57F443: the ability's own data=0 tick now aims this turret.
+        if let Some(t) = self.st.actors[self.id as usize].turrets.get_mut(index as usize) {
+            t.aim = None;
+        }
         Ok(())
     }
     fn has_mover(&self, owner: u32) -> aa_combat::Result<bool> {
@@ -227,8 +300,10 @@ impl port::World for Host<'_> {
     }
     /// `0x57E030`: the ability's `+10` is the Performer's start (`+3C`), and the use.
     fn use_ability(&mut self, state: &mut port::Performer, ability: u32, context: &mut Context, _: Precision) -> aa_combat::Result<()> {
-        let Some(target) = context.target else { return Ok(()) };
-        super::use_performed(self.world, self.st, self.id, ability as usize, target, f32::from_bits(state.started_at.0));
+        let point = context.target.is_none().then(|| glam::Vec2::new(
+            f32::from_bits(context.target_position[0].0), f32::from_bits(context.target_position[1].0),
+        ));
+        super::use_performed(self.world, self.st, self.id, ability as usize, context.target, point, f32::from_bits(state.started_at.0), context.event_kind);
         Ok(())
     }
     fn reload_time(&self, ability: u32) -> aa_combat::Result<F32> {
@@ -238,6 +313,7 @@ impl port::World for Host<'_> {
         Ok(None)
     }
     fn play_idle(&mut self, _: &mut port::Performer, _: u32, _: F32) -> aa_combat::Result<()> {
+        self.flushed_stance = true;
         Ok(())
     }
     /// `0x57F052`: `actor + 0xE4 == performer`.
@@ -278,16 +354,24 @@ impl port::World for Host<'_> {
 
 /// `0x57F290(ability, 1, target, null)`. False when the ability could not start.
 pub(crate) fn start(world: &mut World, st: &mut CombatState, id: ActorId, weapon: usize, target: ActorId) -> bool {
+    start_request(world, st, id, Start { ability: weapon as u32, event_kind: 1, target: Some(target), point: None })
+}
+
+pub(crate) fn start_bombard(world: &mut World, st: &mut CombatState, id: ActorId, weapon: usize, target: Option<ActorId>, point: Option<[u32; 2]>) -> bool {
+    start_request(world, st, id, Start { ability: weapon as u32, event_kind: 3, target, point: point.map(|xy| xy.map(F32)) })
+}
+
+fn start_request(world: &mut World, st: &mut CombatState, id: ActorId, request: Start) -> bool {
     let i = id as usize;
     let mut run = std::mem::take(&mut st.actors[i].performer);
     let mut state = run.state.take().unwrap_or_else(|| fresh(world, id));
     let variant = actor_variant(world, st, id);
     let mut host = Host { world, st, id, current: run.current, flushed_stance: false, variant };
-    let result = port::start(&mut state, Start { ability: weapon as u32, event_kind: 1, target: Some(target), point: None }, &mut host, PC);
+    let result = port::start(&mut state, request, &mut host, PC);
     run.current = host.current;
     run.state = Some(state);
     if matches!(result, Ok(true)) {
-        run.last_ability = Some(weapon);
+        run.last_ability = Some(request.ability as usize);
     }
     st.actors[i].performer = run;
     match result {
@@ -296,6 +380,15 @@ pub(crate) fn start(world: &mut World, st: &mut CombatState, id: ActorId, weapon
             world.books.minds.note(format!("performer {id}: {e}"));
             false
         }
+    }
+}
+
+/// +5C is one periodic update shared by every turret. Queue position matters:
+/// an earlier callback can remove itself and skip its successor this tick.
+pub(super) fn schedule_turrets(world: &mut World, id: ActorId, site: &'static str) {
+    let owner = Owner::Component(id, SLOT);
+    if alive(world, id) && !world.sched.queues.has(owner.key(), EVERY_TICK, TURRETS) {
+        world.schedule_periodic_at(site, EVERY_TICK, owner, TURRETS);
     }
 }
 
@@ -309,23 +402,29 @@ pub(crate) fn left_current(world: &mut World, id: ActorId) {
     }
     world.unschedule(Owner::Component(id, SLOT));
     if world.combat.actors.get(i).is_some_and(super::turrets_pending) {
-        world.random_u32_at("queue 0 from 57dce2");
+        schedule_turrets(world, id, "queue 0 from 57dce2");
     }
 }
 
-/// The Performer leaves: unschedule Queue-0/3 events and mark done.
+/// Death: unschedule both Queue-0 updates and all deferred events.
 pub(crate) fn cancel(world: &mut World, st: &mut CombatState, id: ActorId) {
     world.unschedule(Owner::Component(id, SLOT));
-    if let Some(a) = st.actors.get_mut(id as usize)
-        && let Some(s) = a.performer.state.as_mut()
-    {
-        s.stage = DONE;
+    if let Some(a) = st.actors.get_mut(id as usize) {
+        a.performer.current = false;
+        if let Some(s) = a.performer.state.as_mut() {
+            s.stage = DONE;
+        }
+        a.turret_draws.clear();
+        for t in &mut a.turrets {
+            t.active = false;
+            t.aim = None;
+        }
     }
 }
 
-/// [`cancel`] when `world.combat` is inside `world`.
+/// Leaving Engage cancels the action, but the living actor's turrets still reset.
 pub(crate) fn cancel_world(world: &mut World, id: ActorId) {
-    world.unschedule(Owner::Component(id, SLOT));
+    left_current(world, id);
     if let Some(a) = world.combat.actors.get_mut(id as usize)
         && let Some(s) = a.performer.state.as_mut()
     {
@@ -336,13 +435,29 @@ pub(crate) fn cancel_world(world: &mut World, id: ActorId) {
 /// Queue-0 Updatable Tick `0x57F8A0`: `data == 0` runs `0x57EE40` (Stage-0 turret aim check,
 /// queuing Queue-3 `DEFERRED` `data = stage` at delay `0.0` once aimed or target gone).
 pub(crate) fn deliver_periodic(world: &mut World, id: ActorId, data: u32) {
-    if data != 0 || !alive(world, id) {
+    if !alive(world, id) {
+        world.unschedule(Owner::Component(id, SLOT));
+        return;
+    }
+    if data != 0 && data != TURRETS {
         return;
     }
     let i = id as usize;
     let mut st = std::mem::take(&mut world.combat);
     if st.actors.len() < world.actors.len() || st.orgs.len() < world.orgs.len() || st.rules.is_none() {
         st.prepare(world);
+    }
+    if data == TURRETS {
+        // This callback also runs while a Mover or Character is current.
+        if !st.actors[i].queued_death {
+            super::turret_reset_tick(world, &mut st, i);
+        }
+        if st.actors[i].queued_death || !super::turrets_pending(&st.actors[i]) {
+            // 0x50B1C0(0, 1) must leave the stage-0 aim and deferred events intact.
+            world.cancel_matching(Owner::Component(id, SLOT), EVERY_TICK, TURRETS);
+        }
+        world.combat = st;
+        return;
     }
     if st.actors[i].queued_death || !st.actors[i].performer.running() {
         world.combat = st;
@@ -353,6 +468,10 @@ pub(crate) fn deliver_periodic(world: &mut World, id: ActorId, data: u32) {
     let ready_stage = if state.stage == 0 {
         let on_target = match (state.target_id.checked_sub(1).filter(|&t| alive(world, t)), state.active_ability) {
             (Some(t), Some(ability)) => super::turret_ready(world, &mut st, i, ability as usize, t),
+            (None, Some(ability)) if state.target_id == 0 && state.event_kind == 3 => {
+                let point = glam::Vec2::from(state.target_position.map(|v| f32::from_bits(v.0)));
+                super::turret_ready_at(world, &mut st, i, ability as usize, point)
+            }
             _ => true,
         };
         super::turret_draws(world, &mut st, i);
@@ -378,13 +497,12 @@ pub(crate) fn deliver_deferred(world: &mut World, id: ActorId, event: i32) {
     if st.actors.len() < world.actors.len() || st.orgs.len() < world.orgs.len() || st.rules.is_none() {
         st.prepare(world);
     }
-    if st.actors[i].queued_death {
-        world.combat = st;
-        return;
-    }
+    // Deferred use frames (0x57F040) precede the death pass (0x4F65E4).
+    // An earlier hit on this same update can queue the performer to die
+    // without cancelling the action already being delivered. BeginDeath
+    // cancels any remaining callbacks, and the alive check covers later ticks.
     let mut run = std::mem::take(&mut st.actors[i].performer);
     let mut state = run.state.take().unwrap_or_else(|| fresh(world, id));
-    let prev_stage = state.stage;
     let variant = if event == 0 { actor_variant(world, &mut st, id) } else { u32::MAX };
     let mut host = Host { world, st: &mut st, id, current: run.current, flushed_stance: false, variant };
     let r = port::timed_event(&mut state, event, &mut host, PC);
@@ -394,13 +512,12 @@ pub(crate) fn deliver_deferred(world: &mut World, id: ActorId, event: i32) {
         world.books.minds.note(format!("performer {id}: {e}"));
         state.stage = DONE;
     }
-    let clip_ended = matches!(prev_stage, 1 | 2) && !matches!(state.stage, 1 | 2);
     run.state = Some(state);
     st.actors[i].performer = run;
     world.combat = st;
-    // `0x57EDC2` / `0x57F17C -> 0x4DB0A0 -> 0x4CE700 -> 0x563770`: flush deferred
-    // stance after `world.combat` is restored.
-    if flushed_stance || clip_ended {
+    // 0x57F146 finishes without setting an animation. Only an actual
+    // transition to a new clip (0x57EDC2 or 0x57F17C) applies the stance.
+    if flushed_stance {
         crate::movement::flush_deferred_stance(world, id);
     }
 }

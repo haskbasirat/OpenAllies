@@ -1,4 +1,4 @@
-//! Read-only v14 rule sources and lossless TGI syntax, without a gameplay evaluator.
+//! Read-only game rule sources and lossless TGI syntax, without a gameplay evaluator.
 #![forbid(unsafe_code)]
 
 pub mod abilities;
@@ -18,6 +18,7 @@ pub mod native;
 pub mod objects;
 pub mod property_inputs;
 pub mod resources;
+pub mod runtime;
 pub mod sources;
 pub mod states;
 pub mod targets;

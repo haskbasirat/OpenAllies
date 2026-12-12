@@ -12,7 +12,9 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
+
+type Directory = Arc<HashMap<String, String>>;
 
 /// One searchable directory.
 #[derive(Debug)]
@@ -21,7 +23,7 @@ struct Layer {
     name: String,
     root: PathBuf,
     /// directory path -> (lower-case entry name -> real name)
-    dirs: RwLock<HashMap<PathBuf, Option<HashMap<String, String>>>>,
+    dirs: RwLock<HashMap<PathBuf, Option<Directory>>>,
 }
 
 impl Clone for Layer {
@@ -35,16 +37,16 @@ impl Layer {
         Layer { name: name.to_string(), root, dirs: RwLock::new(HashMap::new()) }
     }
 
-    fn listing(&self, dir: &Path) -> Option<HashMap<String, String>> {
+    fn listing(&self, dir: &Path) -> Option<Directory> {
         if let Some(found) = self.dirs.read().ok()?.get(dir) {
             return found.clone();
         }
         let listing = std::fs::read_dir(dir).ok().map(|entries| {
-            entries
+            Arc::new(entries
                 .filter_map(|e| e.ok())
                 .filter_map(|e| e.file_name().into_string().ok())
                 .map(|n| (n.to_ascii_lowercase(), n))
-                .collect::<HashMap<_, _>>()
+                .collect::<HashMap<_, _>>())
         });
         if let Ok(mut dirs) = self.dirs.write() {
             dirs.insert(dir.to_path_buf(), listing.clone());
@@ -86,6 +88,10 @@ pub struct DataRoot {
 }
 
 impl DataRoot {
+    pub(crate) fn same_layers(&self, other: &Self) -> bool {
+        self.layers.iter().map(|l| (&l.name, &l.root)).eq(other.layers.iter().map(|l| (&l.name, &l.root)))
+    }
+
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { layers: vec![Layer::new("data", root.into())] }
     }
@@ -113,13 +119,16 @@ impl DataRoot {
         &self.layers.last().expect("base layer").root
     }
 
-    /// Workspace default: `reconstruction/assets/original/Data` with the
-    /// accepted v14 loose overrides from
-    /// `reconstruction/native-game/runtime-expanded-v14/Data`, located from
-    /// this crate's manifest directory.
+    /// The same release layer used by the simulation, above the extracted archive.
+    pub fn expanded(reconstruction: &Path) -> Self {
+        let overlay = aa_rules::runtime::data_dir(reconstruction);
+        let name = if aa_rules::runtime::historical() { "v14" } else { "v16.1" };
+        Self { layers: vec![Layer::new(name, overlay), Layer::new("data", reconstruction.join("assets/original/Data"))] }
+    }
+
+    /// Workspace default, located from this crate's manifest directory.
     pub fn workspace_default() -> Self {
-        let recon = Self::reconstruction_dir();
-        Self::with_overlay(recon.join("assets/original/Data"), recon.join("native-game/runtime-expanded-v14/Data"))
+        Self::expanded(&Self::reconstruction_dir())
     }
 
     /// `reconstruction/` beside this workspace.
@@ -146,15 +155,19 @@ impl DataRoot {
     /// The data-relative path with the on-disk spelling of every component
     /// (`/UI/Default/Menus/MainMenu/MainMenuTop.TGA`).
     pub fn canonical(&self, data_path: &str) -> Option<String> {
+        self.canonical_file(data_path).map(|(name, _)| name)
+    }
+
+    pub(crate) fn canonical_file(&self, data_path: &str) -> Option<(String, PathBuf)> {
         let (layer, real) = self.locate(data_path)?;
         let root = &self.layers.iter().find(|l| l.name == layer)?.root;
-        let rel = real.strip_prefix(root).ok()?.to_path_buf();
+        let rel = real.strip_prefix(root).ok()?;
         let mut out = String::new();
         for c in rel.components() {
             out.push('/');
             out.push_str(&c.as_os_str().to_string_lossy());
         }
-        Some(out)
+        Some((out, real))
     }
 
     /// File names directly inside a data directory, first layer first,
@@ -187,6 +200,9 @@ impl DataRoot {
 /// Returns the path to load (it may still not exist; the caller reports the
 /// missing texture as the original's loader does).
 pub fn resolve_resolution_path(raw: &str, screen_width: i32, exists: impl Fn(&str) -> bool) -> String {
+    if !raw.contains('%') {
+        return raw.to_string();
+    }
     let formatted = raw.replacen("%s", &screen_width.to_string(), 1);
     if exists(&formatted) {
         return formatted;
@@ -208,6 +224,15 @@ pub fn resolve_resolution_path(raw: &str, screen_width: i32, exists: impl Fn(&st
         }
         None => raw.to_string(),
     }
+}
+
+/// UI layout needs the dimensions before texture upload. The longest
+/// supported header ends at the signed height field in a BMP.
+pub(crate) fn header_size(reader: impl std::io::Read) -> Option<(u32, u32)> {
+    use std::io::Read;
+    let mut bytes = Vec::with_capacity(26);
+    reader.take(26).read_to_end(&mut bytes).ok()?;
+    image_size(&bytes)
 }
 
 /// Pixel size of a TGA, PNG, DDS or BMP image from its header.
@@ -244,6 +269,24 @@ pub fn image_size(bytes: &[u8]) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layout_reads_only_the_header_even_for_large_textures() {
+        let mut bmp = [0_u8; 4096];
+        bmp[..2].copy_from_slice(b"BM");
+        bmp[18..22].copy_from_slice(&1920_i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&(-1080_i32).to_le_bytes());
+        let mut stream = std::io::Cursor::new(bmp);
+        assert_eq!(header_size(&mut stream), Some((1920, 1080)));
+        assert_eq!(stream.position(), 26);
+        let mut tga = [0_u8; 18];
+        tga[2] = 2;
+        tga[12] = 88;
+        tga[14] = 44;
+        assert_eq!(header_size(&tga[..]), Some((88, 44)));
+        assert_eq!(header_size(&tga[..17]), None);
+        assert_eq!(resolve_resolution_path("icon.png", 1280, |_| panic!("unexpected disk lookup")), "icon.png");
+    }
 
     #[test]
     fn percent_s_rule() {

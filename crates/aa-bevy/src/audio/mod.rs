@@ -436,7 +436,7 @@ impl manager::World for BattleWorld<'_> {
 
 fn read_vars(reconstruction: &std::path::Path) -> Vars {
     let mut texts = Vec::new();
-    let overlay = reconstruction.join("native-game/runtime-expanded-v14/Data");
+    let overlay = aa_rules::runtime::data_dir(&reconstruction);
     let data = reconstruction.join("assets/original/Data");
     for name in ["UVars.tgi", "UVars_AA.tgi", "AVars.tgi", "AVars_AA.tgi"] {
         let bytes = std::fs::read(overlay.join(name)).or_else(|_| std::fs::read(data.join(name)));

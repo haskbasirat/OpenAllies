@@ -1,5 +1,6 @@
 //! Original textures (as the converted PNGs the wgpu client also reads),
-//! decoded in parallel with a box-filtered mip chain.
+//! decoded in parallel. Scenery keeps the matching DDS mip chain, with
+//! box-filtering for converted images without matching source levels.
 use aa_assets::AssetStore;
 use anyhow::{Context, Result};
 use bevy::asset::RenderAssetUsages;
@@ -27,12 +28,14 @@ pub fn set_biome_subfolder(subfolder: Option<&str>) {
 }
 
 /// The biome variant of `url`, when the current subfolder has one.
-fn biome_variant(store: &AssetStore, url: &str, subfolder: &str) -> Option<PathBuf> {
+fn biome_variant(store: &AssetStore, url: &str, subfolder: &str) -> Option<(String, PathBuf)> {
     if subfolder.is_empty() {
         return None;
     }
     let (folder, file) = url.rsplit_once('/')?;
-    store.resolve_url(&format!("{folder}/{subfolder}/{file}")).ok()
+    let variant = format!("{folder}/{subfolder}/{file}");
+    let path = store.resolve_url(&variant).ok()?;
+    Some((variant, path))
 }
 
 /// How a texture is sampled and what its alpha means.
@@ -133,10 +136,26 @@ pub fn load(store: &AssetStore, url: &str, kind: Kind) -> Result<Image> {
     load_for_biome(store, url, kind, &active)
 }
 
+/// Alpha-tested foliage in particular depends on the authored coverage at
+/// each distance. Look up the same biome variant and active art overlay as
+/// the PNG. The scene's Requests deduplicate this work across all instances.
+fn scenery_mips(store: &AssetStore, url: &str, width: u32, height: u32, base: &[u8]) -> Option<Vec<u8>> {
+    let rel = url.strip_prefix("/assets/converted/textures/")?;
+    let (folder, _) = rel.split_once('/')?;
+    let (stem, ext) = rel.rsplit_once('.')?;
+    if !folder.eq_ignore_ascii_case("Doodads") || !ext.eq_ignore_ascii_case("png") {
+        return None;
+    }
+    let source = store.resolve_url(&format!("/assets/original/Data/{stem}.dds")).ok()?;
+    let bytes = std::fs::read(source).ok()?;
+    aa_assets::convert::matching_dds_mips(&bytes, width, height, base).ok()
+}
+
 fn load_for_biome(store: &AssetStore, url: &str, kind: Kind, subfolder: &str) -> Result<Image> {
-    let path = match biome_variant(store, url, subfolder) {
-        Some(path) => path,
-        None => store.resolve_url(url)?,
+    let variant = biome_variant(store, url, subfolder);
+    let (url, path) = match &variant {
+        Some((variant, path)) => (variant.as_str(), path.clone()),
+        None => (url, store.resolve_url(url)?),
     };
     let mut rgba = image::open(&path)?.to_rgba8();
     if let Kind::Team(team) = kind {
@@ -150,6 +169,16 @@ fn load_for_biome(store: &AssetStore, url: &str, kind: Kind, subfolder: &str) ->
     }
     let (width, height) = rgba.dimensions();
     let mut data = rgba.into_raw();
+    let (data, levels) = if kind == Kind::Color && let Some(mips) = scenery_mips(store, url, width, height, &data) {
+        (mips, width.max(height).ilog2() + 1)
+    } else {
+        let levels = append_box_mips(&mut data, width, height);
+        (data, levels)
+    };
+    Ok(texture_image(width, height, data, levels, kind))
+}
+
+fn append_box_mips(data: &mut Vec<u8>, width: u32, height: u32) -> u32 {
     let mut levels = 1;
     let (mut w, mut h) = (width, height);
     let mut level = data.clone();
@@ -174,6 +203,10 @@ fn load_for_biome(store: &AssetStore, url: &str, kind: Kind, subfolder: &str) ->
         (w, h) = (nw, nh);
         levels += 1;
     }
+    levels
+}
+
+pub(crate) fn texture_image(width: u32, height: u32, data: Vec<u8>, levels: u32, kind: Kind) -> Image {
     let format = if kind == Kind::Mask { TextureFormat::Rgba8Unorm } else { TextureFormat::Rgba8UnormSrgb };
     let mut image = Image::new(
         Extent3d { width, height, depth_or_array_layers: 1 },
@@ -202,5 +235,35 @@ fn load_for_biome(store: &AssetStore, url: &str, kind: Kind, subfolder: &str) ->
         anisotropy_clamp: 1,
         ..default()
     });
-    Ok(image)
+    image
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converted_texture_fallback_keeps_the_box_filter() {
+        let mut pixels = vec![3, 15, 28, 0, 8, 8, 12, 255];
+        assert_eq!(append_box_mips(&mut pixels, 2, 1), 2);
+        assert_eq!(&pixels[8..], &[6, 12, 20, 128]);
+    }
+
+    #[test]
+    fn chaparral_uses_the_shipped_leaf_and_shrub_mips() {
+        let Some(root) = crate::ui::reconstruction_root() else { return };
+        let Ok(store) = AssetStore::open(root) else { return };
+        for (stem, levels, alpha) in [
+            ("ChaparralTrees/ChapparalTreeBase", 10, 176),
+            ("ChaparralBushesDry/ChaparralBushes", 9, 187),
+        ] {
+            let url = format!("/assets/converted/textures/Doodads/Chaparral/{stem}.png");
+            if store.resolve_url(&url).is_err() || store.resolve_url(&format!("/assets/original/Data/Doodads/Chaparral/{stem}.dds")).is_err() {
+                continue;
+            }
+            let image = load_for_biome(&store, &url, Kind::Color, "").unwrap();
+            assert_eq!(image.texture_descriptor.mip_level_count, levels);
+            assert_eq!(image.data.unwrap().last(), Some(&alpha));
+        }
+    }
 }

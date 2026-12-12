@@ -60,29 +60,33 @@ fn rig_source(text: &str) -> Option<String> {
     Some(rest[start..end].to_owned())
 }
 
-impl Bones {
-    pub fn new(rig_dir: Option<&Path>, data_root: PathBuf) -> Self {
-        let mut rig_files = HashMap::new();
-        if let Some(rig_dir) = rig_dir {
-            for dir in [rig_dir.to_path_buf(), rig_dir.join("game")] {
-                let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if !path.to_string_lossy().ends_with(".rig.json") {
-                        continue;
-                    }
-                    // Only the head of the file is needed for the source field.
-                    let Ok(text) = read_head(&path) else { continue };
-                    if let Some(source) = rig_source(&text) {
-                        let key = source.to_ascii_lowercase().replace('\\', "/");
-                        let is_game = dir.ends_with("game");
-                        if is_game || !rig_files.contains_key(&key) {
-                            rig_files.insert(key, path);
-                        }
-                    }
+/// The actor and effect loaders must select the same file. Look up the
+/// model name without reading entire animation tracks on the loading frame.
+pub(crate) fn rig_index(rig_dir: &Path) -> HashMap<String, PathBuf> {
+    let mut files = HashMap::new();
+    for dir in [rig_dir.to_path_buf(), rig_dir.join("game")] {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.to_string_lossy().ends_with(".rig.json") {
+                continue;
+            }
+            let Ok(file) = std::fs::File::open(&path) else { continue };
+            if let Some(source) = read_source(file) {
+                let key = source.to_ascii_lowercase().replace('\\', "/");
+                // game/ rigs include the battle clips and take precedence.
+                if dir.ends_with("game") || !files.contains_key(&key) {
+                    files.insert(key, path);
                 }
             }
         }
+    }
+    files
+}
+
+impl Bones {
+    pub fn new(rig_dir: Option<&Path>, data_root: PathBuf) -> Self {
+        let rig_files = rig_dir.map(rig_index).unwrap_or_default();
         Self { rig_files, data_root, cache: HashMap::new() }
     }
 
@@ -133,13 +137,27 @@ impl Bones {
     }
 }
 
-fn read_head(path: &Path) -> std::io::Result<String> {
+fn read_source(mut file: impl std::io::Read) -> Option<String> {
     use std::io::Read;
-    let mut f = std::fs::File::open(path)?;
-    let mut buf = vec![0u8; 4096];
-    let n = f.read(&mut buf)?;
-    buf.truncate(n);
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    let mut buf = Vec::with_capacity(4096);
+    file.by_ref().take(4096).read_to_end(&mut buf).ok()?;
+    let source = rig_source(&String::from_utf8_lossy(&buf));
+    if source.is_some() || buf.len() < 4096 {
+        return source;
+    }
+    // Custom exports can place source after other fields or split a UTF-8
+    // character at the boundary. Preserve the original bytes for the retry.
+    file.read_to_end(&mut buf).ok()?;
+    rig_source(std::str::from_utf8(&buf).ok()?)
+}
+
+#[test]
+fn rig_index_skips_animation_tracks_and_handles_late_headers() {
+    let mut head = std::io::Cursor::new(format!(r#"{{"source":"unit.nif","tracks":"{}"}}"#, "x".repeat(8192)));
+    assert_eq!(read_source(&mut head).as_deref(), Some("unit.nif"));
+    assert_eq!(head.position(), 4096);
+    let late = format!(r#"{{"other":"{}","source":"custom.nif"}}"#, "x".repeat(4072));
+    assert_eq!(read_source(late.as_bytes()).as_deref(), Some("custom.nif"));
 }
 
 impl RigBones {

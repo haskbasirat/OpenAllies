@@ -409,6 +409,29 @@ fn own_tags(nif: &NifFile, o: &NifObject) -> [bool; 3] {
     })
 }
 
+/// A stencil caster comes from the NIF's shadow helpers, which the colour
+/// mesh conversion deliberately excludes. Preserve the caller's fallback for
+/// files we cannot read or which have no identifiable geometry.
+pub fn has_shadow_geometry(bytes: &[u8]) -> Option<bool> {
+    let nif = nif::load(bytes).ok()?;
+    let mut has_geometry = false;
+    for object in &nif.objects {
+        if !is_kind_of(object.class, "NiAVObject") {
+            continue;
+        }
+        has_geometry |= is_kind_of(object.class, "NiTriBasedGeom");
+        // 879A90 accepts Sg and Sg2 on geometry or its owning node. Sgv
+        // identifies a preprocessed shadow helper in the converted data.
+        let [_, sg, sg2] = own_tags(&nif, object);
+        if sg || sg2 || object.fields.links("extra_data_list").unwrap_or_default().iter().any(|&link| {
+            nif.object(link).is_some_and(|extra| extra.fields.string("extra_name").flatten().is_some_and(|s| s == b"Sgv"))
+        }) {
+            return Some(true);
+        }
+    }
+    has_geometry.then_some(false)
+}
+
 /// The tags in force on an object: 879A90 resets them at any object that is not a geometry.
 #[derive(Clone, Copy, Default)]
 struct TagContext {
@@ -807,11 +830,45 @@ fn decode_dds(bytes: &[u8]) -> Result<Rgba, String> {
         return Err("not a DDS".into());
     }
     let (height, width) = (le32(bytes, 12)?, le32(bytes, 16)?);
+    let (out, _) = decode_dds_level(bytes, bytes.get(128..).ok_or("truncated DDS")?, width, height)?;
+    Ok((width, height, out))
+}
+
+/// The full RGBA8 mip chain of a matching 2D DDS, largest level first.
+/// Check the selected image first so a replacement PNG or a different
+/// conversion never inherits smaller levels from unrelated artwork.
+pub fn matching_dds_mips(bytes: &[u8], width: u32, height: u32, base: &[u8]) -> Result<Vec<u8>, String> {
+    if bytes.get(..4) != Some(b"DDS ") || le32(bytes, 4)? != 124 || le32(bytes, 112)? != 0 {
+        return Err("expected a 2D DDS".into());
+    }
+    if width == 0 || height == 0 || le32(bytes, 16)? != width || le32(bytes, 12)? != height {
+        return Err("DDS dimensions do not match".into());
+    }
+    let levels = width.max(height).ilog2() + 1;
+    if levels < 2 || le32(bytes, 28)? != levels {
+        return Err("expected a complete DDS mip chain".into());
+    }
+    let mut body = bytes.get(128..).ok_or("truncated DDS")?;
+    let (mut data, size) = decode_dds_level(bytes, body, width, height)?;
+    if data != base {
+        return Err("DDS base pixels do not match".into());
+    }
+    body = &body[size..];
+    for level in 1..levels {
+        let (pixels, size) = decode_dds_level(bytes, body, (width >> level).max(1), (height >> level).max(1))?;
+        data.extend_from_slice(&pixels);
+        body = &body[size..];
+    }
+    Ok(data)
+}
+
+/// Decode one mip and return its byte count in the source. Even a 1x1
+/// compressed mip occupies one complete 4x4 block.
+fn decode_dds_level(bytes: &[u8], body: &[u8], width: u32, height: u32) -> Result<(Vec<u8>, usize), String> {
     let (w, h) = (width as usize, height as usize);
+    let len = w.checked_mul(h).and_then(|n| n.checked_mul(4)).ok_or("invalid DDS dimensions")?;
     let flags = le32(bytes, 80)?;
     let fourcc = bytes.get(84..88).ok_or("truncated DDS")?;
-    let body = bytes.get(128..).ok_or("truncated DDS")?;
-    let mut out = vec![0u8; w * h * 4];
     if flags & 4 != 0 {
         let kind = match fourcc {
             b"DXT1" => 1,
@@ -819,8 +876,11 @@ fn decode_dds(bytes: &[u8]) -> Result<Rgba, String> {
             b"DXT5" => 3,
             other => return Err(format!("unsupported DDS compression {:?}", String::from_utf8_lossy(other))),
         };
-        decode_blocks(kind, body, w, h, &mut out)?;
-        return Ok((width, height, out));
+        let size = w.div_ceil(4) * h.div_ceil(4) * if kind == 1 { 8 } else { 16 };
+        let blocks = body.get(..size).ok_or("truncated DDS")?;
+        let mut out = vec![0u8; len];
+        decode_blocks(kind, blocks, w, h, &mut out)?;
+        return Ok((out, size));
     }
     let bits = le32(bytes, 88)? as usize;
     if bits == 0 || bits % 8 != 0 || bits > 32 {
@@ -835,9 +895,10 @@ fn decode_dds(bytes: &[u8]) -> Result<Rgba, String> {
     if body.len() < w * h * stride {
         return Err("truncated DDS".into());
     }
-    let channel = |p: u32, mask: u32| -> u32 {
+    let mut out = vec![0u8; len];
+    let channel = |p: u32, mask: u32| -> u64 {
         let max = mask >> mask.trailing_zeros();
-        ((p & mask) >> mask.trailing_zeros()) * 255 / max
+        u64::from((p & mask) >> mask.trailing_zeros()) * 255 / u64::from(max)
     };
     for (i, pixel) in body.chunks_exact(stride).take(w * h).enumerate() {
         let mut p = 0u32;
@@ -846,7 +907,7 @@ fn decode_dds(bytes: &[u8]) -> Result<Rgba, String> {
         }
         let d = &mut out[i * 4..i * 4 + 4];
         if luminance {
-            let l = if masks[0] != 0 { channel(p, masks[0]) } else { p & 255 } as u8;
+            let l = if masks[0] != 0 { channel(p, masks[0]) as u8 } else { p as u8 };
             d.copy_from_slice(&[l, l, l, if masks[3] != 0 { channel(p, masks[3]) as u8 } else { 255 }]);
         } else {
             for c in 0..4 {
@@ -854,7 +915,7 @@ fn decode_dds(bytes: &[u8]) -> Result<Rgba, String> {
             }
         }
     }
-    Ok((width, height, out))
+    Ok((out, w * h * stride))
 }
 
 fn decode_565(v: u16) -> [u16; 3] {
@@ -1081,6 +1142,48 @@ mod tests {
         assert_eq!(with_suffix("a/b.c.DDS", ".png"), "a/b.c.png");
         assert_eq!(with_suffix("a/b", ".png"), "a/b.png");
         assert_eq!(with_suffix("b.nif", ""), "b");
+    }
+
+    #[test]
+    fn matching_dds_mips_preserve_small_dxt_blocks_and_reject_replacements() {
+        let mut dds = vec![0u8; 128];
+        dds[..4].copy_from_slice(b"DDS ");
+        for (at, value) in [(4, 124u32), (12, 4), (16, 4), (28, 3), (80, 4)] {
+            dds[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        dds[84..88].copy_from_slice(b"DXT3");
+        for alpha in [0xff, 0x44, 0x11] {
+            dds.extend([alpha; 8]);
+            dds.extend([0; 8]);
+        }
+        let mut base = [0, 0, 0, 255].repeat(16);
+        let pixels = matching_dds_mips(&dds, 4, 4, &base).unwrap();
+        assert_eq!(&pixels[..64], base.as_slice());
+        assert_eq!(&pixels[64..80], &[0, 0, 0, 68].repeat(4));
+        assert_eq!(&pixels[80..], &[0, 0, 0, 17]);
+        assert!(matching_dds_mips(&dds[..dds.len() - 1], 4, 4, &base).is_err());
+        assert!(matching_dds_mips(&dds, 2, 8, &base).is_err());
+        base[3] = 0;
+        assert!(matching_dds_mips(&dds, 4, 4, &base).is_err());
+    }
+
+    #[test]
+    fn matching_dds_mips_keep_authored_bgra_alpha_on_rectangular_textures() {
+        let mut dds = vec![0u8; 128];
+        dds[..4].copy_from_slice(b"DDS ");
+        for (at, value) in [
+            (4, 124u32), (12, 1), (16, 2), (28, 2), (80, 0x41), (88, 32),
+            (92, 0xff0000), (96, 0xff00), (100, 0xff), (104, 0xff000000),
+        ] {
+            dds[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        dds.extend([3, 2, 1, 0, 6, 5, 4, 255, 9, 8, 7, 176]);
+        let base = [1, 2, 3, 0, 4, 5, 6, 255];
+        let pixels = matching_dds_mips(&dds, 2, 1, &base).unwrap();
+        assert_eq!(&pixels[..8], &base);
+        assert_eq!(&pixels[8..], &[7, 8, 9, 176]);
+        dds[28] = 1;
+        assert!(matching_dds_mips(&dds, 2, 1, &base).is_err());
     }
 
     #[test]

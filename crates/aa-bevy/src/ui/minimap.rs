@@ -180,11 +180,27 @@ fn point3(v: &str) -> Option<[f32; 3]> {
 }
 
 fn byte(v: f32) -> u8 {
-    (v.clamp(0.0, 1.0) * 255.0).round() as u8
+    // 0x4324A0 packs float components by truncation.
+    (v.clamp(0.0, 1.0) * 255.0) as u8
 }
 
 fn rgba(c: [f32; 3]) -> [u8; 4] {
     [byte(c[0]), byte(c[1]), byte(c[2]), 255]
+}
+
+/// 0x712900 uses byte multiplication followed by an eight-bit shift for
+/// both the fog multiply and each alpha pass. Even a transparent layer
+/// multiplies the destination by 255/256. The result is always opaque.
+fn multiply(a: u8, b: u8) -> u8 {
+    ((u16::from(a) * u16::from(b)) >> 8) as u8
+}
+
+fn over(dst: &mut [u8], src: &[u8]) {
+    let alpha = u16::from(src[3]);
+    for c in 0..3 {
+        dst[c] = (((255 - alpha) * u16::from(dst[c]) + alpha * u16::from(src[c])) >> 8) as u8;
+    }
+    dst[3] = 255;
 }
 
 impl MinimapArt {
@@ -328,8 +344,9 @@ impl MinimapArt {
             self.base = px.clone();
             self.fogged = px.clone();
             self.objects = vec![0u8; t * t * 4];
-            let mut img = super::tex::make_image(t as u32, t as u32, px, super::tex::Variant::default(), true);
-            img.sampler = bevy::image::ImageSampler::linear();
+            // Keep the UI's POINT sampler. Smoothing this image loses the
+            // single-texel outlines of city flags, HQs and supply borders.
+            let img = super::tex::make_image(t as u32, t as u32, px, super::tex::Variant::default(), true);
             self.image = Some(images.add(img));
             self.fog_at = f32::NEG_INFINITY;
             self.supply_at = f32::NEG_INFINITY;
@@ -418,9 +435,9 @@ impl MinimapArt {
             return;
         }
         // the objects over the layers below them
-        for i in (0..px.len()).step_by(4) {
-            let src = if self.objects[i + 3] != 0 { &self.objects[i..i + 4] } else { &self.fogged[i..i + 4] };
-            px[i..i + 4].copy_from_slice(src);
+        px.copy_from_slice(&self.fogged);
+        for (dst, src) in px.chunks_exact_mut(4).zip(self.objects.chunks_exact(4)) {
+            over(dst, src);
         }
     }
 
@@ -473,23 +490,17 @@ impl MinimapArt {
                 let s = |x: usize, y: usize| tone(shade[y * fw + x]);
                 let v = s(x0, y0) * (1.0 - wx) * (1.0 - wy) + s(x1, y0) * wx * (1.0 - wy) + s(x0, y1) * (1.0 - wx) * wy + s(x1, y1) * wx * wy;
                 // 0x4324A0: the tone as a byte (truncated)
-                let fog = u16::from((v * 255.0).clamp(0.0, 255.0) as u8);
+                let fog = byte(v);
                 let i = ((t - 1 - ty) * t + tx) * 4;
                 for c in 0..3 {
-                    px[i + c] = ((u16::from(self.base[i + c]) * fog) / 255) as u8;
+                    px[i + c] = multiply(self.base[i + c], fog);
                 }
             }
         }
         // 0x712900 mode 1: the supply layer blended by its alpha
         let green = self.supply_color.map(byte);
-        if self.supply_alpha.len() * 4 == px.len() {
-            for (i, &a) in self.supply_alpha.iter().enumerate().filter(|(_, a)| **a != 0) {
-                let a = u16::from(a);
-                for c in 0..3 {
-                    let d = u16::from(px[i * 4 + c]);
-                    px[i * 4 + c] = (((255 - a) * d + u16::from(green[c]) * a) >> 8) as u8;
-                }
-            }
+        for (dst, &a) in px.chunks_exact_mut(4).zip(&self.supply_alpha) {
+            over(dst, &[green[0], green[1], green[2], a]);
         }
         true
     }
@@ -696,7 +707,6 @@ impl MinimapArt {
             let (cx, cy) = ((at.x * sx) as i32, (at.y * sy) as i32);
             if let Some(px) = self.icon(data, &icon) {
                 let (w, h, rgba) = (px.w, px.h, px.rgba.clone());
-                let m = |a: u8, b: u8| ((u16::from(a) * u16::from(b)) >> 8) as u8;
                 for row in 0..h {
                     for col in 0..w {
                         let k = ((row * w + col) * 4) as usize;
@@ -709,8 +719,8 @@ impl MinimapArt {
                             continue;
                         }
                         let i = ((t - 1 - y as usize) * t + x as usize) * 4;
-                        let a = [m(src[0], s[0]), m(src[1], s[1]), m(src[2], s[2]), 0xFF];
-                        let b = [m(dst[0], s[0]), m(dst[1], s[1]), m(dst[2], s[2]), 0xFF];
+                        let a = [multiply(src[0], s[0]), multiply(src[1], s[1]), multiply(src[2], s[2]), 0xFF];
+                        let b = [multiply(dst[0], s[0]), multiply(dst[1], s[1]), multiply(dst[2], s[2]), 0xFF];
                         self.flashes.insert(0, (i, a, b));
                     }
                 }
@@ -856,13 +866,12 @@ fn blit(r: &mut Raster, icon: &IconPixels, at: Vec2, s: f32, c: [u8; 4], p: u8) 
             if r.prio[i] >= p || src[3] == 0 {
                 continue;
             }
-            let m = |a: u8, b: u8| ((u16::from(a) * u16::from(b)) >> 8) as u8;
-            r.px[i] = if white { [0xFF, 0xFF, 0xFF, 0xFF] } else { [m(src[0], c[0]), m(src[1], c[1]), m(src[2], c[2]), 0xFF] };
+            r.px[i] = if white { [0xFF, 0xFF, 0xFF, 0xFF] } else { [multiply(src[0], c[0]), multiply(src[1], c[1]), multiply(src[2], c[2]), 0xFF] };
             r.prio[i] = p;
             // the flash colour times the icon pixel (no white case)
             if let Some(f) = r.flash {
                 let drawn = r.px[i];
-                r.flashes.insert(0, (i, drawn, [m(src[0], f[0]), m(src[1], f[1]), m(src[2], f[2]), 0xFF]));
+                r.flashes.insert(0, (i, drawn, [multiply(src[0], f[0]), multiply(src[1], f[1]), multiply(src[2], f[2]), 0xFF]));
             }
         }
     }
@@ -1032,6 +1041,40 @@ pub fn target_pixels(ui: &aa_ui::ui::Ui) -> u32 {
     size.0.max(size.1).max(1) as u32
 }
 
+/// The minimap's textured quad and camera outline use D3D9's integer
+/// screen pixel centres. The overlay samples at (x + 0.5, y + 0.5).
+/// Apply this only to drawing, keeping the widget's input coordinates.
+fn render_quad(m: &aa_ui::minimap::MiniMap, rect: aa_ui::layout::Rect) -> [(f32, f32); 3] {
+    aa_ui::minimap::quad(m, rect).map(|(x, y)| (x + 0.5, y + 0.5))
+}
+
+/// 0x5E9490 draws only the part of each camera edge inside the minimap.
+/// Clip in unit-square coordinates before the map-to-diamond transform.
+/// Clamping endpoints individually would draw false lines along the rim
+/// when both ends are outside.
+fn clip_edge(a: Vec2, b: Vec2) -> Option<(Vec2, Vec2)> {
+    let d = b - a;
+    if !a.is_finite() || !d.is_finite() || d == Vec2::ZERO {
+        return None;
+    }
+    let (mut start, mut end) = (0.0f32, 1.0f32);
+    for (p, step) in [(a.x, d.x), (a.y, d.y)] {
+        if step == 0.0 {
+            if !(0.0..=1.0).contains(&p) {
+                return None;
+            }
+            continue;
+        }
+        let (lo, hi) = (-p / step, (1.0 - p) / step);
+        start = start.max(lo.min(hi));
+        end = end.min(lo.max(hi));
+        if start >= end {
+            return None;
+        }
+    }
+    Some((a + d * start, a + d * end))
+}
+
 /// The minimap content for this frame. `view` is the camera's view on the
 /// ground (native points of the window corners, clockwise from top left).
 pub fn draw(ui: &aa_ui::ui::Ui, art: &mut MinimapArt, b: &Battle, rect: aa_ui::layout::Rect, view: Option<[Vec2; 4]>) -> Option<MinimapDraw> {
@@ -1040,21 +1083,78 @@ pub fn draw(ui: &aa_ui::ui::Ui, art: &mut MinimapArt, b: &Battle, rect: aa_ui::l
         Some(aa_ui::controls::Control::MiniMap(m)) => m.clone(),
         _ => aa_ui::minimap::MiniMap::default(),
     };
-    let quad = aa_ui::minimap::quad(&m, rect);
+    let quad = render_quad(&m, rect);
     let map = &b.world.map;
     let (mw, mh) = (map.width as f32 * map.cell_size, map.height as f32 * map.cell_size);
     if mw <= 0.0 || mh <= 0.0 {
         return None;
     }
-    let [p0, p1, p2] = quad;
-    let pt = |u: f32, v: f32| (p0.0 + u * (p2.0 - p1.0) + v * (p1.0 - p0.0), p0.1 + u * (p2.1 - p1.1) + v * (p1.1 - p0.1));
-    let mut lines = Vec::new();
+    let pt = |p: Vec2| aa_ui::minimap::point(&quad, p.x, p.y);
+    let mut lines = Vec::with_capacity(4);
     if let Some(v) = view {
         let c = [art.white[0], art.white[1], art.white[2], 1.0];
+        let v = v.map(|p| p / Vec2::new(mw, mh));
         for i in 0..4 {
-            let (a, e) = (v[i], v[(i + 1) % 4]);
-            lines.push((pt(a.x / mw, a.y / mh), pt(e.x / mw, e.y / mh), c));
+            if let Some((a, e)) = clip_edge(v[i], v[(i + 1) % 4]) {
+                lines.push((pt(a), pt(e), c));
+            }
         }
     }
     Some(MinimapDraw { quad, lines, has_terrain: art.image.is_some() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terrain_and_icon_channels_follow_the_byte_compositor() {
+        let terrain = |color: [f32; 3], fog| {
+            let [r, g, b] = color.map(|v| multiply(byte(v), byte(fog)));
+            let mut pixel = [r, g, b, 255];
+            over(&mut pixel, &[0, 255, 0, 0]);
+            over(&mut pixel, &[0; 4]);
+            pixel
+        };
+        // Original temperate_grass01 and temperate_forestdeciduous01.
+        assert_eq!(terrain([0.451, 0.604, 0.294], FOG_VISIBLE), [112, 151, 71, 255]);
+        assert_eq!(terrain([0.451, 0.604, 0.294], FOG_EXPLORED), [77, 105, 49, 255]);
+        assert_eq!(terrain([0.259, 0.384, 0.169], FOG_EXPLORED), [43, 65, 27, 255]);
+        assert_eq!(terrain([1.; 3], FOG_UNEXPLORED), [0, 0, 0, 255]);
+        let mut dst = [100, 128, 200, 255];
+        over(&mut dst, &[0, 255, 0, 127]);
+        assert_eq!(dst, [50, 190, 100, 255]);
+        let allied = [0.106, 0.192, 0.510].map(|v| multiply(183, byte(v)));
+        over(&mut dst, &[allied[0], allied[1], allied[2], 255]);
+        assert_eq!(dst, [18, 33, 91, 255]);
+    }
+
+    #[test]
+    fn city_flags_and_hq_sample_the_same_texels_as_the_widget() {
+        let m = aa_ui::minimap::MiniMap { orientation: aa_ui::minimap::normalize(1., -1.), ..default() };
+        let rect = aa_ui::layout::Rect::new(112.5, 777.65625, 487.5, 1058.90625);
+        let quad = render_quad(&m, rect);
+        let texel = |x: f32, y: f32| {
+            let (u, v) = aa_ui::minimap::inverse(&quad, (x + 0.5, y + 0.5));
+            ((u * m.size.0 as f32) as i32, (v * m.size.1 as f32) as i32)
+        };
+        // Ground coordinates in the 1920x1080 Berlin frame.
+        assert_eq!(texel(300., 918.), (85, 86));
+        assert_eq!(texel(328., 847.), (59, 146));
+        assert_eq!(texel(226., 907.), (33, 47));
+        assert_eq!(texel(231., 908.), (37, 50));
+    }
+
+    #[test]
+    fn camera_edges_intersect_the_diamond_without_false_perimeter_lines() {
+        let edge = |a, b| clip_edge(Vec2::new(a, 0.25), Vec2::new(b, 0.25));
+        let left = Vec2::new(0., 0.25);
+        let right = Vec2::new(1., 0.25);
+        assert_eq!(edge(-1., 3.), Some((left, right)));
+        assert_eq!(edge(3., -1.), Some((right, left)));
+        assert_eq!(edge(-1., 0.5), Some((left, Vec2::new(0.5, 0.25))));
+        assert_eq!(edge(-1., -0.5), None);
+        assert_eq!(clip_edge(Vec2::new(-1., -1.), Vec2::new(-1., 2.)), None);
+        assert_eq!(clip_edge(Vec2::new(0., 0.), Vec2::new(1., 1.)), Some((Vec2::ZERO, Vec2::ONE)));
+    }
 }

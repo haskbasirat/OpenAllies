@@ -1,8 +1,8 @@
 //! The object display's 3D views (the CompanyDisplay `PortraitButton/
 //! Portrait` and `BannerButton/Banner` model widgets, `0x624270` /
 //! `0x624DA0`):
-//! * the portrait: the model the HUD names (a leader's `<thing>_portrait`
-//!   Thing, e.g. Units/GER/GERInfantryCo/GERInfantryCOPortrait.nif, else the
+//! * the portrait: the model the HUD names (the general or the leader's
+//!   portrait Thing, e.g. Units/GER/GERInfantryCo/GERInfantryCOPortrait.nif, else the
 //!   selected object's own model) rendered into an image the UI draws in
 //!   the widget's rectangle. A portrait NIF's own NiCamera (its transform
 //!   and frustum) frames it; any other model is framed as the ModelVE
@@ -11,8 +11,11 @@
 //! * the banner: the selected organization's composed banner (the same
 //!   layers the world banner shows) drawn as an image.
 //!
-//! Not done: the portraits' idle / fidget / talk animations (the KF files
-//! beside the portrait NIF); the portrait is drawn in its bind pose.
+//! Portraits with matching ObjectAnimation declarations and KF tracks
+//! play those sequences. Other models retain the static-view fast path.
+mod fit;
+mod motion;
+
 use super::render::UiDraw;
 use crate::look::OriginalMaterial;
 use bevy::camera::RenderTarget;
@@ -33,6 +36,7 @@ struct NifCamera {
     up: Vec3,
     /// Vertical field of view (rad) from the frustum top / bottom.
     fov: f32,
+    aspect: f32,
     near: f32,
     far: f32,
 }
@@ -40,6 +44,7 @@ struct NifCamera {
 struct PortraitModel {
     parts: Vec<(Handle<Mesh>, Handle<OriginalMaterial>)>,
     camera: Option<NifCamera>,
+    motion: Option<motion::Motion>,
     min: Vec3,
     max: Vec3,
 }
@@ -50,6 +55,7 @@ struct PreparedPortrait {
     parts: Vec<(Mesh, aa_assets::Material, Option<usize>)>,
     textures: Vec<Image>,
     camera: Option<NifCamera>,
+    motion: Option<motion::Motion>,
     min: Vec3,
     max: Vec3,
 }
@@ -64,6 +70,8 @@ pub struct Portraits {
     render_frames: u8,
     render_until: f64,
     image: Option<Handle<Image>>,
+    selected: Option<aa_play::Unit>,
+    player: Option<motion::Player>,
 }
 
 /// Native (x, y, z up) -> render (x, z, -y).
@@ -75,11 +83,8 @@ fn f(bits: u32) -> f32 {
     f32::from_bits(bits)
 }
 
-/// The first NiCamera of a NIF with its world transform (the parent chain
-/// composed: p' = R s p + t).
-fn nif_camera(bytes: &[u8]) -> Option<NifCamera> {
-    let file = aa_formats::nif::load(bytes).ok()?;
-    let ci = file.objects.iter().position(|o| o.is("NiCamera"))?;
+/// Parent chain composed in native coordinates: p' = R s p + t.
+fn world_transform(file: &aa_formats::nif::NifFile, ci: usize) -> Option<(Mat3, f32, Vec3)> {
     let local = |i: usize| -> Option<(Mat3, f32, Vec3)> {
         let o = &file.objects[i];
         let t = o.fields.f32s("translation")?;
@@ -106,19 +111,62 @@ fn nif_camera(bytes: &[u8]) -> Option<NifCamera> {
         rot *= m;
         scale *= s;
     }
+    Some((rot, scale, pos))
+}
+
+/// The first NiCamera of a portrait NIF with its world transform.
+fn nif_camera(file: &aa_formats::nif::NifFile) -> Option<NifCamera> {
+    let ci = file.objects.iter().position(|o| o.is("NiCamera"))?;
+    let (rot, _, pos) = world_transform(file, ci)?;
     let fr = file.objects[ci].fields.f32s("frustum")?;
+    let (left, right) = (f(fr[0]), f(fr[1]));
     let (top, bottom, near, far) = (f(fr[2]), f(fr[3]), f(fr[4]), f(fr[5]));
+    let aspect = ((right - left) / (top - bottom)).abs();
+    if !aspect.is_finite() || aspect <= 0.0 {
+        return None;
+    }
     // Gamebryo cameras look down their local +X with +Y up
     let dir = to_render(rot * Vec3::X).normalize_or_zero();
     let up = to_render(rot * Vec3::Y).normalize_or_zero();
     let fov = (top.atan() - bottom.atan()).abs().max(0.05);
-    Some(NifCamera { eye: to_render(pos), dir, up, fov, near: near.max(0.01), far: far.max(near + 1.0) })
+    Some(NifCamera { eye: to_render(pos), dir, up, fov, aspect, near: near.max(0.01), far: far.max(near + 1.0) })
+}
+
+#[test]
+#[ignore = "requires the supplied character portrait models"]
+fn character_cameras_keep_their_square_frustum_in_a_widescreen_panel() {
+    use bevy::camera::CameraProjection;
+    let data = aa_ui::fs::DataRoot::workspace_default();
+    for model in ["Generals/GER/Manstein/MansteinPortrait.nif", "Units/GER/GERInfantryCo/GERInfantryCOPortrait.nif"] {
+        let file = aa_formats::nif::load(&data.read(model).unwrap()).unwrap();
+        let c = nif_camera(&file).unwrap();
+        assert_eq!(c.aspect, 1.0);
+        let mut lens = crate::camera::NativeProjection::fixed(PerspectiveProjection {
+            fov: c.fov, aspect_ratio: c.aspect, near: c.near, far: c.far, ..default()
+        });
+        let before = lens.get_clip_from_view();
+        lens.update(200., 143.);
+        assert_eq!(before, lens.get_clip_from_view());
+        assert_eq!(before.x_axis.x, before.y_axis.y);
+    }
 }
 
 impl PreparedPortrait {
-    fn decode(path: &str, root: &std::path::Path, data: &aa_ui::fs::DataRoot) -> Option<Self> {
+    fn decode(path: &str, root: &std::path::Path, data: &aa_ui::fs::DataRoot, game: Option<&aa_play::GameData>) -> Option<Self> {
         let store = crate::preload::store(root).ok()?;
-        let model = store.load_model(path).ok()?.prepare().ok()?;
+        let model = store.load_model(path).ok()?.prepare_serial().ok()?;
+        let file = data.read(path).ok().and_then(|bytes| aa_formats::nif::load(&bytes).ok());
+        // The truck NIF, for example, has an unrelated camera.
+        let is_portrait = path.to_ascii_lowercase().contains("portrait");
+        let def = game.and_then(|g| g.defs.iter().find(|d| (!is_portrait || d.id.ends_with("_portrait"))
+            && d.model.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(path))));
+        let portrait = file.as_ref().filter(|_| is_portrait);
+        let camera = portrait.and_then(nif_camera);
+        let motion = portrait.and_then(|file| {
+            let def = def?;
+            let converted: Vec<_> = model.meshes.iter().filter(|m| !m.indices.is_empty()).map(|m| (m.name.clone(), m.vertices.len())).collect();
+            motion::Motion::load(data, path, &def.id, file, &converted)
+        });
         let mut parts = Vec::new();
         let mut textures = Vec::new();
         let mut slots = HashMap::new();
@@ -137,15 +185,20 @@ impl PreparedPortrait {
                     Some(textures.len() - 1)
                 })
             });
-            parts.push((crate::scene::model_mesh(&mesh), mesh.material, texture));
+            let mut geometry = crate::scene::model_mesh(&mesh);
+            if motion.is_some() {
+                geometry.asset_usage |= bevy::asset::RenderAssetUsages::MAIN_WORLD;
+            }
+            parts.push((geometry, mesh.material, texture));
         }
         if parts.is_empty() {
             return None;
         }
-        // The truck NIF, for example, has an unrelated camera.
-        let camera = path.to_ascii_lowercase().contains("portrait").then(|| data.find(path)).flatten()
-            .and_then(|p| std::fs::read(p).ok()).and_then(|b| nif_camera(&b));
-        Some(Self { parts, textures, camera, min, max })
+        if camera.is_none() {
+            let ground = def.and_then(|d| fit::ground_size(data, path, &d.id)).unwrap_or_default();
+            (min, max) = fit::bounds(file.as_ref(), min, max, ground);
+        }
+        Some(Self { parts, textures, camera, motion, min, max })
     }
 
     fn upload(self, meshes: &mut Assets<Mesh>, materials: &mut Assets<OriginalMaterial>, images: &mut Assets<Image>) -> PortraitModel {
@@ -156,12 +209,12 @@ impl PreparedPortrait {
             mat.extension.params.sun.w = 1.0;
             (meshes.add(mesh), materials.add(mat))
         }).collect();
-        PortraitModel { parts, camera: self.camera, min: self.min, max: self.max }
+        PortraitModel { parts, camera: self.camera, motion: self.motion, min: self.min, max: self.max }
     }
 }
 
 impl Portraits {
-    fn request(&mut self, path: &str, front: &super::front::Front) {
+    fn request(&mut self, path: &str, front: &super::front::Front, battle: Option<&crate::session::Battle>) {
         // One outstanding decode bounds memory while rapidly changing units.
         // When it completes only the currently selected portrait is shown.
         if self.loading.is_some() || self.models.contains_key(path) {
@@ -169,8 +222,9 @@ impl Portraits {
         }
         let root = front.root.clone();
         let data = front.ui.store.root.clone();
+        let game = battle.map(|b| b.world.data.clone());
         let model = path.to_owned();
-        match std::thread::Builder::new().name("portrait".into()).spawn(move || PreparedPortrait::decode(&model, &root, &data)) {
+        match std::thread::Builder::new().name("portrait".into()).spawn(move || PreparedPortrait::decode(&model, &root, &data, game.as_deref())) {
             Ok(job) => self.loading = Some((path.to_owned(), job)),
             Err(e) => {
                 warn!("portrait {path}: {e}");
@@ -196,7 +250,67 @@ impl Portraits {
         self.render_frames = 0;
         self.render_until = 0.0;
         self.shown = None;
+        self.player = None;
+        self.selected = None;
     }
+}
+
+/// The HUD stashes CompanyDisplay until an actual selection. Its template
+/// is already loaded, so the first render target can still be prepared
+/// offscreen at the exact size of the model viewport inside its border.
+fn warm_rect(ui: &aa_ui::ui::Ui) -> Option<aa_ui::layout::Rect> {
+    use aa_ui::{layout::layout_ve, ve::ViewElement};
+    let unit = ui.store.template("UnitDisplay")?;
+    let button = unit.child("PortraitButton")?;
+    let mut frame = ViewElement::load(button.child("View")?).ok()?.layout;
+    let mut model = ViewElement::load(button.child("Portrait")?.child("Model")?).ok()?.layout;
+    layout_ve(&mut frame, None, ui.screen, ui.reference, ui.precision);
+    layout_ve(&mut model, Some(&frame), ui.screen, ui.reference, ui.precision);
+    let rect = model.outer.rect;
+    (rect.r > rect.l && rect.b > rect.t).then_some(rect)
+}
+
+/// Match the voice system's selection gate. In the installed definitions
+/// the Corps selection requests talk1, a deployed division only plays audio.
+fn selected_clip<'a>(b: &crate::session::Battle, fx: &'a crate::effects::FxData, unit: aa_play::Unit) -> Option<&'a str> {
+    let (def, owner) = match unit {
+        aa_play::Unit::Actor(id) => {
+            let a = b.world.actor(id)?;
+            (a.def, a.kingdom?)
+        }
+        aa_play::Unit::Org(id) => {
+            let o = b.world.orgs.get(id as usize)?;
+            (o.def, o.kingdom)
+        }
+    };
+    if owner != b.local { return None; }
+    fx.0.actors.get(&b.world.data.def(def).id.to_ascii_lowercase())?.selected.iter()
+        .find(|f| f.kind == "PLAY_OBJECT_ANIMATION" && f.frequency > 0).map(|f| f.ids.as_str())
+}
+
+pub(super) struct Warmup {
+    model: String,
+    rect: aa_ui::layout::Rect,
+}
+
+/// Only a real widget can publish the image or start selection animation.
+/// The loading screen can prime the offscreen camera once a battle exists.
+fn portrait_target<'a>(
+    page: super::front::Page,
+    in_battle: bool,
+    widget: Option<(aa_ui::layout::Rect, &'a String)>,
+    initial: Option<&'a Warmup>,
+) -> Option<(aa_ui::layout::Rect, &'a String, bool)> {
+    use super::front::Page;
+    if matches!(page, Page::Game | Page::Campaign)
+        && let Some((rect, model)) = widget
+    {
+        return Some((rect, model, true));
+    }
+    if in_battle && matches!(page, Page::Loading | Page::Game) {
+        return initial.map(|prime| (prime.rect, &prime.model, false));
+    }
+    None
 }
 
 /// The portrait and banner views of this frame's draw list.
@@ -205,7 +319,8 @@ pub fn update(
     mut commands: Commands,
     mut p: ResMut<Portraits>,
     battle: Option<Res<crate::session::Battle>>,
-    mut initial: Local<Option<String>>,
+    fx: Option<Res<crate::effects::FxData>>,
+    mut initial: Local<Option<Warmup>>,
     mut draw: ResMut<UiDraw>,
     front: Res<super::front::Front>,
     time: Res<Time>,
@@ -220,15 +335,19 @@ pub fn update(
     // The local Corps is usually the first selection. Resolve the model from
     // this battle, and never publish a portrait until the HUD asks for it.
     if let Some(b) = battle.as_ref().filter(|b| b.is_added()) {
-        *initial = b.world.actors.iter().find_map(|a| {
+        p.clear(&mut commands);
+        let first = b.world.actors.iter().find_map(|a| {
             if !a.alive || a.kingdom != Some(b.local) || a.org.is_some() {
                 return None;
             }
             let def = b.world.data.def(a.def);
-            (def.class == Some(aa_play::DefClass::Building) && !def.recruits.is_empty()).then(|| def.model.clone()).flatten()
+            (def.class == Some(aa_play::DefClass::Building) && !def.recruits.is_empty())
+                .then(|| super::hud::portrait_model(&b.world, def, a.kingdom)).flatten()
         });
-        if let Some(model) = initial.as_deref() {
-            p.request(model, &front);
+        *initial = None;
+        if let Some(model) = first {
+            p.request(&model, &front, Some(b));
+            *initial = warm_rect(&front.ui).map(|rect| Warmup { model, rect });
         }
     } else if battle.is_none() {
         *initial = None;
@@ -252,23 +371,17 @@ pub fn update(
             draw.group_banners.insert(id, image.clone());
         }
     }
-    let visible = found.is_some();
-    if visible {
+    if found.is_some() && matches!(front.page, super::front::Page::Game | super::front::Page::Campaign) {
         *initial = None;
-    } else if front.page == super::front::Page::Game
-        && let Some(model) = initial.as_ref()
-        && let Some(widget) = front.ui.widget("Root/Game/ControlPanel/ObjectDisplay/CompanyDisplay/PortraitButton/Portrait")
-    {
-        let rect = widget.root.outer.rect;
-        if rect.r > rect.l && rect.b > rect.t {
-            found = Some((rect, model));
-        }
     }
-    let Some((rect, model)) = found.filter(|_| matches!(front.page, super::front::Page::Game | super::front::Page::Campaign)) else {
-        // Keep one completed static view in the battle. Reselecting the
-        // same model can reuse the image without another 3D render pass.
+    let Some((rect, model, visible)) = portrait_target(front.page, battle.is_some(), found, initial.as_ref()) else {
+        p.player = None;
+        p.selected = None;
+        // Keep one completed view in the battle. A static model can reuse
+        // the image. A portrait will restart when it becomes visible.
         let complete = p.camera.is_some_and(|e| cameras.get(e).is_ok_and(|cam| !cam.is_active));
-        if p.shown.is_some() && !(front.page == super::front::Page::Game && complete) {
+        let keep = complete && battle.is_some() && matches!(front.page, super::front::Page::Loading | super::front::Page::Game);
+        if p.shown.is_some() && !keep {
             p.clear(&mut commands);
         }
         draw.portrait = None;
@@ -278,7 +391,7 @@ pub fn update(
     if p.shown.as_ref().is_none_or(|(path, old_size)| path != model || size != *old_size) {
         p.clear(&mut commands);
         let Some(m) = p.models.get(model).cloned() else {
-            p.request(model, &front);
+            p.request(model, &front, battle.as_deref());
             draw.portrait = None;
             return;
         };
@@ -298,32 +411,10 @@ pub fn update(
             }
         };
         let layer = RenderLayers::layer(PORTRAIT_LAYER);
-        let aspect = size.x as f32 / size.y as f32;
-        let (eye, look, up, fov, near, far) = match m.camera {
-            Some(c) => (c.eye, c.eye + c.dir, if c.up.length_squared() > 0.5 { c.up } else { Vec3::Y }, c.fov, c.near, c.far),
-            None => {
-                // ModelVE fit_model (0x5EA730): the camera on the VE
-                // `position` direction (template_ve.tgi 1,-1,1: native +x,
-                // -y in front of the model, above; render (1,1,1)), looking
-                // at the model origin raised by half the model height. The
-                // distance puts the bounds' top corner (horizontal radius R,
-                // half height h) on the frame edge: sqrt(R^2 + h^2)
-                // sin(pi - atan(h/R) - a - e) / sin(a), with a the half view
-                // angle and e the elevation of the position.
-                let h = ((m.max.y - m.min.y) * 0.5).max(0.05);
-                let r = m.min.x.abs().max(m.max.x.abs()).max(m.min.z.abs()).max(m.max.z.abs()).max(0.05);
-                let fov = 30f32.to_radians();
-                let half = fov * 0.5;
-                let pos = Vec3::new(1.0, -1.0, 1.0);
-                let elevation = std::f32::consts::FRAC_PI_2 - (pos.x.hypot(pos.y) / pos.z).atan();
-                let a = std::f32::consts::PI - (h / r).atan() - half - elevation;
-                let dist = (r * r + h * h).sqrt() * a.sin() / half.sin();
-                let target = Vec3::new(0.0, h, 0.0);
-                let dir = to_render(pos).normalize();
-                let radius = (r * r + h * h).sqrt();
-                (target + dir * dist, target, Vec3::Y, fov, (dist - radius * 2.0).max(0.05), dist + radius * 2.0)
-            }
-        };
+        let NifCamera { eye, dir, up, aspect, fov, near, far } =
+            m.camera.unwrap_or_else(|| fit::camera(m.min, m.max, size));
+        let look = eye + dir;
+        let up = if up.length_squared() > 0.5 { up } else { Vec3::Y };
         // models face the camera's light: from the front, above
         let to_light = ((eye - look).normalize_or_zero() + up * 0.6).normalize_or_zero();
         for (_, mat) in &m.parts {
@@ -336,12 +427,18 @@ pub fn update(
         for (mesh, mat) in &m.parts {
             commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(mat.clone()), layer.clone(), bevy::light::NotShadowCaster, bevy::light::NotShadowReceiver, ChildOf(root)));
         }
+        let lens = PerspectiveProjection { fov, aspect_ratio: aspect, near, far, ..default() };
+        let projection = if m.camera.is_some() {
+            Projection::custom(crate::camera::NativeProjection::fixed(lens))
+        } else {
+            Projection::Perspective(lens)
+        };
         let cam = commands
             .spawn((
                 Camera3d::default(),
                 Camera { order: -10, clear_color: ClearColorConfig::Custom(Color::BLACK), ..default() },
                 RenderTarget::Image(image.clone().into()),
-                Projection::Perspective(PerspectiveProjection { fov, aspect_ratio: aspect, near, far, ..default() }),
+                projection,
                 Transform::from_translation(eye).looking_at(look, up),
                 Msaa::Off,
                 layer,
@@ -349,22 +446,57 @@ pub fn update(
             .id();
         p.entities.push(cam);
         p.camera = Some(cam);
-        // Portraits are currently static bind-pose models; keep the camera active
-        // for at least 8 frames and 0.6s so async pipeline compilation and mesh/texture
-        // upload always finish even at 300+ FPS, then pause until selection changes.
+        // Keep the camera active while async pipeline compilation and
+        // mesh/texture upload finish even at 300+ FPS.
         p.render_frames = 8;
         p.render_until = time.elapsed_secs_f64() + 0.6;
         p.shown = Some(key);
-    } else if let Some(cam_entity) = p.camera {
+    }
+    let selected = battle.as_deref().filter(|_| visible).and_then(|b| b.selection.first().copied());
+    if selected != p.selected {
+        p.selected = selected;
+        p.player = selected.and_then(|unit| {
+            let model = p.models.get(model)?.as_ref()?.clone();
+            let cue = if front.ui.uvars.get_bool("UnitAcknowledgement") {
+                fx.as_deref().and_then(|fx| selected_clip(battle.as_deref()?, fx, unit))
+            } else { None };
+            let seed = match unit { aa_play::Unit::Actor(id) | aa_play::Unit::Org(id) => id };
+            motion::Player::start(model, cue, time.elapsed_secs_f64(), seed)
+        });
+    }
+    let changed = p.player.as_mut().is_some_and(|player| player.sample(time.elapsed_secs_f64(), &mut meshes));
+    if let Some(cam_entity) = p.camera {
         if p.render_frames > 0 {
             p.render_frames -= 1;
         } else if time.elapsed_secs_f64() >= p.render_until
             && let Ok(mut cam) = cameras.get_mut(cam_entity)
-            && cam.is_active
         {
-            cam.is_active = false;
+            if cam.is_active != changed { cam.is_active = changed; }
             *initial = None;
         }
     }
     draw.portrait = p.image.clone().filter(|_| visible && !p.entities.is_empty());
+}
+
+#[cfg(test)]
+mod warmup_tests {
+    use super::{Warmup, portrait_target};
+    use crate::ui::front::Page;
+
+    #[test]
+    fn hidden_camera_primes_only_for_a_battle_and_never_overrides_a_visible_portrait() {
+        let rect = aa_ui::layout::Rect::new(0., 0., 128., 128.);
+        let prime = Warmup { model: "corps".into(), rect };
+        let selected = String::from("selected");
+        let widget = Some((rect, &selected));
+        for page in [Page::Loading, Page::Game] {
+            assert_eq!(portrait_target(page, true, None, Some(&prime)), Some((rect, &prime.model, false)));
+            assert_eq!(portrait_target(page, false, None, Some(&prime)), None);
+        }
+        assert_eq!(portrait_target(Page::Loading, true, widget, Some(&prime)), Some((rect, &prime.model, false)));
+        assert_eq!(portrait_target(Page::Loading, true, widget, None), None);
+        assert_eq!(portrait_target(Page::Game, true, widget, Some(&prime)), Some((rect, &selected, true)));
+        assert_eq!(portrait_target(Page::Campaign, false, widget, None), Some((rect, &selected, true)));
+        assert_eq!(portrait_target(Page::MainMenu, true, widget, Some(&prime)), None);
+    }
 }

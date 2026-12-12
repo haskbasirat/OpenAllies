@@ -3,9 +3,118 @@
 //! priorities); only the output is shaped for Bevy meshes.
 use aa_assets::{PreparedTerrain, TerrainLayerInput, TerrainLayerPlanner, TerrainMap, TerrainTextureLayer};
 use anyhow::{Context, Result};
+use bevy::prelude::{Assets, Res, ResMut, Resource, Vec2, Vec4};
+use bevy::render::storage::ShaderBuffer;
 use rayon::prelude::*;
 use serde::Deserialize;
 use std::collections::BTreeMap;
+mod atlas;
+pub use atlas::batch_transitions;
+
+/// Terrain +4C starts at the biome's maximum speed (724D6C). The cloud
+/// shadow and the water use the same accumulated UV displacement (+50/+54).
+#[derive(Resource, Default)]
+pub(crate) struct CloudScroll {
+    rng: aa_simulation::NativeRng,
+    tick: u64,
+    speed: f32,
+    position: Vec2,
+    pub offset: Option<Vec2>,
+}
+
+impl CloudScroll {
+    pub(crate) fn speed(&self) -> f32 {
+        self.speed
+    }
+
+    fn sample(&mut self, maps: &crate::look::GroundMaps, tick: u64, fraction: f32) -> Vec2 {
+        if tick < self.tick {
+            *self = Self::default();
+        }
+        let [min, max] = maps.cloud_velocity;
+        if self.tick == 0 {
+            self.speed = max;
+        }
+        // 71E020: signed random acceleration, clamp velocity, then move.
+        // Approximation: use a private stream and one step per simulation
+        // tick. The original draws from the view RNG at render cadence.
+        // Extra renders and skipping frames must not change the replay.
+        while self.tick < tick {
+            let unit = self.rng.next_u32() as f32 / 4_294_967_296.0;
+            let delta = (2.0 * unit - 1.0) * maps.cloud_acceleration * aa_play::DT;
+            self.speed = (self.speed + delta).clamp(min, max);
+            self.position += maps.cloud_motion * (self.speed * aa_play::DT);
+            self.tick += 1;
+        }
+        (self.position + maps.cloud_motion * (self.speed * fraction * aa_play::DT)).fract_gl()
+    }
+}
+
+/// Use the same tick and interpolation as the camera (43AB30). Menu time
+/// and paused frames contribute no movement. A restored battle catches up
+/// to its saved tick on the first frame without touching the simulation RNG.
+pub(crate) fn scroll_clouds(
+    battle: Option<Res<crate::session::Battle>>,
+    maps: Option<Res<crate::scene::ActiveGroundMaps>>,
+    scroll: Option<ResMut<CloudScroll>>,
+    mut buffers: ResMut<Assets<ShaderBuffer>>,
+) {
+    let (Some(battle), Some(maps), Some(mut scroll)) = (battle, maps, scroll) else { return };
+    if maps.0.cloud.is_none() {
+        return;
+    }
+    let offset = scroll.sample(&maps.0, battle.world.tick, crate::session::tick_fraction(&battle));
+    if scroll.offset != Some(offset)
+        && let Some(mut buffer) = buffers.get_mut(crate::look::CLOUD_OFFSET.id())
+    {
+        scroll.offset = Some(offset);
+        buffer.set_data(Vec4::new(offset.x, offset.y, 0.0, 0.0));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cloud_scroll_replays_skipped_ticks_and_freezes_on_a_pause() {
+        let maps = crate::look::GroundMaps {
+            cloud_velocity: [0.3, 0.6],
+            cloud_acceleration: 0.02,
+            cloud_motion: Vec2::new(1.0, 0.5).normalize() / 128.0,
+            ..Default::default()
+        };
+        let mut live = CloudScroll::default();
+        assert_eq!(live.sample(&maps, 0, 0.0), Vec2::ZERO);
+        assert_eq!(live.speed, 0.6);
+        for tick in 1..=2048 {
+            let before = live.speed;
+            live.sample(&maps, tick, 0.5);
+            assert!((0.3..=0.6).contains(&live.speed));
+            assert!((live.speed - before).abs() <= maps.cloud_acceleration * aa_play::DT + f32::EPSILON);
+        }
+        let paused = live.sample(&maps, 2048, 0.75);
+        let rng = live.rng;
+        assert_eq!(live.sample(&maps, 2048, 0.75), paused);
+        assert_eq!(live.rng, rng);
+        let mut fast = CloudScroll::default();
+        assert_eq!(fast.sample(&maps, 2048, 0.75), paused);
+        assert_eq!(fast.sample(&maps, 0, 0.0), Vec2::ZERO);
+        assert_eq!(fast.sample(&maps, 2048, 0.75), paused);
+    }
+
+    #[test]
+    fn constant_cloud_speed_wraps_in_both_directions() {
+        let maps = crate::look::GroundMaps {
+            cloud_velocity: [0.5, 0.5],
+            cloud_motion: Vec2::new(-0.25, 0.5),
+            ..Default::default()
+        };
+        let mut scroll = CloudScroll::default();
+        let at = scroll.sample(&maps, aa_play::TICKS_PER_SECOND as u64 * 5, 0.0);
+        assert_eq!(at, Vec2::new(0.375, 0.25));
+    }
+}
 
 #[derive(Deserialize)]
 struct Variation {
@@ -42,6 +151,7 @@ pub struct Mask {
 }
 /// One terrain layer batch, drawn in slot order (later slots on top).
 pub struct Draw {
+    chunk: [u16; 2],
     pub slot: u8,
     pub texture: Option<String>,
     pub color: [f32; 4],
@@ -162,6 +272,7 @@ pub fn build(map: &TerrainMap, terrain: &PreparedTerrain) -> Result<Vec<Draw>> {
                 rows: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]],
             });
             let draw = batches.entry(key).or_insert_with(|| Draw {
+                chunk: [chunk_x, chunk_y],
                 slot,
                 texture: texture.clone(),
                 color,

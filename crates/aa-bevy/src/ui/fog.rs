@@ -9,7 +9,8 @@
 //!   saw stay drawn as it remembers them (detection memory);
 //! * the FogOfWar world rule of the staging screen (`PendingFog`).
 use crate::battle_view::ActorView;
-use crate::look::{FOG_IMAGE, FOG_SIZE, FOG_TEXEL};
+use crate::look::FOG_IMAGE;
+mod surface;
 use crate::session::Battle;
 use aa_play::fog::{self, FogMode, Sighting};
 use bevy::prelude::*;
@@ -18,6 +19,30 @@ use bevy::prelude::*;
 pub const TERRAIN_FOG_GRAY_PERCENTAGE: f32 = 0.5;
 /// Hard-coded AVar TerrainFogFadeTime (index 0x41), seconds.
 pub const TERRAIN_FOG_FADE_TIME: f32 = 0.5;
+
+/// Size the shared GPU texture before the first terrain or scenery material
+/// binds it. A resize after streaming leaves existing materials pointing at
+/// the startup texture while newly created actors use the battle texture.
+pub(crate) fn prepare_texture(images: &mut Assets<Image>, w: u32, h: u32, tile: f32) {
+    let (width, height) = surface::Surface::texture_size(w, h, tile);
+    if images.get(&FOG_IMAGE).is_some_and(|img| (img.width(), img.height()) == (width, height)) {
+        return;
+    }
+    if let Some(mut image) = images.get_mut(&FOG_IMAGE) {
+        image.resize(bevy::render::render_resource::Extent3d { width, height, depth_or_array_layers: 1 });
+    }
+}
+
+#[test]
+fn streaming_uses_the_same_fog_dimensions_as_the_first_battle_update() {
+    let mut images = Assets::<Image>::default();
+    images.insert(FOG_IMAGE.id(), Image::default()).unwrap();
+    for (w, h, tile) in [(192, 192, 2.0), (99, 140, 1.0), (127, 63, 0.0)] {
+        prepare_texture(&mut images, w, h, tile);
+        let img = images.get(&FOG_IMAGE).unwrap();
+        assert_eq!((img.width(), img.height()), surface::Surface::new(w, h, tile).size());
+    }
+}
 
 /// The FogOfWar world rule chosen on the staging screen, applied to the
 /// next battle before its first tick.
@@ -40,8 +65,7 @@ pub struct FogDraw {
     fading: bool,
     last_upload: f32,
     scratch: Vec<u8>,
-    tile: f32,
-    size: (u32, u32),
+    surface: surface::Surface,
     /// Microseconds the last texture update took (for the cost report).
     pub last_us: f32,
     cost_at: f32,
@@ -52,7 +76,8 @@ pub struct FogDraw {
 
 /// The grey fog value of an explored tile (`0xB285D4`, `0x725340`).
 pub fn gray_value() -> u8 {
-    (TERRAIN_FOG_GRAY_PERCENTAGE * 255.0) as u8
+    // 71BD00 supplies brightness. The shader stores darkness.
+    255 - (TERRAIN_FOG_GRAY_PERCENTAGE * 255.0) as u8
 }
 
 /// Battle start: the staging screen's FogOfWar rule, then the fog state
@@ -97,15 +122,15 @@ pub fn update(battle: Option<Res<Battle>>, mut fd: ResMut<FogDraw>, mut images: 
     let view = b.view_kingdom();
     let key = (w.map.id.clone(), w.map.width, w.map.height);
     let mut changed = false;
-    if fd.built_for.as_ref() != Some(&key) {
+    if b.is_added() || fd.built_for.as_ref() != Some(&key) {
         let n = (w.map.width * w.map.height) as usize;
         fd.built_for = Some(key);
         fd.target = vec![0; n];
         fd.from = vec![0.0; n];
         fd.start = vec![f32::NEG_INFINITY; n];
         fd.shown = vec![0; n];
-        fd.size = (w.map.width, w.map.height);
-        fd.tile = if w.map.cell_size > 0.0 { w.map.cell_size } else { FOG_TEXEL };
+        fd.surface = surface::Surface::new(w.map.width, w.map.height, w.map.cell_size);
+        fd.fading = false;
         fd.revision = w.fog.revision.wrapping_sub(1);
         fd.view = view;
         // the first picture has no fade
@@ -163,8 +188,13 @@ pub fn update(battle: Option<Res<Battle>>, mut fd: ResMut<FogDraw>, mut images: 
     if changed {
         fd.last_upload = now;
         if let Some(mut img) = images.get_mut(&FOG_IMAGE) {
+            let fd = &mut *fd;
+            let (width, height) = fd.surface.size();
+            if img.width() != width || img.height() != height {
+                img.resize(bevy::render::render_resource::Extent3d { width, height, depth_or_array_layers: 1 });
+            }
             if let Some(data) = img.data.as_mut() {
-                write_texels(&fd, data);
+                fd.surface.write(&fd.shown, data);
             }
         }
     }
@@ -187,33 +217,6 @@ pub fn update(battle: Option<Res<Battle>>, mut fd: ResMut<FogDraw>, mut images: 
         fd.cost_frames = 0;
         fd.cost_us = 0.0;
         fd.cost_max_us = 0.0;
-    }
-}
-
-/// Texel (i, j) covers native ground [4i, 4i + 4) x [4j, 4j + 4) and takes
-/// the tile under its centre (`0x71BD00` maps texels to world points).
-fn write_texels(fd: &FogDraw, data: &mut [u8]) {
-    let (w, h) = fd.size;
-    let size = FOG_SIZE as usize;
-    if (fd.tile - FOG_TEXEL).abs() < 1e-4 {
-        for y in 0..(h as usize).min(size) {
-            let row = &fd.shown[y * w as usize..y * w as usize + (w as usize).min(size)];
-            data[y * size..y * size + row.len()].copy_from_slice(row);
-        }
-        return;
-    }
-    for j in 0..size {
-        let ty = (((j as f32) + 0.5) * FOG_TEXEL / fd.tile).floor() as usize;
-        if ty >= h as usize {
-            break;
-        }
-        for i in 0..size {
-            let tx = (((i as f32) + 0.5) * FOG_TEXEL / fd.tile).floor() as usize;
-            if tx >= w as usize {
-                break;
-            }
-            data[j * size + i] = fd.shown[ty * w as usize + tx];
-        }
     }
 }
 

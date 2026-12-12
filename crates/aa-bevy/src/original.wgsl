@@ -37,16 +37,15 @@ struct Look {
     ground: vec4<f32>,
     // A `lirp` tint (717E40): rgb the colour, a how far the final colour goes to it.
     lirp: vec4<f32>,
-    // The terrain's cloud shadow (723E00, Terrain +0x34): x, y repeats per metre (0 =
-    // none), z, w its motion in repeats per second (71E020).
+    // The terrain's cloud shadow (723E00, Terrain +0x34): x, y repeats per metre (0 = none).
+    // Water uses w to enable its shared UV translation (736D50).
     cloud: vec4<f32>,
 }
 @group(#{MATERIAL_BIND_GROUP}) @binding(100) var<uniform> look: Look;
 @group(#{MATERIAL_BIND_GROUP}) @binding(101) var mask_texture: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(102) var mask_sampler: sampler;
 // The terrain / unit fog (KKC_Terrain fog blocks 0x7203F0 / 0x71BD00 /
-// 0x71C290): one texel per 4 m GMap tile of the native ground, 0 visible,
-// TerrainFogGrayPercentage * 255 explored, 255 never explored.
+// 0x71C290): two filtered texels per metre, 0 visible, 255 never explored.
 @group(#{MATERIAL_BIND_GROUP}) @binding(103) var fog_texture: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(104) var detail_texture: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(105) var detail_sampler: sampler;
@@ -54,36 +53,19 @@ struct Look {
 @group(#{MATERIAL_BIND_GROUP}) @binding(107) var macro_sampler: sampler;
 @group(#{MATERIAL_BIND_GROUP}) @binding(108) var cloud_texture: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(109) var cloud_sampler: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(110) var<storage, read> cloud_offset: vec4<f32>;
 
-// Native metres per fog texel and the original texture density
-// (AVar TerrainFogPixelsPerMeter = 2): the original fog texture holds two
-// texels per metre, each the value of the tile under it, bilinearly
-// filtered, so a tile edge blends over half a metre.
-const FOG_TEXEL: f32 = 4.0;
-const FOG_PIXELS_PER_METER: f32 = 2.0;
-
-fn fog_texel(i: vec2<i32>, max_c: vec2<i32>) -> f32 {
-    let c = clamp(i, vec2<i32>(0), max_c);
-    return textureLoad(fog_texture, c, 0).r;
-}
-
-/// Fog darkening at a render-space position: the terrain colour is
-/// multiplied by (1 - fog), the way a black fog layer of that opacity
-/// covers it.
+// Each 8 m block has sixteen samples from boundary to boundary (720AD0).
+// Interpolate between the first and last texel centres. The adjoining
+// blocks duplicate the same edge sample in their one-tile halos.
+@group(#{MATERIAL_BIND_GROUP}) @binding(111) var fog_sampler: sampler;
 fn fog_at(world: vec3<f32>) -> f32 {
     if look.sun.w > 0.5 {
         return 0.0;
     }
-    let max_c = vec2<i32>(textureDimensions(fog_texture)) - vec2<i32>(1);
-    // render (x, z, -y) -> native ground (x, y), in texels
-    let p = vec2<f32>(world.x, -world.z) / FOG_TEXEL - vec2<f32>(0.5);
-    let i = vec2<i32>(floor(p));
-    var f = fract(p);
-    let sharp = FOG_TEXEL * FOG_PIXELS_PER_METER;
-    f = clamp((f - vec2<f32>(0.5)) * sharp + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
-    let a = mix(fog_texel(i, max_c), fog_texel(i + vec2<i32>(1, 0), max_c), f.x);
-    let b = mix(fog_texel(i + vec2<i32>(0, 1), max_c), fog_texel(i + vec2<i32>(1, 1), max_c), f.x);
-    return mix(a, b, f.y);
+    let block = vec2<f32>(world.x, -world.z) * 0.125;
+    let pixel = floor(block) * 16.0 + fract(block) * 15.0 + 0.5;
+    return textureSampleLevel(fog_texture, fog_sampler, pixel / vec2<f32>(textureDimensions(fog_texture)), 0.0).r;
 }
 
 fn to_gamma(c: vec3<f32>) -> vec3<f32> {
@@ -130,7 +112,15 @@ fn alpha_passes(a: f32, func: u32, threshold: f32) -> bool {
 
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
-    var pbr_input = pbr_input_from_standard_material(in, is_front);
+    var surface = in;
+#ifdef VERTEX_UVS_A
+#ifdef VERTEX_COLORS
+    if look.ground.z > 0.5 && look.cloud.w > 0.5 {
+        surface.uv = in.uv + cloud_offset.xy;
+    }
+#endif
+#endif
+    var pbr_input = pbr_input_from_standard_material(surface, is_front);
     // Texture (sRGB-decoded) times the material colour.
     var base = pbr_input.material.base_color;
 #ifdef VERTEX_UVS_B
@@ -145,6 +135,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         discard;
     }
     var out: FragmentOutput;
+#ifdef BLEND_MULTIPLY
+    // The grayscale texture stores the multiplier in RGB. White leaves
+    // the ground unchanged. Bevy uses DST_COLOR, ONE_MINUS_SRC_ALPHA.
+    out.color = vec4<f32>(base.rgb, 1.0);
+    return out;
+#else
     if look.flags.w < 0.5 {
         // Bevy's lit shading and shadows, as Development 12 drew it.
         pbr_input.material.base_color = base;
@@ -227,7 +223,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // The cloud map, a NiTextureEffect of the projected shadow kind (723E00): its grey
     // darkens what is drawn.
     if look.cloud.x > 0.0 {
-        let cloud_uv = ground * look.cloud.xy + look.cloud.zw * view_bindings::globals.time;
+        let cloud_uv = ground * look.cloud.xy + cloud_offset.xy;
         colour = colour * textureSample(cloud_texture, cloud_sampler, cloud_uv).rgb;
     }
     // emissive.w: AlphaMode::Add (ONE / ONE), whose blend state takes alpha 0
@@ -243,4 +239,5 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let alpha_out = select(base.a, 1.0 - pow(max(1.0 - base.a, 0.0), 1.65), look.ground.w > 0.5);
     out.color = vec4<f32>(to_linear(colour), select(alpha_out, 0.0, look.emissive.w > 0.5));
     return out;
+#endif
 }

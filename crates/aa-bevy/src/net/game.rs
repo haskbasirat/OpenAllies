@@ -135,6 +135,7 @@ impl LanGame for Game<'_> {
         // trace records them.
         let start = b.world.trace.entries().count();
         let commands = std::mem::take(&mut self.link.pending);
+        b.trailer_samples.before_step(&b.world);
         match b.recorder.as_mut() {
             Some(recorder) => recorder.step(&mut b.world, commands),
             None => b.world.step(commands),

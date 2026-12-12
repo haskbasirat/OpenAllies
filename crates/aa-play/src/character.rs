@@ -72,10 +72,12 @@ fn busy_ability_idle(world: &World, a: ActorId) -> Option<f32> {
     let c = world.combat.actor(a)?;
     let weapon = c.performer.last_ability?;
     let bombarding = matches!(c.task, Some(crate::combat::tasks::Task::Bombard(_)))
-        || actor
+        // 0x563BDF checks the member's own state. Escorts in the same
+        // regiment walk to their slots and enter Sleep instead of Bombard.
+        || (crate::combat::tasks::can_bombard(world, a) && actor
             .org
             .and_then(|o| world.combat.org(o))
-            .is_some_and(|o| matches!(o.task, Some(crate::combat::tasks::Task::Bombard(_))));
+            .is_some_and(|o| matches!(o.task, Some(crate::combat::tasks::Task::Bombard(_)))));
     if !(c.performer.current || crate::movement::actor_mind_engaged(world, a) || bombarding) {
         return None;
     }
@@ -109,7 +111,7 @@ pub fn default_stance_at(world: &mut World, a: ActorId, site: &'static str) {
             let set = current_set(world, a, &def);
             let length = set.first_idle;
             // 0x49B4D0: `draw % (max - min) + min`, the width unsigned.
-            let draw = world.random_u32_at(site);
+            let draw = world.random_u32_for_actor(site, a);
             let [min, max] = def.idle_loops;
             let width = max.wrapping_sub(min) as u32;
             let reps = if width == 0 { min } else { (draw % width).wrapping_add(min as u32) as i32 };

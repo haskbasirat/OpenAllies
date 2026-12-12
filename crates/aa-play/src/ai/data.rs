@@ -548,7 +548,7 @@ impl AiData {
     /// overlay), cached as JSON next to the GameData cache
     /// (`AA_PLAY_NO_CACHE=1` forces a fresh read).
     pub fn load(game_root: &std::path::Path) -> Result<Self> {
-        let key = format!("{CACHE_VERSION}:{}", aa_rules::sources::BASELINE_LEDGER_SHA256);
+        let key = format!("{CACHE_VERSION}:{}", aa_rules::runtime::cache_tag());
         let path = std::env::var("AA_PLAY_SAI_CACHE").map(std::path::PathBuf::from).unwrap_or_else(|_| {
             game_root.join("rust-rebuild").join("assets-cache").join("aa-play").join("sai.json")
         });

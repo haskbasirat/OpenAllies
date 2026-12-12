@@ -117,7 +117,17 @@ impl V14Sources {
         runtime_root: impl AsRef<Path>,
         limits: SourceLimits,
     ) -> Result<Self> {
-        let rows = v14_overlay_identities()?;
+        Self::open_pinned(archive_path, runtime_root, limits, v14_overlay_identities()?)
+    }
+
+    /// Both Expanded releases share the original archive and lookup rules.
+    /// The installed edition determines which loose files are part of the game.
+    pub(crate) fn open_pinned(
+        archive_path: impl AsRef<Path>,
+        runtime_root: impl AsRef<Path>,
+        limits: SourceLimits,
+        rows: Vec<FileIdentity>,
+    ) -> Result<Self> {
         let ledger: Ledger = serde_json::from_slice(LEDGER)?;
         let original = ledger
             .v14_files

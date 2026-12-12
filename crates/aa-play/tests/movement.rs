@@ -382,6 +382,45 @@ fn regiment_turns_its_formation_at_corners() {
     }
 }
 
+fn attack_step_from(guard: bool) -> f32 {
+    use aa_play::orders::ActorOrder;
+    let (mut data, ids) = data();
+    let regiment = &mut data.defs[ids.slow_regiment as usize];
+    let mut attack = regiment.formations[0].clone();
+    attack.id = "attack".into();
+    regiment.formations.push(attack);
+    regiment.combat_formation = Some(1);
+    data.formation_modifiers.insert("attack".into(), vec![aa_play::data::Modifier {
+        kind: "MULTIPLY".into(), attribute: Some("SPEED_MAX".into()), amount: -0.25, ..Default::default()
+    }]);
+    let mut w = world(open_map(128, 128, 4.0), data);
+    let o = spawn_regiment(&mut w, ids.slow_regiment, 0, Vec2::new(100.0, 100.0), 0.0);
+    let leader = w.orgs[o as usize].members[8];
+    let enemy = w.spawn_actor(ids.tank, Some(1), w.ground(Vec2::new(250.0, 100.0)), PI);
+    let at = Vec2::new(200.0, 100.0);
+    w.step(vec![]);
+    let previous = if guard { ActorOrder::Guard { target: None, at, aux: None } } else { ActorOrder::MoveOnto };
+    aa_play::orders::command(&mut w, &Command::Order { kingdom: 0, units: vec![Unit::Org(o)], order: previous }).unwrap();
+    if !guard {
+        let prior = w.spawn_actor(ids.tank, Some(1), w.ground(at), PI);
+        order(&mut w, Command::Attack { kingdom: 0, units: vec![Unit::Org(o)], target: prior });
+    }
+    advance(&mut w, 32);
+    assert_eq!(w.actors[leader as usize].motion.speed, 1.5);
+    assert_eq!(aa_play::player_orders::formation(&w, o), Some(0));
+    order(&mut w, Command::Attack { kingdom: 0, units: vec![Unit::Org(o)], target: enemy });
+    advance(&mut w, 1);
+    assert_eq!(aa_play::player_orders::formation(&w, o), Some(1));
+    w.actors[leader as usize].motion.speed
+}
+
+#[test]
+fn a_new_attack_and_retargeting_an_active_attack_have_different_first_steps() {
+    // Guard is walking toward a point. MoveOnto is already pursuing a thing.
+    assert_eq!(attack_step_from(true), 1.5 * 0.75);
+    assert_eq!(attack_step_from(false), 1.5 * 0.75 * 0.75);
+}
+
 #[test]
 fn slowest_member_sets_the_regiment_speed() {
     let (data, ids) = data();
@@ -1135,24 +1174,26 @@ fn real_orders(mut w: World) {
     assert!(step_until(&mut w, 4.0, |w| org_settled(w, a)));
     assert!((anchor(&w, a) - held).length() < 0.5);
     // Follow: the follower walks up to a moving regiment and holds in range of it.
-    let b_at = open(&w, anchor(&w, a) + dir * 40.0);
+    // Spawn across the line between the bases, then walk toward home.
+    // Continuing toward the enemy can put the subject inside a hostile
+    // control zone before the follow order is even issued.
+    let side = Vec2::new(-dir.y, dir.x);
+    let b_at = open(&w, anchor(&w, a) + side * 40.0);
     let b = spawn(&mut w, rifle, 0, b_at);
     seconds(&mut w, 1.0);
     let target = *w.orgs[b as usize].members.last().unwrap();
-    // Sideways, away from the enemy: on a generated map the bases are close, this regiment
-    // walks into their fire and a dead target ends the follow (0x52FD00 bit 0).
-    let on = open(&w, b_at + Vec2::new(-dir.y, dir.x) * 50.0);
+    let subject_alive = |w: &World| w.actor(target).is_some_and(|x| x.alive && x.org == Some(b));
+    assert!(subject_alive(&w), "the followed member must start alive in its regiment");
+    let on = open(&w, b_at - dir * 50.0);
     w.step(vec![Command::Move { kingdom: 0, units: vec![Unit::Org(b)], to: on, attack_move: false }, Command::Follow { kingdom: 0, units: vec![Unit::Org(a)], target }]);
     seconds(&mut w, 5.0);
+    assert!(anchor(&w, b).distance(b_at) > 1.0, "the target regiment walks");
     assert!(w.orgs[a as usize].members.iter().any(|&m| movement::actor_moving(&w, m)), "the follower walks");
-    assert!(step_until(&mut w, 150.0, |w| org_settled(w, b) && (anchor(w, a) - pos(w, target)).length() <= 0.6 * 18.0 + 2.0), "follower at {:?}, target {:?}", anchor(&w, a), pos(&w, target));
-    // While the target lives the follow holds; shot on the way (a generated map's bases
-    // are close) it ends the order (0x52FD00 bit 0).
-    if w.actors[target as usize].alive {
-        assert!(matches!(w.orgs[a as usize].order, Order::Move { .. }), "still following");
-    } else {
-        assert_eq!(w.orgs[a as usize].order, Order::Idle);
-    }
+    assert!(step_until(&mut w, 150.0, |w| {
+        assert!(subject_alive(w), "follow target lost at tick {}", w.tick);
+        org_settled(w, b) && (anchor(w, a) - pos(w, target)).length() <= 0.6 * 18.0 + 2.0
+    }), "follower at {:?}, target {:?}", anchor(&w, a), pos(&w, target));
+    assert!(matches!(w.orgs[a as usize].order, Order::Move { .. }), "still following");
     w.step(vec![Command::Stop { kingdom: 0, units: vec![Unit::Org(a), Unit::Org(b)] }]);
     // A selection: each keeps its place around the goal.
     let (p, q) = (open(&w, c - dir * 40.0), open(&w, c - dir * 62.0));

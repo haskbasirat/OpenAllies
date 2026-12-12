@@ -14,7 +14,10 @@
 //! Packing needs pack_health_min of the building's health.
 use crate::books::{DeployKind, Deployment, Notice};
 use crate::data::DefId;
+use crate::scheduler::{DEFERRED, Owner};
 use crate::world::{Activity, ActorId, Command, Event, Order, World};
+use aa_actors::actor_creation::Result as InitResult;
+use aa_actors::component_virtuals::{MobileInitWorld, init_mobile_deployment};
 use glam::Vec2;
 
 fn live(world: &World, a: ActorId) -> bool {
@@ -28,11 +31,11 @@ pub fn command(world: &mut World, command: &Command) -> Result<(), String> {
             if !live(world, truck) || world.actors[truck as usize].kingdom != Some(kingdom) {
                 return Err("not your truck".into());
             }
-            if world.data.def(world.actors[truck as usize].def).unpacks_to.is_none() {
-                return Err("this unit cannot deploy".into());
-            }
             if world.books.actor(truck).is_some_and(|b| b.deploy.is_some()) {
                 return Err("already deploying".into());
+            }
+            if !crate::orders::mask::can_unpack(world, truck) {
+                return Err("this unit cannot deploy".into());
             }
             // The order carries the given point: the truck drives to it and the
             // building snaps only when it is made (0x575C80 -> 0x4F3640). The
@@ -56,13 +59,15 @@ pub fn command(world: &mut World, command: &Command) -> Result<(), String> {
             if world.books.actor(building).is_some_and(|b| b.deploy.is_some()) {
                 return Err("already packing or unpacking".into());
             }
-            // 5763F0: the health ratio must be strictly above pack_health_min
-            // (mobile_deployment_error_pack_health).
-            if def.health > 0.0 && world.actors[building as usize].health / def.health <= def.pack_health_min {
+            // 575B70 / 575C00: no construction or competing structure
+            // activity, then compare against the current, modified Body max.
+            if !crate::orders::mask::can_pack(world, building) {
+                if world.books.actor(building).is_some_and(|b| b.constructing || b.disabled || b.razed || !b.queue.items.is_empty()) {
+                    return Err("this building is busy".into());
+                }
                 return Err("too damaged to pack".into());
             }
             let length = def.packing_length;
-            crate::production::cancel_all(world, building);
             let now = world.time;
             world.books.actor_mut(building).deploy = Some(Deployment { kind: DeployKind::Packing, into: truck, started: now, done_at: now + length });
             world.set_activity(building, Activity::Packing);
@@ -368,6 +373,16 @@ fn replace(world: &mut World, old: ActorId, def: DefId, pos: Vec2, facing: f32) 
     world.ids.replace_actor(old);
     let new = crate::production::spawn_single_no_overlaps(world, def, kingdom, pos, facing);
     world.ids.drop_request();
+    if let Some(log) = &mut world.trace.observations
+        && let (Some(id), Some(spare)) = (world.ids.actor(new), world.ids.actor(old))
+    {
+        log.push(crate::trace::Observation::Swap {
+            old: world.data.def(world.actors[old as usize].def).id.clone(),
+            id: id.raw(),
+            new: world.data.def(def).id.clone(),
+            spare: spare.raw(),
+        });
+    }
     {
         let n = &mut world.actors[new as usize];
         n.org = org;
@@ -415,6 +430,34 @@ fn replace(world: &mut World, old: ActorId, def: DefId, pos: Vec2, facing: f32) 
 
 pub(crate) const MOBILE_SLOT: u8 = 19;
 
+/// MobileDeployment InitCreate (0x5757C0). The saved +14 deadline uses the
+/// tick's begin time. The queue callback, not that timestamp, controls when
+/// the rest of the building is assembled, newest registration first.
+struct UnpackInit<'a>(&'a mut World);
+
+impl MobileInitWorld for UnpackInit<'_> {
+    type Actor = ActorId;
+    fn mobile_init_active(&mut self, a: ActorId) -> InitResult<bool> {
+        Ok(crate::zones::unpacking(self.0, a))
+    }
+    fn mobile_init_delay(&mut self, a: ActorId) -> InitResult<u32> {
+        Ok(self.0.data.def(self.0.actors[a as usize].def).unpacking_length.to_bits())
+    }
+    fn mobile_init_schedule(&mut self, a: ActorId, delay: u32) -> InitResult<()> {
+        self.0.schedule_after(DEFERRED, Owner::Component(a, MOBILE_SLOT), 0, f32::from_bits(delay));
+        Ok(())
+    }
+    fn mobile_init_begin(&mut self) -> InitResult<u32> {
+        Ok(self.0.clock.begin.0)
+    }
+    fn mobile_init_store(&mut self, a: ActorId, deadline: u32) -> InitResult<()> {
+        if let Some(d) = &mut self.0.books.actor_mut(a).deploy {
+            d.done_at = f32::from_bits(deadline);
+        }
+        Ok(())
+    }
+}
+
 /// The unpack completion callback (0x576319). The supply and detection
 /// components become available in this update, after the saved queue fires.
 pub(crate) fn finish_unpack(world: &mut World, a: ActorId) {
@@ -443,20 +486,18 @@ pub fn tick(world: &mut World) {
                 DeployKind::Unpacking => {
                     // A restored Updatable fires in its saved bucket, which can
                     // be one tick later than the animation deadline.
-                    let owner = crate::scheduler::Owner::Component(a, MOBILE_SLOT);
-                    if !world.sched.queues.has(owner.key(), crate::scheduler::DEFERRED, 0) {
+                    let owner = Owner::Component(a, MOBILE_SLOT);
+                    if !world.sched.queues.has(owner.key(), DEFERRED, 0) {
                         finish_unpack(world, a);
                     }
                 }
                 DeployKind::Packing => {
                     let b = &world.actors[a as usize];
-                    let bdef = world.data.def(b.def);
                     let truck_def = world.data.def(d.into);
                     let (p, f) = (b.pos.truncate(), b.facing);
                     let pos = p + crate::production::rotate(truck_def.packed_position_offset, f);
                     let dir = crate::production::rotate(truck_def.packed_orientation, f);
                     let facing = if dir.length_squared() > 1e-8 { dir.y.atan2(dir.x) } else { f };
-                    let _ = bdef;
                     world.books.actor_mut(a).deploy = None;
                     let truck = replace(world, a, d.into, pos, facing);
                     world.books.notices.push(Notice::Packed { truck });
@@ -493,7 +534,6 @@ pub fn unpack_now(world: &mut World, a: ActorId) {
     if !live(world, a) {
         return;
     }
-    let now = world.time;
     let actor = &world.actors[a as usize];
     let Order::Deploy { at: _, facing } = actor.order else { return };
     let Some(building) = world.data.def(actor.def).unpacks_to else { return };
@@ -514,12 +554,16 @@ pub fn unpack_now(world: &mut World, a: ActorId) {
         }
         return;
     }
-    let length = world.data.def(building).unpacking_length;
     world.ids.unpack_scope = true;
     let b = replace(world, a, building, at, facing);
     world.ids.unpack_scope = false;
-    world.books.actor_mut(b).deploy = Some(Deployment { kind: DeployKind::Unpacking, into: building, started: now, done_at: now + length });
+    let started = f32::from_bits(world.clock.begin.0);
+    world.books.actor_mut(b).deploy = Some(Deployment { kind: DeployKind::Unpacking, into: building, started, done_at: started });
     world.set_activity(b, Activity::Unpacking);
+    world.actors[b as usize].activity_since = started;
+    if let Err(e) = init_mobile_deployment(b, &mut UnpackInit(world), PC) {
+        world.sched.notes.push(format!("unpacking building {b}: {e:?}"));
+    }
 }
 
 #[cfg(test)]

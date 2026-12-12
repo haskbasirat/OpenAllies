@@ -100,7 +100,15 @@ struct Record {
 
 #[derive(Clone, Debug)]
 enum Source {
-    Random { rmc: String, size: (f32, f32), terrain: Vec<f32>, objects: std::collections::BTreeMap<String, f32> },
+    Random {
+        rmc: String,
+        size: (f32, f32),
+        terrain: Vec<f32>,
+        objects: std::collections::BTreeMap<String, f32>,
+        /// The single-player staging default is a launch setting, not a
+        /// saved choice for the map dialog. Replicated maps are explicit.
+        staging_default: bool,
+    },
     Map(MapInfo),
     /// SetSessionLoadFilm 0x779B30 (Session+0x54 = 4, +0x58 = 2, +0x60 = 5).
     Film(FilmChoice),
@@ -458,6 +466,7 @@ pub struct Custom {
     root: PathBuf,
     data: Option<GameData>,
     preparing: Option<std::thread::JoinHandle<(GameData, ScenarioIndex)>>,
+    staging_load: Option<(aa_ui::layout::Screen, std::thread::JoinHandle<aa_ui::staging::PreparedStaging>)>,
     maps: ScenarioIndex,
     session: Option<Session>,
     pub state: StagingState,
@@ -528,6 +537,7 @@ impl Custom {
             root: root.to_path_buf(),
             data: None,
             preparing: None,
+            staging_load: None,
             maps: ScenarioIndex::new(),
             session: None,
             state: StagingState::default(),
@@ -622,6 +632,17 @@ impl Custom {
 
     pub fn warming(&self) -> bool {
         self.preparing.as_ref().is_some_and(|task| !task.is_finished())
+    }
+
+    pub(super) fn prepare_staging(&mut self, ui: &Ui, artwork: &super::tex::Prefetch) {
+        if self.staging_load.as_ref().is_some_and(|(screen, _)| *screen == ui.screen) {
+            return;
+        }
+        let loader = ui.widget_loader();
+        let artwork = artwork.clone();
+        self.staging_load = std::thread::Builder::new().name("staging-widgets".into()).spawn(move || {
+            aa_ui::staging::PreparedStaging::load(loader, |loader| artwork.prepared(loader))
+        }).ok().map(|task| (ui.screen, task));
     }
 
     /// The worker can refresh its copy independently of the map dialog.
@@ -724,7 +745,7 @@ impl Custom {
             })
             .collect();
         let has_ffa = records.iter().any(|r| r.playable && !r.independent && r.map_team.is_none());
-        Some(Session { source: Source::Random { rmc: rmc.ids.clone(), size, terrain, objects }, rules, records, map_teams, has_ffa, format: String::new() })
+        Some(Session { source: Source::Random { rmc: rmc.ids.clone(), size, terrain, objects, staging_default: false }, rules, records, map_teams, has_ffa, format: String::new() })
     }
 
     /// A scenario map's records and teams (session 0x5144A0 from the
@@ -813,7 +834,7 @@ impl Custom {
         let s = self.session.as_ref()?;
         Some(match &s.source {
             Source::Map(m) => NetSource::Map { path: m.path.clone(), size: m.size },
-            Source::Random { rmc, size, terrain, objects } => {
+            Source::Random { rmc, size, terrain, objects, .. } => {
                 let names = self.data.as_ref().and_then(|d| d.rmcs.iter().find(|r| r.ids.eq_ignore_ascii_case(rmc)));
                 let terrain = terrain.iter().enumerate().map(|(i, v)| (names.and_then(|r| r.terrains.get(i)).map_or_else(String::new, |t| t.terrain_ids.clone()), *v)).collect();
                 NetSource::Random { rmc: rmc.clone(), size: *size, terrain, objects: objects.clone() }
@@ -839,6 +860,36 @@ impl Custom {
             return None;
         }
         Some(preview.format)
+    }
+
+    /// The same team-size editor for skirmish and LAN. The caller applies a
+    /// valid choice locally or sends it to the host for replication.
+    pub(crate) fn team_format_choice(&self, ui: &mut Ui, cmd: &str) -> Option<String> {
+        let (action, value) = cmd.split_once(' ')?;
+        let value = value.trim().trim_matches('"');
+        if action == "TeamFormatDropdown" {
+            if value != "team_format_custom" {
+                return Some(value.to_owned());
+            }
+            let ok = ui.strings.resolve("#button_ok");
+            let cancel = ui.strings.resolve("#button_cancel");
+            let prompt = aa_ui::message_box::MessageBoxRequest {
+                text: "Enter team sizes separated by v, such as 1v1 or 2v2.".into(),
+                buttons: vec![(ok, "StagingCustomTeams \"%s\"".into()), (cancel, String::new())],
+            };
+            ui.show_prompt_box(aa_ui::message_box::SHARED, prompt, &self.net_format());
+            return None;
+        }
+        let format = self.net_custom_format(value);
+        if format.is_none() {
+            let ok = ui.strings.resolve("#button_ok");
+            let error = aa_ui::message_box::MessageBoxRequest {
+                text: "Those teams do not fit this map. Choose at least two sides and check the available seats.".into(),
+                buttons: vec![(ok, String::new())],
+            };
+            ui.show_message_box(aa_ui::message_box::SHARED, error);
+        }
+        format
     }
 
     /// The stage of the replicated session: its map or RMC, its rules (IDS,
@@ -912,7 +963,8 @@ impl Custom {
 
     pub fn net_show(&mut self, ui: &mut Ui, state: StagingState) {
         self.state = state.clone();
-        self.staging = Some(Staging::show(ui, state));
+        let prepared = self.staging_load.take().filter(|(_, task)| task.is_finished()).and_then(|(_, task)| task.join().ok());
+        self.staging = Some(Staging::show_prepared(ui, state, prepared));
         self.dialog = None;
         self.after_update(ui);
     }
@@ -1025,11 +1077,14 @@ impl Custom {
             let data = self.data(ui);
             data.rmcs.iter().find(|r| r.ids.eq_ignore_ascii_case(&rmc_ids)).and_then(|r| r.sizes.iter().find(|s| s.0 == w && s.1 == h)).map(|s| (s.0, s.1))
         };
-        let Some(s) = self.rmc_session(ui, &rmc_ids, size, None, None, None) else {
+        let Some(mut s) = self.rmc_session(ui, &rmc_ids, size, None, None, None) else {
             warn!("staging: no RMC data");
             self.session = None;
             return;
         };
+        if let Source::Random { staging_default, .. } = &mut s.source {
+            *staging_default = true;
+        }
         let s = self.reset_teams(ui, s, &config, vec![Occ::Human]);
         self.session = Some(s);
         self.launched_nation = None;
@@ -1159,10 +1214,8 @@ impl Custom {
         if self.session.is_none() {
             self.enter(ui);
         }
-        self.state = self.build_state(ui);
-        self.staging = Some(Staging::show(ui, self.state.clone()));
-        self.dialog = None;
-        self.after_update(ui);
+        let state = self.build_state(ui);
+        self.net_show(ui, state);
     }
 
     /// The staging on show takes the session's new state (0x781DD0, 0x7791F0,
@@ -1256,7 +1309,7 @@ impl Custom {
                     return Some(Action::FilmChosen);
                 }
                 Some(Outcome::Map { map, rules }) => {
-                    self.net_dialog_choice = true;
+                    self.net_dialog_choice = self.net_occupants.is_some();
                     let previous = self.session.as_ref().map(|s| s.format.clone()).unwrap_or_default();
                     let people = self.people();
                     let s = self.map_session(ui, &map, rules);
@@ -1266,8 +1319,18 @@ impl Custom {
                     return Some(Action::None);
                 }
                 Some(Outcome::Random { rmc, size, terrain, objects, rules, prefs }) => {
-                    self.net_dialog_choice = true;
+                    self.net_dialog_choice = self.net_occupants.is_some();
                     self.rmc_prefs = prefs;
+                    // Changing size, sliders or rules on the current map does
+                    // not create a new roster. Keep picks and open seats.
+                    if let Some(s) = self.session.as_mut()
+                        && matches!(&s.source, Source::Random { rmc: name, .. } if name.eq_ignore_ascii_case(&rmc))
+                    {
+                        s.source = Source::Random { rmc, size, terrain, objects, staging_default: false };
+                        s.rules = rules;
+                        self.refresh(ui);
+                        return Some(Action::None);
+                    }
                     let previous = self.session.as_ref().map(|s| s.format.clone()).unwrap_or_default();
                     let people = self.people();
                     if let Some(s) = self.rmc_session(ui, &rmc, Some(size), Some(terrain), Some(objects), Some(rules)) {
@@ -1290,14 +1353,24 @@ impl Custom {
         };
         match cmd {
             "SelectLaunchType RANDOM_MAP" => {
+                // A fresh v16.1 session stages Southern Europe at 384²,
+                // while its dialog uses the saved preference or first map
+                // size (320²). Only a confirmed or replicated map overrides
+                // those defaults. Cancel discards this working copy.
+                let mut prefs = self.rmc_prefs.clone();
                 let cur = match self.session.as_ref().map(|s| &s.source) {
-                    Some(Source::Random { rmc, .. }) => Some(rmc.clone()),
+                    Some(Source::Random { rmc, size, terrain, objects, staging_default }) => {
+                        if !staging_default {
+                            prefs.insert(rmc.clone(), dialogs::RmcPrefs { size: *size, terrain: terrain.clone(), objects: objects.clone() });
+                        }
+                        Some(rmc.clone())
+                    }
                     _ => None,
                 };
                 let rules = self.session.as_ref().map(|s| s.rules.clone()).unwrap_or_default();
                 self.data(ui);
                 let data = self.data.as_ref().unwrap();
-                let d = RandomDialog::open(ui, data, cur.as_deref(), self.rmc_prefs.clone(), rules);
+                let d = RandomDialog::open(ui, data, cur.as_deref(), prefs, rules);
                 self.dialog = Some(Dialog::Random(d));
                 Some(Action::None)
             }
@@ -1439,16 +1512,13 @@ impl Custom {
                 self.select_sai(ui, &arg, widget);
                 Some(Action::None)
             }
-            c if c.starts_with("TeamFormatDropdown") => {
-                let id = c.split_once(' ').map(|(_, a)| a.trim().to_string()).unwrap_or_default();
-                if id == "team_format_custom" {
-                    info!("staging: the team management dialog (TeamManagementDialog) is not built yet");
-                } else if let Some(mut s) = self.session.clone() {
-                    // 0x779D80: apply, then 0x7791F0
-                    if s.apply(&id) {
-                        s.fill_and_seat();
-                        self.session = Some(s);
-                    }
+            c if c.starts_with("TeamFormatDropdown ") || c.starts_with("StagingCustomTeams ") => {
+                // 0x779D80: apply, then 0x7791F0
+                if let Some(id) = self.team_format_choice(ui, c)
+                    && let Some(s) = self.session.as_mut()
+                    && s.apply(&id)
+                {
+                    s.fill_and_seat();
                 }
                 self.refresh(ui);
                 Some(Action::None)
@@ -1650,7 +1720,7 @@ impl Custom {
         let (map_id, random) = match &s.source {
             Source::Film(_) => return None,
             Source::Map(m) => (aa_parity::playback::map_id_of(&m.path)?, None),
-            Source::Random { rmc, size, terrain, objects } => {
+            Source::Random { rmc, size, terrain, objects, .. } => {
                 let params = RandomMapParams {
                     rmc: rmc.clone(),
                     width: size.0,
@@ -1747,6 +1817,130 @@ impl Custom {
 mod tests {
     use super::original_personal_folder;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn single_player_random_map_size_is_only_applied_on_commit() {
+        use aa_ui::{fs::DataRoot, layout::Screen, ui::Ui, ve::VeKind};
+        use super::Custom;
+
+        const DD: &str = "Root/RandomMapDialog/MapSizePanel/MapSizeDropdown";
+        const LB: &str = "Root/RandomMapDialog/MapSizePanel/MapSizeDropdown/Listbox";
+        const PREVIEW: &str = "Root/RandomMapDialog/MapPreviewPanel/MapPreviewViewport/ItemPanel/MapPreviewLabel";
+        fn expect_size(ui: &Ui, n: u32) {
+            let row = ui.listbox_selected(LB).expect("selected map size");
+            assert_eq!(ui.listbox_entries(LB)[row].param, format!("{n} x {n}"));
+            let label = ui.widget(PREVIEW).unwrap().sub_ve.as_ref().unwrap();
+            let VeKind::Label(text) = &label.kind else { panic!("expected map description") };
+            assert!(text.text.lines().nth(1).unwrap().ends_with(&format!("{n}x{n}")), "{}", text.text);
+        }
+        fn choose_size(ui: &mut Ui, custom: &mut Custom, n: u32) {
+            let row = ui.listbox_entries(LB).iter().position(|s| s.param == format!("{n} x {n}")).unwrap();
+            ui.dropdown_select(DD, row);
+            custom.command(ui, "SelectMapSize", "");
+            expect_size(ui, n);
+        }
+
+        let mut ui = Ui::new(DataRoot::workspace_default(), Screen { width: 1600, height: 900 });
+        let mut custom = Custom::new(&DataRoot::reconstruction_dir());
+        custom.show(&mut ui);
+        assert_eq!(custom.state.map_size, (384, 384));
+        custom.command(&mut ui, "SelectLaunchType RANDOM_MAP", "");
+        expect_size(&ui, 320);
+        choose_size(&mut ui, &mut custom, 512);
+        assert_eq!(custom.state.map_size, (384, 384));
+        custom.command(&mut ui, "Cancel", "");
+        assert!(custom.rmc_prefs.is_empty());
+        let original = custom.launch_setup().unwrap().1.unwrap();
+        assert_eq!((original.width, original.height), (384., 384.));
+
+        custom.command(&mut ui, "SelectLaunchType RANDOM_MAP", "");
+        expect_size(&ui, 320);
+        choose_size(&mut ui, &mut custom, 448);
+        custom.command(&mut ui, "Commit", "");
+        assert_eq!(custom.state.map_size, (448, 448));
+        custom.command(&mut ui, "SelectLaunchType RANDOM_MAP", "");
+        expect_size(&ui, 448);
+        choose_size(&mut ui, &mut custom, 320);
+        custom.command(&mut ui, "Cancel", "");
+        let confirmed = custom.launch_setup().unwrap().1.unwrap();
+        assert_eq!((confirmed.width, confirmed.height), (448., 448.));
+        custom.command(&mut ui, "SelectLaunchType RANDOM_MAP", "");
+        expect_size(&ui, 448);
+    }
+
+    #[test]
+    fn expanded_team_format_and_map_size_reach_the_same_launch() {
+        use aa_ui::{fs::DataRoot, layout::Screen, ui::Ui};
+        use super::{Action, Custom, NetSource, UiEvent};
+        let mut ui = Ui::new(DataRoot::workspace_default(), Screen { width: 1280, height: 720 });
+        let mut custom = Custom::new(&DataRoot::reconstruction_dir());
+        let source = NetSource::Random { rmc: "rmc_southerneurope".into(), size: (384., 384.), terrain: Vec::new(), objects: Default::default() };
+        assert!(custom.net_set_source(&ui, &source, "4v4", &[]));
+        custom.show(&mut ui);
+        assert!(custom.state.team_formats.iter().any(|(id, _)| id == "8v8"));
+        custom.command(&mut ui, "TeamFormatDropdown team_format_custom", "");
+        assert_eq!(ui.message_box_command(0).as_deref(), Some("StagingCustomTeams \"4v4\""));
+        ui.close_message_box();
+        custom.command(&mut ui, "StagingCustomTeams \"9v8\"", "");
+        assert!(ui.message_box.is_some());
+        assert_eq!(custom.net_format(), "4v4");
+        ui.close_message_box();
+        custom.command(&mut ui, "StagingCustomTeams \"8V8\"", "");
+        assert_eq!(custom.net_format(), "8v8");
+        assert_eq!(custom.state.players, (1, 16));
+        assert_eq!(custom.state.map_size, (384, 384));
+        assert!(matches!(custom.command(&mut ui, "StagingLaunch", ""), Some(Action::None)));
+        assert_eq!(ui.message_box_command(0).as_deref(), Some("StagingReallyLaunch"));
+        ui.close_message_box();
+
+        // Pick a nation and general through the actual first player's lists.
+        for (control, pick) in [("Nation", "nation_rus"), ("Faction", "zhukov")] {
+            let path = format!("Root/StagingMenu/WorldParamsPanel/Slots/ItemPanel/PlayerSlot/{control}");
+            let index = ui.listbox_entries(&format!("{path}/Listbox")).iter().position(|row| row.param == pick).unwrap();
+            ui.take_events();
+            ui.dropdown_select_notify(&path, index);
+            let (widget, param) = ui.take_events().into_iter().find_map(|e| match e {
+                UiEvent::Select { widget, param, .. } if widget == path => Some((widget, param)),
+                _ => None,
+            }).unwrap();
+            assert_eq!(param, pick);
+            custom.select(&mut ui, &widget, index, &param);
+        }
+        let dd = "Root/RandomMapDialog/MapSizePanel/MapSizeDropdown";
+        let lb = format!("{dd}/Listbox");
+        custom.command(&mut ui, "SelectLaunchType RANDOM_MAP", "");
+        let sizes = ui.listbox_entries(&lb);
+        assert_eq!(sizes[ui.listbox_selected(&lb).unwrap()].param, "384 x 384");
+        let large = sizes.iter().position(|row| row.param == "1024 x 1024").unwrap();
+        ui.dropdown_select(dd, large);
+        custom.command(&mut ui, "SelectMapSize", "");
+        custom.command(&mut ui, "SelectFromDouble \"rmc_southerneurope\"", "");
+        assert_eq!(custom.state.map_size, (1024, 1024));
+        assert!(!custom.net_dialog_choice, "offline changes cannot be sent to the next LAN session");
+        assert!(matches!(custom.command(&mut ui, "StagingLaunch", ""), Some(Action::Launch)));
+        let (setup, random) = custom.launch_setup().unwrap();
+        let params = random.unwrap();
+        assert_eq!((params.width, params.height, params.sides), (1024., 1024., 16));
+        assert_eq!(setup.players.len(), 16);
+        assert_eq!(setup.players[0].nation, "rus");
+        assert_eq!(custom.launched_factions[0], (0, Some("zhukov".into())));
+
+        // A different LAN session replaces the last profile preference.
+        // Cancel must leave the replicated size in place.
+        assert!(custom.net_set_source(&ui, &source, "4v4", &[]));
+        custom.net_rows(Vec::new());
+        custom.command(&mut ui, "SelectLaunchType RANDOM_MAP", "");
+        assert_eq!(ui.listbox_entries(&lb)[ui.listbox_selected(&lb).unwrap()].param, "384 x 384");
+        ui.dropdown_select(dd, large);
+        custom.command(&mut ui, "Cancel", "");
+        assert!(matches!(custom.net_source(), Some(NetSource::Random { size: (384., 384.), .. })));
+        assert!(!custom.net_dialog_choice);
+        custom.command(&mut ui, "SelectLaunchType RANDOM_MAP", "");
+        ui.dropdown_select(dd, large);
+        custom.command(&mut ui, "Commit", "");
+        assert!(custom.net_dialog_choice);
+        assert!(matches!(custom.net_source(), Some(NetSource::Random { size: (1024., 1024.), .. })));
+    }
 
     #[test]
     fn custom_lan_team_sizes_are_validated_without_moving_players() {

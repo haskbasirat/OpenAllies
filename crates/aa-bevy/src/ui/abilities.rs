@@ -5,7 +5,7 @@
 //!   with the session's StartingExperience rule;
 //! * the HUD's FactionAbilitiesFloater items (`0x607FC0`, per frame
 //!   `0x6073C0`): the ability icon, the recharge bar (1 - remaining /
-//!   recharge), the command "UseFactionAbility %i", the button disabled
+//!   recharge), the command "UseFactionAbility %i", the icon greyed
 //!   while recharging, unaffordable or its summon is alive / unique;
 //! * the item tooltip (`0x6081B0`): the name, the Cost row (`0x63E050`,
 //!   the experience glyph), the Area row (`0x63E290`, Game/descriptions.tgi
@@ -103,24 +103,12 @@ pub fn hud_items(abilities: &[AbilityView]) -> Vec<HudAbility> {
             texture: v.icon.clone(),
             command: format!("UseFactionAbility {}", v.index),
             recharge: if v.recharge > 0.0 { 1.0 - v.remaining / v.recharge } else { 1.0 },
+            usable: v.usable,
         })
         .collect()
 }
 
-const ITEMS: &str = "Game/FactionAbilitiesFloater/Abilities/ItemPanel";
 const ITEM: &str = "FactionAbilitiesFloater/Abilities/ItemPanel/Ability";
-
-fn item(i: usize) -> String {
-    if i == 0 { format!("{ITEMS}/Ability") } else { format!("{ITEMS}/Ability#{i}") }
-}
-
-/// `0x6073C0`: the button is disabled while recharging (remaining > 0),
-/// unaffordable (`4E24B0`) or `4C8A40` gives 9 / 10.
-pub fn apply_enabled(ui: &mut Ui, views: &[AbilityView]) {
-    for v in views {
-        ui.with_widget(&format!("{}/AbilityButton", item(v.index)), |w| w.set_enabled(v.usable));
-    }
-}
 
 /// The ability item index of a widget path below the floater.
 pub fn item_index(path: &str) -> Option<usize> {

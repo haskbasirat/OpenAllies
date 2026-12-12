@@ -738,11 +738,11 @@ fn lan_random_map_options_and_rule_edits_preserve_seats() {
         ],
         ..Default::default()
     };
-    let send = |node: &mut LanNode, opts: &RmcSettings, rules: &WorldConditions| {
-        let fields = aa_netcode::lan::random_map_fields(&units("random"), opts, rules, (384, 512), node.data()).unwrap();
+    let send = |node: &mut LanNode, opts: &RmcSettings, rules: &WorldConditions, size| {
+        let fields = aa_netcode::lan::random_map_fields(&units("random"), opts, rules, size, node.data()).unwrap();
         assert!(node.request(descriptor::SET_RANDOM_MAP_REQUEST, &fields).unwrap());
     };
-    send(&mut host, &settings, &rules);
+    send(&mut host, &settings, &rules, (384, 512));
     assert!(host.request(descriptor::SET_TEAMS_REQUEST, &[Field::Text(units("1v1"))]).unwrap());
     pump(&mut host, &mut client, &mut hs, &mut cs, "combined map order", |h, c, _, _| {
         [h, c].iter().all(|n| n.session().launch.mode == 0)
@@ -762,13 +762,13 @@ fn lan_random_map_options_and_rule_edits_preserve_seats() {
     }
     settings.list_10[0].value = 9.5f32.to_bits();
     rules.rules[1].value = 310.75f32.to_bits();
-    send(&mut host, &settings, &rules);
+    send(&mut host, &settings, &rules, (1024, 1024));
     assert!(host.request(descriptor::SET_TEAMS_REQUEST, &[Field::Text(units("1v1"))]).unwrap());
     pump(&mut host, &mut client, &mut hs, &mut cs, "updated options", |h, c, _, _| {
         [h, c].iter().all(|n| n.session().launch.rmc_settings == settings && n.session().launch.map_random.conditions == rules)
     });
     // The guest cannot replace the host's choices. The ready request is a barrier.
-    send(&mut client, &RmcSettings::default(), &WorldConditions::default());
+    send(&mut client, &RmcSettings::default(), &WorldConditions::default(), (384, 384));
     let ready = [Field::Player(client.local_player().unwrap()), Field::Uint { width: 32, value: 1 }];
     assert!(client.request(descriptor::SET_READY_REQUEST, &ready).unwrap());
     pump(&mut host, &mut client, &mut hs, &mut cs, "guest order processed", |h, c, _, _| {
@@ -777,6 +777,8 @@ fn lan_random_map_options_and_rule_edits_preserve_seats() {
     for node in [&host, &client] {
         assert_eq!(kingdoms(node), seats);
         assert_eq!(record(node, "kingdom_b").nation, Some(1));
+        let map = node.session().launch.active_map();
+        assert_eq!((map.size_x, map.size_y), (1024, 1024));
         assert_eq!(node.session().launch.rmc_settings, settings);
         assert_eq!(node.session().launch.map_random.conditions, rules);
     }

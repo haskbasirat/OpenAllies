@@ -160,6 +160,10 @@ pub(super) struct Placement<'a> {
     pub dead: Vec<(usize, [f32; 2])>,
     /// What the draws left in the world, for `GameMap::generated`.
     pub(super) events: Vec<ThingEvent>,
+    /// GWorld +0x268 remembers assignments per NameList, even before
+    /// placement succeeds. Only surviving objects get a display name.
+    used_names: std::collections::HashMap<String, Vec<bool>>,
+    named: Vec<(usize, crate::map::GeneratedName)>,
     /// The generation of every slot (0x4EFEC0 adds one when a thing goes).
     id_generation: Vec<u16>,
     /// Whether the session has started (GWorld +0x48 is still 0 until then:
@@ -199,6 +203,8 @@ impl<'a> Placement<'a> {
             tile_things: vec![Vec::new(); world.tw * world.th],
             dead: Vec::new(),
             events: Vec::new(),
+            used_names: Default::default(),
+            named: Vec::new(),
             id_generation: Vec::new(),
             started: false,
             biome,
@@ -434,7 +440,11 @@ impl<'a> Placement<'a> {
                 trailers.push((placed_of[index], placed_of[trailer]));
             }
         }
-        map.generated = Some(GeneratedWorld { events, blocks, trailers });
+        let names = self.named.iter().filter_map(|(object, name)| {
+            let index = placed_of[*object];
+            (index != usize::MAX).then(|| (index, name.clone()))
+        }).collect();
+        map.generated = Some(GeneratedWorld { events, blocks, trailers, names });
         // 0x4F0230's state: the cursor, the highest used slot, the generation
         // of every slot below it.
         let highest = alive.iter().map(|&i| self.objects[i].id).max().unwrap_or(first_id).max(first_id);

@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OpenAllies · Expanded game comparison</title>
+<style>
+:root{color-scheme:dark;--gold:#f1d48b;--muted:#b2bfb7;--line:#42504c}
+*{box-sizing:border-box}body{margin:auto;padding:24px;width:min(100%,1750px);background:#101614;color:#f9f7ed;font:15px/1.5 system-ui}
+h1,h2,p{margin:0}h1{font-size:clamp(24px,3vw,34px);letter-spacing:-1px;font-weight:560}h2{margin-top:21px;font-size:20px}
+p,small{color:var(--muted)}a{color:var(--gold)}.row,nav{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+header,footer{display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap}
+nav{margin:16px 0}button,select{font:inherit;background:#202924;padding:7px 12px;color:inherit;border:1px solid var(--line);border-radius:5px;cursor:pointer}
+button:hover,button[aria-pressed=true]{background:var(--gold);color:#121815}button:focus-visible,select:focus-visible{outline:2px solid white}
+code,.meta,.status{font:14px/1.7 ui-monospace,monospace;color:var(--gold)}.status{border:1px solid #bc9865;padding:4px 10px;border-radius:3px}
+#deck{display:grid;grid-template-columns:minmax(0,1fr) 294px;gap:22px}#viewer{position:relative;overflow:hidden;aspect-ratio:16/9;--pos:50%;background:black}
+#viewer img{width:100%;display:block;position:absolute;inset:0;user-select:none}
+#original{clip-path:inset(0 calc(100% - var(--pos)) 0 0)}#range{opacity:0;position:absolute;inset:0;width:100%;height:100%;cursor:ew-resize;margin:0}
+#line{position:absolute;top:0;bottom:0;left:var(--pos);width:2px;background:var(--gold);pointer-events:none}
+#line:before{position:absolute;top:50%;background:var(--gold);color:#111912;content:"◂ ▸";white-space:nowrap;
+transform:translate(-50%,-50%);padding:6px;border-radius:4px}#range:focus-visible+#line{box-shadow:0 0 6px #fff}
+.box{position:absolute;pointer-events:none;outline:1px solid #60ebd3;box-shadow:0 0 0 1px #132a25 inset}#tile{outline:2px solid #ff845a}
+aside{border-top:1px solid var(--line);padding-top:12px}aside select{width:100%;margin:6px 0 15px}label{display:block;margin:7px 0}
+.metric{display:flex;justify-content:space-between;gap:4px;padding:10px 0;border-bottom:1px solid var(--line)}
+.metric b{font-variant-numeric:tabular-nums}.warn{color:#ffad87}.ok{color:#81d7c0}
+footer{margin:10px 0}.scroll{overflow:auto;margin:10px 0}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;text-align:left}
+th,td{white-space:nowrap;padding:8px 14px 8px 0;border-bottom:1px solid var(--line)}th{font-size:13px;color:var(--muted)}
+aside p,details p{margin:10px 0}details{margin:20px 0}summary{cursor:pointer}#notice{margin:5px 0 8px}
+@media(max-width:960px){body{padding:12px}#deck{grid-template-columns:1fr}button{font-size:13px;padding:6px 9px}}
+</style>
+<header><div><div class="meta" id="version"></div><h1>Original and Rust comparison</h1></div>
+<div class="status">FULL PARITY OPEN</div></header>
+<nav aria-label="Recording scenes"><span class="meta">BATTLE</span></nav>
+<nav aria-label="Menu scenes" id="menuScenes" hidden><span class="meta">MENUS</span></nav>
+<style>#menuScenes[hidden]{display:none}</style>
+<div id="deck"><main>
+<div id="viewer"><img id="candidate" alt="Rust client"><img id="original" alt="Original Expanded game">
+<input type="range" value="50" min="0" max="100" id="range" aria-label="Move divider">
+<div id="line"></div><div id="region" class="box"></div><div id="tile" class="box"></div></div>
+<footer><div class="row"><button id="left">Original</button><button id="split">Split</button><button id="right">Rust</button></div>
+<div class="row"><a id="o">Original at full size</a> · <a id="r">Rust at full size</a></div></footer>
+<div id="time" class="meta"></div><p id="notice"></p>
+</main><aside><label for="areas">Inspect a region</label><select id="areas"></select>
+<div id="alarm"></div><div id="values"></div>
+<label><input type="checkbox" id="boxes" checked> Show region and worst tile</label>
+<p>Teal outlines the measured area. Orange marks the 32 × 32 patch with the largest mean difference.</p>
+<p>RGB differences use the original pixel coordinates. Smaller values are closer. Passing these limits still requires visual review.</p>
+<p id="flags"></p><div id="checks"></div></aside></div>
+<h2>Recorded commands and outcomes</h2>
+<div class="scroll"><table><thead><tr><th>Recording</th><th>Matched checkpoints</th><th>First mismatch</th><th>Unresolved</th>
+<th>Unmapped</th><th>Refused</th><th>Dropped</th><th>Replay rating</th></tr></thead><tbody id="results"></tbody></table></div>
+<p>The recordings play to the end. A matching checkpoint does not establish the same on-screen appearance, and orders can diverge after the first mismatch.</p>
+<section id="stateSection" hidden>
+<h2>Original simulation compared with Rust</h2>
+<p>Each cell counts updates with matching sampled fields. A difference lists the first update, game object and field. The headless Rust runs use the same recordings and must reproduce the client’s checkpoint and command counts.</p>
+<div class="scroll"><table><thead><tr><th>Sample</th><th>LastFilm_0</th><th>LastFilm_1</th></tr></thead><tbody id="lanes"></tbody></table></div>
+<p>Random draws compare ordered values between updates. Caller labels use the recorded stack and can be uncertain. These checks cover the fields available in the recordings and local traces.</p>
+<div id="traceLinks" class="row"></div>
+</section>
+<h2>What still needs evidence</h2>
+<p id="issues"></p>
+<p>These eight views cover one recorded game. Other maps, strategic and campaign modes, menus, editor, audio, multiplayer and save compatibility have independent checks. Missing evidence stays unverified.</p>
+<details><summary>Reference and build identity</summary><p id="source"></p><p id="binary"></p>
+<p><a id="rubric">Full rating criteria</a> · <a href="scorecard.json">Raw results</a></p></details>
+<script>
+const report=/*REPORT*/;
+const get=id=>document.getElementById(id), scenes=report.scenes.concat(report.menus||[]);
+let index=0;
+get("version").textContent=report.reference.edition+"  /  "+report.reference.version+"  /  1600 × 900";
+get("source").textContent="Reference "+report.reference.executable+" · "+report.reference.matching_files+" / "+report.reference.files+
+  " manifest files matched. Changed settings include "+report.reference.changed_settings.join(", ")+".";
+get("binary").textContent="Rust SHA-256 "+report.binary;get("rubric").href=report.rubric;
+function split(n){
+ get("viewer").style.setProperty("--pos",n+"%");get("range").value=n;
+ get("line").hidden=+n===0||+n===100;
+}
+function box(id,[x,y,r,b]){
+ Object.assign(get(id).style,{left:x/16+"%",top:y/9+"%",width:(r-x)/16+"%",height:(b-y)/9+"%"});
+ get(id).hidden=!get("boxes").checked;
+}
+function metric(title,value,limit,suffix=""){
+ const row=document.createElement("div"),v=document.createElement("b");
+ row.className="metric";row.textContent=title;v.className=value>limit?"warn":"ok";
+ v.textContent=value.toFixed(2)+suffix+" / "+limit+suffix;row.append(v);get("values").append(row);
+}
+function region(){
+ const area=scenes[index].regions[get("areas").value];box("region",area.box);box("tile",area.worst_tile);
+ get("alarm").textContent=area.flagged?"Difference flagged":"Below numerical limits";
+ get("alarm").className=area.flagged?"warn":"ok";get("values").replaceChildren();
+ metric("Mean error",area.mae,3);metric("Pixels over 20",area.over20*100,1,"%");metric("Worst tile",area.worst_tile_mae,8);
+}
+function select(i){
+ index=i;const f=scenes[i];get("original").src=get("o").href=f.original;get("candidate").src=get("r").href=f.current;
+ document.querySelectorAll("nav button").forEach((b,k)=>b.setAttribute("aria-pressed",i===k));
+ get("areas").replaceChildren();
+ for(const [name,v] of Object.entries(f.regions))get("areas").add(new Option((v.flagged?"!  ":"")+name,name));
+ if("tick" in f){
+  get("time").textContent="RUST TICK "+f.tick+"  /  ZOOM "+f.zoom.toFixed(1)+"  /  CAMERA "+f.target.map(n=>n.toFixed(2)).join(", ");
+  get("notice").textContent="Matched by event and landmarks. Original frame tick unknown."+
+     (f.after_mismatch?" This scene follows the first replay mismatch.":"");
+ }else{
+  get("time").textContent="EXPANDED 16.1  /  "+f.name;
+  get("notice").textContent=f.note||"Compare the controls, labels and selection.";
+ }
+ const entries=Object.values(f.regions);
+ get("flags").textContent=entries.filter(v=>v.flagged).length+" of "+entries.length+" measured regions flagged in this scene.";
+ get("checks").replaceChildren();
+ for(const c of f.checks){
+  const row=document.createElement("div");row.className=c.match?"ok":"warn";
+  row.textContent=c.label+" · "+(c.actual||"hidden")+(c.match?" ✓":" · expected "+(c.expected||"hidden"));
+  get("checks").append(row);
+ }
+ region();
+}
+get("menuScenes").hidden=!report.menus?.length;
+scenes.forEach((s,i)=>{
+ const b=document.createElement("button");b.textContent=s.name;b.onclick=()=>select(i);
+ ("tick" in s?document.querySelector("nav"):get("menuScenes")).append(b);
+});
+get("areas").onchange=get("boxes").onchange=region;
+get("range").oninput=e=>split(e.target.value);get("left").onclick=()=>split(100);get("right").onclick=()=>split(0);get("split").onclick=()=>split(50);
+for(const f of report.films){
+ const row=get("results").insertRow(),link=document.createElement("a");link.href=f.log;link.textContent="LastFilm_"+f.film;row.insertCell().append(link);
+ for(const field of [f.matched+" / "+f.checked,f.first_mismatch??"None",f.unresolved,f.no_equivalent,f.refused,f.dropped])row.insertCell().textContent=field;
+ const label=row.insertCell();label.className=f.measured?"ok":"warn";label.textContent=f.measured?"2 · Measured":"1 · Partial";
+}
+if(report.states){
+ get("stateSection").hidden=false;
+ const rowFor=label=>{const row=get("lanes").insertRow();row.insertCell().textContent=label;return row};
+ const count=(row,n,total,extra="")=>{
+  const cell=row.insertCell();cell.className=n===total?"ok":"warn";
+  cell.textContent=n+" / "+total+extra;
+ };
+ const names={movement:"Movement",combat:"Combat",production:"Production",existence:"Object lifetime",economy:"Economy",fog:"Visibility",supply:"Supply",rng:"Random state"};
+ for(const [key,name] of Object.entries(names)){
+  const row=rowFor(name);
+  for(const run of report.states){
+   const c=run.lanes[key],unit=c.gtid==null?"":" · ID "+c.gtid;
+   count(row,c.equal,run.ticks,c.first?" · Update "+c.first+unit+" · "+c.field:"");
+  }
+ }
+ const draws=rowFor("Random draws"),groups=rowFor("Caller labels");
+ report.states.forEach((run,i)=>{
+  count(draws,run.windows,run.ticks);count(groups,run.groups,run.ticks);
+  const a=document.createElement("a");a.href=run.report;
+  a.textContent="LastFilm_"+i+" · "+run.actors.toLocaleString("en-US")+" object samples · "+run.draws.toLocaleString("en-US")+" draws";
+  get("traceLinks").append(a);
+ });
+}
+get("issues").textContent=report.films[0].input_failures.length?
+ "An intended on-screen selection was unavailable. Its affected control panel remains unverified.":"No missing scripted selections were logged. Original scene timing still requires direct confirmation.";
+select(4);
+</script></html>

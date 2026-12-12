@@ -106,6 +106,9 @@ pub struct Front {
     /// A menu request waiting for the background staging/link data.
     pending_setup: Option<(Page, String, String)>,
     pub hud: Option<GameHud>,
+    /// Unconnected widgets for the current loading screen's battle.
+    hud_load: Option<super::hud::HudLoad>,
+    artwork: super::tex::Prefetch,
     /// Loading screen: the battle finished loading (Continue shown).
     loading_finished: bool,
     /// What the left press of this frame landed on (for the battle input).
@@ -213,9 +216,10 @@ const NOT_BUILT: &[&str] = &[
 ];
 
 impl Front {
-    pub fn new(root: &Path) -> Self {
-        let data = DataRoot::with_overlay(root.join("assets/original/Data"), root.join("native-game/runtime-expanded-v14/Data"));
+    pub(super) fn new(root: &Path, artwork: super::tex::Prefetch) -> Self {
+        let data = DataRoot::expanded(root);
         let mut ui = Ui::new(data, Screen { width: 1024, height: 768 });
+        info!("Expanded game version {} / data {}", ui.avars.get("Version").unwrap_or("missing"), aa_rules::runtime::cache_tag());
         let settings_path = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("AxisAlliesRust").join("settings.json"));
         // user variables saved by an earlier options OK (same file as aa-client)
         if let Some(vars) = settings_path.as_ref().and_then(|p| load_uvars(p)) {
@@ -255,6 +259,8 @@ impl Front {
             volume_preview: None,
             pending_resolution: None,
             hud: None,
+            hud_load: None,
+            artwork,
             loading_finished: false,
             press_on_ui: false,
             pointer: PointerInput::default(),
@@ -433,6 +439,7 @@ impl Front {
             }
             if page != Page::Game {
                 self.hud = None;
+                self.hud_load = None;
             }
             if page != Page::Scoring {
                 self.scoring = None;
@@ -617,7 +624,7 @@ impl Front {
             }
             Page::Game => {
                 self.ui.set_skin(battle.and_then(|b| super::hud::local_nation(b)).as_deref(), self.root.join("assets/original/Skins"));
-                let hud = GameHud::show(&mut self.ui, battle);
+                let hud = GameHud::show_prepared(&mut self.ui, battle, self.custom.film().map(|f| f.path.as_path()), self.hud_load.take());
                 self.hud = Some(hud);
             }
             Page::Scoring => {
@@ -644,6 +651,9 @@ impl Front {
         }
         if !matches!(self.page, Page::Game) {
             self.ui.set_skin(None, self.root.join("assets/original/Skins"));
+        }
+        if matches!(self.page, Page::SinglePlayer | Page::Multiplayer | Page::Lobby) {
+            self.custom.prepare_staging(&self.ui, &self.artwork);
         }
         if let Some(files) = &self.battle_files {
             if let Some(hud) = &mut self.hud {
@@ -1404,6 +1414,7 @@ pub fn frame(
                 } else {
                     screens::loading_finished(&mut f.ui);
                 }
+                f.hud_load = battle.as_deref().and_then(|b| super::hud::HudLoad::start(&f.ui, b, f.root.join("assets/original/Skins"), f.artwork.clone()));
                 None
             }
             // the score screen while the battle state is left

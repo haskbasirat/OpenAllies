@@ -96,6 +96,8 @@ pub struct HudAbility {
     pub texture: Option<String>,
     pub command: String,
     pub recharge: f32,
+    /// Whether all requirements to use the ability are met, including cost.
+    pub usable: bool,
 }
 
 /// The owner line (`0x4E9560`).
@@ -114,8 +116,12 @@ pub struct OwnerInfo {
 #[derive(Clone, Debug, PartialEq)]
 pub struct UnitIcon {
     pub texture: Option<String>,
+    pub name: String,
+    pub max_health: f32,
     /// org+0x50[i] / max health (`0x62D520`).
     pub health: f32,
+    /// An empty member slot awaiting resupply retains its grey icon.
+    pub replenishing: bool,
     /// The AltBackground decal instead of Background (`0x6259D0`, info
     /// byte +0x20).
     pub alt_background: bool,
@@ -132,11 +138,18 @@ pub struct LayoutSlot {
     pub unit: Option<UnitIcon>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct HqSlot {
     pub texture: Option<String>,
+    /// 0x62D9D0: completed regiments use their banner, queued ones the icon.
+    pub banner: Option<u32>,
     pub health: f32,
     pub morale: f32,
+    pub morale_max: f32,
+    /// A queued regiment displays a production bar instead of health and morale.
+    pub progress: Option<f32>,
+    pub command: Option<String>,
+    pub tooltip: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -146,6 +159,29 @@ pub struct Formation {
     /// formation+0x1C.
     pub texture: String,
     pub selected: bool,
+}
+
+/// A status widget draws a fraction, while its tooltip shows points.
+/// Aggregates without a single maximum use a percentage out of 100.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BarMaxima {
+    pub health: f32,
+    pub morale: f32,
+    pub supply: f32,
+}
+
+/// The object's DisplayValuesNumeric controls in template_game.tgi.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NumericValue {
+    pub icon: String,
+    pub value: i32,
+    pub tooltip: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DisplayValues {
+    pub attack: Vec<NumericValue>,
+    pub defense: Option<NumericValue>,
 }
 
 /// A company (regiment / HQ) selection (`0x62D660` accepts actors with an
@@ -159,8 +195,10 @@ pub struct CompanyInfo {
     pub portrait_model: Option<String>,
     /// Banner model (`0x624DA0`).
     pub banner_model: Option<String>,
+    pub values: DisplayValues,
     /// `0x578BA0` (shown with a leader).
     pub health: f32,
+    pub maxima: BarMaxima,
     /// org+0x5C / org+0x60 and org+0xB8 / org+0x60.
     pub morale: (f32, f32),
     /// org+0x84, org+0x88.
@@ -189,6 +227,8 @@ pub struct CompanyInfo {
 pub struct MiniInfo {
     /// The thing's id: `DisplayObjectSelect <gtid> 0` (`0x6277E0`).
     pub gtid: u32,
+    pub name: String,
+    pub maxima: BarMaxima,
     pub kind: MiniKind,
 }
 
@@ -204,7 +244,8 @@ pub enum MiniKind {
         health: Option<f32>,
         morale: (f32, f32),
         attack_efficiency: (f32, f32),
-        bars: Vec<f32>,
+        /// Member health fraction and maximum, in expanded slot order.
+        bars: Vec<(f32, f32)>,
         retreat: Option<String>,
     },
 }
@@ -391,6 +432,21 @@ fn unit_static(name: &str) -> Widget {
     u
 }
 
+/// DisplayValues caps numeric entries at five. The template supplies the
+/// position and size of each column, plus the icon and label rectangles.
+const MAX_DISPLAY_VALUES: usize = 5;
+
+fn display_values() -> Widget {
+    let mut panel = w(C::Panel, "Values");
+    for name in std::iter::repeat_n("AttackValues", MAX_DISPLAY_VALUES).chain(["DefenseValues"]) {
+        let mut row = w(C::Panel, name);
+        row.add_child(w(C::Decal, "Icon"));
+        row.add_child(label("Label"));
+        panel.add_child(row);
+    }
+    panel
+}
+
 /// CompanyDisplay `0x630320` (children in AddChild order; UnitDisplay
 /// CreateChildren `0x628940` first).
 fn company_display(ui: &Ui) -> Widget {
@@ -401,6 +457,7 @@ fn company_display(ui: &Ui) -> Widget {
     pb.command = Some("CenterOnSelection".into());
     pb.add_child(w(C::Model, "Portrait"));
     d.add_child(pb);
+    d.add_child(display_values());
     // banner button with the Banner model client
     let mut bb = w(C::PushButton, "BannerButton");
     bb.client_name = "Banner".into();
@@ -495,9 +552,11 @@ fn hq_attached() -> Widget {
         let mut b = w(C::PushButton, "Button");
         b.client_name = "ButtonDecal".into();
         b.add_child(w(C::Decal, "ButtonDecal"));
+        b.add_child(w(C::Model, "ButtonModel"));
         s.add_child(b);
         s.add_child(w(C::StatusBar, "Morale"));
         s.add_child(w(C::StatusBar, "Health"));
+        s.add_child(w(C::StatusBar, "RecruitProgress"));
         p.add_child(s);
     }
     p
@@ -605,6 +664,19 @@ impl Hud {
         ui.connect(g);
         hud.on_connected(ui);
         hud
+    }
+
+    /// Static widget tree and image metadata only. The main UI still runs
+    /// connect, on_connected and all world-dependent updates at show time.
+    pub fn prepare(loader: &mut Ui, resources: Vec<HudResource>) -> (Self, Widget) {
+        let ids: Vec<_> = resources.iter().map(|r| r.ids.clone()).collect();
+        let (mut hud, game) = Self::construct(loader, &ids);
+        let _ = hud.bind_resources(resources);
+        if let Some(path) = &hud.empty_group {
+            loader.prepare_texture(path);
+        }
+        loader.prepare_widget_textures(&game);
+        (hud, game)
     }
 
     /// Resource registry entries (`0x48B800`) read by the update, in the
@@ -1108,6 +1180,12 @@ impl Hud {
                     resource_text(icon, vals.amount, invalid, r.kind == 0, vals.stock)
                 };
                 ui.set_label(rel(&format!("{wpath}/ResourceLabel")), &text);
+                let name = ui.strings.get(&format!("resources_{}_name", r.ids)).unwrap_or(&r.ids).to_string();
+                ui.with_widget(rel(&wpath), |w| {
+                    if w.tooltip.contains("%s") {
+                        w.tooltip = w.tooltip.replacen("%s", &name, 1);
+                    }
+                });
             }
         }
     }
@@ -1249,8 +1327,19 @@ impl Hud {
             }
             for (i, a) in abilities.iter().enumerate() {
                 let it = format!("{ab}/ItemPanel/{}", seg("Ability", i));
-                set_decal_texture(ui, &format!("{it}/AbilityButton/AbilityButtonDecal"), a.texture.clone());
-                ui.with_widget(rel(&format!("{it}/AbilityButton")), |x| x.command = Some(a.command.clone()));
+                ui.with_widget(rel(&format!("{it}/AbilityButton")), |button| {
+                    button.command = Some(a.command.clone());
+                    // 0x6073C0 changes only the decal's effect (0x5EE630 /
+                    // 0x5EE6A0). The frame stays visible and a click must
+                    // reach UseFactionAbility for the cost/cooldown message.
+                    if let Some(icon) = button.child_mut("AbilityButtonDecal")
+                        && let Some(ve) = &mut icon.sub_ve
+                        && let crate::ve::VeKind::Decal(d) = &mut ve.kind
+                    {
+                        d.texture.clone_from(&a.texture);
+                        d.effect = u8::from(!a.usable);
+                    }
+                });
                 set_status(ui, &format!("{it}/Recharge"), a.recharge);
             }
             // 0x606820: EndDecal y = content top + end_decal_offset + item heights
@@ -1349,31 +1438,40 @@ impl Hud {
                     simple += 1;
                     ui.with_widget(rel(&p), |w| w.set_visible(true));
                     ui.set_position(&p, x, self.group_offset);
-                    ui.with_widget(rel(&format!("{p}/PortraitButton")), |w| w.command = Some(format!("DisplayObjectSelect {} 0", mini.gtid)));
+                    ui.with_widget(rel(&format!("{p}/PortraitButton")), |w| {
+                        w.command = Some(format!("DisplayObjectSelect {} 0", mini.gtid));
+                        w.tooltip.clone_from(&mini.name);
+                    });
                     set_decal_texture(ui, &format!("{p}/PortraitButton/Icon"), icon.clone());
-                    set_status(ui, &format!("{p}/Health"), *health);
+                    set_bar(ui, &format!("{p}/Health"), *health, mini.maxima.health);
                 }
                 MiniKind::Company { org, health, morale, attack_efficiency, bars, retreat } => {
                     let p = format!("{d}/{}", seg("CompanyMini", company));
                     company += 1;
                     ui.with_widget(rel(&p), |w| w.set_visible(true));
                     ui.set_position(&p, x, self.group_offset);
-                    ui.with_widget(rel(&format!("{p}/PortraitButton")), |w| w.command = Some(format!("DisplayObjectSelect {} 0", mini.gtid)));
+                    ui.with_widget(rel(&format!("{p}/PortraitButton")), |w| {
+                        w.command = Some(format!("DisplayObjectSelect {} 0", mini.gtid));
+                        w.tooltip.clone_from(&mini.name);
+                    });
                     set_model(ui, &format!("{p}/PortraitButton/ModelPortrait"), Some(format!("banner:{org}")));
                     let has_leader = health.is_some();
                     ui.with_widget(rel(&format!("{p}/PrimaryHealth")), |w| w.set_visible(has_leader));
                     if let Some(h) = health {
-                        set_status(ui, &format!("{p}/PrimaryHealth"), *h);
+                        set_bar(ui, &format!("{p}/PrimaryHealth"), *h, mini.maxima.health);
                     }
-                    set_status(ui, &format!("{p}/Morale"), morale.0);
+                    set_bar(ui, &format!("{p}/Morale"), morale.0, mini.maxima.morale);
                     set_target(ui, &format!("{p}/Morale"), morale.1);
-                    set_status(ui, &format!("{p}/AttackEfficiency"), attack_efficiency.0);
+                    set_bar(ui, &format!("{p}/AttackEfficiency"), attack_efficiency.0, 100.0);
                     set_target(ui, &format!("{p}/AttackEfficiency"), attack_efficiency.1);
                     self.mini_bars(ui, &format!("{p}/HealthBars"), bars, g);
                     let shown = retreat.is_some();
+                    let tip = retreat.as_deref().and_then(|cmd| cmd.split_whitespace().nth(1))
+                        .and_then(|ids| ui.strings.get(&format!("actor_commands_{ids}_name"))).unwrap_or_default().to_string();
                     ui.with_widget(rel(&format!("{p}/RetreatRoutButton")), |w| {
                         w.set_visible(shown);
                         w.command = retreat.clone();
+                        w.tooltip = tip;
                     });
                 }
             }
@@ -1395,7 +1493,7 @@ impl Hud {
 
     /// HealthBars `0x62EB90`: two bars a row from the border separations, a bar's
     /// frame around it.
-    fn mini_bars(&mut self, ui: &mut Ui, p: &str, bars: &[f32], g: k::Geo) {
+    fn mini_bars(&mut self, ui: &mut Ui, p: &str, bars: &[(f32, f32)], g: k::Geo) {
         let Ok(node) = ui.store.node("UI/Game/object_display.tgi:ObjectDisplay/GroupDisplay/CompanyMini/HealthBars") else { return };
         let f = |k: &str| node.float(k).unwrap_or(0.0);
         let (sep, hb, vb) = (f("bar_separation"), f("horizontal_border_separation"), f("vertical_border_separation"));
@@ -1412,7 +1510,7 @@ impl Hud {
             }
             ui.set_position(&health(i), x, y);
             ui.set_position(&border(i), (x - hb).max(0.0), (y - vb).max(0.0));
-            set_status(ui, &health(i), bars[i]);
+            set_bar(ui, &health(i), bars[i].0, bars[i].1);
             if first {
                 x += bw + sep;
             } else {
@@ -1427,23 +1525,27 @@ impl Hud {
     fn company(&mut self, ui: &mut Ui, d: &str, c: &CompanyInfo) {
         let g = ui.geo();
         set_model(ui, &format!("{d}/BannerButton/Banner"), c.banner_model.clone());
-        ui.with_widget(rel(&format!("{d}/BannerButton")), |x| x.command = Some("CommandAll".into()));
+        ui.with_widget(rel(&format!("{d}/BannerButton")), |x| {
+            x.command = Some("CommandAll".into());
+            x.tooltip.clone_from(&c.name);
+        });
+        ui.with_widget(rel(&format!("{d}/PortraitButton")), |x| x.tooltip.clone_from(&c.name));
         // leader portrait; no leader -> health hidden (0x623910)
         set_model(ui, &format!("{d}/PortraitButton/Portrait"), c.portrait_model.clone());
         let has_leader = c.portrait_model.is_some();
         ui.with_widget(rel(&format!("{d}/Health")), |x| x.set_visible(has_leader));
         if has_leader {
-            set_status(ui, &format!("{d}/Health"), c.health);
+            set_bar(ui, &format!("{d}/Health"), c.health, c.maxima.health);
         }
         ui.set_label(rel(&format!("{d}/Name")), &c.name);
         let owner = c.owner.as_ref().map(|o| owner_text(ui, o)).unwrap_or_default();
         ui.set_label(rel(&format!("{d}/Owner")), &owner);
-        set_status(ui, &format!("{d}/Morale"), c.morale.0);
+        set_bar(ui, &format!("{d}/Morale"), c.morale.0, c.maxima.morale);
         set_target(ui, &format!("{d}/Morale"), c.morale.1);
         let sp = c.supply;
         ui.with_widget(rel(&format!("{d}/SupplyStockpile")), |x| x.set_visible(sp.is_some()));
-        set_status(ui, &format!("{d}/SupplyStockpile"), sp.unwrap_or(0.0));
-        set_status(ui, &format!("{d}/AttackEfficiency"), c.attack_efficiency.0);
+        set_bar(ui, &format!("{d}/SupplyStockpile"), sp.unwrap_or(0.0), c.maxima.supply);
+        set_bar(ui, &format!("{d}/AttackEfficiency"), c.attack_efficiency.0, 100.0);
         set_target(ui, &format!("{d}/AttackEfficiency"), c.attack_efficiency.1);
         let econ = match &c.economy {
             Some(v) => economy_text(ui, &self.resources, v),
@@ -1457,7 +1559,12 @@ impl Hud {
         self.ensure_sub(ui, d, "CompanyUnits", !is_hq);
         self.ensure_sub(ui, d, "FormationButtons", !c.formations.is_empty());
         self.ensure_sub(ui, d, "Properties", true);
+        let show_values = !c.values.attack.is_empty() || c.values.defense.is_some();
+        ui.with_widget(rel(&format!("{d}/Values")), |w| w.set_visible(show_values));
         ui.layout();
+        if show_values {
+            Self::update_values(ui, &format!("{d}/Values"), &c.values, g);
+        }
         if let Some(hq) = &c.hq {
             self.hq_layout(ui, &format!("{d}/HQAttached"), hq, g);
         } else {
@@ -1465,6 +1572,30 @@ impl Hud {
         }
         self.formations(ui, &format!("{d}/FormationButtons"), &c.formations, g);
         self.properties(ui, &format!("{d}/Properties"), &c.properties, g);
+    }
+
+    fn update_values(ui: &mut Ui, panel: &str, values: &DisplayValues, g: k::Geo) {
+        let spacing = ui.store.node("UI/Game/object_display.tgi:ObjectDisplay/CompanyDisplay/Values")
+            .ok().and_then(|node| node.float("display_values_separation").ok()).unwrap_or(1.0);
+        let mut row = |name: &str, i: usize, value: Option<&NumericValue>| {
+            let path = format!("{panel}/{}", seg(name, i));
+            ui.with_widget(rel(&path), |w| {
+                w.set_visible(value.is_some());
+                if let Some(v) = value { w.tooltip.clone_from(&v.tooltip); }
+            });
+            let Some(v) = value else { return };
+            if i > 0 && let Some(w) = ui.widget(&path) {
+                let bounds = w.root.outer.rect;
+                let y = i as f32 * ((bounds.b - bounds.t) / g.sy + spacing);
+                ui.set_position(&path, w.root.outer.raw[0], y);
+            }
+            set_decal_texture(ui, &format!("{path}/Icon"), Some(v.icon.clone()));
+            ui.set_label(rel(&format!("{path}/Label")), &v.value.to_string());
+        };
+        for i in 0..MAX_DISPLAY_VALUES {
+            row("AttackValues", i, values.attack.get(i));
+        }
+        row("DefenseValues", 0, values.defense.as_ref());
     }
 
     /// HQAttached OnConnected `0x62D010` grid (3 x 2, steps floor((W - w)
@@ -1486,16 +1617,30 @@ impl Hud {
             let sp = format!("{p}/{}", seg("HQAttachedOrganization", i));
             let shown = i < hq.len().min(6);
             ui.with_widget(rel(&sp), |x| x.set_visible(shown));
-            let slot = hq.get(i).cloned().flatten();
-            set_decal_texture(ui, &format!("{sp}/Button/ButtonDecal"), slot.as_ref().and_then(|s| s.texture.clone()));
+            let slot = hq.get(i).and_then(Option::as_ref);
+            set_decal_texture(ui, &format!("{sp}/Button/ButtonDecal"), slot.and_then(|s| s.texture.clone()));
             let has = slot.is_some();
+            let progress = slot.and_then(|s| s.progress);
+            let banner = slot.and_then(|s| s.banner);
+            ui.with_widget(rel(&format!("{sp}/Button")), |button| {
+                button.client_name = if banner.is_some() { "ButtonModel" } else { "ButtonDecal" }.into();
+                button.command = slot.and_then(|s| s.command.clone());
+                button.tooltip = slot.map(|s| s.tooltip.clone()).unwrap_or_default();
+            });
             // 0x62D9D0(null) -> 0x62D440: an empty slot shows no content
-            ui.with_widget(rel(&format!("{sp}/Button/ButtonDecal")), |x| x.set_visible(has));
-            ui.with_widget(rel(&format!("{sp}/Morale")), |x| x.set_visible(has));
-            ui.with_widget(rel(&format!("{sp}/Health")), |x| x.set_visible(has));
-            if let Some(s) = slot {
-                set_status(ui, &format!("{sp}/Health"), s.health);
-                set_status(ui, &format!("{sp}/Morale"), s.morale);
+            ui.with_widget(rel(&format!("{sp}/Button/ButtonDecal")), |x| x.set_visible(has && banner.is_none()));
+            let model = format!("{sp}/Button/ButtonModel");
+            ui.with_widget(rel(&model), |x| x.set_visible(banner.is_some()));
+            set_model(ui, &model, banner.map(|id| format!("banner:{id}")));
+            ui.with_widget(rel(&format!("{sp}/Morale")), |x| x.set_visible(has && progress.is_none()));
+            ui.with_widget(rel(&format!("{sp}/Health")), |x| x.set_visible(has && progress.is_none()));
+            let bar = format!("{sp}/RecruitProgress");
+            ui.with_widget(rel(&bar), |x| x.set_visible(progress.is_some()));
+            if let Some(value) = progress {
+                set_recruit_progress(ui, &bar, value);
+            } else if let Some(s) = slot {
+                set_bar(ui, &format!("{sp}/Health"), s.health, 100.0);
+                set_bar(ui, &format!("{sp}/Morale"), s.morale, s.morale_max);
             }
         }
     }
@@ -1521,21 +1666,19 @@ impl Hud {
         let mut x = bh;
         let mut first_in_col = true;
         let mut new_col = true;
-        let mut prev: usize = 0;
+        let mut previous = None;
         let mut needed = 1usize;
         let mut used = 0usize;
         let (mut min_l, mut min_t, mut max_r, mut max_b) = (1.0e6f32, 1.0e6f32, 0.0f32, 0.0f32);
         let have = |ui: &Ui| ui.widget(p).map(|w| w.children.iter().filter(|c| c.name == "UnitBorderDecal").count()).unwrap_or(0);
-        for i in 0..n {
+        // The leader has its own portrait. Skip it and unused layout entries
+        // when finding the edges of each visible group, including the last.
+        let mut displayed = (0..n).filter(|&i| i as i32 != c.leader_slot && slots[i].unit.is_some()).peekable();
+        while let Some(i) = displayed.next() {
             let up = format!("{p}/{}", seg("CompanyUnit", i));
-            if slots[i].unit.is_none() {
-                continue;
-            }
-            if i as i32 == c.leader_slot {
-                ui.with_widget(rel(&up), |w| w.set_visible(false));
-                continue;
-            }
-            if i == 0 || slots[i].position != slots[prev].position {
+            let next = displayed.peek().copied();
+            let prev = previous.unwrap_or(i);
+            if previous.is_none() || slots[i].position != slots[prev].position {
                 if slots[i].position != slots[prev].position && slots[prev].definition != slots[i].definition {
                     x += dsep;
                     new_col = true;
@@ -1559,7 +1702,7 @@ impl Hud {
                 let uy = bv;
                 ui.set_position(&up, x, uy);
                 (ul, ut, ur, ub) = (x, uy, x + uw, uy + uh);
-                if i + 1 < slots.len() && slots[i].position != slots[i + 1].position && slots[i].definition != slots[i + 1].definition {
+                if next.is_some_and(|j| slots[i].position != slots[j].position && slots[i].definition != slots[j].definition) {
                     x = uw + hsep + x;
                 }
                 new_col = false;
@@ -1583,7 +1726,7 @@ impl Hud {
             }
             max_r = if max_r <= ur { ur } else { max_r };
             max_b = if max_b <= ub { ub } else { max_b };
-            if i + 1 < slots.len() && slots[i + 1].position != slots[i].position {
+            if next.is_none_or(|j| slots[j].position != slots[i].position) {
                 // the group's border: (minL - bh, minT - bv), size
                 // (maxR - minL + 2bh, maxB - minT + 2bv)
                 let bw = prec.add(prec.sub(max_r as f64, min_l as f64), prec.add(bh as f64, bh as f64)) as f32;
@@ -1605,7 +1748,8 @@ impl Hud {
             }
             // content 0x62D520 / 0x6259D0: Background, or AltBackground
             // when the slot asks for it
-            let u = slots[i].unit.clone().unwrap();
+            let u = slots[i].unit.as_ref().unwrap();
+            ui.with_widget(rel(&format!("{up}/UnitButton")), |w| w.tooltip.clone_from(&u.name));
             ui.with_widget(rel(&up), |w| {
                 w.set_visible(true);
                 if let Some(v) = &mut w.view {
@@ -1619,9 +1763,18 @@ impl Hud {
                     }
                 }
             });
-            set_decal_texture(ui, &format!("{up}/UnitButton/UnitButtonDecal"), u.texture.clone());
-            set_status(ui, &format!("{up}/Health"), u.health);
-            prev = i;
+            // 0x6259D0 applies the kingdom tint and the empty-slot effect
+            // independently, including when this decal is reused.
+            ui.with_widget(rel(&format!("{up}/UnitButton/UnitButtonDecal")), |icon| {
+                if let Some(ve) = &mut icon.sub_ve && let crate::ve::VeKind::Decal(d) = &mut ve.kind {
+                    d.texture.clone_from(&u.texture);
+                    let tint = c.owner.as_ref().map(|o| o.kingdom_color);
+                    d.effect = u8::from(u.replenishing) + 2 * u8::from(tint.is_some());
+                    d.tint = tint.unwrap_or_default();
+                }
+            });
+            set_bar(ui, &format!("{up}/Health"), u.health, u.max_health);
+            previous = Some(i);
         }
         // borders not used by this layout (INFERRED: hidden)
         for j in used..have(ui) {
@@ -1631,7 +1784,7 @@ impl Hud {
             ui.with_widget(rel(&format!("{p}/{}", seg("CompanyUnit", i))), |w| w.set_visible(false));
         }
         for i in 0..n {
-            if slots[i].unit.is_none() {
+            if slots[i].unit.is_none() || i as i32 == c.leader_slot {
                 ui.with_widget(rel(&format!("{p}/{}", seg("CompanyUnit", i))), |w| w.set_visible(false));
             }
         }
@@ -1784,6 +1937,34 @@ pub fn set_status(ui: &mut Ui, path: &str, v: f32) {
     });
 }
 
+fn set_bar(ui: &mut Ui, path: &str, value: f32, max: f32) {
+    set_status(ui, path, value);
+    let key = match path.rsplit('/').next().unwrap_or_default() {
+        "Morale" => "template_game_MoraleBar_ToolTip|f",
+        "SupplyStockpile" => "template_game_SupplyStockpileBar_ToolTip|ff",
+        "AttackEfficiency" => "template_game_AttackEfficiencyBar_ToolTip|f",
+        _ => "template_game_HealthBar_ToolTip|ff",
+    };
+    let max = if max > 0.0 { max } else { 100.0 };
+    // The stock morale template spells its second conversion %0.f.
+    let Some(template) = ui.strings.get(key) else { return };
+    let tip = template.replace("%0.f", "%.0f")
+        .replacen("%.0f", &format!("{:.0}", value.clamp(0.0, 1.0) * max), 1)
+        .replacen("%.0f", &format!("{max:.0}"), 1)
+        .replace("%%", "%");
+    ui.with_widget(rel(path), |w| w.tooltip = tip);
+}
+
+/// Both structure queues and HQ attachment slots use RecruitProgressBar.
+/// The shared tooltip contains a printf placeholder, not a literal label.
+pub fn set_recruit_progress(ui: &mut Ui, path: &str, progress: f32) {
+    let progress = progress.clamp(0.0, 1.0);
+    set_status(ui, path, progress);
+    let template = ui.strings.resolve("#object_display_SimpleActorDisplay_QueuePanel_Progress_ToolTip|f");
+    let tip = template.replacen("%.0f", &format!("{:.0}", progress * 100.0), 1);
+    ui.with_widget(rel(path), |w| w.tooltip = tip);
+}
+
 /// `0x5DF060`: the TargetPercentage decal at x = width * t - decal width.
 pub fn set_target(ui: &mut Ui, path: &str, t: f32) {
     let g = ui.geo();
@@ -1933,7 +2114,7 @@ const RES: [ResRow; 7] = [
 
 impl PlaceholderWorld {
     fn unit(tex: &str) -> UnitIcon {
-        UnitIcon { texture: Some(format!("/UI/%s/Game/RegimentButtons/{tex}")), health: 1.0, alt_background: false }
+        UnitIcon { texture: Some(format!("/UI/%s/Game/RegimentButtons/{tex}")), name: "Infantry".into(), max_health: 100.0, health: 1.0, replenishing: false, alt_background: false }
     }
 
     fn act(tex: &str, cmd: &str) -> Option<HudAction> {
@@ -1950,6 +2131,8 @@ impl PlaceholderWorld {
             owner: Some(Self::owner()),
             portrait_model: Some("placeholder:general".into()),
             banner_model: Some("placeholder:hq_banner".into()),
+            values: DisplayValues::default(),
+            maxima: BarMaxima::default(),
             health: 1.0,
             morale: (1.0, 0.1),
             attack_efficiency: (1.0, 1.0),
@@ -1959,7 +2142,7 @@ impl PlaceholderWorld {
             slots: Vec::new(),
             leader_slot: -1,
             hq: Some(vec![
-                Some(HqSlot { texture: Some("/UI/%s/Game/ObjectDisplay/OrganizationRetreat.png".into()), health: 1.0, morale: 1.0 }),
+                Some(HqSlot { texture: Some("/UI/%s/Game/ObjectDisplay/OrganizationRetreat.png".into()), health: 1.0, morale: 1.0, ..Default::default() }),
                 None,
                 None,
                 None,
@@ -2026,6 +2209,7 @@ impl HudWorld for PlaceholderWorld {
                 texture: Some(format!("/UI/%s/Game/SpecialOps/{t}")),
                 command: format!("PLACEHOLDER ability {i}"),
                 recharge: 1.0,
+                usable: true,
             })
             .collect()
     }
@@ -2064,6 +2248,8 @@ impl HudWorld for PlaceholderWorld {
                     owner: Some(Self::owner()),
                     portrait_model: Some("placeholder:rifleman".into()),
                     banner_model: Some("placeholder:regiment_banner".into()),
+                    values: DisplayValues::default(),
+                    maxima: BarMaxima::default(),
                     health: 1.0,
                     morale: (1.0, 0.1),
                     attack_efficiency: (1.0, 1.0),

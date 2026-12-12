@@ -68,12 +68,14 @@ impl Plugin for UiPlugin {
             return;
         };
         let video = find_up("assets-cache/video").unwrap_or_else(|| root.join("assets-cache/video"));
-        let data = aa_ui::fs::DataRoot::with_overlay(root.join("assets/original/Data"), root.join("native-game/runtime-expanded-v14/Data"));
+        let data = aa_ui::fs::DataRoot::expanded(&root);
         // disabled icons (texture effect mode 1, ui_grey.wgsl)
         render::add_grey(app);
-        app.insert_resource(render::UiRenderer::new(&root, video, data))
+        let renderer = render::UiRenderer::new(&root, video, data);
+        let front = front::Front::new(&root, renderer.tex.prefetch.clone());
+        app.insert_resource(renderer)
             .insert_resource(render::UiDraw::default())
-            .insert_resource(front::Front::new(&root))
+            .insert_resource(front)
             .add_systems(Startup, render::spawn_camera)
             .init_resource::<selection::SelectionArt>()
             .init_resource::<objectives::ViewFlash>()
@@ -92,7 +94,8 @@ impl Plugin for UiPlugin {
             .add_systems(Update, selection::cursor.after(render::paint).after(crate::input::battle_input))
             .add_systems(
                 Update,
-                (selection::update, banners::update).after(crate::input::battle_input).run_if(in_state(crate::session::AppState::Battle)),
+                (selection::update.after(crate::camera::update).after(crate::battle_view::sync_actors), banners::update)
+                    .after(crate::input::battle_input).run_if(in_state(crate::session::AppState::Battle)),
             )
             // fog: the staging rule and the first fog state before the first
             // tick and frame; the texture and hidden actors after the tick

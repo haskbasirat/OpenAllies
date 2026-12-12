@@ -157,6 +157,10 @@ pub struct SpecialOp {
     pub recharge: f32,
     pub range: f32,
     pub area: f32,
+    #[serde(default)]
+    pub impact_impulse: f32,
+    #[serde(default)]
+    pub impulse_area: f32,
     pub volley_area: f32,
     pub max_targets: u32,
     /// Definition target filter (bits of `GameData::target_types`).
@@ -441,8 +445,6 @@ pub struct SpecialOpsState {
     pub(crate) sai: sai::SaiState,
     /// Enchantments on kingdoms (+SELF abilities).
     pub kingdom_enchantments: Vec<KingdomEnchanted>,
-    /// The scheduler delivers the Properties Tick itself ([`properties_tick`]).
-    properties_leaf: bool,
     /// Combat credits the organizations' gains itself ([`credit_experience`]).
     direct_experience: bool,
     islands: Option<Islands>,
@@ -1271,6 +1273,10 @@ fn impact(world: &mut World, kingdom: KingdomId, gi: usize, index: usize, center
             let scale = area.scale(position(world, t), world.data.def(def_of(world, t)).soft_radius, op.attenuation_min, op.attenuation_factor);
             effects_on(world, kingdom, gi, index, Some(t), center, scale);
         }
+        if op.impact_impulse > 0.0 {
+            let radius = if op.impulse_area > 0.0 { op.impulse_area } else { op.area };
+            crate::doodad::impact(world, center, op.impact_impulse, radius);
+        }
         return;
     }
     let target = target.filter(|&t| alive(world, t));
@@ -1581,6 +1587,9 @@ fn create_summon(world: &mut World, kingdom: KingdomId, index: usize, s: &Summon
     let facing = -std::f32::consts::FRAC_PI_2;
     let (created, org): (Vec<ActorId>, Option<OrgId>) = if matches!(world.data.def(def).class, Some(DefClass::Organization)) {
         let o = crate::production::spawn_organization(world, def, kingdom, point, facing, None);
+        if !world.orgs[o as usize].alive {
+            return;
+        }
         world.events.push(Event::Recruited { kingdom, org: Some(o), actor: None });
         (world.orgs[o as usize].members.clone(), Some(o))
     } else {
@@ -1677,7 +1686,15 @@ fn refresh_mods(world: &mut World, target: OpTarget) {
     if list.len() <= i {
         list.resize_with(i + 1, Mods::default);
     }
-    list[i] = m;
+    if let OpTarget::Actor(a) = target
+        && list[i].speed != m.speed
+    {
+        // A changed SPEED_MAX takes effect before the next Mover
+        // delivery, including when the enchantment expires.
+        crate::movement::sync_member_speed(world, a, |w| w.special_ops.mods[i] = m);
+    } else {
+        list[i] = m;
+    }
     if let OpTarget::Actor(a) = target {
         let mut st = std::mem::take(&mut world.combat);
         st.prepare(world);
@@ -1811,15 +1828,17 @@ fn experience_income(world: &mut World) {
 // ---------------------------------------------------------------------------
 // The Properties component Tick (5818D0)
 
-/// The scheduler's queue-1 leaf of a Properties component (Owner::Component
-/// / OrgComponent / KingdomComponent with slot 6): one `5818D0` with the
-/// per-call amounts. Once the scheduler delivers it, the pass in [`tick`]
-/// stops reading the delivered bucket itself.
-#[allow(dead_code)]
+/// A queue-1 delivery runs one `5818D0` with the per-call amounts.
 pub(crate) fn properties_tick(world: &mut World, owner: PropertiesOwner) {
-    world.special_ops.properties_leaf = true;
     prepare(world);
-    run_properties(world, owner, 1.0);
+    let needs = match owner {
+        PropertiesOwner::Actor(a) => world.actors.get(a as usize).is_some() && actor_needs(world, a),
+        PropertiesOwner::Org(o) => world.special_ops.enchantments.iter().any(|e| e.target == OpTarget::Org(o)),
+        PropertiesOwner::Kingdom(k) => world.special_ops.kingdom_enchantments.iter().any(|e| e.kingdom == k),
+    };
+    if needs {
+        run_properties(world, owner, 1.0);
+    }
 }
 
 fn scheduler_owner(owner: PropertiesOwner) -> crate::scheduler::Owner {
@@ -1841,11 +1860,9 @@ fn actor_needs(world: &World, a: ActorId) -> bool {
     own || world.special_ops.enchantments.iter().any(|e| e.target == OpTarget::Actor(a))
 }
 
-/// The Properties Ticks of this tick: the bucket queue 1 delivered (head
-/// first; the scheduler does not deliver the leaf yet, so the other queue-1
-/// leaves of the bucket are not interleaved), then every owner without a
-/// queue-1 Properties registration once per tick with the amounts times DT
-/// (test worlds, things created outside `crate::creation`).
+/// Prune destroyed owners, then scale effects by DT only for owners
+/// without a Properties registration (test worlds and other actors
+/// created outside `crate::creation`). Registered owners tick in queue 1.
 fn properties_pass(world: &mut World) {
     // Enchantments of destroyed things go with their Properties component.
     let gone: Vec<bool> = world
@@ -1879,18 +1896,6 @@ fn properties_pass(world: &mut World) {
     if !any {
         return;
     }
-    if !world.special_ops.properties_leaf {
-        for owner in delivered_bucket(world) {
-            let needs = match owner {
-                PropertiesOwner::Actor(a) => world.actors.get(a as usize).is_some() && actor_needs(world, a),
-                PropertiesOwner::Org(o) => world.special_ops.enchantments.iter().any(|e| e.target == OpTarget::Org(o)),
-                PropertiesOwner::Kingdom(k) => world.special_ops.kingdom_enchantments.iter().any(|e| e.kingdom == k),
-            };
-            if needs {
-                run_properties(world, owner, 1.0);
-            }
-        }
-    }
     // Owners without a queue-1 registration: every tick.
     let mut unregistered: Vec<PropertiesOwner> = Vec::new();
     for a in 0..world.actors.len() as ActorId {
@@ -1917,26 +1922,6 @@ fn properties_pass(world: &mut World) {
     for owner in unregistered {
         run_properties(world, owner, DT);
     }
-}
-
-/// The Properties owners of the queue-1 bucket this tick's update delivered
-/// (the bucket before the queue's current one), head first.
-fn delivered_bucket(world: &World) -> Vec<PropertiesOwner> {
-    let Some(q) = world.sched.queues.snapshot().into_iter().find(|q| q.id == crate::scheduler::EVERY_SECOND) else { return Vec::new() };
-    let n = q.buckets.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    let bucket = (q.current + n - 1) % n;
-    q.buckets[bucket]
-        .iter()
-        .filter_map(|&(key, _)| match crate::scheduler::Owner::from_key(key) {
-            Some(crate::scheduler::Owner::Component(a, PROPERTIES_SLOT)) => Some(PropertiesOwner::Actor(a)),
-            Some(crate::scheduler::Owner::OrgComponent(o, PROPERTIES_SLOT)) => Some(PropertiesOwner::Org(o)),
-            Some(crate::scheduler::Owner::KingdomComponent(k, PROPERTIES_SLOT)) => Some(PropertiesOwner::Kingdom(k)),
-            _ => None,
-        })
-        .collect()
 }
 
 /// `5031B0` (aa_combat::special_ops::enchantment_expired): `now - created`

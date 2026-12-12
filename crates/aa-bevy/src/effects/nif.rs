@@ -304,6 +304,9 @@ pub struct Material {
     pub tex: i32,
     #[serde(default)]
     pub vc_emissive: bool,
+    /// Colour source 2 with ambient/diffuse lighting enabled.
+    #[serde(default)]
+    pub vc_ambient_diffuse: bool,
     pub akeys: Option<FloatTrack>,
     pub ckeys: Option<ColorTrack>,
     pub flip: Option<Flip>,

@@ -39,6 +39,60 @@ fn glyph(ui: &Ui, ids: &str) -> char {
 }
 
 #[test]
+fn prepared_game_tree_matches_cold_draw_and_uses_live_settings() {
+    let mut regular = new_ui();
+    let mut prepared = new_ui();
+    aa_ui::screens::loading_screen(&mut prepared, false);
+    aa_ui::screens::loading_finished(&mut prepared);
+    prepared.layout();
+    let loading = prepared.draw_list();
+    let mut loader = prepared.widget_loader();
+    let task = std::thread::spawn(move || {
+        let world = PlaceholderWorld { scene: PlaceholderScene::Ingame };
+        let (hud, game) = Hud::prepare(&mut loader, world.resources());
+        (loader, hud, game)
+    });
+    for ui in [&mut regular, &mut prepared] {
+        ui.uvars.set_bool("ViewShowElapsedGameTime", true);
+        ui.uvars.set_bool("UIGroupFloaterIsOpen", false);
+    }
+    let (mut loader, mut b, game) = task.join().unwrap();
+    assert!(prepared.accept_widget_loader(&mut loader));
+    assert_eq!(prepared.draw_list(), loading);
+    let mut world = PlaceholderWorld { scene: PlaceholderScene::Ingame };
+    let mut a = Hud::show(&mut regular, &world);
+    prepared.clear();
+    prepared.connect(game);
+    b.on_connected(&mut prepared);
+    for scene in [PlaceholderScene::Ingame, PlaceholderScene::Regiment, PlaceholderScene::Corps] {
+        world.scene = scene;
+        regular.update(500);
+        prepared.update(500);
+        a.update(&mut regular, &world);
+        b.update(&mut prepared, &world);
+        assert!(regular.draw_list() == prepared.draw_list(), "prepared draw differs for {scene:?}");
+    }
+}
+
+#[test]
+fn prepared_headers_are_rejected_after_resolution_skin_or_template_change() {
+    let mut ui = new_ui();
+    let mut loader = ui.widget_loader();
+    loader.prepare_texture("/UI/%s/Game/ControlPanel/Background.tga");
+    ui.set_screen(Screen { width: 1280, height: 720 });
+    assert!(!ui.accept_widget_loader(&mut loader));
+    ui.set_screen(loader.screen);
+    ui.set_skin(Some("JPN"), DataRoot::workspace_skins());
+    assert!(!ui.accept_widget_loader(&mut loader));
+    ui.set_skin(Some("USA"), DataRoot::workspace_skins());
+    ui.avars.values.insert("uiusesidepanel".into(), "changed".into());
+    assert!(!ui.accept_widget_loader(&mut loader));
+    let mut loader = ui.widget_loader();
+    ui.strings = Default::default();
+    assert!(!ui.accept_widget_loader(&mut loader));
+}
+
+#[test]
 fn prepared_controls_match_regular_updates_across_selection_changes() {
     use PlaceholderScene::*;
     let (mut regular, mut prepared) = (new_ui(), new_ui());
@@ -54,6 +108,37 @@ fn prepared_controls_match_regular_updates_across_selection_changes() {
         b.update_prepared(&mut prepared, &world, world.selection(), world.action_buttons());
         assert!(regular.draw_list() == prepared.draw_list(), "different HUD after switching to {scene:?}");
     }
+}
+
+#[test]
+fn corps_values_use_the_original_columns_and_clear_when_selecting_a_regiment() {
+    use aa_ui::hud::{DisplayValues, NumericValue};
+    let mut ui = Ui::new(DataRoot::workspace_default(), Screen { width: 1600, height: 900 });
+    ui.set_skin(Some("GER"), DataRoot::workspace_skins());
+    let corps = PlaceholderWorld { scene: PlaceholderScene::Corps };
+    let mut hud = Hud::show(&mut ui, &corps);
+    let value = |icon: &str, n| NumericValue {
+        icon: format!("Properties/AbilityIcons/IconAbility{icon}.png"), value: n, tooltip: format!("test {n}"),
+    };
+    let HudSelection::Company(mut c) = corps.selection() else { panic!("expected company") };
+    c.values = DisplayValues { attack: vec![value("DamageGun", 22)], defense: Some(value("Defense", 5)) };
+    c.properties = vec!["/Properties/PropertyIcons/IconPropertyNational.png".into()];
+    ui.update(500);
+    hud.update_prepared(&mut ui, &corps, HudSelection::Company(c), corps.action_buttons());
+    let panel = format!("{GAME}/ControlPanel/ObjectDisplay/CompanyDisplay/Values");
+    assert!(shown(&ui, &panel));
+    for (column, expected, x) in [("AttackValues", "22", 723.0), ("DefenseValues", "5", 805.0)] {
+        let row = format!("{panel}/{column}");
+        assert!(shown(&ui, &row));
+        let label = format!("{row}/Label");
+        assert_eq!(text(&ui, &label), expected);
+        let rect = ui.widget(&label).unwrap().root.outer.rect;
+        assert!((rect.l - x).abs() < 1.0 && (rect.t - 729.0).abs() < 1.0, "{rect:?}");
+    }
+    assert!(!shown(&ui, &format!("{panel}/AttackValues#1")));
+    ui.update(1000);
+    hud.update(&mut ui, &PlaceholderWorld { scene: PlaceholderScene::Regiment });
+    assert!(!shown(&ui, &panel));
 }
 
 #[test]

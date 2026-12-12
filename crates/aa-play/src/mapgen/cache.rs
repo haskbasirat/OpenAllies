@@ -8,7 +8,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const VERSION: &str = "aa-play-random-maps-v1";
+const VERSION: &str = "aa-play-random-maps-v2";
 
 // DataFolder keys cover names, sizes and modification times. Also hash the
 // actual loose definitions so restoring timestamps cannot hide a mod edit.
@@ -129,6 +129,8 @@ mod tests {
         write(&path, &original, &maps.data).unwrap();
         assert!(read(&path, &edited).is_none());
         let cached = RandomMapData { data: read(&path, &original).unwrap() };
+        assert!(!maps.data.name_lists.is_empty());
+        assert_eq!(maps.data.name_lists, cached.data.name_lists);
         let info = maps.catalog().rmcs.into_iter().find(|r| r.ids == "rmc_alaska").unwrap();
         let params = RandomMapParams::defaults(&info, 2, 100);
         let a = maps.generate(&params).unwrap();

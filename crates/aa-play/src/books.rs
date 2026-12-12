@@ -54,6 +54,9 @@ pub struct Books {
     /// A Breakable's words once it has been delivered, by placed index.
     #[serde(skip)]
     pub doodad_breakable: std::collections::BTreeMap<u32, crate::doodad::BreakableWords>,
+    /// Built on first contact from the map's remaining dynamic scenery.
+    #[serde(skip)]
+    pub breakable_cells: Option<crate::doodad::BreakableCells>,
 }
 
 /// Native relation values (4E52D0).
@@ -66,6 +69,10 @@ pub const ENEMY: u8 = 3;
 /// consumer vectors), in `GameData::resources` order, per minute.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct KingdomBooks {
+    /// Kingdom +0x35C, the last assigned name number of each definition.
+    /// Unlike badges, these numbers are never freed by a death or transfer.
+    #[serde(default)]
+    pub name_counts: std::collections::BTreeMap<DefId, u32>,
     /// Sum of the eligible actors' production.
     pub raw_provided: Vec<f32>,
     /// `raw_provided` with limited providers capped at EconomyLimitedResourceMax.
@@ -107,6 +114,10 @@ pub struct KingdomBooks {
     /// (Faction IDS), used by `special_ops::set_general(.., None)`.
     #[serde(default)]
     pub general: Option<String>,
+    /// Kingdom +0x264, most recently registered SupplyComponent first.
+    /// Uses the supply binding's nonzero actor keys, independent of GTID swaps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supply_sources: Vec<aa_actors::ActorId>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -128,6 +139,10 @@ pub struct ActorBooks {
     /// the state's next refresh (the hit 0x5625C0, the Element Tick 0x570B90).
     #[serde(default)]
     pub saved_siege: bool,
+    /// GActor +0x100 bit 4, as published by this element's own Mind.
+    /// An actor without an element Mind leaves this unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element_engaged: Option<bool>,
     /// Actor state 19 (out_of_supply).
     pub out_of_supply: bool,
     /// SupplyComponent +18 relay stockpile (seconds of supply left when cut off).
@@ -145,6 +160,13 @@ pub struct ActorBooks {
     /// (0x561E50 -> 0x566AC0 -> OnConstructionFinished 0x565B00).
     #[serde(default)]
     pub constructing: bool,
+    /// Body +0x20: begin time of the last successful heal. None is the
+    /// constructor's untouched timestamp (also used by old saves).
+    #[serde(default)]
+    pub last_heal_time: Option<f32>,
+    /// State 32, sampled on the Construction component's periodic tick.
+    #[serde(default)]
+    pub active_construction: bool,
     /// Actor state 39 (`STATE_DISABLED`, actor +0x104 bit 7): set by `0x561E50`
     /// when a non-destructible body reaches `<= 0.0` health, cleared when healed
     /// to `>= BodyRestoreDisabledHealthRatio` of max health.
@@ -205,6 +227,11 @@ pub struct ActorBooks {
     /// (air) A base aircraft's Mover between MoveTicks (`crate::combat::air::flight`).
     #[serde(default)]
     pub flight_mover: Option<crate::combat::air::flight::Mover>,
+    /// A supply component created at building completion missed the earlier
+    /// modifier callback. Retain its owner's SUPPLY_RANGE sum (binary32 bits)
+    /// until that modifier or owner changes. Detection has its own lifetime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred_supply_modifier: Option<(KingdomId, u32)>,
 }
 
 /// A DenizenComponent (Denizen.cpp, component slot 10; constructor
@@ -403,12 +430,17 @@ pub struct Deployment {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct OrgBooks {
+    /// Organization actor +0x170, independent of the division badge.
+    #[serde(default)]
+    pub name_number: u32,
     /// Organization +50[slot]: health rebuilt so far for an empty slot.
     pub progress: Vec<f32>,
-    /// The word the HQ InitCreate drew (0x574610 -> 0x4E2640). It picks the HQ's number, the
-    /// nation's badge on its banner, by the kingdom's used list, which only the view reads.
+    /// The word the HQ badge allocator drew, absent on a loaded HQ.
     #[serde(default)]
     pub hq_draw: Option<u32>,
+    /// Index in the current owner's nation. Stays with the HQ through packing and deployment.
+    #[serde(default)]
+    pub hq_badge: Option<usize>,
     /// As `ActorBooks::saved_techs`.
     #[serde(default)]
     pub saved_techs: Option<u64>,
@@ -494,6 +526,8 @@ pub enum Notice {
     /// A Disturbable's action list runs (vf+0xC 0x590380 -> 0x42A590 at the
     /// doodad): presentation, for the view.
     DoodadDisturbed { placed: usize },
+    /// A breakable's action list runs once when it starts falling or is crushed.
+    DoodadBroken { placed: usize },
     /// A player sold a building (`player_orders::sell`): presentation, for building_sold audio/event.
     BuildingSold { kingdom: KingdomId, actor: ActorId, def: DefId, at: Vec2 },
 }

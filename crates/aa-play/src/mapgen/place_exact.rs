@@ -21,6 +21,17 @@ use super::super::space::{self, FACING, P};
 use super::{Balance, GroupDef, Marker, Object, Placement, ThingEvent, ThingWhat, World, balance_markers, pair_penalty_exact};
 use aa_spatial::collision::Shape;
 use aa_spatial::geometry::Placement as Where;
+use crate::map::GeneratedName;
+
+/// 0x4F4A20 first tests the drawn index. A collision restarts the search
+/// at zero in this NameList. Exhaustion reuses the draw without a reroll.
+fn assign_name(used: &mut std::collections::HashMap<String, Vec<bool>>, list_id: &str, names: &[String], draw: u32) -> GeneratedName {
+    let taken = used.entry(list_id.to_owned()).or_insert_with(|| vec![false; names.len()]);
+    let drawn = draw as usize % names.len();
+    let index = if taken[drawn] { taken.iter().position(|&t| !t).unwrap_or(drawn) } else { drawn };
+    taken[index] = true;
+    GeneratedName { list_id: list_id.to_owned(), index, text: names[index].clone() }
+}
 
 /// GetRNG unit on the register.
 fn unit(rng: &mut Rng, site: u32) -> f64 {
@@ -185,11 +196,12 @@ impl Placement<'_> {
         for _ in 0..def.doodad_components {
             rng.at(0x5904C4).next_u32();
         }
-        let mut trailer = None;
         let mut components = Vec::new();
-        if def.native_kind == 2 || def.native_kind == 19 {
-            trailer = self.actor_init_create(world, rng, &c, facing, &mut components);
-        }
+        let (trailer, name) = if def.native_kind == 2 || def.native_kind == 19 {
+            self.actor_init_create(world, rng, &c, facing, &mut components)
+        } else {
+            (None, None)
+        };
         let def = &self.data.things[c.thing];
         // 0x4EFA40.
         let mut pos = c.pos;
@@ -216,6 +228,9 @@ impl Placement<'_> {
         let member = self.space.add(def.flags, blocking, soft);
         self.objects.push(Object { thing: c.thing, pos, z, facing, scale, variant, owner: c.owner, group: c.group, id, member, alive: true, parent: c.parent, placeholder_of: c.replaces, trailer, auto: false });
         self.by_member.insert(member, index);
+        if let Some(name) = name {
+            self.named.push((index, name));
+        }
         if def.doodad_components != 0 {
             self.events.push(ThingEvent { state: init_create, what: ThingWhat::Doodad { thing: index } });
             self.events.push(ThingEvent { state: rng.state(), what: ThingWhat::Doodad { thing: index } });
@@ -297,8 +312,8 @@ impl Placement<'_> {
     /// `crate::creation::created`): the element mind jitter 0x530E65 (not for
     /// an organization or aircraft), the hitched trailer, the components in
     /// slot order (queue 1 0x50B2EA, the HQ number) and the mover's countdown.
-    /// Returns the trailer.
-    fn actor_init_create(&mut self, world: &mut World, rng: &mut Rng, c: &super::Create, facing: [f32; 2], components: &mut Vec<(u32, u8)>) -> Option<usize> {
+    /// Returns the trailer and any name chosen before creating the trailer.
+    fn actor_init_create(&mut self, world: &mut World, rng: &mut Rng, c: &super::Create, facing: [f32; 2], components: &mut Vec<(u32, u8)>) -> (Option<usize>, Option<GeneratedName>) {
         let thing = c.thing;
         let def = &self.data.things[thing];
         let has = |bit: u32| def.components & (1 << bit) != 0;
@@ -306,9 +321,10 @@ impl Placement<'_> {
             rng.at(0x530E65).next_u32();
         }
         // 0x4D6F8F -> AssignName 0x4F4A20: no getter, a draw % the list's size.
-        if def.names > 0 {
-            rng.at(0x4F4A82).draw_after_getter();
-        }
+        let name = def.name_list.as_ref().and_then(|id| {
+            let list = self.data.name_lists.get(id).filter(|names| !names.is_empty())?;
+            Some(assign_name(&mut self.used_names, id, list, rng.at(0x4F4A82).draw_after_getter()))
+        });
         let trailer = def.trailer.as_ref().and_then(|t| self.data.thing_by_id.get(&t.to_ascii_lowercase()).copied()).filter(|&t| t != thing);
         let mut made = None;
         if let Some(t) = trailer {
@@ -334,7 +350,7 @@ impl Placement<'_> {
                 rng.at(0x4E2640).next_u32();
             }
         }
-        made
+        (made, name)
     }
 
     /// The actor's InitExisting draws (0x4D7230): the mover's countdown
@@ -997,5 +1013,36 @@ impl Placement<'_> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::assign_name;
+    use crate::map::GeneratedWorld;
+
+    #[test]
+    fn name_collisions_restart_at_zero_per_list_and_reuse_the_draw_after_exhaustion() {
+        let mut used = Default::default();
+        let names = ["#first", "shared", "shared", "#last"].map(String::from);
+        let mut pick = |id, draw| assign_name(&mut used, id, &names, draw);
+        assert_eq!(pick("north", 6).index, 2);
+        assert_eq!(pick("north", 2).index, 0);
+        assert_eq!(pick("south", 2).index, 2);
+        assert_eq!(pick("north", 2).index, 1);
+        assert_eq!(pick("north", 1).text, "#last");
+        assert_eq!(pick("north", 6).index, 2);
+    }
+
+    #[test]
+    fn generated_names_survive_a_roundtrip_and_default_for_older_saves() {
+        let old = r#"{"events":[],"blocks":[],"trailers":[]}"#;
+        let mut world: GeneratedWorld = serde_json::from_str(old).unwrap();
+        assert!(world.names.is_empty());
+        let name = assign_name(&mut Default::default(), "south", &["#first".into()], 2);
+        world.names.insert(7, name);
+        let bytes = serde_json::to_vec(&world).unwrap();
+        let loaded: GeneratedWorld = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(world.names, loaded.names);
     }
 }

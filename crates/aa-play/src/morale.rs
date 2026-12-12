@@ -202,9 +202,27 @@ fn state_in(world: &World, st: &CombatState, id: OrgId) -> RegimentState {
 /// `578140`: at or below the breakpoint, 0 at no morale or with the Exhausted state on
 /// the stack (Mind `+5C` `51D450`), else 1. (A busy Mind, +28 and +2C, is not modelled.)
 pub fn state(o: &combat::OrgCombat, morale: f32) -> u8 {
+    state_with_exhaustion(o, morale, o.exhausted_state)
+}
+
+/// Read-only 0x578140 for command delivery. Unlike a running Think, order
+/// mapping normally has access to the hosted stack (including suspended states).
+pub(crate) fn order_status(world: &World, id: OrgId, o: &combat::OrgCombat, morale: f32) -> u8 {
+    let minds = &world.books.minds;
+    let key = crate::minds::ORGANIZATION_MIND | id;
+    let (Some(mind), Some(exhausted)) = (minds.arena.minds.get(&crate::minds::mind_id(key)), minds.state(key, MIND_EXHAUSTED)) else {
+        return state(o, morale);
+    };
+    if mind.words_24_30[1] != 0 || mind.words_24_30[2] != 0 {
+        return 2;
+    }
+    state_with_exhaustion(o, morale, mind.stack.contains(&Some(exhausted)))
+}
+
+fn state_with_exhaustion(o: &combat::OrgCombat, morale: f32, exhausted: bool) -> u8 {
     if o.morale_max <= 0.0 || morale > o.breakpoint {
         2
-    } else if morale == 0.0 || o.exhausted_state {
+    } else if morale == 0.0 || exhausted {
         0
     } else {
         1
@@ -1068,6 +1086,57 @@ mod tests {
         let mind = w.books.minds.arena.minds.get_mut(&mind_id(ORGANIZATION_MIND)).unwrap();
         mind.stack.push_back(Some(exhausted));
         assert_eq!(state_exact(&mut w, &mut st, 0), 0, "a suspended Exhausted state counts");
+    }
+
+    #[test]
+    fn retreat_mask_reads_busy_words_and_suspended_exhaustion() {
+        let (mut w, st) = scene();
+        let exhausted = host_mind(&mut w);
+        w.combat = st;
+        let takes = |w: &World| crate::orders::mask::takes(w, 0, crate::world::Unit::Org(0), 7);
+        assert!(takes(&w));
+        let id = mind_id(ORGANIZATION_MIND);
+        let sleep = w.books.minds.state(ORGANIZATION_MIND, aa_mind::cai_thinks::SLEEP_OFFSET).unwrap();
+        let mind = w.books.minds.arena.minds.get_mut(&id).unwrap();
+        mind.stack.push_front(Some(sleep));
+        mind.stack.push_back(Some(exhausted));
+        assert!(!takes(&w));
+        for offset in [0x28, 0x2c] {
+            w.books.minds.set_word(ORGANIZATION_MIND, offset, 1);
+            assert!(takes(&w));
+            w.books.minds.set_word(ORGANIZATION_MIND, offset, 0);
+            assert!(!takes(&w));
+        }
+    }
+
+    #[test]
+    fn retreat_penalty_reads_active_engage_and_both_attacker_lists() {
+        let (mut w, st) = scene();
+        host_mind(&mut w);
+        w.combat = st;
+        let key = ORGANIZATION_MIND;
+        let engage = w.books.minds.state(key, 0x1cc).unwrap();
+        let sleep = w.books.minds.state(key, aa_mind::cai_thinks::SLEEP_OFFSET).unwrap();
+        let applies = |w: &World| crate::orders::retreat_penalty_applies(w, 0);
+        let takes = |w: &World| crate::orders::mask::takes(w, 0, crate::world::Unit::Org(0), 7);
+        w.books.minds.arena.minds.get_mut(&mind_id(key)).unwrap().stack.push_front(Some(engage));
+        assert!(!takes(&w), "engaged below the retreat threshold");
+        w.orgs[0].morale = 90.0;
+        assert!(takes(&w), "engaged above the retreat threshold");
+        assert!(!applies(&w), "no attacker");
+        w.combat.orgs[0].defended_by.push(0);
+        assert!(applies(&w), "defender alone");
+        w.combat.orgs[0].defended_by.clear();
+        w.combat.orgs[0].engaged_by.push(1);
+        assert!(applies(&w), "regiment alone");
+        w.orgs[0].morale = 40.0;
+        w.combat.orgs[0].engage.push(combat::EngageTarget { target: TargetRef::Actor(0), priority: 1 });
+        w.books.minds.arena.minds.get_mut(&mind_id(key)).unwrap().stack.push_front(Some(sleep));
+        assert!(takes(&w), "a suspended Engage does not limit retreat");
+        assert!(!applies(&w), "a target list alone does not activate Engage");
+        let rout = w.books.minds.state(key, 0x20c).unwrap();
+        w.books.minds.arena.minds.get_mut(&mind_id(key)).unwrap().stack.push_front(Some(rout));
+        assert!(!takes(&w), "active Rout clears the command mask");
     }
 
     #[test]

@@ -516,7 +516,7 @@ impl<'a> Extract<'a> {
     }
 
     fn material(&mut self, props: &HashMap<&'static str, usize>) -> Material {
-        let mut m = Material { color: [1.0; 3], emissive: [0.0; 3], alpha: 1.0, blend: 0, blended: false, tex: -1, vc_emissive: false, akeys: None, ckeys: None, flip: None, atest: None };
+        let mut m = Material { color: [1.0; 3], emissive: [0.0; 3], alpha: 1.0, blend: 0, blended: false, tex: -1, vc_emissive: false, vc_ambient_diffuse: false, akeys: None, ckeys: None, flip: None, atest: None };
         if let Some(&p) = props.get("NiMaterialProperty") {
             let f = &self.obj(p).fields;
             let c3 = |n: &str| f.f32s(n).map(floats).filter(|v| v.len() >= 3).map_or([1.0; 3], |v| [v[0], v[1], v[2]]);
@@ -564,7 +564,9 @@ impl<'a> Extract<'a> {
             }
         }
         if let Some(&p) = props.get("NiVertexColorProperty") {
-            m.vc_emissive = self.obj(p).fields.u32("vertex_mode") == Some(1);
+            let fields = &self.obj(p).fields;
+            m.vc_emissive = fields.u32("vertex_mode") == Some(1);
+            m.vc_ambient_diffuse = fields.u32("vertex_mode") == Some(2) && fields.u32("lighting_mode") == Some(1);
         }
         if let Some(&p) = props.get("NiTexturingProperty") {
             let f = &self.obj(p).fields;

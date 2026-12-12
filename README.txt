@@ -1,3 +1,10 @@
+OPENALLIES  /  CURRENT LOCAL BASELINE
+
+Use Expanded 16.1, game 1.0.5.16. Read README.md for current status,
+docs/BASELINE.txt for the installation and research/fidelity/README.md
+for replay checks and visual comparisons. The following notes describe
+an archived preview only.
+
 AXIS & ALLIES RUST — DEVELOPMENT 07 TEST BUILD
 
 DEVELOPER CONTINUATION: Read HANDOFF.txt in this workspace first. It records

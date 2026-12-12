@@ -97,6 +97,29 @@ fn primary_island_only_needs_the_main_land() {
 }
 
 #[test]
+fn smoke_slows_an_active_move_and_expiry_restores_the_request() {
+    use crate::movement::{actor_even_speed, actor_move_active, actor_set_speed};
+    let mut w = world_with(island_map());
+    Arc::make_mut(&mut w.data).defs[0].speed_max = 2.5;
+    let mut general = enchanting(30.0, 30.0);
+    let smoke = general.generals[0].abilities[0].effects[0].enchantment.as_mut().unwrap();
+    smoke.modifiers = vec![OpModifier::Multiply { attribute: SPEED_MAX, amount: -0.5 }];
+    attach(&mut w, Arc::new(general));
+    let id = w.spawn_actor(0, Some(1), Vec3::new(8.0, 8.0, 0.0), 0.0);
+    crate::movement::command(&mut w, &crate::Command::Move {
+        kingdom: 1, units: vec![crate::Unit::Actor(id)], to: Vec2::splat(24.0), attack_move: false,
+    }).unwrap();
+    assert!(actor_move_active(&w, id));
+    actor_set_speed(&mut w, id, 2.5);
+    enchant(&mut w, 0, 0, 0, 0, OpTarget::Actor(id));
+    assert_eq!(actor_even_speed(&mut w, id), 1.25);
+    w.clock.begin = aa_simulation::FloatBits(30.0f32.to_bits());
+    run_properties(&mut w, PropertiesOwner::Actor(id), 1.0);
+    assert_eq!(actor_even_speed(&mut w, id), 2.5);
+    assert!(actor_move_active(&w, id));
+}
+
+#[test]
 fn properties_tick_passes_over_the_entry_after_a_removed_one() {
     let mut w = world_with(GameMap::default());
     attach(&mut w, Arc::new(enchanting(5.0, 5.0)));

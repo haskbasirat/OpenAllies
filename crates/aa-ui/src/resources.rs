@@ -87,6 +87,10 @@ fn unquote_localized(raw: &str) -> String {
 }
 
 impl StringTable {
+    pub(crate) fn same_text(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.map, &other.map) && self.glyphs == other.glyphs
+    }
+
     /// Load every localization table in `index_aa.lst` order.
     pub fn load(store: &mut TgiStore) -> Self {
         let mut glyphs = HashMap::new();

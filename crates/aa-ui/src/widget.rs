@@ -414,24 +414,28 @@ impl Widget {
         parent_threshold: Option<i32>,
         strings: &dyn Fn(&str) -> String,
     ) {
-        let (node, file_root): (UiNode, Arc<UiNode>) = match (&self.file, parent) {
-            (Some(file), _) => match store.load_file(file) {
-                Ok(root) => match find_path(&root, &self.name) {
-                    Some(n) => (n.clone(), root.clone()),
-                    None => {
-                        self.diagnostics.push(format!("Missing data node '{}' loading widget", self.name));
+        // Keep the immutable source alive while children load their own files.
+        // Cloning a node here used to copy its entire subtree at every depth.
+        let loaded;
+        let (node, file_root) = match (&self.file, parent) {
+            (Some(file), _) => {
+                loaded = match store.load_file(file) {
+                    Ok(root) => root,
+                    Err(e) => {
+                        self.diagnostics.push(e);
                         return;
                     }
-                },
-                Err(e) => {
-                    self.diagnostics.push(e);
+                };
+                let Some(n) = find_path(&loaded, &self.name) else {
+                    self.diagnostics.push(format!("Missing data node '{}' loading widget", self.name));
                     return;
-                }
-            },
+                };
+                (n, &loaded)
+            }
             (None, Some((pnode, proot))) => {
                 let found = if self.name.starts_with('/') { find_path(proot, &self.name) } else { find_path(pnode, &self.name) };
                 match found {
-                    Some(n) => (n.clone(), proot.clone()),
+                    Some(n) => (n, proot),
                     None => {
                         self.diagnostics.push(format!("SubNode not found: '{}' under '{}'", self.name, pnode.name));
                         return;
@@ -443,7 +447,7 @@ impl Widget {
                 return;
             }
         };
-        self.load_node(&node, &file_root, store, parent_threshold, strings);
+        self.load_node(node, file_root, store, parent_threshold, strings);
     }
 
     fn load_node(

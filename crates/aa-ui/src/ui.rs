@@ -20,6 +20,7 @@ use crate::ve::{VeKind, ViewElement};
 use crate::widget::{Widget, WidgetClass};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 /// Every input of one label text rebuild (bit patterns of the floats).
@@ -159,6 +160,9 @@ pub struct Ui {
     /// do not change while a screen size/skin is current, so the resolution
     /// (`0x490ED0`) and file lookups run once per path instead of per frame.
     tex_raw_cache: HashMap<String, (String, Option<(u32, u32)>)>,
+    /// Image hints from detached widget preparation only. The render path
+    /// still chooses the variant and owns all graphics resources.
+    prepared_art: Vec<(String, crate::draw::Blend, u8)>,
     /// Label text rebuilds (`0x735B90`) of the last two draw lists, keyed by
     /// every input of the rebuild. The original keeps a label's text object
     /// until its text or area changes; a frame that draws the same label
@@ -205,17 +209,28 @@ pub struct Ui {
 /// Path segments of a widget's children: the name, with `#k` appended for
 /// the k-th (k > 0) of several children sharing a name.
 pub fn child_segments(w: &Widget) -> Vec<String> {
-    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    w.children
-        .iter()
-        .map(|c| {
-            let n = c.name.trim_start_matches('/').to_string();
-            let k = seen.entry(n.to_ascii_lowercase()).or_insert(0);
-            let seg = if *k == 0 { n } else { format!("{n}#{k}") };
-            *k += 1;
-            seg
-        })
+    child_occurrences(w)
+        .map(|(_, name, k)| if k == 0 { name.to_owned() } else { format!("{name}#{k}") })
         .collect()
+}
+
+/// Hidden and detached siblings also count towards the path used by input.
+/// Small groups (e.g. a button and its client) need no heap storage. Keep
+/// large groups such as scroll lists linear in the number of entries.
+fn child_occurrences(w: &Widget) -> impl Iterator<Item = (&Widget, &str, usize)> {
+    let mut seen = HashMap::new();
+    w.children.iter().enumerate().map(move |(i, child)| {
+        let name = child.name.trim_start_matches('/');
+        let k = if w.children.len() <= 8 {
+            w.children[..i].iter().filter(|c| c.name.trim_start_matches('/').eq_ignore_ascii_case(name)).count()
+        } else {
+            let next = seen.entry(name.to_ascii_lowercase()).or_insert(0);
+            let k = *next;
+            *next += 1;
+            k
+        };
+        (child, name, k)
+    })
 }
 
 /// Resolve `A/B#2/C` below `w` (`#k` = the k-th child of that name).
@@ -261,7 +276,17 @@ impl Ui {
             width: avars.float("InterfacePositioningWidth").unwrap_or(1024.0),
             height: avars.float("InterfacePositioningHeight").unwrap_or(768.0),
         };
-        let mut ui = Ui {
+        let mut ui = Self::empty(store, strings, avars, fonts, screen, reference);
+        ui.messages = crate::message_log::MessageSystem::load(&mut ui.store);
+        ui.uvars = crate::uvars::UVars::load(&mut ui.store);
+        let mut root = std::mem::replace(&mut ui.root, Widget::new(WidgetClass::Static, "", false));
+        ui.load_widget(&mut root, None);
+        ui.root = root;
+        ui
+    }
+
+    fn empty(store: TgiStore, strings: StringTable, avars: AVars, fonts: HashMap<String, FontDef>, screen: Screen, reference: Reference) -> Self {
+        Ui {
             random_d4:aa_simulation::NativeRng::default(),
             random_initialized:false,
             random_identity:Arc::new(()),
@@ -280,6 +305,7 @@ impl Ui {
             ellipsis_cache: HashMap::new(),
             tex_size_cache: HashMap::new(),
             tex_raw_cache: HashMap::new(),
+            prepared_art: Vec::new(),
             label_cache: HashMap::new(),
             label_cache_previous: HashMap::new(),
             label_cache_precision: Precision::Pc24,
@@ -300,13 +326,74 @@ impl Ui {
             uvars: Default::default(),
             modal: None,
             message_box: None,
-        };
-        ui.messages = crate::message_log::MessageSystem::load(&mut ui.store);
-        ui.uvars = crate::uvars::UVars::load(&mut ui.store);
-        let mut root = std::mem::replace(&mut ui.root, Widget::new(WidgetClass::Static, "", false));
-        ui.load_widget(&mut root, None);
-        ui.root = root;
-        ui
+        }
+    }
+
+    /// Static inputs only. Parsed templates and strings share immutable
+    /// storage. This loader has no live controls, message log, user settings,
+    /// platform font objects or application RNG state.
+    pub fn widget_loader(&self) -> Self {
+        Self::empty(self.store.clone(), self.strings.clone(), self.avars.clone(), HashMap::new(), self.screen, self.reference)
+    }
+
+    /// Resolve icons via the exact path and header reader used by draw_ve.
+    /// This does not lay out, activate, draw or advance any widget.
+    pub fn prepare_texture(&mut self, path: &str) {
+        // Assigned ability, group and command icons use DecalVE's defaults.
+        self.prepare_art(path, false, 0);
+    }
+
+    fn prepare_art(&mut self, path: &str, alpha_blending: bool, effect: u8) {
+        let (canonical, size) = self.tex_size(path);
+        if size.is_some() {
+            let hint = (canonical, blend_of(alpha_blending), effect);
+            if !self.prepared_art.contains(&hint) {
+                self.prepared_art.push(hint);
+            }
+        }
+    }
+
+    /// Ordinary widget sprites use clamped addressing, including the pieces
+    /// of tiled decals. These hints have already selected the resolution.
+    pub fn take_prepared_art(&mut self) -> Vec<(String, crate::draw::Blend, u8)> {
+        std::mem::take(&mut self.prepared_art)
+    }
+
+    pub(crate) fn prepare_widget_textures(&mut self, widget: &Widget) {
+        fn visit(ui: &mut Ui, ve: &ViewElement) {
+            let (paths, blend, effect): (&[Option<String>], _, _) = match &ve.kind {
+                VeKind::Decal(d) => (std::slice::from_ref(&d.texture), d.alpha_blending, d.effect),
+                VeKind::StatusBar(d) => (std::slice::from_ref(&d.texture), false, 0),
+                VeKind::DecalTiled(d) => (d.textures.as_slice(), d.alpha_blending, 0),
+                VeKind::DecalTiledDirectional(d) => (d.textures.as_slice(), d.alpha_blending, 0),
+                _ => (&[], false, 0),
+            };
+            for path in paths.iter().flatten() {
+                ui.prepare_art(path, blend, effect);
+            }
+            for child in &ve.children {
+                visit(ui, child);
+            }
+        }
+        widget.walk("", &mut |_, w| {
+            for ve in w.view.iter().chain(&w.sub_ve) {
+                visit(self, ve);
+            }
+        });
+    }
+
+    /// Accept the worker's headers only for the matching data and layout.
+    /// A live UI keeps all its settings, font state and event queues.
+    pub fn accept_widget_loader(&mut self, loader: &mut Self) -> bool {
+        if self.screen != loader.screen || self.reference != loader.reference
+            || !self.store.root.same_layers(&loader.store.root) || !self.strings.same_text(&loader.strings)
+            || self.avars.values != loader.avars.values
+        {
+            return false;
+        }
+        self.tex_size_cache.extend(loader.tex_size_cache.drain().filter(|(_, v)| v.is_some()));
+        self.tex_raw_cache.extend(loader.tex_raw_cache.drain().filter(|(_, v)| v.1.is_some()));
+        true
     }
 
     ///The reached UI+D4 draw consumed by451F90 and49B900. Other native UI
@@ -412,10 +499,11 @@ impl Ui {
             self.ellipsis_cache.clear();
             self.label_cache.clear();
             self.label_cache_previous.clear();
+            self.tex_size_cache.clear();
+            self.tex_raw_cache.clear();
+            self.prepared_art.clear();
         }
         self.screen = screen;
-        self.tex_size_cache.clear();
-        self.tex_raw_cache.clear();
     }
 
     /// The font atlas tables of the current screen size.
@@ -516,9 +604,13 @@ impl Ui {
 
     /// Select the nation skin (`Skins/<NATION>`) used for in-game art.
     pub fn set_skin(&mut self, nation: Option<&str>, skins_root: impl Into<std::path::PathBuf>) {
+        if nation.is_none() && self.store.root.skin().is_none() {
+            return;
+        }
         self.store.root.set_skin(nation, skins_root);
         self.tex_size_cache.clear();
         self.tex_raw_cache.clear();
+        self.prepared_art.clear();
         self.label_cache.clear();
         self.label_cache_previous.clear();
     }
@@ -579,13 +671,13 @@ impl Ui {
 
     fn tex_size_uncached(&mut self, raw: &str) -> (String, Option<(u32, u32)>) {
         let path = crate::fs::resolve_resolution_path(raw, self.screen.width, |p| self.store.root.exists(p));
-        let canonical = self.store.root.canonical(&path).unwrap_or_else(|| {
-            if path.starts_with('/') { path.clone() } else { format!("/{path}") }
-        });
+        let Some((canonical, file)) = self.store.root.canonical_file(&path) else {
+            return (if path.starts_with('/') { path } else { format!("/{path}") }, None);
+        };
         if let Some(s) = self.tex_size_cache.get(&canonical) {
             return (canonical, *s);
         }
-        let size = self.store.root.read(&canonical).ok().and_then(|b| crate::fs::image_size(&b));
+        let size = std::fs::File::open(file).ok().and_then(crate::fs::header_size);
         self.tex_size_cache.insert(canonical.clone(), size);
         (canonical, size)
     }
@@ -626,17 +718,22 @@ impl Ui {
             commands: Vec::new(),
         };
         let root = std::mem::replace(&mut self.root, Widget::new(WidgetClass::Static, "", false));
-        self.draw_widget(&root, "", &mut out);
+        // Reuse the path buffers during traversal. Only emitted commands
+        // need to own their widget and view-element paths.
+        let mut path = String::new();
+        let mut ve_path = String::new();
+        self.draw_widget(&root, &mut path, root.name.trim_start_matches('/'), 0, &mut ve_path, &mut out);
         // the UI overlay (open drop-down list boxes) draws above the tree
-        for dd in self.overlay.clone() {
+        for mut dd in self.overlay.clone() {
             let rel = dd.split_once('/').map(|(_, r)| r).unwrap_or("");
             if let Some(lb) = path_ref(&root, rel).and_then(|d| d.child("Listbox")) {
-                self.draw_widget_seg(lb, &dd, "Listbox", &mut out);
+                self.draw_widget(lb, &mut dd, "Listbox", 0, &mut ve_path, &mut out);
             }
         }
         self.root = root;
         // labels this list drew stay cached for the next one; the rest leave
-        self.label_cache_previous = std::mem::take(&mut self.label_cache);
+        std::mem::swap(&mut self.label_cache_previous, &mut self.label_cache);
+        self.label_cache.clear();
         // Two render lists (0x743750): non-blended sprites (0x742CC0: blend
         // off, z-write on) render before blended ones (0x742630: blend on,
         // z-write off); every view element takes a layer from one pre-order
@@ -663,42 +760,38 @@ impl Ui {
         out
     }
 
-    fn draw_widget(&mut self, w: &Widget, parent_path: &str, out: &mut DrawList) {
-        let seg = w.name.trim_start_matches('/').to_string();
-        self.draw_widget_seg(w, parent_path, &seg, out)
-    }
-
-    fn draw_widget_seg(&mut self, w: &Widget, parent_path: &str, seg: &str, out: &mut DrawList) {
-        let path = if parent_path.is_empty() { seg.to_string() } else { format!("{parent_path}/{seg}") };
+    fn draw_widget(&mut self, w: &Widget, path: &mut String, seg: &str, occurrence: usize, ve_path: &mut String, out: &mut DrawList) {
         if w.flags & widget_flag::SHOWN == 0 || !w.loaded {
             return;
         }
-        if w.sub_ve_under {
-            if let Some(v) = &w.sub_ve {
-                let name = v.name.clone();
-                self.draw_ve(v, w, &path, &name, out);
-            }
+        let parent_len = path.len();
+        if parent_len > 0 {
+            path.push('/');
         }
-        if let Some(v) = &w.view {
-            self.draw_ve(v, w, &path, "View", out);
+        path.push_str(seg);
+        if occurrence > 0 {
+            write!(path, "#{occurrence}").unwrap();
         }
-        if !w.sub_ve_under {
-            if let Some(v) = &w.sub_ve {
-                let name = v.name.clone();
-                self.draw_ve(v, w, &path, &name, out);
-            }
+        let sub = w.sub_ve.as_ref().map(|v| (v, v.name.as_str()));
+        let view = w.view.as_ref().map(|v| (v, "View"));
+        let layers = if w.sub_ve_under { [sub, view] } else { [view, sub] };
+        for (v, name) in layers.into_iter().flatten() {
+            ve_path.clear();
+            ve_path.push_str(name);
+            self.draw_ve(v, w, path, ve_path, out);
         }
         if w.class.internals_ported() {
-            for (c, seg) in w.children.iter().zip(child_segments(w)) {
+            for (c, name, occurrence) in child_occurrences(w) {
                 if detached(w, c) {
                     continue;
                 }
-                self.draw_widget_seg(c, &path, &seg, out);
+                self.draw_widget(c, path, name, occurrence, ve_path, out);
             }
         }
+        path.truncate(parent_len);
     }
 
-    fn draw_ve(&mut self, ve: &ViewElement, w: &Widget, wpath: &str, vepath: &str, out: &mut DrawList) {
+    fn draw_ve(&mut self, ve: &ViewElement, w: &Widget, wpath: &str, vepath: &mut String, out: &mut DrawList) {
         if ve.layout.flags & crate::layout::ve_flag::VISIBLE == 0
             || ve.layout.flags & crate::layout::ve_flag::EMPTY != 0
             || !ve_visible(ve.when, w.flags, w.render_threshold, self.render_level)
@@ -819,14 +912,14 @@ impl Ui {
                     let drawn = self.label_rebuild_cached(&text, &spec);
                     let fonts = self.ui_fonts();
                     let mut faces: Vec<crate::draw::TextFace> = Vec::new();
-                    let mut glyphs = Vec::new();
+                    let mut glyphs = Vec::with_capacity(drawn.quads.len());
                     for q in &drawn.quads {
                         let f = fonts.font(q.font);
-                        let ids = f.map(|f| f.ids.clone()).unwrap_or_default();
+                        let ids = f.map(|f| f.ids.as_str()).unwrap_or_default();
                         let face = match faces.iter().position(|x| x.ids == ids) {
                             Some(i) => i,
                             None => {
-                                faces.push(crate::draw::TextFace { ids, face: f.map(|f| f.face.clone()) });
+                                faces.push(crate::draw::TextFace { ids: ids.to_owned(), face: f.map(|f| f.face.clone()) });
                                 faces.len() - 1
                             }
                         };
@@ -883,9 +976,11 @@ impl Ui {
             }
             VeKind::Group { .. } | VeKind::Dummy => {}
         }
+        let parent_len = vepath.len();
         for (i, c) in ve.children.iter().enumerate() {
-            let p = format!("{vepath}/{}[{i}]", c.name);
-            self.draw_ve(c, w, wpath, &p, out);
+            write!(vepath, "/{}[{i}]", c.name).unwrap();
+            self.draw_ve(c, w, wpath, vepath, out);
+            vepath.truncate(parent_len);
         }
     }
 
@@ -948,4 +1043,85 @@ pub(crate) fn detached(parent: &Widget, child: &Widget) -> bool {
 /// Rect helper for tests and callers: the laid-out root rect of a widget.
 pub fn widget_rect(w: &Widget) -> Rect {
     w.root.outer.rect
+}
+
+#[cfg(test)]
+mod draw_path_tests {
+    use super::*;
+
+    fn view(name: &str) -> ViewElement {
+        ViewElement {
+            name: name.into(),
+            ve_type: crate::ve::VeType::Video,
+            kind: VeKind::Video,
+            layout: VeLayout { flags: crate::layout::ve_flag::VISIBLE, ..Default::default() },
+            bounds_text: Default::default(),
+            when: 0,
+            children: Vec::new(),
+            diagnostics: Vec::new(),
+        }
+    }
+
+    fn widget(class: WidgetClass, name: &str) -> Widget {
+        let mut w = Widget::new(class, name, false);
+        w.loaded = true;
+        w.flags |= widget_flag::SHOWN;
+        w.view = Some(view("View"));
+        w
+    }
+
+    #[test]
+    fn child_numbers_match_input_paths_in_small_and_large_groups() {
+        for count in [3usize, 8, 9, 32] {
+            let mut root = widget(WidgetClass::TopLevel, "Root");
+            for i in 0..count {
+                let name = ["/Flag", "Other", "FLAG", "Flag"][i % 4];
+                root.children.push(widget(WidgetClass::Static, name));
+            }
+            let segments = child_segments(&root);
+            assert_eq!(segments[0], "Flag");
+            assert_eq!(segments[2], "FLAG#1");
+            for (child, segment) in root.children.iter().zip(segments) {
+                assert!(std::ptr::eq(child, path_ref(&root, &segment).unwrap()));
+            }
+        }
+    }
+
+    #[test]
+    fn paths_and_layer_order_survive_hidden_siblings_and_dropdown_overlay() {
+        let mut ui = Ui::empty(
+            TgiStore::new(crate::fs::DataRoot::new("")),
+            StringTable::default(), AVars::default(), HashMap::new(),
+            Screen { width: 1280, height: 720 }, Reference::default(),
+        );
+        ui.root = widget(WidgetClass::TopLevel, "/Root");
+        ui.root.view = None;
+        let mut hidden = widget(WidgetClass::Static, "/Nation");
+        hidden.flags &= !widget_flag::SHOWN;
+        let mut country = widget(WidgetClass::DropDown, "NATION");
+        country.flags |= widget_flag::ACTIVE;
+        country.children.push(widget(WidgetClass::Listbox, "Listbox"));
+        country.sub_ve = Some(view("Icon"));
+        country.sub_ve_under = true;
+        let mut nested = view("Border");
+        nested.children.push(view("Edge"));
+        country.view.as_mut().unwrap().children = vec![nested, view("Fill")];
+        let mut next = widget(WidgetClass::Static, "Next");
+        next.sub_ve = Some(view("Label"));
+        ui.root.children = vec![hidden, country, next];
+        ui.overlay.push("Root/NATION#1".to_owned());
+        let list = ui.draw_list();
+        assert_eq!(list, ui.draw_list());
+        let paths: Vec<_> = list.commands.iter().map(|c| (c.widget.as_str(), c.ve.as_str())).collect();
+        assert_eq!(paths, [
+            ("Root/NATION#1", "Icon"),
+            ("Root/NATION#1", "View"),
+            ("Root/NATION#1", "View/Border[0]"),
+            ("Root/NATION#1", "View/Border[0]/Edge[0]"),
+            ("Root/NATION#1", "View/Fill[1]"),
+            ("Root/Next", "View"),
+            ("Root/Next", "Label"),
+            ("Root/NATION#1/Listbox", "View"),
+        ]);
+    }
 }

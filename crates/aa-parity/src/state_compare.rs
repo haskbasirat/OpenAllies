@@ -9,7 +9,7 @@
 //! * `rng`: GWorld+D4 against `World::native_rng`, and [`getter_census`] for
 //!   the getter stream (every native getter has a site and a call chain);
 //! * `existence`: the live class-3 GTIDs against aa-play's live actors,
-//!   organizations and trailers (`World::ids`), the definition each GTID
+//!   organizations, trailers and projectiles (`World::ids`), the definition each GTID
 //!   names, and the organization member counts;
 //! * `economy`: Kingdom +1C4 stockpiled, +1A0 provided, +1AC effective
 //!   provided, +1B8 consumed, +1F0 shortage against `Books` `stockpiled`,
@@ -32,6 +32,8 @@
 //! binary32 bits; the facing as an angle within 1e-4 rad (the native keeps a
 //! direction vector). A trailer (a GActor natively, `Thing::Trailer` here) is
 //! compared for existence only: aa-play draws and moves no trailer.
+//! A projectile has its own GTID and definition, but no Actor position
+//! in aa-play, so those two identity checks apply to it.
 //!
 //! A [`Cause`] is a signature: the lane's field, the kind of thing and how the
 //! two sides differ (who moves, who has the zone). It counts the things it
@@ -570,7 +572,7 @@ impl StateComparison {
 
 fn def_name(world: &World, thing: Thing) -> String {
     match thing {
-        Thing::Actor(_) | Thing::Org(_) | Thing::Trailer(_) => thing_definition(world, thing),
+        Thing::Actor(_) | Thing::Org(_) | Thing::Trailer(_) | Thing::Transient(_) => thing_definition(world, thing),
         other => format!("{other:?}"),
     }
 }
@@ -584,7 +586,7 @@ fn compare_tick(c: &mut Collector, native: &NativeTick, world: &World) {
         native.rng,
         world.native_rng.state,
     );
-    // existence: the live ids of actors, organizations and trailers (as the
+    // existence: live actors, organizations, trailers and projectiles (as the
     // native GTID they pair with, or their own when unpaired).
     let mut ours: BTreeMap<u32, Thing> = BTreeMap::new();
     let mut unpaired: Vec<(u32, Thing)> = Vec::new();
@@ -592,7 +594,7 @@ fn compare_tick(c: &mut Collector, native: &NativeTick, world: &World) {
         let live = match t {
             Thing::Actor(a) => world.actors.get(a as usize).is_some_and(|x| !x.removed),
             Thing::Org(o) => world.orgs.get(o as usize).is_some_and(|x| x.alive),
-            Thing::Trailer(_) => true,
+            Thing::Trailer(_) | Thing::Transient(_) => true,
             _ => false,
         };
         if !live {
@@ -720,7 +722,10 @@ fn compare_thing(c: &mut Collector, gtid: u32, n: &NativeActor, thing: Thing, wo
     // Organization component natively) and the same definition.
     let native_org = n.organization.is_some();
     let ours_org = matches!(thing, Thing::Org(_));
-    if matches!(thing, Thing::Actor(_) | Thing::Org(_)) && native_org != ours_org {
+    if !matches!(thing, Thing::Actor(_) | Thing::Org(_) | Thing::Transient(_)) {
+        return;
+    }
+    if native_org != ours_org {
         c.push(
             "existence",
             g,
@@ -745,9 +750,6 @@ fn compare_thing(c: &mut Collector, gtid: u32, n: &NativeActor, thing: Thing, wo
             },
             format!("{thing:?}"),
         );
-        return;
-    }
-    if !matches!(thing, Thing::Actor(_) | Thing::Org(_)) {
         return;
     }
     let who = family(world, thing);

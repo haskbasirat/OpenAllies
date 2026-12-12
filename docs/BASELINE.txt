@@ -1,9 +1,29 @@
-PRESERVATION TARGET: EXPANDED v14, ORIGINAL ARTWORK
+CURRENT REFERENCE  /  EXPANDED 16.1  /  GAME 1.0.5.16
 
-The Rust rewrite targets the user's accepted MODIFIED v14 behavior, not a reset
-to the stock 2004 defaults. Original archives/decompiled code are lower-level
-evidence. Loading only the recovered stock rules would silently lose expanded
-caps, sides, maps and later control/compatibility behavior.
+Use reconstruction/release/Expanded-v16.1/game as the current reference.
+See docs/parity-plan.md for the rating criteria and research/fidelity for the
+read-only manifest audit, original recordings and paired screenshot checks.
+Runtime 16.1 supplies 121 loose Data files. Its five nations have 40 HQ badges
+each. Regiment capacity can grow to 200 while the building limit remains 100.
+The camera and control changes inherited from 14 still apply.
+
+The stable version feed is https://playopenallies.com/updates/expanded.json.
+The verified game executable for build 4129.7 has SHA-256
+702eeab219d02bd05ccfe38542a12949c50209231ab8a586a3164cd1000a7070.
+The installed game-files.sha256 manifest has SHA-256
+f0b0133310289ccc5178718741d92d718d1c0cebdf884fe83133cb96ae589a8e.
+
+Run python -B research/fidelity/reference.py from rust-rebuild to check the
+current local installation and identify any changed settings. Use the default
+environment for current runs. Set AA_EXPANDED_VERSION=14 only for historical
+fixtures with the older game files. Never count that result as a current pass.
+
+HISTORICAL REFERENCE  /  EXPANDED 14  /  GAME 1.0.5.0
+The original preservation notes below describe that earlier target.
+
+The earlier Rust builds used the modified v14 rules. Original archives and
+decompiled code provided lower-level evidence. Loading only the stock rules
+would lose expanded caps, sides, maps and later control changes.
 
 Accepted identities
 Native AA.exe:

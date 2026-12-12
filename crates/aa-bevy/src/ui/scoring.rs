@@ -862,7 +862,7 @@ mod tests {
     #[test]
     fn scoring_definitions() {
         let Some(root) = crate::ui::reconstruction_root() else { return };
-        let data = aa_ui::fs::DataRoot::with_overlay(root.join("assets/original/Data"), root.join("native-game/runtime-expanded-v14/Data"));
+        let data = aa_ui::fs::DataRoot::expanded(&root);
         let defs = Defs::load(&data);
         // Scoring.tgi: 7 tabs, overall first (default_tab), its graph the
         // overall score, then economic and military

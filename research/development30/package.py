@@ -1,11 +1,13 @@
 """Create and verify a Windows update from a clean source commit.
 
-    python -B research/development30/package.py stage [--local-eos]
-    python -B research/development30/package.py verify
+    python -B research/development30/package.py stage --build 38 [--local-eos]
+    python -B research/development30/package.py verify --build 38
 
+The default build remains 30 for the archived release instructions.
 The ZIP is built exclusively from the public payload below. No directory
 walk, previous build, settings or game assets supply public files.
 """
+import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -13,15 +15,12 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[2]
-OUT = ROOT / "release/Development-30"
 GAME = "AxisAlliesBevy.exe"
 BINARY = ROOT / "target/dev30-public/release" / GAME
-ZIP = "AxisAllies-Bevy-Development-30-TEST.zip"
 FILES = (GAME, "LICENSE", "README.txt", "Start.cmd", "Start-Second-Player.cmd")
 
 
@@ -41,6 +40,8 @@ def digest(path):
 
 def launcher(second):
     lines = ["@echo off", "setlocal", 'cd /d "%~dp0"']
+    if BUILD == 38:
+        lines.append('set "AA_EXPANDED_VERSION=16.1"')
     if second:
         lines.extend(['set "APPDATA=%~dp0second-player"',
                       'if not exist "%APPDATA%" mkdir "%APPDATA%"',
@@ -54,7 +55,7 @@ def launcher(second):
 
 def check_binary():
     data = BINARY.read_bytes()
-    require(data[:2] == b"MZ" and b"OpenAllies - Development 30" in data, "Unexpected executable")
+    require(data[:2] == b"MZ" and f"OpenAllies - Development {BUILD}".encode("ascii") in data, "Unexpected executable")
     pe = int.from_bytes(data[60:64], "little")
     require(data[pe:pe+6] == b"PE\x00\x00\x64\x86", "Expected Windows x64")
     lower = data.lower()
@@ -73,14 +74,16 @@ def stage(local_eos):
     commit = git("rev-parse", "HEAD")
     timestamp = datetime.fromtimestamp(int(git("show", "-s", "--format=%ct", commit)), timezone.utc)
     OUT.mkdir(parents=True)
-    for source in (BINARY, ROOT / "LICENSE", Path(__file__).with_name("README.txt")):
+    for source in (BINARY, ROOT / "LICENSE", ROOT / f"research/development{BUILD}/README.txt"):
         shutil.copyfile(source, OUT / source.name)
     for name in ("Start.cmd", "Start-Second-Player.cmd"):
         (OUT / name).write_bytes(launcher(name == "Start-Second-Player.cmd"))
     manifest = {
-        "build": "Development 30", "platform": "Windows x64", "standalone": False,
+        "build": f"Development {BUILD}", "platform": "Windows x64", "standalone": False,
         "source_commit": commit, "files": {name: digest(OUT / name) for name in FILES},
     }
+    if BUILD == 38:
+        manifest.update(reference_release="Expanded 16.1", reference_game="1.0.5.16")
     (OUT / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     with zipfile.ZipFile(OUT / ZIP, "x") as archive:
         for name in (*FILES, "manifest.json"):
@@ -91,7 +94,7 @@ def stage(local_eos):
     (OUT / (ZIP + ".sha256")).write_text(f"{digest(OUT / ZIP)}  {ZIP}\n", encoding="ascii", newline="\n")
     # Optional local runtime only, after sealing the ZIP. Never copy credentials.
     if local_eos:
-        previous = ROOT / "release/Development-29"
+        previous = ROOT / f"release/Development-{BUILD - 1}"
         for name in ("EOSSDK-Win64-Shipping.dll", "EPIC-ONLINE-SERVICES-NOTICE.txt"):
             shutil.copyfile(previous / name, OUT / name)
 
@@ -114,8 +117,16 @@ def verify():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] in (["stage"], ["stage", "--local-eos"]):
-        stage("--local-eos" in sys.argv)
-    elif sys.argv[1:] != ["verify"]:
-        raise SystemExit("Expected stage [--local-eos] or verify")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=["stage", "verify"])
+    parser.add_argument("--build", type=int, choices=[30, 38], default=30)
+    parser.add_argument("--local-eos", action="store_true")
+    args = parser.parse_args()
+    BUILD = args.build
+    OUT = ROOT / f"release/Development-{BUILD}"
+    ZIP = f"AxisAllies-Bevy-Development-{BUILD}-TEST.zip"
+    if args.action == "stage":
+        stage(args.local_eos)
+    elif args.local_eos:
+        parser.error("--local-eos applies only to stage")
     verify()

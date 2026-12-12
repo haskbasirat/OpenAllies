@@ -273,6 +273,12 @@ impl NativeCamera {
 pub struct NativeProjection(PerspectiveProjection);
 
 impl NativeProjection {
+    /// The renderer may stretch a native camera's output to a UI rectangle.
+    /// Keep its authored frustum independent of that rectangle's dimensions.
+    pub fn fixed(projection: PerspectiveProjection) -> Self {
+        Self(projection)
+    }
+
     pub fn new() -> Self {
         let h = (FOV_DEG.to_radians() * 0.5).tan();
         let fov_v = 2.0 * (h * 0.75).atan();
@@ -288,7 +294,7 @@ impl CameraProjection for NativeProjection {
         self.0.get_clip_from_view_for_sub(sub_view)
     }
     fn update(&mut self, _width: f32, _height: f32) {
-        // Camera+0x230 stays 0.75: the 4:3 frustum is stretched to the window
+        // Neither the 4:3 battlefield nor a NIF's own camera is refitted.
     }
     fn far(&self) -> f32 {
         self.0.far

@@ -12,7 +12,8 @@ const ROWS: &str = "Root/StagingMenu/WorldParamsPanel/Slots/ItemPanel";
 fn network_version_is_available_without_reopening_the_archive() {
     let ui = Ui::new(DataRoot::workspace_default(), Screen { width: 1280, height: 720 });
     let value = |id| aa_ui::node::unquote(ui.avars.get(id).unwrap());
-    assert_eq!(value("Version"), "1.0.5.0");
+    let expected = if aa_rules::runtime::historical() { "1.0.5.0" } else { "1.0.5.16" };
+    assert_eq!(value("Version"), expected);
     assert_eq!(value("ApplicationIDS"), "A&A");
 }
 
@@ -54,6 +55,37 @@ fn click(ui: &mut Ui, path: &str) {
     assert_eq!(ui.pick(x, y).as_deref(), Some(path));
     ui.mouse_down(x, y, MouseButton::Left);
     ui.mouse_up(x, y, MouseButton::Left);
+}
+
+#[test]
+fn prepared_staging_matches_cold_roster_and_guest_hit_targets() {
+    use aa_ui::staging::PreparedStaging;
+    let screen = Screen { width: 1280, height: 720 };
+    let (mut cold, cold_staging, state) = lobby(false, screen);
+    let mut ui = Ui::new(DataRoot::workspace_default(), screen);
+    let loader = ui.widget_loader();
+    let prepared = std::thread::spawn(move || PreparedStaging::load(loader, |loader| {
+        let art = loader.take_prepared_art();
+        assert!(!art.is_empty());
+        assert!(art.iter().all(|(path, _, _)| !path.contains("%s")));
+    })).join().unwrap();
+    let staging = Staging::show_prepared(&mut ui, state.clone(), Some(prepared));
+    assert_eq!(staging.selected_slot(), cold_staging.selected_slot());
+    assert!(ui.draw_list() == cold.draw_list());
+    let path = format!("{ROWS}/PlayerSlot#2/Nation");
+    click(&mut ui, &path);
+    click(&mut cold, &path);
+    assert_ne!(ui.widget(&path).unwrap().flags & wf::DROPDOWN_OPEN, 0);
+    assert!(ui.draw_list() == cold.draw_list());
+
+    // A size change while preparing should fall back to the current layout.
+    let old_size = PreparedStaging::load(ui.widget_loader(), |_| {});
+    let resized = Screen { width: 1440, height: 900 };
+    ui.set_screen(resized);
+    Staging::show_prepared(&mut ui, state, Some(old_size));
+    let (mut reference, _, _) = lobby(false, resized);
+    assert!(ui.draw_list() == reference.draw_list());
+    click(&mut ui, &path);
 }
 
 #[test]

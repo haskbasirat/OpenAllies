@@ -301,6 +301,32 @@ fn running_out_of_money_sets_the_shortage_ratio() {
 }
 
 #[test]
+fn construction_holds_back_recruit_and_research_until_completion() {
+    use aa_play::production;
+    let (mut w, ids) = world(&[0]);
+    let hq = spawn(&mut w, ids.hq, 0, Vec2::new(100.0, 100.0), 0.0);
+    core_step(&mut w, vec![]);
+    let recruit = Command::Recruit { kingdom: 0, building: hq, def: ids.regiment };
+    let before = w.books.kingdom(0).unwrap().stockpiled.clone();
+    w.books.actor_mut(hq).constructing = true;
+    assert!(!production::busy(&w, hq));
+    assert_eq!(production::recruitability(&w, hq, ids.regiment), 2);
+    assert_eq!(production::recruit_requirements(&w, hq, ids.regiment).code, 2);
+    assert_eq!(production::research_requirements(&w, hq, 0).code, 2);
+    assert!(production::command(&mut w, &recruit).is_err());
+    assert!(production::recruit_at(&mut w, 0, hq, ids.regiment, None, Vec2::ZERO).is_err());
+    assert!(production::research(&mut w, 0, hq, "tech_ammo").is_err());
+    assert!(w.books.actor(hq).unwrap().queue.items.is_empty());
+    assert_eq!(w.books.kingdom(0).unwrap().stockpiled, before);
+    w.books.actor_mut(hq).constructing = false;
+    assert_eq!(production::recruitability(&w, hq, ids.regiment), 0);
+    assert_eq!(production::research_requirements(&w, hq, 0).code, 0);
+    production::command(&mut w, &recruit).unwrap();
+    production::research(&mut w, 0, hq, "tech_ammo").unwrap();
+    assert_eq!(w.books.actor(hq).unwrap().queue.items.len(), 2);
+}
+
+#[test]
 fn recruit_pays_waits_and_spawns_members_in_their_slots() {
     let (mut w, ids) = world(&[0]);
     let hq = spawn(&mut w, ids.hq, 0, Vec2::new(100.0, 100.0), 0.0);
@@ -382,11 +408,19 @@ fn truck_unpacks_at_its_spot_and_packs_back() {
     assert!(w.actors[truck as usize].removed);
     let d = w.books.actor(building).unwrap().deploy.clone().unwrap();
     assert_eq!(d.kind, DeployKind::Unpacking);
-    assert!((d.done_at - d.started - 7.0).abs() < 1e-4);
-    for _ in 0..(16 * 7 + 2) {
-        core_step(&mut w, vec![]);
+    assert_eq!(d.started, f32::from_bits(w.clock.begin.0));
+    assert_eq!(d.done_at, d.started + 7.0);
+    let mobile = aa_play::scheduler::Owner::Component(building, 19);
+    assert!(w.is_scheduled(mobile));
+    for _ in 1..(16 * 7) {
+        w.step(vec![]);
+        assert!(w.books.actor(building).unwrap().deploy.is_some());
     }
+    assert_eq!(w.time, d.done_at);
+    w.step(vec![]);
+    assert!(!w.is_scheduled(mobile));
     assert!(w.books.actor(building).unwrap().deploy.is_none());
+    assert!(w.events.iter().any(|e| matches!(*e, Event::Deployed { building: b } if b == building)));
     core_step(&mut w, vec![Command::Pack { kingdom: 0, building }]);
     for _ in 0..(16 * 7 + 2) {
         core_step(&mut w, vec![]);
@@ -394,6 +428,55 @@ fn truck_unpacks_at_its_spot_and_packs_back() {
     assert!(w.actors[building as usize].removed);
     let back = w.actors.iter().filter(|a| a.def == ids.truck && !a.removed).count();
     assert_eq!(back, 1);
+}
+
+#[test]
+fn simultaneous_unpacks_finish_in_deferred_queue_order() {
+    let (mut w, ids) = world(&[0]);
+    w.step(vec![]);
+    let mut buildings = Vec::new();
+    for x in [60.0, 100.0] {
+        let at = Vec2::new(x, 60.0);
+        let truck = spawn(&mut w, ids.truck, 0, at, 0.0);
+        w.actors[truck as usize].order = aa_play::Order::Deploy { at, facing: 0.0 };
+        aa_play::deploy::unpack_now(&mut w, truck);
+        let b = w.actors.last().unwrap();
+        assert_eq!(b.def, ids.depot);
+        buildings.push(b.id);
+    }
+    for _ in 0..(16 * 7) {
+        w.step(vec![]);
+    }
+    let finished: Vec<_> = w.events.iter().filter_map(|e| match *e {
+        Event::Deployed { building } => Some(building),
+        _ => None,
+    }).collect();
+    assert_eq!(finished, [buildings[1], buildings[0]]);
+}
+
+#[test]
+fn direct_pack_checks_modified_health_and_preserves_busy_buildings() {
+    let (mut w, ids) = world(&[0]);
+    Arc::make_mut(&mut w.data).defs[ids.hq as usize].packs_to = Some(ids.truck);
+    let building = spawn(&mut w, ids.hq, 0, Vec2::new(80.0, 80.0), 0.0);
+    let pack = Command::Pack { kingdom: 0, building };
+    w.books.actor_mut(building).constructing = true;
+    assert!(aa_play::deploy::command(&mut w, &pack).is_err());
+    w.books.actor_mut(building).constructing = false;
+    let recruit = Command::Recruit { kingdom: 0, building, def: ids.regiment };
+    aa_play::production::command(&mut w, &recruit).unwrap();
+    let money = w.books.kingdom(0).unwrap().stockpiled[MONEY];
+    assert!(aa_play::deploy::command(&mut w, &pack).is_err());
+    assert_eq!(w.books.actor(building).unwrap().queue.items.len(), 1);
+    assert_eq!(w.books.kingdom(0).unwrap().stockpiled[MONEY], money);
+    aa_play::production::cancel(&mut w, building, 0).unwrap();
+    // The definition's 2000 HP has been raised to 2400 on this actor.
+    w.combat.actors[building as usize].initialized = true;
+    w.combat.actors[building as usize].max_health = 2400.0;
+    w.actors[building as usize].health = 1200.0;
+    assert!(aa_play::deploy::command(&mut w, &pack).is_err());
+    w.actors[building as usize].health = 1201.0;
+    aa_play::deploy::command(&mut w, &pack).unwrap();
 }
 
 #[test]

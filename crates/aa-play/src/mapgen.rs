@@ -282,24 +282,27 @@ impl RandomMapData {
             limitations: vec!["heights = base HEIGHT_MAP, mountainHeights = MOUNTAIN_HEIGHT_MAP overlay; draw with the native conditional height.".into()],
         };
         terrain.validate()?;
-        let placements = scenery
+        // Keep the same one-to-one placement indices as a generated map.
+        // The renderer masks a broken tree by its map index. Dropping actors
+        // or invisible objects here made co-located trees indistinguishable.
+        let mut placements: Vec<_> = map.placed
             .iter()
-            .filter_map(|&i| {
-                let p = map.placed.get(i)?;
-                let def = d.thing_by_id.get(&p.thing_id.to_ascii_lowercase()).map(|&t| &d.things[t as usize])?;
-                if def.invisible {
-                    return None;
-                }
-                let model = if p.variant >= 0 { def.models.get(p.variant as usize) } else { def.models.first() }.or_else(|| def.models.first())?;
-                Some(GeneratedPlacement {
-                    thing_id: p.thing_id.clone(),
-                    model: Some(model.clone()),
-                    position: p.position,
-                    yaw: p.facing[0].atan2(-p.facing[1]),
-                    scale: p.scale,
-                })
+            .map(|p| GeneratedPlacement {
+                thing_id: p.thing_id.clone(),
+                model: None,
+                position: p.position,
+                yaw: p.facing[0].atan2(-p.facing[1]),
+                scale: p.scale,
             })
             .collect();
+        for &i in scenery {
+            let Some(p) = map.placed.get(i) else { continue };
+            let Some(&id) = d.thing_by_id.get(&p.thing_id.to_ascii_lowercase()) else { continue };
+            let def = &d.things[id as usize];
+            if !def.invisible {
+                placements[i].model = usize::try_from(p.variant).ok().and_then(|i| def.models.get(i)).or_else(|| def.models.first()).cloned();
+            }
+        }
         Ok(GeneratedMap {
             params: RandomMapParams {
                 rmc: map.id.clone(),

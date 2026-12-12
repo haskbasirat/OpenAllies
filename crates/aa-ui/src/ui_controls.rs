@@ -463,8 +463,8 @@ impl Ui {
         {
             let strings = &self.strings;
             let resolve = |v: &str| strings.resolve(v);
-            let root = Arc::new(node.clone());
-            item.load(&mut self.store, Some((&node, &root)), Some(threshold), &resolve);
+            let root = Arc::new(node);
+            item.load(&mut self.store, Some((&root, &root)), Some(threshold), &resolve);
         }
         k::place_item(&mut item, slot, ih, off);
         if let Some(w) = self.widget_mut(path) {
@@ -618,7 +618,11 @@ impl Ui {
     }
 
     pub fn listbox_entries(&self, path: &str) -> Vec<ListEntry> {
-        self.widget(path).and_then(|w| w.listbox()).map(|l| l.items.clone()).unwrap_or_default()
+        self.listbox_items(path).to_vec()
+    }
+
+    pub(crate) fn listbox_items(&self, path: &str) -> &[ListEntry] {
+        self.widget(path).and_then(|w| w.listbox()).map(|l| l.items.as_slice()).unwrap_or_default()
     }
 
     /// First selected entry index.
@@ -629,36 +633,29 @@ impl Ui {
     /// `Select(idx, toggle)` (`0x5D4030`). Returns whether the selection
     /// changed.
     pub fn listbox_select(&mut self, path: &str, idx: usize, toggle: bool) -> bool {
-        let Some(lb) = self.widget(path).and_then(|w| w.listbox()).cloned() else { return false };
+        let Some(lb) = self.widget_mut(path).and_then(|w| w.listbox_mut()) else { return false };
         if idx >= lb.items.len() {
             return false;
         }
-        let mut lb2 = lb.clone();
         if !lb.multiselect {
             if lb.selection.first() == Some(&idx) && lb.ignore_redundant_select {
                 return false;
             }
-            for (i, e) in lb2.items.iter_mut().enumerate() {
+            for (i, e) in lb.items.iter_mut().enumerate() {
                 if e.flags & 4 != 0 || i == idx {
                     e.flags |= 2;
                 }
                 e.flags &= !4;
             }
-            lb2.selection.clear();
+            lb.selection.clear();
         } else if toggle && lb.selection.contains(&idx) {
-            lb2.selection.retain(|s| *s != idx);
-            lb2.items[idx].flags = (lb2.items[idx].flags & !4) | 2;
-            if let Some(w) = self.widget_mut(path) {
-                w.control = Some(Box::new(k::Control::Listbox(lb2)));
-            }
+            lb.selection.retain(|s| *s != idx);
+            lb.items[idx].flags = (lb.items[idx].flags & !4) | 2;
             return true;
         }
-        lb2.selection.push(idx);
-        lb2.items[idx].flags |= 6;
-        let (top, nv) = (lb2.top, lb2.num_visible);
-        if let Some(w) = self.widget_mut(path) {
-            w.control = Some(Box::new(k::Control::Listbox(lb2)));
-        }
+        lb.selection.push(idx);
+        lb.items[idx].flags |= 6;
+        let (top, nv) = (lb.top, lb.num_visible);
         let i = idx as i32;
         if i < top || i >= top + nv {
             self.slider_set_value_notify(&format!("{path}/Scrollbar/Slider"), (i - (nv - 1) / 2) as f32);
@@ -711,7 +708,8 @@ impl Ui {
         let Some(dd) = w.dropdown().cloned() else { return };
         let r = w.root.outer.rect;
         let lbp = format!("{path}/Listbox");
-        let Some(lb) = self.widget(&lbp).and_then(|l| l.listbox()).cloned() else { return };
+        let Some(lb) = self.widget(&lbp).and_then(|l| l.listbox()) else { return };
+        let (height, offset) = (lb.item_height, lb.vertical_item_offset);
         let n = (lb.items.len() as i32).min(dd.max_visible).max(1);
         if lb.resize_to_fit && n != lb.num_visible {
             if let Some(l) = self.widget_mut(&lbp) {
@@ -722,7 +720,7 @@ impl Ui {
             }
         }
         let nv = self.widget(&lbp).and_then(|l| l.listbox()).map(|l| l.num_visible).unwrap_or(n);
-        let h = nv as f32 * lb.item_height + (lb.vertical_item_offset + lb.vertical_item_offset);
+        let h = nv as f32 * height + (offset + offset);
         let t = if dd.dropup { r.t / g.sy - h } else { r.b / g.sy };
         if let Some(l) = self.widget_mut(&lbp) {
             k::set_bounds(&mut l.root.outer, [r.l / g.sx, t, r.r / g.sx, h], 0x200);

@@ -42,7 +42,15 @@ fn top_name(file_node: &str) -> &'static str {
 
 /// Resolve a "#key" (a plain text stays).
 fn text(ui: &Ui, s: &str) -> String {
-    if s.starts_with('#') { ui.strings.resolve(s) } else { s.to_string() }
+    let value = if s.starts_with('#') { ui.strings.resolve(s) } else { s.to_string() };
+    // Authored tooltips with arguments belong to the owning widget's
+    // refresh routine. A detached/unbound widget must not show a format.
+    if value.starts_with('@') || value.eq_ignore_ascii_case("set by code")
+        || ["%s", "%d", "%i", "%.0f", "%0.f", "%.1f", "%f"].iter().any(|token| value.contains(token))
+    {
+        return String::new();
+    }
+    value
 }
 
 impl Tooltips {
@@ -54,9 +62,11 @@ impl Tooltips {
                 return Some((p, t));
             }
             if let Some(w) = ui.widget(&p) {
-                // "@Set By Code": the code sets that tooltip (none here)
-                if (!w.tooltip_name.is_empty() || !w.tooltip.is_empty()) && !w.tooltip.starts_with('@') {
-                    return Some((p.clone(), (text(ui, &w.tooltip_name), text(ui, &w.tooltip))));
+                if !w.tooltip_name.is_empty() || !w.tooltip.is_empty() {
+                    let tip = (text(ui, &w.tooltip_name), text(ui, &w.tooltip));
+                    if !tip.0.is_empty() || !tip.1.is_empty() {
+                        return Some((p, tip));
+                    }
                 }
             }
             let cut = p.rfind('/')?;
@@ -92,9 +102,13 @@ impl Tooltips {
             self.suppressed = None;
             return;
         };
-        // the hovered widget and what it says (a button that changed its
-        // command under the pointer counts as a new widget)
-        let id = format!("{path}\u{1}{name}\u{1}{body}");
+        // A changed button restarts the delay. A live bar can change every
+        // frame, so retain its hover time while updating the numbers.
+        let id = if ui.widget(&path).is_some_and(|w| w.class == C::StatusBar) {
+            path
+        } else {
+            format!("{path}\u{1}{name}\u{1}{body}")
+        };
         if self.hover.as_ref().is_none_or(|(p, _)| *p != id) {
             self.hide(ui);
             self.hover = Some((id.clone(), now_ms));
@@ -127,10 +141,11 @@ impl Tooltips {
             full.push_str(&body);
         }
         let file = if game { GAME_TIP } else { SHARED_TIP };
-        if self.shown.as_ref().is_some_and(|(n, t)| *n == top_name(file) && *t == full) {
-            // follows the pointer outside the game
-            if !game {
+        if let Some((n, t)) = &self.shown && *n == top_name(file) {
+            // Refresh the existing tooltip in place as the numbers change.
+            if !game || *t != full {
                 self.place(ui, file, &full, (x, y), game);
+                self.shown = Some((top_name(file), full));
             }
             return;
         }
@@ -186,5 +201,53 @@ impl Tooltips {
         ui.with_widget(&label, |wd| aa_ui::controls::set_bounds(&mut wd.root.outer, [px, py, w / g.sx - 2.0 * px, h / g.sy - 2.0 * py], 0x300));
         ui.set_label(&label, full);
         ui.layout();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aa_ui::draw::DrawKind;
+    use aa_ui::hud::{HqSlot, Hud, HudSelection, HudWorld, PlaceholderScene, PlaceholderWorld};
+
+    fn visible_text(ui: &mut Ui) -> Option<String> {
+        ui.draw_list().commands.into_iter().find_map(|d| match d.kind {
+            DrawKind::Text(t) if d.widget.ends_with("ToolTipGame/LeftLabel") => Some(t.text),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn truck_portrait_then_progress_keep_the_current_tooltip_visible() {
+        let mut ui = Ui::new(aa_ui::fs::DataRoot::workspace_default(), aa_ui::layout::Screen { width: 1920, height: 1080 });
+        ui.set_skin(Some("RUS"), aa_ui::fs::DataRoot::workspace_skins());
+        ui.uvars.set_bool("UIToolTipsShow", true);
+        ui.uvars.set_f32("UIToolTipsDelay", 0.5);
+        let world = PlaceholderWorld { scene: PlaceholderScene::Corps };
+        let mut hud = Hud::show(&mut ui, &world);
+        let HudSelection::Company(mut company) = world.selection() else { panic!() };
+        company.name = "Infantry Division HQ".into();
+        company.hq = Some(vec![Some(HqSlot { progress: Some(0.01), ..Default::default() })]);
+        hud.update_prepared(&mut ui, &world, HudSelection::Company(company), vec![None; 12]);
+
+        let mut tips = Tooltips::default();
+        let truck = Some((0.4 * 1920.0, 0.83 * 1080.0));
+        tips.frame(&mut ui, truck, false, 0, true, &|_| None);
+        tips.frame(&mut ui, truck, false, 550, true, &|_| None);
+        assert_eq!(visible_text(&mut ui).as_deref(), Some("Infantry Division HQ"));
+        let path = "Root/Game/ControlPanel/ObjectDisplay/CompanyDisplay/HQAttached/HQAttachedOrganization/RecruitProgress";
+        let r = ui.widget(path).unwrap().root.outer.rect;
+        let bar = Some(((r.l + r.r) * 0.5, (r.t + r.b) * 0.5));
+        for (ms, value) in [(600, 0.01), (950, 0.15), (1150, 0.35), (1200, 0.4)] {
+            aa_ui::hud::set_recruit_progress(&mut ui, path, value);
+            tips.frame(&mut ui, bar, false, ms, true, &|_| None);
+            assert_eq!(visible_text(&mut ui), (ms >= 1100).then(|| format!("Progress {:.0}/100", value * 100.0)));
+        }
+        tips.frame(&mut ui, bar, true, 1300, true, &|_| None);
+        assert_eq!(visible_text(&mut ui), None);
+        assert_eq!(text(&ui, "Attack Efficiency 80%"), "Attack Efficiency 80%");
+        for raw in ["%s", "Set by code", "@Set By Code", "Health %.0f/%.0f", "%s Production"] {
+            assert!(text(&ui, raw).is_empty(), "{raw}");
+        }
     }
 }

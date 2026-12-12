@@ -370,8 +370,8 @@ pub(super) struct ThingDef {
     /// object, 0x23 random actor) and class (0x18 +0x1C).
     pub category_index: u32,
     pub runtime_class: u32,
-    /// +0x1AC: how many names its NameList holds (0 none).
-    pub names: u32,
+    /// +0x1AC NameList, keyed by its case-insensitive registry ID.
+    pub name_list: Option<String>,
     /// +0x270 TrailerHitch node_offset.
     pub hitch: [f32; 3],
     /// +0x5B4 CityComponent zone_radius.
@@ -440,6 +440,8 @@ pub(super) struct RmgData {
     pub doodads: BTreeMap<usize, DoodadLists>,
     pub things: Vec<ThingDef>,
     pub thing_by_id: BTreeMap<String, usize>,
+    /// Native NameList order, with localization keys left for the client.
+    pub name_lists: BTreeMap<String, Vec<String>>,
     /// RandomActor ids -> (thing, weight).
     pub random_actors: BTreeMap<String, Vec<(String, f32)>>,
     pub nations: Vec<NationDef>,
@@ -526,9 +528,8 @@ impl RmcDef {
 
 impl RmgData {
     pub(super) fn open_catalog(data_root: &std::path::Path) -> anyhow::Result<ActorCatalog> {
-        let mut files = aa_rules::sources::V14Sources::open(
-            data_root.join("Data.rwd"),
-            data_root.join("reconstruction").join("native-game").join("runtime-expanded-v14"),
+        let mut files = aa_rules::runtime::open(
+            data_root,
             aa_rules::sources::SourceLimits { max_member_bytes: 64 << 20 },
         )
         .map_err(|e| anyhow::anyhow!("opening the original data in {}: {e}", data_root.display()))?;
@@ -547,6 +548,7 @@ impl RmgData {
             doodads: BTreeMap::new(),
             things: Vec::new(),
             thing_by_id: BTreeMap::new(),
+            name_lists: BTreeMap::new(),
             random_actors: BTreeMap::new(),
             nations: Vec::new(),
             settlement_radius: 0.0,
@@ -725,13 +727,19 @@ impl RmgData {
     }
 
     fn load_things(&mut self, catalog: &ActorCatalog) {
-        // The NameLists by IDS (+0x1C how many names).
-        let mut name_lists: BTreeMap<String, u32> = BTreeMap::new();
+        // Keep the original entry (literal or #key). Names are assigned by
+        // index while the world is built, before any client chooses a language.
         for node in catalog.resolved_definitions("NameList").unwrap_or_default() {
             if let Some(TypedValue::String { value, .. }) = node.plain_string_field("IDS").ok().flatten() {
                 let ids = value.trim().to_owned();
-                let names = catalog.native_name_list_with_lookup(&ids, PC, &mut |_| Ok(Some(Vec::new()))).ok().flatten();
-                name_lists.insert(lower(&ids), names.map_or(0, |n| n.names.len() as u32));
+                let names = catalog.native_name_list_with_lookup(&ids, PC, &mut |key| {
+                    let mut text = vec![u16::from(b'#')];
+                    text.extend_from_slice(key);
+                    Ok(Some(text))
+                });
+                if let Ok(Some(list)) = names {
+                    self.name_lists.insert(lower(&ids), list.names);
+                }
             }
         }
         let ids: Vec<String> = catalog.actors.iter().map(|a| a.id.clone()).collect();
@@ -771,9 +779,7 @@ impl RmgData {
                 }
             }
             // +0x1AC, +0x270 (0x4D6F10), +0x5B4 (0x45D6A0).
-            if let Some(list) = st(&node, "name_list_ids") {
-                def.names = name_lists.get(&lower(&list)).copied().unwrap_or(0);
-            }
+            def.name_list = st(&node, "name_list_ids").map(|list| lower(&list));
             if let Some(hitch) = child(&node, "MoverComponent").and_then(|m| child(&m, "TrailerHitch")) {
                 if let Some(aa_rules::native::TypedValue::Point { bits, .. }) = hitch.field("node_offset", PC).ok().flatten() {
                     for (slot, b) in def.hitch.iter_mut().zip(bits.iter()) {

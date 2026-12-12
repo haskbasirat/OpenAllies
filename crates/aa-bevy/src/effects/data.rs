@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 
 const PC: Precision = Precision::Double53;
 /// Bump when the extracted layout changes.
-const CACHE_VERSION: &str = "aa-bevy-fx-14";
+const CACHE_VERSION: &str = "aa-bevy-fx-15";
 
 /// One FX system command (template_fx.tgi `FXC` and its specialisations).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -81,6 +81,9 @@ pub struct WeaponFx {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ActorFx {
     pub weapons: Vec<WeaponFx>,
+    /// BreakableDynamicDoodadComponent actions at impact (trees, walls, hedges).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub break_actions: Vec<Fxc>,
     pub created: Vec<Fxc>,
     pub destroyed: Vec<Fxc>,
     pub selected: Vec<Fxc>,
@@ -475,6 +478,11 @@ fn actor_fx(catalog: &ActorCatalog, id: &str) -> Option<ActorFx> {
     let mut fx = ActorFx::default();
     fx.enter = list(&actor, "WhenEnter");
     fx.leave = list(&actor, "WhenLeave");
+    for component in actor.children("Component").unwrap_or_default() {
+        if text(&component, "type").is_some_and(|kind| kind.eq_ignore_ascii_case("BREAKABLE")) {
+            fx.break_actions.extend(list(&component, "Action"));
+        }
+    }
     for component in ["PerformerComponent", "DefenderComponent"] {
         if let Ok(Some(c)) = actor.child(component) {
             for ability in c.children("Ability").unwrap_or_default() {
@@ -926,7 +934,7 @@ fn cache_path(game_root: &Path) -> PathBuf {
 /// The audio definitions alone, for the menus' sound: the cache of [`load`] when it
 /// fits this data, else the catalog.
 pub fn load_audio(game_root: &Path) -> anyhow::Result<BTreeMap<String, AudioDef>> {
-    let prefix = format!("{CACHE_VERSION}:{}:", aa_rules::sources::BASELINE_LEDGER_SHA256);
+    let prefix = format!("{CACHE_VERSION}:{}:", aa_rules::runtime::cache_tag());
     if let Ok(bytes) = std::fs::read(cache_path(game_root))
         && let Ok(t) = serde_json::from_slice::<FxTables>(&bytes)
         && t.source_key.starts_with(&prefix)
@@ -975,7 +983,7 @@ pub fn load(game_root: &Path, actor_ids: &[String]) -> anyhow::Result<FxTables> 
     let mut ids: Vec<String> = actor_ids.iter().map(|s| s.to_ascii_lowercase()).collect();
     ids.sort();
     ids.dedup();
-    let key = format!("{CACHE_VERSION}:{}:{}", aa_rules::sources::BASELINE_LEDGER_SHA256, ids.len());
+    let key = format!("{CACHE_VERSION}:{}:{}", aa_rules::runtime::cache_tag(), ids.len());
     let path = cache_path(game_root);
     if let Ok(bytes) = std::fs::read(&path)
         && let Ok(t) = serde_json::from_slice::<FxTables>(&bytes)
@@ -1002,6 +1010,30 @@ pub fn load(game_root: &Path, actor_ids: &[String]) -> anyhow::Result<FxTables> 
 #[cfg(test)]
 mod animation_blend_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires the original AA_GAME_ROOT effect and actor definitions"]
+    fn construction_and_breakable_actions_from_installed_data() {
+        let root = std::env::var_os("AA_GAME_ROOT").expect("set AA_GAME_ROOT");
+        let mut sources = aa_play::data::Sources::open(Path::new(&root)).unwrap();
+        let catalog = ActorCatalog::load_v14(&mut sources.files).unwrap();
+        let t = extract(&catalog, &["gbr_bunker".into(), "gbr_depot_ammo".into(), "temperate_trees".into(), "temperate_hedges".into()]);
+        let bunker = &t.actors["gbr_bunker"];
+        assert!(bunker.enter.iter().any(|f| f.state == "construction" && f.ids == "construction_raise_vfx" && f.location == "base"));
+        assert!(bunker.enter.iter().any(|f| f.state == "construction" && f.ids == "bunker_construction" && f.attached && f.location.is_empty()));
+        assert!(bunker.enter.iter().any(|f| f.state == "active_construction" && f.location == "position"));
+        assert!(t.vfx["bunker_construction"].permanent);
+        assert!(bunker.leave.iter().any(|f| f.state == "construction" && f.ids == "bunker_deconstruction"));
+        assert!(bunker.leave.iter().any(|f| f.ids == "bunker_construction_complete" && f.kind == "PLAY_SFX"));
+        let depot = &t.actors["gbr_depot_ammo"].constructed;
+        assert!(depot.iter().any(|f| f.kind == "CREATE_VFX" && f.at == "SELF" && f.location.is_empty() && t.vfx[&f.ids].category == "VFXPROJECTEDTEXTURE"));
+        assert!(depot.iter().any(|f| f.kind == "CREATE_VFX" && !f.location.is_empty() && t.vfx[&f.ids].category == "VFXMODEL"));
+        let tree = &t.actors["temperate_trees"].break_actions;
+        assert!(tree.iter().any(|f| f.kind == "PLAY_SFX" && f.ids == "dynamic_tree_fall"));
+        let hedge = &t.actors["temperate_hedges"].break_actions;
+        assert!(hedge.iter().any(|f| f.kind == "PLAY_SFX" && f.ids == "dynamic_hedge_crush"));
+        assert!(hedge.iter().any(|f| f.kind == "CREATE_VFX" && f.ids == "dynamic_doodad_crush"));
+    }
 
     /// The blend fields as the original data gives them (AA_GAME_ROOT):
     /// template_animation.tgi sets animation_blend on moves and idles and

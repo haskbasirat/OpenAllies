@@ -18,6 +18,9 @@ pub const NIF_TO_RENDER: Mat4 = Mat4::from_cols(
 /// Emission and simulation sub-step (seconds): short emitter windows such as
 /// the 1/30 s spark bursts are never skipped at low frame rates.
 const SUBSTEP: f32 = 1.0 / 60.0;
+/// Keep work bounded even after a long replay catch-up. Beyond one
+/// second, spread the same steps across the full elapsed interval.
+const MAX_STEPS: usize = 60;
 /// Particles alive per emitter when the NIF does not say.
 const DEFAULT_MAX: usize = 48;
 
@@ -41,6 +44,13 @@ impl Rng {
     pub fn sym(&mut self) -> f32 {
         self.next() * 2.0 - 1.0
     }
+
+    /// NiPSysEmitter and NiPSysBoxEmitter use the 15-bit draw at 0x971AED.
+    /// Keep its state local to the effect, separate from the simulation.
+    fn particle_draw(&mut self) -> f32 {
+        self.0 = self.0.wrapping_mul(0x343fd).wrapping_add(0x269ec3);
+        ((self.0 >> 16) & 0x7fff) as f32 * (1.0 / 32767.0)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -60,6 +70,80 @@ struct EmitterState {
     particles: Vec<Particle>,
 }
 
+/// A NiPSysColorModifier on a source-2 material supplies the diffuse RGBA.
+/// Pack and crushed scenery use this path. Their per-particle opacity
+/// replaces the static opacity of the material.
+fn particle_tint(mut tint: Vec4, m: &super::nif::Material, vertex_colours: bool) -> Vec4 {
+    let vertex_alpha = m.vc_ambient_diffuse && vertex_colours;
+    if m.blended && m.blend == 0 && !m.vc_emissive && !vertex_alpha
+        && m.akeys.is_none() && m.alpha > 0.0 && m.alpha < 1.0
+    {
+        tint.w *= m.alpha;
+    }
+    tint
+}
+
+#[test]
+fn dust_material_opacity_preserves_smoke_curves_and_additive_effects() {
+    let mut m: super::nif::Material = serde_json::from_str(r#"{"blended":true,"alpha":0.6}"#).unwrap();
+    let tint = Vec4::new(0.7, 0.8, 0.9, 0.5);
+    let apply = |m: &super::nif::Material| particle_tint(tint, m, true);
+    assert_eq!(apply(&m), Vec4::new(0.7, 0.8, 0.9, 0.3));
+    m.vc_ambient_diffuse = true;
+    assert_eq!(apply(&m), tint);
+    assert_eq!(particle_tint(tint, &m, false).w, 0.3);
+    m.alpha = 0.4;
+    assert_eq!(apply(&m), tint);
+    assert_eq!(particle_tint(tint, &m, false).w, 0.2);
+    m.alpha = 1.0;
+    assert_eq!(apply(&m), tint);
+    m.alpha = 0.0;
+    assert_eq!(apply(&m), tint);
+    m.alpha = 0.3;
+    m.vc_ambient_diffuse = false;
+    m.vc_emissive = true;
+    assert_eq!(apply(&m), tint);
+    m.vc_emissive = false;
+    m.akeys = Some(Default::default());
+    assert_eq!(apply(&m), tint);
+    m.akeys = None;
+    m.blend = 1;
+    assert_eq!(apply(&m), tint);
+}
+
+fn sprite_colour(diffuse: Vec3, emissive: Vec3, self_lit: bool) -> Vec3 {
+    if self_lit && emissive.max_element() > 0.0 {
+        emissive.min(Vec3::ONE)
+    } else {
+        (emissive + diffuse * 0.8).min(Vec3::ONE)
+    }
+}
+
+/// A radial light volume contains two half-quads per crossing sheet.
+/// Store the overlap estimate with its additive blend mode for the shader.
+/// Single decals and particle emitters retain their normal blend modes.
+fn sprite_blend(blend: u8, self_lit: bool, quads: usize) -> u8 {
+    if self_lit && blend == 1 && quads >= 4 && quads.is_multiple_of(2) {
+        2 + (quads / 2).min(253) as u8
+    } else {
+        blend
+    }
+}
+
+#[test]
+fn night_fixture_keeps_distinct_material_intensities() {
+    for lamp in [60., 66., 86., 124.] {
+        let colour = Vec3::splat(lamp / 255.0);
+        assert_eq!(sprite_colour(Vec3::ONE, colour, true), colour);
+    }
+    assert_eq!(sprite_colour(Vec3::ONE, Vec3::ZERO, true), Vec3::splat(0.8));
+    assert_eq!(sprite_colour(Vec3::ONE, Vec3::splat(0.5), false), Vec3::ONE);
+    assert_eq!(sprite_blend(1, true, 8), 6);
+    assert_eq!(sprite_blend(1, true, 1), 1);
+    assert_eq!(sprite_blend(0, true, 8), 0);
+    assert_eq!(sprite_blend(1, false, 8), 1);
+}
+
 pub struct Player {
     fx: &'static NifEffect,
     /// NIF root -> render space (effect placement * axis conversion).
@@ -70,6 +154,8 @@ pub struct Player {
     pub emit_until: f32,
     /// Multiplies every colour (alpha in w).
     pub tint: Vec4,
+    /// Night fixtures supply their own brightness in NiMaterialProperty.
+    pub self_lit: bool,
     world: Vec<Mat4>,
     /// Per node: 1 = needed for emission, 2 = needed for sprites (the
     /// emitter / sprite nodes and their ancestors); others are skipped.
@@ -91,6 +177,7 @@ impl Player {
             age: 0.0,
             emit_until,
             tint: Vec4::ONE,
+            self_lit: false,
             world: vec![Mat4::IDENTITY; fx.nodes.len()],
             needed: needed_nodes(fx),
             visible: vec![true; fx.nodes.len()],
@@ -157,12 +244,27 @@ impl Player {
 
     /// Advance by `dt` seconds. `budget` caps newly emitted particles.
     pub fn update(&mut self, dt: f32, budget: usize) -> usize {
+        self.update_from(dt, budget, self.origin())
+    }
+
+    /// World-space particles stay where they were emitted. When a frame
+    /// contains several substeps, distribute new births along the motion
+    /// of the attachment instead of emitting the whole frame at its end.
+    pub(super) fn update_from(&mut self, dt: f32, budget: usize, from: Vec3) -> usize {
         let mut emitted = 0;
-        let mut left = dt.max(0.0);
-        while left > 1e-6 {
-            let h = left.min(SUBSTEP);
-            emitted += self.step(h, budget.saturating_sub(emitted));
-            left -= h;
+        if dt > 0.0 && dt.is_finite() {
+            let end = self.transform.w_axis;
+            let steps = ((dt / SUBSTEP).ceil() as usize).clamp(1, MAX_STEPS);
+            let h = dt / steps as f32;
+            let moving = steps > 1 && from != end.truncate();
+            for i in 0..steps {
+                if moving {
+                    let at = (i as f32 + 0.5) / steps as f32;
+                    self.transform.w_axis = from.lerp(end.truncate(), at).extend(1.0);
+                }
+                emitted += self.step(h, budget.saturating_sub(emitted));
+            }
+            self.transform.w_axis = end;
         }
         // Sprite nodes only matter while sprites draw.
         if self.age < self.emit_until && !self.fx.sprites.is_empty() {
@@ -211,8 +313,10 @@ impl Player {
         let mut n_drags = 0;
         for d in e.drag.iter().filter(|d| d.active.as_ref().is_none_or(|a| a.visible(t))).take(4) {
             let axis = self.transform.transform_vector3(Vec3::from(d.axis)).normalize_or_zero();
-            let k = -(1.0 - d.pct.clamp(0.0, 0.95)).ln() * 30.0;
-            drags[n_drags] = (axis, 1.0 - (-k * h).exp());
+            // NiPSysDragModifier 0x8E5423: the velocity component on
+            // the drag axis loses pct * elapsed * [0xAC0D3C]. Bound
+            // long replay catch-up steps so the drag cannot reverse it.
+            drags[n_drags] = (axis, (d.pct * h * 30.000029).clamp(0.0, 1.0));
             n_drags += 1;
         }
         let floor = e.collider.as_ref().map(|c| (self.transform.transform_point3(Vec3::new(0.0, 0.0, c.z)).y, c.bounce, c.die));
@@ -263,8 +367,10 @@ impl Player {
         let state = &mut self.emitters[ei];
         state.acc += rate * h;
         let room = max.saturating_sub(state.particles.len());
-        let mut n = state.acc.floor() as usize;
-        state.acc -= n as f32;
+        let births = state.acc.floor() as usize;
+        state.acc -= births as f32;
+        let fraction = state.acc;
+        let mut n = births;
         if n > room {
             n = room;
             state.acc = 0.0;
@@ -284,10 +390,16 @@ impl Player {
         let size = shape.size.unwrap_or([0.0; 3]);
         let radius = e.ctl.radius.as_ref().map_or(shape.radius, |r| r.eval1(t.max(0.0)));
         let base_speed = e.ctl.speed.as_ref().map_or(shape.speed, |r| r.eval1(t.max(0.0)));
-        for _ in 0..n {
+        // The legacy NiParticleSystemController is also represented as
+        // a box, but has no NiPSysData vertex count or volume dimensions.
+        let volume_box = e.max.is_some() && shape.shape == "box";
+        for index in 0..n {
             let rng = &mut self.rng;
-            let decl = shape.decl + shape.decl_var * rng.sym();
-            let planar = shape.planar + shape.planar_var * rng.sym();
+            // 0x8E9A5C..0x8E9B49 draws speed, declination, planar angle
+            // and lifetime before the volume samples even for zero variance.
+            let draws = volume_box.then(|| std::array::from_fn::<_, 4, _>(|_| rng.particle_draw() - 0.5));
+            let decl = shape.decl + shape.decl_var * draws.map_or_else(|| rng.sym(), |d| d[1] * 2.0);
+            let planar = shape.planar + shape.planar_var * draws.map_or_else(|| rng.sym(), |d| d[2] * 2.0);
             let local_dir = Vec3::new(decl.sin() * planar.cos(), decl.sin() * planar.sin(), decl.cos());
             let (pos_root, dir_root) = match shape.shape.as_str() {
                 "mesh" => {
@@ -318,17 +430,32 @@ impl Player {
                     let z = (rng.next() - 0.5) * size[1];
                     (obj.transform_point3(Vec3::new(a.cos() * r, a.sin() * r, z)), obj_rot * local_dir)
                 }
+                _ if volume_box => {
+                    // 0x8E6C77: the first two random coordinates are Y, X.
+                    let y = (rng.particle_draw() - 0.5) * size[1];
+                    let x = (rng.particle_draw() - 0.5) * size[0];
+                    let z = (rng.particle_draw() - 0.5) * size[2];
+                    (obj.transform_point3(Vec3::new(x, y, z)), obj_rot * local_dir)
+                }
                 _ => {
                     let o = Vec3::new((rng.next() - 0.5) * size[0], (rng.next() - 0.5) * size[1], (rng.next() - 0.5) * size[2]);
                     (obj.transform_point3(o), obj_rot * local_dir)
                 }
             };
-            let speed = (base_speed + shape.speed_var * 0.5 * rng.sym()).max(0.0);
-            let life = (shape.life + shape.life_var * 0.5 * rng.sym()).max(shape.life * 0.3).max(0.05);
-            let spin = e.rot_speed.unwrap_or(0.0) * if rng.next() < 0.5 { -1.0 } else { 1.0 } * (0.6 + 0.4 * rng.next());
-            let angle = if e.rot_speed.is_some() { rng.next() * std::f32::consts::TAU } else { 0.0 };
-            // spread spawn times across the sub-step for smooth streams
-            let lag = rng.next() * h;
+            let speed = (base_speed + shape.speed_var * draws.map_or_else(|| rng.sym() * 0.5, |d| d[0])).max(0.0);
+            let life = (shape.life + shape.life_var * draws.map_or_else(|| rng.sym() * 0.5, |d| d[3])).max(shape.life * 0.3).max(0.05);
+            let (lag, spin, angle) = if volume_box {
+                // 0x89CF60 computes age since each emission interval
+                // crossed. The rotation modifier starts at zero (0x8E350D)
+                // and advances by elapsed * initial_speed (0x8E33BC).
+                let lag = (((births - index - 1) as f32 + fraction) / rate).min(h);
+                let spin = e.rot_speed.unwrap_or(0.0);
+                (lag, spin, lag * spin)
+            } else {
+                let spin = e.rot_speed.unwrap_or(0.0) * if rng.next() < 0.5 { -1.0 } else { 1.0 } * (0.6 + 0.4 * rng.next());
+                let angle = if e.rot_speed.is_some() { rng.next() * std::f32::consts::TAU } else { 0.0 };
+                (rng.next() * h, spin, angle)
+            };
             let vel = self.transform.transform_vector3(dir_root.normalize_or_zero() * speed);
             let pos = self.transform.transform_point3(pos_root) + vel * lag;
             self.emitters[ei].particles.push(Particle { pos, vel, age: lag, life, radius: radius.max(0.005) * self.scale, angle, spin });
@@ -348,8 +475,15 @@ impl Player {
         }
         for (ei, e) in self.fx.emitters.iter().enumerate() {
             let m = &e.material;
+            let colours = e.colors.as_ref().filter(|keys| !keys.is_empty());
+            let tint = particle_tint(self.tint, m, colours.is_some());
             let layer = if m.tex >= 0 { m.tex as u16 } else { self.white };
             let blend = if m.blended { m.blend } else { 0 };
+            // Pack and smoke use vertex RGBA as both ambient and diffuse.
+            // Other blend modes, emissive colours and controllers stay on
+            // their existing material paths.
+            let vertex_lit = m.vc_ambient_diffuse && colours.is_some() && m.blended
+                && blend == 0 && m.emissive == [0.0; 3] && m.ckeys.is_none();
             let grow = e.grow.unwrap_or(0.0);
             let fade = e.fade.unwrap_or(0.0);
             for p in &self.emitters[ei].particles {
@@ -366,14 +500,16 @@ impl Player {
                 if s <= 0.0 {
                     continue;
                 }
-                let color = match &e.colors {
-                    Some(keys) if !keys.is_empty() => color_at(keys, (p.age / p.life).clamp(0.0, 1.0)),
+                let color = match colours {
+                    Some(keys) => color_at(keys, (p.age / p.life).clamp(0.0, 1.0)),
                     _ => Vec4::from(e.emitter.color),
-                } * self.tint;
+                } * tint;
                 if color.w <= 0.002 && blend < 2 {
                     continue;
                 }
-                out.push(Quad::billboard(view, p.pos, p.radius * s, p.angle, color, layer, blend));
+                let mut quad = Quad::billboard(view, p.pos, p.radius * s, p.angle, color, layer, blend);
+                quad.vertex_lit = vertex_lit;
+                out.push(quad);
             }
         }
     }
@@ -397,15 +533,17 @@ impl Player {
                 _ => {}
             }
         }
-        // Lit approximation: emissive + diffuse under the default sun/ambient.
-        let mut rgb = (emissive + diffuse * 0.8).min(Vec3::ONE);
+        // White diffuse is the texture's modulator for a self-lit lamp.
+        // Adding a daylight term saturates the beam, bloom and window layers
+        // before the renderer combines them.
+        let mut rgb = sprite_colour(diffuse, emissive, self.self_lit);
         if let Some(vc) = sprite.vcolor {
             rgb *= Vec3::new(vc[0], vc[1], vc[2]);
             alpha *= vc[3];
         }
         let color = Vec4::new(rgb.x, rgb.y, rgb.z, alpha.clamp(0.0, 1.0)) * self.tint;
-        let blend = if m.blended { m.blend } else { 0 };
-        if color.w <= 0.003 && blend < 2 {
+        let blend = if m.blended { sprite_blend(m.blend, self.self_lit, sprite.quads.len()) } else { 0 };
+        if color.w <= 0.003 && blend != 2 {
             return;
         }
         let mut tex = m.tex;
@@ -467,7 +605,7 @@ impl Player {
                         corners[c] = anchor + right * x + up * y + back * p.z;
                         uv[c] = [q[c * 5 + 3], q[c * 5 + 4]];
                     }
-                    out.push(Quad { corners, uv, color: color.to_array(), layer, blend });
+                    out.push(Quad { corners, uv, color: color.to_array(), layer, blend, vertex_lit: false });
                 }
             }
             None => {
@@ -486,7 +624,7 @@ impl Player {
                         corners[c] = full.transform_point3(Vec3::new(q[c * 5], q[c * 5 + 1], q[c * 5 + 2]));
                         uv[c] = [q[c * 5 + 3], q[c * 5 + 4]];
                     }
-                    out.push(Quad { corners, uv, color: color.to_array(), layer, blend });
+                    out.push(Quad { corners, uv, color: color.to_array(), layer, blend, vertex_lit: false });
                 }
             }
         }
@@ -514,4 +652,104 @@ fn needed_nodes(fx: &NifEffect) -> Vec<u8> {
         mark(s.node as i32, 2, &mut needed);
     }
     needed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dust() -> Player {
+        let fx: NifEffect = serde_json::from_str(r#"{
+            "duration": 1, "nodes": [], "sprites": [],
+            "emitters": [{
+                "world": true, "node": 0, "max": 120, "blended": true,
+                "ctl": {"emit":{"start":0,"stop":1,"rate":{"k":[[0,60]]}}},
+                "emitter": {
+                    "shape":"box", "speed":0, "speed_var":0, "decl":0, "decl_var":0,
+                    "planar":0, "planar_var":0, "life":1, "life_var":0,
+                    "color":[1,1,1,1], "radius":1
+                }
+            }]
+        }"#).unwrap();
+        Player::new(Box::leak(Box::new(fx)), Mat4::IDENTITY, 1.0, f32::INFINITY, 19, 0)
+    }
+
+    #[test]
+    fn box_births_have_the_age_of_their_rate_crossing() {
+        let mut player = dust();
+        player.step(2.5 / 60.0, 8);
+        let p = &player.emitters[0].particles;
+        assert_eq!(p.len(), 2);
+        assert!((p[0].age - 1.5 / 60.0).abs() < 1e-6);
+        assert!((p[1].age - 0.5 / 60.0).abs() < 1e-6);
+    }
+
+    #[test]
+    #[ignore = "requires the supplied unpacking effect NIF"]
+    fn unpacking_dust_keeps_its_authored_spin_and_fade_across_frame_rates() {
+        use crate::effects::extract;
+        let path = "Effects/Construction/Pack.nif";
+        let bytes = aa_ui::fs::DataRoot::workspace_default().read(path).unwrap();
+        let file = aa_formats::nif::load(&bytes).unwrap();
+        let fx: &'static NifEffect = Box::leak(Box::new(extract::extract(&file, path, &mut extract::Textures::default()).unwrap()));
+        let at_one_second = |fps: usize| {
+            let mut p = Player::new(fx, Mat4::IDENTITY, 1.0, f32::INFINITY, 19, 0);
+            for _ in 0..fps {
+                p.update(1.0 / fps as f32, 90);
+            }
+            p
+        };
+        let (normal, fast) = (at_one_second(60), at_one_second(240));
+        let particles = &normal.emitters[0].particles;
+        assert_eq!(particles.len(), 22);
+        assert_eq!(particles.len(), fast.emitters[0].particles.len());
+        for (i, (a, b)) in particles.iter().zip(&fast.emitters[0].particles).enumerate() {
+            let age = 1.0 - (i + 1) as f32 / 22.31405;
+            assert!((a.age - age).abs() < 1e-5 && (b.age - age).abs() < 1e-5);
+            assert!((a.angle - age * 0.018849555).abs() < 1e-5);
+            assert!((a.angle - b.angle).abs() < 1e-5);
+            assert!((a.pos.x - b.pos.x).abs() < 1e-4 && (a.pos.z - b.pos.z).abs() < 1e-4);
+        }
+        let mut quads = Vec::new();
+        normal.render(&View::default(), &mut quads, 90);
+        assert_eq!(quads.len(), particles.len());
+        assert!(quads.iter().all(|q| q.vertex_lit));
+        let expected = color_at(fx.emitters[0].colors.as_ref().unwrap(), particles[0].age / particles[0].life);
+        assert_eq!(quads[0].color, expected.to_array());
+        assert!(quads[0].color[3] > 0.6);
+        let diameter = quads[0].corners[0].distance(quads[0].corners[1]);
+        assert!((diameter - 8.0 * particles[0].age / 2.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn first_frame_is_drawable_and_moving_dust_stays_in_world_space() {
+        let mut player = dust();
+        assert_eq!(player.update(SUBSTEP, 10), 1);
+        let mut quads = Vec::new();
+        player.render(&View::default(), &mut quads, 10);
+        assert_eq!(quads.len(), 1);
+        let end = Vec3::X * 4.0;
+        player.set_placement(Mat4::from_translation(end));
+        assert_eq!(player.update_from(4.0 * SUBSTEP, 10, Vec3::ZERO), 4);
+        assert_eq!(player.origin(), end);
+        let particles = &player.emitters[0].particles;
+        assert_eq!(particles[0].pos, Vec3::ZERO);
+        for (i, p) in particles[1..].iter().enumerate() {
+            assert!((p.pos.x - (i as f32 + 0.5)).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn stopped_smoke_ages_once_over_catch_up_and_respects_birth_budget() {
+        let mut player = dust();
+        assert_eq!(player.update(0.25, 3), 3);
+        player.stop();
+        let age = player.age;
+        assert_eq!(player.update(0.0, 10), 0);
+        assert_eq!(age, player.age);
+        assert!(!player.finished());
+        assert_eq!(player.update(4.0, 10), 0);
+        assert!(player.finished());
+        assert!((player.age - age - 4.0).abs() < 1e-5);
+    }
 }

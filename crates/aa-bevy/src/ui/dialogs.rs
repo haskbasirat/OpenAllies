@@ -869,6 +869,12 @@ impl RandomDialog {
     /// 0x688020: map sizes 0x683E00, then 0x686B10 (sliders, rules) and
     /// the description 0x683920.
     fn select(&mut self, ui: &mut Ui, data: &GameData, ids: &str) {
+        // The list sends Select before SelectFromDouble. Selecting the
+        // active type again should commit the controls the player just
+        // edited, without resetting the size and sliders to preferences.
+        if self.rmc().is_some_and(|r| r.ids.eq_ignore_ascii_case(ids)) {
+            return;
+        }
         self.selected = self.rmcs.iter().position(|r| r.ids.eq_ignore_ascii_case(ids));
         let Some(rmc) = self.rmc().cloned() else { return };
         // the profile's preferences for this RMC, else the first size and

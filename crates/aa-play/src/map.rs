@@ -104,6 +104,9 @@ pub struct PlacedThing {
 /// What 57D130 saves of a placed organization, as far as a world needs it.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PlacedOrganization {
+    /// Saved Actor +0x170. Zero asks the kingdom to assign a number.
+    #[serde(default)]
+    pub name_number: u32,
     /// (saved layout slot, `GameMap::placed` index of the member's record).
     pub members: Vec<(i32, usize)>,
     /// The leader's slot; negative for none.
@@ -122,6 +125,9 @@ pub struct PlacedOrganization {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MapSlot {
+    /// Saved Kingdom +0x35C, indexed by the bound definition.
+    #[serde(default)]
+    pub name_counts: std::collections::BTreeMap<crate::DefId, u32>,
     pub nation: Option<String>,
     pub team: u32,
     pub color: Option<u32>,
@@ -415,6 +421,18 @@ pub struct GeneratedWorld {
     /// `placed` indices (truck, trailer): the trailer the truck's InitCreate made
     /// (0x4D70F2), a GActor of its own natively and `Thing::Trailer` in aa-play.
     pub trailers: Vec<(usize, usize)>,
+    /// Actor names by final `placed` index. Older saves dropped these draws.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub names: std::collections::BTreeMap<usize, GeneratedName>,
+}
+
+/// AssignName (0x4F4A20) tracks the entry by NameList and index. Preserve
+/// the original text or #key so the HUD can localize it even after loading.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeneratedName {
+    pub list_id: String,
+    pub index: usize,
+    pub text: String,
 }
 
 /// One such draw: the stream state before it and what it did.
@@ -722,6 +740,7 @@ fn assemble(map_id: &str, bytes: Vec<u8>, data: &crate::data::GameData, drawn: O
         let nation = utf16(&k.nation);
         let faction = utf16(&k.faction);
         slots.push(MapSlot {
+            name_counts: Default::default(),
             nation: (!nation.is_empty()).then(|| nation.trim_start_matches("nation_").to_ascii_lowercase()),
             team: teams.iter().position(|t| t.eq_ignore_ascii_case(&team_id)).map_or(u32::MAX, |i| i as u32),
             color: data.kingdom_colors.iter().position(|(c, _)| c.eq_ignore_ascii_case(&color_id)).map(|i| i as u32),
@@ -753,6 +772,13 @@ fn assemble(map_id: &str, bytes: Vec<u8>, data: &crate::data::GameData, drawn: O
                 }
             }
             if let Some(slot) = slots.iter_mut().find(|s| s.id.eq_ignore_ascii_case(&name)) {
+                if let Some(counts) = &r.payload.references_35c {
+                    for entry in &counts.values {
+                        if let Some(def) = data.find(&utf16(&entry.reference_utf16)) {
+                            slot.name_counts.insert(def, entry.word);
+                        }
+                    }
+                }
                 slot.serialized_id = Some(r.serialized_id);
                 slot.kingdom_index = Some(r.payload.word_188);
                 slot.relations_to_kingdoms = r.payload.words_1d0.values.clone();
@@ -918,6 +944,7 @@ fn assemble(map_id: &str, bytes: Vec<u8>, data: &crate::data::GameData, drawn: O
             members.push((slot, member_index));
         }
         placed[index].organization = Some(PlacedOrganization {
+            name_number: crate::saved_world::name_number(&thing),
             members,
             leader: organization.leader,
             morale_bits: organization.morale_bits,

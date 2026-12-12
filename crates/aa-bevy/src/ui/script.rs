@@ -29,7 +29,9 @@
 //! same for a single actor, a truck); `{"tint_actions": [r, g,
 //! b]}` (or null) draws every action button tinted, a verification aid for
 //! texture effect modes 2 and 3; `{"stats": "label"}` logs each kingdom's
-//! counts and the selection's orders. For following a mission's script (`"limit"`
+//! counts and the selection's orders. Add `"scene": true` for camera and actor
+//! positions and `"scenery": true` for the on-screen scenery in that scene.
+//! For following a mission's script (`"limit"`
 //! seconds at most, 300 by default): `{"until_listen": "<UI command>"}` waits until
 //! the script listens to that command, `{"until_trigger": "<name prefix>", "on": false}`
 //! until that trigger is on or off (off by default); the actor kind `slot:<GTID slot>`
@@ -282,6 +284,13 @@ fn log_play(s: &mut Script, b: &crate::session::Battle) {
             aa_play::Event::OrgDestroyed { org: o } => info!("play {time:.1} destroyed {} of {}", org(*o), w.orgs.get(*o as usize).map_or("?", |g| name(g.kingdom))),
             aa_play::Event::KingdomDefeated { kingdom } => info!("play {time:.1} defeated {}", name(*kingdom)),
             aa_play::Event::Victory { team } => info!("play {time:.1} victory team {team}"),
+            aa_play::Event::BombardTargetLost { kingdom, unit, at } => {
+                let source = match *unit {
+                    aa_play::Unit::Actor(id) => def(id),
+                    aa_play::Unit::Org(id) => org(id),
+                };
+                info!("play {time:.1} bombard_target_lost_in_fog {} {source} at {at:?}", name(*kingdom));
+            }
             aa_play::Event::Refused { kingdom, reason } => info!("play {time:.1} refused {}: {reason}", name(*kingdom)),
             aa_play::Event::ConstructionStarted { actor, kingdom } => info!("play {time:.1} construction {} by {}", def(*actor), name(*kingdom)),
             aa_play::Event::Fired { shooter, .. } => {
@@ -300,13 +309,16 @@ pub fn run(
     mut commands: Commands,
     script: Option<ResMut<Script>>,
     time: Res<Time>,
+    real: Res<Time<Real>>,
+    mut replay_clock: ResMut<Time<Virtual>>,
     state: Res<State<AppState>>,
     windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
     draw: Option<Res<super::render::UiDraw>>,
     mut quit: ResMut<super::Quit>,
     mut battle: Option<ResMut<crate::session::Battle>>,
-    cameras: Query<(&Camera, &GlobalTransform), With<crate::camera::NativeCamera>>,
+    cameras: Query<(&Camera, &GlobalTransform, &crate::camera::NativeCamera)>,
     views: Query<(&crate::battle_view::ActorView, &GlobalTransform)>,
+    loaded: Option<Res<crate::scene::Loaded>>,
     mut requests: ResMut<crate::camera::CameraRequests>,
     banners: Option<Res<super::banners::BannerArt>>,
     mut front: Option<ResMut<super::front::Front>>,
@@ -316,9 +328,21 @@ pub fn run(
     if let Some(b) = battle.as_ref() {
         log_play(&mut s, b);
     }
+    // Advance test time between captures. Leave the in-game speed setting
+    // untouched so the UI and animation clocks run at the player's rate.
+    if let Some(exponent) = s.step().and_then(|v| v.get("film_speed_exponent")).and_then(Value::as_f64) {
+        if let Some(b) = battle.as_ref().filter(|b| b.in_film() && b.lan.is_none()) {
+            let (lo, hi) = b.speed_limits();
+            replay_clock.set_relative_speed(2f32.powf((exponent as f32).clamp(lo, hi)));
+        } else {
+            warn!("script: film clock requested outside a replay");
+        }
+        s.next();
+        return;
+    }
     s.since_stats.0 += 1;
-    s.since_stats.1 += time.delta_secs();
-    s.since_stats.2 = s.since_stats.2.max(time.delta_secs());
+    s.since_stats.1 += real.delta_secs();
+    s.since_stats.2 = s.since_stats.2.max(real.delta_secs());
     // {"tint_actions": [r, g, b]} / {"tint_actions": null}: a verification
     // aid that draws every action button tinted (texture effect mode 2, 3
     // when disabled), for the renderer's tint stages
@@ -420,6 +444,52 @@ pub fn run(
         if let Some(b) = battle.as_ref() {
             let w = &b.world;
             info!("stats {label}: tick {} winner {:?} fps {:.1} longest frame {:.0} ms actors {}", w.tick, w.winner, s.since_stats.0 as f32 / s.since_stats.1.max(0.001), s.since_stats.2 * 1000.0, w.actors.iter().filter(|a| a.alive).count());
+            // Match the recorded view in world coordinates. Diagnostics are
+            // opt-in and never feed state or commands back into the film.
+            if s.step().and_then(|v| v.get("scene")).and_then(Value::as_bool) == Some(true)
+                && let Ok((cam, tf, lens)) = cameras.single()
+            {
+                let project = |p| cam.world_to_viewport(tf, p).ok().map(|v| v.to_array());
+                let visible = views.iter().filter_map(|(view, pose)| {
+                    let a = w.actor(view.id).filter(|a| a.alive && !a.removed)?;
+                    let rendered = pose.translation();
+                    let pixel = project(rendered)?;
+                    if pixel[0] < -300. || pixel[1] < -300. || pixel[0] > s.size.x + 300. || pixel[1] > s.size.y + 300. {
+                        return None;
+                    }
+                    Some(serde_json::json!({
+                        "id": view.id, "def": w.data.def(a.def).id, "kingdom": a.kingdom, "org": a.org,
+                        "position": a.pos.to_array(), "facing": a.facing, "health": a.health,
+                        "activity": format!("{:?}", a.activity), "screen": pixel,
+                    }))
+                }).collect::<Vec<_>>();
+                let mut report = serde_json::json!({
+                    "tick": w.tick, "time": w.time, "map": w.map.id, "extent": lens.map.to_array(),
+                    "view": b.view_kingdom(), "observer": b.observer, "viewport": s.size.to_array(),
+                    "target": lens.target.to_array(), "zoom": lens.zoom, "pitch": lens.pitch, "yaw": lens.yaw,
+                    "actors": visible,
+                });
+                if s.step().and_then(|v| v.get("scenery")).and_then(Value::as_bool) == Some(true)
+                    && let Some(scene) = loaded.as_ref()
+                {
+                    let cleared: std::collections::HashSet<_> = w.books.cleared_doodads.iter().copied().collect();
+                    let scenery = scene.scenery().filter_map(|(index, p)| {
+                        let pixel = project(Vec3::from_array(p.position))?;
+                        if cleared.contains(&index) || pixel[0] < 0. || pixel[1] < 0. || pixel[0] >= s.size.x || pixel[1] >= s.size.y {
+                            return None;
+                        }
+                        let [x, z, neg_y] = p.position;
+                        Some(serde_json::json!({
+                            "index": index, "def": p.thing_id, "model": p.model_key,
+                            "position": [x, -neg_y, z], "ground": w.map.height_at(Vec2::new(x, -neg_y)),
+                            "yaw": p.yaw_radians, "scale": p.scale, "screen": pixel,
+                            "shadow": scene.scenery_shadow(&p.thing_id).map(|kind| format!("{kind:?}")),
+                        }))
+                    }).collect::<Vec<_>>();
+                    report["scenery"] = Value::Array(scenery);
+                }
+                info!("scene {label}: {report}");
+            }
             s.since_stats = (0, 0.0, 0.0);
             for k in w.kingdoms.iter().filter(|k| !k.independent) {
                 let alive = |a: &&aa_play::Actor| a.alive && a.kingdom == Some(k.id);
@@ -445,13 +515,21 @@ pub fn run(
                 let hqs = w.actors.iter().filter(alive).filter(|a| !w.data.def(a.def).recruits.is_empty()).count();
                 info!("stats {label}: {} men at {mean:.0} spread {spread:.0}, orders idle {idle} move {moving} attack {attacking} deploy {deploying}, cities {cities} recruiters {hqs}", k.name);
             }
+            for (&index, state) in &w.books.doodad_breakable {
+                if let Some(p) = w.map.placed.get(index as usize)
+                    && let Some(v) = aa_play::doodad::visual(w, index)
+                {
+                    info!("stats {label}: scenery {} {} at [{:.3}, {:.3}] state {} angle {:.3} sink {:.3} scale {:.3}",
+                        p.serialized_id, p.thing_id, p.position[0], p.position[1], state.state, v.angle, v.sink, v.scale);
+                }
+            }
             for u in &b.selection {
                 info!("stats {label}: command mask {:#x} guess at a point {:?}", aa_play::orders::guess::action_bits(w, *u), aa_play::orders::guess::guess(w, *u, aa_play::orders::guess::Fields { flags: 0x14, target: 0 }, b.selection.len() > 1));
                 match u {
                     aa_play::Unit::Org(o) => {
                         if let Some(g) = w.orgs.get(*o as usize) {
                             let pos = g.members.iter().filter_map(|m| w.actor(*m)).find(|a| a.alive).map(|a| a.pos.truncate());
-                            info!("stats {label}: selected org {o} {} {:?} at {pos:?} members {}", w.data.def(g.def).id, g.order, g.members.len());
+                            info!("stats {label}: selected org {o} {} {:?} at {pos:?} members {} anchor {:?}", w.data.def(g.def).id, g.order, g.members.len(), g.anchor);
                         }
                     }
                     aa_play::Unit::Actor(a) => {
@@ -493,6 +571,17 @@ pub fn run(
                     _ => false,
                 };
             }
+            // A different unit can reuse the recorded slot after a replay
+            // diverges. Paired captures require the original organization,
+            // its generation, its definition and the viewing player.
+            if let Some(spec) = what.strip_prefix("own_org:") {
+                let Some((raw, wanted)) = spec.split_once(':') else { return false };
+                let Ok(gtid) = u32::from_str_radix(raw, 16) else { return false };
+                let Some(aa_play::ids::Thing::Org(o)) = w.ids.thing(gtid) else { return false };
+                return a.org == Some(o) && a.kingdom == Some(b.local) && w.orgs.get(o as usize).is_some_and(|org| {
+                    org.alive && org.kingdom == b.local && w.data.def(org.def).id.eq_ignore_ascii_case(wanted)
+                });
+            }
             if let Some(slot) = what.strip_prefix("slot:") {
                 let slot = u16::from_str_radix(slot.trim_start_matches("0x"), 16).unwrap_or(0);
                 return match w.ids.thing_at_slot(slot) {
@@ -528,7 +617,7 @@ pub fn run(
         }
         // a click that follows its actor
         if let (Some(what), Some(_)) = (kind("track"), step.get("click_at"))
-            && let Ok((cam, cam_tf)) = cameras.single()
+            && let Ok((cam, cam_tf, _)) = cameras.single()
             && let Some(p) = views.iter().filter(|(v, _)| matches(v.id, &what)).find_map(|(_, tf)| cam.world_to_viewport(cam_tf, tf.translation() + Vec3::Y * 0.3).ok())
         {
             let f = p / logical;
@@ -544,7 +633,7 @@ pub fn run(
         }
         for (key, out) in [("rclick_world", "rclick_at"), ("click_world", "click_at"), ("move_world", "move_at")] {
             let Some(p) = point(key) else { continue };
-            let Ok((cam, cam_tf)) = cameras.single() else { return };
+            let Ok((cam, cam_tf, _)) = cameras.single() else { return };
             let at = crate::battle_view::to_render(p.extend(w.map.height_at(p)));
             match cam.world_to_viewport(cam_tf, at) {
                 Ok(v) => {
@@ -598,7 +687,7 @@ pub fn run(
         }
         for (key, out) in [("click_actor", "click_at"), ("rclick_actor", "rclick_at"), ("dclick_actor", "dclick_at"), ("move_actor", "move_at")] {
             let Some(what) = kind(key) else { continue };
-            let Ok((cam, cam_tf)) = cameras.single() else { return };
+            let Ok((cam, cam_tf, _)) = cameras.single() else { return };
             let centre = logical * 0.5;
             // "own_banner" / "enemy_banner": an organization's banner
             if let Some(side) = what.strip_suffix("_banner") {

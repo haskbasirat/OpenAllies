@@ -205,7 +205,7 @@ fn load_table(ids: Vec<String>, folder: Option<PathBuf>) -> anyhow::Result<Track
             cache = cache.join("folders").join(&f.key()[..16]);
             format!("{CACHE_VERSION}:{}:{}", f.key(), ids.len())
         }
-        None => format!("{CACHE_VERSION}:{}:{}", aa_rules::sources::BASELINE_LEDGER_SHA256, ids.len()),
+        None => format!("{CACHE_VERSION}:{}:{}", aa_rules::runtime::cache_tag(), ids.len()),
     };
     let path = cache.join("tracks.json");
     if let Ok(bytes) = std::fs::read(&path)
@@ -251,7 +251,7 @@ struct Track {
     half: Vec2,
     /// +38: the footprint cycle counter (-1: not walking).
     cycle: f32,
-    /// +3C: the point the last segment was laid from.
+    /// +3C: the point to start the next segment from.
     from: Vec3,
     /// +48: the centre of the last edge.
     center: Vec3,
@@ -299,7 +299,7 @@ impl Track {
     /// 0x42D9B0: the edge at `p` (facing away from `prev`) and, unless
     /// `skip`, the quad from the last edge to it.
     fn segment(&mut self, p: Vec3, prev: Vec3, time: f32, skip: bool, out: &mut Vec<Quad>) {
-        self.from = prev;
+        self.from = p;
         let (side, center, _) = self.frame(p, prev, true);
         let s = side * self.half.x;
         if self.v == -1.0 {
@@ -320,7 +320,12 @@ impl Track {
 
     /// 0x42E030, CONTINUOUS.
     fn continuous(&mut self, cur: Vec3, prev: Vec3, now: f32, history: Option<&History>, ground: &dyn Fn(Vec2) -> f32, out: &mut Vec<Quad>) {
+        let moved = |a: Vec3, b: Vec3| a.truncate().distance_squared(b.truncate()) > 1e-12;
         if self.fresh {
+            // Wait for a travel direction before placing both wheel edges.
+            if !moved(cur, prev) {
+                return;
+            }
             self.start(cur, prev);
         }
         let mut from = self.from;
@@ -340,11 +345,14 @@ impl Track {
                     break;
                 }
                 let p = Vec3::new(xy.x, xy.y, ground(xy));
+                if !moved(p, from) {
+                    continue;
+                }
                 self.segment(p, from, t, now - t >= self.def.fade_sec, out);
                 from = p;
             }
         }
-        if cur != prev {
+        if moved(cur, from) {
             self.segment(cur, from, now, false, out);
         }
     }
@@ -473,6 +481,14 @@ impl History {
     }
 }
 
+/// Truck and trailer share visibility and lifetime, but use separate
+/// TrackInfo records, edge histories and texture distances.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum TrackPart {
+    Body,
+    Trailer,
+}
+
 /// One view actor's tracks and the position of the previous call (+0xD4).
 struct ActorTracks {
     tracks: Vec<Track>,
@@ -489,7 +505,7 @@ struct Batch {
 struct Tracks {
     table: Option<Arc<TrackTable>>,
     loading: Option<Arc<Mutex<Option<anyhow::Result<TrackTable>>>>>,
-    actors: HashMap<ActorId, ActorTracks>,
+    actors: HashMap<(ActorId, TrackPart), ActorTracks>,
     quads: Vec<Quad>,
     batches: HashMap<String, Batch>,
     missing: Vec<String>,
@@ -645,30 +661,34 @@ fn update(
     let draw = front.as_ref().is_none_or(|f| f.ui.uvars.get_bool("RenderDrawFootsteps"));
     let mut made = Vec::new();
     for (view, transform) in &views {
-        if !crate::ui::fog::sees(&battle, view.id) {
+        if !draw || !crate::ui::fog::sees(&battle, view.id) {
             // Start a fresh strip when this unit becomes visible again.
-            tracks.actors.remove(&view.id);
+            tracks.actors.remove(&(view.id, TrackPart::Body));
+            tracks.actors.remove(&(view.id, TrackPart::Trailer));
             continue;
         }
         let Some(actor) = world.actor(view.id) else { continue };
         let def = world.data.def(actor.def);
-        let key = def.id.to_ascii_lowercase();
-        let Some(list) = table.actors.get(&key) else { continue };
-        let state = tracks.actors.entry(view.id).or_insert_with(|| {
-            let max_fade = list.iter().filter(|t| t.continuous).map(|t| t.fade_sec).fold(None, |m: Option<f32>, f| Some(m.map_or(f, |m| m.max(f))));
-            ActorTracks { tracks: list.iter().cloned().map(|d| Track::new(Arc::new(d))).collect(), prev: None, history: max_fade.map(History::new) }
-        });
-        if new_tick && let Some(h) = state.history.as_mut() {
-            let xy = actor.pos.truncate();
-            if h.last_xy.is_some_and(|l| l != xy) {
-                h.moved(world.tick as i32, world.time, xy);
+        let body = (TrackPart::Body, def, native(transform.translation), actor.pos.truncate());
+        let trailer = def.trailer
+            .filter(|_| !matches!(actor.activity, Activity::Dying | Activity::Dead))
+            .zip(view.trailer_track_positions())
+            .map(|(id, (cur, xy))| (TrackPart::Trailer, world.data.def(id), cur, xy));
+        for (part, def, cur, xy) in std::iter::once(body).chain(trailer) {
+            let key = def.id.to_ascii_lowercase();
+            let Some(list) = table.actors.get(&key) else { continue };
+            let state = tracks.actors.entry((view.id, part)).or_insert_with(|| {
+                let max_fade = list.iter().filter(|t| t.continuous).map(|t| t.fade_sec).fold(None, |m: Option<f32>, f| Some(m.map_or(f, |m| m.max(f))));
+                ActorTracks { tracks: list.iter().cloned().map(|d| Track::new(Arc::new(d))).collect(), prev: None, history: max_fade.map(History::new) }
+            });
+            if new_tick && let Some(h) = state.history.as_mut() {
+                if h.last_xy.is_some_and(|l| l != xy) {
+                    h.moved(world.tick as i32, world.time, xy);
+                }
+                h.last_xy = Some(xy);
             }
-            h.last_xy = Some(xy);
-        }
-        let cur = native(transform.translation);
-        // The first call has no earlier position: it starts the strip here.
-        let prev = state.prev.unwrap_or(cur);
-        if draw {
+            // The first call has no earlier position: it starts the strip here.
+            let prev = state.prev.unwrap_or(cur);
             let walking = actor.activity == Activity::Moving;
             let speed = actor.motion.speed;
             let stride = stride_for(fx.as_ref().and_then(|f| f.0.actors.get(&key)), speed);
@@ -683,8 +703,8 @@ fn update(
             if let Some(h) = state.history.as_mut() {
                 h.reset = false;
             }
+            state.prev = Some(cur);
         }
-        state.prev = Some(cur);
     }
     // Conforming each quad corner to terrain height & smooth terrain normal so tracks
     // match terrain slope lighting instead of glowing brightly on shadowed hillsides.
@@ -703,7 +723,7 @@ fn update(
     let removed_any = tracks.quads.len() < prev_quad_count;
     // Actors gone from the world lose their tracks (their quads stay).
     if new_tick {
-        tracks.actors.retain(|id, _| world.actor(*id).is_some());
+        tracks.actors.retain(|(id, _), _| world.actor(*id).is_some());
     }
 
     // Skip rebuilding meshes when there are no quads and batches are already empty,
@@ -809,6 +829,25 @@ mod tests {
         // Not moving: no quad.
         t.continuous(Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), 1.1, None, &ground, &mut out);
         assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn wheel_strip_starts_from_rest_and_turns_between_history_samples() {
+        let mut t = Track::new(def(true));
+        let mut out = Vec::new();
+        let ground = |_: Vec2| 0.0;
+        t.continuous(Vec3::ZERO, Vec3::ZERO, 1.0, None, &ground, &mut out);
+        t.continuous(Vec3::Z, Vec3::ZERO, 1.05, None, &ground, &mut out);
+        t.continuous(Vec3::X, Vec3::ZERO, 1.1, None, &ground, &mut out);
+        t.continuous(Vec3::X + Vec3::Y, Vec3::X, 1.2, None, &ground, &mut out);
+        assert_eq!(out.len(), 2);
+        let [left, end, end_right, right] = out[0].corners;
+        assert!((left.distance(right) - 0.25).abs() < 1e-6);
+        assert!(((left + right) * 0.5).distance(Vec3::new(1.0, -0.4, 0.0)) < 1e-6);
+        assert_eq!(out[1].corners[0], end);
+        assert_eq!(out[1].corners[3], end_right);
+        // The second leg runs along +Y, one metre forward and 0.4 right.
+        assert!(t.center.distance(Vec3::new(1.4, 2.0, 0.0)) < 1e-6);
     }
 
     #[test]

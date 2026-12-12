@@ -267,7 +267,16 @@ impl Registries {
     /// shipped QA films were recorded with: their AA.exe is the v14 build).
     /// `computed` false keeps only the ThingData and ActorCommand counts.
     pub fn load_v14(game_root: &Path, computed: bool) -> anyhow::Result<Self> {
-        let mut sources = open_v14(game_root)?;
+        Self::from_sources(open_v14(game_root)?, computed)
+    }
+
+    /// Registry slots used by the running game, its recorder and playback.
+    /// The separate v14 entry point above pins historical census work.
+    pub fn load_runtime(game_root: &Path, computed: bool) -> anyhow::Result<Self> {
+        Self::from_sources(open_runtime(game_root)?, computed)
+    }
+
+    fn from_sources(mut sources: V14Sources, computed: bool) -> anyhow::Result<Self> {
         let (catalog, report) = native_load::load(&mut sources)
             .map_err(|e| anyhow::anyhow!("native-order catalog load: {e}"))?;
         Ok(if computed {
@@ -278,8 +287,17 @@ impl Registries {
     }
     /// The registries of a data set the way an install resolves it: the loose
     /// files of `overlay` (when given) over the stock archive `Data.rwd` of
-    /// `game_root`. The v14 overlay is not part of it.
+    /// `game_root`. A mod replaces the installed game's loose definitions.
     pub fn load_overlay(game_root: &Path, overlay: Option<&Path>) -> anyhow::Result<Self> {
+        if let Some(folder) = overlay {
+            let sources = V14Sources::open_over_folder(
+                aa_rules::runtime::archive(game_root),
+                folder,
+                SourceLimits { max_member_bytes: 64 << 20 },
+            )?;
+            return Self::from_sources(sources, true);
+        }
+        // The historical archive-only comparison excludes all loose files.
         let mut sources = open_v14(game_root)?;
         let mut stock: BTreeMap<String, String> = BTreeMap::new();
         for row in sources.catalog() {
@@ -289,22 +307,8 @@ impl Registries {
                 stock.insert(row.logical_path.to_ascii_lowercase(), row.logical_path);
             }
         }
-        let mut loose: BTreeMap<String, (String, PathBuf)> = BTreeMap::new();
-        if let Some(dir) = overlay {
-            walk_data(dir, "", &mut loose)?;
-        }
-        let mut resources: Vec<String> = Vec::with_capacity(stock.len() + loose.len());
-        for (key, path) in &stock {
-            if !loose.contains_key(key) {
-                resources.push(path.clone());
-            }
-        }
-        resources.extend(loose.values().map(|(path, _)| path.clone()));
+        let resources: Vec<String> = stock.into_values().collect();
         let mut read = |path: &str| -> Result<Vec<u8>, String> {
-            let key = path.replace('\\', "/").to_ascii_lowercase();
-            if let Some((_, disk)) = loose.get(&key) {
-                return std::fs::read(disk).map_err(|e| format!("{}: {e}", disk.display()));
-            }
             sources
                 .read_original(path)
                 .map(|f| f.bytes)
@@ -312,21 +316,22 @@ impl Registries {
         };
         Self::load_resources(&resources, &mut read)
     }
-    /// The registries of a data set for a film's load: [`Registries::load_v14`]
+    /// The registries of a data set for a film's load: [`Registries::load_runtime`]
     /// without `overlay`, [`Registries::load_overlay`] with it, read from the game's
     /// cache folder when computed before. The stock load walks 4,000 TGI files and a
     /// large mod 12,000, which a player should wait for once only. The name of a
     /// cached file says what it was computed from: the source ledger, or every file
     /// of the overlay with its size and time.
     pub fn cached(game_root: &Path, overlay: Option<&Path>) -> anyhow::Result<Self> {
-        const CACHE_VERSION: &str = "aa-parity-registries-v1";
+        aa_rules::runtime::validate_install(game_root)?;
+        let cache_version = format!("aa-parity-registries-v2:{}", aa_rules::runtime::cache_tag());
         let key = match overlay {
-            None => format!("{CACHE_VERSION}:{}", aa_rules::sources::BASELINE_LEDGER_SHA256),
+            None => cache_version,
             Some(dir) => {
                 let mut loose = BTreeMap::new();
                 walk_data(dir, "", &mut loose)?;
                 // The folder's files, not where it lies: a copy shares its tables.
-                let mut listing = format!("{CACHE_VERSION}:");
+                let mut listing = format!("{cache_version}:");
                 for (key, (_, path)) in &loose {
                     // What the game writes in a profile while it plays defines
                     // nothing: a new film must not cost the mod's reload.
@@ -354,7 +359,7 @@ impl Registries {
             return Ok(cached);
         }
         let out = match overlay {
-            None => Self::load_v14(game_root, true)?,
+            None => Self::load_runtime(game_root, true)?,
             Some(dir) => Self::load_overlay(game_root, Some(dir))?,
         };
         // Write then rename, so a concurrent reader never sees half a file. A
@@ -435,6 +440,20 @@ fn open_v14(game_root: &Path) -> anyhow::Result<V14Sources> {
         },
     )
     .map_err(|e| anyhow::anyhow!("opening the original data in {}: {e}", game_root.display()))
+}
+
+fn open_runtime(game_root: &Path) -> anyhow::Result<V14Sources> {
+    aa_rules::runtime::open(game_root, SourceLimits { max_member_bytes: 64 << 20 })
+        .map_err(|e| anyhow::anyhow!("opening the selected game data in {}: {e}", game_root.display()))
+}
+
+/// Resource names resolved by the selected installation, including its loose data.
+pub fn runtime_resources(game_root: &Path) -> anyhow::Result<BTreeSet<String>> {
+    Ok(open_runtime(game_root)?
+        .catalog()
+        .into_iter()
+        .map(|row| row.logical_path.replace('\\', "/").to_ascii_lowercase())
+        .collect())
 }
 
 /// Every file below a loose data folder, by lowercase registered path.

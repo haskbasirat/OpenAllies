@@ -3,7 +3,7 @@
 ## Goal (from the user)
 
 Rewrite the ORIGINAL Axis & Allies 2004 game (`<game root>\AA.exe`,
-v14 expanded target, see `docs/BASELINE.txt`) in Rust, so it:
+Expanded 16.1 target, see `docs/BASELINE.txt` and `docs/parity-plan.md`) in Rust, so it:
 
 - behaves like the original: every gameplay behaviour is ported from the
   original machine code, never designed by us;
@@ -21,7 +21,9 @@ instead of from the original code. The user rejected it. It is archived in
 
 | What | Where |
 |---|---|
-| Original executable (never modify) | `<game root>\AA.exe` (image base 0x400000) |
+| Current executable (never modify) | `reconstruction/release/Expanded-v16.1/game/AA.exe` (game 1.0.5.16) |
+| Current loose data | `reconstruction/release/Expanded-v16.1/game/Data` |
+| Historical stock executable | `<game root>\AA.exe` (image base 0x400000) |
 | Decompiled pseudocode, one file per function | `reconstruction/research/native-aa/pseudocode/<addr>.c` (42,171 files) |
 | Inventories | `reconstruction/research/native-aa/{functions,calls,symbols,strings,string-references}.tsv`, `findings.json`, `object-serialization.json` |
 | Unicorn/Capstone/Keystone for Python | `PYTHONPATH="<game root>\reconstruction\tools\python-packages"` |

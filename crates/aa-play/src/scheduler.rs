@@ -93,6 +93,8 @@ pub enum Owner {
     Group(u32),
     /// An actor's Mover falling (`crate::transport`): the Mind's stops do not touch it.
     Fall(ActorId),
+    /// A projectile's 0x580920 update, by its full generation and slot.
+    Projectile(u32),
 }
 
 impl Owner {
@@ -113,6 +115,7 @@ impl Owner {
             Owner::Doodad(i, s) => (12, u64::from(s), i),
             Owner::Group(g) => (13, 0, g),
             Owner::Fall(a) => (14, 0, a),
+            Owner::Projectile(gtid) => (15, 0, gtid),
         };
         kind << 56 | slot << 48 | u64::from(id)
     }
@@ -134,6 +137,7 @@ impl Owner {
             12 => Owner::Doodad(id, slot),
             13 => Owner::Group(id),
             14 => Owner::Fall(id),
+            15 => Owner::Projectile(id),
             _ => return None,
         })
     }
@@ -171,6 +175,13 @@ impl Scheduler {
             self.notes.push(format!("{what}: {e}"));
         }
     }
+    /// Replay an already logged bucket draw from a copy of its pre-draw
+    /// state. This never consumes a live world draw or logs a second getter.
+    pub(crate) fn replay_periodic(&mut self, queue: u8, owner: Owner, mut recorded: aa_simulation::NativeRng) {
+        if let Err(e) = self.queues.add_periodic(queue, owner.key(), 0, &mut recorded) {
+            self.note("generated registration", e);
+        }
+    }
     /// The owners of queue `id`, bucket by bucket, in delivery order.
     pub fn entries(&self, id: u8) -> Vec<Vec<Owner>> {
         self.queues
@@ -193,6 +204,17 @@ impl World {
     /// [`World::schedule_periodic`] with the getter's site (`crate::trace::sites`).
     pub fn schedule_periodic_at(&mut self, site: &'static str, queue: u8, owner: Owner, data: u32) {
         self.trace.log(SKind::RngGetter(site), self.native_rng.state);
+        if self.trace.recording() {
+            let id = match owner {
+                Owner::Structure(a) | Owner::Mover(a) | Owner::Mind(a) | Owner::Component(a, _) | Owner::Fall(a) => self.ids.actor(a),
+                Owner::Org(o) | Owner::OrgComponent(o, _) | Owner::OrgMind(o) => self.ids.org(o),
+                Owner::Kingdom(k) | Owner::KingdomComponent(k, _) => self.ids.kingdom(k),
+                Owner::Placed(i, _) | Owner::Doodad(i, _) => self.ids.placed(i as usize),
+                Owner::Projectile(gtid) => Some(crate::ids::Gtid::from_raw(gtid)),
+                Owner::Group(_) | Owner::Saved(_) => None,
+            };
+            self.trace.attribute_getter(id.map(|id| id.raw()));
+        }
         if let Err(e) = self.sched.queues.add_periodic(queue, owner.key(), data, &mut self.native_rng) {
             self.sched.note("periodic registration", e);
         }
@@ -301,7 +323,7 @@ pub fn replay_generated(world: &mut World, generated: &crate::map::GeneratedWorl
             GeneratedWhat::Doodad { index } => crate::creation::generated_doodad(world, index as u32),
             GeneratedWhat::Defender { defender, intruder } => {
                 if let (Some(Kept::Actor(d)), Some(Kept::Actor(i))) = (r.things.get(&defender), r.things.get(&intruder)) {
-                    crate::combat::defender::entered(world, crate::zones::Key::Actor(*d), crate::zones::Key::Actor(*i));
+                    crate::combat::defender::replay_entry(world, *d, *i);
                 }
             }
         }
@@ -525,10 +547,17 @@ pub const CONSTRUCTION_SLOT: u8 = 15;
 pub const CITY_SLOT: u8 = 29;
 
 fn deliver(world: &mut World, event: Delivery) {
+    use crate::map::PROPERTIES_SLOT;
+    use crate::special_ops::{PropertiesOwner, properties_tick};
     let elapsed = event.elapsed_bits.unwrap_or(world.clock.step.0);
     match Owner::from_key(event.owner) {
         Some(Owner::Kingdom(k)) => crate::economy::kingdom_tick(world, k, elapsed),
         Some(Owner::Structure(a)) => crate::production::process(world, a),
+        // Properties Tick 0x5818D0 runs in bucket order. In particular, a
+        // lethal periodic effect must reach this update's death pass.
+        Some(Owner::Component(a, PROPERTIES_SLOT)) if event.queue == EVERY_SECOND => properties_tick(world, PropertiesOwner::Actor(a)),
+        Some(Owner::OrgComponent(o, PROPERTIES_SLOT)) if event.queue == EVERY_SECOND => properties_tick(world, PropertiesOwner::Org(o)),
+        Some(Owner::KingdomComponent(k, PROPERTIES_SLOT)) if event.queue == EVERY_SECOND => properties_tick(world, PropertiesOwner::Kingdom(k)),
         Some(Owner::Component(a, crate::deploy::MOBILE_SLOT)) if event.queue == DEFERRED && event.data == 0 => {
             crate::deploy::finish_unpack(world, a);
         }
@@ -559,6 +588,7 @@ fn deliver(world: &mut World, event: Delivery) {
         Some(Owner::Component(a, CONSTRUCTION_SLOT)) if event.queue == EVERY_SECOND => {
             let wanted = crate::supply::siege_now(world, &world.combat, a);
             crate::movement::update_actor_siege(world, a, wanted);
+            crate::construct::update_active(world, a);
         }
         // (combat owner) the Defender's deferred 0x567BF0 and its Tick 0x567960.
         Some(Owner::Component(a, crate::combat::defender::SLOT)) if event.queue == DEFERRED => crate::combat::defender::deferred(world, a),
@@ -584,6 +614,7 @@ fn deliver(world: &mut World, event: Delivery) {
         // (air) an air base's aircraft: the same Mover Tick on its own flight.
         Some(Owner::Mover(a)) if crate::combat::air::flight::flies(world, a) => crate::combat::air::flight::tick(world, a),
         Some(Owner::Fall(a)) => crate::transport::fall_tick(world, a),
+        Some(Owner::Projectile(id)) => crate::combat::projectile_tick(world, id, f32::from_bits(elapsed)),
         Some(Owner::Mover(a)) => crate::movement::mover_tick(world, a),
         // (core) the aircraft Mind's queue-4 update 0x51A1A0.
         Some(Owner::Mind(a)) if crate::combat::air::is_aircraft(world, a) => crate::combat::air::think(world, a),
@@ -629,6 +660,50 @@ mod tests {
     use super::Owner;
 
     #[test]
+    fn generated_intruders_restore_one_defender_ahead_of_the_economy_without_another_draw() {
+        use super::{DEFERRED, EVERY_TICK, Kept, Restoring, replay_generated};
+        use crate::data::{Def, GameData, Weapon};
+        use crate::map::{GeneratedEvent, GeneratedWhat, GeneratedWorld};
+        let mut data = GameData::default();
+        data.defs.push(Def {
+            health: 100.0,
+            weapons: vec![Weapon { defender: true, turret: -1, range: 25.0, ..Default::default() }],
+            ..Default::default()
+        });
+        data.defs.push(Def { health: 50.0, targetable: true, ..Default::default() });
+        let mut world = crate::World::empty(data.into(), Default::default(), 7);
+        let d = world.spawn_actor_no_overlaps(0, None, glam::Vec3::ZERO, 0.0);
+        let first = world.spawn_actor_no_overlaps(1, None, glam::Vec3::X, 0.0);
+        let second = world.spawn_actor_no_overlaps(1, None, glam::Vec3::Y, 0.0);
+        let things = [(0, Kept::Actor(d)), (1, Kept::Actor(first)), (2, Kept::Actor(second))].into();
+        let restore = Restoring { things: &things, slot_kingdom: &[] };
+        let generated = GeneratedWorld {
+            events: [1, 2].map(|intruder| GeneratedEvent { state: 123, what: GeneratedWhat::Defender { defender: 0, intruder } }).into(),
+            ..Default::default()
+        };
+        let kingdom = Owner::Kingdom(0);
+        let defender = Owner::Component(d, crate::combat::defender::SLOT);
+        world.schedule_periodic(EVERY_TICK, kingdom, 0);
+        let before = (world.native_rng, world.trace.s_end);
+        replay_generated(&mut world, &generated, &restore);
+        assert!(!world.session_started);
+        assert_eq!(before, (world.native_rng, world.trace.s_end));
+        assert_eq!(world.combat.actors[d as usize].defender.intruders.len(), 2);
+        assert_eq!(world.sched.entries(EVERY_TICK)[0], [defender, kingdom]);
+        assert_eq!(world.sched.entries(DEFERRED).concat(), [defender]);
+        // A structure removing itself on production completion skips its
+        // immediate successor. The kingdom must still collect this tick.
+        let building = Owner::Structure(3);
+        world.schedule_periodic(EVERY_TICK, building, 0);
+        let mut dispatch = world.sched.queues.begin_update(EVERY_TICK).unwrap();
+        assert_eq!(world.sched.queues.next_delivery(&mut dispatch).unwrap().unwrap().owner, building.key());
+        world.unschedule(building);
+        assert_eq!(world.sched.queues.next_delivery(&mut dispatch).unwrap().unwrap().owner, kingdom.key());
+        assert!(world.sched.queues.next_delivery(&mut dispatch).unwrap().is_none());
+        world.sched.queues.end_update(dispatch).unwrap();
+    }
+
+    #[test]
     fn owner_keys_round_trip() {
         let owners = [
             Owner::Kingdom(5),
@@ -643,6 +718,7 @@ mod tests {
             Owner::Saved(523),
             Owner::OrgMind(9),
             Owner::Doodad(5000, 1),
+            Owner::Projectile(0x1234_5678),
         ];
         let keys: Vec<u64> = owners.iter().map(|o| o.key()).collect();
         for (o, k) in owners.iter().zip(&keys) {

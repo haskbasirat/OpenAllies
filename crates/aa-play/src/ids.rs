@@ -499,6 +499,7 @@ pub fn sweep(world: &mut World) {
     let actors: Vec<ActorId> = (0..world.actors.len() as ActorId).filter(|&a| world.actors[a as usize].removed && world.ids.actor(a).is_some()).collect();
     let orgs: Vec<OrgId> = (0..world.orgs.len() as OrgId).filter(|&o| !world.orgs[o as usize].alive && world.ids.org(o).is_some()).collect();
     for a in actors {
+        crate::supply::unregister_source(world, a);
         crate::scheduler::release_actor(world, a);
     }
     for o in orgs {

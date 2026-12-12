@@ -140,13 +140,28 @@ impl RawMesh {
 
 impl ModelAsset {
     pub fn prepare(&self) -> Result<PreparedModel> {
+        self.prepare_inner(true)
+    }
+
+    /// Prepare meshes on this thread. Use inside a single-initializer
+    /// cache or a frame update. Entering the Rayon pool while initializing
+    /// a cache can run another job that waits for that same cache.
+    pub fn prepare_serial(&self) -> Result<PreparedModel> {
+        self.prepare_inner(false)
+    }
+
+    fn prepare_inner(&self, parallel: bool) -> Result<PreparedModel> {
         if self.format != "aa-nif-mesh-v1" || self.up_axis != "Y" || self.meshes.is_empty() {
             return Err(AssetError::Invalid(format!(
                 "{}: unsupported model format/axis or empty mesh list",
                 self.source
             )));
         }
-        let prepared: Vec<_> = self.meshes.par_iter().map(RawMesh::prepare).collect();
+        let prepared: Vec<_> = if parallel && self.meshes.len() > 1 {
+            self.meshes.par_iter().map(RawMesh::prepare).collect()
+        } else {
+            self.meshes.iter().map(RawMesh::prepare).collect()
+        };
         let mut meshes = Vec::with_capacity(prepared.len());
         let mut warnings = Vec::new();
         for result in prepared {

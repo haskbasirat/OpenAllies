@@ -416,9 +416,9 @@ fn avar(root: &Path, file: &str, name: &str) -> Option<String> {
     })
 }
 
-/// A data file, the v14 overlay first.
+/// A data file, the selected Expanded overlay first.
 fn data_file(root: &Path, relative: &str) -> Option<Vec<u8>> {
-    let overlay = root.join("reconstruction").join("native-game").join("runtime-expanded-v14").join("Data");
+    let overlay = aa_rules::runtime::game_dir(root).join("Data");
     let original = root.join("reconstruction").join("assets").join("original").join("Data");
     std::fs::read(overlay.join(relative)).or_else(|_| std::fs::read(original.join(relative))).ok()
 }
@@ -479,7 +479,7 @@ fn camera_zoom_default(root: &Path) -> u32 {
 fn load_suns(root: &Path, notes: &mut Vec<String>) -> Vec<SunData> {
     let mut out: Vec<SunData> = Vec::new();
     let dirs = [
-        root.join("reconstruction").join("native-game").join("runtime-expanded-v14").join("Data").join("Sun"),
+        aa_rules::runtime::game_dir(root).join("Data/Sun"),
         root.join("reconstruction").join("assets").join("original").join("Data").join("Sun"),
     ];
     for dir in dirs {
@@ -1320,7 +1320,7 @@ pub fn trigger_states(world: &World) -> Vec<(u32, String, bool)> {
 pub fn aid_capture(world: &mut World, actor: ActorId, kingdom: KingdomId) {
     if (actor as usize) < world.actors.len() {
         crate::combat::remove_actor_technologies(world, actor);
-        world.actors[actor as usize].kingdom = Some(kingdom);
+        crate::supply::assign_owner(world, actor, kingdom);
         crate::combat::add_actor_technologies(world, actor);
     }
     let raw_actor = world.ids.actor(actor).map_or(0, |g| g.raw());
@@ -1555,6 +1555,9 @@ impl Host<'_> {
         let d = self.world.data.def(def);
         let made = if d.class == Some(DefClass::Organization) || !d.slots.is_empty() {
             let o = crate::production::spawn_organization(self.world, def, kingdom, p, heading, None);
+            if !self.world.orgs[o as usize].alive {
+                return None;
+            }
             obj(tag::ORG, u64::from(o))
         } else {
             let a = crate::production::spawn_single(self.world, def, Some(kingdom), p, heading);
@@ -1805,14 +1808,13 @@ impl aa_triggers::elements::Services for Host<'_> {
         match self.unit(actor) {
             Some(Unit::Org(g)) => {
                 let members = self.world.orgs.get(g as usize).map(|o| o.members.clone()).unwrap_or_default();
-                if let Some(o) = self.world.orgs.get_mut(g as usize) {
-                    o.kingdom = k;
-                    o.hq = None;
+                if self.world.orgs.get(g as usize).is_some() {
+                    crate::hq::transfer(self.world, g, k);
                 }
                 for m in members {
                     if (m as usize) < self.world.actors.len() {
                         crate::combat::remove_actor_technologies(self.world, m);
-                        self.world.actors[m as usize].kingdom = Some(k);
+                        crate::supply::assign_owner(self.world, m, k);
                         crate::combat::add_actor_technologies(self.world, m);
                     }
                 }
@@ -1820,7 +1822,7 @@ impl aa_triggers::elements::Services for Host<'_> {
             Some(Unit::Actor(a)) => {
                 if (a as usize) < self.world.actors.len() {
                     crate::combat::remove_actor_technologies(self.world, a);
-                    self.world.actors[a as usize].kingdom = Some(k);
+                    crate::supply::assign_owner(self.world, a, k);
                     crate::combat::add_actor_technologies(self.world, a);
                 }
             }
@@ -1965,6 +1967,7 @@ impl aa_triggers::elements::Services for Host<'_> {
                 if let Some(b) = self.world.books.actor(a as ActorId) {
                     set(OUT_OF_SUPPLY, b.out_of_supply);
                     set(CONSTRUCTION, b.constructing);
+                    set(aa_production::construction::STATE_RECENTLY_STARTED, b.active_construction);
                 }
                 if let Some(x) = self.world.actors.get(a as usize) {
                     use crate::world::Activity;

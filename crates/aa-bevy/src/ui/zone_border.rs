@@ -14,7 +14,9 @@
 //!   evaluation `0x55DA10`) at t = 0 and 0.5 of every span (`0x72CE20`);
 //!   each sample is set back on the ground plus the bias (the original
 //!   splines the heights too, but its line runs unbroken over hills, ours
-//!   would dip under the depth-tested terrain).
+//!   would dip under the depth-tested terrain). Our tile-edge input needs
+//!   a small spatial average before the spline to approximate the original
+//!   vertex-based outline. The minimap still uses the raw segments.
 //!   Each polyline then becomes a ribbon strip (`0x72C290` / `0x72B6D0`):
 //!   - AVar ViewZoneFriendlySupplyWidth wide (AVars_AA 1.25), across the
 //!     direction from the previous to the next point;
@@ -144,6 +146,41 @@ fn bspline(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, t: f32) -> Vec3 {
     p0 * b0 + p1 * b1 + p2 * b2 + p3 * b3
 }
 
+/// Reduce stair steps where a diagonal boundary alternates between rows
+/// and columns. The five-vertex window is estimated from the Berlin film
+/// at wide zoom. Preserve the endpoints at map edges and very short paths.
+fn contour(points: &[Vec3], closed: bool) -> Vec<Vec3> {
+    let n = points.len();
+    if n < 6 {
+        return points.to_vec();
+    }
+    (0..n).map(|i| {
+        let radius = if closed { 2 } else { 2.min(i).min(n - 1 - i) };
+        let mut sum = points[i];
+        for delta in 1..=radius {
+            sum += points[(i + n - delta) % n] + points[(i + delta) % n];
+        }
+        sum / (2 * radius + 1) as f32
+    }).collect()
+}
+
+#[test]
+fn contour_preserves_straights_edges_and_loop_seams() {
+    let line = (0..8).map(|x| Vec3::new(x as f32, 0., 2.)).collect::<Vec<_>>();
+    assert_eq!(contour(&line, false), line);
+    assert_eq!(contour(&line[..4], true), line[..4]);
+    let step = (0..12).map(|i| Vec3::new(((i + 1) / 2) as f32, (i / 2) as f32, 0.)).collect::<Vec<_>>();
+    let cleaned = contour(&step, false);
+    assert_eq!(cleaned[0], step[0]);
+    assert_eq!(cleaned.last(), step.last());
+    assert!((cleaned[5].x - cleaned[5].y).abs() < 0.7);
+    let mut shifted = step.clone();
+    shifted.rotate_left(1);
+    let mut wrapped = contour(&shifted, true);
+    wrapped.rotate_right(1);
+    assert_eq!(wrapped, contour(&step, true));
+}
+
 /// `0x72CE20`: two samples (t = 0, 0.5) per control point; the last span
 /// of an open chain also its end (t = 1).
 fn smooth(points: &[Vec3], closed: bool) -> Vec<Vec3> {
@@ -256,7 +293,7 @@ fn ribbon_mesh(b: &Battle, inside: &[bool], width: f32, ground: &dyn Fn(f32, f32
         // of the corner heights would cut into convex slopes, which our
         // depth-tested terrain then hides (the original's line runs
         // unbroken over its hills)
-        let smoothed: Vec<Vec3> = smooth(&control, closed).into_iter().map(|p| Vec3::new(p.x, p.y, m.height_at(p.truncate()) + HEIGHT_BIAS)).collect();
+        let smoothed: Vec<Vec3> = smooth(&contour(&control, closed), closed).into_iter().map(|p| Vec3::new(p.x, p.y, m.height_at(p.truncate()) + HEIGHT_BIAS)).collect();
         // a loop's strip closes on itself: every sample is an interior
         // point, the first one once more at the end
         let pts: Vec<Vec3> = if closed && smoothed.len() >= 2 {

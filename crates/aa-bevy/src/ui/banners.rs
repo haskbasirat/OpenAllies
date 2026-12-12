@@ -5,7 +5,7 @@
 //!   Organizations/Banners/Shared/Banner.nif: a 2.41 m camera-facing
 //!   billboard (NiBillboardNode mode 0, zMode11) of two planes,
 //!   `PlayerColorPlane` (BannerPlayerColor.png in the kingdom colour, the
-//!   EmRC emissive replacement) and `DecalPlane` (alpha test 130), drawn at
+//!   EmRC ambient and emissive replacement) and `DecalPlane` (alpha test 130), drawn at
 //!   the organization's position (OrgCombat +20/+24, it follows the leader)
 //!   raised by `z_offset` over the ground;
 //! * the decal plane layers template_banner_aa.tgi's AABanner decals in list
@@ -22,18 +22,14 @@
 //!   tinted with the diplomatic colour (0x454DC0: self green, friend blue,
 //!   neutral grey 0.8, enemy red).
 //!
-//! Size: the banner, its focus frame and morale bar keep a constant screen
-//! size, their model size at the default zoom's camera distance (read from
-//! hd-v10-original-hq.png: zoomed in 1.6x over the default, the banner is
-//! the same fraction of the screen height as at the default zoom, while the
-//! soldiers are 1.6x larger).
+//! Expanded 16.1 scales the banner by camera zoom (0x44EAD1). Perspective
+//! still makes a more distant regiment's banner slightly smaller.
 //!
-//! The badge of an HQ is its HQ number (0x4E2640, see `HqNumbers`).
+//! HQ numbers belong to the simulation. The selected nation table keeps
+//! the original slot order, including Expanded's additional insignia.
 //!
-//! Compare against the original: the banner raise / fade AVars (BannerRaiseHeight 2,
-//! BannerRaiseSpeed 0.5, BannerFadeDurationMS 1000) are not modelled, and
-//! the morale bar's height over the banner is read from
-//! hd-v10-original-hq.png (1.7 m over the banner centre).
+//! The moving banner rises over the formation (Expanded 16.1 0x44E9C3,
+//! 0x44DF20, 0x44E250). The morale bar is attached to the top of that model.
 use super::datafile::{self, Node};
 use super::nifart;
 use crate::battle_view::{ActorView, to_render};
@@ -46,15 +42,59 @@ use std::collections::HashMap;
 
 /// The flashing decals' toggle (AVar UIFlashToggleSeconds).
 const FLASH_SECONDS: f32 = 0.5;
-/// The morale bar's centre over the banner centre (metres, read from the
-/// original screenshot).
-const MORALE_OVER_BANNER: f32 = 1.7;
-/// The camera distance of the default zoom (camera: 100 / sin 40 deg at
-/// zoom 1.0): banners keep the screen size they have there.
-const REFERENCE_DISTANCE: f32 = 155.57;
+const BANNER_PATH: &str = "Organizations/Banners/Shared/Banner.nif";
+const MORALE_PATH: &str = "Effects/MoraleBar/MoraleBar.NIF";
+
+/// 0x451961 sends the same replacement colour for ambient and emissive.
+/// 0x716BA0 applies both to the EmRC plane. Its diffuse is zero. Restore
+/// the original palette value where possible before clamping the sum.
+fn player_tint(color: [u8; 3], palette: &[(String, [f32; 3])], ambient: [f32; 3]) -> [u8; 3] {
+    let rgb = palette.iter()
+        .map(|(_, rgb)| *rgb)
+        .find(|rgb| rgb.map(|v| (v * 255.).round() as u8) == color || rgb.map(|v| (v * 255.) as u8) == color)
+        .unwrap_or_else(|| color.map(|c| f32::from(c) / 255.));
+    std::array::from_fn(|i| ((rgb[i] + rgb[i] * ambient[i]).clamp(0., 1.) * 255.).round() as u8)
+}
+
+/// NiFlipController advances through equal-duration frames. 0x44C625
+/// converts morale points to a fraction of the live maximum and 0x44C645
+/// inverts it, stopping just before the wrap at the end of the sequence.
+fn morale_frame(points: f32, maximum: f32, frames: usize) -> usize {
+    let share = if maximum > 0. { (points / maximum).clamp(0., 1.) } else { 1. };
+    (((1. - share) * frames as f32) as usize).min(frames.saturating_sub(1))
+}
+
+/// The attachment height is in world space, while the morale plane's
+/// internal offset follows the billboard (NiBillboardNode).
+fn morale_position(pos: Vec3, up: Vec3, zoom: f32, banner_top: f32, bar_center: f32) -> Vec3 {
+    pos + (Vec3::Y * banner_top + up * bar_center) * zoom
+}
 
 #[derive(Component)]
 pub struct BannerEntity;
+
+/// Presentation time for the two banner transitions. At creation 0x44EF10
+/// puts a moving regiment at full height. Each later change of direction
+/// restarts the duration from its corresponding endpoint (0x44E9D6).
+#[derive(Clone, Copy)]
+struct Raise {
+    moving: bool,
+    until: f32,
+}
+
+fn lift(state: &mut Option<Raise>, moving: bool, now: f32, height: f32, duration: f32) -> f32 {
+    let r = state.get_or_insert(Raise { moving, until: now });
+    if r.moving != moving {
+        r.moving = moving;
+        r.until = now + duration;
+    }
+    let remaining = if duration > 0.0 && now < r.until {
+        (r.until - now) / duration
+    } else {
+        0.0
+    };
+    height * if moving { 1.0 - remaining } else { remaining }
+}
 
 /// A thing's banner fields ([View], last definition wins).
 #[derive(Clone, Debug, Default)]
@@ -75,23 +115,26 @@ struct Key {
 pub struct BannerArt {
     /// The banner material of the object display's organization.
     pub selected: Option<Handle<StandardMaterial>>,
-    /// The selected organizations' banners (a GroupDisplay's minis).
+    /// GroupDisplay minis and regiments attached to the selected HQ.
     pub by_org: HashMap<u32, Handle<StandardMaterial>>,
     loaded: bool,
     quad: Handle<Mesh>,
     size: f32,
+    banner_top: f32,
+    banner_center: Vec2,
     things: HashMap<String, ThingBanner>,
     /// banner ids -> resource prefix (Organizations/Banners/*.tgi).
     banners: HashMap<String, String>,
-    /// nation short id -> badge texture paths (data paths).
-    badges: HashMap<String, Vec<String>>,
-    hq_numbers: HqNumbers,
     layers: HashMap<String, Option<image::RgbaImage>>,
     composed: HashMap<Key, Handle<StandardMaterial>>,
+    tints: Vec<[u8; 3]>,
     focus: Vec<Handle<StandardMaterial>>,
     focus_size: f32,
     morale: Vec<Handle<StandardMaterial>>,
     morale_size: Vec2,
+    morale_center: f32,
+    raise: Vec<Option<Raise>>,
+    raise_settings: Option<(f32, f32)>,
     pool: Vec<Entity>,
     /// Banners drawn this frame: (organization, render centre, half size),
     /// for picking.
@@ -137,6 +180,8 @@ fn data_path(p: &str) -> String {
 impl BannerArt {
     fn load(&mut self, front: &super::front::Front, images: &mut Assets<Image>, materials: &mut Assets<StandardMaterial>, meshes: &mut Assets<Mesh>) {
         let t0 = std::time::Instant::now();
+        self.raise_settings = front.ui.avars.float("BannerRaiseHeight")
+            .zip(front.ui.avars.float("BannerRaiseSpeed"));
         self.load_inner(front, images, materials, meshes);
         info!("banners: data loaded in {:.0} ms", t0.elapsed().as_secs_f32() * 1000.0);
     }
@@ -150,17 +195,28 @@ impl BannerArt {
         let parsed = warmed.unwrap_or_else(|| parse(data));
         self.things = parsed.things;
         self.banners = parsed.banners;
-        self.badges = parsed.badges;
         self.load_assets(data, images, materials);
+        // The model is not centred at the origin. Use the transformed
+        // NIF bounds so the edge and the morale attachment stay together.
+        self.banner_top = self.size * 0.5;
+        if let Ok(store) = crate::preload::store(&front.root) {
+            if let Ok(model) = store.load_model(BANNER_PATH) {
+                let bounds = model.bounds;
+                self.banner_top = bounds.max[1];
+                self.banner_center = (Vec3::from_array(bounds.min) + Vec3::from_array(bounds.max)).xy() * 0.5;
+            }
+            if let Ok(model) = store.load_model(MORALE_PATH) {
+                self.morale_center = (model.bounds.min[1] + model.bounds.max[1]) * 0.5;
+            }
+        }
     }
 }
 
 /// The banner data of the TGI files: thing banner fields, banner resource
-/// prefixes, nation badges.
+/// prefixes. Nation badges come from the battle's own rules below.
 struct Parsed {
     things: HashMap<String, ThingBanner>,
     banners: HashMap<String, String>,
-    badges: HashMap<String, Vec<String>>,
 }
 
 /// Parsed on a background thread from the start, so the first battle frame
@@ -177,7 +233,7 @@ pub fn warm(root: aa_ui::fs::DataRoot) {
 }
 
 fn parse(data: &aa_ui::fs::DataRoot) -> Parsed {
-    let mut out = Parsed { things: HashMap::new(), banners: HashMap::new(), badges: HashMap::new() };
+    let mut out = Parsed { things: HashMap::new(), banners: HashMap::new() };
     {
         // templates (Templates/ and the regiment files' own) and things
         let mut files = super::gamedata::files_with(data, "Templates", ".tgi", false);
@@ -215,14 +271,6 @@ fn parse(data: &aa_ui::fs::DataRoot) -> Parsed {
                 }
             }
         }
-        for f in super::gamedata::files_with(data, "Nations", ".tgi", false) {
-            for n in datafile::load(data, &f).iter().filter(|n| n.name.eq_ignore_ascii_case("Nation")) {
-                let ids = lower(n.get("IDS").unwrap_or_default());
-                let short = ids.strip_prefix("nation_").unwrap_or(&ids).to_string();
-                let list: Vec<String> = n.children_named("Badge").filter_map(|b| b.get("badge_texture")).map(|p| format!("Nations/{}", data_path(p))).collect();
-                out.badges.insert(short, list);
-            }
-        }
     }
     out
 }
@@ -230,7 +278,7 @@ fn parse(data: &aa_ui::fs::DataRoot) -> Parsed {
 impl BannerArt {
     fn load_assets(&mut self, data: &aa_ui::fs::DataRoot, images: &mut Assets<Image>, materials: &mut Assets<StandardMaterial>) {
         // model sizes
-        self.size = data.read("Organizations/Banners/Shared/Banner.nif").ok().and_then(|b| nifart::extent(&b)).map(|(w, _)| w).unwrap_or(2.41);
+        self.size = data.read(BANNER_PATH).ok().and_then(|b| nifart::extent(&b)).map(|(w, _)| w).unwrap_or(2.41);
         if let Ok(bytes) = data.read("Effects/Selection/BannerFocus.NIF") {
             self.focus_size = nifart::extent(&bytes).map(|(w, _)| w).unwrap_or(self.size);
         }
@@ -249,7 +297,7 @@ impl BannerArt {
                 }));
             }
         }
-        if let Ok(bytes) = data.read("Effects/MoraleBar/MoraleBar.NIF") {
+        if let Ok(bytes) = data.read(MORALE_PATH) {
             self.morale_size = nifart::extent(&bytes).map(|(w, h)| Vec2::new(w, h)).unwrap_or(Vec2::new(1.12, 0.16));
             for f in nifart::flip_frames(&bytes) {
                 self.morale.push(super::selection::material(images, materials, f, Color::WHITE));
@@ -273,14 +321,7 @@ impl BannerArt {
         if let Some(l) = self.layers.get(path) {
             return l.clone();
         }
-        // TGA has no signature: by extension
-        let tga = path.to_ascii_lowercase().ends_with(".tga");
-        let img = data
-            .read(path)
-            .ok()
-            .and_then(|b| if tga { image::load_from_memory_with_format(&b, image::ImageFormat::Tga).ok() } else { image::load_from_memory(&b).ok() })
-            .map(|i| {
-            let i = i.to_rgba8();
+        let img = data.find(path).and_then(|file| super::tex::read_art(&file)).map(|i| {
             if i.width() != 64 || i.height() != 64 { image::imageops::resize(&i, 64, 64, image::imageops::FilterType::Triangle) } else { i }
         });
         if img.is_none() {
@@ -302,7 +343,7 @@ impl BannerArt {
             for (i, p) in pc.pixels().enumerate() {
                 if p[3] >= 128 {
                     for c in 0..3 {
-                        out[i * 4 + c] = ((p[c] as u32 * key.color[c] as u32) / 255) as u8;
+                        out[i * 4 + c] = ((u16::from(p[c]) * u16::from(key.color[c]) + 127) / 255) as u8;
                     }
                     out[i * 4 + 3] = 255;
                 }
@@ -310,12 +351,7 @@ impl BannerArt {
         }
         for l in &key.layers {
             let Some(img) = self.layer(data, l) else { continue };
-            for (i, p) in img.pixels().enumerate() {
-                if p[3] > 130 {
-                    out[i * 4..i * 4 + 3].copy_from_slice(&p.0[..3]);
-                    out[i * 4 + 3] = 255;
-                }
-            }
+            stamp_decal(&mut out, &img);
         }
         let mut img = super::tex::make_image(64, 64, out, super::tex::Variant::default(), false);
         img.sampler = bevy::image::ImageSampler::linear();
@@ -338,80 +374,187 @@ pub fn relation_colors() -> [[f32; 3]; 4] {
     [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.8, 0.8, 0.8], [1.0, 0.0, 0.0]]
 }
 
-/// The HQ numbers of a battle. 0x4E2640: the word the HQ's InitCreate drew, modulo the
-/// nation's badge count (kingdom +0x234, +0x40); when that number is on the kingdom's used
-/// list (+0x36C), the lowest one free instead, none when all are used. An HQ that goes
-/// gives its number back (0x574550 -> 0x4E3C30).
-#[derive(Default)]
-struct HqNumbers {
-    /// Organization -> (the word drawn, its number).
-    numbers: HashMap<u32, (u32, Option<usize>)>,
-    /// Kingdom -> its used numbers.
-    used: HashMap<u32, Vec<usize>>,
-    tick: u64,
+/// The badge is the final decal. Transparent texels leave the regiment's
+/// icon and rank beneath it intact (Banner.nif DecalPlane alpha test).
+fn stamp_decal(out: &mut [u8], img: &image::RgbaImage) {
+    for (dst, p) in out.chunks_exact_mut(4).zip(img.pixels()) {
+        if p[3] > 130 {
+            dst[..3].copy_from_slice(&p.0[..3]);
+            dst[3] = 255;
+        }
+    }
 }
 
-impl HqNumbers {
-    /// The word's number, with this kingdom's list of `used` numbers.
-    fn pick(draw: u32, count: usize, used: &[usize]) -> Option<usize> {
-        if count == 0 {
-            return None;
+fn badge_path(texture: &str) -> String {
+    let path = data_path(texture);
+    if texture.trim_start().starts_with(['/', '\\']) {
+        path
+    } else {
+        format!("Nations/{path}")
+    }
+}
+
+/// 0x4E2640 already chose a free slot when the HQ entered the battle.
+/// Replaying a lottery here would change badges on saves, late joins and
+/// Expanded battles where only exhausted original slots unlock gold ones.
+fn hq_badge(w: &aa_play::World, org_id: u32) -> Option<String> {
+    let index = w.books.org(org_id)?.hq_badge?;
+    let org = w.orgs.get(org_id as usize).filter(|o| o.alive)?;
+    let kingdom = w.kingdoms.iter().find(|k| k.id == org.kingdom)?;
+    let texture = w.data.nation(&kingdom.nation)?.badges.get(index)?.trim();
+    (!texture.is_empty() && !texture.eq_ignore_ascii_case("null")).then(|| badge_path(texture))
+}
+
+fn regiment_badge(w: &aa_play::World, org: &aa_play::Organization, hq_org: Option<u32>) -> Option<String> {
+    hq_badge(w, org.id).or_else(|| hq_org.and_then(|h| hq_badge(w, h)))
+}
+
+#[cfg(test)]
+mod badge_tests {
+    use super::*;
+    use aa_ui::fs::DataRoot;
+
+    #[test]
+    fn banner_tint_uses_emissive_and_ambient_before_texture_modulation() {
+        let palette = [("blue".into(), [0., 0.3, 1.])];
+        // The blue kingdom stores rounded RGB in the game and truncated
+        // RGB in some launch records. Both originate in the same TGI row.
+        for blue in [[0, 77, 255], [0, 76, 255]] {
+            let tint = player_tint(blue, &palette, [1.; 3]);
+            assert_eq!(tint, [0, 153, 255]);
+            let texel = tint.map(|v| ((197 * u16::from(v) + 127) / 255) as u8);
+            assert_eq!(texel, [0, 118, 197]);
         }
-        let first = draw as usize % count;
-        if !used.contains(&first) {
-            return Some(first);
-        }
-        (0..count).find(|n| !used.contains(n))
+        assert_eq!(player_tint([0, 77, 255], &palette, [0.; 3]), [0, 77, 255]);
+        assert_eq!(player_tint([94, 135, 80], &[], [0.5, 1., 0.25]), [141, 255, 100]);
     }
 
-    fn update(&mut self, w: &aa_play::World, badges: &HashMap<String, Vec<String>>) {
-        // a new battle
-        let same_world = w.tick >= self.tick && self.numbers.iter().all(|(o, (draw, _))| w.books.orgs.get(*o as usize).and_then(|b| b.hq_draw) == Some(*draw));
-        if !same_world {
-            *self = Self::default();
-        }
-        self.tick = w.tick;
-        for o in &w.orgs {
-            let Some(draw) = w.books.orgs.get(o.id as usize).and_then(|b| b.hq_draw) else { continue };
-            if !o.alive {
-                // (the number of one that never got one here is nobody's)
-                if let Some((_, Some(n))) = self.numbers.get(&o.id).copied()
-                    && let Some(used) = self.used.get_mut(&o.kingdom)
-                {
-                    used.retain(|u| *u != n);
-                    self.numbers.insert(o.id, (draw, None));
+    #[test]
+    fn morale_uses_points_and_does_not_wrap_at_zero() {
+        assert_eq!(morale_frame(200., 200., 11), 0);
+        assert_eq!(morale_frame(100., 200., 11), 5);
+        assert_eq!(morale_frame(20., 200., 11), 9);
+        assert_eq!(morale_frame(0., 200., 11), 10);
+        assert_eq!(morale_frame(0., 0., 11), 0);
+    }
+
+    #[test]
+    fn morale_follows_an_already_raised_banner_at_camera_zoom() {
+        let pos = Vec3::new(35., 8., -10.);
+        let up = Vec3::new(-0.45, 0.77, -0.45).normalize();
+        let top = 1.247367;
+        let offset = (0.612006 + 0.695868) * 0.5;
+        let at = morale_position(pos, up, 2., top, offset);
+        let attachment = at - up * 1.307874;
+        assert!(attachment.distance(Vec3::new(35., 10.494734, -10.)) < 1e-5);
+        let normal = morale_position(pos, up, 1., top, offset);
+        assert!(normal.distance((pos + at) * 0.5) < 1e-5);
+    }
+
+    #[test]
+    fn moving_banner_starts_high_then_lowers_and_rises_over_the_configured_time() {
+        let mut state = None;
+        assert_eq!(lift(&mut state, true, 10.0, 2.0, 0.5), 2.0);
+        assert_eq!(lift(&mut state, false, 11.0, 2.0, 0.5), 2.0);
+        assert_eq!(lift(&mut state, false, 11.125, 2.0, 0.5), 1.5);
+        assert_eq!(lift(&mut state, false, 11.5, 2.0, 0.5), 0.0);
+        assert_eq!(lift(&mut state, true, 12.0, 2.0, 0.5), 0.0);
+        assert_eq!(lift(&mut state, true, 12.125, 2.0, 0.5), 0.5);
+        assert_eq!(lift(&mut state, true, 12.5, 2.0, 0.5), 2.0);
+        assert_eq!(lift(&mut state, false, 13.0, 2.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn badge_alpha_preserves_the_underlying_regiment_icon() {
+        let mut out = [1, 2, 3, 255, 4, 5, 6, 255];
+        let layer = image::RgbaImage::from_raw(2, 1, vec![9, 8, 7, 130, 6, 5, 4, 131]).unwrap();
+        stamp_decal(&mut out, &layer);
+        assert_eq!(out, [1, 2, 3, 255, 6, 5, 4, 255]);
+        assert_eq!(badge_path("GBR\\Badge.png"), "Nations/GBR/Badge.png");
+        assert_eq!(badge_path("/Nations/USA/Badge.png"), "Nations/USA/Badge.png");
+    }
+
+    #[test]
+    fn a_regiment_uses_its_current_hqs_saved_slot() {
+        let nation = aa_play::data::NationDef {
+            id: "gbr".into(), ids: "nation_gbr".into(),
+            badges: vec!["GBR/Base.png".into(), "GBR/Second_extra.png".into(), String::new()], ..Default::default()
+        };
+        let data = aa_play::GameData { defs: vec![Default::default()], nations: vec![nation], ..Default::default() };
+        let mut w = aa_play::World::empty(std::sync::Arc::new(data), Default::default(), 1);
+        w.kingdoms.push(aa_play::Kingdom {
+            id: 0, name: "Test".into(), nation: "GBR".into(), team: 0, color: [255; 3], controller: aa_play::Controller::Human,
+            stockpile: Default::default(), income: Default::default(), unit_limit: 0.0, units_used: 0.0, defeated: false, independent: false,
+        });
+        let hq = aa_play::production::spawn_organization(&mut w, 0, 0, Default::default(), 0.0, None);
+        let regiment = aa_play::production::spawn_organization(&mut w, 0, 0, Default::default(), 0.0, None);
+        let read = |world: &aa_play::World, attached| regiment_badge(world, &world.orgs[regiment as usize], attached);
+        w.books.org_mut(hq).hq_badge = Some(1);
+        assert_eq!(read(&w, Some(hq)).as_deref(), Some("Nations/GBR/Second_extra.png"));
+        assert_eq!(read(&w, None), None);
+        w.books.org_mut(hq).hq_badge = Some(0);
+        assert_eq!(read(&w, Some(hq)).as_deref(), Some("Nations/GBR/Base.png"));
+        w.books.org_mut(hq).hq_badge = Some(2);
+        assert_eq!(read(&w, Some(hq)), None);
+        w.books.org_mut(hq).hq_badge = Some(40);
+        assert_eq!(read(&w, Some(hq)), None);
+        w.books.org_mut(hq).hq_badge = Some(1);
+        w.orgs[hq as usize].alive = false;
+        assert_eq!(read(&w, Some(hq)), None);
+    }
+
+    #[test]
+    #[ignore = "requires the supplied Expanded-v16.1 files and extracted base Data"]
+    fn expanded_nations_render_all_original_and_gold_badges() {
+        let root = DataRoot::reconstruction_dir();
+        let loose = root.join("release/Expanded-v16.1/game/Data");
+        let base = root.join("assets/original/Data");
+        let stock = DataRoot::new(&base);
+        let active = DataRoot::with_overlay(&base, &loose);
+        let parsed = parse(&active);
+        for nation in ["GBR", "GER", "JPN", "RUS", "USA"] {
+            let load = |data: &DataRoot| {
+                let nodes = datafile::load(data, &format!("Nations/{nation}.tgi"));
+                let n = nodes.iter().find(|node| node.name.eq_ignore_ascii_case("Nation")).unwrap();
+                n.children_named("Badge").map(|b| badge_path(b.get("badge_texture").unwrap())).collect::<Vec<_>>()
+            };
+            let original = load(&stock);
+            let badges = load(&active);
+            assert_eq!(original.len(), if nation == "USA" { 28 } else { 20 });
+            assert_eq!(badges.len(), 40);
+            assert_eq!(&badges[..original.len()], original.as_slice());
+            let short = lower(nation);
+            let banner = format!("{short}_banner");
+            let prefix = &parsed.banners[&banner];
+            let frame = active.find(&format!("Organizations/Banners/{prefix}BannerBase.png")).unwrap();
+            let mut frame = super::super::tex::read_art(&frame).unwrap().into_raw();
+            for kind in ["armor", "infantry", "airborne", "mechanized"] {
+                for variant in ["", "_unpacked"] {
+                    let regiment = format!("regiment_{short}_hq_{kind}{variant}");
+                    let hq = &parsed.things[&regiment];
+                    assert_eq!(hq.banner_ids.as_ref(), Some(&banner), "{regiment}");
+                    let icon = active.find(hq.icon.as_deref().unwrap()).unwrap();
+                    assert!(icon.is_file(), "{regiment}");
                 }
-                continue;
             }
-            if self.numbers.contains_key(&o.id) {
-                continue;
+            let hq = &parsed.things[&format!("regiment_{short}_hq_infantry")];
+            let icon = active.find(hq.icon.as_deref().unwrap()).unwrap();
+            stamp_decal(&mut frame, &super::super::tex::read_art(&icon).unwrap());
+            let mut distinct = std::collections::HashSet::new();
+            for (i, name) in badges.iter().enumerate() {
+                let gold = i >= original.len();
+                assert_eq!(name.ends_with("_extra.png"), gold, "{name}");
+                let path = active.find(name).unwrap_or_else(|| panic!("missing {name}"));
+                assert!(path.starts_with(if gold { &loose } else { &base }), "{name}");
+                let image = super::super::tex::read_art(&path).unwrap();
+                assert_eq!(image.dimensions(), (64, 64), "{name}");
+                let mut out = frame.clone();
+                stamp_decal(&mut out, &image);
+                assert_ne!(out, frame, "empty badge {name}");
+                assert!(distinct.insert(out), "duplicate rendered badge {name}");
             }
-            let Some(k) = w.kingdoms.iter().find(|k| k.id == o.kingdom) else { continue };
-            let count = badges.get(&lower(&k.nation)).map_or(0, |l| l.len());
-            let used = self.used.entry(o.kingdom).or_default();
-            let number = Self::pick(draw, count, used);
-            if let Some(n) = number {
-                used.push(n);
-            }
-            self.numbers.insert(o.id, (draw, number));
         }
     }
-}
-
-/// The HQ badge of every HQ organization: its number's badge of the nation's list.
-fn hq_badges(w: &aa_play::World, art: &mut BannerArt) -> HashMap<u32, String> {
-    let mut numbers = std::mem::take(&mut art.hq_numbers);
-    numbers.update(w, &art.badges);
-    let mut out = HashMap::new();
-    for o in w.orgs.iter().filter(|o| o.alive) {
-        let Some((_, Some(n))) = numbers.numbers.get(&o.id) else { continue };
-        let Some(k) = w.kingdoms.iter().find(|k| k.id == o.kingdom) else { continue };
-        if let Some(badge) = art.badges.get(&lower(&k.nation)).and_then(|l| l.get(*n)) {
-            out.insert(o.id, badge.clone());
-        }
-    }
-    art.hq_numbers = numbers;
-    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -423,7 +566,8 @@ pub fn update(
     sel: Res<Selecting>,
     time: Res<Time>,
     flash: Res<super::objectives::ViewFlash>,
-    cameras: Query<&GlobalTransform, With<NativeCamera>>,
+    cameras: Query<(&GlobalTransform, &NativeCamera)>,
+    sun: Option<Res<crate::look::SceneSun>>,
     views: Query<(&ActorView, &GlobalTransform)>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -434,15 +578,31 @@ pub fn update(
     if !art.loaded {
         art.load(&front, &mut images, &mut materials, &mut meshes);
     }
-    let Ok(cam) = cameras.single() else { return };
+    let Ok((cam, camera)) = cameras.single() else { return };
     let cam_rot = cam.compute_transform().rotation;
     let up = cam_rot * Vec3::Y;
     let toward = cam_rot * Vec3::Z;
-    let eye = cam.translation();
+    let ambient = sun.map(|s| s.current(Some(&b))).map_or([1.; 3], |s| s.ambient.map(|x| x * s.dimmer));
     let w = &b.world;
+    // Keep the cache bounded during a scripted change of sunlight.
+    let mut tint_changed = art.tints.len() != w.kingdoms.len();
+    art.tints.resize(w.kingdoms.len(), [0; 3]);
+    for (kingdom, old) in w.kingdoms.iter().zip(&mut art.tints) {
+        let tint = player_tint(kingdom.color, &w.data.kingdom_colors, ambient);
+        tint_changed |= tint != *old;
+        *old = tint;
+    }
+    if tint_changed {
+        let BannerArt { composed, tints, .. } = &mut *art;
+        composed.retain(|key, _| tints.contains(&key.color));
+    }
+    if b.is_added() {
+        art.raise.clear();
+    }
+    art.raise.resize(w.orgs.len(), None);
+    let now = w.time + crate::session::tick_fraction(&b) * aa_play::DT;
     let data = &front.ui.store.root;
     let view_pos: HashMap<u32, Vec3> = views.iter().map(|(v, tf)| (v.id, tf.translation())).collect();
-    let badges = hq_badges(w, &mut art);
     let flash_on = (time.elapsed_secs() / FLASH_SECONDS) as u64 % 2 == 0;
     // Focused organizations (0x458ED0): focus VFX (`banner_focus_vfx`,
     // BannerFocus.NIF) runs only for view flags 0x8000 (hovered / drag-box
@@ -473,7 +633,8 @@ pub fn update(
     for o in w.orgs.iter().filter(|o| o.alive && aa_play::fog::org_visible(w, o.id, Some(b.local))) {
         let def = w.data.def(o.def);
         let Some(info) = art.things.get(&lower(&def.id)).cloned() else { continue };
-        let Some(k) = w.kingdoms.iter().find(|k| k.id == o.kingdom) else { continue };
+        let Some(index) = w.kingdoms.iter().position(|k| k.id == o.kingdom) else { continue };
+        let k = &w.kingdoms[index];
         let nation = lower(&k.nation);
         // banner ids: the thing's own, else the nation's (use_faction_banner)
         let prefix = info
@@ -510,7 +671,11 @@ pub fn update(
             }
         };
         let ground = w.ground(centre);
-        let pos = to_render(Vec3::new(centre.x, centre.y, ground.z + info.z_offset));
+        let raised = art.raise_settings.map_or(0.0, |(height, duration)| {
+            let moving = aa_play::movement::banner_moving(w, o.id);
+            lift(&mut art.raise[o.id as usize], moving, now, height, duration)
+        });
+        let pos = to_render(Vec3::new(centre.x, centre.y, ground.z + info.z_offset + raised));
         // layers in AABanner decal order
         let mut layers = vec![format!("Organizations/Banners/{prefix}BannerBase.png")];
         let routing = combat.is_some_and(|c| c.routing.is_some());
@@ -539,24 +704,24 @@ pub fn update(
         }
         // the HQ badge: the HQ organization's own, else its HQ's
         let hq_org = o.hq.and_then(|h| w.actor(h)).and_then(|a| a.org);
-        if let Some(badge) = badges.get(&o.id).or(hq_org.and_then(|h| badges.get(&h))) {
-            layers.push(badge.clone());
+        if let Some(badge) = regiment_badge(w, o, hq_org) {
+            layers.push(badge);
         }
-        let key = Key { color: k.color, layers };
+        let key = Key { color: art.tints[index], layers };
         let m = art.material(data, &key, &mut images, &mut materials);
         if shown_org == Some(o.id) {
             art.selected = Some(m.clone());
         }
-        if selected.contains(&o.id) {
+        if selected.contains(&o.id) || (b.selection.len() == 1 && hq_org.is_some() && hq_org == shown_org) {
             art.by_org.insert(o.id, m.clone());
         }
-        // constant screen size (banner_focus_vfx constant_screen_size; the
-        // original banners keep their screen size over the zoom range, see
-        // the module notes): the model size at the default zoom's distance
-        let k = (pos - eye).length() / REFERENCE_DISTANCE;
+        // 0x44EAD1..0x44EB3B: Camera +0x208 is the zoom. The attachment
+        // offset is banner max Z times zoom, vertically in the world.
+        let k = camera.zoom;
         let size = art.size * k;
-        want.push((m, Transform::from_translation(pos).with_rotation(cam_rot).with_scale(Vec3::new(size, size, 1.0))));
-        placed.push((o.id, pos, size * 0.5));
+        let center = pos + cam_rot * art.banner_center.extend(0.) * k;
+        want.push((m, Transform::from_translation(center).with_rotation(cam_rot).with_scale(Vec3::new(size, size, 1.0))));
+        placed.push((o.id, center, size * 0.5));
         let relation = aa_play::setup::relation(w, Some(b.local), Some(o.kingdom)) as usize;
         if focused.contains(&o.id) {
             if let Some(f) = art.focus.get(relation.min(3)).cloned() {
@@ -566,9 +731,11 @@ pub fn update(
         }
         if selected.contains(&o.id) && !art.morale.is_empty() {
             let frames = &art.morale;
-            let i = ((1.0 - o.morale.clamp(0.0, 1.0)) * (frames.len() - 1) as f32).round() as usize;
+            let maximum = combat.filter(|c| c.initialized).map_or(1., |c| c.morale_max);
+            let i = morale_frame(o.morale, maximum, frames.len());
             let s = art.morale_size * k;
-            want.push((frames[i.min(frames.len() - 1)].clone(), Transform::from_translation(pos + up * MORALE_OVER_BANNER * k).with_rotation(cam_rot).with_scale(s.extend(1.0))));
+            let at = morale_position(pos, up, k, art.banner_top, art.morale_center);
+            want.push((frames[i].clone(), Transform::from_translation(at).with_rotation(cam_rot).with_scale(s.extend(1.0))));
         }
     }
     art.placed = placed;

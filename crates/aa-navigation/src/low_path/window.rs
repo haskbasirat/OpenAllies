@@ -259,7 +259,7 @@ impl Window {
 
 /// 0x53A820 with the rectangle {x0, y0, x1, y1}: first edge (bottom, right,
 /// top, left) crossed by segment a->b, interpolated from `a`.
-fn intersect(rect: [u32; 4], a: [u32; 2], b: [u32; 2], p: Precision) -> Result<Option<[u32; 2]>> {
+pub fn intersect(rect: [u32; 4], a: [u32; 2], b: [u32; 2], p: Precision) -> Result<Option<[u32; 2]>> {
     let [x0, y0, x1, y1] = rect;
     let edges = [
         ([x0, y0], [x1, y0]),

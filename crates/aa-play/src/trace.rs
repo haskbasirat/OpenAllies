@@ -81,6 +81,34 @@ pub struct SEntry {
     pub tick: u32,
     pub kind: SKind,
     pub value: u32,
+    /// Live game identity at the draw site, before removal or a slot swap.
+    /// Diagnostic metadata alone. Never part of the synchronization hash.
+    #[serde(skip)]
+    pub subject: Option<u32>,
+}
+
+/// Simulation observations comparable to lines in the supplied game's logs.
+/// All identifiers are full native IDs at the time of the event. Independent
+/// of the synchronized stream, the ordinary HUD, saves and network packets.
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Observation {
+    Owner { id: u32, side: String },
+    Swap { old: String, id: u32, new: String, spare: u32 },
+    Reattach { id: u32, point: [f32; 2] },
+    OutsideRange { id: u32, attacker: u32 },
+}
+
+/// Log both the city and each dependent block at the moment it changes
+/// hands. Use the map's side ID, since inactive slots can leave gaps.
+pub(crate) fn observe_owner(world: &mut crate::World, actor: u32, kingdom: u32) {
+    let Some(log) = &mut world.trace.observations else { return };
+    if let (Some(unit), Some(side)) = (
+        world.ids.actor(actor),
+        world.ids.kingdom_slot(kingdom).and_then(|s| world.map.slots.get(s)),
+    ) {
+        log.push(Observation::Owner { id: unit.raw(), side: side.id.clone() });
+    }
 }
 
 /// The world after one tick.
@@ -103,6 +131,9 @@ pub struct TickDigest {
 /// S-log emulation and digests (`World::trace`).
 #[derive(Clone, Debug, Serialize)]
 pub struct Trace {
+    /// Enabled and drained only by the headless diagnostic observer.
+    #[serde(skip)]
+    pub observations: Option<Vec<Observation>>,
     /// Rolling S hash.
     pub s_hash: i32,
     /// Index the next S entry gets.
@@ -128,6 +159,7 @@ impl Trace {
     /// 0x77D900 reset(index, hash): the next entry gets `index + 1`.
     pub fn new(initial_index: i32, initial_hash: i32) -> Self {
         Self {
+            observations: None,
             s_hash: initial_hash,
             s_end: initial_index.wrapping_add(1),
             log: None,
@@ -162,7 +194,14 @@ impl Trace {
         self.s_hash = aa_orders::net::sync::step(self.s_hash, kind.hashed(value));
         self.s_end = self.s_end.wrapping_add(1);
         if let Some(log) = &mut self.log {
-            log.push(SEntry { tick: self.tick, kind, value });
+            log.push(SEntry { tick: self.tick, kind, value, subject: None });
+        }
+    }
+    /// Annotate only the immediately preceding getter while retaining a stream.
+    pub(crate) fn attribute_getter(&mut self, id: Option<u32>) {
+        if let Some(entry) = self.log.as_mut().and_then(|log| log.last_mut()) {
+            debug_assert!(matches!(entry.kind, SKind::RngGetter(_)));
+            entry.subject = id;
         }
     }
     /// The S entries of one executed decree (admin tick, before its effect):
@@ -174,7 +213,7 @@ impl Trace {
         }
         self.s_end = self.s_end.wrapping_add(1);
         if let Some(log) = &mut self.log {
-            log.push(SEntry { tick: self.tick, kind: SKind::DecreeName, value: id });
+            log.push(SEntry { tick: self.tick, kind: SKind::DecreeName, value: id, subject: None });
         }
         self.decree_names.entry(id).or_insert_with(|| name.to_vec());
         self.log(SKind::Int(DECREE_ID_LABEL), id);

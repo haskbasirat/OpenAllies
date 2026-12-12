@@ -65,6 +65,11 @@ pub trait DetectionComponentWorld: ZoneObjectWorld {
     /// component +0xB0 +0x24, denizen threats `0x569300`, and the +0x70
     /// object when SVar [B39AB0]+0x1C8 is set).
     fn reveal_sources(&mut self, actor: ActorKey) -> Result<u32>;
+    /// 0x56EDC0 reads +118/+130 from the supplied member. The Mind,
+    /// Defender and denizen belong to the detection owner even in this call.
+    fn member_reveal_sources(&mut self, member: ActorKey) -> Result<u32> {
+        self.reveal_sources(member)
+    }
     /// Actor `+0x7C` organization member array (org +0x28, count +0x2C,
     /// nulls kept), `None` without an organization.
     fn organization_slots(&mut self, actor: ActorKey) -> Result<Option<Vec<ActorKey>>>;
@@ -213,7 +218,7 @@ pub fn update_reveal_mask<W: DetectionComponentWorld + ?Sized>(
                 return Err(Error::NativeNull("organization member +0x80"));
             }
             if byte != 0 {
-                mask |= w.reveal_sources(m)?;
+                mask |= w.member_reveal_sources(m)?;
             }
         }
     }

@@ -238,6 +238,51 @@ fn key_of(raw: u32) -> Option<Key> {
     }
 }
 
+/// 0x58AAC2 (Supply constructor) and 0x4E62C1 (AddActor) both prepend
+/// the actor to Kingdom +0x264. Zone activation and refresh leave it in place.
+pub(crate) fn register_source(world: &mut World, a: ActorId) {
+    let Some(owner) = world.actors[a as usize].kingdom else { return };
+    let list = &mut world.books.kingdom_mut(owner, world.data.resources.len()).supply_sources;
+    aa_actors::supply_state::register_source(list, aa_actors::ActorId::from_raw(raw(Key::Actor(a))));
+}
+
+/// 0x58A9D2 (Supply destructor) and 0x4E4775 (RemoveActor).
+pub(crate) fn unregister_source(world: &mut World, a: ActorId) {
+    let actor = &world.actors[a as usize];
+    if !world.data.def(actor.def).has_supply {
+        return;
+    }
+    if let Some(owner) = actor.kingdom
+        && let Some(book) = world.books.kingdoms.get_mut(owner as usize)
+    {
+        book.supply_sources.retain(|id| id.raw() != raw(Key::Actor(a)));
+    }
+}
+
+/// 0x4D8450 removes the actor from the old kingdom before adding it
+/// to the new one. An unfinished building does not yet have slot 11.
+pub(crate) fn assign_owner(world: &mut World, a: ActorId, owner: KingdomId) {
+    let actor = &world.actors[a as usize];
+    if actor.kingdom == Some(owner) {
+        return;
+    }
+    let supply = !actor.removed && world.data.def(actor.def).has_supply && !assembling(world, a);
+    if supply {
+        unregister_source(world, a);
+    }
+    world.actors[a as usize].kingdom = Some(owner);
+    if supply {
+        register_source(world, a);
+    }
+}
+
+pub(crate) fn registered_sources(world: &World, owner: KingdomId) -> impl Iterator<Item = ActorId> + '_ {
+    world.books.kingdom(owner).into_iter().flat_map(|b| &b.supply_sources).filter_map(|id| match key_of(id.raw()) {
+        Some(Key::Actor(a)) => Some(a),
+        _ => None,
+    })
+}
+
 fn tile_xy(map: &crate::map::GameMap, p: Vec2) -> (i32, i32) {
     match tile_index(map, p) {
         Some(t) => ((t % map.width) as i32, (t / map.width) as i32),
@@ -245,16 +290,34 @@ fn tile_xy(map: &crate::map::GameMap, p: Vec2) -> (i32, i32) {
     }
 }
 
-/// The supply component radius +0x10: the supply range ActorData +0x420
-/// (0x45D550 without a context) through the modifier context (0x58AA20 ->
-/// 0x45D550 -> 0x501BD0: the SUPPLY_RANGE ADD modifiers, at least the
-/// smaller of the range and ModifierAttributeClampAdd, at least 0).
-fn supply_radius(world: &World, a: ActorId) -> f32 {
-    let d = world.data.def(world.actors[a as usize].def);
-    match crate::zones::modifier_add(world, Key::Actor(a), "SUPPLY_RANGE") {
-        Some(add) => crate::zones::clamp_add(d.supply_range, add, world.data.rule_ci("ModifierAttributeClampAdd").unwrap_or(1.0)),
-        None => d.supply_range,
+/// On unpack or construction completion, 0x4D21A0 installs Supply after
+/// Properties. The constructor (0x58AA50 -> 0x45D550 with a null context)
+/// reads the definition's radius. The earlier modifier callback at 0x4FE618
+/// skipped this component when actor +8C was still null.
+pub(crate) fn building_completed(world: &mut World, a: ActorId) {
+    let owner = world.actors[a as usize].kingdom;
+    let add = crate::zones::modifier_add(world, Key::Actor(a), "SUPPLY_RANGE");
+    world.books.actor_mut(a).deferred_supply_modifier = owner.zip(add.filter(|&v| v != 0.0).map(f32::to_bits));
+    supplier_tick(world, a, 0.0);
+}
+
+/// 0x58AE10 uses the stored +10 radius. Only a SUPPLY_RANGE change
+/// (0x4FE62B -> 0x58AA20) applies the current context to a late component.
+fn supply_radius(world: &mut World, a: ActorId) -> f32 {
+    let actor = &world.actors[a as usize];
+    let base = world.data.def(actor.def).supply_range;
+    let add = crate::zones::modifier_add(world, Key::Actor(a), "SUPPLY_RANGE");
+    if let Some(initial) = world.books.actor(a).and_then(|b| b.deferred_supply_modifier) {
+        if actor.kingdom.zip(add.map(f32::to_bits)) == Some(initial) {
+            return base;
+        }
+        world.books.actor_mut(a).deferred_supply_modifier = None;
     }
+    add.map_or(base, |value| crate::zones::clamp_add(base, value, world.data.rule_ci("ModifierAttributeClampAdd").unwrap_or(1.0)))
+}
+
+fn assembling(world: &World, a: ActorId) -> bool {
+    crate::zones::unpacking(world, a) || world.books.actor(a).is_some_and(|b| b.constructing)
 }
 
 /// ActorData fields of the supply code.
@@ -299,8 +362,8 @@ fn snapshot(world: &World, e: Option<&Engine>, key: Key) -> Option<SupplyActor> 
                 flags8: u32::from(!x.alive),
                 states,
                 definition: definition(d),
-                // +0x8C: not assembled while unpacking (0x4D21A0)
-                supply: (d.has_supply && !crate::zones::unpacking(world, a)).then(|| SupplyComponent {
+                // 0x4D21A0 omits +8C during construction and unpacking.
+                supply: (d.has_supply && !assembling(world, a)).then(|| SupplyComponent {
                     radius: F32Bits(slot.and_then(|s| s.supply_radius).unwrap_or(d.supply_range.to_bits())),
                     dirty: slot.is_some_and(|s| s.supply_dirty),
                     stockpile: F32Bits::from_f32(b.map_or(0.0, |b| b.supply_stock)),
@@ -315,7 +378,7 @@ fn snapshot(world: &World, e: Option<&Engine>, key: Key) -> Option<SupplyActor> 
                 city_flag20: (has(d, CITY_SLOT) || d.city).then(|| b.is_some_and(|b| b.city_siege)),
                 // +0x118 is read for an organization only (0x4D0A80)
                 word_118: false,
-                word_128: world.combat.actor(a).is_some_and(|c| !c.bombarding.is_empty()),
+                word_128: world.combat.actor(a).is_some_and(|c| !c.attacked_by.is_empty()),
                 word_d8: has(d, HQ_SLOT),
                 gtid_d0: 0,
                 kingdom: x.kingdom,
@@ -347,7 +410,7 @@ fn snapshot(world: &World, e: Option<&Engine>, key: Key) -> Option<SupplyActor> 
                 properties_flag20: (has(d, PROPERTIES_SLOT) || d.components == 0).then(|| crate::special_ops::org_has_flag(world, o, "SUPPLIED")),
                 city_flag20: None,
                 word_118: engaged,
-                word_128: world.combat.org(o).is_some_and(|c| !c.bombarding.is_empty()),
+                word_128: world.combat.org(o).is_some_and(|c| !c.attacked_by.is_empty()),
                 // +0xD8: an HQ (its HQComponent)
                 word_d8: has(d, HQ_SLOT),
                 // +0xD0: the HQ it is attached to (0x44DEE0 resolves it)
@@ -618,10 +681,15 @@ pub fn supplier_tick(world: &mut World, a: ActorId, elapsed: f32) {
 
 fn supplier_tick_inner(world: &mut World, a: ActorId, elapsed: f32, loading_upto: Option<ActorId>) {
     let Some(x) = world.actors.get(a as usize) else { return };
-    if x.removed || !world.data.def(x.def).has_supply {
+    if x.removed || !world.data.def(x.def).has_supply || assembling(world, a) {
         return;
     }
     let first = !world.books.actor(a).is_some_and(|b| b.supply_started);
+    // Restored actors and deferred assembly reach InitExisting here.
+    // A fresh creation may already have registered in its constructor.
+    if first {
+        register_source(world, a);
+    }
     let r = supply_radius(world, a).to_bits();
     if let Some(mut e) = crate::fog::take_engine(world) {
         e.observe_update(world);
@@ -673,12 +741,11 @@ fn update_state(world: &mut World, key: Key) {
     run(world, key, |b, k| native::update_supply_state(b, k).map(|_| ()));
 }
 
-/// State 20 (under siege). The original takes it at its refresh points and keeps it
-/// between them: a hit (0x5625C0, before the hit's own record, so the first hit of a
-/// quiet thing does not set it), a death 0x4D7960 and a once-a-second tick: on Berlin2v2_1
-/// it falls 7 to 8 s after the last hit (UnderSiegeRecentlyDamagedSeconds = 7), on members
-/// and on blocks. Members use the Element tick and buildings the Construction
-/// tick. Things without either refresh still answer at the time of asking.
+/// State 20 (under siege) persists between refreshes. Construction reacts
+/// to the first hit immediately, while members sample their damage record
+/// on the Element tick. The periodic refresh clears the state 7 to 8 seconds
+/// after the last hit on Berlin2v2_1. Things without either refresh still
+/// answer at the time of asking.
 pub fn under_siege(world: &World, a: ActorId) -> bool {
     if !world.actors.get(a as usize).is_some_and(|x| x.alive) {
         return false;
@@ -702,7 +769,7 @@ pub(crate) fn siege_now(world: &World, st: &crate::combat::CombatState, a: Actor
         return false;
     }
     let c = st.actor(a);
-    if world.books.actor(a).is_some_and(|b| b.city_siege) || c.is_some_and(|c| !c.bombarding.is_empty()) {
+    if world.books.actor(a).is_some_and(|b| b.city_siege) || c.is_some_and(|c| !c.attacked_by.is_empty()) {
         return true;
     }
     c.and_then(|c| c.last_hit).is_some_and(|(_, t)| {
@@ -784,7 +851,7 @@ fn tick_inner(world: &mut World, loading: bool) {
     relay_links_follow_the_swap(world);
     for a in 0..world.actors.len() as ActorId {
         let x = &world.actors[a as usize];
-        if !x.removed && world.data.def(x.def).has_supply && !world.books.actor(a).is_some_and(|b| b.supply_started) && !crate::zones::unpacking(world, a) {
+        if !x.removed && world.data.def(x.def).has_supply && !world.books.actor(a).is_some_and(|b| b.supply_started) && !assembling(world, a) {
             supplier_tick_inner(world, a, 0.0, loading.then_some(a));
         }
     }
@@ -1152,14 +1219,16 @@ pub fn city_tick(world: &mut World, c: ActorId) {
     }
     let Some(Some(w)) = host.captured else { return };
     crate::combat::remove_actor_technologies(world, c);
-    world.actors[c as usize].kingdom = Some(w);
+    assign_owner(world, c, w);
+    crate::trace::observe_owner(world, c, w);
     crate::combat::add_actor_technologies(world, c);
     world.events.push(crate::world::Event::Captured { actor: c, kingdom: w });
     // 0x4D8450 -> 0x5643A0: City+10, the blocks, go with it.
     for b in world.books.actor(c).map(|k| k.city_blocks.clone()).unwrap_or_default() {
         if world.actors.get(b as usize).is_some_and(|a| !a.removed) {
             crate::combat::remove_actor_technologies(world, b);
-            world.actors[b as usize].kingdom = Some(w);
+            assign_owner(world, b, w);
+            crate::trace::observe_owner(world, b, w);
             crate::combat::add_actor_technologies(world, b);
         }
     }

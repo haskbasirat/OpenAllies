@@ -51,6 +51,9 @@ fn data() -> (GameData, Ids) {
         speed_max: 2.5,
         actor_data: true,
         destructible: true,
+        // All five infantry definitions set Thing +8 bit 14. Area
+        // traversal (4C9C90) requires it via eligibility (4C8740).
+        targetable: true,
         components: components(&["BodyComponent", "ElementComponent", "MoverComponent"]),
         ..Default::default()
     };
@@ -207,6 +210,59 @@ fn bombard_approaches_until_in_range_then_shells_the_point() {
 }
 
 #[test]
+fn a_delayed_bombard_keeps_its_original_event_after_stop() {
+    let (mut w, ids) = world();
+    // A mobile unit can receive Stop. Stationary bunkers lack a mover.
+    Arc::make_mut(&mut w.data).defs[ids.gunner as usize].weapons[0].projectile_life = 4.0 * aa_play::DT;
+    let point = Vec2::new(120.0, 100.0);
+    let source = aa_play::production::spawn_single(&mut w, ids.gunner, Some(0), Vec2::new(100.0, 100.0), 0.0);
+    let target = aa_play::production::spawn_single(&mut w, ids.soldier, Some(1), point, 0.0);
+    let units = vec![Unit::Actor(source)];
+    w.step(vec![Command::Bombard { kingdom: 0, units: units.clone(), target: AbilityTarget::Point(point) }]);
+    for _ in 0..32 {
+        if !w.combat.projectiles.is_empty() { break; }
+        w.step(vec![]);
+    }
+    assert_eq!(w.combat.projectiles.len(), 1);
+    assert_eq!(w.combat.projectiles[0].event_kind, 3);
+    w.step(vec![Command::Stop { kingdom: 0, units }]);
+    assert_eq!(refused(&w), None);
+    assert!(w.combat.actor(source).unwrap().task.is_none());
+    assert_eq!(w.actors[target as usize].health, 100.0);
+    for _ in 0..8 {
+        if w.combat.projectiles.is_empty() { break; }
+        w.step(vec![]);
+    }
+    assert!(w.actors[target as usize].health < 100.0);
+    use aa_play::combat::TargetRef;
+    let hit = w.combat.actor(target).unwrap();
+    assert_eq!(hit.attacked_by, [TargetRef::Actor(source)]);
+    assert!(hit.bombarding.is_empty());
+    let fired = w.combat.actor(source).unwrap();
+    assert!(fired.attacked_by.is_empty());
+    assert_eq!(fired.bombarding.len(), 1);
+    assert_eq!(fired.bombarding[0].target, TargetRef::Actor(target));
+}
+
+#[test]
+fn area_damage_skips_a_non_targetable_body_at_the_same_point() {
+    let (mut w, ids) = world();
+    let data = Arc::make_mut(&mut w.data);
+    let other = data.defs.len() as u32;
+    data.defs.push(Def { id: "untargetable".into(), targetable: false, ..data.defs[ids.soldier as usize].clone() });
+    let point = Vec2::new(120.0, 100.0);
+    let bunker = aa_play::production::spawn_single(&mut w, ids.bunker, Some(0), Vec2::new(100.0, 100.0), 0.0);
+    let soldier = aa_play::production::spawn_single(&mut w, ids.soldier, Some(1), point, 0.0);
+    let protected = aa_play::production::spawn_single(&mut w, other, Some(1), point, 0.0);
+    w.step(vec![Command::Bombard { kingdom: 0, units: vec![Unit::Actor(bunker)], target: AbilityTarget::Point(point) }]);
+    for _ in 0..32 {
+        w.step(vec![]);
+    }
+    assert!(w.actors[soldier as usize].health < 100.0);
+    assert_eq!(w.actors[protected as usize].health, 100.0);
+}
+
+#[test]
 fn bombard_refusals_and_a_new_order_ends_it() {
     let (mut w, ids) = world();
     let battery = aa_play::production::spawn_organization(&mut w, ids.battery, 0, Vec2::new(40.0, 128.0), 0.0, None);
@@ -346,6 +402,77 @@ fn repairing_a_structure_under_construction_finishes_it() {
     w.actors[depot as usize].health = 10.0;
     w.step(vec![Command::Repair { kingdom: 0, units: vec![Unit::Org(battery)], target: depot }]);
     assert_eq!(refused(&w).as_deref(), Some("nothing selected can repair that"));
+}
+
+#[test]
+fn active_construction_samples_heals_in_its_bucket_and_expires_at_equality() {
+    let (mut w, ids) = world();
+    Arc::make_mut(&mut w.data).rules.insert("ActiveConstructionTimeout".into(), 1.0);
+    let depot = aa_play::production::spawn_single(&mut w, ids.depot, Some(0), Vec2::new(100.0, 100.0), 0.0);
+    w.books.actor_mut(depot).constructing = true;
+    w.actors[depot as usize].health = 1.0;
+    let active = |w: &World| aa_play::orders::mask::state_bits(w, Unit::Actor(depot)) & (1 << 32) != 0;
+    for _ in 0..16 {
+        w.step(vec![]);
+        assert!(!active(&w));
+    }
+    w.books.actor_mut(depot).last_heal_time = Some(w.time);
+    for _ in 0..16 {
+        w.step(vec![]);
+        if active(&w) {
+            break;
+        }
+    }
+    assert!(active(&w));
+    let last = f32::from_bits(w.clock.begin.0);
+    w.books.actor_mut(depot).last_heal_time = Some(last);
+    for _ in 1..16 {
+        w.step(vec![]);
+        assert!(active(&w));
+    }
+    w.step(vec![]);
+    assert_eq!(f32::from_bits(w.clock.begin.0) - last, 1.0);
+    assert!(!active(&w));
+    assert!(w.books.actor(depot).unwrap().constructing);
+}
+
+#[test]
+fn constructing_an_element_building_defers_its_mind_and_queue_entries() {
+    use aa_play::scheduler::{EVERY_SECOND, Owner};
+    use aa_play::trace::{SKind, sites};
+
+    let (mut w, ids) = world();
+    // The stock German artillery bunker is an Element as well as a structure.
+    let d = &mut Arc::make_mut(&mut w.data).defs[ids.depot as usize];
+    d.components |= components(&["PropertiesComponent", "DetectionComponent", "ElementComponent", "EconomyComponent"]);
+    d.supply_required = true;
+    w.books.kingdom_mut(0, w.data.resources.len());
+    let crew = aa_play::production::spawn_organization(&mut w, ids.engineers, 0, Vec2::new(96.0, 100.0), 0.0, None);
+    let builder = w.orgs[crew as usize].members[0];
+    w.trace.record(true);
+    let depot = aa_play::construct::build_actor(&mut w, builder, ids.depot, Vec2::new(100.0, 100.0), 0.0).unwrap();
+    let slots = |w: &World| {
+        let mut slots: Vec<_> = w.sched.entries(EVERY_SECOND).into_iter().flatten().filter_map(|owner| match owner {
+            Owner::Component(a, slot) if a == depot => Some(slot),
+            _ => None,
+        }).collect();
+        slots.sort_unstable();
+        slots
+    };
+    assert_eq!(w.actors[depot as usize].health, 1.0);
+    assert_eq!(slots(&w), [6, 15, 22]);
+    assert!(!w.trace.entries().any(|(_, kind, _)| kind == SKind::RngGetter(sites::MIND_JITTER)));
+    w.step(vec![Command::Repair { kingdom: 0, units: vec![Unit::Org(crew)], target: depot }]);
+    for _ in 0..(16 * 60) {
+        w.step(vec![]);
+        if !w.books.actor(depot).unwrap().constructing {
+            break;
+        }
+    }
+    assert_eq!(w.actors[depot as usize].health, 200.0);
+    assert_eq!(w.books.actor(depot).unwrap().last_heal_time, Some(f32::from_bits(w.clock.begin.0)));
+    assert_eq!(slots(&w), [6, 8, 9, 15, 22]);
+    assert_eq!(w.trace.entries().filter(|(_, kind, _)| *kind == SKind::RngGetter(sites::MIND_JITTER)).count(), 1);
 }
 
 #[test]

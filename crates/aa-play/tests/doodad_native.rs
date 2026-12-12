@@ -60,8 +60,9 @@ fn breakable_step_is_the_original_0x58fa30() {
             regrow_sink_duration: float(c, "sink"),
             regrow_dead_duration: float(c, "dead"),
             regrow_grow_duration: float(c, "grow"),
+            ..Default::default()
         };
-        let words = BreakableWords { state: bits(c, "state"), time: float(c, "time"), grow_start: float(c, "grow_start"), scale: float(c, "scale") };
+        let words = BreakableWords { state: bits(c, "state"), time: float(c, "time"), grow_start: float(c, "grow_start"), scale: float(c, "scale"), ..Default::default() };
         let out = breakable_step(words, float(c, "now"), &d);
         let log = ops(want);
         assert_eq!(out.cancelled, log.contains(&"cancel"), "case {i}: cancel");

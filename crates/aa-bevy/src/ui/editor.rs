@@ -1098,10 +1098,7 @@ mod tests {
     fn installed_brush_widgets_paint_and_undo_a_stroke() {
         let root = PathBuf::from(std::env::var_os("AA_GAME_ROOT").unwrap()).join("reconstruction");
         let mut ui = Ui::new(
-            aa_ui::fs::DataRoot::with_overlay(
-                root.join("assets/original/Data"),
-                root.join("native-game/runtime-expanded-v14/Data"),
-            ),
+            aa_ui::fs::DataRoot::expanded(&root),
             aa_ui::layout::Screen {
                 width: 1024,
                 height: 768,

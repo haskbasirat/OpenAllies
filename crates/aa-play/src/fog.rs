@@ -193,6 +193,15 @@ pub fn take_engine(world: &mut World) -> Option<Engine> {
     }
 }
 
+/// A modifier change updates existing Detection components immediately.
+/// The scheduled tick still owns zone placement and visibility changes.
+pub(crate) fn kingdom_properties_changed(world: &mut World, kingdom: KingdomId) {
+    if let Some(mut engine) = world.fog.engine.take() {
+        engine.refresh_kingdom_detection(world, kingdom);
+        world.fog.engine = Some(engine);
+    }
+}
+
 /// The Detection component's queue-1 Tick `0x56F140` of an actor or an
 /// organization (its Updatable +0x14, one second in its bucket; the
 /// scheduler's delivery): the moves since the last observe first.
@@ -208,12 +217,11 @@ pub fn detection_delivery(world: &mut World, key: crate::zones::Key) {
 
 /// Element Tick `0x570B90` of member `a` (its Updatable +0x14, one second in
 /// its bucket, registered by `0x563FD0`): `0x5709D0`, then the detached teleport
-/// (`crate::movement`). `0x4D6660` takes state 20 here ([`crate::supply`]).
+/// (`crate::movement`). The siege refresh follows those steps.
 pub fn element_delivery(world: &mut World, a: ActorId) {
     world.fog.element_leaf = true;
     let Some(mut e) = take_engine(world) else {
-        let wanted = crate::supply::siege_now(world, &world.combat, a);
-        crate::movement::update_actor_siege(world, a, wanted);
+        element_siege(world, a);
         return;
     };
     e.observe_update(world);
@@ -237,6 +245,20 @@ pub fn element_delivery(world: &mut World, a: ActorId) {
         {
             crate::movement::member_attached(world, o, a);
         }
+    }
+    element_siege(world, a);
+}
+
+/// 0x570B90 calls 0x4D6660 only without an assembled Denizen (+0x88).
+/// Even an empty Denizen with no scheduled update counts. For a deployed
+/// HQ, Construction refreshes siege in its own one-second bucket instead.
+fn element_siege(world: &mut World, a: ActorId) {
+    let Some(actor) = world.actors.get(a as usize) else { return };
+    if world.data.def(actor.def).components & (1 << crate::denizen::SLOT) != 0
+        && !crate::zones::unpacking(world, a)
+        && !world.books.actor(a).is_some_and(|b| b.constructing)
+    {
+        return;
     }
     let wanted = crate::supply::siege_now(world, &world.combat, a);
     crate::movement::update_actor_siege(world, a, wanted);
@@ -367,6 +389,15 @@ fn settle(world: &mut World) {
 pub fn observe_now(world: &mut World) {
     if let Some(mut e) = take_engine(world) {
         e.observe(world);
+        put_engine(world, e);
+    }
+}
+
+/// Publish the creation tile before attachment. Detection defers its own
+/// zone check while city and control zones receive their entries now.
+pub(crate) fn member_created(world: &mut World, a: ActorId) {
+    if let Some(mut e) = take_engine(world) {
+        e.observe_new_member(world, a);
         put_engine(world, e);
     }
 }
@@ -628,4 +659,43 @@ pub fn shade(world: &World, viewer: Option<KingdomId>, gray: u8, out: &mut Vec<u
         TileView::Explored => gray,
         TileView::Unexplored => 255,
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::books::{DeployKind, Deployment};
+    use crate::scheduler::{self, CONSTRUCTION_SLOT, EVERY_SECOND, Owner};
+
+    #[test]
+    fn element_leaves_siege_to_construction_only_after_denizen_assembly() {
+        let mut data = crate::GameData::default();
+        data.defs.push(crate::Def {
+            components: (1 << 8) | (1 << crate::denizen::SLOT) | (1 << CONSTRUCTION_SLOT),
+            denizen: Some(Default::default()),
+            ..Default::default()
+        });
+        let mut world = World::empty(data.into(), Default::default(), 1);
+        let a = world.spawn_actor_no_overlaps(0, None, glam::Vec3::ZERO, 0.0);
+        assert!(!world.is_scheduled(Owner::Component(a, crate::denizen::SLOT)));
+        assert!(world.is_scheduled(Owner::Component(a, CONSTRUCTION_SLOT)));
+        // A last hit aged out before the Element bucket. A Denizen with
+        // no inventory still leaves the state in place until Construction.
+        world.books.actor_mut(a).saved_siege = true;
+        element_delivery(&mut world, a);
+        assert!(crate::supply::under_siege(&world, a));
+        for _ in 0..16 {
+            world.clock.advance_fragment();
+            scheduler::sync_clock(&mut world);
+            scheduler::run_queue(&mut world, EVERY_SECOND);
+        }
+        assert!(!crate::supply::under_siege(&world, a));
+        // Unpacking initially assembles Element but omits Denizen.
+        let book = world.books.actor_mut(a);
+        book.saved_siege = true;
+        book.denizen = None;
+        book.deploy = Some(Deployment { kind: DeployKind::Unpacking, into: 0, started: 0.0, done_at: 8.0 });
+        element_delivery(&mut world, a);
+        assert!(!crate::supply::under_siege(&world, a));
+    }
 }

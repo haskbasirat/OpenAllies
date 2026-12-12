@@ -26,9 +26,10 @@
 //! 0x4E0330. The state machine, the membership and the delivery follow the instructions and
 //! are compared with the film's group things and the mind-state comparison of `order_fights`.
 //! These read aa-play's state in place of the native fields, and are marked where used: the
-//! zone of slot 7 (0x515F40, `KKC_Zone` of radius +1B4) is a circle over open tiles, not a
-//! flood; the actor state bits come from `resting`, `reforming`, `under_attack`; the command
+//! zone of slot 7 (0x515F40, `KKC_Zone` of radius +1B4) uses the 0x540860 tile flood.
+//! Actor state bits come from `resting`, `reforming`, `under_attack`. The command
 //! mask is `super::mask` (0x4D1350); a lone actor's Mind does not answer the speed loop.
+mod zone;
 use super::guess;
 use crate::combat::TargetRef;
 use crate::ids::Gtid;
@@ -90,7 +91,7 @@ pub struct Group {
     /// are evened out too.
     together: bool,
     /// Zone of slot 7 (`+148[7]`): centre and radius; None is radius -1.
-    zone: Option<(Vec2, f32)>,
+    zone: Option<zone::Area>,
 }
 
 /// A selection's settings (selection +24; +18 the behaviour, +1C its group, +20
@@ -127,6 +128,9 @@ pub struct Request {
     /// Flag bit 3, `+20`.
     aux: Option<Vec2>,
     command: Command,
+    /// Selection MoveOnto markers are consumed on dispatch, but the group can
+    /// reissue its saved request after replacing a leader.
+    move_onto: Vec<crate::OrgId>,
 }
 
 impl Request {
@@ -167,7 +171,7 @@ impl Request {
             }
             _ => return None,
         };
-        Some(Self { kind, kingdom, units: units.clone(), target, position, aux, command: command.clone() })
+        Some(Self { kind, kingdom, units: units.clone(), target, position, aux, command: command.clone(), move_onto: Vec::new() })
     }
 
     /// The things named.
@@ -293,7 +297,9 @@ impl Group {
         for m in &self.members {
             let Unit::Org(o) = m.unit else { continue };
             let Some(org) = world.orgs.get(o as usize).filter(|x| x.alive) else { continue };
-            let formation = crate::player_orders::formation(world, o).and_then(|f| world.data.def(org.def).formations.get(f));
+            // A group's layout follows the shared selection (+0x70). Individual
+            // Minds can temporarily switch to different active formations (+0x74).
+            let formation = crate::player_orders::desired_formation(world, o).and_then(|f| world.data.def(org.def).formations.get(f));
             let here = formation.filter(|f| !f.group_positions.is_empty()).map(|f| (f.id.clone(), f.group_positions.clone()));
             if any && seen.as_ref().map(|s| &s.0) != here.as_ref().map(|s| &s.0) {
                 return None;
@@ -348,8 +354,8 @@ impl Group {
     fn offset_at(&self, world: &World, entry: &Entry, point: Vec2) -> Vec2 {
         let extent = [world.map.width as f32 * world.map.cell_size, world.map.height as f32 * world.map.cell_size];
         let grid = TileGrid { width: world.map.width as i32, height: world.map.height as i32, coordinate_shift: world.map.cell_size.log2() as u32, cell_size_bits: world.map.cell_size.to_bits() };
-        let zone = self.zone;
-        offset_kernel(entry.offset, self.facing, point, extent, grid, zone.is_some(), |p| zone.is_some_and(|z| in_zone(world, z, p)))
+        let zone = self.zone.as_ref();
+        offset_kernel(entry.offset, self.facing, point, extent, grid, zone.is_some(), |p| zone.is_some_and(|z| z.contains(&world.map, p)))
     }
     fn entry(&self, unit: Unit) -> Option<&Entry> {
         self.members.iter().find(|m| m.unit == unit)
@@ -377,8 +383,8 @@ impl Group {
         if request.position.is_some() && !bombards {
             return true;
         }
-        if let Some(zone) = self.zone {
-            let inside = position(world, unit).is_some_and(|p| in_zone(world, zone, p));
+        if let Some(zone) = &self.zone {
+            let inside = position(world, unit).is_some_and(|p| zone.contains(&world.map, p));
             if !inside && (request.target.is_some() || bombards) {
                 return true;
             }
@@ -527,12 +533,6 @@ fn offset_kernel(offset: Vec2, facing: Vec2, point: Vec2, extent: [f32; 2], grid
         }
     }
     last - point
-}
-
-/// 0x4F2420 on the group's zone, as a circle over open tiles (a rendition of the
-/// flood 0x540860).
-fn in_zone(world: &World, zone: (Vec2, f32), p: Vec2) -> bool {
-    p.distance_squared(zone.0) <= zone.1 * zone.1 && world.map.cell_flags(p) & (crate::map::BLOCKED | crate::map::NOT_LAND_PASSABLE) == 0
 }
 
 // ---- the group ------------------------------------------------------------
@@ -692,7 +692,14 @@ pub(super) fn formed(world: &mut World, kingdom: KingdomId, units: &[Unit]) {
 }
 
 /// 0x4DF840.
-fn run(world: &mut World, key: u32, request: Request) -> bool {
+fn run(world: &mut World, key: u32, mut request: Request) -> bool {
+    // The attack command uses a member to identify its target. Keep the
+    // group's facing, zone and offsets on the regiment's own moving anchor.
+    if let Command::Attack { target, .. } = request.command {
+        if let crate::combat::TargetRef::Org(o) = crate::combat::target_ref(world, target) {
+            request.target = Some(Unit::Org(o));
+        }
+    }
     let (center, had_command) = {
         let g = &world.orders.groups.live[&key];
         (if g.command.is_some() { g.center(world) } else { g.position }, g.command.is_some())
@@ -714,7 +721,7 @@ fn run(world: &mut World, key: u32, request: Request) -> bool {
         if leader.is_none() {
             let g = world.orders.groups.live.get_mut(&key).expect("live");
             if g.zone.is_some() {
-                g.zone = Some((center, g.radius));
+                g.zone = Some(zone::Area::new(&world.map, center, g.radius));
             }
             g.command = None;
             finish(world, key, center, true);
@@ -742,7 +749,7 @@ fn run(world: &mut World, key: u32, request: Request) -> bool {
         };
         let direction = normalize(destination - center);
         let g = world.orders.groups.live.get_mut(&key).expect("live");
-        g.zone = Some((destination, g.radius));
+        g.zone = Some(zone::Area::new(&world.map, destination, g.radius));
         g.facing = match request.aux {
             Some(a) if a != Vec2::ZERO => a,
             _ => direction,
@@ -796,6 +803,13 @@ fn give(world: &mut World, key: u32, unit: Unit, request: &Request) {
         return;
     };
     set_flag(world, key, unit, kind, request);
+    if let Unit::Org(o) = unit
+        && matches!(command, Command::Attack { .. })
+        && request.move_onto.contains(&o)
+        && !world.orders.move_onto.contains(&o)
+    {
+        world.orders.move_onto.push(o);
+    }
     deliver(world, command, request.aux);
 }
 fn set_flag(world: &mut World, key: u32, unit: Unit, kind: u32, request: &Request) {
@@ -919,7 +933,7 @@ pub fn update(world: &mut World, key: u32) {
         let g = world.orders.groups.live.get_mut(&key).expect("live");
         g.radius = radius;
         if let Some(z) = &mut g.zone {
-            z.1 = radius;
+            if z.radius != radius { *z = zone::Area::new(&world.map, z.center, radius); }
         }
     }
     formation_changed(world, key);
@@ -1036,7 +1050,7 @@ fn update_commanded(world: &mut World, key: u32) {
         }
         if let Some(p) = target_position {
             let at = clamp_552640(world, p);
-            world.orders.groups.live.get_mut(&key).expect("live").zone = Some((at, radius));
+            world.orders.groups.live.get_mut(&key).expect("live").zone = Some(zone::Area::new(&world.map, at, radius));
         }
     }
     even_speeds(world, key, &command, buffer);
@@ -1216,6 +1230,9 @@ pub fn selection(world: &mut World, command: Command) -> Option<Command> {
     let settings = world.orders.groups.settings.get(&request.kingdom).copied().unwrap_or_default();
     if settings.on && spread.is_none() {
         if let Some(key) = form(world, request.kingdom, &selected) {
+            if matches!(command, Command::Attack { .. }) {
+                request.move_onto.extend(world.orders.move_onto.iter().copied().filter(|&o| selected.contains(&Unit::Org(o))));
+            }
             run(world, key, request);
         }
         return None;
@@ -1349,6 +1366,36 @@ mod tests {
     use super::*;
 
     use serde_json::Value;
+
+    #[test]
+    fn a_group_uses_the_selected_layout_across_active_state_changes() {
+        use crate::data::{Def, Formation, GameData};
+        use crate::world::Organization;
+        use std::sync::Arc;
+
+        let layout = |name: &str, width: f32| Formation {
+            id: name.into(), positions: vec![], aggressive: false,
+            group_positions: vec![[-width, 0.0], [width, 0.0]], organized: true, herding: false,
+        };
+        let def = Def {
+            formations: vec![layout("wide", 4.0), layout("tight", 1.0)],
+            default_formation: Some(0), combat_formation: Some(1), ..Default::default()
+        };
+        let data = GameData { defs: vec![def], ..Default::default() };
+        let mut w = World::empty(Arc::new(data), Default::default(), 1);
+        for id in 0..2 {
+            w.orgs.push(Organization {
+                id, def: 0, kingdom: 0, members: vec![], hq: None, order: Order::Idle,
+                anchor: Vec2::ZERO, heading: 0.0, morale: 1.0, experience: 0.0, alive: true,
+            });
+        }
+        w.player_orders.current_formation.insert(1, Some(1));
+        let key = form(&mut w, 0, &[Unit::Org(0), Unit::Org(1)]).unwrap();
+        let g = &w.orders.groups.live[&key];
+        assert_eq!(g.formation.as_ref().unwrap().0, "wide");
+        crate::player_orders::restore_formation(&mut w, 1, 1).unwrap();
+        assert!(w.orders.groups.live[&key].common_formation(&w).is_none());
+    }
 
     /// The original's code under Unicorn at PC53 (research/phase8-orders-input/group).
     fn fixture() -> Value {

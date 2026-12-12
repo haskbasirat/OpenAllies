@@ -494,6 +494,37 @@ struct OptionInput {
     actor: Object,
 }
 
+/// A mover may already stand on the clearance point after walking around
+/// a corner. If there is no direct step, the caller can still probe the axis.
+fn direct_step(
+    from: [u32; 2],
+    to: [u32; 2],
+    minimum: u32,
+    p: Precision,
+) -> Result<Option<([u32; 2], u32)>> {
+    let dy = f(to[1])?.sub(&f(from[1])?, p)?;
+    let dx = f(to[0])?.sub(&f(from[0])?, p)?;
+    let length = st(&dx.mul(&dx, p)?.add(&dy.mul(&dy, p)?, p)?.sqrt(p)?)?;
+    if is_zero(length) || less(&f(length)?, &f(minimum)?) {
+        return Ok(None);
+    }
+    let inverse = f(st(&f(ONE)?.div(&f(length)?, p)?)?)?;
+    let unit = [st(&dx.mul(&inverse, p)?)?, st(&dy.mul(&inverse, p)?)?];
+    Ok(Some((unit, length)))
+}
+
+#[test]
+fn coincident_clearance_point_leaves_the_axis_probe_available() {
+    for p in [Precision::Single24, Precision::Double53, Precision::Extended64] {
+        let at = [3.5f32.to_bits(), 8.125f32.to_bits()];
+        let next = [4.0f32.to_bits(), at[1]];
+        assert_eq!(direct_step(at, at, HALF, p).unwrap(), None);
+        assert_eq!(direct_step(at, at, ZERO, p).unwrap(), None);
+        assert_eq!(direct_step(at, next, ONE, p).unwrap(), None);
+        assert_eq!(direct_step(at, next, HALF, p).unwrap(), Some(([ONE, ZERO], HALF)));
+    }
+}
+
 /// 0x533140: try the avoid option `axis` at `distance`. On success two
 /// (or one) kind-0 nodes are pushed to the front, +0x54 is cleared and
 /// ActionGo(0) is issued; a failed attempt changes nothing.
@@ -548,13 +579,8 @@ fn try_option<W: UaiCollisionWorld>(
     if !greater(&inner, &separation) {
         let pushed = push_out(world, closest)?;
         let at = pose(world, o.actor)?.position_bits;
-        let dy = f(pushed[1])?.sub(&f(at[1])?, p)?;
-        let dx = f(pushed[0])?.sub(&f(at[0])?, p)?;
-        let length = st(&dx.mul(&dx, p)?.add(&dy.mul(&dy, p)?, p)?.sqrt(p)?)?;
-        let inverse = f(st(&f(ONE)?.div(&f(length)?, p)?)?)?;
-        let unit = [st(&dx.mul(&inverse, p)?)?, st(&dy.mul(&inverse, p)?)?];
         let mut direct = false;
-        if !less(&f(length)?, &f(o.minimum)?) {
+        if let Some((unit, length)) = direct_step(at, pushed, o.minimum, p)? {
             let toward = f(unit[0])?
                 .mul(&f(o.collision[0])?, p)?
                 .add(&f(o.collision[1])?.mul(&f(unit[1])?, p)?, p)?;

@@ -5,17 +5,19 @@ use bevy::asset::uuid_handle;
 use bevy::pbr::{ExtendedMaterial, MaterialExtension, MaterialPlugin};
 use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, Face, ShaderType};
+use bevy::render::storage::ShaderBuffer;
 use bevy::shader::{Shader, ShaderRef};
 
 const LOOK_SHADER: Handle<Shader> = uuid_handle!("3b8e1f64-0a2c-4d7e-9b51-6c0f2e9d4a77");
+const WIND_SHADER: Handle<Shader> = uuid_handle!("78bd70b5-bd3c-4a55-a31c-2de7033631cc");
+pub(crate) const WIND_INDEX: bevy::mesh::MeshVertexAttribute = bevy::mesh::MeshVertexAttribute::new(
+    "SwivelIndex", 1974250073, bevy::render::render_resource::VertexFormat::Uint32,
+);
 /// The terrain and unit fog texture every original material samples
-/// (written by `ui::fog`): one R8 texel per `FOG_TEXEL` metres of the native
-/// ground from the map origin, 0 = visible, 255 = black.
+/// (written by `ui::fog`), 0 = visible, 255 = black.
 pub const FOG_IMAGE: Handle<Image> = uuid_handle!("8d2c5a3e-6f1b-4e07-a9c4-2b7d0e5f9a61");
-/// Fog texels per side (covers 2048 m: larger than any original map, 4x smaller upload than 1024).
-pub const FOG_SIZE: u32 = 512;
-/// Native metres per fog texel (the GMap tile).
-pub const FOG_TEXEL: f32 = 4.0;
+/// One current projected texture offset shared by all the terrain batches.
+pub(crate) const CLOUD_OFFSET: Handle<ShaderBuffer> = uuid_handle!("e71b381b-b690-427e-b575-0109c2d702b9");
 
 pub type OriginalMaterial = ExtendedMaterial<StandardMaterial, OriginalLook>;
 
@@ -28,6 +30,7 @@ pub struct OriginalLook {
     pub mask: Option<Handle<Image>>,
     /// The fog texture (always `FOG_IMAGE`).
     #[texture(103)]
+    #[sampler(111)]
     pub fog: Option<Handle<Image>>,
     /// The terrain's two NiTextureEffects (0x723E00; `params.ground`).
     #[texture(104)]
@@ -40,6 +43,12 @@ pub struct OriginalLook {
     #[texture(108)]
     #[sampler(109)]
     pub cloud: Option<Handle<Image>>,
+    #[storage(110, read_only)]
+    pub cloud_offset: Handle<ShaderBuffer>,
+    /// Only scenery batches with WIND_INDEX read this. Static materials
+    /// reuse the existing small buffer as an unused binding.
+    #[storage(112, read_only, visibility(vertex))]
+    pub swivels: Handle<ShaderBuffer>,
 }
 
 #[derive(ShaderType, Debug, Clone)]
@@ -60,8 +69,7 @@ pub struct LookParams {
     /// A `lirp` VFXTintModifier (717E40 -> 716870, the model's last stage): rgb the colour,
     /// a how far the final colour goes to it (0 = none).
     pub lirp: Vec4,
-    /// The terrain's cloud shadow: x, y repeats per metre (0 = none), z, w its motion
-    /// in repeats per second.
+    /// The terrain's cloud shadow: x, y repeats per metre (0 = none).
     pub cloud: Vec4,
 }
 
@@ -81,9 +89,18 @@ impl MaterialExtension for OriginalLook {
     fn specialize(
         _pipeline: &bevy::pbr::MaterialExtensionPipeline,
         descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor,
-        _layout: &bevy::mesh::MeshVertexBufferLayoutRef,
+        layout: &bevy::mesh::MeshVertexBufferLayoutRef,
         _key: bevy::pbr::MaterialExtensionKey<Self>,
     ) -> Result<(), bevy::render::render_resource::SpecializedMeshPipelineError> {
+        if layout.0.contains(WIND_INDEX) && descriptor.fragment.as_ref().is_some_and(|f| f.shader == LOOK_SHADER) {
+            descriptor.vertex.shader = WIND_SHADER;
+            descriptor.vertex.buffers = vec![layout.0.get_layout(&[
+                Mesh::ATTRIBUTE_POSITION.at_shader_location(0),
+                Mesh::ATTRIBUTE_NORMAL.at_shader_location(1),
+                Mesh::ATTRIBUTE_UV_0.at_shader_location(2),
+                WIND_INDEX.at_shader_location(3),
+            ])?];
+        }
         if let Some(ds) = descriptor.depth_stencil.as_mut()
             && ds.bias.constant <= -10_000_000
         {
@@ -98,16 +115,18 @@ impl Plugin for LookPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(MaterialPlugin::<OriginalMaterial>::default());
         let _ = app.world_mut().resource_mut::<Assets<Shader>>().insert(LOOK_SHADER.id(), Shader::from_wgsl(include_str!("original.wgsl"), "aa_bevy/original.wgsl"));
-        // no fog until a battle writes it; created at its final size so the
-        // GPU texture (and every material's binding of it) is reused
-        let image = Image::new(
-            bevy::render::render_resource::Extent3d { width: FOG_SIZE, height: FOG_SIZE, depth_or_array_layers: 1 },
+        let _ = app.world_mut().resource_mut::<Assets<Shader>>().insert(WIND_SHADER.id(), Shader::from_wgsl(include_str!("scene/wind.wgsl"), "aa_bevy/scene/wind.wgsl"));
+        // The first battle sets the actual dimensions using the map extent.
+        let mut image = Image::new(
+            bevy::render::render_resource::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
             bevy::render::render_resource::TextureDimension::D2,
-            vec![0; (FOG_SIZE * FOG_SIZE) as usize],
+            vec![0],
             bevy::render::render_resource::TextureFormat::R8Unorm,
             bevy::asset::RenderAssetUsages::default(),
         );
+        image.sampler = bevy::image::ImageSampler::linear();
         let _ = app.world_mut().resource_mut::<Assets<Image>>().insert(FOG_IMAGE.id(), image);
+        let _ = app.world_mut().resource_mut::<Assets<ShaderBuffer>>().insert(CLOUD_OFFSET.id(), ShaderBuffer::from(Vec4::ZERO));
     }
 }
 
@@ -248,8 +267,7 @@ pub fn load_vars(reconstruction: &std::path::Path) {
 
 /// Every numeric variable of the four files, by lower-case name.
 fn read_values(reconstruction: &std::path::Path) -> Option<std::collections::HashMap<String, Vec<f32>>> {
-    let install = reconstruction.parent()?;
-    let runtime = install.join("reconstruction/native-game/runtime-expanded-v14/Data");
+    let runtime = aa_rules::runtime::data_dir(reconstruction);
     let original = reconstruction.join("assets/original/Data");
     let mut values: std::collections::HashMap<String, Vec<f32>> = std::collections::HashMap::new();
     for (file, header) in [("AVars.tgi", "Vars"), ("AVars_AA.tgi", "Vars"), ("Game/SVars.tgi", "SVars"), ("Game/SVars_AA.tgi", "SVars")] {
@@ -363,6 +381,24 @@ impl SceneSun {
         let d = -self.direction;
         Vec3::new(d.x, d.z, -d.y).normalize_or_zero()
     }
+
+    /// Scene geometry and particles share the current World+4C sun, including
+    /// scripted colour and dimmer transitions (4EDB10 / 4ED820 / 4EDDC0).
+    pub(crate) fn current(&self, battle: Option<&crate::session::Battle>) -> Self {
+        let mut sun = self.clone();
+        if let Some(battle) = battle {
+            if let Some(([diffuse, ambient, specular], dimmer)) = aa_play::triggers::sun(&battle.world) {
+                sun.diffuse = diffuse;
+                sun.ambient = ambient;
+                sun.specular = specular;
+                sun.dimmer = dimmer;
+            }
+            if battle.paused {
+                sun.dimmer *= vars().sun_dimmer_when_paused;
+            }
+        }
+        sun
+    }
 }
 
 /// Hand the battle's sun to the scene lights every frame (43A400): the
@@ -378,25 +414,17 @@ pub fn apply_sun(
     mut lights: Query<(&mut DirectionalLight, &mut Transform)>,
 ) {
     let Some(sun) = sun.filter(|_| fixed_function()) else { return };
-    let paused = battle.as_ref().is_some_and(|b| b.paused);
-    // The World+4C Sun the map's triggers drive (sun_colors / sun_dimmer:
-    // 4EDB10 / 4ED820, moved by 4EDDC0), when the scenario runs them; else
-    // the battle's starting sun.
-    let (diffuse, ambient_colour, dimmer) = match battle.as_ref().and_then(|b| aa_play::triggers::sun(&b.world)) {
-        Some(([diffuse, ambient, _specular], dimmer)) => (diffuse, ambient, dimmer),
-        None => (sun.diffuse, sun.ambient, sun.dimmer),
-    };
-    set_sun_for_night(diffuse);
-    let dimmer = dimmer * if paused { vars().sun_dimmer_when_paused } else { 1.0 };
-    let scaled = |c: [f32; 3]| Color::linear_rgb(c[0] * dimmer, c[1] * dimmer, c[2] * dimmer);
-    let colour = scaled(ambient_colour);
+    let sun = sun.current(battle.as_deref());
+    set_sun_for_night(sun.diffuse);
+    let scaled = |c: [f32; 3]| Color::linear_rgb(c[0] * sun.dimmer, c[1] * sun.dimmer, c[2] * sun.dimmer);
+    let colour = scaled(sun.ambient);
     if ambient.color != colour || ambient.brightness != 1.0 {
         ambient.color = colour;
         ambient.brightness = 1.0;
     }
     let to_light = sun.to_light();
     for (mut light, mut transform) in &mut lights {
-        let colour = scaled(diffuse);
+        let colour = scaled(sun.diffuse);
         if light.color != colour || light.illuminance != 1.0 {
             light.color = colour;
             light.illuminance = 1.0;
@@ -455,7 +483,7 @@ pub fn model_material(m: &aa_assets::Material, texture: Option<Handle<Image>>) -
             metallic: 0.0,
             ..default()
         },
-        extension: OriginalLook { params: look_params, mask: None, fog: Some(FOG_IMAGE), detail: None, macro_map: None, cloud: None },
+        extension: OriginalLook { params: look_params, mask: None, fog: Some(FOG_IMAGE), detail: None, macro_map: None, cloud: None, cloud_offset: CLOUD_OFFSET, swivels: CLOUD_OFFSET },
     }
 }
 
@@ -478,17 +506,18 @@ pub struct GroundMaps {
     pub on: bool,
     /// The cloud shadow of the Biome's CloudInfo (0x723E00, the effect at Terrain +0x34):
     /// a projected shadow, its texture, repeats per metre (1 / cloud_scale, 50 m without
-    /// one) and its motion in repeats per second.
+    /// one) and its motion in repeats per metre travelled.
     pub cloud: Option<Handle<Image>>,
     pub cloud_per_metre: Vec2,
     pub cloud_motion: Vec2,
+    pub cloud_velocity: [f32; 2],
+    pub cloud_acceleration: f32,
 }
 
 /// `<Data>/Terrain/<biome>.tgi` as 0x4B8E80 reads it, with the v14 runtime's files
 /// before the original's; textures are the DDS mip chains of `Data/Textures/Beauty`.
 pub fn load_ground_maps(reconstruction: &std::path::Path, biome: &str, images: &mut Assets<Image>, on: bool) -> GroundMaps {
-    let install = reconstruction.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
-    let roots = [install.join("reconstruction/native-game/runtime-expanded-v14/Data"), reconstruction.join("assets/original/Data")];
+    let roots = [aa_rules::runtime::data_dir(reconstruction), reconstruction.join("assets/original/Data")];
     // A battle on a data folder reads its own first (`effects::bones::folder`).
     let folder = crate::effects::bones::folder();
     let read = |rel: &str| folder.iter().chain(roots.iter()).find_map(|r| std::fs::read(r.join(rel.trim_start_matches('/'))).ok());
@@ -511,10 +540,8 @@ pub fn load_ground_maps(reconstruction: &std::path::Path, biome: &str, images: &
     let repetition = |key: &str, default: f32| value(key).and_then(|v| v.parse::<f32>().ok()).filter(|r| *r != 0.0).unwrap_or(default);
     out.detail_per_metre = 1.0 / repetition("detail_repetition", 0.8);
     out.macro_per_metre = 1.0 / repetition("macro_repetition", 80.0);
-    // 0x723E00: direction normalized, over the scale, per axis; 0x71E020 moves the map by
-    // that times a speed that wanders between cloud_min_velocity and cloud_max_velocity on
-    // the view's own random numbers. Here it holds their middle (a labelled rendition: the
-    // wander has nothing to compare with).
+    // CloudInfo defaults are in Templates/template_terrain.tgi. 0x723E00
+    // normalizes the direction before dividing by each axis of the scale.
     let pair = |key: &str| value(key).and_then(|v| {
         let mut parts = v.split(',').map(|p| p.trim().parse::<f32>().ok());
         Some(Vec2::new(parts.next()??, parts.next()??))
@@ -527,10 +554,13 @@ pub fn load_ground_maps(reconstruction: &std::path::Path, biome: &str, images: &
         out.cloud = Some(images.add(cloud));
         let scale = pair("cloud_scale").unwrap_or(Vec2::ZERO);
         let scale = Vec2::new(if scale.x == 0.0 { 50.0 } else { scale.x }, if scale.y == 0.0 { 50.0 } else { scale.y });
-        let direction = pair("cloud_movement_direction").filter(|d| *d != Vec2::ZERO).unwrap_or(Vec2::X).normalize();
-        let speed = (number("cloud_min_velocity").unwrap_or(0.0) + number("cloud_max_velocity").unwrap_or(0.0)) * 0.5;
+        let direction = pair("cloud_movement_direction").unwrap_or(Vec2::new(-1.0, -0.5)).normalize_or_zero();
+        let min = number("cloud_min_velocity").unwrap_or(0.5);
+        let max = number("cloud_max_velocity").unwrap_or(0.5);
         out.cloud_per_metre = Vec2::ONE / scale;
-        out.cloud_motion = direction / scale * speed;
+        out.cloud_motion = direction / scale;
+        out.cloud_velocity = [min.min(max), min.max(max)];
+        out.cloud_acceleration = number("cloud_max_delta_velocity_per_sec").unwrap_or(0.0).max(0.0);
     }
     out
 }
@@ -640,6 +670,25 @@ pub fn ground_params(ground: &GroundMaps) -> Vec4 {
     )
 }
 
+/// A scenery shadow is a ground tint. Its light and fog already come
+/// from the receiving terrain. Keep the same order across material batches.
+pub fn texture_shadow(texture: Handle<Image>) -> OriginalMaterial {
+    OriginalMaterial {
+        base: StandardMaterial {
+            base_color_texture: Some(texture),
+            alpha_mode: AlphaMode::Multiply,
+            depth_bias: 12.0,
+            unlit: true,
+            cull_mode: None,
+            ..default()
+        },
+        extension: OriginalLook {
+            params: params([0.; 3], [0.; 3], [1.; 3], (0., 0.)),
+            mask: None, fog: None, detail: None, macro_map: None, cloud: None, cloud_offset: CLOUD_OFFSET, swivels: CLOUD_OFFSET,
+        },
+    }
+}
+
 /// One terrain layer: the variation texture, and for transitions the
 /// original mask with its compositor rows. `order` stacks layers.
 pub fn terrain_material(texture: Option<Handle<Image>>, color: [f32; 4], mask: Option<(Handle<Image>, [[f32; 4]; 2])>, order: usize, ground: &GroundMaps) -> OriginalMaterial {
@@ -655,7 +704,7 @@ pub fn terrain_material(texture: Option<Handle<Image>>, color: [f32; 4], mask: O
     }
     p.ground = ground_params(ground);
     if ground.cloud.is_some() {
-        p.cloud = Vec4::new(ground.cloud_per_metre.x, ground.cloud_per_metre.y, ground.cloud_motion.x, ground.cloud_motion.y);
+        p.cloud = Vec4::new(ground.cloud_per_metre.x, ground.cloud_per_metre.y, 0.0, 0.0);
     }
     OriginalMaterial {
         base: StandardMaterial {
@@ -670,7 +719,7 @@ pub fn terrain_material(texture: Option<Handle<Image>>, color: [f32; 4], mask: O
             reflectance: 0.0,
             ..default()
         },
-        extension: OriginalLook { params: p, mask: mask.map(|m| m.0), fog: Some(FOG_IMAGE), detail: ground.detail.clone(), macro_map: ground.macro_map.clone(), cloud: ground.cloud.clone() },
+        extension: OriginalLook { params: p, mask: mask.map(|m| m.0), fog: Some(FOG_IMAGE), detail: ground.detail.clone(), macro_map: ground.macro_map.clone(), cloud: ground.cloud.clone(), cloud_offset: CLOUD_OFFSET, swivels: CLOUD_OFFSET },
     }
 }
 
@@ -694,7 +743,7 @@ pub fn water_material(texture: Option<Handle<Image>>, order: usize) -> OriginalM
             reflectance: 0.0,
             ..default()
         },
-        extension: OriginalLook { params: p, mask: None, fog: Some(FOG_IMAGE), detail: None, macro_map: None, cloud: None },
+        extension: OriginalLook { params: p, mask: None, fog: Some(FOG_IMAGE), detail: None, macro_map: None, cloud: None, cloud_offset: CLOUD_OFFSET, swivels: CLOUD_OFFSET },
     }
 }
 

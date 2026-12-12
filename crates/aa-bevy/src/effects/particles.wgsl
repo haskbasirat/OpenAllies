@@ -41,8 +41,15 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         out = vec4<f32>(rgb * a, a);
     } else if blend < 1.5 {
         out = vec4<f32>(rgb * a, 0.0);
-    } else {
+    } else if blend < 2.5 {
         out = vec4<f32>(rgb, 0.0);
+    } else {
+        // Crossing sheets added by the original in gamma space. Bevy adds
+        // linear values, so distribute the estimated combined light across
+        // the sheets. Apply coverage before conversion to keep soft edges.
+        let sheets = round(blend) - 2.0;
+        let combined = clamp(tex.rgb * color.rgb * (a * sheets), vec3<f32>(0.0), vec3<f32>(1.0));
+        out = vec4<f32>(to_linear(combined) / sheets, 0.0);
     }
     if max(max(out.r, out.g), max(out.b, out.a)) < 0.002 {
         discard;

@@ -1,0 +1,162 @@
+//! View.Swivel for scenery rooted at the placement's base. Merged meshes
+//! retain one joint index per vertex. Only changed rotations reach the GPU.
+use crate::{preload::WindSwivel, session, terrain::CloudScroll};
+use bevy::prelude::*;
+use bevy::render::storage::ShaderBuffer;
+use std::f32::consts::{FRAC_PI_4, PI};
+
+const MAX_ANGLE: f32 = 0.10471976; // six degrees (458060)
+
+struct Joint {
+    spec: WindSwivel,
+    phase: f32,
+    yaw: Quat,
+    axis: Vec2,
+    angle: f32,
+    velocity: f32,
+}
+
+impl Joint {
+    /// 457F60 applies wind in the opposite direction to the projected
+    /// cloud texture's UV scroll. In 458060 both force and spring contain
+    /// mass, which cancels when converting the impulse to angular velocity.
+    /// With wind alone the two local angles stay on this fixed axis.
+    fn advance(&mut self, time: f32, dt: f32, speed: f32) -> Option<Quat> {
+        let dt = dt.min(0.08);
+        let drive = ((time - self.phase) * self.spec.speed).sin() + 1.0;
+        let impulse = drive * 0.5 * self.spec.strength * speed;
+        let spring = self.angle * (1.0 + self.angle.abs()) * self.spec.spring * 60.0 * dt;
+        let damping = (1.0 - dt * self.spec.inertia * 60.0).max(0.0);
+        self.velocity = (impulse - spring + self.velocity * damping).clamp(-PI, PI);
+        let angle = (self.angle + self.velocity * dt).clamp(-MAX_ANGLE, MAX_ANGLE);
+        if self.angle == angle {
+            return None;
+        }
+        self.angle = angle;
+        // 458710 / 871880: tilt the base's local axes. Convert the
+        // result back to the already yawed, world-space batch vertices.
+        let tilt = Quat::from_rotation_x(self.axis.y * angle) * Quat::from_rotation_z(self.axis.x * angle);
+        Some(self.yaw * tilt * self.yaw.conjugate())
+    }
+}
+
+#[derive(Resource, Default)]
+pub(super) struct Wind {
+    rng: aa_simulation::NativeRng,
+    joints: Vec<Joint>,
+    // Two vec4s per joint, matching the Swivel layout in wind.wgsl.
+    poses: Vec<Vec4>,
+    buffer: Handle<ShaderBuffer>,
+    motion: f32,
+    last: Option<f64>,
+}
+
+impl Wind {
+    pub(super) fn register(&mut self, spec: WindSwivel, placement: &Transform, motion: Vec2) -> Option<u32> {
+        let direction = motion.try_normalize()?;
+        self.motion = motion.length();
+        let yaw = placement.rotation;
+        let local = yaw.conjugate() * Vec3::new(direction.x, 0.0, -direction.y);
+        let axis = Vec2::new(local.x, -local.z);
+        // 44DC60 / 44DD50: one random time offset per swivel. As with
+        // CloudScroll, this is an isolated view stream; the exact ordering
+        // of unrelated UI and effect draws is unknown.
+        let phase = self.rng.next_u32() as f32 / 4_294_967_296.0 * FRAC_PI_4;
+        let index = self.joints.len() as u32;
+        self.joints.push(Joint { spec, phase, yaw, axis, angle: 0.0, velocity: 0.0 });
+        self.poses.extend([placement.translation.extend(1.0), Vec4::W]);
+        Some(index)
+    }
+
+    pub(super) fn bind(
+        mut self,
+        chunks: &[(super::DoodadChunkBuilder, bool)],
+        commands: &mut Commands,
+        buffers: &mut Assets<ShaderBuffer>,
+        materials: &mut Assets<crate::look::OriginalMaterial>,
+    ) {
+        if self.joints.is_empty() {
+            return;
+        }
+        self.buffer = buffers.add(ShaderBuffer::from(&self.poses));
+        for (chunk, _) in chunks {
+            if !chunk.swivels.is_empty() && let Some(mut material) = materials.get_mut(&chunk.material) {
+                material.extension.swivels = self.buffer.clone();
+            }
+        }
+        commands.insert_resource(self);
+    }
+
+    fn step(&mut self, now: f64, paused: bool, velocity: f32) -> bool {
+        let Some(last) = self.last.replace(now) else { return false };
+        if paused || now <= last {
+            return false;
+        }
+        let mut changed = false;
+        for (joint, pose) in self.joints.iter_mut().zip(self.poses.chunks_exact_mut(2)) {
+            if let Some(rotation) = joint.advance(now as f32, (now - last) as f32, velocity * self.motion) {
+                pose[1] = Vec4::from_array(rotation.to_array());
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+pub(super) fn update(
+    battle: Option<Res<session::Battle>>,
+    scroll: Option<Res<CloudScroll>>,
+    wind: Option<ResMut<Wind>>,
+    mut buffers: ResMut<Assets<ShaderBuffer>>,
+) {
+    let (Some(battle), Some(scroll), Some(mut wind)) = (battle, scroll, wind) else { return };
+    let now = (battle.world.tick as f64 + f64::from(session::tick_fraction(&battle))) * f64::from(aa_play::DT);
+    if wind.step(now, battle.paused, scroll.speed()) && let Some(mut buffer) = buffers.get_mut(&wind.buffer) {
+        buffer.set_data(&wind.poses);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PINE: WindSwivel = WindSwivel { inertia: 2.0, spring: 0.1, speed: 0.75, strength: 10.0 };
+
+    #[test]
+    fn wind_impulse_and_spring_follow_the_local_view_clock() {
+        let mut j = Joint { spec: PINE, phase: 0.25, yaw: Quat::IDENTITY, axis: Vec2::X, angle: 0.0, velocity: 0.0 };
+        // sin(0) gives half strength. At 1/60 s inertia 2 damps all
+        // previous velocity. A second frame without wind restores the tilt.
+        let r = j.advance(0.25, 1.0 / 60.0, 0.006).unwrap();
+        assert!((j.angle - 0.0005).abs() < 1e-8);
+        assert!((r * Vec3::Y).x < 0.0);
+        j.advance(0.5, 1.0 / 60.0, 0.0);
+        assert!((j.velocity + 0.000050025).abs() < 1e-8);
+        j.advance(0.25, 1.0, 5.0);
+        assert_eq!((j.angle, j.velocity), (MAX_ANGLE, PI));
+    }
+
+    #[test]
+    fn wind_preserves_each_pivot_and_world_direction_across_yaws_and_pauses() {
+        let mut wind = Wind::default();
+        let p = Transform::from_xyz(17.0, 3.0, -8.0);
+        assert_eq!(wind.register(PINE, &p, Vec2::ZERO), None);
+        for angle in [0.0, 1.2, -2.1] {
+            wind.register(PINE, &p.with_rotation(Quat::from_rotation_y(angle)), Vec2::X / 128.0);
+        }
+        assert!(!wind.step(0.0, false, 0.6));
+        assert!(wind.step(0.016, false, 0.6));
+        let snapshot = wind.poses.clone();
+        assert!(!wind.step(0.016, false, 0.6));
+        assert!(!wind.step(2.0, true, 0.6));
+        assert_eq!(snapshot, wind.poses);
+        for pose in wind.poses.chunks_exact(2) {
+            let pivot = pose[0].truncate();
+            let q = Quat::from_array(pose[1].to_array());
+            let rotated = |v| pivot + q * (v - pivot);
+            assert_eq!(rotated(p.translation), p.translation);
+            let tip = rotated(p.translation + Vec3::Y * 5.0);
+            assert!(tip.x < pivot.x && (tip.z - pivot.z).abs() < 1e-5);
+        }
+    }
+}

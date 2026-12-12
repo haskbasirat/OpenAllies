@@ -37,8 +37,8 @@ pub(in crate::movement) const CHASING: u32 = 0x120;
 pub(in crate::movement) const REFORM: u32 = 0x1b8;
 pub(in crate::movement) const ENGAGE: u32 = 0x1cc;
 pub(in crate::movement) const GUARD: u32 = 0x17c;
-/// The Bombard state as the Guard state sees it (the task of `crate::combat::tasks`).
-const BOMBARD: u32 = 0xd4;
+/// Also used as a substate by Guard.
+pub(in crate::movement) const BOMBARD: u32 = 0xd4;
 pub(in crate::movement) const ROUT: u32 = 0x20c;
 pub(in crate::movement) const EXPLORE: u32 = 0x220;
 pub(in crate::movement) const EXHAUSTED: u32 = 0x270;
@@ -126,8 +126,8 @@ impl Regiment<'_> {
     /// `0x4D4420`'s organization for a thing: its own when attached.
     fn organization_of(&self, t: TargetRef) -> TargetRef {
         match t {
-            TargetRef::Actor(a) => combat::target_ref(self.world, a),
-            org => org,
+            TargetRef::Actor(a) if crate::movement::element_is_attached(self.world, a) => combat::target_ref(self.world, a),
+            other => other,
         }
     }
     /// `0x51FBC0`: for a Wall (`[target + 0x90]`, slot 12), overlap of its blocking shape
@@ -191,7 +191,7 @@ impl Regiment<'_> {
     /// The thing a Move's target id stands for.
     pub(super) fn walked_thing(&self, member: ActorId) -> TargetRef {
         let org = self.world.actor(member).and_then(|x| x.org);
-        for word in [KILL_TARGET, CHASING_TARGET] {
+        for word in [KILL_TARGET, CHASING_TARGET, BOMBARD + 0x10] {
             let w = self.word(word);
             if let Some(TargetRef::Org(g)) = w.checked_sub(1).map(thing)
                 && org == Some(g)
@@ -235,6 +235,11 @@ impl Regiment<'_> {
 /// State Enter (virtual +0x18) of the states here; false for another state.
 pub(super) fn enter(host: &mut Regiment<'_>, state: StateId, offset: u32, a: &mut Arena) -> aa_mind::Result<bool> {
     match offset {
+        // 0x51D110: give non-bombarding members their slots on the first shot.
+        BOMBARD => {
+            a.state_mut(state)?.status = 2;
+            host.world.books.minds.set_byte(key(host.o), BOMBARD + 0x20, 1);
+        }
         // 0x5206A0: status 2, the Move to the target.
         KILL => {
             a.state_mut(state)?.status = 2;
@@ -316,6 +321,7 @@ pub(super) fn enter(host: &mut Regiment<'_>, state: StateId, offset: u32, a: &mu
             let now = host.world.time;
             let o = host.o;
             if let Some(s) = host.combat_org() {
+                s.pending_order = None;
                 s.routing = Some(combat::Rout { since: now, destination: None, next_think: now });
                 s.reform = None;
                 s.explicit = None;
@@ -400,8 +406,12 @@ pub(super) fn leave(host: &mut Regiment<'_>, state: StateId, offset: u32, a: &mu
             a.state_mut(state)?.status = 0;
             host.world.orders.orgs.remove(&o);
         }
-        // The Guard's Bombard: its task ends.
+        // `0x51D9C0` also leaves the Bombard state's embedded Move.
         BOMBARD => {
+            let mv = host.state(MOVE)?;
+            if a.state(mv)?.status != 0 {
+                aa_mind::World::leave(host, mv, a)?;
+            }
             a.state_mut(state)?.status = 0;
             let o = host.o;
             let bombarding = host.combat_org().is_some_and(|s| matches!(s.task, Some(combat::tasks::Task::Bombard(_))));
@@ -468,13 +478,236 @@ pub(super) fn think(host: &mut Regiment<'_>, offset: u32, a: &mut Arena) -> Opti
     })
 }
 
-/// The Guard's Bombard: the task thinks for itself; an ended task ends the state.
+/// `0x51E3A0` -> `0x52BF30` consumes the pending command once. An
+/// invalidated target falls through to the default state.
+pub(super) fn resume_order(host: &mut Regiment<'_>, a: &mut Arena) -> aa_mind::Result<bool> {
+    let Some(order) = host.combat_org().and_then(|s| s.pending_order.take()) else { return Ok(false) };
+    if let combat::tasks::PendingOrder::Kill { .. } = order {
+        let Some(t) = order.hostile_target(host.world, host.o) else { return Ok(false) };
+        if !combat::kill_accepts_thing(host.world, host.o, t) {
+            return Ok(false);
+        }
+        host.set_word(KILL_TARGET, gtid(t));
+        let kill = host.state(KILL)?;
+        return aa_mind::activate(kill, 2, a, host);
+    }
+    if let combat::tasks::PendingOrder::Guard { kingdom, actor, at, aux } = order {
+        let org = &host.world.orgs[host.o as usize];
+        if !org.alive || org.kingdom != kingdom || actor.is_some_and(|t| !combat::target_alive(host.world, t)) {
+            return Ok(false);
+        }
+        return activate_guard(host, a, actor, at, aux);
+    }
+    activate_bombard(host, a, order)
+}
+
+pub(in crate::movement) fn bombard_command(
+    ms: &mut MovementState, world: &mut World, rules: MoveRules, o: OrgId, order: combat::tasks::PendingOrder,
+) -> bool {
+    match with_regiment(ms, world, rules, o, |host, a| activate_bombard(host, a, order)) {
+        Ok(started) => started,
+        Err(e) => {
+            ms.note(format!("regiment {o} bombard: {e}"));
+            false
+        }
+    }
+}
+
+fn activate_bombard(host: &mut Regiment<'_>, a: &mut Arena, order: combat::tasks::PendingOrder) -> aa_mind::Result<bool> {
+    if !order.begin_bombard(host.world, host.o) {
+        return Ok(false);
+    }
+    let target = order.hostile_target(host.world, host.o);
+    let point = match order {
+        combat::tasks::PendingOrder::Bombard { at, .. } => target.map_or(at, |t| host.walk_position(t)),
+        _ => unreachable!(),
+    };
+    host.set_word(BOMBARD + 0x10, target.map_or(0, gtid));
+    host.set_word(BOMBARD + 0x18, point.x.to_bits());
+    host.set_word(BOMBARD + 0x1c, point.y.to_bits());
+    set_order(host.world, host.ms, Owner::Org(host.o), Order::Idle);
+    let state = host.state(BOMBARD)?;
+    aa_mind::activate(state, 2, a, host)
+}
+
+/// Guard uses the task as an embedded state. A player order
+/// occupies the stack head and runs the native member dispatch on queue 4.
 fn bombard_think(host: &mut Regiment<'_>, state: StateId, a: &mut Arena) -> aa_mind::Result<()> {
     let bombarding = host.combat_org().is_some_and(|s| matches!(s.task, Some(combat::tasks::Task::Bombard(_))));
-    if !bombarding && a.state(state)?.status != 0 {
+    if bombarding && host.is_top(a, BOMBARD) {
+        let g = host.word(BOMBARD + 0x10);
+        if g != 0 && resolve_gtid(host.world, g).is_none() {
+            return aa_mind::pop(MindId(key(host.o)), a, host);
+        }
+        cai_thinks::bombard::think(state, a, host, PC)?;
+        // Reflect the embedded approach without issuing another Move.
+        // Firing leaves that state and the battery comes to rest.
+        if host.is_top(a, BOMBARD) {
+            let order = if a.state(host.state(MOVE)?)?.status == 2 {
+                Order::Move { to: host.order().destination, attack_move: false }
+            } else {
+                Order::Idle
+            };
+            if let Some(s) = host.combat_org() {
+                s.task_order = Some(order.clone());
+            }
+            set_order(host.world, host.ms, Owner::Org(host.o), order);
+        }
+    } else if !bombarding && host.is_top(a, BOMBARD) {
+        aa_mind::pop(MindId(key(host.o)), a, host)?;
+    } else if !bombarding && a.state(state)?.status != 0 {
         aa_mind::World::leave(host, state, a)?;
     }
     Ok(())
+}
+
+fn bombard_point_relation(host: &Regiment<'_>, point: Vec2) -> i32 {
+    alive_members(host.world, host.o).map(|m| i32::from(combat::tasks::point_relation(host.world, m, point))).min().unwrap_or(4)
+}
+
+impl cai_thinks::bombard::BombardThinkWorld for Regiment<'_> {
+    fn bombard_target(&mut self, _: StateId) -> aa_mind::Result<u32> {
+        Ok(self.word(BOMBARD + 0x10))
+    }
+    fn bombard_label_length(&mut self, _: StateId) -> aa_mind::Result<u32> {
+        // Only actor and point orders enter this path, with no named map region.
+        Ok(0)
+    }
+    fn bombard_point(&mut self, _: StateId) -> aa_mind::Result<[u32; 2]> {
+        Ok([self.word(BOMBARD + 0x18), self.word(BOMBARD + 0x1c)])
+    }
+    fn bombard_byte20(&mut self, _: StateId) -> aa_mind::Result<bool> {
+        Ok(self.world.books.minds.byte(key(self.o), BOMBARD + 0x20) != 0)
+    }
+    fn set_bombard_byte20(&mut self, _: StateId, value: bool) -> aa_mind::Result<()> {
+        self.world.books.minds.set_byte(key(self.o), BOMBARD + 0x20, u8::from(value));
+        Ok(())
+    }
+    fn organization_owner(&mut self, _: MindId, _: &mut Arena) -> aa_mind::Result<u32> {
+        Ok(self.world.orgs[self.o as usize].kingdom)
+    }
+    fn organization_name(&mut self, _: MindId, _: &mut Arena) -> aa_mind::Result<String> {
+        Ok(self.world.data.def(self.world.orgs[self.o as usize].def).id.clone())
+    }
+    fn target_virtual_5c(&mut self, target: u32, owner: u32, _: u32, _: &mut Arena) -> aa_mind::Result<bool> {
+        Ok(match thing(target) {
+            TargetRef::Org(o) => crate::fog::org_visible(self.world, o, Some(owner)),
+            TargetRef::Actor(id) => crate::fog::actor_visible(self.world, id, Some(owner)),
+        })
+    }
+    fn object_flags8(&mut self, object: u32) -> aa_mind::Result<u32> {
+        Ok(match thing(object) {
+            TargetRef::Actor(m) => space::thing_flags(self.ms, self.world, m),
+            TargetRef::Org(_) => 0,
+        })
+    }
+    fn object_position(&mut self, object: u32) -> aa_mind::Result<[u32; 2]> {
+        Ok(bits(self.walk_position(thing(object))))
+    }
+    fn post_alert(&mut self, _: u32, kingdom: u32, at: [u32; 2], _: &str, _: &mut Arena) -> aa_mind::Result<()> {
+        self.world.events.push(crate::world::Event::BombardTargetLost {
+            kingdom, unit: crate::world::Unit::Org(self.o), at: vec2(at),
+        });
+        Ok(())
+    }
+    fn region_at(&mut self, point: [u32; 2], _: &mut Arena) -> aa_mind::Result<u32> {
+        Ok(self.ms.regions.as_ref().map_or(u32::MAX, |r| r.region_at(point) as u32))
+    }
+    fn region_54f3c0(&mut self, _: u32, _: u32, _: &mut Arena) -> aa_mind::Result<bool> {
+        Err(err("named bombardment regions are not hosted"))
+    }
+    fn relation(&mut self, _: MindId, target: u32, _: u32, strict: u32, _: &mut Arena) -> aa_mind::Result<i32> {
+        let target = thing(target);
+        self.walk_target_refresh(target);
+        Ok(alive_members(self.world, self.o)
+            .map(|m| combat::bombard_relation(self.world, m, target, strict != 0))
+            .min().unwrap_or(6))
+    }
+    fn point_relation(&mut self, _: MindId, state: StateId, _: u32, _: &mut Arena) -> aa_mind::Result<i32> {
+        let point = vec2(self.bombard_point(state)?);
+        Ok(bombard_point_relation(self, point))
+    }
+    fn mind_virtual_144(&mut self, _: MindId, a: &mut Arena) -> aa_mind::Result<()> {
+        self.finished(a)
+    }
+    fn null_point(&mut self) -> aa_mind::Result<[u32; 2]> {
+        Ok([0, 0])
+    }
+    fn move_order_object(&mut self, _: MindId, args: [u32; 5], a: &mut Arena) -> aa_mind::Result<()> {
+        self.walk_to(thing(args[1]), a)
+    }
+    fn move_order_point(&mut self, _: MindId, args: [u32; 6], a: &mut Arena) -> aa_mind::Result<()> {
+        walk_point(self, vec2([args[1], args[2]]), [args[4], args[5]], a)
+    }
+    fn organization_component(&mut self, _: MindId) -> aa_mind::Result<u32> {
+        Ok(self.o)
+    }
+    fn component_next_index(&mut self, o: u32, previous: u32) -> aa_mind::Result<u32> {
+        Ok(alive_members(self.world, o)
+            .map(|m| member_slot(self.world, o, m) as u32)
+            .filter(|&slot| slot >= previous.wrapping_add(1))
+            .min()
+            .unwrap_or(cai_thinks::bombard::ITERATION_END))
+    }
+    fn component_member(&mut self, o: u32, index: u32) -> aa_mind::Result<u32> {
+        alive_members(self.world, o).find(|&m| member_slot(self.world, o, m) == index as usize)
+            .ok_or_else(|| err("bombardment member no longer in slot"))
+    }
+    fn member_virtual_34(&mut self, member: u32, _: u32, _: &mut Arena) -> aa_mind::Result<bool> {
+        Ok(combat::tasks::can_bombard(self.world, member))
+    }
+    fn sleep_point(&mut self, _: MindId) -> aa_mind::Result<[u32; 2]> {
+        Ok([self.word(SLEEP_POINT), self.word(SLEEP_POINT + 4)])
+    }
+    fn formation_origin(&mut self, o: u32) -> aa_mind::Result<[u32; 2]> {
+        Ok(bits(self.ms.orgs[o as usize].goal.unwrap_or(self.world.orgs[o as usize].anchor)))
+    }
+    fn formation_slot(&mut self, o: u32, index: u32) -> aa_mind::Result<[u32; 2]> {
+        self.ensure_slots();
+        Ok(bits(self.ms.orgs[o as usize].slots.get(index as usize).copied().unwrap_or(Vec2::ZERO)))
+    }
+}
+
+#[test]
+fn bombard_uses_occupied_slots_and_the_live_formation_goal() {
+    use aa_mind::cai_thinks::bombard::{BombardThinkWorld, ITERATION_END};
+    use crate::data::Weapon;
+    let infantry = Def { health: 100.0, speed_max: 2.0, ..Default::default() };
+    let gun = Def {
+        weapons: vec![Weapon { flags: combat::tasks::BOMBARD_FLAG, range: 30.0, ..Default::default() }],
+        ..infantry.clone()
+    };
+    let data = GameData { defs: vec![infantry, gun, Def::default()], ..Default::default() };
+    let map = crate::map::GameMap { width: 32, height: 32, cell_size: 2.0, ..Default::default() };
+    let mut world = World::empty(std::sync::Arc::new(data), std::sync::Arc::new(map), 1);
+    let gunner = world.spawn_actor(1, None, glam::Vec3::ZERO, 0.0);
+    let escort = world.spawn_actor(0, None, glam::Vec3::X, 0.0);
+    for (id, slot) in [(gunner, 3), (escort, 1)] {
+        world.actors[id as usize].org = Some(0);
+        world.actors[id as usize].slot = Some(slot);
+    }
+    world.orgs.push(crate::world::Organization {
+        id: 0, def: 2, kingdom: 0, members: vec![gunner, escort], hq: None, order: Order::Idle,
+        anchor: Vec2::ZERO, heading: 0.0, morale: 1.0, experience: 0.0, alive: true,
+    });
+    let mut ms = MovementState::default();
+    ms.ensure(&world);
+    ms.orgs[0].goal = Some(Vec2::new(12.0, 14.0));
+    ms.orgs[0].slots = vec![Vec2::ZERO, Vec2::new(2.0, 4.0), Vec2::ZERO, Vec2::ZERO];
+    let rules = ms.prepare(&world);
+    with_regiment(&mut ms, &mut world, rules, 0, |host, a| {
+        assert_eq!(host.component_next_index(0, u32::MAX).unwrap(), 1);
+        assert_eq!(host.component_next_index(0, 1).unwrap(), 3);
+        assert_eq!(host.component_next_index(0, 3).unwrap(), ITERATION_END);
+        assert_eq!(host.component_member(0, 1).unwrap(), escort);
+        assert!(host.member_virtual_34(gunner, 1, a).unwrap());
+        assert!(!host.member_virtual_34(escort, 1, a).unwrap());
+        let goal = vec2(host.formation_origin(0).unwrap());
+        let slot = vec2(host.formation_slot(0, 1).unwrap());
+        assert_eq!(goal + slot, Vec2::new(14.0, 18.0));
+        assert_eq!(bombard_point_relation(host, Vec2::X * 29.0), 0);
+        assert_eq!(bombard_point_relation(host, Vec2::X * 31.0), 1);
+    });
 }
 
 /// `0x51E260`: not steady, the Sleep's Think; steady and current, the state ends; else a
@@ -615,6 +848,36 @@ fn reachable(world: &World, origin: [u32; 2], direction: [u32; 2], base: u32, de
     ((length - b) as f32).to_bits()
 }
 
+/// `0x52A930` walks all attacker GTIDs on the organization's +0x118. A
+/// Defender registers its owner via `0x4CE6C0` and `0x4D3990` at `0x567383`,
+/// once per active target. A standalone defender contributes its own position.
+fn rout_attackers(world: &World, o: OrgId) -> Vec<u32> {
+    let Some(s) = world.combat.org(o) else { return Vec::new() };
+    s.engaged_by.iter().map(|&e| gtid(TargetRef::Org(e)))
+        .chain(s.defended_by.iter().map(|&a| gtid(combat::target_ref(world, a))))
+        .collect()
+}
+
+#[test]
+fn rout_scores_standalone_defenders_and_regiments() {
+    let mut data = GameData::default();
+    data.defs.push(Def { health: 200.0, ..Default::default() });
+    let map = crate::map::GameMap { width: 10, height: 10, cell_size: 2.0, ..Default::default() };
+    let mut world = World::empty(std::sync::Arc::new(data), std::sync::Arc::new(map), 1);
+    let guard = world.spawn_actor(0, None, glam::Vec3::ZERO, 0.0);
+    let member = world.spawn_actor(0, None, glam::Vec3::X, 0.0);
+    world.actors[member as usize].org = Some(0);
+    world.orgs.push(crate::world::Organization {
+        id: 0, def: 0, kingdom: 0, members: vec![member], hq: None, order: Order::Idle,
+        anchor: Vec2::X, heading: 0.0, morale: 1.0, experience: 0.0, alive: true,
+    });
+    world.combat.orgs[1].defended_by.push(guard);
+    assert_eq!(rout_attackers(&world, 1), [gtid(TargetRef::Actor(guard))]);
+    world.combat.orgs[1].defended_by.push(member);
+    world.combat.orgs[1].engaged_by.push(2);
+    assert_eq!(rout_attackers(&world, 1), [gtid(TargetRef::Org(2)), gtid(TargetRef::Actor(guard)), gtid(TargetRef::Org(0))]);
+}
+
 /// `0x52B530` on the world's stream. The getter `0x4F02B0` logs once; the candidates draw
 /// from the object it gave (`0x52B4E4`, `0x52B629`, `0x52B699`, `0x52B8E8`, `0x52B9F5`).
 fn rout_destination(host: &mut Regiment<'_>) -> aa_mind::Result<Option<[u32; 2]>> {
@@ -637,14 +900,8 @@ fn rout_destination(host: &mut Regiment<'_>) -> aa_mind::Result<Option<[u32; 2]>
         fuzziness: rule("RoutFuzziness", 20.0),
     };
     let i = host.o as usize;
-    let s = world.combat.org(host.o);
-    let engaged = s.map_or_else(Vec::new, |s| s.engaged_by.iter().map(|&e| gtid(TargetRef::Org(e))).collect());
-    let mut kingdoms = vec![Some(Vec::new()); world.kingdoms.len()];
-    for z in &world.books.zones {
-        if let Some(Some(list)) = kingdoms.get_mut(z.kingdom as usize) {
-            list.push(rout_score::SupplySource { position: bits(z.centre), radius: Some(z.radius.to_bits()) });
-        }
-    }
+    let engaged = rout_attackers(world, host.o);
+    let kingdoms = rout_supply_sources(world);
     let min_distance = world.combat.org(host.o).map_or(world.data.def(world.orgs[i].def).control_range, |_| combat::control_radius(world, &world.combat, host.o));
     let context = rout_select::Context {
         score: rout_score::Context {
@@ -662,6 +919,66 @@ fn rout_destination(host: &mut Regiment<'_>) -> aa_mind::Result<Option<[u32; 2]>
         directions: (0..2048u32).map(|d| aa_movement::formation::random_direction(d).map(f32::to_bits)).collect(),
     };
     rout_select::select(&context, host, PC)
+}
+
+/// 0x52B863..0x52BABB walks Kingdom +264 head first. This order assigns
+/// the random candidate angles to suppliers. A besieged city still has
+/// a SupplyComponent (+8C), including its +10 radius, with zone 0 inactive.
+fn rout_supply_sources(world: &World) -> Vec<Option<Vec<rout_score::SupplySource>>> {
+    let mut kingdoms = vec![Some(Vec::new()); world.kingdoms.len()];
+    for (slot, group) in kingdoms.iter_mut().enumerate() {
+        let Some(list) = group else { continue };
+        for id in crate::supply::registered_sources(world, slot as u32) {
+            let Some(actor) = world.actor(id).filter(|a| a.alive && a.kingdom == Some(slot as u32)) else { continue };
+            let radius = world.fog.engine.as_ref()
+                .and_then(|e| e.parts.actors.get(id as usize))
+                .and_then(|s| s.supply_radius)
+                .unwrap_or_else(|| world.data.def(actor.def).supply_range.to_bits());
+            list.push(rout_score::SupplySource { position: bits(actor.pos.truncate()), radius: Some(radius) });
+        }
+    }
+    kingdoms
+}
+
+#[test]
+fn rout_sources_follow_supply_installation_and_capture_order() {
+    use crate::supply;
+    use crate::world::{Controller, Kingdom};
+    use glam::Vec3;
+    let mut data = GameData::default();
+    data.defs.push(Def { health: 200.0, components: 1 << 11, has_supply: true, supply_range: 6.0, ..Default::default() });
+    let map = crate::map::GameMap { width: 32, height: 32, cell_size: 2.0, ..Default::default() };
+    let mut w = World::empty(std::sync::Arc::new(data), std::sync::Arc::new(map), 1);
+    for id in 0..2 {
+        w.kingdoms.push(Kingdom {
+            id, name: format!("k{id}"), nation: "usa".into(), team: id, color: [0; 3], controller: Controller::Human,
+            stockpile: [0.0; 3], income: [0.0; 3], unit_limit: 0.0, units_used: 0.0, defeated: false, independent: false,
+        });
+    }
+    let hq = w.spawn_actor(0, Some(0), Vec3::new(7.0, 7.0, 0.0), 0.0);
+    let depot = w.spawn_construction(0, Some(0), Vec3::new(17.0, 7.0, 0.0), 0.0);
+    let city = w.spawn_actor(0, Some(1), Vec3::new(27.0, 7.0, 0.0), 0.0);
+    supply::init_loaded(&mut w);
+    w.begin_battle();
+    assert_eq!(supply::registered_sources(&w, 0).collect::<Vec<_>>(), [hq]);
+    supply::assign_owner(&mut w, city, 0);
+    assert_eq!(supply::registered_sources(&w, 1).count(), 0);
+    w.books.actor_mut(depot).constructing = false;
+    supply::building_completed(&mut w, depot);
+    supply::assign_owner(&mut w, city, 0);
+    supply::supplier_tick(&mut w, hq, 1.0);
+    let mut engine = w.fog.engine.take().unwrap();
+    engine.supply_release(&w, city);
+    assert!(!engine.supply_zone(city).unwrap().active());
+    engine.supply_component(city).unwrap().supply_radius = Some(9.0f32.to_bits());
+    w.fog.engine = Some(engine);
+    let groups = rout_supply_sources(&w);
+    let entries = groups[0].as_ref().unwrap();
+    assert_eq!(entries.iter().map(|s| f32::from_bits(s.position[0])).collect::<Vec<_>>(), [17.0, 27.0, 7.0]);
+    assert_eq!(entries[1].radius, Some(9.0f32.to_bits()));
+    w.actors[depot as usize].removed = true;
+    crate::ids::sweep(&mut w);
+    assert_eq!(supply::registered_sources(&w, 0).collect::<Vec<_>>(), [city, hq]);
 }
 
 impl rout_score::RoutWorld for Regiment<'_> {
@@ -984,7 +1301,7 @@ fn engage_think(host: &mut Regiment<'_>, state: StateId, a: &mut Arena) -> aa_mi
 fn chase_continues(host: &mut Regiment<'_>, g: u32, a: &Arena) -> bool {
     let Some(t) = resolve_gtid(host.world, g) else { return false };
     let current = current_target(host, a).map(gtid);
-    if current != Some(g) {
+    if current != Some(g) && pending_target(host) != Some(t) {
         return false;
     }
     if !combat::thing_is_fleeing(host.world, t) {
@@ -1004,11 +1321,16 @@ fn chase_continues(host: &mut Regiment<'_>, g: u32, a: &Arena) -> bool {
     !combat::thing_in_zoc(host.world, host.o, t, true)
 }
 
-/// Mind virtual +0x4C `0x522700`: the Kill state's target while it is on the stack.
+fn pending_target(host: &Regiment<'_>) -> Option<TargetRef> {
+    host.world.combat.org(host.o)?.pending_order?.hostile_target(host.world, host.o)
+}
+
+/// Mind virtual +0x4C `0x522700`: the Kill state's target while it is on the stack,
+/// then the first pending hostile actor during Engage (`0x522765`).
 fn current_target(host: &Regiment<'_>, a: &Arena) -> Option<TargetRef> {
     let kill = host.state(KILL).ok()?;
     if !in_stack(a, MindId(key(host.o)), kill) {
-        return None;
+        return host.is_top(a, ENGAGE).then(|| pending_target(host)).flatten();
     }
     resolve_gtid(host.world, host.word(KILL_TARGET))
 }
@@ -1040,7 +1362,7 @@ fn chase_begin(host: &mut Regiment<'_>, t: Option<TargetRef>, a: &mut Arena) -> 
 /// original asks the Siege state (Mind +0xF8, target Mind +0x108), which has no site
 /// here.
 fn skip_reform(host: &mut Regiment<'_>, a: &Arena) -> aa_mind::Result<bool> {
-    if current_target(host, a).is_none() {
+    if !in_stack(a, MindId(key(host.o)), host.state(KILL)?) || current_target(host, a).is_none() {
         return Ok(false);
     }
     let goal = bits(host.order().path_dest);
@@ -1060,6 +1382,9 @@ fn skip_reform(host: &mut Regiment<'_>, a: &Arena) -> aa_mind::Result<bool> {
 pub(super) fn target_gone(host: &mut Regiment<'_>, g: u32, a: &mut Arena) -> aa_mind::Result<()> {
     let mind = MindId(key(host.o));
     let immediate = f32::from_bits(IMMEDIATE_BITS);
+    if host.is_top(a, BOMBARD) {
+        return aa_mind::pop(mind, a, host);
+    }
     // The Guard: its guarded thing ends it; a threat that goes leaves its Kill or Bombard.
     if host.is_top(a, GUARD) {
         if g == host.word(GUARDED) {
@@ -1194,13 +1519,14 @@ pub(in crate::movement) fn kill_command(ms: &mut MovementState, world: &mut Worl
     let result = with_regiment(ms, world, rules, o, |host, a| -> aa_mind::Result<bool> {
         let g = gtid(t);
         let moved = crate::orders::take_move_onto(host.world, host.o);
-        // The Kill order can sit under Engage (0x522700). Repeating the
-        // current objective while attacking it must not tear down and re-enter
-        // every member's Engage state. In the Kursk trace a move on the
-        // existing target preserves the members' ongoing actions.
+        // 0x522700 reads the Kill beneath Engage. A repeated MoveOnto
+        // can name that objective even while the members are fighting
+        // an intervening regiment. Preserve their actions in either case.
         if host.is_top(a, ENGAGE)
             && current_target(host, a) == Some(t)
-            && host.world.combat.org(host.o).and_then(|s| s.engage.last()).is_some_and(|e| e.target == t)
+            && host.world.combat.org(host.o).is_some_and(|s| {
+                (moved && s.kill_is_move) || s.engage.last().is_some_and(|e| e.target == t)
+            })
         {
             return Ok(true);
         }
@@ -1254,6 +1580,11 @@ pub(super) fn refresh(host: &mut Regiment<'_>, a: &mut Arena) -> aa_mind::Result
 /// what cannot be engaged is gone (Mind +0x140); short of it the Move has failed
 /// (Mind +0x124). Chasing and the other states think again in 1e-4. False: not these.
 pub(super) fn reached(host: &mut Regiment<'_>, a: &mut Arena) -> aa_mind::Result<bool> {
+    // `0x522357`: arrival with Bombard current ends the state.
+    if host.is_top(a, BOMBARD) {
+        aa_mind::pop(MindId(key(host.o)), a, host)?;
+        return Ok(true);
+    }
     // 0x522567: at the rout's point. Still exhausted the Exhausted state, else the Reform.
     if host.is_top(a, ROUT) {
         if morale_state(host) == 0 {
@@ -1346,6 +1677,7 @@ pub(in crate::movement) fn explore_command(ms: &mut MovementState, world: &mut W
             host.set_word(EXPLORE_TARGET + 4 * k as u32, w);
         }
         if let Some(s) = host.combat_org() {
+            s.pending_order = None;
             s.task = None;
             s.task_order = None;
         }
@@ -1662,25 +1994,7 @@ pub(in crate::movement) fn guard_command(ms: &mut MovementState, world: &mut Wor
         if host.is_top(a, ROUT) || host.is_top(a, EXHAUSTED) {
             return Ok(false);
         }
-        let point = match target {
-            Some(TargetRef::Org(g)) => host.world.orgs[g as usize].anchor,
-            Some(TargetRef::Actor(x)) => pos2(host.world, x),
-            None => at,
-        };
-        let o = host.o;
-        host.world.books.minds.set_byte(key(o), GUARD_PLACED, 0);
-        host.set_word(GUARD_AUX, ax);
-        host.set_word(GUARD_AUX + 4, ay);
-        host.set_word(GUARDED, guarded);
-        let [x, y] = bits(point);
-        host.set_word(GUARD_POINT, x);
-        host.set_word(GUARD_POINT + 4, y);
-        if let Some(s) = host.combat_org() {
-            s.task = None;
-            s.task_order = None;
-        }
-        let guard = host.state(GUARD)?;
-        aa_mind::activate(guard, 2, a, host)
+        activate_guard(host, a, target, at, aux)
     });
     match result {
         Ok(r) => r,
@@ -1689,6 +2003,30 @@ pub(in crate::movement) fn guard_command(ms: &mut MovementState, world: &mut Wor
             false
         }
     }
+}
+
+fn activate_guard(host: &mut Regiment<'_>, a: &mut Arena, target: Option<TargetRef>, at: Vec2, aux: Vec2) -> aa_mind::Result<bool> {
+    let point = match target {
+        Some(TargetRef::Org(g)) => host.world.orgs[g as usize].anchor,
+        Some(TargetRef::Actor(x)) => pos2(host.world, x),
+        None => at,
+    };
+    let [ax, ay] = bits(aux);
+    let o = host.o;
+    host.world.books.minds.set_byte(key(o), GUARD_PLACED, 0);
+    host.set_word(GUARD_AUX, ax);
+    host.set_word(GUARD_AUX + 4, ay);
+    host.set_word(GUARDED, target.map_or(0, gtid));
+    let [x, y] = bits(point);
+    host.set_word(GUARD_POINT, x);
+    host.set_word(GUARD_POINT + 4, y);
+    if let Some(s) = host.combat_org() {
+        s.pending_order = None;
+        s.task = None;
+        s.task_order = None;
+    }
+    let guard = host.state(GUARD)?;
+    aa_mind::activate(guard, 2, a, host)
 }
 
 impl cai_guard::GuardThinkWorld for Regiment<'_> {
@@ -1887,7 +2225,7 @@ pub(super) fn reflect_order(host: &mut Regiment<'_>, a: &Arena) {
     if s.routing.is_some() || s.task.is_some() {
         return;
     }
-    let kill = host.state(KILL).ok().filter(|k| in_stack(a, mind, *k)).and_then(|_| resolve_gtid(host.world, host.word(KILL_TARGET)));
+    let kill = current_target(host, a);
     let rep_of = |w: &World, t: Option<TargetRef>| t.and_then(|t| combat::representative(w, t));
     let top = a.mind(mind).ok().and_then(|m| m.stack.front().copied().flatten()).and_then(|st| host.world.books.minds.owner(st)).map(|x| x.1);
     let tail = host.world.combat.orgs[i].current_target();

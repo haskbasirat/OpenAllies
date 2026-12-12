@@ -86,6 +86,8 @@ pub struct Battle {
     accumulator: f32,
     /// Events of every tick since the last frame, for HUD/sound/effects.
     pub frame_events: Vec<aa_play::Event>,
+    /// Intermediate truck poses for the view when one frame advances several ticks.
+    pub(crate) trailer_samples: crate::battle_view::TrailerSamples,
     /// The local player has no kingdom: a film's viewer (`[4610] ...
     /// observer`, FILM-PLAYBACK.md 8.2), or the mission-lost box's Observe
     /// (`RequestObserve` 0x60CB40 -> KKC_GamePlayerObserverOrderDecree
@@ -120,7 +122,7 @@ pub const NO_KINGDOM: KingdomId = KingdomId::MAX;
 
 impl Battle {
     pub fn new(world: World, local: KingdomId) -> Self {
-        Self { world, local, selection: Vec::new(), pending: Vec::new(), paused: false, speed: 1.0, accumulator: 0.0, frame_events: Vec::new(), observer: false, film: None, film_events: Vec::new(), recorder: None, admin_clock: 0.0, lan: None }
+        Self { world, local, selection: Vec::new(), pending: Vec::new(), paused: false, speed: 1.0, accumulator: 0.0, frame_events: Vec::new(), trailer_samples: Default::default(), observer: false, film: None, film_events: Vec::new(), recorder: None, admin_clock: 0.0, lan: None }
     }
 
     /// The player's kingdom (0x5C0E30): none while observing.
@@ -255,6 +257,7 @@ pub struct PendingFilm(pub std::sync::Mutex<Option<(World, FilmPlayer)>>);
 pub fn step_battle(time: Res<Time>, battle: Option<ResMut<Battle>>) {
     let _profile = crate::frame_profile::span(crate::frame_profile::SIM);
     let Some(mut battle) = battle else { return };
+    battle.trailer_samples.begin_frame();
     // a LAN battle: the session's frame driver (0x75CA70) runs it
     if battle.lan.is_some() {
         let before = battle.world.clock.tick;
@@ -296,6 +299,7 @@ pub fn step_battle(time: Res<Time>, battle: Option<ResMut<Battle>>) {
         // a film's world tick: its record, then the update (0x752AE0); the
         // viewer gives no commands (the order gate, input.rs)
         let b = &mut *battle;
+        b.trailer_samples.before_step(&b.world);
         match b.film.as_mut() {
             Some(film) => b.film_events.extend(film.step(&mut b.world)),
             None => match b.recorder.as_mut() {

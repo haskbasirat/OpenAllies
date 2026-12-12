@@ -39,6 +39,8 @@ const BLOCKING: u32 = 1 << 10;
 /// the circle scan `0x5580F0` requires it.
 const TARGETABLE: u32 = 1 << 14;
 const ETHEREAL: u32 = 1 << 18;
+/// 0x563E5C skips SetBlocking(0) for an actor with Thing +8 bit 19.
+const KEEP_BLOCKING: u32 = 1 << 19;
 const WATER: u32 = 1 << 21;
 const NO_MOVER: u32 = 1 << 29;
 
@@ -216,6 +218,24 @@ impl std::fmt::Debug for Space {
     }
 }
 
+/// BeginDeath (0x4D7960) clears targetability immediately. A Character
+/// keeps blocking through the death animation until event 3 (0x563E5C).
+/// A body without a Character has no such event and blocks until removal.
+pub(super) fn has_placement(world: &World, actor: &crate::world::Actor) -> bool {
+    if actor.removed {
+        return false;
+    }
+    if actor.alive {
+        return true;
+    }
+    let def = world.data.def(actor.def);
+    def.blocking && match actor.activity {
+        Activity::Dying => true,
+        Activity::Dead => def.components & (1 << crate::character::SLOT) == 0 || def.thing_flags & KEEP_BLOCKING != 0,
+        _ => false,
+    }
+}
+
 /// The flags of `id` now.
 pub(super) fn thing_flags(ms: &MovementState, world: &World, id: ActorId) -> u32 {
     let a = &world.actors[id as usize];
@@ -227,7 +247,7 @@ pub(super) fn thing_flags(ms: &MovementState, world: &World, id: ActorId) -> u32
     let walking = ms.actors.get(id as usize).is_some_and(|m| m.walk.is_some());
     if walking {
         flags |= ETHEREAL | DEPLOYING;
-    } else if def.blocking {
+    } else if def.blocking && has_placement(world, a) {
         flags |= BLOCKING;
     }
     if def.targetable && !a.removed && a.alive {
@@ -365,12 +385,12 @@ impl Space {
         self.trailers.resize(world.actors.len(), TrailerTracked::default());
         for i in from..world.actors.len() {
             let a = &world.actors[i];
-            if a.removed || !a.alive {
+            if a.removed {
                 continue;
             }
             let id = i as ActorId;
             let position = [a.pos.x.to_bits(), a.pos.y.to_bits(), a.pos.z.to_bits()];
-            let f = ms.actors.get(i).map_or_else(|| def_facing_vector(world.data.def(a.def), a.facing), |m| m.mover.facing);
+            let f = ms.actors.get(i).map_or_else(|| initial_facing(world, a), |m| m.mover.facing);
             self.add(id, world, position, [f.x.to_bits(), f.y.to_bits()], thing_flags(ms, world, id));
         }
     }
@@ -384,9 +404,8 @@ impl Space {
         }
         for (i, a) in world.actors.iter().enumerate() {
             let id = i as ActorId;
-            let gone = a.removed || !a.alive;
             let t = self.tracked[i];
-            if gone {
+            if a.removed {
                 if t.registered {
                     self.remove(id);
                 }
@@ -394,7 +413,7 @@ impl Space {
             }
             let flags = thing_flags(ms, world, id);
             let position = [a.pos.x.to_bits(), a.pos.y.to_bits(), a.pos.z.to_bits()];
-            let facing = ms.actors.get(i).map_or_else(|| def_facing_vector(world.data.def(a.def), a.facing), |m| m.mover.facing);
+            let facing = ms.actors.get(i).map_or_else(|| initial_facing(world, a), |m| m.mover.facing);
             let facing = [facing.x.to_bits(), facing.y.to_bits()];
             if !t.registered {
                 self.add(id, world, position, facing, flags);
@@ -505,6 +524,12 @@ impl Space {
         self.trailers[id as usize] = TrailerTracked { registered: true, position, facing: truck_facing, base_flags, flags, truck_hitch, trailer_hitch };
     }
 
+    pub(super) fn trailer_pose(&self, id: ActorId) -> Option<(Vec2, Vec2)> {
+        let tr = self.trailers.get(id as usize).filter(|t| t.registered)?;
+        let [x, y, _] = tr.position.map(f32::from_bits);
+        Some((Vec2::new(x, y), Vec2::from(tr.facing.map(f32::from_bits))))
+    }
+
     fn remove_trailer(&mut self, id: ActorId) {
         let Some(tr) = self.trailers.get_mut(id as usize) else { return };
         if !tr.registered {
@@ -575,6 +600,12 @@ impl Space {
         if !t.registered || t.flags == flags {
             return;
         }
+        // 0x4EE8E0 clears TARGETABLE without changing the tile order.
+        if (t.flags ^ flags) & !(TARGETABLE | REMOVED) == 0 {
+            t.flags = flags;
+            let _ = self.index.set_thing_flags(key, flags);
+            return;
+        }
         t.flags = flags;
         let _ = self.index.remove(key);
         let _ = self.index.set_thing_flags(key, flags);
@@ -590,6 +621,17 @@ impl Space {
                 let _ = self.index.set_thing_flags(tkey, tf);
                 let _ = self.index.refresh_membership(tkey, true);
             }
+        }
+    }
+
+    /// 0x4EE840 clears bit 10, then 0x4EE4C0 keeps ordinary actors in
+    /// the index. A collision saved by queue 0 can still resolve the body
+    /// in queue 4 after its Character finished dying on queue 3.
+    pub(super) fn death_flags(&mut self, id: ActorId, flags: u32, removed: bool) {
+        if !removed {
+            self.set_flags(id, flags);
+        } else if self.tracked.get(id as usize).is_some_and(|t| t.registered) {
+            self.remove(id);
         }
     }
 
@@ -816,6 +858,68 @@ impl se::World for Exclusion<'_> {
     }
     fn parent_collision_required(&mut self, _: u32, _: Option<u32>) -> collision::Result<bool> {
         Ok(false)
+    }
+}
+
+#[test]
+fn death_clears_targetability_before_character_blocking() {
+    use crate::map::GameMap;
+    use glam::Vec3;
+    use std::sync::Arc;
+
+    let actor_def = |components, thing_flags| Def {
+        health: 100.0, speed_max: 3.0, blocking: true, targetable: true, components, thing_flags,
+        blocking_shape: Some("CIRCLE".into()), blocking_size: Some([0.35; 2]),
+        blocking_words: [1, 0.35f32.to_bits(), 0, 0, 0, 0],
+        soft_shape: [1, 0.5f32.to_bits(), 0, 0, 0, 0],
+        ..Default::default()
+    };
+    let character = 1 << crate::character::SLOT;
+    let defs = vec![actor_def(character, 0), actor_def(0, 0), actor_def(character, KEEP_BLOCKING)];
+    let data = GameData { defs, ..Default::default() };
+    let map = GameMap { width: 16, height: 16, cell_size: 2.0, flags: vec![0; 256], ..Default::default() };
+    let mut world = World::empty(Arc::new(data), Arc::new(map), 1);
+    let walker = world.spawn_actor(0, None, Vec3::new(5.0, 5.0, 0.0), 0.0);
+    let at = Vec3::new(7.0, 5.0, 0.0);
+    let hit = |w: &mut World| {
+        let mut s = w.movement.space.take().unwrap();
+        let mut policy = Policy { ms: &w.movement, world: w };
+        let mut q = query_for(&s, &policy, walker, false).unwrap();
+        q.placement.position = bits2(at.truncate());
+        let result = first_hit(&mut s, &mut policy, &q);
+        w.movement.space = Some(s);
+        result.reference
+    };
+    for def in 0..3 {
+        let actor = world.spawn_actor(def, None, at, 0.0);
+        let key = actor_key(actor);
+        let mut ms = std::mem::take(&mut world.movement);
+        ms.prepare(&world);
+        world.movement = ms;
+        assert_eq!(hit(&mut world), key);
+        world.actors[actor as usize].alive = false;
+        world.set_activity(actor, Activity::Dying);
+        refresh_death_placement(&mut world, actor);
+        let flags = world.movement.space.as_ref().unwrap().index.member(key).unwrap().actor.flags;
+        assert_eq!(flags & (TARGETABLE | BLOCKING), BLOCKING);
+        world.tick += 1;
+        let mut ms = std::mem::take(&mut world.movement);
+        ms.prepare(&world);
+        world.movement = ms;
+        let collision = hit(&mut world);
+        assert_eq!(collision, key);
+        world.set_activity(actor, Activity::Dead);
+        refresh_death_placement(&mut world, actor);
+        assert_eq!(hit(&mut world), if def == 0 { 0 } else { key });
+        // Earlier contact retains the actor and its exact position
+        // even when the next sweep would pass through.
+        let index = &world.movement.space.as_ref().unwrap().index;
+        assert_eq!(index.resolve_reference(collision), Some(key));
+        assert_eq!(index.member(key).unwrap().actor.position, bits2(at.truncate()));
+        world.actors[actor as usize].removed = true;
+        refresh_death_placement(&mut world, actor);
+        assert_eq!(hit(&mut world), 0);
+        assert!(world.movement.space.as_ref().unwrap().index.resolve_reference(collision).is_none());
     }
 }
 

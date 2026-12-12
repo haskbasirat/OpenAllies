@@ -15,6 +15,21 @@ from verify_hq import FIRST
 from verify_lan import DEFAULT, ROOT, click, start_client
 
 
+def post_click_peaks(rows, following=20):
+    """Capture deferred work even when the button release frame is fast."""
+    for i, row in enumerate(rows):
+        if row["click"] != "up":
+            continue
+        stop = min(i + following + 1, len(rows))
+        # Attribute transitions to the initiating click. Stop at the next press.
+        for j in range(i + 1, stop):
+            if rows[j]["click"] in ("down", "up"):
+                stop = j
+                break
+        peak = max(range(i, stop), key=lambda j: int(rows[j]["elapsed_us"]))
+        yield row["page"], peak - i, int(rows[peak]["elapsed_us"]) / 1000
+
+
 def battle():
     actions = [{"wait": .8}]
     for widget, delay in [
@@ -73,6 +88,12 @@ def run(exe, folder, name, actions):
     with path.open(newline="", encoding="utf-8") as data:
         rows = list(csv.DictReader(data))
     if name == "Battle":
+        # The Bevy Time<Real> warning follows its render clock. Keep it
+        # separate from elapsed time between main-world Last updates.
+        loading = [r for r in rows if r["page"] == "Loading"]
+        if loading:
+            print(f"Loading main-loop peak {max(int(r['elapsed_us']) for r in loading)/1000:.2f} ms, "
+                  f"update work peak {max(int(r['update_us']) for r in loading)/1000:.2f} ms")
         # Include the entire first selection, recruitment and pause/resume.
         # Drop exactly the first two seconds in the game HUD (loading).
         game = [int(r["elapsed_us"]) for r in rows if r["page"] == "Game"]
@@ -94,6 +115,8 @@ def run(exe, folder, name, actions):
         print(f"Longest lobby or staging frame {max(lobby)/1000:.2f} ms")
     print("Button release frames in ms", ", ".join(
         f"{r['page']} {int(r['elapsed_us'])/1000:.2f}" for r in rows if r["click"] == "up"))
+    print("Peak over release and next 20 frames in ms", ", ".join(
+        f"{page} +{offset} {ms:.2f}" for page, offset, ms in post_click_peaks(rows)))
 
 
 if __name__ == "__main__":

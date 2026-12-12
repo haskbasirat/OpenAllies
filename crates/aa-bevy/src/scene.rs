@@ -23,7 +23,12 @@ use std::time::Instant;
 use textures::Kind;
 use std::sync::Mutex;
 
-pub const TITLE: &str = "OpenAllies - Development 30";
+mod breakables;
+mod ground_shadow;
+mod wind;
+use breakables::clear_doodads;
+
+pub const TITLE: &str = "OpenAllies - Development 38";
 /// Team colours mixed into team-masked textures: the direct start's player
 /// colour when the kingdom colour table is missing (display choice), and
 /// the replacement colour of a thing without a kingdom colour: AVar 30
@@ -92,15 +97,19 @@ fn parse_args() -> Result<Args> {
 
 /// Everything decoded before the window opens.
 #[derive(Resource)]
-struct Loaded {
-    store: AssetStore,
-    fixes: Arc<crate::model_fixes::ModelFixes>,
-    rigs: PathBuf,
+pub(crate) struct Loaded {
+    store: Arc<AssetStore>,
+    /// CPU-only actor library. Opening the rig index belongs on the loader.
+    library: Option<crate::battle_view::Library>,
+    /// Native height at each grid corner, in row order for camera::Ground.
+    corners: Vec<f32>,
     scene: PreparedScene,
+    /// Scene instance and world placement indices of the visible scenery.
+    scenery: Vec<(usize, usize)>,
     /// The generator's game map for a random map (an original map loads its own).
     game_map: Option<aa_play::GameMap>,
     terrain: Vec<terrain::Draw>,
-    /// The terrain's water, until `setup` draws it.
+    /// The terrain's water, until `prepare_scene` draws it.
     water: Option<water::Water>,
     images: Option<Vec<((String, Kind), Image)>>,
     failures: Vec<String>,
@@ -146,7 +155,7 @@ fn bytes_sun(bytes: Vec<u8>) -> Option<look::SceneSun> {
 /// its EnumValue IDS or, in a film's header, its value index (0x512420). Returns
 /// the Sun's IDS when it applies, for the world's own Sun (`set_rule_sun`).
 fn apply_sun_rule(sun: &mut look::SceneSun, reconstruction: &std::path::Path, ids: Option<&str>, index: Option<u32>) -> Option<String> {
-    let data = aa_ui::fs::DataRoot::with_overlay(reconstruction.join("assets/original/Data"), reconstruction.join("native-game/runtime-expanded-v14/Data"));
+    let data = aa_ui::fs::DataRoot::expanded(reconstruction);
     let rules = crate::ui::datafile::load(&data, "Game/world_rules_aa.tgi");
     let rule = rules.iter().find(|n| n.name.eq_ignore_ascii_case("WorldRule") && n.get("ids").is_some_and(|i| i.eq_ignore_ascii_case("Sun")))?;
     let values: Vec<&str> = rule.children_named("EnumValue").filter_map(|v| v.get("ids")).collect();
@@ -275,11 +284,29 @@ impl Steps {
     }
 }
 
+/// Both authored and generated scenes use NativeConditional. TerrainMap::prepare
+/// already evaluated native_height_at_grid for the entire lattice, including
+/// the outside row and column. Each cell stores those four f32 heights in
+/// (x, y), (x+1, y), (x, y+1), (x+1, y+1) order.
+fn ground_corners(terrain: &aa_assets::PreparedTerrain) -> Vec<f32> {
+    debug_assert_eq!(terrain.height_mode, HeightMode::NativeConditional);
+    let (w, h) = (terrain.width as usize, terrain.height as usize);
+    let mut corners = Vec::with_capacity((w + 1) * (h + 1));
+    for y in 0..=h {
+        let start = y.min(h - 1) * w * 4;
+        let row = &terrain.vertices[start..start + w * 4];
+        let left = if y == h { 2 } else { 0 };
+        corners.extend(row.chunks_exact(4).map(|cell| cell[left].position[1]));
+        corners.push(row[(w - 1) * 4 + left + 1].position[1]);
+    }
+    corners
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load(args: &Args, source: MapSource, setup: Option<aa_play::SkirmishSetup>, profiles: Vec<(usize, String)>, factions: Vec<(usize, Option<String>)>, film: Option<(aa_play::World, FilmPlayer)>, sun_rule: Option<String>) -> Result<Loaded> {
     let start = Instant::now();
     let mut steps = Steps(Instant::now());
-    let store = (*crate::preload::store(&args.assets)?).clone();
+    let store = crate::preload::store(&args.assets)?;
     steps.mark("asset store");
     let root = args.assets.parent().context("the install root above the reconstruction folder")?;
     let mut map_id = None;
@@ -409,6 +436,9 @@ fn load(args: &Args, source: MapSource, setup: Option<aa_play::SkirmishSetup>, p
         (None, None) => anyhow::bail!("no scene for the battle map"),
     };
     steps.mark("depot scene");
+    // A crushed fence or hedge has its own authored mesh. Load it alongside
+    // the standing models so it receives the same corrections and textures.
+    breakables::load_aspects(&world, &store, &mut scene);
     // The audited original-NIF corrections (shadow helpers, team colour
     // flags, alpha states), exactly as the wgpu client applies them.
     let fixes = crate::preload::fixes(&args.assets)?;
@@ -423,6 +453,9 @@ fn load(args: &Args, source: MapSource, setup: Option<aa_play::SkirmishSetup>, p
     steps.mark("model fixes");
     let terrain = terrain::build(&scene.map.terrain, &scene.terrain)?;
     steps.mark("terrain layers");
+    let corners = ground_corners(&scene.terrain);
+    let library = crate::battle_view::Library::new(store.clone(), &args.rigs, fixes);
+    steps.mark("ground corners and rig index");
     // First start location: where the Test skirmish put the local HQ.
     let hq_at = scene
         .map
@@ -456,6 +489,17 @@ fn load(args: &Args, source: MapSource, setup: Option<aa_play::SkirmishSetup>, p
             }
         }
     }
+    let shadows = crate::preload::shadow_types(&args.assets).map_err(|e| warn!("shadow types: {e:#}")).ok();
+    if let Some(shadows) = &shadows {
+        // Generated and depot scenes have no placement type table.
+        // Collect from the same instances that receive shadow geometry.
+        let names: std::collections::BTreeSet<_> = scene.instances.iter().map(|p| p.thing_id.as_str()).collect();
+        for name in names {
+            if let Some(texture) = shadows.texture(name) {
+                requests.add(texture, Kind::Color);
+            }
+        }
+    }
     let saved_cells = water::saved_cells_of(&store, &scene.map.terrain);
     let water_built = match water::build(&store, &scene.map.terrain, world.map.native_terrain.as_deref(), &world.map.biome, saved_cells.as_ref(), &mut requests) {
         Ok(water) => Some(water),
@@ -465,8 +509,10 @@ fn load(args: &Args, source: MapSource, setup: Option<aa_play::SkirmishSetup>, p
         }
     };
     steps.mark("water");
-    let (images, failures) = textures::decode_for_biome(&store, requests, subfolder.unwrap_or_default());
+    let (mut images, failures) = textures::decode_for_biome(&store, requests, subfolder.unwrap_or_default());
     steps.mark("textures");
+    let terrain = terrain::batch_transitions(terrain, &mut images);
+    steps.mark("terrain masks");
     // A loaded map keeps its saved Sun (4FC600 -> 4EDBD0); a generated world
     // has the SVars sun of 4EE1F0 (the RMCs list no suns for 5925E0).
     let source_file = film.as_ref().and_then(|p| p.scene().source_file.as_deref());
@@ -480,11 +526,11 @@ fn load(args: &Args, source: MapSource, setup: Option<aa_play::SkirmishSetup>, p
         aa_play::triggers::set_rule_sun(&mut world, &ids);
     }
     info!("battle sun: {sun:?}");
-    let shadows = crate::preload::shadow_types(&args.assets).map_err(|e| warn!("shadow types: {e:#}")).ok();
     Ok(Loaded {
+        scenery: Vec::new(),
         store: store.clone(),
-        fixes,
-        rigs: args.rigs.clone(),
+        library: Some(library),
+        corners,
         scene,
         game_map,
         terrain,
@@ -510,7 +556,9 @@ pub struct ScenePlugin {
 
 /// Parse the command line (the map itself loads in AppState::Loading).
 pub fn prepare() -> Result<ScenePlugin> {
-    Ok(ScenePlugin { args: parse_args()? })
+    let args = parse_args()?;
+    aa_rules::runtime::validate_install(args.assets.parent().context("game root")?)?;
+    Ok(ScenePlugin { args })
 }
 
 #[derive(Resource, Clone)]
@@ -625,9 +673,7 @@ fn poll_loading(mut commands: Commands, task: Option<Res<LoadTask>>, mut progres
     commands.remove_resource::<LoadTask>();
     match result {
         Ok(loaded) => {
-            progress.fraction = 1.0;
             commands.insert_resource(loaded);
-            next.set(session::AppState::Battle);
         }
         Err(e) => {
             error!("battle load failed: {e}");
@@ -660,12 +706,19 @@ impl Plugin for ScenePlugin {
             .insert_resource(SceneArgs(self.args.clone()))
             .init_resource::<session::LoadProgress>()
             .add_systems(OnEnter(session::AppState::Loading), start_loading)
-            .add_systems(Update, poll_loading.run_if(in_state(session::AppState::Loading)))
+            // Finish all static uploads before Battle publishes its camera,
+            // starts the session or makes the multiplayer client ready.
+            .add_systems(Update, (poll_loading, prepare_scene, stream_terrain).chain().run_if(in_state(session::AppState::Loading)))
+            .add_systems(
+                OnTransition { exited: session::AppState::Loading, entered: session::AppState::Menu },
+                (cancel_loading, leave_battle),
+            )
             .add_systems(OnEnter(session::AppState::Battle), setup)
             .add_systems(OnExit(session::AppState::Battle), leave_battle)
             .add_plugins(crate::battle_view::BattleViewPlugin)
             .init_resource::<TerrainQuality>()
-            .add_systems(Update, (hud, crate::debug_battle::spawn, stream_terrain, follow_ground.after(stream_terrain), water::flip, clear_doodads, terrain_quality, look::apply_sun).run_if(in_state(session::AppState::Battle)));
+            .add_systems(Update, (terrain::scroll_clouds.after(session::step_battle), wind::update, water::flip).chain().run_if(in_state(session::AppState::Battle)))
+            .add_systems(Update, (hud, crate::debug_battle::spawn, follow_ground, clear_doodads, terrain_quality, look::apply_sun).run_if(in_state(session::AppState::Battle)));
         if let Some((path, seconds)) = self.args.shot.clone() {
             app.insert_resource(ShotPlan { path, seconds, taken: false, frames: 0 }).add_systems(Update, screenshot);
         }
@@ -695,21 +748,33 @@ fn screenshot(mut commands: Commands, time: Res<Time>, mut plan: ResMut<ShotPlan
 #[derive(Component)]
 struct HudText;
 
-/// What `setup` and `stream_terrain` spawned: map objects, terrain layers,
+/// What `prepare_scene`, `stream_terrain` and `setup` spawned: map objects, terrain layers,
 /// the sun and the camera.
 #[derive(Component, Clone)]
 struct SceneEntity;
+
+fn cancel_loading(mut commands: Commands) {
+    // A cancelled worker can only finish into its own detached slot.
+    // Loading -> Battle consumes these resources in poll_loading and setup.
+    commands.remove_resource::<LoadTask>();
+    commands.remove_resource::<session::PendingLocalKingdom>();
+}
 
 /// The battle ended (`RequestFinished` 0x6125A0, ui/front.rs): its drawing
 /// and per-battle state go with its world, so the next launch (the staging's
 /// Launch, the score screen's Replay) starts from nothing. The actor views
 /// are battle_view's, the effects and sounds their owners'.
-fn leave_battle(mut commands: Commands, scene: Query<Entity, With<SceneEntity>>) {
+fn leave_battle(mut commands: Commands, scene: Query<Entity, With<SceneEntity>>, loaded: Option<Res<Loaded>>) {
     for e in &scene {
         commands.entity(e).despawn();
     }
     commands.remove_resource::<TerrainStream>();
+    commands.insert_resource(TerrainQuality::default());
     commands.remove_resource::<ActiveGroundMaps>();
+    commands.remove_resource::<terrain::CloudScroll>();
+    commands.remove_resource::<wind::Wind>();
+    commands.remove_resource::<water::WaterView>();
+    commands.remove_resource::<water::ShoreDoodads>();
     commands.remove_resource::<DoodadChunks>();
     commands.remove_resource::<Loaded>();
     commands.remove_resource::<camera::Ground>();
@@ -724,7 +789,11 @@ fn leave_battle(mut commands: Commands, scene: Query<Entity, With<SceneEntity>>)
     commands.insert_resource(crate::ui::order_marks::PointVfx::default());
     commands.insert_resource(crate::ui::order_marks::Issued::default());
     // A film on a profile's data has drawn its art (ui/front.rs launch_film).
-    if let Some(store) = crate::ui::reconstruction_root().and_then(|r| crate::preload::store(&r).ok()) {
+    if let Some(loaded) = loaded {
+        loaded.store.set_art_overlay(None);
+    } else if crate::effects::bones::folder().is_some()
+        && let Some(store) = crate::ui::reconstruction_root().and_then(|r| crate::preload::store(&r).ok())
+    {
         store.set_art_overlay(None);
     }
     crate::effects::bones::set_folder(None);
@@ -768,17 +837,31 @@ fn model_parts(
         .collect()
 }
 
+impl Loaded {
+    pub(crate) fn scenery(&self) -> impl Iterator<Item = (usize, &aa_assets::PreparedInstance)> {
+        self.scenery.iter().map(|&(i, placed)| (placed, &self.scene.instances[i]))
+    }
+
+    pub(crate) fn scenery_shadow(&self, id: &str) -> Option<crate::preload::ShadowType> {
+        self.shadows.as_ref()?.get(id)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn setup(
+fn prepare_scene(
     mut commands: Commands,
-    mut loaded: ResMut<Loaded>,
+    loaded: Option<ResMut<Loaded>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<OriginalMaterial>>,
     mut images: ResMut<Assets<Image>>,
-    pending_local: Option<Res<session::PendingLocalKingdom>>,
+    mut buffers: ResMut<Assets<bevy::render::storage::ShaderBuffer>>,
     front_quality: Option<Res<crate::ui::front::Front>>,
 ) {
+    let Some(mut loaded) = loaded.filter(|l| l.is_added()) else { return };
     let setup_started = Instant::now();
+    if let Some(world) = loaded.world.as_ref() {
+        crate::ui::fog::prepare_texture(&mut images, world.map.width, world.map.height, world.map.cell_size);
+    }
     textures::set_biome_subfolder(loaded.world.as_ref().and_then(|w| w.data.terrain.texture_subfolder(&w.map.biome)));
     let decoded = loaded.images.take().unwrap_or_default();
     let tex = textures::upload(decoded, std::mem::take(&mut loaded.failures), &mut images);
@@ -791,15 +874,18 @@ fn setup(
         water::spawn(&mut commands, water, &tex, order, &mut meshes, &mut materials, SceneEntity);
     }
     // Terrain layers stream in over the next frames (`stream_terrain`).
-    if std::env::var_os("AA_BEVY_NO_TERRAIN").is_none() {
+    let terrain_enabled = std::env::var_os("AA_BEVY_NO_TERRAIN").is_none();
+    let ground = if terrain_enabled {
         let biome = loaded.world.as_ref().map(|w| w.map.biome.clone()).unwrap_or_default();
         let on = front_quality.as_deref().is_none_or(|f| f.ui.uvars.get_bool("TerrainExtraQuality"));
         let ground = crate::ui::reconstruction_root().map(|r| look::load_ground_maps(&r, &biome, &mut images, on)).unwrap_or_default();
-        commands.insert_resource(water::WaterScroll(ground.cloud_motion));
+        commands.insert_resource(terrain::CloudScroll::default());
         commands.insert_resource(ActiveGroundMaps(ground.clone()));
         info!("terrain effects of biome {biome:?}: detail {} macro {} on {on}", ground.detail.is_some(), ground.macro_map.is_some());
-        commands.insert_resource(TerrainStream { ground, textures: tex.clone(), material_cache: HashMap::new(), next: 0, frames: 0 });
-    }
+        ground
+    } else {
+        look::GroundMaps::default()
+    };
     // Prepare one material handle per (model, submesh) so chunked doodads share materials cleanly.
     let mut model_mats: HashMap<String, Vec<(usize, Handle<OriginalMaterial>, bool)>> = HashMap::new();
     for (key, model) in &loaded.scene.models {
@@ -820,7 +906,7 @@ fn setup(
     let mut objects = 0usize;
     let mut shore = Vec::new();
     // Placements the world turned into actors (or removed with unused slots).
-    let world = loaded.world.take().expect("battle world");
+    let world = loaded.world.as_ref().expect("battle world");
     let scenery: std::collections::HashSet<usize> = world.books.scenery.iter().copied().collect();
     let key = |thing: &str, x: f32, y: f32| (thing.to_ascii_lowercase(), (x * 100.0).round() as i64, (y * 100.0).round() as i64);
     let not_scenery: std::collections::HashSet<_> = world
@@ -839,14 +925,30 @@ fn setup(
     // Spatially chunk-merge static map doodads per 64m cell (32m for alpha-blended)
     // grouped by (material, casts_shadow) to cut ~8,500 individual entities to ~250 chunks.
     let mut chunk_builders: HashMap<(i32, i32, AssetId<OriginalMaterial>, bool), DoodadChunkBuilder> = HashMap::new();
-    for p in loaded.scene.instances.iter().filter(|_| !no_objects) {
+    let mut doodad_chunks = DoodadChunks::default();
+    doodad_chunks.cleared = world.books.cleared_doodads.len();
+    let mut moving_models = breakables::Models::default();
+    let mut wind = wind::Wind::default();
+    let mut footprints = HashMap::new();
+    let mut stencil_casters = HashMap::new();
+    let light = loaded.sun.to_light();
+    let mut scene_indices = Vec::new();
+    for (instance, p) in loaded.scene.instances.iter().enumerate().filter(|_| !no_objects) {
         let category = loaded.scene.map.placements.types.get(&p.thing_id).and_then(|t| t.category.as_deref());
         // (AREA, CAMERA: Flags invisible, template_area / template_camera: the
         // script's markers show in the editor only)
         if matches!(category, Some("START_LOC" | "PLACEHOLDER" | "AREA" | "CAMERA")) {
             continue;
         }
-        if not_scenery.contains(&key(&p.thing_id, p.position[0], -p.position[2])) {
+        // Authored and generated maps normally retain placement order.
+        // Depot maps and saves may contain only a subset. Prefer the exact
+        // slot when possible, including trees stacked on one another.
+        let location = key(&p.thing_id, p.position[0], -p.position[2]);
+        let direct = world.map.placed.get(p.source_index).is_some_and(|record| {
+            record.thing_id.eq_ignore_ascii_case(&p.thing_id)
+                && record.position[0] == p.position[0] && record.position[1] == -p.position[2]
+        });
+        if (direct && !scenery.contains(&p.source_index)) || (!direct && not_scenery.contains(&location)) {
             continue;
         }
         // Flags invisible: the audio doodads' speakers show in the editor only
@@ -864,35 +966,59 @@ fn setup(
             shore.push((key, transform.to_matrix()));
             continue;
         }
-        // Respect RenderLODShadows (0x458A20): at default (1, TEXTURE) and medium (2),
-        // only STENCIL/PROJECTED structures cast 3D shadow maps while TEXTURE trees/rocks
-        // skip expensive alpha-tested shadow rasterization; High (3+) casts all non-NONE.
+        // TEXTURE is the thing's own shadow type even at high shadow quality.
+        // Render its authored footprint instead of a second hard silhouette.
         let shadow = loaded.shadows.as_ref().and_then(|s| s.get(&p.thing_id));
         *shadow_counts.entry(format!("{shadow:?}")).or_insert(0usize) += 1;
+        let placed = if direct { Some(p.source_index) } else { placed_at.get(&location).copied() };
+        if let Some(pid) = placed {
+            scene_indices.push((instance, pid));
+        }
+        let texture = loaded.shadows.as_ref().and_then(|s| s.texture(&p.thing_id));
+        let footprint = texture.and_then(|url| {
+            let image = tex.get(&(url.to_owned(), Kind::Color))?;
+            Some(footprints.entry(image.id()).or_insert_with(|| materials.add(look::texture_shadow(image.clone()))).clone())
+        });
         let casts = match shadow {
             Some(crate::preload::ShadowType::None) => false,
-            Some(crate::preload::ShadowType::Texture) => shadow_lod >= 3,
+            Some(crate::preload::ShadowType::Texture) => footprint.is_none() && shadow_lod >= 3,
+            Some(crate::preload::ShadowType::Stencil) => shadow_lod > 0 && *stencil_casters.entry(model_key)
+                .or_insert_with(|| ground_shadow::casts_stencil(&loaded.store, model)),
             _ => shadow_lod > 0,
         };
-        let placed = placed_at.get(&key(&p.thing_id, p.position[0], -p.position[2])).copied();
+        if let Some(material) = footprint {
+            let size = (Vec3::from_array(model.bounds.max) - Vec3::from_array(model.bounds.min)) * p.scale.abs();
+            let cell = (transform.translation.xz() / 64.0).floor().as_ivec2();
+            let batch = chunk_builders.entry((cell.x, cell.y, material.id(), false))
+                .or_insert_with(|| DoodadChunkBuilder::new(material, false));
+            let tree = texture.is_some_and(|url| url.rsplit('/').next().is_some_and(|name| name.to_ascii_lowercase().starts_with("tree")));
+            ground_shadow::append(batch, placed, transform.translation.xz(), size, light, tree, |xz| {
+                world.map.height_at(Vec2::new(xz.x, -xz.y))
+            });
+        }
+        if let Some(pid) = placed
+            && let Some(def) = world.data.find(&p.thing_id).and_then(|d| world.data.def(d).doodad.as_ref())
+            && def.breakable.is_some()
+        {
+            let mut get = |path: &str| moving_models.get(path, &loaded.scene, &model_mats, &mut meshes);
+            if let Some(standing) = get(model_key) {
+                let trampled = def.trampled_model.as_deref().and_then(get);
+                doodad_chunks.dynamic.register(pid, transform, casts, standing, trampled);
+            }
+        }
         let mat_tf = transform.to_matrix();
         let rot = Quat::from_rotation_y(p.yaw_radians);
+        let swivel = loaded.shadows.as_ref().and_then(|s| s.wind(&p.thing_id))
+            .and_then(|spec| wind.register(spec, &transform, ground.cloud_motion));
         for &(mi, ref material, is_blend) in mat_list {
             let src = &model.meshes[mi];
             let cell_m = if is_blend { 32.0f32 } else { 64.0f32 };
             let cx = (p.position[0] / cell_m).floor() as i32;
             let cz = (p.position[2] / cell_m).floor() as i32;
-            let b = chunk_builders.entry((cx, cz, material.id(), casts)).or_insert_with(|| DoodadChunkBuilder {
-                material: material.clone(),
-                casts,
-                positions: Vec::new(),
-                normals: Vec::new(),
-                uvs: Vec::new(),
-                indices: Vec::new(),
-                placed_spans: HashMap::new(),
-            });
+            let b = chunk_builders.entry((cx, cz, material.id(), casts)).or_insert_with(|| DoodadChunkBuilder::new(material.clone(), casts));
             let vbase = b.positions.len() as u32;
             let istart = b.indices.len();
+            b.append_swivel(swivel, src.vertices.len());
             b.positions.reserve(src.vertices.len());
             b.normals.reserve(src.vertices.len());
             b.uvs.reserve(src.vertices.len());
@@ -910,46 +1036,40 @@ fn setup(
         }
         objects += 1;
     }
-    let mut doodad_chunks = DoodadChunks::default();
-    for (_, b) in chunk_builders {
-        let mesh = build_doodad_chunk_mesh(&b.positions, &b.normals, &b.uvs, &b.indices);
-        let handle = meshes.add(mesh);
-        let mut entity = commands.spawn((Mesh3d(handle.clone()), MeshMaterial3d(b.material), Transform::IDENTITY, SceneEntity));
-        if !b.casts {
-            entity.insert(bevy::light::NotShadowCaster);
-        }
-        let chunk_idx = doodad_chunks.chunks.len();
-        for &pid in b.placed_spans.keys() {
-            doodad_chunks.by_placed.entry(pid).or_default().push(chunk_idx);
-        }
-        doodad_chunks.chunks.push(DoodadChunk {
-            handle,
-            positions: b.positions,
-            normals: b.normals,
-            uvs: b.uvs,
-            indices: b.indices,
-            placed_spans: b.placed_spans,
-        });
-    }
-    info!("doodads: {objects} placed objects merged into {} spatial chunks", doodad_chunks.chunks.len());
+    info!("doodads: {objects} placed objects merged into {} spatial chunks", chunk_builders.len());
+    info!("object meshes by alpha mode: {modes:?}");
+    info!("map objects by shadow type: {shadow_counts:?}");
+    info!("Bevy test: {objects} objects, {} terrain layers, {} textures, loaded in {:.1} s", loaded.terrain.len(), tex.len(), loaded.seconds);
+    let scenery = chunk_builders.into_values().map(|chunk| {
+        let footprint = footprints.values().any(|m| m == &chunk.material);
+        (chunk, footprint)
+    }).collect::<Vec<_>>();
+    wind.bind(&scenery, &mut commands, &mut buffers, &mut materials);
+    commands.insert_resource(TerrainStream {
+        ground, textures: tex, material_cache: HashMap::new(), next: 0, frames: 0,
+        scenery: scenery.into_iter(), objects, shadow_on: shadow_lod > 0, terrain_enabled,
+    });
     commands.insert_resource(doodad_chunks);
+    loaded.scenery = scene_indices;
     commands.insert_resource(water::ShoreDoodads::new(shore));
-    // Ground height in render space for the camera and units.
-    // Corner heights once (the per-query metadata parse is too slow per frame),
-    // then the same bilinear sampling as `TerrainMap::height_at_native`.
+    info!("load step static scene preparation: {:.0} ms", setup_started.elapsed().as_secs_f64() * 1000.0);
+}
+
+/// Commit the world and camera together, after all geometry is registered.
+fn setup(
+    mut commands: Commands,
+    mut loaded: ResMut<Loaded>,
+    stream: Res<TerrainStream>,
+    pending_local: Option<Res<session::PendingLocalKingdom>>,
+) {
+    let setup_started = Instant::now();
+    let objects = stream.objects;
+    let world = loaded.world.take().expect("battle world");
+    commands.remove_resource::<TerrainStream>();
+    // Use the loader's drawn heights for the same bilinear camera sampling.
+    let corners = std::mem::take(&mut loaded.corners);
     let map = &loaded.scene.map.terrain;
-    let metadata = aa_assets::TerrainMetadata::bundled().ok();
     let (gw, gh, cell) = (map.width, map.height, map.cell_size);
-    let corners: Vec<f32> = (0..=gh)
-        .flat_map(|y| (0..=gw).map(move |x| (x, y)))
-        .map(|(x, y)| {
-            metadata
-                .as_ref()
-                .and_then(|m| map.native_height_at_grid(x, y, m).map(|h| h.0))
-                .or_else(|| map.height_at_grid(x, y, HeightMode::BaseOnly))
-                .unwrap_or(0.0)
-        })
-        .collect();
     // AA_BEVY_TERRAIN_CHECK=1: the drawn terrain against the world the units
     // stand on, and the scenery the world keeps against what is drawn (test runs).
     if std::env::var_os("AA_BEVY_TERRAIN_CHECK").is_some() {
@@ -977,7 +1097,6 @@ fn setup(
             gw, gh, world.map.width, world.map.height, world.map.cell_size, worst.0, worst.1, worst.2, world.map.placed.len()
         );
     }
-    let world_heights = corners.clone();
     // The drawn ground as `follow_ground` keeps it.
     let corners = Arc::new(std::sync::RwLock::new(corners));
     commands.insert_resource(DrawnCorners(corners.clone()));
@@ -991,9 +1110,6 @@ fn setup(
         (h(x0, y0) * (1.0 - tx) + h(x1, y0) * tx) * (1.0 - ty) + (h(x0, y1) * (1.0 - tx) + h(x1, y1) * tx) * ty
     };
     let hq_at = loaded.hq_at;
-    let hq_y = ground(hq_at.x, hq_at.y);
-    // Display test world: aa-play actors drawn by battle_view (no gameplay yet).
-    let _ = world_heights;
     // The camera starts on the local kingdom's start location (4F61A0
     // StartMission: Kingdom+1F8 position -> World+22C, 43F0A0 LookAt), else
     // over the local player's first building (its Corps HQ). A film's viewer
@@ -1026,9 +1142,21 @@ fn setup(
     if pending_local.as_ref().is_some_and(|l| l.0.is_none()) {
         battle.observe();
     }
+    // Match an original gameplay screenshot with the same player's HUD.
+    // Only a local scripted replay can request this perspective. FilmPlayer
+    // continues consuming the recorded commands, including on a UI click.
+    if battle.in_film() && !battle.view_locked() && battle.lan.is_none()
+        && std::env::var_os("AA_UI_SCRIPT").is_some()
+        && let Ok(seat) = std::env::var("AA_QA_FILM_PLAYER").unwrap_or_default().parse::<u32>()
+        && battle.world.kingdoms.iter().any(|k| k.id == seat && !k.independent)
+    {
+        battle.local = seat;
+        battle.observer = false;
+        info!("script: viewing recorded commands with player {seat} HUD");
+    }
     commands.remove_resource::<session::PendingLocalKingdom>();
     commands.insert_resource(battle);
-    commands.insert_resource(crate::battle_view::Library::new(loaded.store.clone(), &loaded.rigs, loaded.fixes.clone()));
+    commands.insert_resource(loaded.library.take().expect("battle actor library"));
     // The battle's sun (look::apply_sun hands it to this light every frame).
     let sun = loaded.sun.clone();
     look::set_sun_for_night(sun.diffuse);
@@ -1039,7 +1167,7 @@ fn setup(
     commands.spawn((
         DirectionalLight {
             illuminance: if look::fixed_function() { 1.0 } else { env_f32("AA_BEVY_SUN", 1300.0) },
-            shadow_maps_enabled: shadow_lod > 0,
+            shadow_maps_enabled: stream.shadow_on,
             ..default()
         },
         Transform::default().looking_to(-to_light, Vec3::Y),
@@ -1085,10 +1213,7 @@ fn setup(
             SceneEntity,
         ));
     }
-    info!("object meshes by alpha mode: {modes:?}");
-    info!("map objects by shadow type: {shadow_counts:?}");
     info!("load step battle scene setup: {:.0} ms", setup_started.elapsed().as_secs_f64() * 1000.0);
-    info!("Bevy test: {objects} objects, {} terrain layers, {} textures, loaded in {:.1} s", loaded.terrain.len(), tex.len(), loaded.seconds);
 }
 
 /// The corner heights of the drawn terrain behind `camera::Ground`.
@@ -1106,8 +1231,24 @@ struct DoodadChunkBuilder {
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
     uvs: Vec<[f32; 2]>,
+    swivels: Vec<u32>,
     indices: Vec<u32>,
     placed_spans: HashMap<usize, Vec<(usize, usize)>>,
+}
+
+impl DoodadChunkBuilder {
+    fn new(material: Handle<OriginalMaterial>, casts: bool) -> Self {
+        Self { material, casts, positions: Vec::new(), normals: Vec::new(), uvs: Vec::new(), swivels: Vec::new(), indices: Vec::new(), placed_spans: HashMap::new() }
+    }
+
+    /// Static batches stay on the standard vertex path. Mixed batches can
+    /// share the same material and draw call with a fixed-vertex sentinel.
+    fn append_swivel(&mut self, joint: Option<u32>, count: usize) {
+        if joint.is_some() || !self.swivels.is_empty() {
+            self.swivels.resize(self.positions.len(), u32::MAX);
+            self.swivels.resize(self.positions.len() + count, joint.unwrap_or(u32::MAX));
+        }
+    }
 }
 
 struct DoodadChunk {
@@ -1115,6 +1256,7 @@ struct DoodadChunk {
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
     uvs: Vec<[f32; 2]>,
+    swivels: Vec<u32>,
     indices: Vec<u32>,
     placed_spans: HashMap<usize, Vec<(usize, usize)>>,
 }
@@ -1123,22 +1265,60 @@ struct DoodadChunk {
 struct DoodadChunks {
     chunks: Vec<DoodadChunk>,
     by_placed: HashMap<usize, Vec<usize>>,
+    cleared: usize,
+    dynamic: breakables::Dynamic,
 }
 
-fn build_doodad_chunk_mesh(positions: &[[f32; 3]], normals: &[[f32; 3]], uvs: &[[f32; 2]], indices: &[u32]) -> Mesh {
+impl DoodadChunks {
+    fn upload(&mut self, b: DoodadChunkBuilder, footprint: bool, shadow_on: bool, commands: &mut Commands, meshes: &mut Assets<Mesh>) {
+        let handle = meshes.add(build_doodad_chunk_mesh(&b.positions, &b.normals, &b.uvs, &b.indices, &b.swivels));
+        let mut entity = commands.spawn((Mesh3d(handle.clone()), MeshMaterial3d(b.material), Transform::IDENTITY, SceneEntity));
+        if footprint {
+            entity.insert((ground_shadow::Footprint, ground_shadow::visibility(shadow_on)));
+        }
+        if !b.casts {
+            entity.insert(bevy::light::NotShadowCaster);
+        }
+        // Breakables refer to this index for the entire battle. Assign it
+        // only when the chunk is appended, including across frame boundaries.
+        let index = self.chunks.len();
+        for &pid in b.placed_spans.keys() {
+            self.by_placed.entry(pid).or_default().push(index);
+        }
+        self.chunks.push(DoodadChunk {
+            handle,
+            positions: b.positions,
+            normals: b.normals,
+            uvs: b.uvs,
+            swivels: b.swivels,
+            indices: b.indices,
+            placed_spans: b.placed_spans,
+        });
+    }
+}
+
+fn build_doodad_chunk_mesh(positions: &[[f32; 3]], normals: &[[f32; 3]], uvs: &[[f32; 2]], indices: &[u32], swivels: &[u32]) -> Mesh {
     let mut out = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
     out.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions.to_vec());
     out.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals.to_vec());
     out.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs.to_vec());
+    if !swivels.is_empty() {
+        debug_assert_eq!(positions.len(), swivels.len());
+        out.insert_attribute(look::WIND_INDEX, swivels.to_vec());
+    }
     out.insert_indices(Indices::U32(indices.to_vec()));
     out
 }
 
-/// Terrain layers still to be created. Every new mesh and material is
+/// Scenery and terrain still to be created. Every new mesh and material is
 /// prepared by the renderer in the frame it appears; chunks sharing
 /// `(slot, texture, color, mask)` reuse a single material handle.
-#[derive(Resource)]
+#[derive(Resource, Default)]
 struct TerrainStream {
+    scenery: std::vec::IntoIter<(DoodadChunkBuilder, bool)>,
+    objects: usize,
+    shadow_on: bool,
+    terrain_enabled: bool,
     /// The biome's texture effects (0x723E00).
     ground: look::GroundMaps,
     textures: HashMap<(String, Kind), Handle<Image>>,
@@ -1247,46 +1427,22 @@ fn follow_ground(battle: Option<Res<session::Battle>>, loaded: Option<ResMut<Loa
     }
 }
 
-/// A doodad ClearDoodads 0x4F5560 removed leaves the screen by zeroing its
-/// triangle indices in its spatial chunk mesh.
-fn clear_doodads(battle: Option<Res<session::Battle>>, mut seen: Local<usize>, chunks: Option<ResMut<DoodadChunks>>, mut meshes: ResMut<Assets<Mesh>>) {
-    let (Some(battle), Some(mut chunks)) = (battle, chunks) else { return };
-    let cleared = &battle.world.books.cleared_doodads;
-    if cleared.len() < *seen {
-        *seen = 0;
-    }
-    if cleared.len() == *seen {
-        return;
-    }
-    let chunks = &mut *chunks;
-    let mut touched = std::collections::BTreeSet::new();
-    for &pid in &cleared[*seen..] {
-        if let Some(list) = chunks.by_placed.get(&pid) {
-            for &ci in list {
-                if let Some(spans) = chunks.chunks[ci].placed_spans.remove(&pid) {
-                    for (start, len) in spans {
-                        chunks.chunks[ci].indices[start..start + len].fill(0);
-                    }
-                    touched.insert(ci);
-                }
-            }
-        }
-    }
-    *seen = cleared.len();
-    for ci in touched {
-        let c = &chunks.chunks[ci];
-        let _ = meshes.insert(c.handle.id(), build_doodad_chunk_mesh(&c.positions, &c.normals, &c.uvs, &c.indices));
-    }
-}
-
 fn terrain_quality(
     front: Option<Res<crate::ui::front::Front>>,
     mut quality: ResMut<TerrainQuality>,
     mut materials: ResMut<Assets<OriginalMaterial>>,
     mut lights: Query<&mut DirectionalLight, With<SceneEntity>>,
+    mut footprints: Query<&mut Visibility, With<ground_shadow::Footprint>>,
+    mut previous_shadow: Local<Option<bool>>,
 ) {
     let Some(front) = front else { return };
     let shadow_on = front.ui.uvars.get_i32("RenderLODShadows") > 0;
+    if *previous_shadow != Some(shadow_on) {
+        *previous_shadow = Some(shadow_on);
+        for mut visible in &mut footprints {
+            *visible = ground_shadow::visibility(shadow_on);
+        }
+    }
     for mut light in &mut lights {
         if light.shadow_maps_enabled != shadow_on {
             light.shadow_maps_enabled = shadow_on;
@@ -1305,29 +1461,65 @@ fn terrain_quality(
     }
 }
 
-/// Terrain chunks created per frame during loading.
-const TERRAIN_LAYERS_PER_FRAME: usize = 250;
+/// One registration budget shared by scenery and terrain during loading.
+const SCENE_CHUNKS_PER_FRAME: usize = 250;
 
-/// Terrain chunks, later overlay slots on top (drawn before other transparents).
+fn scene_batch_counts(scenery: usize, terrain: usize) -> (usize, usize) {
+    let count = scenery.min(SCENE_CHUNKS_PER_FRAME);
+    (count, terrain.min(SCENE_CHUNKS_PER_FRAME - count))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn stream_terrain(
     mut commands: Commands,
     loaded: Option<Res<Loaded>>,
     stream: Option<ResMut<TerrainStream>>,
+    chunks: Option<ResMut<DoodadChunks>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<OriginalMaterial>>,
     mut quality: ResMut<TerrainQuality>,
+    mut progress: ResMut<session::LoadProgress>,
+    mut next: ResMut<NextState<session::AppState>>,
 ) {
-    let (Some(loaded), Some(mut stream)) = (loaded, stream) else { return };
-    if stream.next == 0 {
+    let (Some(loaded), Some(mut stream), Some(mut chunks)) = (loaded, stream, chunks) else { return };
+    // The first frame already uploaded the texture set and the water.
+    // Do not overwrite a cancellation requested by the front end.
+    if stream.is_added() || !matches!(&*next, NextState::Unchanged) {
+        return;
+    }
+    let terrain = if stream.terrain_enabled { loaded.terrain.as_slice() } else { &[] };
+    if upload_scene_batch(&mut commands, &mut stream, &mut chunks, terrain, &mut meshes, &mut materials, &mut quality) {
+        info!("scene: {} scenery and {} terrain chunks ({} terrain materials) registered over {} frames",
+            chunks.chunks.len(), terrain.len(), quality.materials.len(), stream.frames);
+        progress.fraction = 1.0;
+        next.set(session::AppState::Battle);
+    }
+}
+
+/// Register scenery first, then the terrain overlays in their existing order.
+/// Completion is independent of whether the map has either kind of geometry.
+fn upload_scene_batch(
+    commands: &mut Commands,
+    stream: &mut TerrainStream,
+    chunks: &mut DoodadChunks,
+    terrain: &[terrain::Draw],
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<OriginalMaterial>,
+    quality: &mut TerrainQuality,
+) -> bool {
+    if stream.frames == 0 {
         quality.materials.clear();
         quality.meshes.clear();
         quality.quads.clear();
         quality.ground_seen = 0;
         quality.ground = stream.ground.clone();
     }
-    let end = (stream.next + TERRAIN_LAYERS_PER_FRAME).min(loaded.terrain.len());
-    let stream = &mut *stream;
-    for draw in loaded.terrain.iter().take(end).skip(stream.next) {
+    let (count, layers) = scene_batch_counts(stream.scenery.len(), terrain.len() - stream.next);
+    for (chunk, footprint) in stream.scenery.by_ref().take(count) {
+        chunks.upload(chunk, footprint, stream.shadow_on, commands, meshes);
+    }
+    let end = stream.next + layers;
+    for draw in &terrain[stream.next..end] {
         let mesh = meshes.add(layer_mesh(draw));
         quality.meshes.push(mesh.clone());
         let color_key = draw.color.map(f32::to_bits);
@@ -1349,10 +1541,7 @@ fn stream_terrain(
     }
     stream.next = end;
     stream.frames += 1;
-    if end >= loaded.terrain.len() {
-        info!("terrain: {} chunks ({} unique materials) created over {} frames", loaded.terrain.len(), quality.materials.len(), stream.frames);
-        commands.remove_resource::<TerrainStream>();
-    }
+    stream.scenery.len() == 0 && end == terrain.len()
 }
 
 fn hud(time: Res<Time>, mut frames: Local<(f32, u32, f32)>, mut text: Query<&mut Text, With<HudText>>) {
@@ -1390,6 +1579,113 @@ fn sun_dir() -> Vec3 {
 mod tests {
     use super::*;
     use bevy::ecs::system::RunSystemOnce;
+
+    #[test]
+    fn wind_indices_keep_fixed_and_swaying_doodads_in_one_batch() {
+        let mut chunk = DoodadChunkBuilder::new(Handle::default(), false);
+        chunk.append_swivel(None, 2);
+        assert!(chunk.swivels.is_empty());
+        chunk.positions.resize(2, [0.0; 3]);
+        chunk.append_swivel(Some(7), 3);
+        chunk.positions.resize(5, [0.0; 3]);
+        chunk.append_swivel(None, 1);
+        assert_eq!(chunk.swivels, [u32::MAX, u32::MAX, 7, 7, 7, u32::MAX]);
+    }
+
+    #[test]
+    fn scenery_and_terrain_share_one_registration_budget() {
+        let max = SCENE_CHUNKS_PER_FRAME;
+        assert_eq!(scene_batch_counts(max + 1, 10), (max, 0));
+        assert_eq!(scene_batch_counts(max - 1, 10), (max - 1, 1));
+        assert_eq!(scene_batch_counts(0, max + 1), (0, max));
+        assert_eq!(scene_batch_counts(0, 0), (0, 0));
+    }
+
+    fn upload_without_terrain(
+        mut commands: Commands,
+        mut stream: ResMut<TerrainStream>,
+        mut chunks: ResMut<DoodadChunks>,
+        mut meshes: ResMut<Assets<Mesh>>,
+        mut materials: ResMut<Assets<OriginalMaterial>>,
+        mut quality: ResMut<TerrainQuality>,
+    ) -> bool {
+        upload_scene_batch(&mut commands, &mut stream, &mut chunks, &[], &mut meshes, &mut materials, &mut quality)
+    }
+
+    fn scenery_load(count: usize) -> bevy::prelude::World {
+        let mut world = bevy::prelude::World::new();
+        world.init_resource::<Assets<Mesh>>();
+        world.init_resource::<Assets<OriginalMaterial>>();
+        world.init_resource::<TerrainQuality>();
+        world.init_resource::<DoodadChunks>();
+        let chunks = (0..count).map(|index| {
+            let footprint = index == 0;
+            let mut chunk = DoodadChunkBuilder::new(Handle::default(), !footprint);
+            chunk.positions = vec![[index as f32, 0.0, 0.0], [1.0, 0.0, 1.0], [0.0, 0.0, 1.0]];
+            chunk.normals = vec![[0.0, 1.0, 0.0]; 3];
+            chunk.uvs = vec![[0.0, 0.0]; 3];
+            chunk.indices = vec![0, 1, 2];
+            chunk.placed_spans.insert(index % SCENE_CHUNKS_PER_FRAME, vec![(0, 3)]);
+            (chunk, footprint)
+        }).collect::<Vec<_>>();
+        world.insert_resource(TerrainStream { scenery: chunks.into_iter(), ..Default::default() });
+        world
+    }
+
+    #[test]
+    fn streamed_placements_keep_mesh_indices_and_shadow_flags_across_frames() {
+        let mut world = scenery_load(SCENE_CHUNKS_PER_FRAME + 1);
+        assert!(!world.run_system_once(upload_without_terrain).unwrap());
+        assert_eq!(world.resource::<DoodadChunks>().chunks.len(), SCENE_CHUNKS_PER_FRAME);
+        assert!(world.run_system_once(upload_without_terrain).unwrap());
+        let chunks = world.resource::<DoodadChunks>();
+        assert_eq!(chunks.by_placed[&0], vec![0, SCENE_CHUNKS_PER_FRAME]);
+        let last = &chunks.chunks[SCENE_CHUNKS_PER_FRAME];
+        assert_eq!(last.placed_spans[&0], vec![(0, 3)]);
+        assert_eq!(last.positions[0][0], SCENE_CHUNKS_PER_FRAME as f32);
+        assert_eq!(world.resource::<Assets<Mesh>>().get(&last.handle).unwrap().count_vertices(), 3);
+        let mut query = world.query_filtered::<(&Visibility, Has<bevy::light::NotShadowCaster>), With<ground_shadow::Footprint>>();
+        assert_eq!(query.single(&world).unwrap(), (&Visibility::Hidden, true));
+        let mut empty = scenery_load(0);
+        assert!(empty.run_system_once(upload_without_terrain).unwrap());
+    }
+
+    #[test]
+    fn cancelled_loading_drops_partial_meshes_and_pending_work() {
+        let mut world = scenery_load(SCENE_CHUNKS_PER_FRAME + 1);
+        let slot = Arc::new(Mutex::new(None));
+        world.insert_resource(LoadTask(slot.clone()));
+        world.insert_resource(session::PendingLocalKingdom(Some(0)));
+        world.insert_resource(water::ShoreDoodads::new(Vec::new()));
+        assert!(!world.run_system_once(upload_without_terrain).unwrap());
+        world.run_system_once(cancel_loading).unwrap();
+        world.run_system_once(leave_battle).unwrap();
+        assert_eq!(Arc::strong_count(&slot), 1);
+        assert!(!world.contains_resource::<LoadTask>());
+        assert!(!world.contains_resource::<session::PendingLocalKingdom>());
+        assert!(!world.contains_resource::<TerrainStream>());
+        assert!(!world.contains_resource::<DoodadChunks>());
+        assert!(!world.contains_resource::<water::ShoreDoodads>());
+        assert_eq!(world.query::<&SceneEntity>().iter(&world).count(), 0);
+    }
+
+    #[test]
+    fn camera_heights_match_the_native_sampler_at_every_corner() {
+        let Some(root) = crate::ui::reconstruction_root() else { return };
+        let store = AssetStore::open(root).unwrap();
+        let map = store.load_map("(2v2)Kursk").unwrap().terrain;
+        let terrain = map.prepare(HeightMode::NativeConditional).unwrap();
+        let corners = ground_corners(&terrain);
+        let metadata = aa_assets::TerrainMetadata::bundled().unwrap();
+        assert_eq!(corners.len(), ((map.width + 1) * (map.height + 1)) as usize);
+        for y in 0..=map.height {
+            for x in 0..=map.width {
+                let actual = corners[(y * (map.width + 1) + x) as usize];
+                let expected = map.native_height_at_grid(x, y, &metadata).unwrap().0;
+                assert_eq!(actual.to_bits(), expected.to_bits(), "corner {x},{y}");
+            }
+        }
+    }
 
     /// 0x4FDCE0: a Sun rule away from its default takes the colours of its
     /// `Data/Sun/*.tgi`, by IDS or by a film's value index; the direction and

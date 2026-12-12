@@ -33,7 +33,7 @@
 use crate::session::Battle;
 use aa_play::{DefClass, Unit, World};
 use aa_ui::hud::{
-    CompanyInfo, HqSlot, Hud, HudAction, HudEconomy, HudImpact, HudResource, HudSelection, HudWorld, LayoutSlot, OwnerInfo,
+    BarMaxima, CompanyInfo, HqSlot, Hud, HudAction, HudEconomy, HudImpact, HudResource, HudSelection, HudWorld, LayoutSlot, OwnerInfo,
     UnitIcon,
 };
 use aa_ui::ui::Ui;
@@ -345,8 +345,6 @@ pub struct GameHud {
     /// The session's StartingExperience world rule (the faction's
     /// experience at time 0).
     pub starting_experience: f32,
-    /// General id -> its 3D portrait model (Data path), parsed once.
-    general_portraits: std::collections::HashMap<String, Option<String>>,
     /// Actor names (cities) and kingdom display names.
     pub names: super::names::Names,
     /// The owners of the capturable actors last frame (who lost a capture).
@@ -602,6 +600,7 @@ fn virtual_key(key: KeyCode) -> Option<u32> {
 /// The numbered name of an actor (`0x4D8AB0`, the number per kingdom and
 /// definition from `0x4E4980`): "%dst %s", "%dnd %s", "%drd %s", "%dth %s".
 fn numbered(strings: Option<&aa_ui::resources::StringTable>, n: usize, name: &str) -> String {
+    if n == 0 { return name.to_owned(); }
     let (m10, m100) = (n % 10, n % 100);
     let key = if (11..=20).contains(&m100) || m10 == 0 || m10 > 3 {
         "#actor_name_numbered|ds"
@@ -614,6 +613,13 @@ fn numbered(strings: Option<&aa_ui::resources::StringTable>, n: usize, name: &st
     };
     let Some(s) = strings else { return name.to_string() };
     s.resolve(key).replacen("%d", &n.to_string(), 1).replacen("%s", name, 1)
+}
+
+/// 4D8CA0 reads the organization actor's +170. The division keeps its
+/// number through pack/unpack even though its leader changes actors.
+fn organization_name(w: &World, strings: Option<&aa_ui::resources::StringTable>, id: aa_play::OrgId, name: &str) -> String {
+    let n = w.books.org(id).map_or(0, |b| b.name_number);
+    numbered(strings, n as usize, name)
 }
 
 /// UI/Game/action_buttons.tgi `[<name> Template = ActionButtonInfo]`.
@@ -695,8 +701,26 @@ fn group_slot(text: &str) -> Option<usize> {
     (slot < 10).then_some(slot)
 }
 
-impl GameHud {
-    pub fn show(ui: &mut Ui, battle: Option<&Battle>) -> Self {
+/// Immutable definition data and the unconnected widget tree. World values,
+/// hotkeys, messages, options and layout are read from the live UI on entry.
+struct HudParts {
+    hud: Hud,
+    game: Widget,
+    resources: Vec<HudResource>,
+    commands: Vec<ActorCommand>,
+    formations: std::collections::HashMap<String, FormationInfo>,
+    command_all: ButtonInfo,
+    team_go: ButtonInfo,
+    team_cancel: ButtonInfo,
+    command_cancel: ButtonInfo,
+    observer_buttons: ObserverButtons,
+    team_commands: Vec<TeamCommand>,
+    property_icons: std::collections::HashMap<String, String>,
+    research_art: std::collections::HashMap<String, ResearchArt>,
+}
+
+impl HudParts {
+    fn load(ui: &mut Ui, prefetch: bool) -> Self {
         let resources = load_resources(ui);
         let commands = load_commands(ui);
         let formations = load_formations(ui);
@@ -711,35 +735,85 @@ impl GameHud {
         };
         let team_commands = load_team_commands(ui);
         let (property_icons, research_art) = load_property_art(ui);
-        let names = super::names::Names::default();
-        let view = View {
-            battle,
-            resources: &resources,
-            commands: &commands,
-            page: &ActionPage::Main,
-            ui_strings: None,
-            formations: &formations,
-            command_all: &command_all,
-            team_go: &team_go,
-            team_cancel: &team_cancel,
-            command_cancel: &command_cancel,
-            observer_buttons: &observer_buttons,
-            observer_page: 0,
-            team_commands: &team_commands,
-            property_icons: &property_icons,
-            research_art: &research_art,
-            hovered: None,
-            placing: None,
-            debug_tint: None,
-            starting_experience: 0.0,
-            general_portrait: None,
-            names: &names,
-            groups: &[],
-            armed: None,
-            abilities: &[],
+        let (hud, game) = if prefetch {
+            if !team_go.texture.is_empty() {
+                ui.prepare_texture(&team_go.texture);
+            }
+            Hud::prepare(ui, resources.clone())
+        } else {
+            let ids = resources.iter().map(|r| r.ids.clone()).collect::<Vec<_>>();
+            let (mut hud, game) = Hud::construct(ui, &ids);
+            let _ = hud.bind_resources(resources.clone());
+            (hud, game)
         };
-        let hud = Hud::show(ui, &view);
-        drop(view);
+        Self { hud, game, resources, commands, formations, command_all, team_go, team_cancel, command_cancel, observer_buttons, team_commands, property_icons, research_art }
+    }
+}
+
+pub(super) struct HudLoad(std::thread::JoinHandle<(Ui, HudParts)>);
+
+impl HudLoad {
+    /// The loading screen has the actual local kingdom by this point. Copy
+    /// only the icon names. No world or live UI goes to the worker.
+    pub(super) fn start(ui: &Ui, battle: &Battle, skins: std::path::PathBuf, artwork: super::tex::Prefetch) -> Option<Self> {
+        let mut loader = ui.widget_loader();
+        let nation = local_nation(battle);
+        let icons: Vec<_> = aa_play::special_ops::general(&battle.world, battle.local)
+            .into_iter().flat_map(|g| &g.abilities).filter_map(|a| a.icon.clone()).collect();
+        std::thread::Builder::new().name("hud-load".into()).spawn(move || {
+            loader.set_skin(nation.as_deref(), skins);
+            for path in icons {
+                loader.prepare_texture(&path);
+            }
+            let parts = HudParts::load(&mut loader, true);
+            artwork.prepared(&mut loader);
+            // The first selection usually opens the Corps controls. Resolve
+            // their skin and resolution before Ready, after the HUD itself.
+            for path in [
+                "SharedTextures/ButtonUnfocused.png",
+                "ObjectDisplay/BorderUnfocusedPortrait.tga",
+                "ObjectDisplay/BackgroundDecalEconomyBarEnds.tga",
+                "ObjectDisplay/BackgroundDecalEconomyBarCenter.tga",
+                "ActionButtons/IconCommission.png",
+                "ActionButtons/IconSetRallyPoint.png",
+                "ActionButtons/IconResearch.png",
+                "ActionButtons/IconPack.png",
+                "ActionButtons/IconSell.png",
+                "BuildingButtons/IconHQInfantry.png",
+            ] {
+                loader.prepare_texture(&format!("/UI/%s/Game/{path}"));
+            }
+            artwork.prepared(&mut loader);
+            (loader, parts)
+        }).ok().map(Self)
+    }
+
+    fn take_ready(self, ui: &mut Ui) -> Option<HudParts> {
+        if !self.0.is_finished() {
+            return None;
+        }
+        let (mut loader, parts) = self.0.join().ok()?;
+        ui.accept_widget_loader(&mut loader).then_some(parts)
+    }
+}
+
+impl GameHud {
+    #[cfg(test)]
+    pub fn show(ui: &mut Ui, battle: Option<&Battle>) -> Self {
+        Self::show_with_film(ui, battle, None)
+    }
+
+    pub fn show_with_film(ui: &mut Ui, battle: Option<&Battle>, film_path: Option<&std::path::Path>) -> Self {
+        Self::show_prepared(ui, battle, film_path, None)
+    }
+
+    pub(super) fn show_prepared(ui: &mut Ui, battle: Option<&Battle>, film_path: Option<&std::path::Path>, load: Option<HudLoad>) -> Self {
+        let HudParts { mut hud, game, resources, commands, formations, command_all, team_go, team_cancel, command_cancel, observer_buttons, team_commands, property_icons, research_art } =
+            load.and_then(|job| job.take_ready(ui)).unwrap_or_else(|| HudParts::load(ui, false));
+        let names = super::names::Names::for_film(film_path.filter(|_| battle.is_some_and(Battle::in_film)));
+        ui.clear();
+        ui.connect(game);
+        hud.on_connected(ui);
         let mut g = GameHud {
             heard: Vec::new(),
             hud,
@@ -778,8 +852,7 @@ impl GameHud {
             last_speed: None,
             panels: Default::default(),
             starting_experience: 0.0,
-            general_portraits: Default::default(),
-            names: Default::default(),
+            names,
             owned_before: Default::default(),
             sieged_before: Default::default(),
             damaged_buildings: Default::default(),
@@ -808,7 +881,7 @@ impl GameHud {
     pub fn update(&mut self, ui: &mut Ui, b: &Battle) {
         // Changing directly between builders, or clearing the selection on the
         // team page, must rebuild the new selection's normal command grid.
-        if self.page_selection != b.selection {
+        if self.page_selection != b.selection || (self.page == ActionPage::Team && !crate::net::game::has_human_ally(b)) {
             self.page_selection.clone_from(&b.selection);
             self.page = ActionPage::Main;
             self.hovered = None;
@@ -884,16 +957,7 @@ impl GameHud {
             }
         }
         self.game_over = b.world.winner.is_some();
-        // a selected division HQ shows its kingdom's general
-        let general_portrait = match b.selection.as_slice() {
-            [Unit::Org(o)] => b.world.orgs.get(*o as usize).filter(|o| hq_structure(&b.world, o).is_some()).and_then(|o| self.general_portrait(ui, b, o.kingdom)),
-            _ => None,
-        };
-        self.last_hq = match b.selection.as_slice() {
-            [Unit::Org(o)] => b.world.orgs.get(*o as usize).and_then(|o| hq_structure(&b.world, o)),
-            [Unit::Actor(a)] => b.world.actor(*a).filter(|x| b.world.data.def(x.def).class == Some(DefClass::Building) && aa_play::production::hq_org(&b.world, x.id).is_some()).map(|x| x.id),
-            _ => None,
-        };
+        self.last_hq = selected_hq(b);
         self.abilities = aa_play::special_ops::abilities(&b.world, b.local);
         let mut view = View {
             battle: Some(b),
@@ -915,7 +979,6 @@ impl GameHud {
             placing: self.placing,
             debug_tint: self.debug_tint,
             starting_experience: self.starting_experience,
-            general_portrait: general_portrait.as_deref(),
             names: &self.names,
             groups: &self.groups,
             armed: self.armed.as_ref(),
@@ -943,9 +1006,8 @@ impl GameHud {
                 ui.with_widget(floater, |w| w.set_visible(false));
             }
         }
-        // the generals' ability buttons: enabled state and tooltips
+        // the generals' ability buttons: tooltips
         self.ability_tips = self.abilities.iter().map(|v| super::abilities::tip(ui, v)).collect();
-        super::abilities::apply_enabled(ui, &self.abilities);
         // a truck is a simple actor in the original (SimpleActorDisplay: no
         // banner view); shown here in the company display without its
         // banner button
@@ -966,26 +1028,6 @@ impl GameHud {
         recruit_queue(ui, b, &self.research_art);
     }
 
-    /// The 3D portrait model of a kingdom's general (its Faction
-    /// `portrait_ids` Thing: View resource_prefix beside the general's file,
-    /// Generals/<NATION>/<general>.tgi).
-    fn general_portrait(&mut self, ui: &Ui, b: &Battle, kingdom: aa_play::KingdomId) -> Option<String> {
-        let g = aa_play::special_ops::general(&b.world, kingdom)?;
-        let id = g.id.clone();
-        let portrait = g.portrait.clone()?;
-        if let Some(p) = self.general_portraits.get(&id) {
-            return p.clone();
-        }
-        let nation = b.world.kingdoms.iter().find(|k| k.id == kingdom).map(|k| k.nation.to_ascii_uppercase()).unwrap_or_default();
-        let file = format!("Generals/{nation}/{id}.tgi");
-        let found = super::datafile::load(&ui.store.root, &file)
-            .iter()
-            .find(|n| n.name.eq_ignore_ascii_case("Thing") && n.get("ids").or(n.get("IDS")).is_some_and(|i| i.eq_ignore_ascii_case(&portrait)))
-            .and_then(|n| n.children_named("View").find_map(|v| v.get("resource_prefix")).map(|p| format!("Generals/{nation}/{}.nif", p.trim())));
-        self.general_portraits.insert(id, found.clone());
-        found
-    }
-
     /// This frame's game events (KKC_GameEventManager AddEvent 0x42D130,
     /// ui/game_events.rs: the message, its sound and its minimap ping) from
     /// the battle events and the economy notices, and the other messages
@@ -996,7 +1038,8 @@ impl GameHud {
         let kingdom_name = |k: Option<aa_play::KingdomId>| w.kingdoms.iter().find(|x| Some(x.id) == k).map(|x| names.kingdom(&x.name).to_string()).unwrap_or_default();
         // an actor's name: its own (a city) or its definition's
         let actor_name = |ui: &Ui, a: &aa_play::Actor| names.actor(a.id).map(str::to_string).unwrap_or_else(|| name(ui, &w.data.def(a.def).name));
-        let org_name = |ui: &Ui, o: aa_play::OrgId| w.orgs.get(o as usize).map(|o| name(ui, &w.data.def(o.def).name)).unwrap_or_default();
+        let org_name = |ui: &Ui, id: aa_play::OrgId| w.orgs.get(id as usize)
+            .map(|o| organization_name(w, Some(&ui.strings), id, &name(ui, &w.data.def(o.def).name))).unwrap_or_default();
         let anchor = |o: aa_play::OrgId| w.orgs.get(o as usize).map(|o| o.anchor);
         // (event, its %s arguments, its ground point, its kingdom)
         let mut events: Vec<(&str, Vec<String>, Option<Vec2>, Option<aa_play::KingdomId>)> = Vec::new();
@@ -1004,8 +1047,16 @@ impl GameHud {
         let local = Some(b.local);
         for e in &b.frame_events {
             match e {
+                // 0x582E80 asks the newly created thing for its display name.
+                // The layout branch sends 0x15 (0x5830E0); a single actor
+                // sends 0x14 (0x58322C). Each has its own text and sound.
                 aa_play::Event::Recruited { kingdom, org: Some(o), .. } if *kingdom == b.local => {
-                    events.push(("company_recruited", vec![org_name(ui, *o)], anchor(*o), local));
+                    events.push(("company_commissioned", vec![org_name(ui, *o)], anchor(*o), local));
+                }
+                aa_play::Event::Recruited { kingdom, org: None, actor: Some(id) } if *kingdom == b.local => {
+                    if let Some(a) = w.actors.get(*id as usize) {
+                        events.push(("company_recruited", vec![actor_name(ui, a)], Some(a.pos.truncate()), local));
+                    }
                 }
                 aa_play::Event::OrgDestroyed { org } => {
                     let Some(o) = w.orgs.get(*org as usize) else { continue };
@@ -1070,6 +1121,17 @@ impl GameHud {
                     } else if self.owned_before.get(actor).is_some_and(|k| *k == b.local) && aa_play::fog::actor_visible(w, *actor, Some(b.local)) {
                         // The event's reader asks actor vt+0x70 `0x4D3B80` (visible to the player).
                         events.push(("actor_captured_by_enemy", vec![actor_name(ui, a), kingdom_name(Some(*kingdom))], at, local));
+                    }
+                }
+                // 0x26 is a company notification after an accepted order.
+                // Keep the reporting unit's name and the event-time position.
+                aa_play::Event::BombardTargetLost { kingdom, unit, at } if *kingdom == b.local => {
+                    let subject = match *unit {
+                        Unit::Actor(id) => w.actors.get(id as usize).map(|a| actor_name(ui, a)),
+                        Unit::Org(id) => w.orgs.get(id as usize).map(|_| org_name(ui, id)),
+                    };
+                    if let Some(subject) = subject {
+                        events.push(("bombard_target_lost_in_fog", vec![subject], Some(*at), local));
                     }
                 }
                 // refusals play `error` (GameError.wav), no log line (reason goes to program log)
@@ -1137,10 +1199,7 @@ impl GameHud {
                         // the organization actor's name (actor vfunc +0x24,
                         // 0x4D99D0 -> 0x4D8CA0 -> 0x4D8AB0): numbered per
                         // kingdom and definition
-                        aa_play::books::Purchase::Attach(o) => {
-                            let rank = w.orgs.get(*o as usize).map_or(1, |org| 1 + w.orgs.iter().filter(|x| x.id < org.id && x.kingdom == org.kingdom && x.def == org.def).count());
-                            ("#hq_error_attach_affording|ss", numbered(Some(&ui.strings), rank, &org_name(ui, *o)))
-                        }
+                        aa_play::books::Purchase::Attach(o) => ("#hq_error_attach_affording|ss", org_name(ui, *o)),
                     };
                     let text = ui.strings.resolve(key).replacen("%s", &subject, 1).replacen("%s", &price, 1);
                     plain.push(("GENERIC_ERROR", text));
@@ -1739,6 +1798,19 @@ fn hq_structure(w: &World, org: &aa_play::Organization) -> Option<aa_play::Actor
         .find(|m| w.actor(*m).is_some_and(|a| a.alive && !a.removed && w.data.def(a.def).class == Some(DefClass::Building) && !w.data.def(a.def).recruits.is_empty()))
 }
 
+/// CommandAll (0x5F8A20, 0x60CCD0) follows the HQ component. A packed
+/// division still commands its attachments through its living truck.
+/// Keep this separate from structure-only production and queue commands.
+fn selected_hq(b: &Battle) -> Option<aa_play::ActorId> {
+    let [unit] = b.selection.as_slice() else { return None };
+    let w = &b.world;
+    let id = aa_play::ids::target_actor(w, *unit)?;
+    let a = w.actor(id).filter(|a| a.alive && !a.removed && a.kingdom == Some(b.local))?;
+    (aa_play::production::hq_org(w, id).is_some()
+        || w.data.def(a.def).has_component("HQComponent")
+        || w.orgs.iter().any(|o| o.alive && o.hq == Some(id))).then_some(id)
+}
+
 /// DenizenGroup behaviour bits (denizen +0x38 capability, +0x3C readiness):
 /// AIR_OFFENSIVE (air_attack) and AIR_RECON (air_recon).
 const AIR_OFFENSIVE: u32 = aa_play::denizen::AIR_OFFENSIVE;
@@ -1807,7 +1879,11 @@ struct QueueEntry {
 
 fn queue_items(w: &World, building: aa_play::ActorId) -> Vec<QueueEntry> {
     let Some(q) = w.books.actor(building).map(|b| &b.queue) else { return Vec::new() };
-    let now = q.paused_at.unwrap_or(w.time);
+    queue_entries(q, w.time)
+}
+
+fn queue_entries(q: &aa_play::books::Queue, time: f32) -> Vec<QueueEntry> {
+    let now = q.paused_at.unwrap_or(time);
     q.items
         .iter()
         .enumerate()
@@ -1815,15 +1891,181 @@ fn queue_items(w: &World, building: aa_play::ActorId) -> Vec<QueueEntry> {
             def: it.def,
             attaches: it.attaches,
             index: i,
-            progress: if i == 0 && q.duration > 0.0 { (1.0 - (q.deadline - now) / q.duration).clamp(0.0, 1.0) } else { 0.0 },
+            progress: if i == 0 && q.deadline > 0.0 && q.duration > 0.0 {
+                (1.0 - (q.deadline - now) / q.duration).clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
             research: it.research.clone(),
         })
         .collect()
 }
 
+/// 0x4D1510 walks states in registry order and only replaces the current
+/// name when another state has strictly higher priority.
+fn display_state<'a>(states: impl IntoIterator<Item = &'a str>, defs: &std::collections::BTreeMap<String, aa_play::data::ActorStateDef>) -> Option<&'a str> {
+    let mut best = None;
+    for state in states {
+        let priority = defs.get(state).map_or(0, |d| d.priority);
+        if best.is_none_or(|(p, _)| priority > p) {
+            best = Some((priority, state));
+        }
+    }
+    best.map(|(_, state)| state)
+}
+
+fn unit_state(w: &World, unit: Unit) -> Option<&'static str> {
+    use aa_play::orders::mask::{state_bits, state_names};
+    // Reuse the command mask's Mind and production states, including walks
+    // to a work site, guard sub-states and the active queue head.
+    let states = state_names(state_bits(w, unit));
+    let extra = match unit {
+        Unit::Org(o) => aa_play::combat::org_state(w, o)
+            .is_some_and(|c| c.initialized && c.entrenched)
+            .then_some("organization_entrenched"),
+        Unit::Actor(id) => {
+            let a = w.actor(id)?;
+            // For commands, production::busy also blocks a disabled structure
+            // as if unpacking. Body +0x104 bit 7 (0x561F12) is a distinct label.
+            Some(if w.books.actor(id).is_some_and(|b| b.disabled && b.deploy.is_none()) {
+                "disabled"
+            } else if matches!(a.order, aa_play::Order::Attack { .. }) {
+                "mind_attacking"
+            } else if matches!(a.order, aa_play::Order::Move { .. } | aa_play::Order::Deploy { .. }) || aa_play::movement::actor_moving(w, id) {
+                "mind_moving"
+            } else {
+                "mind_resting"
+            })
+        }
+    };
+    let states = states.filter(|s| extra != Some("disabled") || !matches!(*s, "structure_unpacking" | "structure_packing" | "mind_unpacking"));
+    display_state(states.chain(extra), &w.data.actor_states)
+}
+
+/// 0x62E3B0 reads live combat values. Morale and its breakpoint are
+/// points, while the bar and marker expect fractions of maximum morale.
+fn regiment_bars(morale: f32, combat: Option<&aa_play::combat::OrgCombat>) -> ((f32, f32), (f32, f32)) {
+    let Some(c) = combat.filter(|c| c.initialized) else {
+        return ((morale.clamp(0.0, 1.0), 0.0), (1.0, 1.0));
+    };
+    let bars = if c.morale_max > 0.0 {
+        ((morale / c.morale_max).clamp(0.0, 1.0), (c.breakpoint / c.morale_max).clamp(0.0, 1.0))
+    } else {
+        (1.0, 0.0)
+    };
+    (bars, (c.attack_efficiency, c.attack_efficiency_desired))
+}
+
+/// The selected thing can use a faction portrait or another thing's
+/// portrait (e.g. a paratrooper officer uses the infantry portrait).
+/// Both references are Thing IDs, including on campaign-only factions.
+pub(super) fn portrait_model(w: &World, def: &aa_play::Def, owner: Option<aa_play::KingdomId>) -> Option<String> {
+    let lookup = |id: &str| w.data.find(id).and_then(|d| w.data.def(d).model.clone());
+    let faction = owner.filter(|_| def.show_faction_portrait)
+        .and_then(|k| aa_play::special_ops::general(w, k))
+        .and_then(|g| g.portrait.as_deref()).and_then(lookup);
+    faction.or_else(|| def.portrait_ids.as_deref().and_then(lookup)).or_else(|| def.model.clone())
+}
+
+fn actor_values(w: &World, a: &aa_play::Actor, strings: Option<&aa_ui::resources::StringTable>) -> aa_ui::hud::DisplayValues {
+    use aa_ui::hud::{DisplayValues, NumericValue};
+    let def = w.data.def(a.def);
+    let attack = def.weapons.iter().filter(|ability| ability.damage > 0.0).filter_map(|ability| {
+        let icon = ability.display_icon.clone()?;
+        let tooltip = strings.map(|s| s.resolve(&ability.display_name)).unwrap_or_default();
+        Some(NumericValue { icon, value: aa_play::combat::display_power(w, a, ability).round() as i32, tooltip })
+    }).take(5).collect();
+    let defense = def.defense_icon.as_ref().map(|icon| NumericValue {
+        icon: icon.clone(),
+        value: aa_play::combat::display_defense(w, a).round() as i32,
+        tooltip: strings.map(|s| s.resolve("#template_game_DefenseValues_ToolTip")).unwrap_or_default(),
+    });
+    DisplayValues { attack, defense }
+}
+
+fn body_maximum(w: &World, a: &aa_play::Actor) -> f32 {
+    w.combat.actor(a.id)
+        .filter(|c| c.initialized && c.max_health > 0.0)
+        .map_or_else(|| aa_play::production::max_health(w, a.kingdom, a.def), |c| c.max_health)
+}
+
+fn morale_maximum(w: &World, id: aa_play::OrgId) -> f32 {
+    aa_play::combat::org_state(w, id).filter(|c| c.initialized).map_or(0.0, |c| c.morale_max)
+}
+
+/// 0x62D520 / 0x578AD0: a vacant, assigned slot keeps its definition and
+/// displays the accumulated replacement points. An unused layout entry has
+/// no icon and doesn't count towards the attachment's health.
+fn member_slot(w: &World, org: &aa_play::Organization, i: usize) -> Option<(aa_play::DefId, f32, f32, bool)> {
+    if let Some(member) = org.members.iter().filter_map(|&m| w.actor(m)).find(|m| m.alive && !m.removed && m.slot == Some(i as u16)) {
+        let max = body_maximum(w, member);
+        return Some((member.def, (member.health / max.max(1e-6)).clamp(0.0, 1.0), max, false));
+    }
+    let id = aa_play::production::slot_element(w, org.id, i).filter(|&d| d != aa_play::data::NO_DEF)?;
+    let points = w.books.org(org.id).and_then(|b| b.progress.get(i)).copied().unwrap_or(0.0);
+    let max = w.data.def(id).health;
+    Some((id, (points / max.max(1e-6)).clamp(0.0, 1.0), max, true))
+}
+
+/// 0x62D9D0 averages the health fractions of the assigned slots, including
+/// casualties at zero until the replacement appears.
+fn attachment_health(w: &World, org: &aa_play::Organization) -> f32 {
+    let mut count = 0;
+    let mut total = 0.0;
+    for i in 0..w.data.def(org.def).slots.len() {
+        if let Some((_, health, _, replenishing)) = member_slot(w, org, i) {
+            count += 1;
+            if !replenishing {
+                total += health;
+            }
+        }
+    }
+    if count == 0 { 0.0 } else { total / count as f32 }
+}
+
+fn shows_production(w: &World, local: aa_play::KingdomId, actor: &aa_play::Actor) -> bool {
+    matches!(aa_play::setup::relation(w, Some(local), actor.kingdom), aa_play::books::SELF | aa_play::books::FRIEND)
+}
+
+/// Intrinsic properties with artwork, keeping the first occurrence of each
+/// icon in display order. A regiment and its individual members have distinct
+/// PropertiesComponent lists.
+fn intrinsic_icons<'a>(
+    ids: impl Iterator<Item = &'a String>,
+    art: &std::collections::HashMap<String, String>,
+) -> Vec<String> {
+    let mut icons = Vec::new();
+    for id in ids {
+        if let Some(icon) = art.get(id) && !icons.contains(icon) {
+            icons.push(icon.clone());
+        }
+    }
+    icons
+}
+
+/// Mirror the terrain properties used by the battle (0x4D4130 and
+/// 0x4CEF10). Only show modifiers that apply to this mover's properties.
+fn terrain_icons(w: &World, a: &aa_play::Actor, icons: &std::collections::HashMap<String, String>, out: &mut Vec<String>) {
+    let def = w.data.def(a.def);
+    if !a.alive || a.removed || def.speed_max <= 0.0 || def.flying {
+        return;
+    }
+    let Some((x, y)) = w.map.cell_of(a.pos.truncate()) else { return };
+    let Some(&v) = w.map.cell_variation.get((y * w.map.width + x) as usize) else { return };
+    let Some(tile) = w.map.variations.get(v as usize).and_then(|id| w.data.terrain.find(id)) else { return };
+    for key in &tile.properties {
+        let Some(p) = w.data.property(key) else { continue };
+        if p.required_properties.iter().all(|r| def.properties.iter().any(|q| q.eq_ignore_ascii_case(r)))
+            && let Some(icon) = icons.get(&key.to_ascii_lowercase())
+            && !out.contains(icon)
+        {
+            out.push(icon.clone());
+        }
+    }
+}
+
 const DISPLAY: &str = "Root/Game/ControlPanel/ObjectDisplay/CompanyDisplay";
 const SIMPLE_NODE: &str = "UI/Game/object_display.tgi:ObjectDisplay/SimpleActorDisplay";
-const SLOT_NODE: &str = "UI/Game/object_display.tgi:ObjectDisplay/CompanyDisplay/HQAttached";
 /// QueuePanel max_queue_widgets (KKD_MAX_WIDGETS_QUEUE_DISPLAY_BUTTONS 6:
 /// the current button and 5 queue buttons), 3 per row when stacked.
 const QUEUE_WIDGETS: usize = 6;
@@ -1880,10 +2122,7 @@ fn queue_panel(ui: &mut Ui) -> Widget {
 ///   CurrentButton with the recruit progress below it (RecruitProgressBar:
 ///   red, yellow, green), the next ones in the QueueButtons, the
 ///   QueueMoreIndicator when more are queued than fit; no HQ slots;
-/// * a division HQ shows its queued organizations in the HQ slots
-///   (`0x62E0F0` / `0x62D9D0` type 2): the icon and the RecruitProgress bar
-///   (the head's progress, 0 for the waiting ones) instead of health and
-///   morale.
+/// * a division HQ uses the HQ slots instead (see company_for_building).
 /// A research item (queue kind 1) shows its property's action_button_icon
 /// (PropertyData +0x30, `0x6286F0`), a recruit its definition's icon
 /// (ActorData +0xF0).
@@ -1891,15 +2130,25 @@ fn queue_panel(ui: &mut Ui) -> Widget {
 /// back).
 fn recruit_queue(ui: &mut Ui, b: &Battle, research_art: &std::collections::HashMap<String, ResearchArt>) {
     let w = &b.world;
-    let structure = selected_structure(b).filter(|id| w.actor(*id).is_some_and(|a| !w.data.def(a.def).recruits.is_empty() || !w.data.def(a.def).research.is_empty()));
-    let hq = structure.and_then(|id| aa_play::production::hq_org(w, id));
-    let simple = structure.filter(|_| hq.is_none());
     if ui.widget(DISPLAY).is_none() {
         return;
     }
+    // The command selection helper accepts only owned units. The original
+    // also shows allied queues, but viewing one does not authorize cancellation.
+    let simple = match b.selection.as_slice() {
+        [Unit::Actor(id)] => w.actor(*id).filter(|a| {
+            w.data.def(a.def).class == Some(DefClass::Building) && aa_play::production::hq_org(w, a.id).is_none()
+        }),
+        _ => None,
+    };
+    let lone = simple.is_some();
+    let shown = simple.filter(|a| {
+        shows_production(w, b.local, a)
+            && w.books.actor(a.id).is_some_and(|s| !s.queue.items.is_empty())
+    });
     // the structure queue panel
     let qp = format!("{DISPLAY}/QueuePanel");
-    if simple.is_some() && ui.widget(&qp).is_none() {
+    if shown.is_some() && ui.widget(&qp).is_none() {
         let p = queue_panel(ui);
         let _ = ui.attach(DISPLAY, p);
         ui.layout();
@@ -1912,28 +2161,16 @@ fn recruit_queue(ui: &mut Ui, b: &Battle, research_art: &std::collections::HashM
         }
     }
     let rel = |p: &str| p.strip_prefix("Root/").unwrap_or(p).to_string();
-    // any structure outside an HQ organization is a simple actor: no HQ
-    // slots (a city block, a depot, a bunker, the Corps HQ)
-    let lone = match b.selection.as_slice() {
-        [Unit::Actor(a)] => w.actor(*a).is_some_and(|x| w.data.def(x.def).class == Some(DefClass::Building) && aa_play::production::hq_org(w, x.id).is_none()),
-        _ => false,
-    };
     // 0x628E60 -> 0x6247B0: the QueuePanel is there only while the
     // structure (own or allied) has something queued; with an empty queue
     // the panel is removed, no button, bar or indicator stays
-    let items = simple.map(|id| queue_items(w, id)).unwrap_or_default();
-    let friendly = simple.and_then(|id| w.actor(id)).and_then(|a| a.kingdom).is_some_and(|k| {
-        let team = |k: u32| w.kingdoms.iter().find(|x| x.id == k).map(|x| x.team);
-        k == b.local || team(k) == team(b.local)
-    });
-    let shown = simple.filter(|_| friendly && !items.is_empty());
     ui.with_widget(&rel(&qp), |x| x.set_visible(shown.is_some()));
     ui.with_widget(&rel(&format!("{DISPLAY}/HQAttached")), |x| x.set_visible(!lone));
-    if let Some(id) = shown {
+    if let Some(actor) = shown {
+        let id = actor.id;
+        let items = queue_items(w, id);
         let progress = items.first().map_or(0.0, |it| it.progress);
-        aa_ui::hud::set_status(ui, &format!("{qp}/Progress"), progress);
-        let tip = ui.strings.resolve("#object_display_SimpleActorDisplay_QueuePanel_Progress_ToolTip|f").replacen("%.0f", &format!("{:.0}", progress * 100.0), 1);
-        ui.with_widget(&rel(&format!("{qp}/Progress")), |x| x.tooltip = tip.clone());
+        aa_ui::hud::set_recruit_progress(ui, &format!("{qp}/Progress"), progress);
         for i in 0..QUEUE_WIDGETS {
             let bp = if i == 0 { format!("{qp}/CurrentButton") } else { format!("{qp}/Queue/{}", seg("QueueButton", i - 1)) };
             let item = items.get(i);
@@ -1943,7 +2180,7 @@ fn recruit_queue(ui: &mut Ui, b: &Battle, research_art: &std::collections::HashM
                     None => name(ui, &w.data.def(it.def).name),
                 })
                 .unwrap_or_default();
-            let cmd = item.map(|it| format!("AAPlay cancel_recruit {id} {}", it.index));
+            let cmd = item.filter(|_| actor.kingdom == Some(b.local)).map(|it| format!("AAPlay cancel_recruit {id} {}", it.index));
             let icon = item.and_then(|it| match &it.research {
                 Some(p) => research_art.get(&p.to_ascii_lowercase()).map(|x| x.icon.clone()).filter(|s| !s.is_empty()),
                 None => w.data.def(it.def).icon.clone(),
@@ -1957,68 +2194,6 @@ fn recruit_queue(ui: &mut Ui, b: &Battle, research_art: &std::collections::HashM
         }
         let more = items.len() > QUEUE_WIDGETS;
         ui.with_widget(&rel(&format!("{qp}/Queue/QueueMoreIndicator")), |x| x.set_visible(more));
-    }
-    // the HQ slots' queued organizations
-    let queued: Vec<QueueEntry> = match (structure, hq) {
-        (Some(id), Some(_)) => queue_items(w, id).into_iter().filter(|it| it.attaches).collect(),
-        _ => Vec::new(),
-    };
-    let attached_orgs: Vec<(u32, String)> = match (structure, hq) {
-        (Some(id), Some(o)) => {
-            let members = &w.orgs[o as usize].members;
-            w.orgs
-                .iter()
-                .filter(|r| r.alive && r.hq.is_some_and(|h| h == id || members.contains(&h)))
-                .map(|r| {
-                    let gtid = aa_play::player_orders::native::gtid_of_unit(w, Unit::Org(r.id)).unwrap_or(0);
-                    (gtid, name(ui, &w.data.def(r.def).name))
-                })
-                .collect()
-        }
-        _ => Vec::new(),
-    };
-    let attached = attached_orgs.len();
-    let slots = format!("{DISPLAY}/HQAttached");
-    if ui.widget(&slots).is_none() {
-        return;
-    }
-    for i in 0..6 {
-        let sp = format!("{slots}/{}", seg("HQAttachedOrganization", i));
-        if ui.widget(&sp).is_none() {
-            continue;
-        }
-        let rp = format!("{sp}/RecruitProgress");
-        if ui.widget(&rp).is_none() {
-            let mut bar = Widget::new(C::StatusBar, "RecruitProgress", false);
-            load_under(ui, &mut bar, &format!("{SLOT_NODE}/HQAttachedOrganization"));
-            let _ = ui.attach(&sp, bar);
-            ui.layout();
-        }
-        let entry = i.checked_sub(attached).and_then(|q| queued.get(q));
-        ui.with_widget(&rel(&rp), |x| x.set_visible(entry.is_some()));
-        if let (Some(e), Some(id)) = (entry, structure) {
-            ui.with_widget(&rel(&format!("{sp}/Health")), |x| x.set_visible(false));
-            ui.with_widget(&rel(&format!("{sp}/Morale")), |x| x.set_visible(false));
-            aa_ui::hud::set_status(ui, &rp, e.progress);
-            let tip = name(ui, &w.data.def(e.def).name);
-            let cmd = format!("AAPlay cancel_recruit {id} {}", e.index);
-            ui.with_widget(&rel(&format!("{sp}/Button")), |x| {
-                x.command = Some(cmd.clone());
-                x.tooltip = tip.clone();
-            });
-        } else if let Some((gtid, org_name)) = attached_orgs.get(i) {
-            let cmd = (*gtid != 0).then(|| format!("DisplayObjectSelect {gtid} 0"));
-            let tip = org_name.clone();
-            ui.with_widget(&rel(&format!("{sp}/Button")), |x| {
-                x.command = cmd.clone();
-                x.tooltip = tip.clone();
-            });
-        } else {
-            ui.with_widget(&rel(&format!("{sp}/Button")), |x| {
-                x.command = None;
-                x.tooltip.clear();
-            });
-        }
     }
 }
 
@@ -2044,8 +2219,6 @@ struct View<'a> {
     /// Verification aid: every action button tinted (script tint_actions).
     debug_tint: Option<[f32; 3]>,
     starting_experience: f32,
-    /// The selected division HQ's general portrait model.
-    general_portrait: Option<&'a str>,
     names: &'a super::names::Names,
     groups: &'a [Vec<Unit>],
     armed: Option<&'a TargetOrder>,
@@ -2122,70 +2295,24 @@ impl View<'_> {
         }
         v
     }
-    /// The highest-priority actor state the original would show
-    /// (`0x4D1510`; Data/Game/actor_states*.tgi priorities: resting 4,
-    /// entrenched 6, out of supply 6, moving / attacking 8, engaged /
-    /// routing 12, packing / unpacking 14).
-    fn state_text(&self, states: &[&str]) -> Option<String> {
-        let w = self.world()?;
-        let mut best: Option<(i32, &str)> = None;
-        for s in states {
-            let p = w.data.actor_states.get(*s).map(|d| d.priority).unwrap_or(0);
-            if best.is_none_or(|(bp, _)| p > bp) {
-                best = Some((p, s));
-            }
-        }
-        best.map(|(_, s)| self.name(&format!("#actor_states_{s}_name")))
+    fn state_text(&self, unit: Unit) -> Option<String> {
+        unit_state(self.world()?, unit).map(|s| self.name(&format!("#actor_states_{s}_name")))
     }
-    fn org_states(&self, org: &aa_play::Organization) -> Vec<&'static str> {
-        let Some(w) = self.world() else { return Vec::new() };
-        let mut v = vec!["mind_resting"];
-        match &org.order {
-            aa_play::Order::Move { .. } | aa_play::Order::Deploy { .. } => v.push("mind_moving"),
-            aa_play::Order::Attack { .. } => v.push("mind_attacking"),
-            aa_play::Order::Idle => {}
-        }
-        if let Some(c) = aa_play::combat::org_state(w, org.id).filter(|c| c.initialized) {
-            if c.entrenched {
-                v.push("organization_entrenched");
-            }
-            if c.engaging() {
-                v.push("mind_engaged");
-            }
-            if c.routing.is_some() {
-                v.push("mind_routing");
-            }
-        }
-        if w.books.org(org.id).is_some_and(|s| s.out_of_supply) {
-            v.push("out_of_supply");
-        }
-        v
-    }
-    /// The numbered name (`0x4D8AB0`): an organization or an HQ structure
-    /// counts the kingdom's earlier ones of its definition (`0x4E4980`).
-    fn display_name(&self, def: aa_play::DefId, kingdom: Option<aa_play::KingdomId>, rank: Option<usize>) -> String {
+    fn display_name(&self, def: aa_play::DefId, organization: Option<aa_play::OrgId>) -> String {
         let Some(w) = self.world() else { return String::new() };
         let name = self.name(&w.data.def(def).name);
-        let _ = kingdom;
-        match rank {
-            Some(n) => numbered(self.ui_strings, n, &name),
+        match organization {
+            Some(o) => organization_name(w, self.ui_strings, o, &name),
             None => name,
         }
     }
-    /// The portrait model (`0x624270`): the leader's `<thing>_portrait`
-    /// Thing (View portrait_ids), else the leader's or the object's own
-    /// model.
-    fn portrait(&self, def: aa_play::DefId) -> Option<String> {
+    /// 0x624270: use the leader's portrait when available.
+    fn portrait(&self, org: &aa_play::Organization) -> Option<String> {
         let w = self.world()?;
-        let d = w.data.def(def);
+        let d = w.data.def(org.def);
         let leader = d.leader_slot.and_then(|l| d.slots.get(l as usize)).map(|s| s.0).filter(|&x| x != aa_play::data::NO_DEF);
-        let who = leader.or_else(|| d.slots.iter().map(|s| s.0).find(|&x| x != aa_play::data::NO_DEF)).unwrap_or(def);
-        let wd = w.data.def(who);
-        w.data.find(&format!("{}_portrait", wd.id)).and_then(|p| w.data.def(p).model.clone()).or_else(|| wd.model.clone()).or_else(|| d.model.clone())
-    }
-    fn org_rank(&self, org: &aa_play::Organization) -> usize {
-        let Some(w) = self.world() else { return 1 };
-        1 + w.orgs.iter().filter(|o| o.id < org.id && o.kingdom == org.kingdom && o.def == org.def).count()
+        let who = leader.or_else(|| d.slots.iter().map(|s| s.0).find(|&x| x != aa_play::data::NO_DEF)).unwrap_or(org.def);
+        portrait_model(w, w.data.def(who), Some(org.kingdom)).or_else(|| d.model.clone())
     }
     /// The economy line of a definition through the production quote
     /// (`0x56F850` / `0x56F580` / `0x56F660`: the definition and, for an
@@ -2212,28 +2339,30 @@ impl View<'_> {
         let w = self.world()?;
         let def = w.data.def(org.def);
         let members: Vec<&aa_play::Actor> = org.members.iter().filter_map(|m| w.actor(*m)).collect();
-        let (mut hp, mut max) = (0.0, 0.0);
-        for a in &members {
-            hp += a.health.max(0.0);
-            max += w.data.def(a.def).health;
-        }
-        // layout slots: one position per member slot, definition = the
-        // member definition's order in the layout
-        let mut defs: Vec<aa_play::DefId> = Vec::new();
-        let mut slots = Vec::new();
-        for (i, (mdef, _)) in def.slots.iter().enumerate() {
-            let d = defs.iter().position(|x| x == mdef).unwrap_or_else(|| {
-                defs.push(*mdef);
-                defs.len() - 1
-            });
-            let unit = members.iter().find(|a| a.slot == Some(i as u16)).map(|a| UnitIcon {
-                texture: w.data.def(a.def).icon.clone(),
-                health: (a.health / w.data.def(a.def).health.max(1e-6)).clamp(0.0, 1.0),
+        let mut slots = Vec::with_capacity(def.slots.len());
+        for i in 0..def.slots.len() {
+            let position = def.slot_entries.get(i).map_or(i, |&entry| entry as usize);
+            let member = member_slot(w, org, i);
+            let definition = member.map_or(-1, |(d, _, _, _)| d as i32);
+            let unit = member.map(|(id, health, max_health, replenishing)| UnitIcon {
+                texture: w.data.def(id).icon.clone(),
+                name: self.name(&w.data.def(id).name),
+                max_health,
+                health,
+                replenishing,
                 alt_background: false,
             });
-            slots.push(LayoutSlot { position: i, definition: d as i32, unit });
+            slots.push(LayoutSlot { position, definition, unit });
         }
-        let breakpoint = def.morale_breakpoint;
+        // 0x578BA0: the portrait reflects the leader, including resupply.
+        let leader = def.leader_slot.and_then(|i| slots.get(i as usize)?.unit.as_ref());
+        let health = leader.map_or_else(|| attachment_health(w, org), |u| u.health);
+        let maxima = BarMaxima {
+            health: leader.map_or_else(|| if members.len() == 1 { body_maximum(w, members[0]) } else { 100.0 }, |u| u.max_health),
+            morale: morale_maximum(w, org.id),
+            supply: 0.0,
+        };
+        let (morale, attack_efficiency) = regiment_bars(org.morale, aa_play::combat::org_state(w, org.id));
         // the formation buttons: up to 3, only for an own layout with more
         // than one formation (0x629AB0)
         let own = self.battle.is_some_and(|b| b.local == org.kingdom);
@@ -2252,11 +2381,17 @@ impl View<'_> {
         } else {
             Vec::new()
         };
-        // properties (0x627240): the formation's property and the
-        // entrenchment of an entrenched regiment
-        let mut properties = Vec::new();
+        // 4C4CF0 prepends each authored property (ActorInitInputs). These
+        // appear before the current formation, terrain and entrenchment.
+        let mut properties = intrinsic_icons(def.properties.iter().rev(), self.property_icons);
         if let Some(icon) = current.and_then(|i| def.formations.get(i)).and_then(|f| self.formations.get(&f.id.to_ascii_lowercase())).and_then(|f| f.property_icon.clone()) {
             properties.push(icon);
+        }
+        let leader_id = aa_play::ids::target_actor(w, Unit::Org(org.id));
+        if let Some(a) = leader_id.and_then(|id| w.actor(id))
+            && self.battle.is_some_and(|b| super::fog::sees(b, a.id))
+        {
+            terrain_icons(w, a, self.property_icons, &mut properties);
         }
         if aa_play::combat::org_state(w, org.id).is_some_and(|c| c.initialized && c.entrenched) {
             // infantry_entrench requires the infantry property
@@ -2269,19 +2404,23 @@ impl View<'_> {
         // an HQ truck organization (its members trucks) is a truck
         let truck = members.iter().all(|a| w.data.def(a.def).class == Some(DefClass::Truck)) && !members.is_empty();
         Some(CompanyInfo {
-            name: if truck { self.display_name(org.def, Some(org.kingdom), None) } else { self.display_name(org.def, Some(org.kingdom), Some(self.org_rank(org))) },
+            name: self.display_name(org.def, Some(org.id)),
             owner: self.owner(Some(org.kingdom)),
-            portrait_model: if truck { members.first().and_then(|a| w.data.def(a.def).model.clone()) } else { self.portrait(org.def) },
+            portrait_model: if truck { members.first().and_then(|a| portrait_model(w, w.data.def(a.def), a.kingdom)) } else { self.portrait(org) },
             banner_model: None,
-            health: if max > 0.0 { hp / max } else { 1.0 },
-            morale: (org.morale.clamp(0.0, 1.0), breakpoint.clamp(0.0, 1.0)),
-            attack_efficiency: (1.0, 1.0),
+            values: Default::default(),
+            health,
+            maxima,
+            morale,
+            attack_efficiency,
             supply: None,
             economy: Some(self.econ_of(org.def)),
-            state: self.state_text(&self.org_states(org)),
+            state: self.state_text(Unit::Org(org.id)),
             slots: if truck { Vec::new() } else { slots },
-            leader_slot: -1,
-            hq: None,
+            leader_slot: def.leader_slot.map_or(-1, i32::from),
+            hq: def.max_attachments.and_then(|_| {
+                Some(self.hq_slots(w, w.actor(leader_id?)?, Some(org.id)))
+            }),
             formations,
             properties,
         })
@@ -2305,7 +2444,12 @@ impl View<'_> {
                     // 0x62D6B0: retreat (7), else rout (8), when the kingdom may give it
                     let bits = aa_play::orders::guess::action_bits(w, *u);
                     let retreat = own.then(|| if bits >> 7 & 1 != 0 { Some("retreat") } else if bits >> 8 & 1 != 0 { Some("rout") } else { None }).flatten().map(|c| format!("ActorCommand {c} {gtid}"));
-                    let bars: Vec<f32> = c.slots.iter().filter(|s| s.position as i32 != c.leader_slot).filter_map(|s| s.unit.as_ref().map(|u| u.health)).take(9).collect();
+                    // 0x62EB90 excludes the primary slot by expanded index,
+                    // not the layout entry shared by several members.
+                    let bars = c.slots.iter().enumerate()
+                        .filter(|(i, _)| *i as i32 != c.leader_slot)
+                        .filter_map(|(_, s)| s.unit.as_ref().map(|u| (u.health, u.max_health)))
+                        .take(9).collect();
                     // 0x628490: the formations join, at most three
                     for f in c.formations.iter().filter(|_| own) {
                         if group.formations.len() < 3 && !group.formations.iter().any(|x| x.id == f.id) {
@@ -2316,15 +2460,23 @@ impl View<'_> {
                     group.owner = c.owner.clone();
                     group.minis.push(MiniInfo {
                         gtid,
+                        name: c.name,
+                        maxima: c.maxima,
                         kind: MiniKind::Company { org: id, health: c.portrait_model.is_some().then_some(c.health), morale: c.morale, attack_efficiency: c.attack_efficiency, bars, retreat },
                     });
                 }
                 Unit::Actor(id) => {
                     let Some(a) = w.actor(id) else { continue };
                     let def = w.data.def(a.def);
-                    group.name = self.display_name(a.def, a.kingdom, None);
+                    group.name = self.display_name(a.def, aa_play::production::hq_org(w, id));
                     group.owner = self.owner(a.kingdom);
-                    group.minis.push(MiniInfo { gtid, kind: MiniKind::Simple { icon: def.icon.clone(), health: (a.health / def.health.max(1e-6)).clamp(0.0, 1.0) } });
+                    let max = body_maximum(w, a);
+                    group.minis.push(MiniInfo {
+                        gtid,
+                        name: group.name.clone(),
+                        maxima: BarMaxima { health: max, ..Default::default() },
+                        kind: MiniKind::Simple { icon: def.icon.clone(), health: (a.health / max.max(1e-6)).clamp(0.0, 1.0) },
+                    });
                 }
             }
         }
@@ -2337,93 +2489,107 @@ impl View<'_> {
     fn company_for_actor(&self, a: &aa_play::Actor) -> Option<CompanyInfo> {
         let w = self.world()?;
         let def = w.data.def(a.def);
-        let mut states = vec!["mind_resting"];
-        if matches!(a.order, aa_play::Order::Move { .. } | aa_play::Order::Deploy { .. }) {
-            states.push("mind_moving");
+        let max = body_maximum(w, a);
+        let mut properties = intrinsic_icons(def.properties.iter(), self.property_icons);
+        if self.battle.is_some_and(|b| super::fog::sees(b, a.id)) {
+            terrain_icons(w, a, self.property_icons, &mut properties);
         }
         Some(CompanyInfo {
-            name: self.display_name(a.def, a.kingdom, None),
+            name: self.display_name(a.def, aa_play::production::hq_org(w, a.id)),
             owner: self.owner(a.kingdom),
-            portrait_model: def.model.clone(),
+            portrait_model: portrait_model(w, def, a.kingdom),
             banner_model: None,
-            health: (a.health / def.health.max(1e-6)).clamp(0.0, 1.0),
+            values: actor_values(w, a, self.ui_strings),
+            health: (a.health / max.max(1e-6)).clamp(0.0, 1.0),
+            maxima: BarMaxima { health: max, ..Default::default() },
             morale: (1.0, 0.0),
             attack_efficiency: (1.0, 1.0),
             supply: None,
             economy: Some(self.econ_of(a.def)),
-            state: self.state_text(&states),
+            state: self.state_text(Unit::Actor(a.id)),
             slots: Vec::new(),
             leader_slot: -1,
             hq: None,
             formations: Vec::new(),
-            properties: Vec::new(),
+            properties,
         })
     }
-    fn company_for_building(&self, a: &aa_play::Actor) -> Option<CompanyInfo> {
-        let w = self.world()?;
-        let def = w.data.def(a.def);
-        // HQ attachments: the regiments attached to this HQ
-        // the attachments of the building or of its HQ organization
-        let hq_org = aa_play::production::hq_org(w, a.id);
-        let hq_members: Vec<aa_play::ActorId> = hq_org.map(|o| w.orgs[o as usize].members.clone()).unwrap_or_default();
-        let attached: Vec<Option<HqSlot>> = w
+    // The same HQAttached grid follows a division before and after deployment.
+    fn hq_slots(&self, w: &World, a: &aa_play::Actor, hq_org: Option<aa_play::OrgId>) -> Vec<Option<HqSlot>> {
+        let Some(org) = hq_org.and_then(|id| w.orgs.get(id as usize)) else { return Vec::new() };
+        if !self.battle.is_some_and(|b| shows_production(w, b.local, a)) {
+            return Vec::new();
+        }
+        let hq_members = &org.members;
+        let mut hq: Vec<Option<HqSlot>> = w
             .orgs
             .iter()
             .filter(|o| o.alive && o.hq.is_some_and(|h| h == a.id || hq_members.contains(&h)))
             .map(|o| {
-                let (mut hp, mut max) = (0.0, 0.0);
-                for m in o.members.iter().filter_map(|m| w.actor(*m)) {
-                    hp += m.health.max(0.0);
-                    max += w.data.def(m.def).health;
-                }
-                Some(HqSlot { texture: w.data.def(o.def).icon.clone(), health: if max > 0.0 { hp / max } else { 1.0 }, morale: o.morale.clamp(0.0, 1.0) })
+                let gtid = aa_play::player_orders::native::gtid_of_unit(w, Unit::Org(o.id));
+                let ((morale, _), _) = regiment_bars(o.morale, aa_play::combat::org_state(w, o.id));
+                Some(HqSlot {
+                    texture: None,
+                    banner: Some(o.id),
+                    health: attachment_health(w, o),
+                    morale,
+                    morale_max: morale_maximum(w, o.id),
+                    progress: None,
+                    command: gtid.filter(|&id| id != 0).map(|id| format!("DisplayObjectSelect {id} 0")),
+                    tooltip: self.display_name(o.def, Some(o.id)),
+                })
             })
             .collect();
-        let mut states = vec!["mind_resting"];
-        if let Some(d) = w.books.actor(a.id).and_then(|s| s.deploy.as_ref()) {
-            states.push(if d.kind == aa_play::books::DeployKind::Packing { "structure_packing" } else { "structure_unpacking" });
-        }
-        if !a.queue.is_empty() {
-            // 4D64F0 by the item in progress (queue kind 1 is research)
-            let research = w.books.actor(a.id).and_then(|s| s.queue.items.first()).is_some_and(|it| it.research.is_some());
-            states.push(if research { "structure_researching" } else { "structure_recruiting" });
-        }
-        if aa_play::player_orders::under_siege(w, a.id) {
-            states.push("under_siege");
-        }
-        // an HQ structure is numbered like its organization
-        let rank = hq_org.map(|o| self.org_rank(&w.orgs[o as usize]));
-        let mut hq = attached;
         // 0x62E0F0: the HQ's attachment list also holds the organizations
         // queued there (0x62D9D0 type 2: their icon and the recruit
         // progress, see `recruit_queue`), then the free attachments, up to
         // 6 slots
-        if hq_org.is_some() {
+        if w.data.def(a.def).class == Some(DefClass::Building) {
             for item in queue_items(w, a.id).into_iter().filter(|it| it.attaches) {
-                hq.push(Some(HqSlot { texture: w.data.def(item.def).icon.clone(), health: 1.0, morale: 1.0 }));
+                let def = w.data.def(item.def);
+                hq.push(Some(HqSlot {
+                    texture: def.icon.clone(),
+                    progress: Some(item.progress),
+                    command: self.battle.filter(|b| a.kingdom == Some(b.local)).map(|_| format!("AAPlay cancel_recruit {} {}", a.id, item.index)),
+                    tooltip: self.name(&def.name),
+                    ..Default::default()
+                }));
             }
         }
-        let slots = hq_org.and_then(|o| w.data.def(w.orgs[o as usize].def).max_attachments).map_or(5, |m| m as usize).min(6);
+        let slots = w.data.def(org.def).max_attachments.unwrap_or(0) as usize;
         hq.resize(slots.max(hq.len()).min(6), None);
+        hq
+    }
+    fn company_for_building(&self, a: &aa_play::Actor) -> Option<CompanyInfo> {
+        let w = self.world()?;
+        let def = w.data.def(a.def);
+        let hq_org = aa_play::production::hq_org(w, a.id);
+        let hq = self.hq_slots(w, a, hq_org);
+        let (morale, attack_efficiency) = hq_org
+            .map(|o| regiment_bars(w.orgs[o as usize].morale, aa_play::combat::org_state(w, o)))
+            .unwrap_or(((1.0, 0.0), (1.0, 1.0)));
+        let max = body_maximum(w, a);
         Some(CompanyInfo {
             // a named actor (a city) shows its name (GetName vtable +0x24)
-            name: self.names.building(w, a.id).map(str::to_string).unwrap_or_else(|| self.display_name(a.def, a.kingdom, rank)),
+            name: self.names.building(w, a.id).map(str::to_string).unwrap_or_else(|| self.display_name(a.def, hq_org)),
             owner: self.owner(a.kingdom),
-            portrait_model: def.model.clone(),
+            portrait_model: portrait_model(w, def, a.kingdom),
             banner_model: None,
-            health: (a.health / def.health.max(1e-6)).clamp(0.0, 1.0),
-            morale: (1.0, 0.0),
-            attack_efficiency: (1.0, 1.0),
+            values: if hq_org.is_none() { actor_values(w, a, self.ui_strings) } else { Default::default() },
+            health: (a.health / max.max(1e-6)).clamp(0.0, 1.0),
+            maxima: BarMaxima { health: max, morale: hq_org.map_or(0.0, |o| morale_maximum(w, o)), supply: def.supply_stockpile_max },
+            morale,
+            attack_efficiency,
             // a supply relay's stockpile (SupplyComponent +18 / stockpile_max)
             supply: (def.supply_relay && def.supply_stockpile_max > 0.0)
                 .then(|| (w.books.actor(a.id).map_or(0.0, |s| s.supply_stock) / def.supply_stockpile_max).clamp(0.0, 1.0)),
             economy: Some(self.econ_of(a.def)),
-            state: self.state_text(&states),
+            state: self.state_text(Unit::Actor(a.id)),
             slots: Vec::new(),
             leader_slot: -1,
             hq: Some(hq),
             formations: Vec::new(),
-            properties: Vec::new(),
+            properties: intrinsic_icons(def.properties.iter(), self.property_icons),
         })
     }
     /// `0x63BDF0`, the "Requires" row of an item tooltip while some of its
@@ -2838,10 +3004,10 @@ impl HudWorld for View<'_> {
     /// (production minus upkeep, negative) and its cost.
     fn economic_impact(&self) -> Option<HudImpact> {
         let w = self.world()?;
-        // the Unpack placement mode (0x603A00 -> 0x603620): the structure's
-        // own production and upkeep, no cost (the original shows the second
-        // bar while the ghost is out: "+30 +25" over "+25 +20" for a supply
-        // depot)
+        // Unpack replaces a living truck. The kingdom's current rates
+        // already include that truck's production, upkeep and limits.
+        // The Expanded recording's second German HQ previews +78 -> +85,
+        // +42 -> +45 and +23 -> +25, with no extra building or unit slots.
         // a construct item (0x603B50 -> 0x603A00, a structure without an
         // organization layout): no upkeep change, the cost the first
         // selected builder is quoted (0x6025E0)
@@ -2853,6 +3019,13 @@ impl HudWorld for View<'_> {
             for (i, r) in self.resources.iter().enumerate() {
                 if r.kind == 2 {
                     upkeep[i] = -upkeep[i].abs();
+                }
+            }
+            if let Some(TargetOrder::Deploy(truck)) = self.armed
+                && let Some(a) = w.actor(*truck).filter(|a| a.alive && !a.removed && w.data.def(a.def).unpacks_to == Some(def))
+            {
+                for ((change, old), r) in upkeep.iter_mut().zip(self.econ_of(a.def)).zip(self.resources) {
+                    *change -= if r.kind == 2 { -old.abs() } else { old };
                 }
             }
             return Some(HudImpact { upkeep, cost: vec![0.0; self.resources.len()] });
@@ -2942,12 +3115,7 @@ impl HudWorld for View<'_> {
                 // a deployed division HQ: its structure's display (HQ slots,
                 // recruit queue) with the organization's leader portrait
                 let shown = match hq_structure(w, o).and_then(|s| w.actor(s)) {
-                    Some(a) => self.company_for_building(a).map(|mut c| {
-                        // the HQ's portrait is its kingdom's general (the
-                        // Faction portrait_ids Thing, original-ui/06-corps)
-                        c.portrait_model = self.general_portrait.map(str::to_string).or(c.portrait_model);
-                        c
-                    }),
+                    Some(a) => self.company_for_building(a),
                     None => self.company_for_org(o),
                 };
                 match shown {
@@ -3111,7 +3279,10 @@ impl HudWorld for View<'_> {
                         })
                         .collect();
                     let member_defs = |o: &aa_play::Organization| -> Vec<&aa_play::Def> { o.members.iter().filter_map(|m| w.actor(*m)).filter(|a| a.alive).map(|a| w.data.def(a.def)).collect() };
-                    // a regiment that fights; an HQ truck organization only moves
+                    // 0x5F88C0 reads the selected organizations' actions through
+                    // 0x437810. A mobile HQ has movement orders even when its
+                    // truck has no attack ability.
+                    let action_bits = own_orgs.iter().fold(0u64, |bits, o| bits | aa_play::orders::guess::action_bits(w, Unit::Org(o.id)));
                     let fighting = own_orgs.iter().any(|o| member_defs(o).iter().any(|d| !d.weapons.is_empty()));
                     let own_trucks: Vec<aa_play::ActorId> = b
                         .selection
@@ -3140,12 +3311,12 @@ impl HudWorld for View<'_> {
                         if can_kill {
                             acts.extend(self.act("kill", "AAPlay kill".into()));
                         }
-                        if fighting {
+                        if action_bits & (1 << 7) != 0 {
                             acts.extend(self.act("retreat", "AAPlay retreat".into()));
                         }
                         // rout (8): bit 8 of an organization's mask, only while
                         // the engage state runs (0x521E10).
-                        if own_orgs.iter().any(|o| aa_play::orders::guess::action_bits(w, Unit::Org(o.id)) >> 8 & 1 != 0) {
+                        if action_bits & (1 << 8) != 0 {
                             acts.extend(self.act("rout", "AAPlay rout".into()));
                         }
                         if can_bombard {
@@ -3180,17 +3351,21 @@ impl HudWorld for View<'_> {
                             let ids = if on { "group_behavior_disable" } else { "group_behavior_enable" };
                             acts.extend(self.act(ids, format!("AAPlay {ids}")));
                         }
-                        if fighting {
+                        if action_bits & (1 << 2) != 0 {
                             acts.extend(self.act("guard", "AAPlay guard".into()));
+                        }
+                        if action_bits & (1 << 9) != 0 {
                             acts.extend(self.act("explore", "AAPlay explore".into()));
                         }
                     }
+                    if let Some(id) = selected_hq(b) && !self.command_all.texture.is_empty() {
+                        acts.push((self.command_all.index, HudAction { texture: self.command_all.texture.clone(), command: format!("AAPlay command_all {id}"), enabled: true, selected: false, targeted: false, tint: None }));
+                    }
                     // the team commands page (ActionButtonInfo GoToTeamCommands)
-                    if (!own_orgs.is_empty() && fighting) || selected_structure(b).is_some() && !self.team_go.texture.is_empty() {
-                        let building = selected_structure(b).is_some_and(|id| w.actor(id).is_some_and(|a| own(a.kingdom) && w.data.def(a.def).class == Some(DefClass::Building)));
-                        if (!own_orgs.is_empty() && fighting) || building {
-                            let enabled = crate::net::game::has_human_ally(b);
-                            acts.push((self.team_go.index, HudAction { texture: self.team_go.texture.clone(), command: "AAPlay team_page".into(), enabled, selected: false, targeted: false, tint: None }));
+                    if !self.team_go.texture.is_empty() && crate::net::game::has_human_ally(b) {
+                        let building = selected_structure(b).is_some_and(|id| w.actor(id).is_some_and(|a| w.data.def(a.def).class == Some(DefClass::Building)));
+                        if !own_orgs.is_empty() || building {
+                            acts.push((self.team_go.index, HudAction { texture: self.team_go.texture.clone(), command: "AAPlay team_page".into(), enabled: true, selected: false, targeted: false, tint: None }));
                         }
                     }
                     // one regiment that attaches to HQs: hq_attach / hq_detach
@@ -3199,8 +3374,7 @@ impl HudWorld for View<'_> {
                             let od = w.data.def(org.def);
                             if od.max_attachments.is_none() && od.supply_used && fighting {
                                 // 0x579580(1): an HQ to cycle to, attached or not.
-                                let bits = aa_play::orders::guess::action_bits(w, Unit::Org(*o));
-                                acts.extend(self.act_enabled("hq_attach", "AAPlay hq_attach".into(), bits >> 31 & 1 != 0));
+                                acts.extend(self.act_enabled("hq_attach", "AAPlay hq_attach".into(), action_bits >> 31 & 1 != 0));
                                 acts.extend(self.act_enabled("hq_detach", format!("AAPlay hq_detach {o}"), org.hq.is_some()));
                             }
                             // an HQ truck organization unpacks through its truck
@@ -3249,11 +3423,6 @@ impl HudWorld for View<'_> {
                                 let (ids, cmd) = if d.escort { ("escort_off", "AAPlay escort_off") } else { ("escort_on", "AAPlay escort_on") };
                                 acts.extend(self.act(ids, cmd.into()));
                             }
-                            // an HQ: CommandAll (ActionButtonInfo index 4)
-                            let hq = aa_play::production::hq_org(w, *id).is_some() || def.has_component("HQComponent") || w.orgs.iter().any(|o| o.alive && o.hq == Some(*id));
-                            if hq && !self.command_all.texture.is_empty() {
-                                acts.push((self.command_all.index, HudAction { texture: self.command_all.texture.clone(), command: format!("AAPlay command_all {id}"), enabled: true, selected: false, targeted: false, tint: None }));
-                            }
                             if def.unpacks_to.is_some() {
                                 acts.extend(self.act("unpack", format!("AAPlay unpack {id}")));
                             }
@@ -3280,7 +3449,10 @@ impl HudWorld for View<'_> {
             let match_cmd: Option<String> = match armed {
                 TargetOrder::TeamFlare(kind) => self.team_commands.iter().position(|t| t.flare() == Some(*kind)).map(|i| format!("AAPlay team_command {i}")),
                 TargetOrder::Attack => Some("AAPlay kill".into()),
-                TargetOrder::Deploy(id) => Some(format!("AAPlay unpack {id}")),
+                // Expanded 16.1 keeps the normal unpack button while the
+                // placement ghost follows the cursor (A&A_0005 and 0006).
+                // The order remains armed for placement and economy preview.
+                TargetOrder::Deploy(_) => None,
                 TargetOrder::Move => Some("AAPlay move".into()),
                 TargetOrder::Run => Some("AAPlay retreat".into()),
                 TargetOrder::Guard => Some("AAPlay guard".into()),
@@ -3312,8 +3484,380 @@ impl HudWorld for View<'_> {
 }
 
 #[cfg(test)]
+mod unit_name_tests {
+    use super::{numbered, organization_name};
+    use aa_play::{Controller, GameData, GameMap, PlayerSetup, SkirmishSetup, World, production};
+    use std::sync::Arc;
+
+    #[test]
+    #[ignore = "requires AA_GAME_ROOT and the supplied Expanded rules and English strings"]
+    fn supplied_divisions_and_recon_use_independent_localized_ordinals() {
+        let root = std::path::PathBuf::from(std::env::var_os("AA_GAME_ROOT").unwrap());
+        let data = Arc::new(GameData::load(&root).unwrap());
+        let mut store = aa_ui::tgi::TgiStore::new(aa_ui::fs::DataRoot::expanded(&root.join("reconstruction")));
+        let strings = aa_ui::resources::StringTable::load(&mut store);
+        for nation in ["ger", "gbr", "usa", "rus", "jpn"] {
+            let numbered = |id: &str| data.def(data.find(id).unwrap()).numbered;
+            for kind in ["hq_infantry", "hq_armor", "hq_mechanized", "hq_airborne", "infantry_recon"] {
+                assert!(numbered(&format!("regiment_{nation}_{kind}")));
+            }
+            assert!(!numbered(&format!("{nation}_truck_infantry")));
+            assert!(!numbered(&format!("{nation}_corps")));
+        }
+        let map = GameMap::load_with(&root, "(2v2)Berlin", &data).unwrap();
+        let side = |start| PlayerSetup {
+            name: format!("Player {start}"), nation: "ger".into(), team: 0, color: [0, 76, 255], controller: Controller::Human, start,
+        };
+        let setup = SkirmishSetup {
+            map_id: "(2v2)Berlin".into(), players: vec![side(0), side(2)], starting_resources: Some(5000.0), seed: 1,
+        };
+        let mut world = World::new_skirmish(data, Arc::new(map), &setup).unwrap();
+        let mut spawn = |owner, id: &str| {
+            let def = world.data.find(id).unwrap();
+            let at = [30.0 + world.orgs.len() as f32 * 10.0, 60.0].into();
+            let org = production::spawn_organization(&mut world, def, owner, at, 0.0, None);
+            let title = strings.resolve(&world.data.def(def).name);
+            organization_name(&world, Some(&strings), org, &title)
+        };
+        assert_eq!(spawn(0, "regiment_ger_hq_infantry"), "1st Infantry Division HQ");
+        assert_eq!(spawn(0, "regiment_ger_hq_infantry"), "2nd Infantry Division HQ");
+        assert_eq!(spawn(1, "regiment_ger_hq_infantry"), "1st Infantry Division HQ");
+        for ordinal in ["1st", "2nd"] {
+            let name = spawn(0, "regiment_ger_infantry_recon");
+            let message = strings.format("game_events_company_commissioned_game_message|*", &[&name]);
+            assert_eq!(message, format!("{ordinal} Recon Infantry Regiment commissioned"));
+        }
+        for (n, expected) in [(0, "Unit"), (3, "3rd Unit"), (11, "11th Unit"), (12, "12th Unit"),
+            (13, "13th Unit"), (21, "21st Unit"), (112, "112th Unit")] {
+            assert_eq!(numbered(Some(&strings), n, "Unit"), expected);
+        }
+    }
+}
+
+#[cfg(test)]
+mod actor_display_tests {
+    use super::{actor_values, portrait_model};
+    use aa_play::{GameData, World, special_ops};
+    use std::sync::Arc;
+
+    #[test]
+    #[ignore = "requires AA_GAME_ROOT and the supplied Expanded data"]
+    fn selected_hq_and_officer_use_the_authored_portraits_and_values() {
+        let root = std::path::PathBuf::from(std::env::var_os("AA_GAME_ROOT").unwrap());
+        let files = aa_ui::fs::DataRoot::expanded(&root.join("reconstruction"));
+        let data = Arc::new(GameData::load(&root).unwrap());
+        let generals = Arc::new(special_ops::GeneralData::load(&root, &data).unwrap());
+        let mut w = World::empty(data.clone(), Default::default(), 1);
+        special_ops::attach(&mut w, generals.clone());
+        let corps = data.find("ger_corps").unwrap();
+        for general in &generals.generals {
+            special_ops::set_general(&mut w, 0, Some(&general.id)).unwrap();
+            let path = portrait_model(&w, data.def(corps), Some(0)).unwrap();
+            assert!(path.starts_with("Generals/") && files.exists(&path), "{}: {path}", general.id);
+        }
+        special_ops::set_general(&mut w, 0, Some("manstein")).unwrap();
+        let path = portrait_model(&w, data.def(corps), Some(0)).unwrap();
+        assert_eq!(path, "Generals/GER/Manstein/MansteinPortrait.nif");
+        for nation in ["ger", "gbr", "rus", "usa", "jpn"] {
+            for suffix in ["corps", "corps_dynamic", "hq_infantry", "hq_airborne", "hq_armor", "hq_mechanized"] {
+                let id = format!("{nation}_{suffix}");
+                assert!(data.def(data.find(&id).unwrap()).show_faction_portrait, "{id}");
+            }
+            let officer = data.def(data.find(&format!("{nation}_paratrooper_co")).unwrap());
+            let infantry = data.def(data.find(&format!("{nation}_infantry_co_portrait")).unwrap());
+            assert_eq!(portrait_model(&w, officer, Some(0)), infantry.model);
+        }
+        let id = w.spawn_actor(corps, None, Default::default(), 0.0);
+        let values = actor_values(&w, w.actor(id).unwrap(), None);
+        assert_eq!(values.attack.len(), 1);
+        assert_eq!(values.attack[0].value, 22);
+        assert!(files.exists(&values.attack[0].icon));
+        let defense = values.defense.unwrap();
+        assert_eq!(defense.value, 5);
+        assert!(files.exists(&defense.icon));
+    }
+}
+
+#[cfg(test)]
 mod hotkey_tests {
     use super::*;
+
+    #[test]
+    fn terrain_icons_follow_the_movers_tile_and_required_properties() {
+        let mut data = aa_play::GameData::default();
+        data.defs.push(aa_play::Def {
+            speed_max: 3., properties: vec!["vehicle".into()], health: 500., ..Default::default()
+        });
+        let mut icons = std::collections::HashMap::new();
+        for kind in ["infantry", "vehicle"] {
+            data.properties.insert(kind.into(), aa_play::data::PropertyDef {
+                id: kind.into(), required_properties: vec![kind.into()], ..Default::default()
+            });
+            icons.insert(kind.into(), format!("{kind}.png"));
+        }
+        data.terrain.variations.insert("forest".into(), aa_play::map::TerrainVariationDef {
+            properties: vec!["infantry".into(), "vehicle".into(), "vehicle".into()], ..Default::default()
+        });
+        let map = aa_play::GameMap {
+            width: 2, height: 1, cell_size: 2., flags: vec![0, 0],
+            cell_variation: vec![0, 1], variations: vec!["grass".into(), "forest".into()], ..Default::default()
+        };
+        let mut w = World::empty(data.into(), map.into(), 1);
+        let id = w.spawn_actor(0, None, [3., 1., 0.].into(), 0.);
+        let mut out = Vec::new();
+        terrain_icons(&w, w.actor(id).unwrap(), &icons, &mut out);
+        assert_eq!(out, ["vehicle.png"]);
+        w.actors[id as usize].pos.x = 1.;
+        out.clear();
+        terrain_icons(&w, w.actor(id).unwrap(), &icons, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn intrinsic_icons_skip_missing_art_and_keep_the_first_visible_occurrence() {
+        let ids = ["move", "hidden", "recon", "also_move"].map(String::from);
+        let art = std::collections::HashMap::from([
+            ("move".into(), "movement.png".into()),
+            ("also_move".into(), "movement.png".into()),
+            ("recon".into(), "morale.png".into()),
+        ]);
+        assert_eq!(intrinsic_icons(ids.iter(), &art), ["movement.png", "morale.png"]);
+        assert!(intrinsic_icons(ids[1..2].iter(), &art).is_empty());
+    }
+
+    fn supplied_hud_skirmish() -> (World, Ui) {
+        use aa_play::{Controller, GameData, GameMap, PlayerSetup, SkirmishSetup};
+        let root = std::path::PathBuf::from(std::env::var_os("AA_GAME_ROOT").unwrap());
+        let data = std::sync::Arc::new(GameData::load(&root).unwrap());
+        let map = GameMap::load_with(&root, "(2v2)Berlin", &data).unwrap();
+        let side = |start| PlayerSetup {
+            name: format!("Player {start}"), nation: "ger".into(), team: start as u32,
+            color: [0, 76, 255], controller: Controller::Human, start,
+        };
+        let setup = SkirmishSetup {
+            map_id: "(2v2)Berlin".into(), players: vec![side(0), side(2)], starting_resources: Some(5000.), seed: 1,
+        };
+        let world = World::new_skirmish(data, map.into(), &setup).unwrap();
+        let ui = Ui::new(aa_ui::fs::DataRoot::expanded(&root.join("reconstruction")), aa_ui::layout::Screen { width: 1600, height: 900 });
+        (world, ui)
+    }
+
+    #[test]
+    #[ignore = "requires the supplied game events and English localization"]
+    fn lost_bombard_target_notifies_only_the_owner_without_a_refusal_sound() {
+        use aa_play::Event::BombardTargetLost;
+        let mut data = aa_play::GameData::default();
+        data.defs.push(aa_play::Def { name: "#ger_bunker_artillery_Thing_name".into(), ..Default::default() });
+        data.defs.push(aa_play::Def { name: "#regiment_ger_infantry_artillery_name".into(), ..Default::default() });
+        let mut world = World::empty(data.into(), Default::default(), 1);
+        let battery = world.spawn_actor(0, Some(0), Default::default(), 0.);
+        world.orgs.push(aa_play::Organization {
+            id: 0, def: 1, kingdom: 0, members: Vec::new(), hq: None, order: Default::default(),
+            anchor: Default::default(), heading: 0., morale: 1., experience: 0., alive: true,
+        });
+        world.books.org_mut(0).name_number = 2;
+        let mut b = Battle::new(world, 0);
+        b.frame_events = vec![
+            BombardTargetLost { kingdom: 0, unit: Unit::Actor(battery), at: [12., 16.].into() },
+            BombardTargetLost { kingdom: 0, unit: Unit::Org(0), at: [22., 26.].into() },
+            BombardTargetLost { kingdom: 1, unit: Unit::Org(0), at: [32., 36.].into() },
+        ];
+        let mut ui = Ui::new(aa_ui::fs::DataRoot::workspace_default(), aa_ui::layout::Screen { width: 1280, height: 720 });
+        let mut hud = GameHud::show(&mut ui, None);
+        ui.messages.clear();
+        hud.messages(&mut ui, &b);
+        hud.events.message_sounds(&ui);
+        let messages = &ui.messages.messages;
+        assert_eq!(messages.len(), 2);
+        assert!(messages.iter().all(|m| m.kind == "COMPANY_NEGATIVE"));
+        assert_eq!(messages[0].text, "2nd Mortar Infantry Regiment lost bombard target in fog");
+        assert_eq!(messages[0].location, Some((22., 26.)));
+        assert_eq!(messages[1].text, "Artillery Battery lost bombard target in fog");
+        assert_eq!(messages[1].location, Some((12., 16.)));
+        assert!(hud.events.sounds.is_empty());
+        assert!(hud.events.pings.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires AA_GAME_ROOT and the supplied Expanded 16.1 data"]
+    fn recon_intrinsics_precede_formation_and_clear_on_selection_change() {
+        let (mut world, mut ui) = supplied_hud_skirmish();
+        let recon = world.data.find("regiment_ger_infantry_recon").unwrap();
+        let regular = world.data.find("regiment_ger_infantry").unwrap();
+        let scout = aa_play::production::spawn_organization(&mut world, recon, 0, [42., 60.].into(), 0., None);
+        let infantry = aa_play::production::spawn_organization(&mut world, regular, 0, [56., 60.].into(), 0., None);
+        let mut b = Battle::new(world, 0);
+        b.selection = vec![Unit::Org(scout)];
+        let mut hud = GameHud::show(&mut ui, Some(&b));
+        let visible_icons = |ui: &Ui| {
+            (0..7).filter_map(|i| {
+                let w = ui.widget(&format!("{DISPLAY}/Properties/{}", seg("PropertyBar", i))).unwrap();
+                if w.flags & 1 == 0 { return None; }
+                let aa_ui::ve::VeKind::Decal(d) = &w.sub_ve.as_ref().unwrap().kind else { panic!("missing property decal") };
+                d.texture.clone()
+            }).collect::<Vec<_>>()
+        };
+        let movement = "/Properties/PropertyIcons/IconPropertyMovement.png";
+        let morale = "/Properties/PropertyIcons/IconPropertyMorale.png";
+        let formation = "/Properties/PropertyIcons/IconPropertyFormationAggressive.png";
+        assert_eq!(&visible_icons(&ui)[..3], &[movement, morale, formation]);
+        b.selection = vec![Unit::Org(infantry)];
+        hud.update(&mut ui, &b);
+        let icons = visible_icons(&ui);
+        assert_eq!(icons[0], formation);
+        assert!(icons.iter().all(|icon| icon != movement && icon != morale));
+    }
+
+    #[test]
+    #[ignore = "requires AA_GAME_ROOT and the supplied Expanded 16.1 data"]
+    fn corps_and_mobile_division_have_distinct_commands_and_attachment_slots() {
+        use aa_play::production;
+        let (mut world, mut ui) = supplied_hud_skirmish();
+        let data = world.data.clone();
+        let corps = world.actors.iter().find(|a| a.kingdom == Some(0) && a.def == data.find("ger_corps").unwrap()).unwrap().id;
+        let hq = data.find("regiment_ger_hq_infantry").unwrap();
+        let division = production::spawn_organization(&mut world, hq, 0, [42., 60.].into(), 0., None);
+        let other = production::spawn_organization(&mut world, hq, 1, [56., 60.].into(), 0., None);
+        let mut b = Battle::new(world, 0);
+        b.selection = vec![Unit::Actor(corps)];
+        let mut hud = GameHud::show(&mut ui, Some(&b));
+        assert_eq!(hud.slot_native[0].as_deref(), Some("ActorCommand recruit"));
+        assert_eq!(hud.slot_commands[8], None);
+        assert_eq!(hud.last_hq, None);
+
+        b.selection = vec![Unit::Org(division)];
+        hud.update(&mut ui, &b);
+        let truck = aa_play::ids::target_actor(&b.world, Unit::Org(division)).unwrap();
+        assert_eq!(hud.last_hq, Some(truck));
+        let buttons: Vec<_> = hud.slot_native.iter().enumerate().filter_map(|(i, c)| Some((i, c.as_deref()?))).collect();
+        assert_eq!(buttons, [
+            (0, "ActorCommand move"), (2, "ActorCommand retreat"), (3, "ActorCommand stop"),
+            (4, "CommandAll"), (6, "ActorCommand guard"), (7, "ActorCommand explore"),
+            (9, "ActorCommand unpack"), (11, "ActorCommand disband"),
+        ]);
+        assert_eq!(hud.command(&mut ui, "CommandAll"), Some(vec![GameAction::CommandAll { building: truck }]));
+        let visible_slots = |ui: &Ui| (0..6).filter(|&i| {
+            let p = format!("{DISPLAY}/HQAttached/{}", seg("HQAttachedOrganization", i));
+            ui.widget(&p).is_some_and(|w| w.flags & 1 != 0)
+        }).count();
+        assert_eq!(visible_slots(&ui), 5);
+        let unpack = "Root/Game/ControlPanel/ActionButtons/ActionButtonsButton#9";
+        hud.armed = Some(TargetOrder::Deploy(truck));
+        hud.set_placing(Some((data.find("ger_hq_infantry").unwrap(), false)));
+        hud.update(&mut ui, &b);
+        assert_eq!(hud.slot_commands[9], Some(format!("AAPlay unpack {truck}")));
+        assert_eq!(ui.widget(unpack).unwrap().flags & aa_ui::state::widget_flag::SELECTED, 0);
+        hud.armed = None;
+        hud.set_placing(None);
+        b.selection = vec![Unit::Org(other)];
+        hud.update(&mut ui, &b);
+        assert_eq!(visible_slots(&ui), 0);
+        assert!(hud.slot_commands.iter().all(Option::is_none));
+        assert_eq!(hud.command(&mut ui, "CommandAll"), Some(vec![]));
+    }
+
+    #[test]
+    fn hq_queue_keeps_the_real_cancel_index_and_paused_time() {
+        use aa_play::books::{Queue, QueueItem};
+        let mut q = Queue {
+            items: vec![
+                QueueItem { research: Some("technology".into()), ..Default::default() },
+                QueueItem { def: 17, attaches: true, ..Default::default() },
+            ],
+            deadline: 12.0,
+            duration: 8.0,
+            paused_at: Some(6.0),
+            ..Default::default()
+        };
+        let queue = queue_entries(&q, 10.0);
+        assert_eq!(queue[0].progress, 0.25);
+        let slot = queue.iter().find(|i| i.attaches).unwrap();
+        assert_eq!((slot.index, slot.def, slot.progress), (1, 17, 0.0));
+        q.items.remove(0);
+        q.paused_at = None;
+        let queue = queue_entries(&q, 10.0);
+        assert_eq!((queue[0].index, queue[0].def, queue[0].progress), (0, 17, 0.75));
+        assert_eq!(queue_entries(&q, 15.0)[0].progress, 1.0);
+        assert_eq!(queue_entries(&q, 3.0)[0].progress, 0.0);
+        q.deadline = 0.0;
+        assert_eq!(queue_entries(&q, 10.0)[0].progress, 0.0);
+    }
+
+    #[test]
+    fn display_priorities_use_real_mask_indices_and_first_on_tie() {
+        use aa_play::data::ActorStateDef;
+        use aa_play::orders::mask::state_names;
+        let defs = [
+            ("mind_resting", 4), ("mind_moving", 8), ("mind_building", 8), ("disabled", 4),
+            ("construction", 10), ("structure_packing", 14), ("structure_unpacking", 14),
+            ("structure_recruiting", 8), ("structure_researching", 8), ("active_construction", 2),
+        ].into_iter().map(|(id, priority)| (id.to_string(), ActorStateDef { priority, ..Default::default() })).collect();
+        let state = |n| display_state(state_names(n), &defs);
+        let idle = 1u64 << 12;
+        assert_eq!(state(idle | 1 << 8), Some("mind_moving"));
+        assert_eq!(state(idle | 1 << 2 | 1 << 8), Some("mind_building"));
+        assert_eq!(state(idle | 1 << 31), Some("structure_recruiting"));
+        assert_eq!(state(idle | 1 << 28), Some("structure_researching"));
+        assert_eq!(state(idle | 1 << 21 | 1 << 32), Some("construction"));
+        assert_eq!(state(idle | 1 << 25), Some("structure_packing"));
+        assert_eq!(state(idle | 1 << 26), Some("structure_unpacking"));
+
+        let mut data = aa_play::GameData::default();
+        data.actor_states = defs;
+        data.defs.push(aa_play::Def::default());
+        let mut world = World::empty(data.into(), aa_play::GameMap::default().into(), 1);
+        let id = world.spawn_actor(0, None, Default::default(), 0.0);
+        let unit = Unit::Actor(id);
+        world.books.actor_mut(id).constructing = true;
+        assert_eq!(unit_state(&world, unit), Some("construction"));
+        world.books.actor_mut(id).constructing = false;
+        world.books.actor_mut(id).queue.items.push(Default::default());
+        assert_eq!(unit_state(&world, unit), Some("structure_recruiting"));
+        world.books.actor_mut(id).queue.items[0].research = Some("tech".into());
+        assert_eq!(unit_state(&world, unit), Some("structure_researching"));
+        world.books.actor_mut(id).disabled = true;
+        assert_eq!(unit_state(&world, unit), Some("disabled"));
+    }
+
+    #[test]
+    fn regiment_bars_convert_morale_points_and_preserve_attack_efficiency() {
+        let mut combat = aa_play::combat::OrgCombat::default();
+        combat.initialized = true;
+        combat.morale_max = 200.0;
+        combat.breakpoint = 50.0;
+        combat.attack_efficiency = 0.6;
+        combat.attack_efficiency_desired = 0.9;
+        assert_eq!(regiment_bars(100.0, Some(&combat)), ((0.5, 0.25), (0.6, 0.9)));
+        combat.morale_max = 0.0;
+        assert_eq!(regiment_bars(0.0, Some(&combat)), ((1.0, 0.0), (0.6, 0.9)));
+    }
+
+    #[test]
+    fn replacement_progress_and_hq_health_distinguish_casualties_from_unused_slots() {
+        let mut data = aa_play::GameData::default();
+        data.defs.push(aa_play::Def {
+            slots: vec![(1, [0.0; 2]), (1, [0.0; 2]), (aa_play::data::NO_DEF, [0.0; 2])],
+            ..Default::default()
+        });
+        data.defs.push(aa_play::Def { health: 100.0, ..Default::default() });
+        let mut world = World::empty(data.into(), aa_play::GameMap::default().into(), 1);
+        let id = world.spawn_actor(1, Some(0), Default::default(), 0.0);
+        world.actors[id as usize].slot = Some(0);
+        let combat = &mut world.combat.actors[id as usize];
+        combat.initialized = true;
+        combat.max_health = 200.0;
+        world.orgs.push(aa_play::Organization {
+            id: 0, def: 0, kingdom: 0, members: vec![id], hq: None,
+            order: Default::default(), anchor: Default::default(), heading: 0.0,
+            morale: 0.0, experience: 0.0, alive: true,
+        });
+        world.books.org_mut(0).progress = vec![0.0, 25.0, 0.0];
+        let org = &world.orgs[0];
+        assert_eq!(member_slot(&world, org, 0), Some((1, 0.5, 200.0, false)));
+        assert_eq!(member_slot(&world, org, 1), Some((1, 0.25, 100.0, true)));
+        assert_eq!(member_slot(&world, org, 2), None);
+        assert_eq!(attachment_health(&world, org), 0.25);
+    }
 
     #[test]
     fn formation_tips_follow_the_button_index_in_both_panels() {

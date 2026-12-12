@@ -55,7 +55,7 @@ fn registries() -> NativeRegistries {
     static R: OnceLock<NativeRegistries> = OnceLock::new();
     R.get_or_init(|| {
         let cache = std::env::temp_dir().join("aa-netcode-lan-registries.json");
-        NativeRegistries::load_v14(&root(), Some(&cache)).expect("native registries")
+        NativeRegistries::load_runtime(&root(), Some(&cache)).expect("native registries")
     })
     .clone()
 }

@@ -14,7 +14,7 @@ use aa_rules::{
 };
 
 const PC: Precision = Precision::Double53;
-const CACHE_VERSION: &str = "aa-play-generals-v3";
+const CACHE_VERSION: &str = "aa-play-generals-v4";
 
 fn f(bits: u32) -> f32 {
     f32::from_bits(bits)
@@ -44,7 +44,7 @@ fn cache_path(game_root: &std::path::Path) -> std::path::PathBuf {
 impl GeneralData {
     /// From the user's original data, cached (`AA_PLAY_NO_CACHE=1` rereads).
     pub fn load(game_root: &std::path::Path, data: &GameData) -> anyhow::Result<Self> {
-        let key = format!("{CACHE_VERSION}:{}", aa_rules::sources::BASELINE_LEDGER_SHA256);
+        let key = format!("{CACHE_VERSION}:{}", aa_rules::runtime::cache_tag());
         let path = cache_path(game_root);
         let use_cache = std::env::var("AA_PLAY_NO_CACHE").map_or(true, |v| v.is_empty() || v == "0");
         if use_cache
@@ -171,6 +171,8 @@ fn general(catalog: &ActorCatalog, data: &GameData, domain: &aa_rules::targets::
             // FactionData 48BD05 overwrites the definition range with FLT_MAX.
             range: f32::MAX,
             area: fixed("area"),
+            impact_impulse: fixed("impact_impulse"),
+            impulse_area: fixed("impulse_area"),
             volley_area: fixed("volley_area"),
             max_targets: int(df, "max_targets").max(0.0) as u32,
             required: targets.required,

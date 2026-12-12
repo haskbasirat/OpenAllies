@@ -315,7 +315,7 @@ impl Lan {
         std::thread::spawn(move || {
             let started = std::time::Instant::now();
             let cache = crate::session::own_profile().map(|p| p.join("lan-registries.json"));
-            let reg = match NativeRegistries::load_v14(&root, cache.as_deref()) {
+            let reg = match NativeRegistries::load_runtime(&root, cache.as_deref()) {
                 Ok(r) => r,
                 Err(e) => {
                     warn!("lan: the registries did not load: {e}");
@@ -937,30 +937,10 @@ impl Lan {
             }
             return Some(Action::None);
         }
-        if let Some(value) = cmd.strip_prefix("TeamFormatDropdown ").or_else(|| cmd.strip_prefix("StagingCustomTeams ")) {
-            let value = value.trim().trim_matches('"');
-            let custom_entry = cmd.starts_with("StagingCustomTeams ");
-            if value == "team_format_custom" && !custom_entry {
-                // "Custom" opens an editor. It is not itself a format to
-                // send to the session (which would close every seat).
-                let ok = ui.strings.resolve("#button_ok");
-                let cancel = ui.strings.resolve("#button_cancel");
-                let prompt = aa_ui::message_box::MessageBoxRequest {
-                    text: "Enter team sizes separated by v, such as 1v1 or 2v2.".into(),
-                    buttons: vec![(ok, "StagingCustomTeams \"%s\"".into()), (cancel, String::new())],
-                };
-                ui.show_prompt_box(aa_ui::message_box::SHARED, prompt, &custom.net_format());
+        if cmd.starts_with("TeamFormatDropdown ") || cmd.starts_with("StagingCustomTeams ") {
+            let Some(format) = custom.team_format_choice(ui, cmd) else {
                 self.dirty = true;
                 return Some(Action::None);
-            }
-            let format = if custom_entry {
-                let Some(format) = custom.net_custom_format(value) else {
-                    box_ok(ui, "Those teams do not fit this map. Choose at least two sides and check the available seats.".into());
-                    return Some(Action::None);
-                };
-                format
-            } else {
-                value.to_string()
             };
             self.with_node(|node| {
                 if node.role() == lan::Role::Host {

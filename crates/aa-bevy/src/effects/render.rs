@@ -50,6 +50,8 @@ pub struct Quad {
     pub color: [f32; 4],
     pub layer: u16,
     pub blend: u8,
+    /// A particle with NiVertexColorProperty source 2, lighting 1.
+    pub vertex_lit: bool,
 }
 
 impl Quad {
@@ -66,7 +68,7 @@ impl Quad {
             corners[k] = pos + view.right * o.x + view.up * o.y;
             uv[k] = [fx, 1.0 - fy];
         }
-        Self { corners, uv, color: color.to_array(), layer, blend }
+        Self { corners, uv, color: color.to_array(), layer, blend, vertex_lit: false }
     }
     /// A streak from `tail` to `head`, `width` wide, facing the camera.
     pub fn streak(view: &View, tail: Vec3, head: Vec3, width: f32, color: [f32; 4], layer: u16, blend: u8) -> Self {
@@ -83,6 +85,7 @@ impl Quad {
             color,
             layer,
             blend,
+            vertex_lit: false,
         }
     }
     fn center(&self) -> Vec3 {
@@ -171,16 +174,36 @@ pub fn atlas_image(layers: &[image::RgbaImage]) -> Image {
 /// A dynamic mesh rebuilt every frame from quads.
 pub fn empty_mesh() -> Mesh {
     let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
-    write(&mut mesh, &[], Vec3::ZERO, false);
+    write(&mut mesh, &[], None);
     mesh
 }
 
-/// Fill `mesh` with `quads`, sorted back to front from `eye` when `sort`.
-pub fn write(mesh: &mut Mesh, quads: &[Quad], eye: Vec3, sort: bool) {
-    let mut order: Vec<(f32, u32)> = quads.iter().enumerate().map(|(i, q)| (q.center().distance_squared(eye), i as u32)).collect();
-    if sort {
-        order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+/// Billboards are parallel to the image plane. Their ordering depends
+/// only on depth along the camera axis, even at the edge of the view.
+fn draw_order(quads: &[Quad], back: Option<Vec3>) -> Vec<(f32, u32)> {
+    let mut order: Vec<_> = quads.iter().enumerate()
+        .map(|(i, q)| (back.map_or(0.0, |axis| q.center().dot(axis)), i as u32))
+        .collect();
+    if back.is_some() {
+        order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     }
+    order
+}
+
+#[test]
+fn smoke_sorts_by_depth_and_preserves_coplanar_order() {
+    let view = View::default();
+    let smoke = |p| Quad::billboard(&view, p, 4.0, 0.0, Vec4::ONE, 0, 0);
+    let quads = [smoke(Vec3::new(5.0, 0.0, -9.0)), smoke(Vec3::NEG_Z * 10.0), smoke(Vec3::NEG_Z * 9.0)];
+    let order = |back| draw_order(&quads, back).into_iter().map(|(_, i)| i).collect::<Vec<_>>();
+    assert_eq!(order(Some(view.back)), [1, 0, 2]);
+    assert_eq!(order(Some(Vec3::NEG_Z)), [0, 2, 1]);
+    assert_eq!(order(None), [0, 1, 2]);
+}
+
+/// Supply the camera's back vector for sorted particles, None for decals.
+pub fn write(mesh: &mut Mesh, quads: &[Quad], back: Option<Vec3>) {
+    let order = draw_order(quads, back);
     let n = quads.len().max(1);
     let mut positions = Vec::with_capacity(n * 4);
     let mut uvs = Vec::with_capacity(n * 4);

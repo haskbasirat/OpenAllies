@@ -54,6 +54,51 @@ pub enum Task {
     Construct { def: DefId, at: Vec2, facing: f32 },
 }
 
+/// A command blocked by combat may run when the regiment next resets.
+/// Retain the objective across loss or replacement of a regiment's leader.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PendingOrder {
+    Kill { kingdom: crate::world::KingdomId, target: super::TargetRef },
+    Bombard { kingdom: crate::world::KingdomId, actor: Option<super::TargetRef>, at: Vec2 },
+    Guard { kingdom: crate::world::KingdomId, actor: Option<super::TargetRef>, at: Vec2, aux: Vec2 },
+}
+
+impl PendingOrder {
+    fn bombard(world: &World, kingdom: crate::world::KingdomId, target: AbilityTarget) -> Self {
+        match target {
+            AbilityTarget::Actor(id) => Self::Bombard { kingdom, actor: Some(super::target_ref(world, id)), at: Vec2::ZERO },
+            AbilityTarget::Point(at) => Self::Bombard { kingdom, actor: None, at },
+        }
+    }
+    pub(crate) fn hostile_target(self, world: &World, o: OrgId) -> Option<super::TargetRef> {
+        let (kingdom, target) = match self {
+            Self::Kill { kingdom, target } => (kingdom, target),
+            Self::Bombard { kingdom, actor, .. } | Self::Guard { kingdom, actor, .. } => (kingdom, actor?),
+        };
+        let member = super::representative(world, target)?;
+        (world.orgs[o as usize].kingdom == kingdom && crate::orders::hostile_to(world, kingdom, member)).then_some(target)
+    }
+    pub(crate) fn begin_bombard(self, world: &mut World, o: OrgId) -> bool {
+        let Self::Bombard { kingdom, actor, at } = self else { return false };
+        if !world.orgs[o as usize].alive || world.orgs[o as usize].kingdom != kingdom
+            || !members(world, o).into_iter().any(|m| can_bombard(world, m))
+        {
+            return false;
+        }
+        let target = match actor {
+            None => AbilityTarget::Point(at),
+            Some(_) => {
+                let Some(id) = self.hostile_target(world, o).and_then(|t| super::representative(world, t)) else { return false };
+                AbilityTarget::Actor(id)
+            }
+        };
+        let mut st = std::mem::take(&mut world.combat);
+        begin_org(world, &mut st, o, Task::Bombard(target));
+        world.combat = st;
+        true
+    }
+}
+
 /// What a member uses its task ability on.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Aim {
@@ -159,12 +204,15 @@ pub(super) fn heal(world: &mut World, st: &mut CombatState, shooter: ActorId, w:
     if after >= max && world.books.actor(t).is_some_and(|b| b.constructing) {
         finish_construction(world, t);
     }
+    // 0x562BA0 stores Body +0x20 after SetHealth and its callbacks.
+    world.books.actor_mut(t).last_heal_time = Some(f32::from_bits(world.clock.begin.0));
 }
 
 /// OnConstructionFinished 0x565B00 for `t`: actor state 21 off; the
 /// structure works from now on.
 pub(crate) fn finish_construction(world: &mut World, t: ActorId) {
     world.books.actor_mut(t).constructing = false;
+    crate::creation::construction_end(world, t);
     if let Some(k) = world.actors[t as usize].kingdom {
         world.events.push(Event::ConstructionFinished { actor: t, kingdom: k });
     }
@@ -172,6 +220,11 @@ pub(crate) fn finish_construction(world: &mut World, t: ActorId) {
 
 fn bombards(w: &Weapon) -> bool {
     w.flags & BOMBARD_FLAG != 0 && (w.range > 0.0 || w.flags & TARGET_LOCATION_FLAG != 0)
+}
+
+/// 0x4C8F20, with an explicit ground location in a bombard context.
+pub(super) fn bombard_at(world: &World, a: ActorId, w: &Weapon, point: Vec2) -> bool {
+    !w.defender && bombards(w) && super::accepts_location(w) && point_status(world, a, w, point, true) == 0
 }
 
 /// 0x4C84B0 / 0x4C8460 / 0x4BE910 for one ability at `point`.
@@ -261,10 +314,25 @@ fn apply(world: &mut World, st: &mut CombatState, command: &Command) -> Result<(
             for unit in units {
                 match own_unit(world, *kingdom, *unit) {
                     Some(Unit::Org(o)) if members(world, o).iter().any(|&m| can_bombard(world, m)) => {
-                        begin_org(world, st, o, Task::Bombard(*target));
+                        let pending = PendingOrder::bombard(world, *kingdom, *target);
+                        if !crate::movement::defer_regiment_order(world, o, &mut st.orgs[o as usize], pending) {
+                            world.orders.orgs.remove(&o);
+                            world.orders.repair_kept.retain(|u| u != unit);
+                            // Direct orders and orders resumed after an engagement
+                            // activate the same regiment state. Its queue-4 update
+                            // assigns slots only to members that cannot bombard.
+                            std::mem::swap(&mut world.combat, st);
+                            let started = crate::movement::bombard_command(world, o, pending);
+                            std::mem::swap(&mut world.combat, st);
+                            if !started {
+                                continue;
+                            }
+                        }
                         any = true;
                     }
                     Some(Unit::Actor(a)) if can_bombard(world, a) => {
+                        world.orders.repair_kept.retain(|u| u != unit);
+                        st.actors[a as usize].aim = None;
                         begin_actor(world, st, a, Task::Bombard(*target));
                         any = true;
                     }
@@ -346,6 +414,7 @@ fn own_unit(world: &World, kingdom: crate::world::KingdomId, unit: Unit) -> Opti
 fn begin_org(world: &mut World, st: &mut CombatState, o: OrgId, task: Task) {
     let now = world.time;
     let s = &mut st.orgs[o as usize];
+    s.pending_order = None;
     s.task = Some(task);
     s.explicit = None;
     s.auto_order = None;
@@ -384,6 +453,9 @@ pub(crate) fn superseded(world: &mut World, unit: Unit) {
         Unit::Actor(a) => world.actors.get(a as usize).and_then(|x| x.org),
     };
     let mut st = std::mem::take(&mut world.combat);
+    if let Some(s) = org.and_then(|o| st.orgs.get_mut(o as usize)) {
+        s.pending_order = None;
+    }
     if let Some(o) = org
         && st.orgs.get(o as usize).is_some_and(|s| s.task.is_some())
     {
@@ -423,6 +495,11 @@ fn set_org_order(world: &mut World, st: &mut CombatState, o: OrgId, order: Order
 pub(super) fn org_think(world: &mut World, st: &mut CombatState, o: OrgId) -> bool {
     let i = o as usize;
     let Some(task) = st.orgs[i].task.clone() else { return false };
+    // A resumed order on the regiment stack already dispatches its
+    // individual member commands through 0x5207F0 in queue 4.
+    if matches!(task, Task::Bombard(_)) && crate::movement::hosted_bombard(world, o) {
+        return true;
+    }
     // The task's own move ending (0x5222E0 pops the embedded Move and the order reads Idle)
     // brings the task's state back on top: it thinks on. A person's order ended it already
     // (`superseded`); any other change of the order replaced the Mind state.
@@ -780,12 +857,12 @@ pub(super) fn fire_aim(world: &mut World, st: &mut CombatState, id: usize, aim: 
     {
         return;
     }
-    perform_aim(world, st, id, weapon, target, point);
+    perform_aim(world, st, id, weapon, target, point, 3);
 }
 
 /// Apply a previously selected ability. Shared by the ground task and the
 /// aircraft mover so both paths record the same events and timed effects.
-pub(super) fn perform_aim(world: &mut World, st: &mut CombatState, id: usize, weapon: usize, target: Option<ActorId>, point: Vec2) {
+pub(super) fn perform_aim(world: &mut World, st: &mut CombatState, id: usize, weapon: usize, target: Option<ActorId>, point: Vec2, event_kind: u32) {
     let data = world.data.clone();
     let w = &data.def(world.actors[id].def).weapons[weapon];
     let multiplier = crate::special_ops::mods(world, id as ActorId).map_or(1.0, |m| (1.0 + m.recharge).max(st.rules().clamp_multiply));
@@ -802,11 +879,12 @@ pub(super) fn perform_aim(world: &mut World, st: &mut CombatState, id: usize, we
     // 0x4C9550 -> 0x4C8CB0: the projectile is a thing, with its id and its draws.
     let thing = w.projectile.as_deref().and_then(|p| data.find(p)).and_then(|p| crate::creation::projectile(world, p));
     if w.projectile_speed > 0.0 || w.projectile_life > 0.0 {
-        st.projectiles.push(launch_projectile(world, id as ActorId, weapon, target, point, thing));
+        let height = if target.is_none() { (f64::from(world.map.height_at(point)) + f64::from(w.spawn_position[2])) as f32 } else { 0.0 };
+        st.projectiles.push(launch_projectile(world, id as ActorId, weapon, target, point.extend(height), thing, event_kind));
     } else {
         if let Some(t) = thing {
-            world.ids.removed_transient(t);
+            crate::creation::remove_projectile(world, t);
         }
-        deliver(world, st, id as ActorId, weapon, target, point);
+        deliver(world, st, id as ActorId, weapon, target, point, event_kind);
     }
 }

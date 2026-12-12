@@ -32,9 +32,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 /// `[0xB27A80]`: the running build, 4129.7 in every AA.exe of the project.
 pub const FILM_BUILD: f32 = 4129.7;
-/// The running version when the data has no `Version` var to read
-/// (`[0xB3888C]`, AVars_version.tgi).
-const FALLBACK_VERSION: &str = "1.0.5.0";
 /// The localized `last_film_filename` of the shipped string tables.
 pub const LAST_FILM_FILENAME: &str = "LastFilm";
 
@@ -182,7 +179,7 @@ impl FilmFailure {
 /// Where the game's data is for a film.
 #[derive(Clone, Default)]
 pub struct FilmData {
-    /// The install: Data.rwd and the v14 overlay.
+    /// The installation root of the selected edition.
     pub game_root: PathBuf,
     /// The data folder of the profile the film lives in (`<profile>/data`): its
     /// loose files lie over the game's Data, and a film's sources are looked up
@@ -413,6 +410,16 @@ impl FilmPlayer {
     /// END_OF_FILM and drops the film, and the update of that tick still runs;
     /// from then on only the world runs.
     pub fn step(&mut self, world: &mut World) -> Vec<FilmEvent> {
+        self.step_observed(world, |_| {})
+    }
+
+    /// Observe the actual tick before its synchronization entries are discarded.
+    /// The observer cannot change world state or the playback cursor.
+    pub fn step_observed(
+        &mut self,
+        world: &mut World,
+        observe: impl FnOnce(&World),
+    ) -> Vec<FilmEvent> {
         let mut events = Vec::new();
         world.events.clear();
         if self.running {
@@ -456,6 +463,7 @@ impl FilmPlayer {
             }
         }
         replay::update_world(world);
+        observe(world);
         self.driver.sim.feed_and_forget(world);
         self.stats.ticks += 1;
         for e in &world.events {
@@ -732,6 +740,7 @@ fn preview_source(header: &FilmHeader, film: &Path, dir: &FilmDir) -> String {
     }
     let candidates = profile_data_folder(film)
         .into_iter()
+        .chain(dir.game_root.iter().map(|r| aa_rules::runtime::game_dir(r).join("Data")))
         .chain(dir.game_root.iter().map(|r| r.join("reconstruction/assets/original/Data")))
         .map(|data| data.join(&source));
     for path in candidates {
@@ -929,7 +938,7 @@ fn film_cache() -> &'static Mutex<FilmCache> {
 }
 
 fn data_set_key(data: &FilmData) -> DataSetKey {
-    (data.game_root.clone(), data.definition_overlay().map(Path::to_path_buf))
+    (aa_rules::runtime::game_dir(&data.game_root), data.definition_overlay().map(Path::to_path_buf))
 }
 
 fn data_set(data: &FilmData) -> anyhow::Result<Arc<DataSet>> {
@@ -970,7 +979,7 @@ fn data_set(data: &FilmData) -> anyhow::Result<Arc<DataSet>> {
         }
     };
     let registries = Arc::new(Registries::cached(root, overlay)?);
-    let version = version_var(root, overlay);
+    let version = version_var(root, overlay)?;
     let set = Arc::new(DataSet {
         game,
         generals,
@@ -988,25 +997,16 @@ fn data_set(data: &FilmData) -> anyhow::Result<Arc<DataSet>> {
 
 /// The `Version` var the original compares with (`[0xB3888C]`, AVars_version.tgi):
 /// the overlay's, else the game's.
-fn version_var(root: &Path, overlay: Option<&Path>) -> String {
-    let v14 = root.join("reconstruction/native-game/runtime-expanded-v14/Data");
-    let stock = root.join("reconstruction/assets/original/Data");
+fn version_var(root: &Path, overlay: Option<&Path>) -> anyhow::Result<String> {
+    let selected = aa_rules::runtime::game_dir(root).join("Data");
     overlay
         .into_iter()
-        .chain([v14.as_path(), stock.as_path()])
+        .chain([selected.as_path()])
         .find_map(|dir| {
-            let text = std::fs::read(dir.join("AVars_version.tgi")).ok()?;
-            let text = String::from_utf8_lossy(&text).into_owned();
-            text.lines().find_map(|line| {
-                let line = line.trim();
-                let rest = line.strip_prefix("string")?;
-                let (name, value) = rest.split_once('=')?;
-                name.trim()
-                    .eq_ignore_ascii_case("Version")
-                    .then(|| value.trim().to_owned())
-            })
+            let bytes = std::fs::read(dir.join("AVars_version.tgi")).ok()?;
+            crate::recording::avar(&bytes, "Version")
         })
-        .unwrap_or_else(|| FALLBACK_VERSION.to_owned())
+        .ok_or_else(|| anyhow::anyhow!("Missing Version in the selected game's AVars_version.tgi"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1041,6 +1041,7 @@ fn find_resource(name: &str, data: &FilmData) -> Option<PathBuf> {
         .iter()
         .chain(&data.source_folder)
         .map(|o| o.join(&relative))
+        .chain(std::iter::once(aa_rules::runtime::game_dir(&data.game_root).join("Data").join(&relative)))
         .chain(std::iter::once(
             data.game_root
                 .join("reconstruction/assets/original/Data")
@@ -1054,7 +1055,7 @@ fn find_resource(name: &str, data: &FilmData) -> Option<PathBuf> {
     None
 }
 
-/// The game's own resources (Data.rwd and the v14 overlay), read once: the
+/// The selected game's resources (Data.rwd and loose files), read once: the
 /// extracted folder may not hold them all.
 fn in_game_data(name: &str, root: &Path) -> bool {
     static RESOURCES: OnceLock<Mutex<BTreeMap<PathBuf, Arc<std::collections::BTreeSet<String>>>>> =
@@ -1062,11 +1063,12 @@ fn in_game_data(name: &str, root: &Path) -> bool {
     let Ok(mut known) = RESOURCES.get_or_init(Default::default).lock() else {
         return false;
     };
-    let set = match known.get(root) {
+    let key = aa_rules::runtime::game_dir(root);
+    let set = match known.get(&key) {
         Some(set) => set.clone(),
         None => {
-            let set = Arc::new(crate::registries::v14_resources(root).unwrap_or_default());
-            known.insert(root.to_path_buf(), set.clone());
+            let set = Arc::new(crate::registries::runtime_resources(root).unwrap_or_default());
+            known.insert(key, set.clone());
             set
         }
     };

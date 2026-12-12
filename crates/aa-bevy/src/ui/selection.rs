@@ -8,6 +8,7 @@
 //!   `health_bar_medium_vfx` (template_building_aa.tgi: HealthBarMedium.NIF);
 //!   a selected regiment shows it under every member; a supply relay adds
 //!   VFXSupplyStockpileBar (SupplyStockpileBar.nif, SUPPLY_STOCKPILE);
+//! * a city centre and its attached blocks share selection and focus;
 //! * the object under the cursor shows its `focused_vfx`: FocusedSquare
 //!   (buildings) or FocusedCircle, a projected decal on the ground in the
 //!   diplomatic colour (0x454DC0: self green, friend blue, neutral grey,
@@ -19,13 +20,8 @@
 //!   `scroll_*` at the screen edges, `multiple_select` while dragging,
 //!   the armed order's cursor (`attack`, `unpack`).
 //!
-//! The focused decal follows the ground like the original's projected
-//! decals (terrain decals drawn with AVar DecalDepthBias -0.00001, slope
-//! scale 0): a grid over the decal square, every vertex on the drawn
-//! terrain (`camera::Ground`, plus a hair, `DECAL_LIFT`, for the terrain
-//! triangles between the grid points), drawn with a depth bias.
-//! The bar's placement (at the object's front edge toward the camera) is
-//! read from the original screenshots.
+//! Project the focused decal onto the terrain's own triangles. Health and
+//! supply bars are floating_ui_vfx, composited over the world before the HUD.
 use super::nifart;
 use super::render::UI_LAYER;
 use super::tex::{Key, Variant};
@@ -53,7 +49,7 @@ pub struct FocusDecal;
 /// One status-bar VFX model: its fill frames (full to empty) and size.
 #[derive(Default)]
 struct Bar {
-    frames: Vec<Handle<StandardMaterial>>,
+    frames: Vec<Handle<Image>>,
     size: Vec2,
 }
 
@@ -61,7 +57,6 @@ struct Bar {
 #[derive(Resource, Default)]
 pub struct SelectionArt {
     loaded: bool,
-    quad: Handle<Mesh>,
     health: Bar,
     health_medium: Bar,
     supply: Bar,
@@ -72,37 +67,34 @@ pub struct SelectionArt {
     /// The focused decals (the hovered object's, a trigger's flashing ones): their
     /// entity, terrain-following mesh, and last transform used to build that mesh.
     focus: Vec<(Entity, Handle<Mesh>, Option<Transform>)>,
+    ground_changes: usize,
 }
 
-/// Vertices per side of the focused decal's ground grid.
-const DECAL_GRID: usize = 9;
-/// Lift over the sampled ground (m).
-const DECAL_LIFT: f32 = 0.03;
-
-/// The decal quad (unit square in its XY plane, `t` its placement) laid on
-/// the ground: every grid vertex at the terrain height under it.
-/// `ground(x, z)`: the drawn terrain's height at a render point.
-fn ground_decal(ground: &dyn Fn(f32, f32) -> f32, t: &Transform) -> Mesh {
-    let n = DECAL_GRID;
-    let mut pos = Vec::with_capacity(n * n);
-    let mut uv = Vec::with_capacity(n * n);
+/// Match terrain.rs's native cell corners and diagonal exactly. A rotated
+/// grid sampled bilinearly can cut below the visible ground on a slope.
+/// Both Focused textures have a transparent outer rim and clamp addressing.
+fn ground_decal(ground: &dyn Fn(f32, f32) -> f32, t: &Transform, cell: f32) -> Mesh {
     let m = t.to_matrix();
-    for j in 0..n {
-        for i in 0..n {
-            let (u, v) = (i as f32 / (n - 1) as f32, j as f32 / (n - 1) as f32);
-            let p = m.transform_point3(Vec3::new(u - 0.5, 0.5 - v, 0.0));
-            // render (x, y up, z) -> native ground (x, -z)
-            let y = ground(p.x, p.z) + DECAL_LIFT;
-            pos.push([p.x, y, p.z]);
-            uv.push([u, v]);
-        }
-    }
-    let mut idx = Vec::with_capacity((n - 1) * (n - 1) * 6);
-    for j in 0..n - 1 {
-        for i in 0..n - 1 {
-            let a = (j * n + i) as u32;
-            let (b, c, d) = (a + 1, a + n as u32, a + n as u32 + 1);
-            idx.extend_from_slice(&[a, c, b, b, c, d]);
+    let inverse = m.inverse();
+    let extent = (m.x_axis.xz().abs() + m.y_axis.xz().abs()) * 0.5;
+    let center = Vec2::new(t.translation.x, -t.translation.z);
+    let first = ((center - extent) / cell).floor().as_ivec2();
+    let last = ((center + extent) / cell).ceil().as_ivec2();
+    let stride = (last.x - first.x + 1) as u32;
+    let rows = (last.y - first.y + 1) as u32;
+    let mut pos = Vec::with_capacity((stride * rows) as usize);
+    let mut uv = Vec::with_capacity(pos.capacity());
+    let mut idx = Vec::with_capacity(((stride - 1) * (rows - 1) * 6) as usize);
+    for j in first.y..=last.y {
+        for i in first.x..=last.x {
+            let (x, z) = (i as f32 * cell, -j as f32 * cell);
+            let p = inverse.transform_point3(Vec3::new(x, 0., z));
+            let a = pos.len() as u32;
+            pos.push([x, ground(x, z) + 0.005, z]);
+            uv.push([p.x + 0.5, 0.5 - p.y]);
+            if i < last.x && j < last.y {
+                idx.extend_from_slice(&[a, a + 1, a + stride, a + 1, a + stride + 1, a + stride]);
+            }
         }
     }
     let mut mesh = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::RENDER_WORLD | bevy::asset::RenderAssetUsages::MAIN_WORLD);
@@ -134,9 +126,8 @@ fn load_png(path: &std::path::Path) -> Option<nifart::Rgba> {
     Some((img.width(), img.height(), img.into_raw()))
 }
 
-fn load_art(art: &mut SelectionArt, front: &super::front::Front, images: &mut Assets<Image>, materials: &mut Assets<StandardMaterial>, meshes: &mut Assets<Mesh>) {
+fn load_art(art: &mut SelectionArt, front: &super::front::Front, images: &mut Assets<Image>, materials: &mut Assets<StandardMaterial>) {
     art.loaded = true;
-    art.quad = meshes.add(Rectangle::new(1.0, 1.0));
     let data = &front.ui.store.root;
     let dump = std::env::var_os("AA_UI_DUMP_NIF");
     for (file, out) in [("Effects/HealthBar/HealthBar.NIF", 0), ("Effects/HealthBar/HealthBarMedium.NIF", 1), ("Effects/SupplyStockpileBar/SupplyStockpileBar.nif", 2)] {
@@ -159,13 +150,9 @@ fn load_art(art: &mut SelectionArt, front: &super::front::Front, images: &mut As
                     let _ = img.save(std::path::Path::new(dir).join(format!("{out}-{i:02}.png")));
                 }
             }
-            let m = material(images, materials, f, Color::WHITE);
-            let bar = match out {
-                0 => &mut art.health,
-                1 => &mut art.health_medium,
-                _ => &mut art.supply,
-            };
-            bar.frames.push(m);
+            let mut image = super::tex::make_image(f.0, f.1, f.2, Variant::default(), false);
+            image.sampler = bevy::image::ImageSampler::linear();
+            bar.frames.push(images.add(image));
         }
     }
     // the converted DDS decals (reconstruction/assets/converted/textures)
@@ -241,6 +228,122 @@ fn oval_decal_size(half_x: f32, half_y: f32) -> (f32, f32) {
     }
 }
 
+/// 0x44C470 stores -max(half_x, half_y) in the attached position's
+/// native Z (+0x40), passed by 0x44A507 as the vector at +0x38. Project
+/// the lowered position and the NIF's billboard size into the UI camera's
+/// centred physical pixels. The HUD starts at depth 0.
+fn bar_projection(view: Vec3, clip: Mat4, viewport: Vec2) -> Option<(Vec3, Vec2)> {
+    let p = clip * view.extend(1.0);
+    if !p.is_finite() || p.w <= 0.0 || p.z < 0.0 || p.z > p.w {
+        return None;
+    }
+    let scale = viewport * (0.5 / p.w);
+    let center = p.xy() * scale;
+    Some((center.extend(-1.0), Vec2::new(clip.x_axis.x, clip.y_axis.y) * scale))
+}
+
+/// 0x458EFF resolves the city's own component or Structure+34. 0x564450
+/// checks both the centre and City+10 blocks for selection (0x458FFA,
+/// 0x20000) or focus (0x4592ED, 0x18000). Expand the same links from the
+/// picked actor, without selecting unrelated buildings inside the city zone.
+fn city_group(w: &aa_play::World, id: u32) -> impl Iterator<Item = u32> + '_ {
+    let city = w.books.actor(id).and_then(|b| b.block_of).unwrap_or(id);
+    let blocks = w.books.actor(city).map(|b| b.city_blocks.as_slice()).unwrap_or_default();
+    let grouped = !blocks.is_empty()
+        && (city == id || (blocks.contains(&id) && w.actor(id).is_some_and(|a| a.alive)))
+        && w.actor(city).is_some_and(|a| a.alive && w.data.def(a.def).city);
+    let first = if grouped { city } else { id };
+    let blocks = if grouped { blocks } else { &[] };
+    std::iter::once(first).chain(blocks.iter().copied().filter(move |&block| {
+        block != city && w.books.actor(block).is_some_and(|b| b.block_of == Some(city))
+    })).filter(move |&actor| w.actor(actor).is_some_and(|a| a.alive))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::camera::CameraProjection;
+    use bevy::mesh::{Indices, VertexAttributeValues};
+
+    #[test]
+    fn agrinion_focus_and_selection_follow_the_city_and_its_four_blocks() {
+        let mut data = aa_play::GameData::default();
+        data.defs.push(aa_play::Def { city: true, city_zone_radius: 42., ..Default::default() });
+        data.defs.push(aa_play::Def { structure: true, ..Default::default() });
+        let mut w = aa_play::World::empty(data.into(), Default::default(), 1);
+        let city = w.spawn_actor(0, None, Default::default(), 0.);
+        let blocks = [(); 4].map(|_| w.spawn_actor(1, None, Default::default(), 0.));
+        let other = w.spawn_actor(1, None, Default::default(), 0.);
+        w.books.actor_mut(city).city_blocks = blocks.to_vec();
+        for block in blocks {
+            w.books.actor_mut(block).block_of = Some(city);
+        }
+        let group = |w: &aa_play::World, id| city_group(w, id).collect::<Vec<_>>();
+        let expected = [city, blocks[0], blocks[1], blocks[2], blocks[3]];
+        for id in expected {
+            assert_eq!(group(&w, id), expected);
+        }
+        assert_eq!(group(&w, other), [other]);
+        w.actors[blocks[0] as usize].removed = true;
+        w.actors[blocks[1] as usize].alive = false;
+        w.books.actor_mut(blocks[2]).block_of = None;
+        assert_eq!(group(&w, city), [city, blocks[3]]);
+        assert!(group(&w, blocks[0]).is_empty());
+        assert!(group(&w, blocks[1]).is_empty());
+        w.actors[city as usize].alive = false;
+        assert_eq!(group(&w, blocks[3]), [blocks[3]]);
+    }
+
+    #[test]
+    fn rotated_decal_uses_the_same_corners_and_diagonal_as_the_ground() {
+        let t = Transform::from_xyz(13.6, 0., -20.1)
+            .with_scale(Vec3::new(12.5, 13.7, 1.))
+            .with_rotation(Quat::from_rotation_y(0.63) * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2));
+        let height = |x: f32, z: f32| (x - 15.).abs() + 0.13 * z * x;
+        let mesh = ground_decal(&height, &t, 2.);
+        let Some(VertexAttributeValues::Float32x3(pos)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else { panic!() };
+        let Some(VertexAttributeValues::Float32x2(uv)) = mesh.attribute(Mesh::ATTRIBUTE_UV_0) else { panic!() };
+        let Some(Indices::U32(indices)) = mesh.indices() else { panic!() };
+        assert_eq!(uv.len(), pos.len());
+        for (&[x, y, z], &[u, v]) in pos.iter().zip(uv) {
+            assert_eq!((x % 2., z % 2.), (0., 0.));
+            assert!((y - height(x, z)).abs() < 0.01 && y > height(x, z));
+            let mapped = t.transform_point(Vec3::new(u - 0.5, 0.5 - v, 0.));
+            assert!(mapped.xz().distance(Vec2::new(x, z)) < 1e-4);
+        }
+        assert!(!indices.is_empty());
+        for cell in indices.chunks_exact(6) {
+            let at = |i: usize| Vec3::from_array(pos[cell[i] as usize]).xz();
+            assert_eq!(at(1), at(3));
+            assert_eq!(at(2), at(5));
+            assert_eq!(at(1) - at(0), Vec2::new(2., 0.));
+            assert_eq!(at(2) - at(0), Vec2::new(0., -2.));
+            assert_eq!(at(4) - at(0), Vec2::new(2., -2.));
+        }
+    }
+
+    #[test]
+    fn floating_bar_matches_the_expanded_16_1_corps_at_zoom_1_5() {
+        let pitch = 40.0f32.to_radians();
+        let target = Vec3::new(337.32, 4.149723, -135.56);
+        let h = pitch.cos() * std::f32::consts::FRAC_1_SQRT_2;
+        let eye = target + Vec3::new(h, pitch.sin(), h) * (150. / pitch.sin());
+        let view = Transform::from_translation(eye).looking_at(target, Vec3::Y).to_matrix().inverse();
+        let clip = crate::camera::NativeProjection::new().get_clip_from_view();
+        let viewport = Vec2::new(1600., 900.);
+        let actor = Vec3::new(327., 5.080494, -137.);
+        let anchor = actor - Vec3::Y * 5.119826;
+        let (center, scale) = bar_projection(view.transform_point3(anchor), clip, viewport).unwrap();
+        // A&A_0002 shows the full 84px green strip across the foreground tree.
+        let pixel = Vec2::new(center.x + 800., 450. - center.y);
+        assert!(pixel.distance(Vec2::new(642.6, 409.84)) < 0.1, "{pixel:?}");
+        assert!((3.351736 * scale.x - 84.).abs() < 0.1);
+        assert!((0.16 * scale.y - 3.).abs() < 0.1);
+        assert!(center.z < 0.);
+        assert!(bar_projection(Vec3::Z, clip, viewport).is_none());
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn update(
     mut commands: Commands,
@@ -251,59 +354,62 @@ pub fn update(
     sel: Res<Selecting>,
     flash: Res<super::objectives::ViewFlash>,
     time: Res<Time>,
-    cameras: Query<&GlobalTransform, With<NativeCamera>>,
-    views: Query<(&ActorView, &GlobalTransform, Option<&Children>)>,
+    cameras: Query<(&Camera, &Transform), (With<NativeCamera>, Without<Indicator>)>,
+    views: Query<(&ActorView, &Transform, Option<&Children>), Without<Indicator>>,
     parts: Query<(&Aabb, &GlobalTransform)>,
     (mut images, mut materials, mut meshes): (ResMut<Assets<Image>>, ResMut<Assets<StandardMaterial>>, ResMut<Assets<Mesh>>),
-    mut indicators: Query<(&mut Transform, &mut MeshMaterial3d<StandardMaterial>, &mut Visibility), (With<Indicator>, Without<FocusDecal>)>,
+    mut indicators: Query<(&mut Transform, &mut Sprite, &mut Visibility), (With<Indicator>, Without<FocusDecal>)>,
     mut focus_q: Query<(&mut MeshMaterial3d<StandardMaterial>, &mut Visibility), (With<FocusDecal>, Without<Indicator>)>,
     drawn_ground: Option<Res<crate::camera::Ground>>,
 ) {
     let Some(b) = battle else { return };
-    if !art.loaded {
-        load_art(&mut art, &front, &mut images, &mut materials, &mut meshes);
+    if b.is_added() {
+        art.pool.clear();
+        art.focus.clear();
     }
-    let Ok(cam) = cameras.single() else { return };
-    let cam_rot = cam.compute_transform().rotation;
-    // toward the camera on the ground (render X/Z)
-    let back = { let f = cam.forward(); Vec3::new(-f.x, 0.0, -f.z).normalize_or_zero() };
-    let by_id: HashMap<u32, (GlobalTransform, Option<&Children>)> = views.iter().map(|(v, tf, c)| (v.id, (*tf, c))).collect();
+    if !art.loaded {
+        load_art(&mut art, &front, &mut images, &mut materials);
+    }
+    let Ok((camera, cam)) = cameras.single() else { return };
+    let camera_from_world = cam.to_matrix().inverse();
+    let viewport = camera.physical_viewport_size().unwrap_or_default().as_vec2();
+    let clip = camera.clip_from_view();
+    let by_id: HashMap<_, _> = views.iter().map(|(v, tf, c)| (v.id, (tf, c))).collect();
     let w = &b.world;
     // Look up cached `0x878790` ground-slice half-extents recorded on model load.
-    let half_extents_of = |a: &aa_play::Actor, tf: &GlobalTransform, children: Option<&Children>| -> (f32, f32) {
+    let half_extents_of = |a: &aa_play::Actor, tf: &Transform, children: Option<&Children>| -> (f32, f32) {
         if let Some(ext) = w.data.def(a.def).model.as_deref().and_then(|m| library.as_deref()?.ground_half_extents(m)) {
             return ext;
         }
-        aabb_half_extents(tf, children, &parts).unwrap_or((0.5, 0.5))
+        aabb_half_extents(&GlobalTransform::from(*tf), children, &parts).unwrap_or((0.5, 0.5))
     };
-    // (material, transform) of every status-bar indicator this frame
-    let mut want: Vec<(Handle<StandardMaterial>, Transform)> = Vec::new();
-    let bar = |bar: &Bar, fraction: f32| -> Option<(Handle<StandardMaterial>, Vec3)> {
+    // (image, transform) of every floating status bar this frame
+    let mut want: Vec<(Handle<Image>, Transform)> = Vec::new();
+    let bar = |bar: &Bar, fraction: f32| -> Option<(Handle<Image>, Vec2)> {
         let frames = &bar.frames;
         if frames.is_empty() {
             return None;
         }
         // health01 = full (frames run from full to empty)
         let i = ((1.0 - fraction.clamp(0.0, 1.0)) * (frames.len() - 1) as f32).round() as usize;
-        frames.get(i.min(frames.len() - 1)).cloned().map(|m| (m, bar.size.extend(1.0)))
+        frames.get(i.min(frames.len() - 1)).cloned().map(|m| (m, bar.size))
     };
     let mut shown_supply: Vec<u32> = Vec::new();
-    let mut add_bars = |id: u32, selected_actor: bool, want: &mut Vec<(Handle<StandardMaterial>, Transform)>| {
-        let Some(a) = w.actor(id).filter(|a| a.alive && crate::ui::fog::drawn(&b, id)) else { return };
+    let mut add_bars = |id: u32, selected_actor: bool, want: &mut Vec<(Handle<Image>, Transform)>| {
+        // A remembered structure may be drawn in fog. Its live health and
+        // supply state must stay hidden until it is visible again.
+        let Some(a) = w.actor(id).filter(|a| a.alive && !a.removed && super::fog::sees(&b, id)) else { return };
         let Some((tf, children)) = by_id.get(&id) else { return };
-        let pos = tf.translation();
         let def = w.data.def(a.def);
-        // 0x44C470: health & supply bar offset is -max(half_x, half_y) toward camera.
         let (hx, hy) = half_extents_of(a, tf, *children);
-        let radius = hx.max(hy).max(0.5);
-        let base = pos + back * radius + Vec3::Y * 0.05;
+        let view = camera_from_world.transform_point3(tf.translation - Vec3::Y * hx.max(hy));
+        let Some((base, scale)) = bar_projection(view, clip, viewport) else { return };
         let building = def.class == Some(aa_play::DefClass::Building);
-        let up = cam_rot * Vec3::Y;
         let mut below = 0.0;
         if selected_actor {
             let health = if def.health > 0.0 { a.health / def.health } else { 1.0 };
             if let Some((m, s)) = bar(if building { &art.health_medium } else { &art.health }, health) {
-                want.push((m, Transform::from_translation(base).with_rotation(cam_rot).with_scale(s)));
+                want.push((m, Transform::from_translation(base).with_scale((s * scale).extend(1.0))));
                 below = s.y;
             }
         }
@@ -315,10 +421,11 @@ pub fn update(
             let stock = w.books.actor(id).map_or(0.0, |s| s.supply_stock);
             if let Some((m, s)) = bar(&art.supply, stock / def.supply_stockpile_max) {
                 let offset = if below > 0.0 { (below + s.y) * 0.5 } else { 0.0 };
-                want.push((m, Transform::from_translation(base - up * offset).with_rotation(cam_rot).with_scale(s)));
+                want.push((m, Transform::from_translation(base - Vec3::Y * offset * scale.y).with_scale((s * scale).extend(1.0))));
             }
         }
     };
+    let mut shown_structures = Vec::new();
     for u in &b.selection {
         match *u {
             Unit::Org(o) => {
@@ -328,7 +435,14 @@ pub fn update(
                     }
                 }
             }
-            Unit::Actor(a) => add_bars(a, true, &mut want),
+            Unit::Actor(a) => {
+                for id in city_group(w, a) {
+                    if !shown_structures.contains(&id) {
+                        shown_structures.push(id);
+                        add_bars(id, true, &mut want);
+                    }
+                }
+            }
         }
     }
     // 0x4591BD: unselected supply relays that are out of supply still display their stockpile bar.
@@ -377,25 +491,33 @@ pub fn update(
         };
         let Some(m) = m else { return };
         seen_decal.push(id);
-        let pos = tf.translation();
+        let pos = tf.translation;
         let rot = Quat::from_rotation_y(crate::battle_view::render_yaw(a.facing)) * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
         let (hx, hy) = half_extents_of(a, tf, *children);
         let (size_side, size_forward) = oval_decal_size(hx, hy);
         focus.push((m, Transform::from_translation(Vec3::new(pos.x, 0.0, pos.z)).with_rotation(rot).with_scale(Vec3::new(size_side, size_forward, 1.0))));
     };
-    for id in sel.hover.into_iter().chain(lit).chain(boxed).chain(org_members) {
+    // 0x4592F4 treats a timed flash separately from the shared focus bits.
+    let focused = sel.hover.into_iter().chain(boxed).flat_map(|id| city_group(w, id));
+    for id in focused.chain(lit).chain(org_members) {
         push_decal(id);
     }
     // pooled entities
+    let changes = w.map.native_terrain.as_ref().map_or(0, |terrain| terrain.changes.len());
+    if art.ground_changes != changes {
+        art.ground_changes = changes;
+        for (_, _, last) in &mut art.focus {
+            *last = None;
+        }
+    }
     while art.pool.len() < want.len() {
         let e = commands
             .spawn((
-                Mesh3d(art.quad.clone()),
-                MeshMaterial3d(art.health.frames.first().cloned().or(art.focused_circle.first().cloned()).unwrap_or_default()),
+                Sprite { custom_size: Some(Vec2::ONE), ..default() },
                 Transform::default(),
                 Visibility::Hidden,
-                bevy::light::NotShadowCaster,
-                bevy::light::NotShadowReceiver,
+                RenderLayers::layer(UI_LAYER),
+                DespawnOnExit(crate::session::AppState::Battle),
                 Indicator,
             ))
             .id();
@@ -403,7 +525,7 @@ pub fn update(
     }
     // the focused decals' own entities and meshes
     while art.focus.len() < focus.len() {
-        let mesh = meshes.add(ground_decal(&|_, _| 0.0, &Transform::default()));
+        let mesh = meshes.add(Rectangle::new(1., 1.));
         let e = commands
             .spawn((
                 Mesh3d(mesh.clone()),
@@ -412,6 +534,8 @@ pub fn update(
                 Visibility::Hidden,
                 bevy::light::NotShadowCaster,
                 bevy::light::NotShadowReceiver,
+                bevy::camera::visibility::NoFrustumCulling,
+                DespawnOnExit(crate::session::AppState::Battle),
                 FocusDecal,
             ))
             .id();
@@ -426,7 +550,7 @@ pub fn update(
                             Some(g) => (g.0)(x, z),
                             None => w.map.height_at(Vec2::new(x, -z)),
                         };
-                        let _ = meshes.insert(mesh.id(), ground_decal(&height, t));
+                        let _ = meshes.insert(mesh.id(), ground_decal(&height, t, w.map.cell_size));
                         *last_tf = Some(*t);
                     }
                     if mat.0 != *m {
@@ -445,14 +569,14 @@ pub fn update(
         }
     }
     for (i, e) in art.pool.iter().enumerate() {
-        let Ok((mut tf, mut mat, mut vis)) = indicators.get_mut(*e) else { continue };
+        let Ok((mut tf, mut sprite, mut vis)) = indicators.get_mut(*e) else { continue };
         match want.get(i) {
             Some((m, t)) => {
                 if *tf != *t {
                     *tf = *t;
                 }
-                if mat.0 != *m {
-                    mat.0 = m.clone();
+                if sprite.image != *m {
+                    sprite.image = m.clone();
                 }
                 if *vis != Visibility::Visible {
                     *vis = Visibility::Visible;

@@ -42,6 +42,25 @@ fn generate(p: &RandomMapParams) -> GeneratedMap {
     data().unwrap().generate(p).unwrap_or_else(|e| panic!("{} {}x{} {} sides seed {}: {e:#}", p.rmc, p.width, p.height, p.sides, p.seed))
 }
 
+#[test]
+fn depot_scene_keeps_original_indices_for_coincident_trees() {
+    let Some(d) = data() else { return };
+    let id = "(2v2)Berlin";
+    let bytes = aa_play::map::read_rmp(&root(), id).unwrap();
+    let mut map = aa_play::GameMap::load(&root(), id).unwrap();
+    let mut tree = map.placed[0].clone();
+    tree.thing_id = "temperate_trees".into();
+    tree.variant = 0;
+    map.placed = vec![tree.clone(), tree.clone(), tree];
+    // The first tree was cleared. Only the others should be rendered,
+    // each under its own simulation index despite identical coordinates.
+    let scene = d.scene_of_file(&map, bytes, &[2, 1]).unwrap();
+    assert_eq!(scene.scenery.len(), 3);
+    assert!(scene.scenery[0].model.is_none());
+    assert!(scene.scenery[1].model.is_some());
+    assert!(scene.scenery[2].model.is_some());
+}
+
 /// Tiles of native terrain type `kind` (0 land, 1 mountain, 2 water).
 fn kind_tiles(m: &GeneratedMap, kind: u32) -> usize {
     m.map.flags.iter().filter(|&&f| (f >> 4) & 7 == kind).count()

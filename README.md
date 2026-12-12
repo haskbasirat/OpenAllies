@@ -20,9 +20,11 @@ The goal is a game so close to the original that a player can barely tell the di
 
 ## Windows test build
 
-**[Download Development 30 for Windows x64](https://github.com/haskbasirat/OpenAllies/releases/tag/development-30)** · [Installation instructions](research/development30/README.txt)
+**[Download Development 38 for Windows x64](https://github.com/haskbasirat/OpenAllies/releases/tag/development-38)** · [Installation instructions](research/development38/README.txt)
 
-This update requires an existing OpenAllies installation with the original game data, converted assets and local asset cache. Extract the release ZIP to `rust-rebuild\release\Development-30` and run `Start.cmd`. Use the same build on both LAN clients. The public download excludes the Epic Online Services runtime and credentials.
+This update requires a prepared OpenAllies installation with Expanded 16.1 (game 1.0.5.16), converted assets and a local asset cache. Extract the ZIP to `rust-rebuild\release\Development-38` and run `Start.cmd`. Use the same build on both LAN clients. The public download excludes original game files, the Epic Online Services runtime and credentials.
+
+Development 38 improves retreat routes, combat timing, visibility, HQ controls, tree movement and smoke effects. Long recordings can still diverge. See the [comparison criteria](docs/parity-plan.md) and [replay and screenshot checks](research/fidelity/README.md).
 
 ## Screenshots
 
@@ -73,6 +75,12 @@ Each system is written from the original game's code and data:
 The rules for the exact ports are in [`docs/NATIVE-PORT-RULES.md`](docs/NATIVE-PORT-RULES.md).
 
 ## Project status
+
+The current local reference is **Expanded 16.1** (game **1.0.5.16**).
+See the [comparison plan and rating criteria](docs/parity-plan.md) and
+[local capture instructions](research/fidelity/README.md). Published builds
+and the older recording tables below describe earlier versions. Expanded
+14 recordings are historical regression cases.
 
 Legend: ✅ working, 🚧 in progress, ⏳ not started.
 
@@ -153,7 +161,7 @@ Development 30 packages the fixes tested locally in Development 29. The Windows 
 
 #### Measuring button response and frame rate on Windows
 
-Run `python -B research/development29/measure.py release/Development-30/AxisAlliesBevy.exe` from this folder. It uses temporary profiles, a fixed seed, a 1600×900 window and VSync off. The battle sequence selects the Corps, orders an Infantry HQ, pauses and resumes. A second run hosts a lobby on loopback. Leave UDP port 7290 available. The output folder holds per-frame CSV files, game logs and a lobby screenshot.
+Run `python -B research/development29/measure.py release/Development-38/AxisAlliesBevy.exe` from this folder. It uses temporary profiles, a fixed seed, a 1600×900 window and VSync off. The battle sequence selects the Corps, orders an Infantry HQ, pauses and resumes. A second run hosts a lobby on loopback. Leave UDP port 7290 available. The output folder holds per-frame CSV files, game logs and a lobby screenshot.
 
 For other scenarios, set `AA_FRAME_PROFILE` to a new CSV path before launching. `elapsed_us` is the elapsed wall time between consecutive frames. `update_us` covers the main app schedule. The other columns overlap, with HUD and draw time included in the front end. Button release times measure the frame handling the click. A LAN session may still be preparing in the background.
 

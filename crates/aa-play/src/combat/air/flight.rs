@@ -317,7 +317,7 @@ impl AircraftWorld for Host<'_> {
         let (target, point) = aim(self.world, desc);
         let cost = self.world.data.def(self.world.actors[id].def).weapons[index as usize].mana_cost;
         let mut combat = std::mem::take(&mut self.world.combat);
-        crate::combat::tasks::perform_aim(self.world, &mut combat, id, index as usize, target, point.truncate());
+        crate::combat::tasks::perform_aim(self.world, &mut combat, id, index as usize, target, point.truncate(), desc.flags);
         self.world.combat = combat;
         if let Some(air) = self.world.books.actor_mut(self.a).aircraft.as_mut() {
             air.mana -= cost;
