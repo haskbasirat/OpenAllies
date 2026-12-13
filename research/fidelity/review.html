@@ -151,6 +151,7 @@ if(report.states){
   count(draws,run.windows,run.ticks);count(groups,run.groups,run.ticks);
   const a=document.createElement("a");a.href=run.report;
   a.textContent=(report.films[i].label??("LastFilm_"+i))+" · "+run.actors.toLocaleString("en-US")+" object samples · "+run.draws.toLocaleString("en-US")+" draws";
+  if(run.after_film_draws)a.textContent+=" · "+run.after_film_draws+" post-film draw"+(run.after_film_draws===1?"":"s")+" checked separately";
   get("traceLinks").append(a);
  });
 }

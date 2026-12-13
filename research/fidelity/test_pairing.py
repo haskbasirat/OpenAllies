@@ -94,6 +94,16 @@ class Pairing(unittest.TestCase):
                 return compare_states(path, client, reference)
             self.assertEqual(load()["lanes"]["rng"]["equal"], 1)
             self.assertEqual(load()["lanes"]["combat"]["equal"], 3)
+            with patch.dict(counts, getters=5):
+                with self.assertRaisesRegex(ValueError, "all original"):
+                    load()
+                data["after_film"] = {"tick": 4, "rust": [["a", 7], ["b", 8]], "native": [["a", 7]]}
+                self.assertEqual((load()["draws"], load()["after_film_draws"]), (4, 1))
+                for key, wrong in [("tick", 3), ("native", [["a", 8]]), ("rust", [["b", 7]]), ("rust", [])]:
+                    with patch.dict(data["after_film"], {key: wrong}):
+                        with self.assertRaisesRegex(ValueError, "Post-film"):
+                            load()
+                del data["after_film"]
             for obj, key, wrong in [(counts, "dense_until", 2), (native, "version", "old"),
                                     (trial, "records_stepped", 4), (client, "unresolved", 1),
                                     (client, "matched", 2), (trial, "first_mismatch", None)]:

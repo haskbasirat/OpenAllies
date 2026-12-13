@@ -183,6 +183,12 @@ unpaired events on either side. A zero count on both sides gives no
 coverage for that event type. Original log line numbers are not timestamps.
 An ordered match provides no guarantee that the simulation ticks agree.
 
+If the sampler stays attached into the first update after the last film
+record, the trace command checks the observed post-film prefix separately.
+Only the draws through the final recorded update count toward the battle.
+The viewer rejects an incorrect post-film value, caller, update number or
+unaccounted draw. The extra update never changes the replay summary.
+
 ## Additional tests
 
 Use the current release for the following commands. The default Rust

@@ -182,8 +182,17 @@ def compare_states(path, run, reference):
         raise ValueError("Headless trace and recorded client outcomes differ")
     ticks = states["ticks_observed"]
     counts = native["coverage"]
+    after = data.get("after_film")
+    extra = 0
+    if after is not None:
+        # The recorder may close during the update that displays End of
+        # Film. Never count these draws as part of the last battle update.
+        extra = len(after["native"])
+        if (not extra or after["tick"] != ticks + 1
+                or after["rust"][:extra] != after["native"]):
+            raise ValueError("Post-film draw prefix differs or belongs to another update")
     if (ticks != trial["records_stepped"] or ticks != counts["ticks"] or ticks != counts["dense_until"]
-            or counts["getters"] != data["getters_compared"] or not counts["actors"] or not ticks):
+            or counts["getters"] != data["getters_compared"] + extra or not counts["actors"] or not ticks):
         raise ValueError("State report requires all original gameplay samples")
     lanes = {}
     for key in ("movement", "combat", "combat_value", "production", "existence", "economy", "fog", "supply", "rng"):
@@ -197,7 +206,8 @@ def compare_states(path, run, reference):
             raise ValueError(f"Inconsistent differences for {key}")
         lanes[key] = {"equal": ticks - delta, "first": first["tick"] if first else None,
                       "field": first["field"] if first else None, "gtid": first["gtid"] if first else None}
-    return dict(ticks=ticks, actors=counts["actors"], trace=native["trace"], draws=counts["getters"],
+    return dict(ticks=ticks, actors=counts["actors"], trace=native["trace"],
+                draws=data["getters_compared"], after_film_draws=extra,
                 windows=data["getter_windows_matched"], groups=data["getter_group_windows_matched"],
                 lanes=lanes, report=link(path), sha256=digest(path))
 

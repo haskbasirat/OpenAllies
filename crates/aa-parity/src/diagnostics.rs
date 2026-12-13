@@ -347,9 +347,31 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     writeln!(out, "{summary}")?;
     out.flush()?;
     if let Some(native) = reference {
+        // The sampler can detach during the first update after the last
+        // record. Only compare its captured prefix, and keep that update
+        // out of all replay counts, state samples and command statistics.
+        let tail = &native.trace.getters[native.cursor..];
+        let after_film = if !tail.is_empty() && end == player.film_ticks()
+            && world.clock.tick == end
+            && tail.iter().all(|g| g.after == end && g.tick == end + 1)
+        {
+            let expected: Vec<_> = tail.iter().map(|g| (getter_group(g.site, &g.chain), g.state)).collect();
+            let mut observed = Vec::new();
+            player.step_observed(&mut world, |w| {
+                for entry in w.trace.log.iter().flatten() {
+                    if let SKind::RngGetter(site) = entry.kind {
+                        observed.push((site, entry.value));
+                    }
+                }
+            });
+            Some(json!({"tick": world.clock.tick, "native": expected, "rust": observed}))
+        } else {
+            None
+        };
         let mut report = BufWriter::new(std::fs::File::create_new(comparison_path)?);
         let result = json!({
             "original": native.receipt, "rust": summary,
+            "after_film": after_film,
             "getter_windows_matched": native.matched, "getters_compared": native.cursor,
             "first_getter_difference": native.first_difference,
             "getter_group_windows_matched": native.groups_matched,
