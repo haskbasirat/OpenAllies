@@ -1092,7 +1092,7 @@ pub fn battle_input(
             let (at, facing) = aa_play::deploy::placement(&b.world, building, a.at, a.facing);
             a.at = at;
             a.facing = facing;
-            a.problem = placement::problem(&b.world, truck, building, at);
+            a.problem = placement::problem_facing(&b.world, truck, building, at, facing);
             a.legal = a.problem.is_none();
             // the placement state has no hover focus (that is the default
             // state's)

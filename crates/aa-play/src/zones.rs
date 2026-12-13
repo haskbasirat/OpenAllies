@@ -425,6 +425,9 @@ pub struct Slot {
     /// 0x58AA50 read it) and dirty byte +0x14 (0x58AA20).
     pub(crate) supply_radius: Option<u32>,
     pub(crate) supply_dirty: bool,
+    /// Organization +AC when 57C959 last cleared +B0. A new zone engine
+    /// has no applied control modifier yet, including on load or fog reset.
+    pub(crate) control_radius_bits: Option<u32>,
 }
 
 impl Slot {
@@ -735,7 +738,8 @@ impl Engine {
         let key = org_key(o);
         // 0x5709E4: the leader is attached; 0x5709E9..0x5709F8: any other member
         // falling (actor +0x100 bit 24) is not, without the zone test.
-        let byte = leader_of(world, o) == Some(a) || (!crate::transport::is_falling(world, a) && self.holds(actor_key(a), key, 1 << ZOC));
+        let byte = crate::movement::pick_leader(&world.movement, world, o) == Some(a)
+            || (!crate::transport::is_falling(world, a) && self.holds(actor_key(a), key, 1 << ZOC));
         if byte == old {
             return;
         }
@@ -1768,19 +1772,6 @@ fn assembling(world: &World, a: ActorId) -> bool {
     unpacking(world, a) || under_construction(world, a)
 }
 
-/// The member whose position the organization takes (57C800: the leader
-/// slot when alive, else the first living member).
-fn leader_of(world: &World, o: OrgId) -> Option<ActorId> {
-    let org = &world.orgs[o as usize];
-    let live = |m: ActorId| world.actors.get(m as usize).is_some_and(|x| x.alive && !x.removed);
-    let leader = world.data.def(org.def).leader_slot;
-    org.members
-        .iter()
-        .copied()
-        .find(|&m| live(m) && leader.is_some() && world.actors[m as usize].slot == leader)
-        .or_else(|| org.members.iter().copied().find(|&m| live(m)))
-}
-
 /// The tile under a point (actor +0x44 / +0x48).
 fn tile_of(g: &MapGeometry, pos: Vec2) -> (i32, i32) {
     let tile = f32::from_bits(g.tile_size_bits);
@@ -2536,6 +2527,55 @@ mod creation_tests {
 
     fn radii(slot: &Slot) -> (f32, f32) {
         (f32::from_bits(slot.comp.unwrap().zod_radius_bits), f32::from_bits(slot.zone(6).unwrap().radius_bits))
+    }
+
+    #[test]
+    fn promotion_keeps_a_detached_survivors_personal_sight_until_it_rejoins() {
+        use crate::movement::{member_added, pick_leader, replace_lost_leader};
+
+        let mut data = GameData::default();
+        data.defs.extend([
+            Def { class: Some(DefClass::Member), health: 100., speed_max: 2.5, ..Default::default() },
+            Def {
+                class: Some(DefClass::Organization), leader_slot: Some(2), slots: vec![(0, [0.0; 2]); 3],
+                control_range: 18., ..Default::default()
+            },
+        ]);
+        let mut world = test_world(data);
+        let origin = Vec2::splat(30.0);
+        add_org(&mut world, 1, origin);
+        let spawn = |world: &mut World, slot| {
+            let id = world.spawn_actor(0, Some(0), origin.extend(0.0), 0.);
+            world.actors[id as usize].org = Some(0);
+            world.actors[id as usize].slot = Some(slot);
+            world.orgs[0].members.push(id);
+            member_added(world, 0, id);
+            id
+        };
+        let detached = spawn(&mut world, 0);
+        assert_eq!(pick_leader(&world.movement, &world, 0), Some(detached));
+        let attached = spawn(&mut world, 1);
+        let primary = spawn(&mut world, 2);
+        assert_eq!(pick_leader(&world.movement, &world, 0), Some(primary));
+        let mut engine = Engine::new(&world).unwrap();
+        engine.refresh_membership(&world);
+        engine.parts.member[detached as usize] = Some((0, false));
+        world.fog.engine = Some(engine);
+        // 57CFB4 tests Element +1C only. A disabled survivor remains
+        // eligible, and an earlier slot outside the zone stays detached.
+        world.books.actor_mut(attached).disabled = true;
+        world.actors[primary as usize].alive = false;
+        world.orgs[0].members.retain(|&m| m != primary);
+        replace_lost_leader(&mut world, 0, primary);
+        assert_eq!(pick_leader(&world.movement, &world, 0), Some(attached));
+        let mut engine = world.fog.engine.take().unwrap();
+        engine.element_update(&world, detached);
+        assert_eq!(engine.attached(detached), Some(false));
+        engine.parts.member[detached as usize] = Some((0, true));
+        world.fog.engine = Some(engine);
+        assert_eq!(pick_leader(&world.movement, &world, 0), Some(attached));
+        let replacement = spawn(&mut world, 2);
+        assert_eq!(pick_leader(&world.movement, &world, 0), Some(replacement));
     }
 
     #[test]

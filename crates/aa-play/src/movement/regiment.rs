@@ -61,8 +61,8 @@ fn key(o: OrgId) -> u32 {
     ORG | o
 }
 
-/// Guard (`0x51DC80`) and Bombard (`0x527B00`, `0x527C20`) share the
-/// priority-2 check `0x51D610`. Rejection by Engage or Regroup keeps the
+/// Guard, Bombard, Kill and MoveOnto share the priority-2 check.
+/// Rejection by Engage or Regroup keeps the
 /// current head while replacing suspended orders (`0x52C320`, `0x52A8D0`).
 pub(crate) fn defer_regiment_order(world: &mut World, o: OrgId, s: &mut crate::combat::OrgCombat, pending: crate::combat::tasks::PendingOrder) -> bool {
     s.pending_order = None;
@@ -160,7 +160,12 @@ fn move_permission_preserves_engage_and_pending_orders_until_retreat() {
     let attack = Command::Attack { kingdom: 0, units: units.clone(), target: next };
     let walk = Command::Move { kingdom: 0, units: units.clone(), to: Vec2::Y, attack_move: false };
     command(&mut world, &attack).unwrap();
+    assert!(matches!(world.combat.orgs[0].pending_order,
+        Some(crate::combat::tasks::PendingOrder::MoveOnto { kingdom: 0, target: crate::combat::TargetRef::Actor(id) }) if id == next));
+    assert!(world.is_scheduled(Sched::OrgMind(0)));
+    assert_eq!(world.books.minds.top_offset(key(0)), Some(fight::ENGAGE));
     command(&mut world, &walk).unwrap();
+    assert!(world.combat.orgs[0].pending_order.is_none());
     assert!(world.orders.move_onto.is_empty());
     assert_eq!(world.orgs[0].order, Order::Attack { target: enemy });
     let mind = world.books.minds.arena.mind(MindId(key(0))).unwrap();
@@ -466,7 +471,7 @@ impl Regiment<'_> {
         &mut self.ms.orgs[self.o as usize].order
     }
     fn leader(&mut self) -> Option<ActorId> {
-        let leader = pick_leader(self.world, self.o);
+        let leader = pick_leader(self.ms, self.world, self.o);
         self.ms.orgs[self.o as usize].leader = leader;
         leader
     }
@@ -1680,7 +1685,9 @@ pub(super) fn member_added(ms: &mut MovementState, world: &mut World, rules: Mov
     // the whole formation here would also change the other members' paths.
     let def = world.data.def(world.orgs[o as usize].def);
     let slot = member_slot(world, o, member);
-    if Some(slot) == primary_slot(def)
+    if ms.orgs[o as usize].leader.is_none() {
+        ms.orgs[o as usize].leader = pick_leader(ms, world, o);
+    } else if Some(slot) == primary_slot(def)
         && let Some(previous) = ms.orgs[o as usize].leader
         && previous != member
     {

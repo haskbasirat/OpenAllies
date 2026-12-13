@@ -117,6 +117,8 @@ pub struct BannerArt {
     pub selected: Option<Handle<StandardMaterial>>,
     /// GroupDisplay minis and regiments attached to the selected HQ.
     pub by_org: HashMap<u32, Handle<StandardMaterial>>,
+    /// The composed decal's bounds in its ModelWidget, independent of world zoom.
+    pub(super) portrait_bounds: Option<aa_ui::layout::Rect>,
     loaded: bool,
     quad: Handle<Mesh>,
     size: f32,
@@ -278,7 +280,9 @@ fn parse(data: &aa_ui::fs::DataRoot) -> Parsed {
 impl BannerArt {
     fn load_assets(&mut self, data: &aa_ui::fs::DataRoot, images: &mut Assets<Image>, materials: &mut Assets<StandardMaterial>) {
         // model sizes
-        self.size = data.read(BANNER_PATH).ok().and_then(|b| nifart::extent(&b)).map(|(w, _)| w).unwrap_or(2.41);
+        let banner = data.read(BANNER_PATH).ok();
+        self.size = banner.as_deref().and_then(nifart::extent).map(|(w, _)| w).unwrap_or(2.41);
+        self.portrait_bounds = banner.as_deref().and_then(super::portrait::banner_bounds);
         if let Ok(bytes) = data.read("Effects/Selection/BannerFocus.NIF") {
             self.focus_size = nifart::extent(&bytes).map(|(w, _)| w).unwrap_or(self.size);
         }
@@ -501,6 +505,18 @@ mod badge_tests {
         w.books.org_mut(hq).hq_badge = Some(1);
         w.orgs[hq as usize].alive = false;
         assert_eq!(read(&w, Some(hq)), None);
+    }
+
+    #[test]
+    #[ignore = "requires the supplied banner model"]
+    fn banner_model_keeps_its_authored_margin_in_the_hud() {
+        let bytes = DataRoot::workspace_default().read(BANNER_PATH).unwrap();
+        let bounds = super::super::portrait::banner_bounds(&bytes).unwrap();
+        // The 2.41-unit decal fills about 84% of each axis in PortraitCamera.
+        assert!((bounds.width() - 0.84).abs() < 0.005);
+        assert!((bounds.height() - 0.84).abs() < 0.005);
+        assert!((bounds.l + bounds.r - 1.).abs() < 0.01);
+        assert!((bounds.t + bounds.b - 1.).abs() < 0.01);
     }
 
     #[test]

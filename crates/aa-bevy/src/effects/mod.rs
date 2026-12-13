@@ -3515,6 +3515,7 @@ impl FxState {
                         layer: self.white,
                         blend: 0,
                         vertex_lit: false,
+                        continues_system: false,
                     });
                 }
             }
@@ -3630,6 +3631,7 @@ impl FxState {
                     layer: d.layer,
                     blend: if d.additive { 1 } else { 0 },
                     vertex_lit: false,
+                    continues_system: false,
                 });
             }
         }

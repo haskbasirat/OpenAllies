@@ -1704,6 +1704,21 @@ impl Placement {
             result.origin = o.position;
             result.up = o.up.normalize_or(Vec3::Z);
             let def = world.data.def(actor.def);
+            // In a generated city layout (5644F0, creation mode 6), 4EB500
+            // levels each block's ground to its parent's Z. replay_generated
+            // preserves the actor's earlier, pre-brush Z for simulation. Draw
+            // the building on its platform. A structure merely captured in
+            // the city's zone need not belong to that layout.
+            if def.structure && def.thing_flags & 0x2000 != 0
+                && let Some(layout) = &world.map.generated
+                && let Some(block) = world.books.actor(actor.id)
+                && let (Some(city), Some(index)) = (block.block_of, block.placed)
+                && let Some(parent) = world.books.actor(city).and_then(|c| c.placed)
+                && layout.blocks.contains(&(parent, index))
+                && let Some(center) = world.actor(city)
+            {
+                result.origin.z = center.pos.z;
+            }
             if def.conform_to_terrain && !def.axis_locked && def.class != Some(DefClass::Building) {
                 // 715E90 measures the height one metre ahead, keeping the
                 // horizontal direction. Orthogonal projection onto the
@@ -2733,6 +2748,29 @@ mod blend_tests {
         let mut world = World::empty(Arc::new(data), Default::default(), 1);
         world.spawn_actor(0, None, Vec3::ZERO, 0.0);
         world
+    }
+
+    #[test]
+    fn generated_city_blocks_draw_at_the_layout_level_without_moving_actors() {
+        let mut world = actor_world(aa_play::Def { city: true, ..Default::default() });
+        world.actors[0].pos.z = 3.0;
+        world.books.actor_mut(0).placed = Some(12);
+        Arc::make_mut(&mut world.data).defs.push(aa_play::Def {
+            structure: true, thing_flags: 0x2000, ..Default::default()
+        });
+        Arc::make_mut(&mut world.map).generated = Some(aa_play::map::GeneratedWorld {
+            blocks: vec![(12, 14), (12, 15)], ..Default::default()
+        });
+        for (index, z, drawn) in [(14, 4.5, 3.0), (15, 2.25, 3.0), (16, 6.0, 6.0)] {
+            let pos = Vec3::new(index as f32, 1.0, z);
+            let id = world.spawn_actor(1, None, pos, 0.0);
+            world.books.actor_mut(id).placed = Some(index);
+            world.books.actor_mut(id).block_of = Some(0);
+            let actor = world.actor(id).unwrap();
+            let pose = Placement::of(&world, actor);
+            assert_eq!(pose.origin, Vec3::new(pos.x, pos.y, drawn));
+            assert_eq!(actor.pos, pos);
+        }
     }
 
     #[test]

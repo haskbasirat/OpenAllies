@@ -9,7 +9,7 @@
 //!   fit_model does it (`0x5EA730`): from the VE position 1,-1,1 (front
 //!   right, above), its bounds filling the view;
 //! * the banner: the selected organization's composed banner (the same
-//!   layers the world banner shows) drawn as an image.
+//!   layers the world banner shows) drawn inside its model's PortraitCamera bounds.
 //!
 //! Portraits with matching ObjectAnimation declarations and KF tracks
 //! play those sequences. Other models retain the static-view fast path.
@@ -130,6 +130,39 @@ fn nif_camera(file: &aa_formats::nif::NifFile) -> Option<NifCamera> {
     let up = to_render(rot * Vec3::Y).normalize_or_zero();
     let fov = (top.atan() - bottom.atan()).abs().max(0.05);
     Some(NifCamera { eye: to_render(pos), dir, up, fov, aspect, near: near.max(0.01), far: far.max(near + 1.0) })
+}
+
+/// Banner.nif's two nearly coincident planes share a composed HUD image.
+/// Project the front plane once through its authored camera. Its normalized
+/// coordinates follow the whole ModelWidget, including its independent X/Y
+/// layout scales, just like a portrait rendered into the widget.
+pub(super) fn banner_bounds(bytes: &[u8]) -> Option<aa_ui::layout::Rect> {
+    let file = aa_formats::nif::load(bytes).ok()?;
+    let camera = nif_camera(&file)?;
+    let plane = file.objects.iter().position(|o| {
+        o.fields.string("name").flatten().is_some_and(|name| name.eq_ignore_ascii_case(b"DecalPlane"))
+    })?;
+    let (rotation, scale, offset) = world_transform(&file, plane)?;
+    let vertices = file.objects[file.linked(plane, "data")?].fields.f32s("vertices")?;
+    let right = camera.dir.cross(camera.up);
+    let lens = Vec2::new(camera.aspect, -1.) * (camera.fov * 0.5).tan();
+    let mut lo = Vec2::splat(f32::INFINITY);
+    let mut hi = Vec2::splat(f32::NEG_INFINITY);
+    for v in vertices.chunks_exact(3) {
+        let local = Vec3::new(f(v[0]), f(v[1]), f(v[2]));
+        let delta = to_render(offset + rotation * local * scale) - camera.eye;
+        let depth = delta.dot(camera.dir);
+        if !(camera.near..=camera.far).contains(&depth) {
+            return None;
+        }
+        let p = Vec2::splat(0.5) + Vec2::new(delta.dot(right), delta.dot(camera.up)) / lens * (0.5 / depth);
+        if !p.is_finite() {
+            return None;
+        }
+        lo = lo.min(p);
+        hi = hi.max(p);
+    }
+    lo.cmplt(hi).all().then_some(aa_ui::layout::Rect::new(lo.x, lo.y, hi.x, hi.y))
 }
 
 #[test]
@@ -357,6 +390,7 @@ pub fn update(
     }
     // the banner preview: the selected organization's composed banner
     let draw = draw.as_mut();
+    draw.banner_bounds = banners.portrait_bounds;
     draw.banner = banners.selected.as_ref().and_then(|m| std_materials.get(m)).and_then(|m| m.base_color_texture.clone());
     // Only the selected minis need banner handles, not the whole army.
     draw.group_banners.clear();

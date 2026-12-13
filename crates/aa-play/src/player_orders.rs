@@ -91,13 +91,20 @@ pub fn sell_value(world: &World, def: DefId) -> Vec<f32> {
     let mut cost = d.cost_all.clone();
     if cost.len() < n {
         cost.resize(n, 0.0);
-        for (i, v) in d.cost.iter().enumerate() {
-            if cost[i] == 0.0 {
-                cost[i] = *v;
+        for (slot, &v) in cost.iter_mut().zip(d.cost.iter()) {
+            if *slot == 0.0 {
+                *slot = v;
             }
         }
     }
     cost.iter().map(|c| (factor * c + 0.5).floor()).collect()
+}
+
+/// The salvage credit (5658C0) is common to selling and losing a structure.
+/// Only a player sale removes the actor immediately and posts BuildingSold.
+pub(crate) fn credit_salvage(world: &mut World, kingdom: KingdomId, def: DefId) {
+    let value = sell_value(world, def);
+    crate::production::credit(world, kingdom, &value, 1.0);
 }
 
 /// Whether selling is refused now (the original disables the button).
@@ -218,16 +225,7 @@ fn sell(world: &mut World, kingdom: KingdomId, building: ActorId) -> Result<(), 
     }
     let def = a.def;
     let sold_at = a.pos.truncate();
-    let value = sell_value(world, def);
-    let n = world.data.resources.len();
-    let max = world.data.rule_ci("EconomyStockpileResourceMax").unwrap_or(f32::MAX);
-    {
-        let k = world.books.kingdom_mut(kingdom, n);
-        for (s, v) in k.stockpiled.iter_mut().zip(&value) {
-            *s = (*s + v).clamp(0.0, max);
-        }
-    }
-    crate::economy::publish(world, kingdom);
+    credit_salvage(world, kingdom, def);
     // the structure (and an HQ's organization) is removed at once
     let org = world.actors[building as usize].org;
     let mut gone = vec![building];

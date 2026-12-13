@@ -28,7 +28,7 @@ mod ground_shadow;
 mod wind;
 use breakables::clear_doodads;
 
-pub const TITLE: &str = "OpenAllies - Development 38";
+pub const TITLE: &str = "OpenAllies - Development 39";
 /// Team colours mixed into team-masked textures: the direct start's player
 /// colour when the kingdom colour table is missing (display choice), and
 /// the replacement colour of a thing without a kingdom colour: AVar 30
@@ -717,6 +717,13 @@ impl Plugin for ScenePlugin {
             .add_systems(OnExit(session::AppState::Battle), leave_battle)
             .add_plugins(crate::battle_view::BattleViewPlugin)
             .init_resource::<TerrainQuality>()
+            .add_systems(
+                PostUpdate,
+                ground_shadow::exclude_overlay_cascades
+                    .after(bevy::light::SimulationLightSystems::UpdateDirectionalLightCascades)
+                    .before(bevy::light::SimulationLightSystems::UpdateLightFrusta)
+                    .run_if(in_state(session::AppState::Battle)),
+            )
             .add_systems(Update, (terrain::scroll_clouds.after(session::step_battle), wind::update, water::flip).chain().run_if(in_state(session::AppState::Battle)))
             .add_systems(Update, (hud, crate::debug_battle::spawn, follow_ground, clear_doodads, terrain_quality, look::apply_sun).run_if(in_state(session::AppState::Battle)));
         if let Some((path, seconds)) = self.args.shot.clone() {
@@ -877,6 +884,10 @@ fn prepare_scene(
     let terrain_enabled = std::env::var_os("AA_BEVY_NO_TERRAIN").is_none();
     let ground = if terrain_enabled {
         let biome = loaded.world.as_ref().map(|w| w.map.biome.clone()).unwrap_or_default();
+        // 431BC0 reads TerrainQuadSize once, when creating the visual heightfield.
+        let step = front_quality.as_deref().map_or(1, |f| f.ui.uvars.get_i32("TerrainQuadSize"));
+        let surface = loaded.world.as_ref().and_then(|w| terrain::Surface::new(&w.map, &loaded.scene.map.terrain, step));
+        commands.insert_resource(TerrainQuality { surface, ..default() });
         let on = front_quality.as_deref().is_none_or(|f| f.ui.uvars.get_bool("TerrainExtraQuality"));
         let ground = crate::ui::reconstruction_root().map(|r| look::load_ground_maps(&r, &biome, &mut images, on)).unwrap_or_default();
         commands.insert_resource(terrain::CloudScroll::default());
@@ -930,6 +941,7 @@ fn prepare_scene(
     let mut moving_models = breakables::Models::default();
     let mut wind = wind::Wind::default();
     let mut footprints = HashMap::new();
+    let mut footprint_sizes = HashMap::new();
     let mut stencil_casters = HashMap::new();
     let light = loaded.sun.to_light();
     let mut scene_indices = Vec::new();
@@ -987,12 +999,14 @@ fn prepare_scene(
             _ => shadow_lod > 0,
         };
         if let Some(material) = footprint {
-            let size = (Vec3::from_array(model.bounds.max) - Vec3::from_array(model.bounds.min)) * p.scale.abs();
+            let size = *footprint_sizes.entry((p.thing_id.as_str(), model_key)).or_insert_with(|| {
+                let radius = loaded.shadows.as_ref().and_then(|s| s.ground_radius(&p.thing_id, model_key));
+                ground_shadow::dimensions(model, radius)
+            });
             let cell = (transform.translation.xz() / 64.0).floor().as_ivec2();
             let batch = chunk_builders.entry((cell.x, cell.y, material.id(), false))
                 .or_insert_with(|| DoodadChunkBuilder::new(material, false));
-            let tree = texture.is_some_and(|url| url.rsplit('/').next().is_some_and(|name| name.to_ascii_lowercase().starts_with("tree")));
-            ground_shadow::append(batch, placed, transform.translation.xz(), size, light, tree, |xz| {
+            ground_shadow::append(batch, placed, transform.translation.xz(), size * p.scale.abs(), light, |xz| {
                 world.map.height_at(Vec2::new(xz.x, -xz.y))
             });
         }
@@ -1331,7 +1345,8 @@ struct TerrainStream {
 /// to 0x71D6A0 at every terrain update, so the options dialog turns them on and off
 /// in a running battle.
 #[derive(Resource, Default)]
-struct TerrainQuality {
+pub(crate) struct TerrainQuality {
+    pub(crate) surface: Option<terrain::Surface>,
     materials: Vec<Handle<OriginalMaterial>>,
     ground: look::GroundMaps,
     /// The mesh of every terrain layer created so far, in layer order.
@@ -1343,7 +1358,10 @@ struct TerrainQuality {
 }
 
 /// One terrain layer's mesh from what the terrain plan made.
-fn layer_mesh(draw: &terrain::Draw) -> Mesh {
+fn layer_mesh(draw: &terrain::Draw, surface: Option<&terrain::Surface>) -> Mesh {
+    if let Some(surface) = surface {
+        return surface.mesh(draw);
+    }
     let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, draw.positions.clone());
     mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, draw.normals.clone());
@@ -1393,6 +1411,9 @@ fn follow_ground(battle: Option<Res<session::Battle>>, loaded: Option<ResMut<Loa
         let (x0, y0) = (((rect[0] >> scale) - 2).max(0), ((rect[1] >> scale) - 2).max(0));
         let (x1, y1) = (((rect[2] >> scale) + 1).min(width - 1), ((rect[3] >> scale) + 1).min(height - 1));
         water_rects.push([x0, y0, x1, y1]);
+        if let Some(surface) = &mut quality.surface {
+            surface.refresh(native, [x0, y0, x1, y1]);
+        }
         if let Some(drawn) = &drawn_corners {
             let mut drawn = drawn.0.write().unwrap_or_else(|e| e.into_inner());
             for y in y0..=(y1 + 1) {
@@ -1422,7 +1443,7 @@ fn follow_ground(battle: Option<Res<session::Battle>>, loaded: Option<ResMut<Loa
     for layer in touched {
         // A layer still to come takes the new heights when it is created.
         if let Some(handle) = quality.meshes.get(layer) {
-            let _ = meshes.insert(handle, layer_mesh(&loaded.terrain[layer]));
+            let _ = meshes.insert(handle, layer_mesh(&loaded.terrain[layer], quality.surface.as_ref()));
         }
     }
 }
@@ -1520,7 +1541,7 @@ fn upload_scene_batch(
     }
     let end = stream.next + layers;
     for draw in &terrain[stream.next..end] {
-        let mesh = meshes.add(layer_mesh(draw));
+        let mesh = meshes.add(layer_mesh(draw, quality.surface.as_ref()));
         quality.meshes.push(mesh.clone());
         let color_key = draw.color.map(f32::to_bits);
         let mask_tex_key = draw.mask.as_ref().map(|m| m.texture.clone());

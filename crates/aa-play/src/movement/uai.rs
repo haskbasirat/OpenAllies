@@ -331,6 +331,10 @@ impl ContinuationWorld for Uai<'_, '_> {
 }
 
 impl UaiCollisionWorld for Uai<'_, '_> {
+    fn fallback_go(&mut self, state: &mut MoveState, ignored: bool) -> low_path::Result<()> {
+        self.host.set_go_site_fallback(ignored);
+        self.action_go(0, state)
+    }
     fn state_actor(&mut self, _: &mut MoveState) -> low_path::Result<Object> {
         Ok(Object(space::actor_key(self.host.actor_id())))
     }

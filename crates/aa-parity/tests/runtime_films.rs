@@ -227,7 +227,11 @@ fn supplied_current_films_reach_their_last_record() {
                 let events = world.trace.observations.as_deref().unwrap();
                 // Verify the last animated frame, the settled body and the
                 // removal separately, including the two simultaneous deaths.
-                for (id, settled, gone) in [(2567, 4635, 4763), (2573, 4770, 4898), (2579, 4826, 4954)] {
+                for (id, settled, gone) in [
+                    (2607, 4535, 4663), (2567, 4635, 4763), (2573, 4770, 4898),
+                    (2579, 4826, 4954), (2629, 4959, 5087), (2666, 5399, 5527),
+                    (2663, 5640, 5768), (2575, 5682, 5810),
+                ] {
                     use aa_play::world::Activity;
                     let t = world.clock.tick;
                     if t == gone {
@@ -431,6 +435,69 @@ fn supplied_current_films_reach_their_last_record() {
                         assert_eq!(world.actors[a as usize].motion.speed, 2.5);
                         assert_eq!(world.native_rng.state, 0xa43d65bd);
                     }
+                    5364 => {
+                        // A deferred move onto a friendly truck must not make
+                        // the unit refresh its detection zones early.
+                        let Some(aa_play::ids::Thing::Actor(a)) = world.ids.thing(39) else {
+                            panic!("missing bunker during the deferred order");
+                        };
+                        let parts = &world.fog.engine.as_ref().unwrap().parts;
+                        assert_eq!(parts.actors[a as usize].comp.unwrap().reveal_mask, 2);
+                    }
+                    5429 => {
+                        let Some(aa_play::ids::Thing::Org(o)) = world.ids.thing(2574) else {
+                            panic!("missing regiment at training completion");
+                        };
+                        assert_eq!(world.orgs[o as usize].morale.to_bits(), 0x42287369);
+                    }
+                    5463 | 5793 => {
+                        let Some(aa_play::ids::Thing::Org(o)) = world.ids.thing(2693) else {
+                            panic!("missing regiment receiving kill credit");
+                        };
+                        let expected = if world.clock.tick == 5463 { 0x42224db6 } else { 0x420e67b5 };
+                        assert_eq!(world.orgs[o as usize].morale.to_bits(), expected);
+                    }
+                    5637 => {
+                        let Some(aa_play::ids::Thing::Actor(a)) = world.ids.thing(2575) else {
+                            panic!("missing paratrooper during stance change");
+                        };
+                        let member = &world.actors[a as usize];
+                        assert_eq!(member.motion.speed.to_bits(), 0x3f999999);
+                        assert_eq!(member.pos.truncate().to_array().map(f32::to_bits), [0x42fe726d, 0x420d15f3]);
+                    }
+                    5702 => {
+                        // A detached soldier rejoined one update after the
+                        // previous leader died. The replacement still leads.
+                        let Some(aa_play::ids::Thing::Actor(a)) = world.ids.thing(2680) else {
+                            panic!("missing replacement leader during retreat");
+                        };
+                        let goal = world.actors[a as usize].motion.goal.unwrap();
+                        assert_eq!(goal.to_array().map(f32::to_bits), [0x433a999a, 0x43a474e4]);
+                    }
+                    5744 => {
+                        let Some(aa_play::ids::Thing::Actor(a)) = world.ids.thing(2886) else {
+                            panic!("missing newly recruited member");
+                        };
+                        assert_eq!(world.actors[a as usize].motion.speed, 3.90625);
+                    }
+                    5751 => assert_eq!(world.native_rng.state, 0xb5f4736b),
+                    5914 => assert_eq!(world.native_rng.state, 0xdab65b5d),
+                    6006 => {
+                        let Some(aa_play::ids::Thing::Actor(a)) = world.ids.thing(2719) else {
+                            panic!("missing half-track receiving resupply");
+                        };
+                        // Foraging through the regiment gives 43.125 HP.
+                        assert_eq!(world.actors[a as usize].health.to_bits(), 0x43372c4a);
+                    }
+                    6046 => {
+                        let Some(aa_play::ids::Thing::Org(o)) = world.ids.thing(2600) else {
+                            panic!("missing guarding regiment");
+                        };
+                        let zones = &world.fog.engine.as_ref().unwrap().parts.orgs[o as usize].zones;
+                        assert_eq!(zones.slots[4].unwrap().radius_bits, 22.5f32.to_bits());
+                        assert_eq!(world.native_rng.state, 0x4225a651);
+                    }
+                    6093 => assert_eq!(world.native_rng.state, 0x6de3649d),
                     _ => {}
                 }
             } else if world.clock.tick == 410 {
@@ -467,15 +534,9 @@ fn supplied_current_films_reach_their_last_record() {
             stats.no_equivalent.values().sum::<u64>(),
         );
         assert!(stats.no_equivalent.is_empty());
+        assert_eq!(stats.first_mismatch, None);
+        assert_eq!(stats.checkpoints_matched as usize, checkpoints);
         if n == 0 {
-            // Preserve the exact prefix up to and including record 5505. Later
-            // battles can still diverge. Allow improvements to the prefix.
-            assert!(stats.checkpoints_matched >= 126);
-            assert!(
-                stats
-                    .first_mismatch
-                    .is_none_or(|(record, _)| record >= 5573)
-            );
             assert!(first_masked.is_none_or(|index| index >= 3053));
             assert!(first_missing.is_none());
             assert!(first_refusal.is_none() && stats.refused.is_empty());
@@ -500,12 +561,10 @@ fn supplied_current_films_reach_their_last_record() {
             assert!(stats.refused.is_empty());
             assert!(stats.dropped.is_empty());
             assert!(first_refusal.is_none());
-            assert_eq!(stats.first_mismatch, None);
-            assert_eq!(stats.checkpoints_matched as usize, checkpoints);
         }
         assert!(!player.film_running());
         assert_eq!(player.next_record() as usize, ticks);
         assert_eq!(stats.checkpoints_checked as usize, checkpoints);
-        assert_eq!(ended, Some(stats.first_mismatch.is_some()));
+        assert_eq!(ended, Some(false));
     }
 }

@@ -906,6 +906,30 @@ pub(crate) fn city_entered(world: &mut World, city: ActorId, who: Key) {
     }
 }
 
+/// 57C91A: consume the changed CONTROL_RANGE (+AC, +B0) before following
+/// the leader. Placing the zone can itself start an engagement, removing
+/// the guarding bonus. 57C959 clears +B0 *after* those callbacks, so the
+/// placed radius lasts until a subsequent modifier change.
+fn update_control_zone(world: &mut World, o: OrgId) {
+    if world.combat.org(o).is_none() {
+        return;
+    }
+    let radius = crate::combat::control_radius(world, &world.combat, o);
+    let slot = world.fog.engine.as_ref().and_then(|e| e.parts.orgs.get(o as usize));
+    if slot.is_some_and(|s| s.control_radius_bits == Some(radius.to_bits())) {
+        return;
+    }
+    let Some(mut engine) = crate::fog::take_engine(world) else { return };
+    engine.zoc_radius(world, Key::Org(o), radius);
+    crate::fog::put_engine(world, engine);
+    let current = crate::combat::control_radius(world, &world.combat, o);
+    if let Some(engine) = world.fog.engine.as_mut()
+        && engine.org_zoc_radius(o) == Some(radius)
+    {
+        engine.parts.orgs[o as usize].control_radius_bits = Some(current.to_bits());
+    }
+}
+
 /// KKC_OrganizationComponent::TickMaintenance 0x57C8E0 for organization
 /// `o` (queue 1, `elapsed` = 1 s): after the zone update 0x515F40 the
 /// organization follows its moving leader (0x57C800, movement owner); a
@@ -924,6 +948,7 @@ pub fn org_maintenance(world: &mut World, o: OrgId, elapsed: f32) {
     if !world.orgs.get(o as usize).is_some_and(|x| x.alive) {
         return;
     }
+    update_control_zone(world, o);
     crate::movement::org_follow_leader(world, o);
     if !world.orgs.get(o as usize).is_some_and(|x| x.alive) {
         return;
@@ -933,14 +958,6 @@ pub fn org_maintenance(world: &mut World, o: OrgId, elapsed: f32) {
     }
     crate::economy::shortfall(world, o, elapsed);
     regenerate(world, o, elapsed);
-    // +0xB0: the ZOC at the radius +0xAC its modifiers now give (0x577FD0).
-    if world.combat.org(o).is_some()
-        && let Some(mut e) = crate::fog::take_engine(world)
-    {
-        let radius = crate::combat::control_radius(world, &world.combat, o);
-        e.zoc_radius(world, Key::Org(o), radius);
-        crate::fog::put_engine(world, e);
-    }
     // +0x8E: the behaviour has just turned aggressive: the effects of the ZOC
     // over what already stands in it (0x5147C0).
     if let Some(s) = world.combat.orgs.get_mut(o as usize)
@@ -1424,7 +1441,11 @@ fn regenerate(world: &mut World, o: OrgId, dt: f32) {
             // RESUPPLY_RATE modifier) * Body +14 * (1 - shortage) * delta,
             // one member at a time until it is full (57B5A0 / 562BA0).
             let md = world.data.def(world.actors[m as usize].def);
-            let rate = md.resupply_rate * crate::production::multiply_factor(world, org.kingdom, &md.properties, "RESUPPLY_RATE");
+            // Foraging and Plentiful Ammunition require org_unit, carried
+            // by the parent regiment even when the element is a vehicle.
+            let rate = md.resupply_rate * crate::production::multiply_factor_with_inherited(
+                world, org.kingdom, &md.properties, &def.properties, "RESUPPLY_RATE",
+            );
             let rate = rate + md.resupply_rate * (crate::special_ops::org_resupply_multiplier(world, o) - 1.0);
             let max = member_max_health(world, m);
             let amount = rate * max * factor * dt;
@@ -1475,6 +1496,79 @@ mod tests {
     use crate::map::GameMap;
     use glam::Vec3;
     use std::sync::Arc;
+
+    #[test]
+    fn guard_zone_holds_its_radius_when_placement_triggers_engage() {
+        use crate::data::{ActorStateDef, Modifier, PropertyDef, Weapon};
+        use crate::world::{Controller, Kingdom, Order, Organization};
+
+        let mut data = GameData::default();
+        data.defs.extend([
+            Def {
+                class: Some(DefClass::Member), health: 100., speed_max: 2., targetable: true,
+                weapons: vec![Weapon::default()], ..Default::default()
+            },
+            Def {
+                class: Some(DefClass::Organization), leader_slot: Some(0), slots: vec![(0, [0.; 2])],
+                control_range: 18., operational_range: 30., ..Default::default()
+            },
+        ]);
+        for (id, amount) in [("mind_guarding", 0.25), ("mind_exhausted", -0.25)] {
+            data.actor_states.insert(id.into(), ActorStateDef { properties: vec![id.into()], ..Default::default() });
+            data.properties.insert(id.into(), PropertyDef {
+                modifiers: vec![Modifier {
+                    kind: "MULTIPLY".into(), attribute: Some("control_range".into()), amount, ..Default::default()
+                }],
+                ..Default::default()
+            });
+        }
+        let map = GameMap { width: 32, height: 32, cell_size: 2., flags: vec![0; 1024], ..Default::default() };
+        let mut w = World::empty(Arc::new(data), Arc::new(map), 1);
+        for id in 0..2 {
+            w.kingdoms.push(Kingdom {
+                id, name: "test".into(), nation: "usa".into(), team: id, color: [0; 3], controller: Controller::Human,
+                stockpile: [0.; 3], income: [0.; 3], unit_limit: 0., units_used: 0., defeated: false, independent: false,
+            });
+        }
+        let anchor = Vec2::splat(21.);
+        let member = w.spawn_actor(0, Some(0), anchor.extend(0.), 0.);
+        let foe = w.spawn_actor(0, Some(1), (anchor + Vec2::X * 20.).extend(0.), 0.);
+        w.actors[member as usize].org = Some(0);
+        w.actors[member as usize].slot = Some(0);
+        w.orgs.push(Organization {
+            id: 0, def: 1, kingdom: 0, members: vec![member], hq: None, order: Order::Idle,
+            anchor, heading: 0., morale: 1., experience: 0., alive: true,
+        });
+        crate::movement::member_added(&mut w, 0, member);
+        let mut st = std::mem::take(&mut w.combat);
+        st.prepare(&mut w);
+        w.combat = st;
+        let mut engine = Engine::new(&w).unwrap();
+        engine.observe_update(&w);
+        crate::fog::put_engine(&mut w, engine);
+        let radius = |w: &World| w.fog.engine.as_ref().unwrap().org_zoc_radius(0).unwrap();
+        assert_eq!(radius(&w), 18.);
+        w.orders.orgs.insert(0, crate::orders::MindState::Guard);
+        w.books.org_mut(0).guard_actor_state = Some(crate::movement::GuardActorState::Guarding);
+        update_control_zone(&mut w, 0);
+        assert_eq!(radius(&w), 22.5);
+        assert_eq!(w.combat.org(0).unwrap().current_target(), Some(crate::combat::TargetRef::Actor(foe)));
+        assert_eq!(crate::combat::control_radius(&w, &w.combat, 0), 18.);
+        update_control_zone(&mut w, 0);
+        assert_eq!(radius(&w), 22.5);
+        w.combat.orgs[0].exhausted = true;
+        update_control_zone(&mut w, 0);
+        assert_eq!(radius(&w), 13.5);
+
+        // Rebuilding the engine starts from the definition even if
+        // the actor has not changed its control modifier since last tick.
+        let mut engine = Engine::new(&w).unwrap();
+        engine.observe_update(&w);
+        crate::fog::put_engine(&mut w, engine);
+        assert_eq!(radius(&w), 18.);
+        update_control_zone(&mut w, 0);
+        assert_eq!(radius(&w), 13.5);
+    }
 
     fn body_bit() -> u32 {
         let bit = aa_rules::native::COMPONENTS.iter().find(|(n, _)| n.eq_ignore_ascii_case("BodyComponent")).map(|(_, b)| *b).expect("BodyComponent");

@@ -102,6 +102,47 @@ pub(in crate::movement) fn engage_event(ms: &mut MovementState, world: &mut Worl
 }
 
 #[test]
+fn a_deferred_stance_on_ability_wait_keeps_the_next_pursuit_at_prone_speed() {
+    use crate::data::{Modifier, PropertyDef, StanceDef, Weapon};
+    let mut data = GameData::default();
+    let stance = |name: &str, health| StanceDef { ids: name.into(), property: Some(name.into()), health, ..Default::default() };
+    data.defs.push(Def {
+        health: 200.0, speed_max: 3.0, stances: vec![stance("kneel", 1.0), stance("prone", 0.5)],
+        weapons: vec![Weapon::default()], ..Default::default()
+    });
+    for (name, amount) in [("kneel", -0.2), ("prone", -0.6)] {
+        data.properties.insert(name.into(), PropertyDef {
+            modifiers: vec![Modifier { kind: "MULTIPLY".into(), attribute: Some("SPEED_MAX".into()), amount, ..Default::default() }],
+            ..Default::default()
+        });
+    }
+    let mut world = World::empty(std::sync::Arc::new(data), Default::default(), 1);
+    let id = world.spawn_actor(0, None, glam::Vec3::ZERO, 0.0);
+    let mut ms = MovementState::default();
+    let rules = ms.prepare(&world);
+    let expected = 3.0f32 * (1.0 - 0.6);
+    world.actors[id as usize].health = 88.4;
+    world.books.actor_mut(id).deferred_stance = Some(Some(0));
+    with_mind(&mut ms, &mut world, rules, id, |host, p, a| {
+        // Engage's embedded Move remains active while the Performer
+        // stops. The stance notification updates both requests.
+        host.am().active = true;
+        p.plan.movement.requested_speed_bits = 2.4f32.to_bits();
+        let mut stack = Stack { host, p };
+        let mut decision = KillDecision { status: 1, ..KillDecision::initial() };
+        KillWorld { stack: &mut stack, a }.apply_decision(&mut decision, false, None).unwrap();
+    });
+    assert_eq!(world.books.actor(id).unwrap().deferred_stance, None);
+    assert_eq!(ms.actors[id as usize].requested, expected);
+    with_mind(&mut ms, &mut world, rules, id, |host, p, _| {
+        p.plan.movement.path.nodes.push(node_words(Vec2::X * 8.0, Vec2::X, 1));
+        p.plan.movement.path.kind1_count = 1;
+        host.action_go_on(&mut p.plan.movement, 0).unwrap();
+        assert_eq!(host.am().mover.requested, expected);
+    });
+}
+
+#[test]
 fn a_running_ability_wakes_the_new_engage_state_when_it_finishes() {
     use aa_body::F32;
     use crate::data::{Def, GameData, Weapon};
@@ -309,8 +350,11 @@ pub(super) fn performer_halt(world: &mut World, id: ActorId) {
 /// ability out while its other turrets follow the known point.
 pub(super) fn approach(world: &mut World, id: ActorId, event_kind: u32, object: Option<ActorId>, point: Vec2) {
     let mut st = std::mem::take(&mut world.combat);
-    let active = st.actor(id).and_then(|c| c.performer.active());
-    combat::other_turrets_aim(world, &mut st, id, active, event_kind, object, point);
+    // 57DD90 compares the pointer in +34 even after the active component
+    // has left. Re-aiming that same ability while it recharges would keep
+    // resetting its turret timer and insert an extra periodic callback.
+    let last = st.actor(id).and_then(|c| c.performer.last_ability);
+    combat::other_turrets_aim(world, &mut st, id, last, event_kind, object, point);
     world.combat = st;
 }
 
@@ -505,7 +549,7 @@ impl KillWorld<'_, '_, '_> {
             self.stack.host.world.combat = st;
             if started {
                 // `0x57EDC2` -> `0x563770`: commit any deferred stance on attack start.
-                crate::movement::flush_deferred_stance_in(self.stack.host.ms, self.stack.host.world, id);
+                self.stack.with_move_speed(|h| crate::movement::flush_deferred_stance_in(h.ms, h.world, id));
                 record.status = 1;
                 // The Performer is the active component: 0x576B60(0) of the Mover, without Character.
                 self.stack.host.leave_mover();
@@ -533,8 +577,12 @@ impl KillWorld<'_, '_, '_> {
                 crate::combat::performer::left_current(self.stack.host.world, id);
                 let left = self.stack.host.world.actors[id as usize].combat.recharge.get(weapon).copied().unwrap_or(0.0);
                 let delay = if left > 0.0 && left < f32::from_bits(POINT_SIX_BITS) { left.to_bits() } else { POINT_SIX_BITS };
-                self.stack.host.stop();
-                self.stack.host.schedule_mind(delay);
+                // The idle clip may commit a stance deferred by the attack.
+                // A later 0x533C0B resumes at the embedded Move's request.
+                self.stack.with_move_speed(|h| {
+                    h.stop();
+                    h.schedule_mind(delay);
+                });
                 if combat::better_ability(self.stack.host.world, id, weapon, false) {
                     self.reconsider()?;
                 }
@@ -636,7 +684,7 @@ impl uai_engage::EngageThinkWorld for Stack<'_, '_> {
         let id = self.host.id;
         let handed = target.map(target_of);
         let mut st = std::mem::take(&mut self.host.world.combat);
-        let bad: Vec<ActorId> = self.host.am().bad_targets.iter().map(|b| b.0).collect();
+        let bad: Vec<ActorId> = self.host.am().bad_targets.iter().map(|b| space::key_actor(b.gtid)).collect();
         combat::or_actors(self.host.ms, self.host.world, &mut st, id);
         let chosen = combat::member_choice(self.host.world, &mut st, id, handed, &bad);
         self.host.world.combat = st;

@@ -15,8 +15,8 @@
 //!   - Every update (`0x688860`) it is moved there (`0x693D10`: a
 //!     tile_locked building snaps to the half-cell grid, `0x46EE00`; an
 //!     axis_locked one faces native -Y) and its placement is tested.
-//!   - Legal: the plain ghost (AVar VFXGhosting `ghost_vfx`:
-//!     VFXAlphaModifier alpha 0.5).
+//!   - Legal: the plain ghost. Fresh ghost models render opaque despite
+//!     the configured `ghost_vfx` alpha modifier (see [`ghost_of`]).
 //!   - Illegal: VFXIllegalPlacement `illegal_placement_vfx` (VFXTintModifier
 //!     colour 1,0,0, instantaneous) is added (`0x693A10`) and removed again
 //!     once it is legal (`0x693A80`).
@@ -89,21 +89,14 @@ pub struct GhostModel {
     /// Native position (z = ground height) and facing.
     pub at: Vec3,
     pub facing: f32,
-    /// `ghost_vfx`: alpha 0.5.
+    /// Effective opacity of the model.
     pub alpha: f32,
     /// `illegal_placement_vfx`: tinted (1, 0, 0) while illegal.
     pub illegal: bool,
 }
 
-/// The legality test of a spot: the building's footprint fits there and,
-/// for Unpack, the truck can drive there to unpack (the checks
-/// Command::Deploy makes). The ghost's facing as it starts ([`DEFAULT_FACING`]);
-/// [`problem_facing`] takes the dragged one.
-pub fn problem(world: &aa_play::World, truck: Option<ActorId>, building: DefId, at: Vec2) -> Option<String> {
-    problem_facing(world, truck, building, at, DEFAULT_FACING)
-}
-
-/// [`problem`] with the ghost's facing (rad). For Unpack the footprint test is
+/// Check the footprint at the ghost's current facing (rad), and whether
+/// the truck can reach the spot. For Unpack the footprint test is
 /// `0x4F3640` on the ghost's record (`0x693EF0` -> `0x6215D0`, kind 0 with the truck's
 /// GTID): the unpadded blocking shape at the ghost's facing, an axis_locked one at
 /// native (0, -1) ([`aa_play::deploy::ghost_spot_clear`]). A construct item keeps the

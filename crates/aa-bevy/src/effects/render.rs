@@ -52,6 +52,8 @@ pub struct Quad {
     pub blend: u8,
     /// A particle with NiVertexColorProperty source 2, lighting 1.
     pub vertex_lit: bool,
+    /// The previous quad belongs to this same unsplit NiParticleSystem draw.
+    pub continues_system: bool,
 }
 
 impl Quad {
@@ -68,7 +70,7 @@ impl Quad {
             corners[k] = pos + view.right * o.x + view.up * o.y;
             uv[k] = [fx, 1.0 - fy];
         }
-        Self { corners, uv, color: color.to_array(), layer, blend, vertex_lit: false }
+        Self { corners, uv, color: color.to_array(), layer, blend, vertex_lit: false, continues_system: false }
     }
     /// A streak from `tail` to `head`, `width` wide, facing the camera.
     pub fn streak(view: &View, tail: Vec3, head: Vec3, width: f32, color: [f32; 4], layer: u16, blend: u8) -> Self {
@@ -86,6 +88,7 @@ impl Quad {
             layer,
             blend,
             vertex_lit: false,
+            continues_system: false,
         }
     }
     fn center(&self) -> Vec3 {
@@ -178,16 +181,41 @@ pub fn empty_mesh() -> Mesh {
     mesh
 }
 
-/// Billboards are parallel to the image plane. Their ordering depends
-/// only on depth along the camera axis, even at the edge of the view.
+/// Sort along the camera axis. NiDX9Renderer 0x88EA80 submits a particle
+/// system as one draw in particle slot order. For these runs use one sort
+/// depth at the centre of their position bounds (0x8E70F6 -> 0x89F5F0).
 fn draw_order(quads: &[Quad], back: Option<Vec3>) -> Vec<(f32, u32)> {
-    let mut order: Vec<_> = quads.iter().enumerate()
-        .map(|(i, q)| (back.map_or(0.0, |axis| q.center().dot(axis)), i as u32))
-        .collect();
-    if back.is_some() {
-        order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let Some(axis) = back else {
+        return (0..quads.len() as u32).map(|i| (0.0, i)).collect();
+    };
+    let mut order = Vec::with_capacity(quads.len());
+    let mut start = 0;
+    while start < quads.len() {
+        let mut end = start + 1;
+        let mut lo = quads[start].center();
+        let mut hi = lo;
+        while end < quads.len() && quads[end].continues_system {
+            let pos = quads[end].center();
+            lo = lo.min(pos);
+            hi = hi.max(pos);
+            end += 1;
+        }
+        let depth = ((lo + hi) * 0.5).dot(axis);
+        order.extend((start..end).map(|i| (depth, i as u32)));
+        start = end;
     }
+    order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     order
+}
+
+#[test]
+fn a_particle_system_keeps_slot_order_at_its_own_depth() {
+    let view = View::default();
+    let particle = |z: f32| Quad::billboard(&view, Vec3::NEG_Z * z, 4., 0., Vec4::ONE, 0, 0);
+    let mut quads = [particle(6.), particle(12.), particle(10.), particle(8.)];
+    quads[1].continues_system = true;
+    let order = draw_order(&quads, Some(view.back));
+    assert_eq!(order, [(-10., 2), (-9., 0), (-9., 1), (-8., 3)]);
 }
 
 #[test]

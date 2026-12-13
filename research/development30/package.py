@@ -1,7 +1,7 @@
 """Create and verify a Windows update from a clean source commit.
 
-    python -B research/development30/package.py stage --build 38 [--local-eos]
-    python -B research/development30/package.py verify --build 38
+    python -B research/development30/package.py stage --build 39 [--local-eos]
+    python -B research/development30/package.py verify --build 39
 
 The default build remains 30 for the archived release instructions.
 The ZIP is built exclusively from the public payload below. No directory
@@ -40,7 +40,7 @@ def digest(path):
 
 def launcher(second):
     lines = ["@echo off", "setlocal", 'cd /d "%~dp0"']
-    if BUILD == 38:
+    if BUILD >= 38:
         lines.append('set "AA_EXPANDED_VERSION=16.1"')
     if second:
         lines.extend(['set "APPDATA=%~dp0second-player"',
@@ -82,7 +82,7 @@ def stage(local_eos):
         "build": f"Development {BUILD}", "platform": "Windows x64", "standalone": False,
         "source_commit": commit, "files": {name: digest(OUT / name) for name in FILES},
     }
-    if BUILD == 38:
+    if BUILD >= 38:
         manifest.update(reference_release="Expanded 16.1", reference_game="1.0.5.16")
     (OUT / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     with zipfile.ZipFile(OUT / ZIP, "x") as archive:
@@ -119,7 +119,7 @@ def verify():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=["stage", "verify"])
-    parser.add_argument("--build", type=int, choices=[30, 38], default=30)
+    parser.add_argument("--build", type=int, choices=[30, 38, 39], default=30)
     parser.add_argument("--local-eos", action="store_true")
     args = parser.parse_args()
     BUILD = args.build

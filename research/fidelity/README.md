@@ -16,7 +16,8 @@ settings files separately from game assets.
 
 ```powershell
 $env:AA_GAME_ROOT = (Resolve-Path ..).Path
-$client = 'release/Development-38/AxisAlliesBevy.exe'
+$env:AA_EXPANDED_VERSION = '16.1'
+$client = 'release/Development-39/AxisAlliesBevy.exe'
 python -B research/fidelity/reference.py
 python -B research/fidelity/capture.py $client --player
 python -B research/fidelity/capture.py $client --film 1
@@ -33,6 +34,10 @@ python -B -m unittest discover -s research/fidelity
 Open `target/fidelity/scorecard.html` next to `scorecard.json`. Keep the
 capture directories in place. The local report links to screenshots and
 logs that can contain personal details. Do not publish them.
+
+For a permanent comparison add `--name development-39` to the report
+command. The HTML links to the matching JSON file. A new named report
+cannot replace an existing pair. Use a fresh name on later runs.
 
 ## What the captures establish
 

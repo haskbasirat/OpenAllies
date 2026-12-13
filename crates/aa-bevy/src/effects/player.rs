@@ -83,6 +83,14 @@ fn particle_tint(mut tint: Vec4, m: &super::nif::Material, vertex_colours: bool)
     tint
 }
 
+/// Pack and smoke use vertex RGBA as both ambient and diffuse. Keep
+/// additive, self-lit and material-controller effects on their own paths.
+fn vertex_lit_system(e: &Emitter) -> bool {
+    let m = &e.material;
+    m.vc_ambient_diffuse && e.colors.as_ref().is_some_and(|k| !k.is_empty())
+        && m.blended && m.blend == 0 && m.emissive == [0.0; 3] && m.ckeys.is_none()
+}
+
 #[test]
 fn dust_material_opacity_preserves_smoke_curves_and_additive_effects() {
     let mut m: super::nif::Material = serde_json::from_str(r#"{"blended":true,"alpha":0.6}"#).unwrap();
@@ -321,7 +329,7 @@ impl Player {
         }
         let floor = e.collider.as_ref().map(|c| (self.transform.transform_point3(Vec3::new(0.0, 0.0, c.z)).y, c.bounce, c.die));
         let state = &mut self.emitters[ei];
-        state.particles.retain_mut(|p| {
+        let advance = |p: &mut Particle| {
             p.age += h;
             if p.age >= p.life {
                 return false;
@@ -346,7 +354,22 @@ impl Player {
                 p.vel.z *= 0.7;
             }
             true
-        });
+        };
+        if vertex_lit_system(e) {
+            // 0x8E73E4 -> 0x8E5EE0 / 0x8C2F10: retire a particle by
+            // copying the last live slot over it. The renderer consumes
+            // these slots in order, so stable compaction changes overlaps.
+            let mut i = 0;
+            while i < state.particles.len() {
+                if advance(&mut state.particles[i]) {
+                    i += 1;
+                } else {
+                    state.particles.swap_remove(i);
+                }
+            }
+        } else {
+            state.particles.retain_mut(advance);
+        }
     }
 
     fn emit(&mut self, ei: usize, t: f32, h: f32, budget: usize) -> usize {
@@ -479,11 +502,8 @@ impl Player {
             let tint = particle_tint(self.tint, m, colours.is_some());
             let layer = if m.tex >= 0 { m.tex as u16 } else { self.white };
             let blend = if m.blended { m.blend } else { 0 };
-            // Pack and smoke use vertex RGBA as both ambient and diffuse.
-            // Other blend modes, emissive colours and controllers stay on
-            // their existing material paths.
-            let vertex_lit = m.vc_ambient_diffuse && colours.is_some() && m.blended
-                && blend == 0 && m.emissive == [0.0; 3] && m.ckeys.is_none();
+            let vertex_lit = vertex_lit_system(e);
+            let first = out.len();
             let grow = e.grow.unwrap_or(0.0);
             let fade = e.fade.unwrap_or(0.0);
             for p in &self.emitters[ei].particles {
@@ -507,8 +527,13 @@ impl Player {
                 if color.w <= 0.002 && blend < 2 {
                     continue;
                 }
-                let mut quad = Quad::billboard(view, p.pos, p.radius * s, p.angle, color, layer, blend);
+                // 0x88EB84..0x88EEF6 reads position, colour, growth and
+                // radius. The NiPSysRotationModifier quaternion is not a
+                // screen-space rotation of the camera-facing rectangle.
+                let angle = if vertex_lit { 0.0 } else { p.angle };
+                let mut quad = Quad::billboard(view, p.pos, p.radius * s, angle, color, layer, blend);
                 quad.vertex_lit = vertex_lit;
+                quad.continues_system = vertex_lit && out.len() != first;
                 out.push(quad);
             }
         }
@@ -605,7 +630,7 @@ impl Player {
                         corners[c] = anchor + right * x + up * y + back * p.z;
                         uv[c] = [q[c * 5 + 3], q[c * 5 + 4]];
                     }
-                    out.push(Quad { corners, uv, color: color.to_array(), layer, blend, vertex_lit: false });
+                    out.push(Quad { corners, uv, color: color.to_array(), layer, blend, vertex_lit: false, continues_system: false });
                 }
             }
             None => {
@@ -624,7 +649,7 @@ impl Player {
                         corners[c] = full.transform_point3(Vec3::new(q[c * 5], q[c * 5 + 1], q[c * 5 + 2]));
                         uv[c] = [q[c * 5 + 3], q[c * 5 + 4]];
                     }
-                    out.push(Quad { corners, uv, color: color.to_array(), layer, blend, vertex_lit: false });
+                    out.push(Quad { corners, uv, color: color.to_array(), layer, blend, vertex_lit: false, continues_system: false });
                 }
             }
         }
@@ -714,11 +739,23 @@ mod tests {
         normal.render(&View::default(), &mut quads, 90);
         assert_eq!(quads.len(), particles.len());
         assert!(quads.iter().all(|q| q.vertex_lit));
+        assert!(!quads[0].continues_system);
+        assert!(quads[1..].iter().all(|q| q.continues_system));
+        assert_eq!(quads[0].corners[0].y, quads[0].corners[1].y);
+        assert_eq!(quads[0].corners[0].x, quads[0].corners[2].x);
         let expected = color_at(fx.emitters[0].colors.as_ref().unwrap(), particles[0].age / particles[0].life);
         assert_eq!(quads[0].color, expected.to_array());
         assert!(quads[0].color[3] > 0.6);
         let diameter = quads[0].corners[0].distance(quads[0].corners[1]);
         assert!((diameter - 8.0 * particles[0].age / 2.5).abs() < 1e-4);
+        let mut retiring = normal;
+        retiring.stop();
+        let slots = &mut retiring.emitters[0].particles;
+        let last_life = slots.last().unwrap().life;
+        slots[0].life = slots[0].age;
+        retiring.update(SUBSTEP, 0);
+        assert_eq!(retiring.emitters[0].particles.len(), 21);
+        assert_eq!(retiring.emitters[0].particles[0].life, last_life);
     }
 
     #[test]

@@ -8,10 +8,23 @@ from unittest.mock import patch
 
 from capture import FIRST_HQ, RECON, SECOND_HQ, VIEWS, steps
 from reference import DATA_SHA
-from report import check_camera, compare_states
+from report import check_camera, compare_states, generate
 
 
 class Pairing(unittest.TestCase):
+    def test_named_comparisons_keep_old_evidence_and_link_the_matching_results(self):
+        with tempfile.TemporaryDirectory() as folder, patch("report.OUTPUT", Path(folder)), \
+                patch("report.compare_all", return_value={"scenes": []}):
+            base = Path(folder)
+            with self.assertRaises(ValueError):
+                generate(None, None, None, name="../invalid")
+            generate(None, None, None, name="development-39")
+            self.assertEqual(json.loads((base / "development-39.json").read_text()), {"scenes": []})
+            self.assertIn('href="development-39.json"', (base / "development-39.html").read_text(encoding="utf-8"))
+            with self.assertRaises(FileExistsError):
+                generate(None, None, None, name="development-39")
+            self.assertFalse((base / "scorecard.json").exists())
+
     def test_script_round_trips_without_changing_camera_parameters(self):
         for i, views, player in [(0, VIEWS, True), (1, [], False)]:
             script = steps(i, views, player)

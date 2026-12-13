@@ -125,6 +125,13 @@ pub struct IgnoredThing {
 /// `action_go` (0x5300A0 with speed 0), `stop_action` (0x52D660) and
 /// `schedule` (owner timer (+8) virtual +4, second argument 0).
 pub trait UaiCollisionWorld: ContinuationWorld {
+    /// Both detours failed. The two branches join at 0x535192 and issue
+    /// ActionGo(0) without inserting a waypoint. Let tracing hosts distinguish
+    /// them from a successful option at 0x533699.
+    fn fallback_go(&mut self, state: &mut MoveState, ignored: bool) -> low_path::Result<()> {
+        let _ = ignored;
+        self.action_go(0, state)
+    }
     /// 0x529C30: the state's owner (UAI, state +4) word +4, the moving actor.
     fn state_actor(&mut self, state: &mut MoveState) -> low_path::Result<Object>;
     /// Actor word +8 (flags; 0x534A40 tests bit 21).
@@ -861,7 +868,7 @@ pub fn avoid_static<W: UaiCollisionWorld>(
     let doubled = st(&doubled.add(&doubled, p)?)?;
     let route = head(state, 0x535083)?;
     if world.forward_probe(state, [route.words[2], route.words[3]], doubled)?[0] == 0 {
-        world.action_go(0, state)?;
+        world.fallback_go(state, false)?;
         return Ok(StaticOutcome::Proceeded);
     }
     let mut blocked = (world.actor_flags(actor)? >> 21) & 1 != 0
@@ -893,7 +900,7 @@ pub fn avoid_static<W: UaiCollisionWorld>(
                 until_bits: st(&f(ctx.world_time_bits)?.add(&f(IGNORE_SECONDS)?, p)?)?,
             };
             world.ignore_thing(actor, entry)?;
-            world.action_go(0, state)?;
+            world.fallback_go(state, true)?;
             Ok(StaticOutcome::IgnoredThing(entry))
         }
         _ => Ok(StaticOutcome::Continued(continue_low_path(

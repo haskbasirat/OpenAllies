@@ -166,6 +166,19 @@ fn queue_wait_avoidance(chain: &[u32]) -> bool {
         | [0x5350AA | 0x535190, 0x535198, callers @ ..] => callers,
         _ => return false,
     };
+    // Full 16.1 samples also retain stale ability/queue words between
+    // placement and wait. Require the wait and both of its surrounding
+    // collision frames, and never cross a direct call from 536F40.
+    if matches!(callers.first(), Some(0x552390 | 0x55239E)) {
+        for tail in callers.windows(4).take(4) {
+            if matches!(tail[0], 0x537106 | 0x537142 | 0x53713A) {
+                break;
+            }
+            if matches!(tail, [0x536B12, 0x4D68B0, 0x4D5687 | 0x4D1EC5 | 0x6F77EF, 0x4D5687 | 0x4D56B3]) {
+                return true;
+            }
+        }
+    }
     // Two passes over the same 16.1 recording, paired by getter and RNG
     // state, differed by one stale word before the same outer frame.
     // Only accept these observed insertions on the nested avoidance path.
@@ -568,6 +581,8 @@ G 5 t1 tick 4 gw 2 state 21e5d5bb site 530384 chain 537251,53725f
         assert_eq!(group(&[0x533699, 0x46F0F5, 0x53505C, 0x55239E, 0x70FC7C, 0x536B12]), "ActionGo from queue wait 536AD0");
         assert_eq!(group(&[0x533699, 0x53505C, 0x70FC7C, 0x536B12]), "ActionGo from queue wait 536AD0");
         assert_eq!(group(&[0x533699, 0x53505C, 0x537106, 0x536B12]), "ActionGo from 533140");
+        assert_eq!(group(&[0x533699, 0x53505C, 0x552390, 0x4C84BF, 0x57EA5F, 0x536B12, 0x4D68B0, 0x4D1EC5, 0x4D5687]), "ActionGo from queue wait 536AD0");
+        assert_eq!(group(&[0x533699, 0x53505C, 0x552390, 0x537106, 0x536B12, 0x4D68B0, 0x4D5687, 0x4D56B3]), "ActionGo from 533140");
         assert_eq!(group(&[0x533699, 0x536B12]), "ActionGo from 533140");
     }
 }

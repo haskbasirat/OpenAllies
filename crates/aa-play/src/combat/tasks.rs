@@ -59,6 +59,7 @@ pub enum Task {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum PendingOrder {
     Kill { kingdom: crate::world::KingdomId, target: super::TargetRef },
+    MoveOnto { kingdom: crate::world::KingdomId, target: super::TargetRef },
     Bombard { kingdom: crate::world::KingdomId, actor: Option<super::TargetRef>, at: Vec2 },
     Guard { kingdom: crate::world::KingdomId, actor: Option<super::TargetRef>, at: Vec2, aux: Vec2 },
 }
@@ -72,7 +73,7 @@ impl PendingOrder {
     }
     pub(crate) fn hostile_target(self, world: &World, o: OrgId) -> Option<super::TargetRef> {
         let (kingdom, target) = match self {
-            Self::Kill { kingdom, target } => (kingdom, target),
+            Self::Kill { kingdom, target } | Self::MoveOnto { kingdom, target } => (kingdom, target),
             Self::Bombard { kingdom, actor, .. } | Self::Guard { kingdom, actor, .. } => (kingdom, actor?),
         };
         let member = super::representative(world, target)?;

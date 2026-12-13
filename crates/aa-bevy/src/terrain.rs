@@ -9,7 +9,9 @@ use rayon::prelude::*;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 mod atlas;
+mod surface;
 pub use atlas::batch_transitions;
+pub(crate) use surface::Surface;
 
 /// Terrain +4C starts at the biome's maximum speed (724D6C). The cloud
 /// shadow and the water use the same accumulated UV displacement (+50/+54).

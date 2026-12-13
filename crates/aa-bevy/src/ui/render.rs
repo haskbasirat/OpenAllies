@@ -57,6 +57,7 @@ pub struct UiDraw {
     /// Regiment banners for a group selection or the selected HQ's attachments.
     pub group_banners: std::collections::HashMap<u32, Handle<Image>>,
     pub banner: Option<Handle<Image>>,
+    pub banner_bounds: Option<Rect>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -301,6 +302,18 @@ impl Builder {
         b.col.extend([c; 4]);
         b.idx.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
     }
+    fn banner(&mut self, image: &Handle<Image>, widget: Rect, bounds: Option<Rect>) {
+        let (w, h) = (widget.width(), widget.height());
+        let r = if let Some(b) = bounds {
+            Rect::new(widget.l + w * b.l, widget.t + h * b.t, widget.l + w * b.r, widget.t + h * b.b)
+        } else {
+            // Converted art without the original model retains the centred square.
+            let s = w.min(h);
+            let (l, t) = (widget.l + (w - s) * 0.5, widget.t + (h - s) * 0.5);
+            Rect::new(l, t, l + s, t + s)
+        };
+        self.quad(Some(image.clone()), r, [0., 0., 1., 1.], [1.; 4], Some(widget));
+    }
     fn quad(&mut self, image: Option<Handle<Image>>, rect: Rect, uv: [f32; 4], color: [f32; 4], clip: Option<Rect>) {
         self.quad_fx(image, rect, uv, color, clip, None);
     }
@@ -472,19 +485,12 @@ pub fn paint(
             DrawKind::External { rect, model: Some(model), .. }
                 if cmd.widget.ends_with("PortraitButton/ModelPortrait") || cmd.widget.ends_with("Button/ButtonModel") => {
                 if let Some(img) = model.strip_prefix("banner:").and_then(|o| o.parse::<u32>().ok()).and_then(|o| draw.group_banners.get(&o)) {
-                    let (w, h) = (rect.r - rect.l, rect.b - rect.t);
-                    let s = w.min(h);
-                    let (l, t) = (rect.l + (w - s) * 0.5, rect.t + (h - s) * 0.5);
-                    b.quad(Some(img.clone()), Rect { l, t, r: l + s, b: t + s }, [0.0, 0.0, 1.0, 1.0], [1.0; 4], None);
+                    b.banner(img, *rect, draw.banner_bounds);
                 }
             }
             DrawKind::External { rect, .. } if cmd.widget.ends_with("BannerButton/Banner") => {
                 if let Some(img) = &draw.banner {
-                    // the banner's square, centred in the view
-                    let (w, h) = (rect.r - rect.l, rect.b - rect.t);
-                    let s = w.min(h);
-                    let (l, t) = (rect.l + (w - s) * 0.5, rect.t + (h - s) * 0.5);
-                    b.quad(Some(img.clone()), Rect { l, t, r: l + s, b: t + s }, [0.0, 0.0, 1.0, 1.0], [1.0; 4], None);
+                    b.banner(img, *rect, draw.banner_bounds);
                 }
             }
             DrawKind::External { .. } => {}

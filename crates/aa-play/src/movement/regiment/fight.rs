@@ -204,7 +204,10 @@ impl Regiment<'_> {
     /// The embedded Move at a thing (`0x520320(mode, thing, 0, null)`): the path's target
     /// is the live member that stands for it, renewed before each Think.
     fn walk_to(&mut self, t: TargetRef, a: &mut Arena) -> aa_mind::Result<()> {
-        let Some(rep) = combat::representative(self.world, t) else { return Ok(()) };
+        self.walk_to_mode(t, 0, a).map(|_| ())
+    }
+    fn walk_to_mode(&mut self, t: TargetRef, mode: u32, a: &mut Arena) -> aa_mind::Result<bool> {
+        let Some(rep) = combat::representative(self.world, t) else { return Ok(false) };
         let to = self.walk_position(t);
         let unit = Unit::Org(self.o);
         let offset = crate::orders::group::member_offset(self.world, unit, to);
@@ -216,8 +219,7 @@ impl Regiment<'_> {
         fields.target_id = rep + 1;
         cm::set_destination(&mut fields, bits(to), extents, PC, self).map_err(err)?;
         store(self.order(), &fields);
-        aa_mind::activate(mv, 0, a, self)?;
-        Ok(())
+        aa_mind::activate(mv, mode, a, self)
     }
     fn walk_target_refresh(&mut self, t: TargetRef) {
         if let Some(rep) = combat::representative(self.world, t) {
@@ -482,10 +484,26 @@ pub(super) fn think(host: &mut Regiment<'_>, offset: u32, a: &mut Arena) -> Opti
 /// invalidated target falls through to the default state.
 pub(super) fn resume_order(host: &mut Regiment<'_>, a: &mut Arena) -> aa_mind::Result<bool> {
     let Some(order) = host.combat_org().and_then(|s| s.pending_order.take()) else { return Ok(false) };
-    if let combat::tasks::PendingOrder::Kill { .. } = order {
-        let Some(t) = order.hostile_target(host.world, host.o) else { return Ok(false) };
-        if !combat::kill_accepts_thing(host.world, host.o, t) {
+    if let combat::tasks::PendingOrder::Kill { kingdom, target: t }
+        | combat::tasks::PendingOrder::MoveOnto { kingdom, target: t } = order
+    {
+        let org = &host.world.orgs[host.o as usize];
+        if !org.alive || org.kingdom != kingdom || !combat::target_alive(host.world, t) {
             return Ok(false);
+        }
+        let moved = matches!(order, combat::tasks::PendingOrder::MoveOnto { .. });
+        if order.hostile_target(host.world, host.o).is_none() || !combat::kill_accepts_thing(host.world, host.o, t) {
+            // 0x527E30 resolves the objective again when the pending
+            // command resumes. A friendly or neutral objective is followed.
+            if !moved || !host.walk_to_mode(t, 2, a)? {
+                return Ok(false);
+            }
+            let to = host.order().path_dest;
+            set_order(host.world, host.ms, Owner::Org(host.o), Order::Move { to, attack_move: false });
+            return Ok(true);
+        }
+        if let Some(s) = host.combat_org() {
+            s.kill_is_move = moved;
         }
         host.set_word(KILL_TARGET, gtid(t));
         let kill = host.state(KILL)?;

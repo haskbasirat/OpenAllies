@@ -360,7 +360,7 @@ pub fn update(
     (mut images, mut materials, mut meshes): (ResMut<Assets<Image>>, ResMut<Assets<StandardMaterial>>, ResMut<Assets<Mesh>>),
     mut indicators: Query<(&mut Transform, &mut Sprite, &mut Visibility), (With<Indicator>, Without<FocusDecal>)>,
     mut focus_q: Query<(&mut MeshMaterial3d<StandardMaterial>, &mut Visibility), (With<FocusDecal>, Without<Indicator>)>,
-    drawn_ground: Option<Res<crate::camera::Ground>>,
+    (drawn_ground, terrain): (Option<Res<crate::camera::Ground>>, Option<Res<crate::scene::TerrainQuality>>),
 ) {
     let Some(b) = battle else { return };
     if b.is_added() {
@@ -546,11 +546,14 @@ pub fn update(
             match focus.get(i) {
                 Some((m, t)) => {
                     if last_tf.as_ref() != Some(t) {
-                        let height = |x: f32, z: f32| match &drawn_ground {
-                            Some(g) => (g.0)(x, z),
-                            None => w.map.height_at(Vec2::new(x, -z)),
+                        let surface = terrain.as_ref().and_then(|quality| quality.surface.as_ref());
+                        let height = |x: f32, z: f32| match (surface, &drawn_ground) {
+                            (Some(s), _) => s.corner(x, z),
+                            (_, Some(g)) => (g.0)(x, z),
+                            _ => w.map.height_at(Vec2::new(x, -z)),
                         };
-                        let _ = meshes.insert(mesh.id(), ground_decal(&height, t, w.map.cell_size));
+                        let step = surface.map_or(w.map.cell_size, |s| s.step);
+                        let _ = meshes.insert(mesh.id(), ground_decal(&height, t, step));
                         *last_tf = Some(*t);
                     }
                     if mat.0 != *m {

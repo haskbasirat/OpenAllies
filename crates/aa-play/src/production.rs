@@ -404,13 +404,19 @@ pub fn quote_elements(world: &World, def: DefId, elements: Option<&[DefId]>, kin
 /// as the kingdom property records apply them to every kingdom actor
 /// (0x4E3AD0 -> 0x4CEF10).
 pub fn technology_modifiers<'a>(world: &'a World, kingdom: KingdomId, properties: &'a [String]) -> impl Iterator<Item = &'a crate::data::Modifier> + 'a {
+    matching_technologies(world, kingdom, properties, &[])
+}
+
+fn matching_technologies<'a>(
+    world: &'a World, kingdom: KingdomId, properties: &'a [String], inherited: &'a [String],
+) -> impl Iterator<Item = &'a crate::data::Modifier> + 'a {
     let books = world.books.kingdom(kingdom);
     let techs: &'a [String] = books.map_or(&[], |k| k.technologies.as_slice());
     techs
         .iter()
         .chain(books.and_then(|k| k.handicap.as_ref()))
         .filter_map(move |t| world.data.property(t))
-        .filter(move |p| p.required_properties.iter().all(|r| properties.iter().any(|q| q.eq_ignore_ascii_case(r))))
+        .filter(move |p| p.required_properties.iter().all(|r| properties.iter().chain(inherited).any(|q| q.eq_ignore_ascii_case(r))))
         .flat_map(|p| p.modifiers.iter())
 }
 
@@ -418,8 +424,16 @@ pub fn technology_modifiers<'a>(world: &'a World, kingdom: KingdomId, properties
 /// STRUCTURE_COST/RECRUIT_COST negate the amounts, 4FED70), floored at
 /// ModifierAttributeClampMultiply.
 pub fn multiply_factor(world: &World, kingdom: KingdomId, properties: &[String], attribute: &str) -> f32 {
+    multiply_factor_with_inherited(world, kingdom, properties, &[], attribute)
+}
+
+/// A member can inherit a technology through its regiment. Visit each
+/// technology once, including those that match both definitions.
+pub(crate) fn multiply_factor_with_inherited(
+    world: &World, kingdom: KingdomId, properties: &[String], inherited: &[String], attribute: &str,
+) -> f32 {
     let negate = attribute.eq_ignore_ascii_case("RECRUIT_COST") || attribute.eq_ignore_ascii_case("STRUCTURE_COST");
-    let sum: f32 = technology_modifiers(world, kingdom, properties)
+    let sum: f32 = matching_technologies(world, kingdom, properties, inherited)
         .filter(|m| m.kind == "MULTIPLY" && m.attribute.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(attribute)))
         .map(|m| if negate { -m.amount } else { m.amount })
         .sum();
@@ -544,7 +558,7 @@ pub fn command(world: &mut World, command: &Command) -> Result<(), String> {
         Command::RecruitWith { kingdom, building, def, ref parameters } => recruit(world, kingdom, building, def, Some(parameters), None),
         Command::CancelRecruit { kingdom, building, index } => {
             let a = world.actor(building).ok_or("no such building")?;
-            if a.kingdom != Some(kingdom) {
+            if !a.alive || a.kingdom != Some(kingdom) {
                 return Err("not your building".into());
             }
             cancel(world, building, index).ok_or_else(|| "no such queue entry".to_string())
@@ -942,8 +956,17 @@ fn mirror(world: &mut World, building: ActorId) {
     }
 }
 
-/// Queues of destroyed or ownerless structures are cancelled (refunded),
-/// before the update's queue-0 deliveries.
+/// BeginDeath stops Structure updates. The outstanding orders and their
+/// reservations remain on the wreck until removal (combat::corpses).
+pub(crate) fn stop_on_death(world: &mut World, building: ActorId) {
+    if world.books.actor(building).is_some_and(|b| !b.queue.items.is_empty()) {
+        world.unschedule(crate::scheduler::Owner::Structure(building));
+        world.books.actor_mut(building).queue.scheduled = false;
+    }
+}
+
+/// Non-combat removals and owner changes can bypass corpse decay. Clean
+/// their queues before the update's queue-0 deliveries.
 pub fn sweep(world: &mut World) {
     let n = world.books.actors.len().min(world.actors.len());
     for id in 0..n as ActorId {
@@ -951,7 +974,7 @@ pub fn sweep(world: &mut World) {
             continue;
         }
         let a = &world.actors[id as usize];
-        if a.removed || !a.alive || a.kingdom.is_none() {
+        if a.removed || a.kingdom.is_none() || (!a.alive && world.combat.actor(id).is_none_or(|s| s.died_at.is_none())) {
             cancel_all(world, id);
         }
     }
@@ -963,6 +986,10 @@ pub fn sweep(world: &mut World) {
 /// (`crate::scheduler`; the Berlin film's ger recruit completes one update
 /// after the two rus ones for this).
 pub fn process(world: &mut World, building: ActorId) {
+    if world.actor(building).is_some_and(|a| !a.alive) {
+        stop_on_death(world, building);
+        return;
+    }
     let items = world.books.actor(building).map_or(0, |x| x.queue.items.len());
     if items == 0 {
         world.unschedule(crate::scheduler::Owner::Structure(building));
@@ -983,6 +1010,65 @@ pub fn process(world: &mut World, building: ActorId) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn death_stops_research_but_refunds_only_on_wreck_removal() {
+        use crate::data::{Def, GameData, ResearchItem, ResourceDef};
+        use crate::scheduler::Owner;
+        use crate::world::{Controller, Kingdom};
+
+        // Berlin 346c retained its research from death until removal,
+        // when a separate 100 was returned. Air4 1e87 stops receiving
+        // queue deliveries at 83978 and refunds its orders at 84218.
+        for (rot_time, sink_time) in [(10., 5.), (0., 0.)] {
+            let mut data = GameData::default();
+            data.resources.push(ResourceDef {
+                id: "money".into(), kind: ResourceKind::Stockpiled, purchase_cost: vec![0.], limited_by: None, limited_provider: false,
+            });
+            data.properties.insert("technology".into(), Default::default());
+            data.defs.push(Def {
+                health: 750., destructible: true, components: 1, // BodyComponent
+                rot_time, sink_time, structure: true, class: Some(DefClass::Building),
+                research: vec![ResearchItem {
+                    property: "technology".into(), kind: "GLOBAL".into(), cost: vec![100.], research_time: 5., ..Default::default()
+                }],
+                ..Default::default()
+            });
+            let mut world = World::empty(data.into(), Default::default(), 1);
+            world.kingdoms.push(Kingdom {
+                id: 0, name: String::new(), nation: String::new(), team: 0, color: [0; 3], controller: Controller::Human,
+                stockpile: [0.; 3], income: [0.; 3], unit_limit: 0., units_used: 0., defeated: false, independent: false,
+            });
+            world.books.kingdom_mut(0, 1).stockpiled[0] = 150.;
+            let building = world.spawn_actor_no_overlaps(0, Some(0), glam::Vec3::ZERO, 0.);
+            research(&mut world, 0, building, "technology").unwrap();
+            assert!(world.is_scheduled(Owner::Structure(building)));
+            assert_eq!(world.kingdoms[0].stockpile[0], 50.);
+            crate::combat::script_kill(&mut world, building);
+            crate::combat::tick(&mut world);
+            assert!(!world.is_scheduled(Owner::Structure(building)));
+            let decay = rot_time + sink_time;
+            if decay > 0. {
+                assert!(command(&mut world, &Command::CancelRecruit { kingdom: 0, building, index: 0 }).is_err());
+                world.time = decay - crate::DT;
+                sweep(&mut world);
+                crate::combat::tick(&mut world);
+                let queue = &world.books.actor(building).unwrap().queue;
+                assert!(!queue.scheduled);
+                assert_eq!(queue.items.len(), 1);
+                assert_eq!(world.books.kingdom(0).unwrap().research.in_progress.len(), 1);
+                assert_eq!(world.kingdoms[0].stockpile[0], 50.);
+                world.time = decay;
+                crate::combat::tick(&mut world);
+            }
+            assert!(world.actors[building as usize].removed);
+            assert!(world.books.actor(building).unwrap().queue.items.is_empty());
+            assert!(world.books.kingdom(0).unwrap().research.in_progress.is_empty());
+            assert_eq!(world.kingdoms[0].stockpile[0], 150.);
+            sweep(&mut world);
+            assert_eq!(world.kingdoms[0].stockpile[0], 150.);
+        }
+    }
 
     #[test]
     fn locked_structure_recruits_use_exact_map_axes() {

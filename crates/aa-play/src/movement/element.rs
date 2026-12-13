@@ -314,6 +314,16 @@ struct Stack<'h, 'w> {
     host: &'h mut Host<'w>,
     p: &'h mut Payload,
 }
+impl Stack<'_, '_> {
+    /// While a Mind runs, its live Move payload is out of ActorMove.
+    /// Publish the request for +0x118 (0x52D620), then keep its adjusted
+    /// value before mirror() copies the payload back over the actor.
+    fn with_move_speed(&mut self, notify: impl FnOnce(&mut Host<'_>)) {
+        self.host.am().requested = f32::from_bits(self.p.plan.movement.requested_speed_bits);
+        notify(self.host);
+        self.p.plan.movement.requested_speed_bits = self.host.am().requested.to_bits();
+    }
+}
 impl aa_mind::World for Stack<'_, '_> {
     /// State virtual +4 (see [`priority`]).
     fn can_activate(&mut self, state: StateId, a: &mut Arena) -> aa_mind::Result<bool> {
@@ -442,12 +452,7 @@ impl aa_mind::World for Stack<'_, '_> {
             .is_some_and(|top| matches!(self.host.offset_of(top), offsets::KILL | offsets::ENGAGE));
         let id = self.host.id;
         if self.host.world.books.actor(id).and_then(|b| b.element_engaged) != Some(engaged) {
-            // The live Move payload is borrowed from the movement store.
-            // Publish its request before +0x118 and keep the resulting value.
-            let am = &mut self.host.ms.actors[id as usize];
-            am.requested = f32::from_bits(self.p.plan.movement.requested_speed_bits);
-            update_element_engagement(self.host.ms, self.host.world, id, engaged);
-            self.p.plan.movement.requested_speed_bits = self.host.ms.actors[id as usize].requested.to_bits();
+            self.with_move_speed(|h| update_element_engagement(h.ms, h.world, id, engaged));
         }
         Ok(())
     }
@@ -563,6 +568,13 @@ impl Host<'_> {
     }
     pub(super) fn set_go_site_low(&mut self) {
         self.go_site = GO_SITE_LOW;
+    }
+    pub(super) fn set_go_site_fallback(&mut self, ignored: bool) {
+        // A nested queue wait keeps its outer group. On direct avoidance
+        // the last probe or ignore call precedes the shared 535198 return.
+        if self.go_site == GO_SITE_AVOID {
+            self.go_site = if ignored { "ActionGo from 535190" } else { "ActionGo from 5350aa" };
+        }
     }
     pub(super) fn stop_move(&mut self) {
         self.stop();
@@ -1229,7 +1241,11 @@ impl Host<'_> {
     /// `0x5709D0`; a member that joined (`0x578ED0` -> `0x522840`) is listed.
     fn refresh_membership(&mut self) {
         let id = self.id;
-        if let Some((before, after)) = crate::fog::element_refresh(self.world, id)
+        // 5709E4 reads the live +40 leader even inside a Mind callback.
+        std::mem::swap(self.ms, &mut self.world.movement);
+        let change = crate::fog::element_refresh(self.world, id);
+        std::mem::swap(self.ms, &mut self.world.movement);
+        if let Some((before, after)) = change
             && after
             && !before
             && let Some(o) = self.org()
@@ -1264,10 +1280,19 @@ impl Host<'_> {
         let mv = self.state(offsets::MOVE)?;
         if a.state(mv)?.status == 2
             && let Some(t) = p.plan.movement.target_id.checked_sub(1).filter(|t| t & ORG == 0 && alive(self.world, *t))
-            && !self.am().bad_targets.iter().any(|b| b.0 == t)
         {
             let now = self.world.time;
-            self.am().bad_targets.push((t, now));
+            let blocker = self.ms.space.as_ref().and_then(|s| {
+                if p.collision[0] != 2 {
+                    return None;
+                }
+                let key = s.index.resolve_reference(p.collision[1])?;
+                let m = s.index.member(key).ok()?;
+                Some((m.reference, m.actor.position))
+            });
+            aa_mind::unreachable_memory::remember(
+                &mut self.am().bad_targets, space::actor_key(t), now.to_bits(), blocker, [0; 2],
+            );
         }
         // 0x537839: a truck with no organization cannot reach its Unpack's point:
         // tai_error_unpack, the order ends. A member's goes through its regiment.
@@ -1763,6 +1788,14 @@ fn movement_tracks_the_regiment_target_with_one_turret_registration() {
         assert_eq!(host.world.native_rng.state, after_first);
         host.clear_component74(performer, p, a).unwrap();
         assert_eq!(host.world.combat.actors[id as usize].turrets[0].aim, None);
+        // A finished ability remains in +34. Its own turret can reset
+        // while it recharges, but the other abilities may still pre-aim.
+        host.world.combat.actors[id as usize].performer.last_ability = Some(0);
+        host.component74_target(performer, 1, Some(aim), point, p, a).unwrap();
+        assert_eq!(host.world.combat.actors[id as usize].turrets[0].aim, None);
+        host.world.combat.actors[id as usize].performer.last_ability = Some(1);
+        host.component74_target(performer, 1, Some(aim), point, p, a).unwrap();
+        assert_eq!(host.world.combat.actors[id as usize].turrets[0].aim, Some(Vec2::Y));
     });
 }
 
@@ -1817,7 +1850,7 @@ impl element_move::World for Host<'_> {
     }
     fn mover(&self, mover: u32) -> aa_mind::Result<element_move::Mover> {
         let m = &self.ms.actors[mover as usize].mover;
-        let mut speeds = SpeedCache::default();
+        let mut speeds = SpeedCache { joining: self.ms.speeds.joining, ..Default::default() };
         Ok(element_move::Mover {
             last_step_speed: m.last_step.to_bits(),
             speed: m.speed.to_bits(),
@@ -2880,14 +2913,18 @@ impl aa_mind::element_update::World for Update<'_, '_> {
     fn actor_state_high(&mut self, _: ActorId) -> aa_mind::Result<u32> {
         Ok(0)
     }
-    /// Step 3: `UAIBadTargetExpirationSeconds` (the original also drops an entry whose
-    /// thing moved, `0x52F370`: not kept here).
+    /// Step 3: expire failed routes before the current state chooses a target.
     fn expire_bad_targets(&mut self, _: MindId) -> aa_mind::Result<()> {
         let id = self.host.id as usize;
         if !self.host.ms.actors[id].bad_targets.is_empty() {
             let seconds = self.host.world.data.rule_ci("UAIBadTargetExpirationSeconds").unwrap_or(5.0);
             let now = self.host.world.time;
-            self.host.ms.actors[id].bad_targets.retain(|b| now - b.1 < seconds);
+            let space = self.host.ms.space.as_deref();
+            aa_mind::unreachable_memory::expire(&mut self.host.ms.actors[id].bad_targets, now, seconds, |reference| {
+                let index = &space?.index;
+                let key = index.resolve_reference(reference)?;
+                Some(index.member(key).ok()?.actor.position)
+            });
         }
         Ok(())
     }

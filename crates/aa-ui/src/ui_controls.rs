@@ -78,6 +78,61 @@ fn parent_of(path: &str) -> Option<&str> {
     path.rsplit_once('/').map(|(p, _)| p)
 }
 
+/// Walk in native pre-order. Only the ancestors of the first matching
+/// widget need path segments, even when a large roster is behind a dialog.
+fn tag_path(root: &Widget, tag: u64) -> Option<String> {
+    use std::fmt::Write as _;
+    fn find<'a>(w: &'a Widget, tag: u64, path: &mut Vec<(&'a str, usize)>) -> bool {
+        if w.tag == tag {
+            return true;
+        }
+        for (i, child) in w.children.iter().enumerate() {
+            if find(child, tag, path) {
+                let name = child.name.trim_start_matches('/');
+                let ordinal = w.children[..i].iter()
+                    .filter(|c| c.name.trim_start_matches('/').eq_ignore_ascii_case(name))
+                    .count();
+                path.push((name, ordinal));
+                return true;
+            }
+        }
+        false
+    }
+    let mut segments = Vec::new();
+    if !find(root, tag, &mut segments) {
+        return None;
+    }
+    let mut path = root.name.trim_start_matches('/').to_owned();
+    for (name, ordinal) in segments.into_iter().rev() {
+        path.push('/');
+        path.push_str(name);
+        if ordinal != 0 {
+            write!(path, "#{ordinal}").unwrap();
+        }
+    }
+    Some(path)
+}
+
+#[test]
+fn tag_paths_keep_first_match_and_hidden_duplicate_ordinals() {
+    let panel = |name: &str, tag| {
+        let mut w = Widget::new(C::Panel, name, false);
+        w.tag = tag;
+        w
+    };
+    let mut root = panel("/Root", 1);
+    let mut earlier = panel("/Player", 2);
+    earlier.set_visible(false);
+    let mut second = panel("PLAYER", 3);
+    second.children = vec![panel("Name", 4), panel("/Name", 5), panel("name", 6)];
+    root.children = vec![earlier, second, panel("Later", 6)];
+    assert_eq!(tag_path(&root, 1).as_deref(), Some("Root"));
+    assert_eq!(tag_path(&root, 2).as_deref(), Some("Root/Player"));
+    assert_eq!(tag_path(&root, 5).as_deref(), Some("Root/PLAYER#1/Name#1"));
+    assert_eq!(tag_path(&root, 6).as_deref(), Some("Root/PLAYER#1/name#2"));
+    assert_eq!(tag_path(&root, 100), None);
+}
+
 /// Classes that take pointer input.
 fn interactive(w: &Widget) -> bool {
     match w.class {
@@ -820,9 +875,9 @@ impl Ui {
         self.dropdown_update_selected(path);
     }
 
-    /// Staging fills four lists per player after laying out the whole roster.
-    /// Updating an entry leaves the selected item's bounds unchanged.
-    pub(crate) fn dropdown_select_laid_out(&mut self, path: &str, idx: usize) {
+    /// Bind a selection after laying out a batch of rows. Use when only
+    /// list contents changed and the selected item's bounds are current.
+    pub fn dropdown_select_laid_out(&mut self, path: &str, idx: usize) {
         self.listbox_select(&format!("{path}/Listbox"), idx, false);
         self.dropdown_bind_selected(path);
     }
@@ -930,10 +985,10 @@ impl Ui {
         self.viewport_update(path, false);
     }
 
-    /// Populate a cleared viewport of fixed-height staging rows. Attach all
+    /// Populate a cleared viewport of fixed-height rows. Attach all
     /// rows before activating their controls, so their label widths and the
     /// scrollbar's range require one measurement pass for the entire roster.
-    pub(crate) fn viewport_fill_rows(&mut self, path: &str, rows: Vec<Widget>) {
+    pub fn viewport_fill_rows(&mut self, path: &str, rows: Vec<Widget>) {
         let panel_path = format!("{path}/ItemPanel");
         let Some(panel) = self.widget_mut(&panel_path) else { return };
         let active = panel.flags & wf::ACTIVE != 0;
@@ -1946,19 +2001,7 @@ impl Ui {
 
     /// Path of the widget carrying `tag` (`Root/...` with `#k` segments).
     pub fn find_tag(&self, tag: u64) -> Option<String> {
-        fn rec(w: &Widget, p: String, tag: u64) -> Option<String> {
-            if w.tag == tag {
-                return Some(p);
-            }
-            for (c, s) in w.children.iter().zip(child_segments(w)) {
-                if let Some(hit) = rec(c, format!("{p}/{s}"), tag) {
-                    return Some(hit);
-                }
-            }
-            None
-        }
-        let root = self.root.name.trim_start_matches('/').to_string();
-        rec(&self.root, root, tag)
+        tag_path(&self.root, tag)
     }
 
     /// Viewport Clear (vtable+0xCC `0x5ED880`): the items leave the item

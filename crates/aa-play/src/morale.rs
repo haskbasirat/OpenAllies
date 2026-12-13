@@ -234,6 +234,43 @@ pub(crate) fn level<'a>(world: &World, st: &'a CombatState, id: OrgId) -> Option
     st.extras().def(world.orgs[id as usize].def).levels.get(s.level)
 }
 
+fn morale_add(p: &crate::data::PropertyDef) -> f32 {
+    p.modifiers.iter()
+        .filter(|m| m.kind.eq_ignore_ascii_case("ADD") && m.attribute.as_deref().is_some_and(|a| a.eq_ignore_ascii_case("MORALE")))
+        .map(|m| m.amount)
+        .sum()
+}
+
+/// 0x5035E0 checks the members first. A vacant slot can qualify the
+/// organization through its layout definition (0x503390), but has no
+/// Properties component of its own to receive the bonus.
+fn training_recipients(world: &World, id: OrgId, p: &crate::data::PropertyDef) -> (bool, usize) {
+    let org = &world.orgs[id as usize];
+    let def = world.data.def(org.def);
+    let qualifies = |d: &crate::Def, extra: &[String]| {
+        (d.components == 0 || d.components & (1 << crate::map::PROPERTIES_SLOT) != 0)
+            && p.required_properties.iter().all(|r| d.properties.iter().chain(extra).any(|q| q.eq_ignore_ascii_case(r)))
+    };
+    let direct = qualifies(def, &[]);
+    let member = |slot: usize| org.members.iter().filter_map(|&a| world.actor(a))
+        .find(|a| a.alive && !a.removed && a.slot == Some(slot as u16));
+    let mut inherited = false;
+    let mut count = 0;
+    for slot in 0..def.slots.len() {
+        if let Some(a) = member(slot) {
+            let extra = world.books.actor(a.id).map_or(&[][..], |b| b.properties.as_slice());
+            if qualifies(world.data.def(a.def), extra) {
+                inherited = true;
+                count += 1;
+            }
+        } else if let Some(d) = crate::production::slot_element(world, id, slot).filter(|&d| d != crate::data::NO_DEF) {
+            inherited |= qualifies(world.data.def(d), &[]);
+        }
+    }
+    // Direct matches are already included by zones::modifier_add.
+    (!direct && inherited, count + usize::from(direct || inherited))
+}
+
 /// `578300` +60: over the layout's slots with a definition, `45D580` of the
 /// slot's definition (+2C0), through the member's modifiers (`501C90`) when the slot
 /// holds one; then the sum through the organization's own (the level's MORALE add
@@ -249,9 +286,7 @@ pub(crate) fn morale_maximum(world: &World, st: &CombatState, id: OrgId) -> f32 
         .properties
         .iter()
         .filter_map(|p| world.data.property(p))
-        .flat_map(|p| p.modifiers.iter())
-        .filter(|m| m.kind.eq_ignore_ascii_case("ADD") && m.attribute.as_deref().is_some_and(|a| a.eq_ignore_ascii_case("MORALE")))
-        .map(|m| m.amount)
+        .map(morale_add)
         .sum();
     let mut max = 0.0f32;
     if def.slots.is_empty() {
@@ -259,7 +294,8 @@ pub(crate) fn morale_maximum(world: &World, st: &CombatState, id: OrgId) -> f32 
             max = fstp(x87::add(ld(through(world.data.def(world.actors[m as usize].def).morale_value, 0.0)), ld(max)));
         }
     } else {
-        for (slot, &(d, _)) in def.slots.iter().enumerate().filter(|(_, (d, _))| *d != u32::MAX) {
+        for slot in 0..def.slots.len() {
+            let Some(d) = crate::production::slot_element(world, id, slot).filter(|&d| d != crate::data::NO_DEF) else { continue };
             let member = world.orgs[i].members.iter().copied().find(|&m| world.actors.get(m as usize).is_some_and(|a| a.alive && !a.removed && a.slot == Some(slot as u16)));
             let value = world.data.def(d).morale_value;
             // The regiment's own properties are in its members' modifier state too:
@@ -271,14 +307,21 @@ pub(crate) fn morale_maximum(world: &World, st: &CombatState, id: OrgId) -> f32 
             max = fstp(x87::add(ld(v), ld(max)));
         }
     }
-    through(max, crate::zones::modifier_add(world, crate::zones::Key::Org(id), "MORALE").unwrap_or(0.0))
+    let mut org_add = crate::zones::modifier_add(world, crate::zones::Key::Org(id), "MORALE").unwrap_or(0.0);
+    if let Some(k) = world.books.kingdom(world.orgs[i].kingdom) {
+        for p in k.technologies.iter().filter_map(|t| world.data.property(t)) {
+            let amount = morale_add(p);
+            if amount != 0.0 && training_recipients(world, id, p).0 {
+                org_add += amount;
+            }
+        }
+    }
+    through(max, org_add)
 }
 
-/// [`morale_maximum`] applied: `578300`'s ratio. It runs where the modifiers change
-/// (`4D1350`: a member added or removed, a level).
-fn refresh_morale_maximum(world: &mut World, st: &mut CombatState, id: OrgId) {
+/// 0x578300 stores the morale fraction before multiplying by the new maximum.
+fn rescale_morale(world: &mut World, st: &mut CombatState, id: OrgId, new: f32) {
     let i = id as usize;
-    let new = morale_maximum(world, st, id);
     let old = st.orgs[i].morale_max;
     if new.to_bits() == old.to_bits() {
         return;
@@ -286,6 +329,33 @@ fn refresh_morale_maximum(world: &mut World, st: &mut CombatState, id: OrgId) {
     let ratio = if old <= 0.0 { 0.0 } else { fstp(x87::div(ld(world.orgs[i].morale), ld(old))) };
     st.orgs[i].morale_max = new;
     world.orgs[i].morale = fstp(x87::mul(ld(ratio), ld(new)));
+}
+
+/// 0x4E3AD0 visits every property recipient. Each changed MORALE modifier
+/// runs 0x578300 separately, including its binary32 ratio store. The
+/// kingdom already holds the final property set when this callback runs.
+pub(crate) fn kingdom_property_changed(world: &mut World, st: &mut CombatState, kingdom: crate::KingdomId, property: &str, added: bool) {
+    let data = world.data.clone();
+    let Some(p) = data.property(property) else { return };
+    let delta = if added { morale_add(p) } else { -morale_add(p) };
+    if delta == 0.0 {
+        return;
+    }
+    for id in 0..world.orgs.len() as OrgId {
+        let org = &world.orgs[id as usize];
+        if org.kingdom != kingdom || !org.alive || !st.org(id).is_some_and(|s| s.initialized && !s.destroyed) {
+            continue;
+        }
+        let (_, count) = training_recipients(world, id, p);
+        if count == 0 {
+            continue;
+        }
+        let maximum = morale_maximum(world, st, id);
+        st.orgs[id as usize].saved_morale_living = None;
+        for remaining in (0..count).rev() {
+            rescale_morale(world, st, id, maximum - delta * remaining as f32);
+        }
+    }
 }
 
 /// `578000` +88: `501530` of the organization's modifiers: a positive
@@ -932,9 +1002,13 @@ fn maintenance(world: &mut World, st: &mut CombatState, id: OrgId, dt: f32) {
     // 578000 desired (the organization's 501530) and 5785D0 approach:
     // fstp(actual - dt * falling) not below the desired value, or
     // fstp(dt * climbing + actual) not above it.
-    if st.orgs[i].saved_morale_living != Some(st.orgs[i].living) {
+    // 0x57C8E0 updates +64 as members leave and rejoin, but it does not
+    // reapply training to the new roster. A saved layout retains the
+    // loader's maximum until its first change in living count.
+    if st.orgs[i].saved_morale_living.is_some_and(|n| n != st.orgs[i].living) {
         st.orgs[i].saved_morale_living = None;
-        refresh_morale_maximum(world, st, id);
+        let maximum = morale_maximum(world, st, id);
+        rescale_morale(world, st, id, maximum);
     }
     let desired = desired_efficiency(world, st, id);
     let o = &mut st.orgs[i];
@@ -1047,6 +1121,67 @@ mod tests {
         let built = aa_mind::construct::construct(aa_mind::construct::Kind::Regiment, key, &mut NoDraws, PRECISION).expect("regiment Mind");
         w.books.minds.install(key, HostedKind::Regiment, built).expect("installed");
         w.books.minds.state(key, MIND_EXHAUSTED).expect("the Exhausted state at +270")
+    }
+
+    fn training_scene(slots: usize, living: usize) -> (World, CombatState) {
+        use crate::data::{Modifier, PropertyDef};
+        let (mut w, mut st) = scene();
+        let data = Arc::make_mut(&mut w.data);
+        data.defs[0].morale_value = 5.0;
+        data.defs[0].properties.push("infantry".into());
+        data.defs[1].slots = vec![(0, [0.0; 2]); slots];
+        data.properties.insert("training".into(), PropertyDef {
+            id: "training".into(),
+            required_properties: vec!["infantry".into()],
+            modifiers: vec![Modifier { kind: "ADD".into(), attribute: Some("MORALE".into()), amount: 1.0, ..Default::default() }],
+            ..Default::default()
+        });
+        for slot in 1..living {
+            let m = w.spawn_actor_no_overlaps(0, Some(0), Vec3::ZERO, 0.0);
+            w.actors[m as usize].org = Some(0);
+            w.actors[m as usize].slot = Some(slot as u16);
+            w.orgs[0].members.push(m);
+        }
+        st.prepare(&mut w);
+        st.orgs[0].morale_max = slots as f32 * 5.0;
+        (w, st)
+    }
+
+    #[test]
+    fn training_refreshes_morale_immediately_per_recipient() {
+        // Expanded 16.1, two regiments on the same research completion.
+        // A single rescale of the first regiment loses one ULP.
+        for (slots, living, before, maximum, after) in [
+            (7, 7, 0x4209_1c72, 43.0, 0x4228_7369),
+            (9, 5, 0x4130_0164, 51.0, 0x4147_790b),
+        ] {
+            let (mut w, mut st) = training_scene(slots, living);
+            w.orgs[0].morale = f32::from_bits(before);
+            combat::add_kingdom_technology_in(&mut w, &mut st, 0, "training".into(), None);
+            assert_eq!(st.orgs[0].morale_max, maximum);
+            assert_eq!(w.orgs[0].morale.to_bits(), after);
+            // Ordinary losses and replacements do not reissue the technology.
+            w.orgs[0].members.pop();
+            st.prepare(&mut w);
+            maintenance(&mut w, &mut st, 0, 0.0);
+            assert_eq!(st.orgs[0].morale_max, maximum);
+            combat::remove_kingdom_technology_in(&mut w, &mut st, 0, "training", None);
+            assert_eq!(st.orgs[0].morale_max, slots as f32 * 5.0);
+        }
+    }
+
+    #[test]
+    fn vacant_slot_qualifies_regiment_only_and_direct_match_does_not_stack() {
+        let (mut w, mut st) = training_scene(2, 1);
+        let data = Arc::make_mut(&mut w.data);
+        let infantry = data.defs[0].clone();
+        data.defs.push(infantry);
+        data.defs[0].properties.clear();
+        w.books.org_mut(0).elements = Some(vec![0, 2]);
+        combat::add_kingdom_technology_in(&mut w, &mut st, 0, "training".into(), None);
+        assert_eq!(st.orgs[0].morale_max, 11.0);
+        Arc::make_mut(&mut w.data).defs[1].properties.push("infantry".into());
+        assert_eq!(morale_maximum(&w, &st, 0), 11.0);
     }
 
     #[test]

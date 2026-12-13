@@ -61,10 +61,10 @@ fn slider(name: &str) -> Widget {
 /// as the native item pools do (staging `0x6919D0`).
 pub(crate) fn load_item(ui: &mut Ui, item: &mut Widget, parent_node: &str) {
     if let Ok(n) = ui.store.node(parent_node) {
-        let strings = ui.strings.clone();
+        let strings = &ui.strings;
         let resolve = |v: &str| strings.resolve(v);
-        let root = std::sync::Arc::new(n.clone());
-        item.load(&mut ui.store, Some((&n, &root)), Some(10), &resolve);
+        let root = std::sync::Arc::new(n);
+        item.load(&mut ui.store, Some((&root, &root)), Some(10), &resolve);
     }
 }
 
@@ -174,6 +174,16 @@ impl RulesPanel {
         let vp = format!("{}/WorldRulesViewport", self.path);
         let _ = ui.viewport_clear(&vp);
         self.shown.clear();
+        // All controls and both halves of each slot share the same parent
+        // data. Fetch it once and assemble rows off-tree before activation.
+        let parent = ui.store.node(&self.node).ok().map(std::sync::Arc::new);
+        let load = |ui: &mut Ui, item: &mut Widget| {
+            if let Some(root) = &parent {
+                let strings = &ui.strings;
+                item.load(&mut ui.store, Some((root, root)), Some(10), &|v| strings.resolve(v));
+            }
+        };
+        let mut rows = Vec::new();
         for v in values {
             let Some(rule) = data.rules.iter().find(|r| r.ids.eq_ignore_ascii_case(&v.ids)) else { continue };
             if rule.never_editable {
@@ -215,7 +225,7 @@ impl RulesPanel {
                     }
                 }
             };
-            load_item(ui, &mut item, &self.node);
+            load(ui, &mut item);
             item.tag = 7000 + self.shown.len() as u64;
             if self.columns {
                 // a new WorldRuleSlot when there is none or the last is full
@@ -224,25 +234,25 @@ impl RulesPanel {
                     let mut slot = w(C::Panel, "WorldRuleSlot");
                     slot.add_child(w(C::Panel, "Left"));
                     slot.add_child(w(C::Panel, "Right"));
-                    load_item(ui, &mut slot, &self.node);
+                    load(ui, &mut slot);
                     slot.tag = 7500 + (n / 2) as u64;
-                    ui.viewport_add(&vp, slot);
+                    rows.push(slot);
                 }
-                if let Some(slot) = ui.find_tag(7500 + (n / 2) as u64) {
-                    let half = if n % 2 == 0 { "Left" } else { "Right" };
-                    let _ = ui.attach(&format!("{slot}/{half}"), item);
+                let half = if n % 2 == 0 { "Left" } else { "Right" };
+                if let Some(panel) = rows.last_mut().and_then(|slot| slot.child_mut(half)) {
+                    panel.add_child(item);
                 }
             } else {
-                ui.viewport_add(&vp, item);
+                rows.push(item);
             }
             self.shown.push((rule.ids.clone(), class_name.to_string()));
         }
-        ui.layout();
+        ui.viewport_fill_rows(&vp, rows);
         // values and labels
-        for (i, (ids, class_name)) in self.shown.clone().into_iter().enumerate() {
-            let Some(rule) = data.rules.iter().find(|r| r.ids == ids).cloned() else { continue };
+        for (i, (ids, class_name)) in self.shown.iter().enumerate() {
+            let Some(rule) = data.rules.iter().find(|r| r.ids == *ids) else { continue };
             let Some(item) = ui.find_tag(7000 + i as u64) else { continue };
-            let value = values.iter().find(|v| v.ids.eq_ignore_ascii_case(&ids)).map(|v| v.value.clone()).unwrap_or(rule.default.clone());
+            let value = values.iter().find(|v| v.ids.eq_ignore_ascii_case(ids)).map(|v| &v.value).unwrap_or(&rule.default);
             set_text(ui, &format!("{}/Name", rel(&item)), &ui.strings.resolve(&rule.name));
             match class_name.as_str() {
                 "WorldRuleSlider" => {
@@ -289,8 +299,8 @@ impl RulesPanel {
                         let t = ui.strings.resolve(ename);
                         ui.listbox_add(&lb, &t, eid);
                     }
-                    if let Some(i) = rule.enum_values.iter().position(|(e, _)| e.eq_ignore_ascii_case(&value)) {
-                        ui.dropdown_select(&dd, i);
+                    if let Some(i) = rule.enum_values.iter().position(|(e, _)| e.eq_ignore_ascii_case(value)) {
+                        ui.dropdown_select_laid_out(&dd, i);
                     }
                 }
             }
@@ -1081,6 +1091,61 @@ mod tests {
     use super::*;
     use aa_parity::playback::FilmPreview;
     use std::path::PathBuf;
+
+    #[test]
+    fn batched_world_rules_preserve_columns_selection_and_readback() {
+        let mut ui = Ui::new(aa_ui::fs::DataRoot::workspace_default(), aa_ui::layout::Screen { width: 1600, height: 900 });
+        let mut data = GameData::load(&ui.store.root);
+        data.rules = vec![
+            WorldRule { ids: "first".into(), kind: "bool".into(), ..Default::default() },
+            WorldRule { ids: "hidden".into(), never_editable: true, ..Default::default() },
+            WorldRule {
+                ids: "choice".into(), kind: "enum".into(),
+                enum_values: vec![("a".into(), "A".into()), ("b".into(), "B".into())],
+                ..Default::default()
+            },
+            WorldRule { ids: "last".into(), kind: "bool".into(), ..Default::default() },
+        ];
+        let values = [("first", "true"), ("hidden", "false"), ("choice", "b"), ("last", "false")]
+            .map(|(id, value)| RuleValue { ids: id.into(), value: value.into() });
+        for (columns, dialog, path) in [(true, FILE_DIALOG, FD), (false, RMC_DIALOG, RD)] {
+            ui.clear();
+            let mut screen = Widget::new(C::TopLevel, dialog, true);
+            screen.add_child(RulesPanel::widget());
+            aa_ui::screens::show(&mut ui, screen);
+            let mut panel = RulesPanel {
+                path: format!("{path}/WorldRulesPanel"), node: format!("{dialog}/WorldRulesPanel"),
+                shown: Vec::new(), columns,
+            };
+            panel.configure(&mut ui, &data, &values, &[], 0);
+            let list = format!("{}/WorldRulesViewport/ItemPanel", panel.path);
+            assert_eq!(ui.widget(&list).unwrap().children.len(), if columns { 2 } else { 3 });
+            let first = ui.find_tag(7000).unwrap();
+            let choice = ui.find_tag(7001).unwrap();
+            let last = ui.find_tag(7002).unwrap();
+            if columns {
+                assert!(first.ends_with("/WorldRuleSlot/Left/WorldRuleBool"));
+                assert!(choice.ends_with("/WorldRuleSlot/Right/WorldRuleEnum"));
+                assert!(last.ends_with("/WorldRuleSlot#1/Left/WorldRuleBool"));
+            } else {
+                assert!(last.ends_with("/WorldRuleBool#1"));
+            }
+            let dd = format!("{choice}/Dropdown");
+            assert_eq!(ui.listbox_selected(&format!("{dd}/Listbox")), Some(1));
+            ui.dropdown_select(&dd, 0);
+            let mut output = values.clone();
+            output[0].value.clear();
+            output[3].value.clear();
+            panel.read(&ui, &mut output);
+            assert_eq!(output[0].value, "true");
+            assert_eq!(output[1].value, "false");
+            assert_eq!(output[2].value, "a");
+            assert_eq!(output[3].value, "false");
+            panel.configure(&mut ui, &data, &values, &["last".to_string()], 0);
+            assert!(ui.find_tag(7002).is_none());
+            assert_eq!(ui.listbox_selected(&format!("{dd}/Listbox")), Some(1));
+        }
+    }
 
     fn row(name: &str, time: u64) -> FilmRow {
         FilmRow { path: PathBuf::from(name), text: name.to_string(), preview: FilmPreview::default(), read_only: false, time }

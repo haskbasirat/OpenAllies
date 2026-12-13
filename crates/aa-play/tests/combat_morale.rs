@@ -997,7 +997,10 @@ fn entrenchment_after_rest() {
     let at = entrenched_at.expect("entrenches");
     eprintln!("entrenched after {at:.2}s of rest");
     assert!((at - 30.0).abs() <= 2.0 * DT);
-    // A tank now hits the entrenched infantry for (70 - (1 + 4)) * (0.8 - 0.4) = 26.
+    // v16.1 0x5020A0 stores the infantry and entrenchment resistances
+    // (1 + 0.2 + 0.4) as 0x3fcccccd. 0x502525 subtracts this from two,
+    // giving 0x3ecccccc. 0x4CA400 multiplies that factor by (70 - 5)
+    // and stores the hit one binary32 step below 26.
     let tank = w.spawn_actor(1, Some(1), spot(15.0, 0.0), 0.0);
     let mut hit = None;
     run_until(&mut w, 2.0, |_, ev| {
@@ -1008,7 +1011,7 @@ fn entrenchment_after_rest() {
         }
         hit.is_some()
     });
-    assert_eq!(hit, Some(26.0));
+    assert_eq!(hit.map(f32::to_bits), Some(0x41cf_ffff));
     // A move order leaves the trenches when the Move dispatches (0x525740 -> 0x579A90).
     // With the tank still shooting, the damage (0x579490) would put the Engage state back
     // over the Move first, and the trench stays: the tank goes.

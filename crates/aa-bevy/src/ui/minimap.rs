@@ -188,6 +188,29 @@ fn rgba(c: [f32; 3]) -> [u8; 4] {
     [byte(c[0]), byte(c[1]), byte(c[2]), 255]
 }
 
+/// 4345D0 samples one variation per target pixel. Resolve each distinct
+/// palette entry once, including the fallback for missing map art.
+fn terrain_pixels(map: &aa_play::map::GameMap, colors: &HashMap<String, [f32; 3]>, size: usize) -> Vec<u8> {
+    let fallback = rgba([0.5; 3]);
+    let palette: Vec<_> = map.variations.iter()
+        .map(|id| colors.get(&id.to_ascii_lowercase()).copied().map(rgba).unwrap_or(fallback))
+        .collect();
+    let (w, h) = (map.width as usize, map.height as usize);
+    let mut pixels = Vec::with_capacity(size * size * 4);
+    // Image row zero is the map's top. Invert after selecting each
+    // world row so non-integral scale factors use the original cells.
+    for ty in (0..size).rev() {
+        let row = (ty * h / size) * w;
+        for tx in 0..size {
+            let color = map.cell_variation.get(row + tx * w / size)
+                .and_then(|&v| palette.get(v as usize))
+                .unwrap_or(&fallback);
+            pixels.extend_from_slice(color);
+        }
+    }
+    pixels
+}
+
 /// 0x712900 uses byte multiplication followed by an eight-bit shift for
 /// both the fog multiply and each alpha pass. Even a transparent layer
 /// multiplies the destination by 255/256. The result is always opaque.
@@ -314,33 +337,13 @@ impl MinimapArt {
             info!("minimap: data loaded in {:.0} ms", t0.elapsed().as_secs_f32() * 1000.0);
         }
         let m = &b.world.map;
-        let key = (m.id.clone(), m.width, m.height, target);
         if m.width == 0 || m.height == 0 {
             return;
         }
-        let (w, h) = (m.width as usize, m.height as usize);
         let t = target.max(1) as usize;
-        // the map cell under a target pixel (row 0 = world y = 0)
-        let cell = |tx: usize, ty: usize| (ty * h / t).min(h - 1) * w + (tx * w / t).min(w - 1);
-        if self.built_for.as_ref() != Some(&key) {
-            self.built_for = Some(key);
-            let colors = self.colors.as_ref().unwrap();
-            // 0x4345D0: every target pixel in the colour of the cell under it
-            let mut px = vec![0u8; t * t * 4];
-            for ty in 0..t {
-                for tx in 0..t {
-                    let c = m
-                        .cell_variation
-                        .get(cell(tx, ty))
-                        .and_then(|&v| m.variations.get(v as usize))
-                        .and_then(|id| colors.get(&id.to_ascii_lowercase()))
-                        .copied()
-                        .unwrap_or([0.5, 0.5, 0.5]);
-                    // image row 0 = the map's top (world y = H)
-                    let i = ((t - 1 - ty) * t + tx) * 4;
-                    px[i..i + 4].copy_from_slice(&[byte(c[0]), byte(c[1]), byte(c[2]), 255]);
-                }
-            }
+        if self.built_for.as_ref().is_none_or(|(id, w, h, s)| *id != m.id || (*w, *h, *s) != (m.width, m.height, target)) {
+            self.built_for = Some((m.id.clone(), m.width, m.height, target));
+            let px = terrain_pixels(m, self.colors.as_ref().unwrap(), t);
             self.base = px.clone();
             self.fogged = px.clone();
             self.objects = vec![0u8; t * t * 4];
@@ -1106,6 +1109,30 @@ pub fn draw(ui: &aa_ui::ui::Ui, art: &mut MinimapArt, b: &Battle, rect: aa_ui::l
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minimap_palette_matches_per_pixel_lookup_for_odd_scales_and_missing_cells() {
+        let map = aa_play::map::GameMap {
+            width: 3, height: 2,
+            variations: vec!["Grass".into(), "STONE".into(), "unknown".into()],
+            cell_variation: vec![0, 1, 0, 1, 2, 99],
+            ..Default::default()
+        };
+        let colors = HashMap::from([("grass".into(), [0.25, 1.0, 0.2]), ("stone".into(), [0.9, 0.8, 0.7])]);
+        for size in [1, 2, 3, 5, 172] {
+            let mut expected = vec![0; size * size * 4];
+            for y in 0..size {
+                for x in 0..size {
+                    let cell = y * 2 / size * 3 + x * 3 / size;
+                    let color = map.variations.get(map.cell_variation[cell] as usize)
+                        .and_then(|v| colors.get(&v.to_ascii_lowercase())).copied().unwrap_or([0.5; 3]);
+                    let i = ((size - 1 - y) * size + x) * 4;
+                    expected[i..i + 4].copy_from_slice(&rgba(color));
+                }
+            }
+            assert_eq!(terrain_pixels(&map, &colors, size), expected);
+        }
+    }
 
     #[test]
     fn terrain_and_icon_channels_follow_the_byte_compositor() {

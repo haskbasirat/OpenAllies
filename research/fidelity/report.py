@@ -222,7 +222,13 @@ def paired_menus(folder, binary):
     return result
 
 
-def generate(exe, views, second, comparisons=None, menus=None):
+def generate(exe, views, second, comparisons=None, menus=None, name="scorecard"):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name):
+        raise ValueError("Use a simple name for the local comparison")
+    path = OUTPUT / (name + ".html")
+    raw = path.with_suffix(".json")
+    if name != "scorecard" and (path.exists() or raw.exists()):
+        raise FileExistsError(f"A comparison named {name} already exists")
     report = compare_all(exe, views, second)
     if menus:
         report["menus"] = paired_menus(menus, report["binary"])
@@ -231,8 +237,8 @@ def generate(exe, views, second, comparisons=None, menus=None):
                             zip(comparisons, report["films"], strict=True)]
     template = Path(__file__).with_name("review.html").read_text(encoding="utf-8")
     encoded = json.dumps(report, indent=2, allow_nan=False)
-    path = OUTPUT / "scorecard.html"
-    (OUTPUT / "scorecard.json").write_text(encoded + "\n", encoding="utf-8")
+    template = template.replace('href="scorecard.json"', f'href="{raw.name}"')
+    raw.write_text(encoded + "\n", encoding="utf-8")
     path.write_text(template.replace("/*REPORT*/", encoded.replace("<", "\\u003c")), encoding="utf-8")
     for item in report["scenes"]:
         regions = item["regions"]
@@ -246,4 +252,5 @@ if __name__ == "__main__":
         parser.add_argument(argument, type=Path)
     parser.add_argument("--comparisons", type=Path, nargs=2, help="Complete headless comparison JSON per film")
     parser.add_argument("--menus", type=Path, help="Folder with the seven verified menu pairs")
+    parser.add_argument("--name", default="scorecard", help="Preserve a named HTML and JSON comparison")
     generate(**vars(parser.parse_args()))

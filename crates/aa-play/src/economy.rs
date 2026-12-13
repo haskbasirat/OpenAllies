@@ -570,6 +570,15 @@ fn refresh_thing(world: &mut World, t: Thing) {
 /// 0x4D4A90 -> 0x570020 immediately. A kingdom that already ticked keeps
 /// that credit, but this actor stops contributing to the displayed rates.
 pub(crate) fn actor_died(world: &mut World, actor: ActorId) {
+    // BeginDeath runs once per queued death. A structure lost under siege
+    // still yields salvage. A manual sale already removed the actor, so
+    // sellable() excludes it even if its death was pending.
+    if crate::player_orders::sellable(world, actor)
+        && let Some(k) = owner(world, Thing::Actor(actor))
+    {
+        let def = world.actors[actor as usize].def;
+        crate::player_orders::credit_salvage(world, k, def);
+    }
     let Some(k) = world.books.actor(actor).and_then(|b| {
         let c = &b.economy;
         c.kingdom.filter(|_| c.provides || c.pays)
@@ -841,6 +850,60 @@ mod tests {
     use super::*;
     use crate::data::{Def, GameData, ResourceDef};
     use crate::world::{Controller, Kingdom};
+
+    fn salvage_world() -> World {
+        let mut data = GameData::default();
+        data.resources.push(ResourceDef {
+            id: "money".into(), kind: ResourceKind::Stockpiled, purchase_cost: vec![0.0], limited_by: None, limited_provider: false,
+        });
+        data.rules.insert("SellFactor".into(), 0.5);
+        let construction = 1 << 15; // ConstructionComponent
+        for (components, can_sell) in [(construction, true), (construction, false), (0, true)] {
+            data.defs.push(Def {
+                health: 750., destructible: true, components: components | (1 << ECONOMY_COMPONENT),
+                can_sell, cost: [115., 0., 0.], ..Default::default()
+            });
+        }
+        let mut world = World::empty(data.into(), Default::default(), 1);
+        world.kingdoms.push(Kingdom {
+            id: 0, name: String::new(), nation: String::new(), team: 0, color: [0; 3], controller: Controller::Human,
+            stockpile: [0.0; 3], income: [0.0; 3], unit_limit: 0.0, units_used: 0.0, defeated: false, independent: false,
+        });
+        world
+    }
+
+    #[test]
+    fn structure_death_credits_salvage_to_its_owner_once() {
+        // Expanded v16.1 LastFilm_0, kingdom 12, T6030 -> T6031. With no
+        // order or queue refund, the mortally hit motor pool (cost 115)
+        // credits 58 on top of the ordinary 85/minute income.
+        let mut world = salvage_world();
+        let building = world.spawn_actor_no_overlaps(0, Some(0), glam::Vec3::ZERO, 0.);
+        world.books.kingdom_mut(0, 1).stockpiled[0] = f32::from_bits(0x42de_d402);
+        adjust_providers(&mut world, 0, &[85.], true);
+        kingdom_tick(&mut world, 0, 0.0625_f32.to_bits());
+        crate::combat::script_kill(&mut world, building);
+        crate::combat::tick(&mut world);
+        assert_eq!(world.kingdoms[0].stockpile[0].to_bits(), 0x4329_80ac);
+        refresh(&mut world);
+        crate::combat::tick(&mut world);
+        assert_eq!(world.books.kingdom(0).unwrap().stockpiled[0].to_bits(), 0x4329_80ac);
+    }
+
+    #[test]
+    fn pending_death_does_not_refund_a_sale_twice_or_credit_unsellable_actors() {
+        let mut world = salvage_world();
+        let building = world.spawn_actor_no_overlaps(0, Some(0), glam::Vec3::ZERO, 0.);
+        let permanent = world.spawn_actor_no_overlaps(1, Some(0), glam::Vec3::X, 0.);
+        let mobile = world.spawn_actor_no_overlaps(2, Some(0), glam::Vec3::Y, 0.);
+        for actor in [building, permanent, mobile] {
+            crate::combat::script_kill(&mut world, actor);
+        }
+        crate::player_orders::command(&mut world, &crate::world::Command::Sell { kingdom: 0, building }).unwrap();
+        assert_eq!(world.kingdoms[0].stockpile[0], 58.);
+        crate::combat::tick(&mut world);
+        assert_eq!(world.books.kingdom(0).unwrap().stockpiled[0], 58.);
+    }
 
     #[test]
     fn death_after_kingdom_tick_ends_income_immediately_and_keeps_the_last_credit() {

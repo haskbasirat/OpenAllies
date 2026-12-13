@@ -24,6 +24,53 @@ pub fn remembered(list: &[UnreachableRecord], gtid: u32) -> bool {
     list.iter().any(|r| r.gtid == gtid)
 }
 
+/// 531DE0..531EAC. A target is available again after the timeout, when
+/// the specific thing in the way disappears, or when that thing has moved
+/// more than one ground unit. A tile collision has no thing to monitor.
+pub fn expire(
+    list: &mut Vec<UnreachableRecord>,
+    now: f32,
+    seconds: f32,
+    mut position: impl FnMut(u32) -> Option<[u32; 2]>,
+) {
+    list.retain(|r| {
+        // The x87 comparison uses the sum before a binary32 store. The
+        // entry survives at the exact expiry time and distance boundary.
+        if f64::from(f32::from_bits(r.time)) + f64::from(seconds) < f64::from(now) {
+            return false;
+        }
+        if r.other == 0 {
+            return true;
+        }
+        let Some(point) = position(r.other) else { return false };
+        let [x, y] = point.map(|v| f64::from(f32::from_bits(v)));
+        let [ox, oy] = r.point.map(|v| f64::from(f32::from_bits(v)));
+        (x - ox) * (x - ox) + (y - oy) * (y - oy) <= 1.0
+    });
+}
+
+#[test]
+fn blocked_routes_reopen_on_motion_removal_or_timeout() {
+    let mut list = Vec::new();
+    let start = 10.0_f32.to_bits();
+    for (target, other) in [(9, 1), (10, 2), (11, 3)] {
+        remember(&mut list, target, start, Some((other, [0; 2])), [0; 2]);
+    }
+    remember(&mut list, 12, start, None, [0; 2]);
+    expire(&mut list, 15.0, 5.0, |id| match id {
+        1 => Some([1.0_f32.to_bits(), 0]),
+        2 => Some([0.8_f32.to_bits(); 2]),
+        3 => None,
+        _ => panic!("a tile has no object"),
+    });
+    assert!(remembered(&list, 9));
+    assert!(!remembered(&list, 10));
+    assert!(!remembered(&list, 11));
+    assert!(remembered(&list, 12));
+    expire(&mut list, 15.0625, 5.0, |_| unreachable!());
+    assert!(list.is_empty());
+}
+
 /// `532840(object, other)`. `list` is head first; `other` is the other
 /// object's GTID and +20/+24 position.
 pub fn remember(

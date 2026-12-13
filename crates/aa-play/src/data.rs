@@ -374,6 +374,10 @@ pub struct Def {
     pub experience_levels: Vec<ExperienceLevel>,
     /// Character die animations of the base animation set, authored order.
     pub death_clips: Vec<DeathClip>,
+    /// Merged die animations of each aspect, including inherited base rows.
+    /// A stance can change both thresholds and lengths for the same clip ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub death_clips_by_aspect: BTreeMap<String, Vec<DeathClip>>,
     /// Length of the first die clip; None without a Character die clip.
     pub death_time: Option<f32>,
     /// ElementComponent primary_minimum_health (ratio) and
@@ -1138,7 +1142,7 @@ pub(crate) mod loader {
     };
 
     pub(crate) const PC: Precision = Precision::Double53;
-    const CACHE_VERSION: &str = "aa-play-gamedata-v52";
+    const CACHE_VERSION: &str = "aa-play-gamedata-v53";
 
     fn f(bits: u32) -> f32 {
         f32::from_bits(bits)
@@ -2040,10 +2044,14 @@ pub(crate) mod loader {
             None
         });
         if let Some(c) = &character {
-            for a in c.for_aspect(None).iter().filter(|a| a.timing.kind == 3) {
-                let g = |k: &str| a.fields.get(k).and_then(num).unwrap_or(0.0);
-                def.death_clips.push(DeathClip { id: a.id.clone(), length: f(a.timing.length.0), weight: g("weight"), damage_filter: g("damage_filter"), damage_threshold: g("damage_threshold") });
-            }
+            let deaths = |list: &[aa_animation::definitions::BoundAnimation]| -> Vec<DeathClip> {
+                list.iter().filter(|a| a.timing.kind == 3).map(|a| {
+                    let g = |k: &str| a.fields.get(k).and_then(num).unwrap_or(0.0);
+                    DeathClip { id: a.id.clone(), length: f(a.timing.length.0), weight: g("weight"), damage_filter: g("damage_filter"), damage_threshold: g("damage_threshold") }
+                }).collect()
+            };
+            def.death_clips = deaths(c.for_aspect(None));
+            def.death_clips_by_aspect = c.aspects.iter().map(|(k, rows)| (k.to_ascii_lowercase(), deaths(rows))).collect();
             def.death_time = def.death_clips.first().map(|c| c.length);
             // ActorData +1BC with the merge 464BD0 / 463F10 has made, and View.
             let set = |list: &[aa_animation::definitions::BoundAnimation]| -> AnimSet {

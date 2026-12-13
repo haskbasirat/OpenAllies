@@ -349,8 +349,6 @@ pub struct GameHud {
     pub names: super::names::Names,
     /// The owners of the capturable actors last frame (who lost a capture).
     owned_before: std::collections::HashMap<aa_play::ActorId, aa_play::KingdomId>,
-    /// Local buildings/cities currently under siege (fires `building_under_siege` on transition).
-    sieged_before: std::collections::HashSet<aa_play::ActorId>,
     /// Damaged non-constructing local buildings (fires `building_repair_complete` on reaching 100%).
     damaged_buildings: std::collections::HashSet<aa_play::ActorId>,
     /// The local general's abilities and their tooltips this frame
@@ -854,7 +852,6 @@ impl GameHud {
             starting_experience: 0.0,
             names,
             owned_before: Default::default(),
-            sieged_before: Default::default(),
             damaged_buildings: Default::default(),
             abilities: Vec::new(),
             ability_tips: Vec::new(),
@@ -1079,16 +1076,9 @@ impl GameHud {
                         events.push(("actor_destroyed", vec![kingdom_name(a.kingdom), name(ui, &def.name)], at, local));
                     }
                 }
-                // KKC_ConstructionComponent::OnConstructionFinished (0x565B00):
-                // a finished structure (an unpacked truck's building) without a
-                // wall link announces building_construction_complete to its
-                // owner, the building's name
-                aa_play::Event::Deployed { building } => {
-                    let Some(a) = w.actors.get(*building as usize).filter(|a| a.kingdom == local) else { continue };
-                    events.push(("building_construction_complete", vec![actor_name(ui, a)], Some(a.pos.truncate()), local));
-                }
-                // the same 0x565B00 announcement for a structure the
-                // builders finished (construct)
+                // OnConstructionFinished (0x565B00) announces a builder's
+                // completed structure. Mobile deployment (0x57634D) fires
+                // its own scenario trigger without this HUD announcement.
                 aa_play::Event::ConstructionFinished { actor, kingdom } if *kingdom == b.local => {
                     let Some(a) = w.actors.get(*actor as usize) else { continue };
                     events.push(("building_construction_complete", vec![actor_name(ui, a)], Some(a.pos.truncate()), local));
@@ -1225,15 +1215,10 @@ impl GameHud {
             }
         }
         self.seen_notices = notices.len();
-        // Track local buildings under siege & damaged buildings for siege/repair audio events.
-        let mut sieged_now = std::collections::HashSet::new();
+        // Track damage for repair completion. State 20 drives the minimap
+        // flash. A&A's options_dialog.tgi explicitly excludes siege events,
+        // so entering that state alone does not post a game event.
         for a in w.actors.iter().filter(|a| a.alive && !a.removed && a.kingdom == local && w.data.def(a.def).class == Some(DefClass::Building)) {
-            if aa_play::supply::under_siege(w, a.id) {
-                sieged_now.insert(a.id);
-                if !self.sieged_before.contains(&a.id) {
-                    events.push(("building_under_siege", vec![actor_name(ui, a)], Some(a.pos.truncate()), local));
-                }
-            }
             if !w.books.actor(a.id).is_some_and(|x| x.constructing) {
                 let max_hp = w.data.def(a.def).health;
                 if max_hp > 0.0 && a.health < max_hp - 0.5 {
@@ -1241,7 +1226,6 @@ impl GameHud {
                 }
             }
         }
-        self.sieged_before = sieged_now;
         self.damaged_buildings.retain(|id| w.actor(*id).is_some_and(|a| a.alive && !a.removed));
         // no view kingdom: an event goes to the local kingdom or to all
         // (AddEvent 0x42D130), so only the global one is left ([O]: nothing
@@ -3640,6 +3624,44 @@ mod hotkey_tests {
         let world = World::new_skirmish(data, map.into(), &setup).unwrap();
         let ui = Ui::new(aa_ui::fs::DataRoot::expanded(&root.join("reconstruction")), aa_ui::layout::Screen { width: 1600, height: 900 });
         (world, ui)
+    }
+
+    #[test]
+    #[ignore = "requires the supplied game events and English localization"]
+    fn only_builder_completion_announces_construction_to_the_owner() {
+        use aa_play::Event::{ConstructionFinished, Deployed};
+        let mut data = aa_play::GameData::default();
+        data.defs.push(aa_play::Def { class: Some(DefClass::Building), name: "#ger_hq_infantry_Thing_name".into(), ..Default::default() });
+        data.defs.push(aa_play::Def { name: "#ger_bunker_artillery_Thing_name".into(), ..Default::default() });
+        let mut world = World::empty(data.into(), Default::default(), 1);
+        let hq = world.spawn_actor(0, Some(0), Default::default(), 0.);
+        let bunker = world.spawn_actor(1, Some(0), [12., 16., 0.].into(), 0.);
+        let enemy = world.spawn_actor(1, Some(1), [22., 26., 0.].into(), 0.);
+        let mut b = Battle::new(world, 0);
+        let mut ui = Ui::new(aa_ui::fs::DataRoot::workspace_default(), aa_ui::layout::Screen { width: 1280, height: 720 });
+        let mut hud = GameHud::show(&mut ui, None);
+        ui.messages.clear();
+        b.frame_events = vec![Deployed { building: hq }, ConstructionFinished { actor: enemy, kingdom: 1 }];
+        hud.messages(&mut ui, &b);
+        assert!(ui.messages.messages.is_empty());
+        assert!(hud.events.sounds.is_empty());
+        assert!(hud.events.pings.is_empty());
+
+        b.frame_events.clear();
+        b.world.books.actor_mut(hq).saved_siege = true;
+        assert!(aa_play::supply::under_siege(&b.world, hq));
+        hud.messages(&mut ui, &b);
+        assert!(ui.messages.messages.is_empty());
+        assert!(hud.events.sounds.is_empty());
+        assert!(hud.events.pings.is_empty());
+
+        b.frame_events = vec![ConstructionFinished { actor: bunker, kingdom: 0 }];
+        hud.messages(&mut ui, &b);
+        let messages = &ui.messages.messages;
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].text, "Artillery Battery construction complete");
+        assert_eq!(messages[0].kind, "BUILDING_GENERIC");
+        assert_eq!(messages[0].location, Some((12., 16.)));
     }
 
     #[test]

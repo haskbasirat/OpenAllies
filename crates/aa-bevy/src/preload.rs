@@ -154,6 +154,7 @@ pub struct ShadowTypes {
     kinds: std::collections::HashMap<String, ShadowType>,
     textures: std::collections::HashMap<String, String>,
     swivels: std::collections::HashMap<String, WindSwivel>,
+    ground_radii: std::collections::HashMap<String, Vec<(String, f32)>>,
 }
 
 impl ShadowTypes {
@@ -166,6 +167,45 @@ impl ShadowTypes {
     pub(crate) fn wind(&self, ids: &str) -> Option<WindSwivel> {
         self.swivels.get(&ids.to_ascii_lowercase()).copied()
     }
+    /// Different aspects of the same thing can use different ground_size
+    /// values. Match the selected model against the View-relative path.
+    pub(crate) fn ground_radius(&self, ids: &str, model: &str) -> Option<f32> {
+        let aspects = self.ground_radii.get(&ids.to_ascii_lowercase())?;
+        let path = model.replace('\\', "/").to_ascii_lowercase();
+        aspects.iter().find_map(|(file, radius)| {
+            let dir = path.strip_suffix(file.as_str())?;
+            (dir.is_empty() || dir.ends_with('/')).then_some(*radius)
+        })
+    }
+}
+
+fn aspect_radii(doc: &aa_rules::tgi::Document, thing: &aa_rules::tgi::Node) -> Vec<(String, f32)> {
+    use aa_rules::tgi::{Item, Node};
+    let value = |node: &Node, field: &str| node.items.iter().find_map(|item| {
+        let Item::Property(p) = item else { return None };
+        if !doc.property_name(p)?.eq_ignore_ascii_case(field) { return None; }
+        Some(doc.property_value(p)?.split(';').next()?.trim().trim_matches('"'))
+    });
+    let mut radii = Vec::new();
+    for item in &thing.items {
+        let Item::Node(view) = item else { continue };
+        if !doc.header_name(&view.header).is_some_and(|n| n.eq_ignore_ascii_case("View")) { continue; }
+        let prefix = value(view, "resource_prefix").unwrap_or("");
+        for item in &view.items {
+            let Item::Node(aspect) = item else { continue };
+            let Some((x, z)) = value(aspect, "ground_size").and_then(|s| s.split_once(',')) else { continue };
+            let (Ok(x), Ok(z)) = (x.trim().parse::<f32>(), z.trim().parse::<f32>()) else { continue };
+            // 46A8A0 stores the length of the two half-extents. 469AC0
+            // falls back to the NIF ground slice for a zero radius.
+            let radius = x.hypot(z);
+            if !radius.is_finite() || radius <= 0.0 { continue; }
+            let suffix = value(aspect, "aspect_prefix").filter(|s| !s.eq_ignore_ascii_case("null")).unwrap_or("");
+            let path = value(aspect, "model").unwrap_or("%s.nif")
+                .replace("%s", &format!("{prefix}{suffix}")).replace('\\', "/");
+            radii.push((path.trim_start_matches('/').to_ascii_lowercase(), radius));
+        }
+    }
+    radii
 }
 
 /// The shadow types of every thing in Data/**/*.tgi (the v14 runtime's
@@ -206,6 +246,7 @@ impl ShadowTypes {
         type Entry = (Option<String>, Option<String>, Option<String>, Option<Option<WindSwivel>>);
         let mut templates: std::collections::HashMap<String, Entry> = std::collections::HashMap::new();
         let mut things: Vec<(String, Entry)> = Vec::new();
+        let mut ground_radii = std::collections::HashMap::new();
         for bytes in sources {
             let Ok(doc) = Document::parse_native(bytes, Limits::default()) else { continue };
             for item in &doc.items {
@@ -252,6 +293,14 @@ impl ShadowTypes {
                     });
                     if let Some(ids) = ids.filter(|s| !s.is_empty()) {
                         let (t, x, s) = view(node);
+                        if kind.eq_ignore_ascii_case("thing") {
+                            let radii = aspect_radii(&doc, node);
+                            if !radii.is_empty() {
+                                ground_radii.insert(ids.clone(), radii);
+                            } else {
+                                ground_radii.remove(&ids);
+                            }
+                        }
                         things.push((ids, (parent_after(1), t, x, s)));
                     }
                 }
@@ -299,7 +348,7 @@ impl ShadowTypes {
             }
             out.insert(ids, shadow.unwrap_or(ShadowType::None));
         }
-        ShadowTypes { kinds: out, textures, swivels }
+        ShadowTypes { kinds: out, textures, swivels, ground_radii }
     }
 }
 
@@ -378,6 +427,18 @@ mod tests {
 
     fn table(source: &str) -> ShadowTypes {
         ShadowTypes::parse(vec![source.as_bytes().to_vec()])
+    }
+
+    #[test]
+    fn shadow_radius_uses_the_selected_aspect_and_its_prefix() {
+        let t = table("[Thing]\n{\nIDS = pine\n[View]\n{\nresource_prefix = Pine/Tree\n\
+                       [Aspect]\n{\nmodel = %s01.nif\nground_size = 0.5,0.5\n}\n\
+                       [Aspect]\n{\naspect_prefix = 02\nground_size = 0.6, 0.8\n}\n\
+                       [Aspect]\n{\nmodel = %s03.nif\nground_size = 0,0\n}\n}\n}\n");
+        assert_eq!(t.ground_radius("PINE", "Doodads/Pine/Tree01.nif"), Some(0.5_f32.hypot(0.5)));
+        assert_eq!(t.ground_radius("pine", "pine/tree02.nif"), Some(1.0));
+        assert_eq!(t.ground_radius("pine", "pine/tree03.nif"), None);
+        assert_eq!(t.ground_radius("pine", "alpine/tree01.nif"), None);
     }
 
     #[test]
