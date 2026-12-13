@@ -72,7 +72,14 @@ impl Plugin for UiPlugin {
         // disabled icons (texture effect mode 1, ui_grey.wgsl)
         render::add_grey(app);
         let renderer = render::UiRenderer::new(&root, video, data);
-        let front = front::Front::new(&root, renderer.tex.prefetch.clone());
+        // WindowPlugin has already installed the requested physical size.
+        // A platform can still change it when creating the actual window.
+        let mut primary = app.world_mut().query_filtered::<&Window, With<bevy::window::PrimaryWindow>>();
+        let screen = primary.single(app.world()).ok().map(|window| aa_ui::layout::Screen {
+            width: window.physical_width() as i32,
+            height: window.physical_height() as i32,
+        });
+        let front = front::Front::new(&root, renderer.tex.prefetch.clone(), screen);
         app.insert_resource(renderer)
             .insert_resource(render::UiDraw::default())
             .insert_resource(front)

@@ -180,7 +180,7 @@ impl Regiment<'_> {
         distance <= limit && combat::thing_in_zoc(self.world, self.o, t, false)
     }
     /// A representative provides a live actor ID for the embedded Move.
-    /// The point it pursues belongs to the actual target of Kill or Chasing.
+    /// The point it pursues belongs to the actual target of Follow, Kill or Chasing.
     pub(super) fn walk_position(&self, t: TargetRef) -> Vec2 {
         match t {
             TargetRef::Org(g) => self.world.orgs[g as usize].anchor,
@@ -190,6 +190,10 @@ impl Regiment<'_> {
 
     /// The thing a Move's target id stands for.
     pub(super) fn walked_thing(&self, member: ActorId) -> TargetRef {
+        let order = &self.ms.orgs[self.o as usize].order;
+        if order.target == Some(member) && let Some(o) = order.follow_org {
+            return TargetRef::Org(o);
+        }
         let org = self.world.actor(member).and_then(|x| x.org);
         for word in [KILL_TARGET, CHASING_TARGET, BOMBARD + 0x10] {
             let w = self.word(word);
@@ -200,6 +204,13 @@ impl Regiment<'_> {
             }
         }
         TargetRef::Actor(member)
+    }
+    /// 5278A1 -> 51EA56 puts the target itself into the collision
+    /// descriptor. A regiment's representative can be a deployed HQ,
+    /// whose blocking footprint still applies to orders on its regiment.
+    pub(super) fn path_ignore(&self, target: Option<u32>) -> Option<u32> {
+        let member = target?.checked_sub(1)?;
+        Some(gtid(self.walked_thing(member)))
     }
     /// The embedded Move at a thing (`0x520320(mode, thing, 0, null)`): the path's target
     /// is the live member that stands for it, renewed before each Think.
@@ -213,6 +224,9 @@ impl Regiment<'_> {
         let offset = crate::orders::group::member_offset(self.world, unit, to);
         start(self.ms, self.world, Owner::Org(self.o), to, offset, Some(rep), false, None, None);
         self.order().follow = true;
+        if mode == 2 && let TargetRef::Org(o) = t {
+            self.order().follow_org = Some(o);
+        }
         let mv = self.state(MOVE)?;
         let extents = self.extents();
         let mut fields = company(self.order(), 0);
@@ -329,8 +343,6 @@ pub(super) fn enter(host: &mut Regiment<'_>, state: StateId, offset: u32, a: &mu
                 s.explicit = None;
                 s.saved_order = None;
                 s.auto_order = None;
-                s.entrenched = false;
-                s.rest_since = None;
             }
             host.world.events.push(Event::Routed { org: o });
         }
@@ -484,6 +496,23 @@ pub(super) fn think(host: &mut Regiment<'_>, offset: u32, a: &mut Arena) -> Opti
 /// invalidated target falls through to the default state.
 pub(super) fn resume_order(host: &mut Regiment<'_>, a: &mut Arena) -> aa_mind::Result<bool> {
     let Some(order) = host.combat_org().and_then(|s| s.pending_order.take()) else { return Ok(false) };
+    if let combat::tasks::PendingOrder::Move { kingdom, to, attack_move, auxiliary } = order {
+        let org = &host.world.orgs[host.o as usize];
+        if !org.alive || org.kingdom != kingdom {
+            return Ok(false);
+        }
+        let owner = Owner::Org(host.o);
+        let offset = crate::orders::group::member_offset(host.world, Unit::Org(host.o), to);
+        prepare_move(host.ms, host.world, owner, to, offset, None, attack_move, None, None);
+        let fields = host.order();
+        fields.auxiliary = auxiliary;
+        let (dest, speed, point) = (fields.destination, fields.speed, fields.path_dest);
+        if !host.activate_move_fields(dest, 2, speed.to_bits(), bits(auxiliary), a)? {
+            return Ok(false);
+        }
+        set_order(host.world, host.ms, owner, Order::Move { to: point, attack_move });
+        return Ok(true);
+    }
     if let combat::tasks::PendingOrder::Kill { kingdom, target: t }
         | combat::tasks::PendingOrder::MoveOnto { kingdom, target: t } = order
     {
@@ -812,6 +841,13 @@ pub(super) fn rout_move_failed(host: &mut Regiment<'_>, a: &mut Arena) -> aa_min
     aa_mind::pop(MindId(key(host.o)), a, host)?;
     think_in(host.world, host.o, f32::from_bits(POINT_SIX_BITS));
     Ok(true)
+}
+
+/// The last mover disappears while the rout is already in flight.
+pub(in crate::movement) fn rout_lost_mover(ms: &mut MovementState, world: &mut World, rules: MoveRules, o: OrgId) {
+    if let Err(e) = with_regiment(ms, world, rules, o, rout_move_failed) {
+        ms.note(format!("regiment {o} lost its last mover: {e}"));
+    }
 }
 
 /// `0x51F920` and `0x51F9F0` from the morale (`0x579660`). `exhausted`: not with the
@@ -1426,7 +1462,14 @@ pub(super) fn target_gone(host: &mut Regiment<'_>, g: u32, a: &mut Arena) -> aa_
         }
         if !skip_reform(host, a)? {
             let reform = host.state(REFORM)?;
-            aa_mind::activate(reform, 1, a, host)?;
+            // 52A470 briefly re-enters a suspended Move (52A4C5)
+            // before pushing Reform. 523080 clamps Move+2C against the
+            // still-engaged cap. Only the final state change removes
+            // the shared speed property, after Move has left again.
+            host.resuming_from_engage = a.mind(mind)?.stack.get(1) == Some(&Some(host.state(MOVE)?));
+            let result = aa_mind::activate(reform, 1, a, host);
+            host.resuming_from_engage = false;
+            result?;
             think_in(host.world, host.o, immediate);
             return Ok(());
         }

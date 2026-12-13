@@ -331,6 +331,7 @@ pub struct GameHud {
     /// Current wall-clock ms (for 1000 ms `DisplayPause` blink).
     pub now_ms: u64,
     menu_open: bool,
+    dialogs: BattleDialogs,
     connections: connection::Status,
     pub(super) chat: chat::Chat,
     pub(super) battle_files_enabled: bool,
@@ -748,7 +749,38 @@ impl HudParts {
     }
 }
 
-pub(super) struct HudLoad(std::thread::JoinHandle<(Ui, HudParts)>);
+/// The pause menu and message box have their own panel textures. Read their
+/// headers independently so a cold menu cannot delay the HUD's Ready handoff.
+#[derive(Default)]
+struct BattleDialogs {
+    pending: Option<std::thread::JoinHandle<(Ui, Widget)>>,
+    menu: Option<Box<Widget>>,
+}
+
+impl BattleDialogs {
+    fn prepare(loader: &mut Ui) -> Widget {
+        let mut menu = GameHud::menu_widget();
+        loader.load_widget(&mut menu, None);
+        loader.prepare_widget_textures(&menu);
+        loader.prepare_game_message_box();
+        menu
+    }
+
+    fn poll(&mut self, ui: &mut Ui) {
+        let Some(job) = self.pending.take_if(|job| job.is_finished()) else { return };
+        if let Ok((mut loader, menu)) = job.join()
+            && ui.accept_widget_loader(&mut loader)
+            && menu.diagnostics.is_empty()
+        {
+            self.menu = Some(Box::new(menu));
+        }
+    }
+}
+
+pub(super) struct HudLoad {
+    main: std::thread::JoinHandle<(Ui, HudParts)>,
+    dialogs: BattleDialogs,
+}
 
 impl HudLoad {
     /// The loading screen has the actual local kingdom by this point. Copy
@@ -758,7 +790,10 @@ impl HudLoad {
         let nation = local_nation(battle);
         let icons: Vec<_> = aa_play::special_ops::general(&battle.world, battle.local)
             .into_iter().flat_map(|g| &g.abilities).filter_map(|a| a.icon.clone()).collect();
-        std::thread::Builder::new().name("hud-load".into()).spawn(move || {
+        let mut dialog_loader = ui.widget_loader();
+        dialog_loader.set_skin(nation.as_deref(), &skins);
+        let dialog_art = artwork.clone();
+        let main = std::thread::Builder::new().name("hud-load".into()).spawn(move || {
             loader.set_skin(nation.as_deref(), skins);
             for path in icons {
                 loader.prepare_texture(&path);
@@ -783,15 +818,22 @@ impl HudLoad {
             }
             artwork.prepared(&mut loader);
             (loader, parts)
-        }).ok().map(Self)
+        }).ok()?;
+        let pending = std::thread::Builder::new().name("hud-dialogs".into()).spawn(move || {
+            let menu = BattleDialogs::prepare(&mut dialog_loader);
+            dialog_art.prepared(&mut dialog_loader);
+            (dialog_loader, menu)
+        }).ok();
+        Some(Self { main, dialogs: BattleDialogs { pending, menu: None } })
     }
 
-    fn take_ready(self, ui: &mut Ui) -> Option<HudParts> {
-        if !self.0.is_finished() {
-            return None;
-        }
-        let (mut loader, parts) = self.0.join().ok()?;
-        ui.accept_widget_loader(&mut loader).then_some(parts)
+    fn take_ready(self, ui: &mut Ui) -> (Option<HudParts>, BattleDialogs) {
+        let parts = if self.main.is_finished() {
+            self.main.join().ok().and_then(|(mut loader, parts)| ui.accept_widget_loader(&mut loader).then_some(parts))
+        } else {
+            None
+        };
+        (parts, self.dialogs)
     }
 }
 
@@ -806,10 +848,12 @@ impl GameHud {
     }
 
     pub(super) fn show_prepared(ui: &mut Ui, battle: Option<&Battle>, film_path: Option<&std::path::Path>, load: Option<HudLoad>) -> Self {
+        let (parts, mut dialogs) = load.map(|job| job.take_ready(ui)).unwrap_or_default();
         let HudParts { mut hud, game, resources, commands, formations, command_all, team_go, team_cancel, command_cancel, observer_buttons, team_commands, property_icons, research_art } =
-            load.and_then(|job| job.take_ready(ui)).unwrap_or_else(|| HudParts::load(ui, false));
+            parts.unwrap_or_else(|| HudParts::load(ui, false));
         let names = super::names::Names::for_film(film_path.filter(|_| battle.is_some_and(Battle::in_film)));
         ui.clear();
+        dialogs.poll(ui);
         ui.connect(game);
         hud.on_connected(ui);
         let mut g = GameHud {
@@ -842,6 +886,7 @@ impl GameHud {
             last_hq: None,
             now_ms: 0,
             menu_open: false,
+            dialogs,
             connections: Default::default(),
             chat: Default::default(),
             battle_files_enabled: false,
@@ -876,6 +921,7 @@ impl GameHud {
 
     /// Per-frame update from the battle.
     pub fn update(&mut self, ui: &mut Ui, b: &Battle) {
+        self.dialogs.poll(ui);
         // Changing directly between builders, or clearing the selection on the
         // team page, must rebuild the new selection's normal command grid.
         if self.page_selection != b.selection || (self.page == ActionPage::Team && !crate::net::game::has_human_ally(b)) {
@@ -1499,12 +1545,7 @@ impl GameHud {
         }
     }
 
-    /// The in-game menu dialog (`0x5C0C40` -> `0x61D3B0`, Init `0x61D5D0`).
-    pub(super) fn open_menu(&mut self, ui: &mut Ui) {
-        if self.menu_open {
-            return;
-        }
-        self.chat.close(ui);
+    fn menu_widget() -> Widget {
         let w = |c: C, n: &str| Widget::new(c, n, false);
         let mut d = Widget::new(C::TopLevel, "UI/Game/game_menu.tgi:GameMenuDialog", true);
         d.add_child(w(C::Label, "GamePausedLabel"));
@@ -1518,7 +1559,21 @@ impl GameHud {
         d.add_child(Widget::push_button("ButtonQuit", false, "QuitConfirm"));
         d.add_child(Widget::push_button("ButtonConnectionStatus", false, "DisplayConnectionStatus"));
         d.add_child(Widget::push_button("ButtonReturnToGame", false, "ReturnToGame"));
-        aa_ui::screens::show(ui, d);
+        d
+    }
+
+    /// The in-game menu dialog (`0x5C0C40` -> `0x61D3B0`, Init `0x61D5D0`).
+    pub(super) fn open_menu(&mut self, ui: &mut Ui) {
+        if self.menu_open {
+            return;
+        }
+        self.chat.close(ui);
+        self.dialogs.poll(ui);
+        if let Some(menu) = self.dialogs.menu.as_deref() {
+            ui.connect(menu.clone());
+        } else {
+            aa_ui::screens::show(ui, Self::menu_widget());
+        }
         // the leave-game button's text by the game state (host, single
         // player against computer opponents); no connection status offline
         // (0x774C80: a film host's is End Film; Load stays disabled, 0x76AD40)
@@ -3030,25 +3085,25 @@ impl HudWorld for View<'_> {
         Some(HudImpact { upkeep, cost })
     }
 
-    /// The kingdom's experience (player +0x230): SVar
-    /// ExperienceFactionGainPeriodic per second plus
-    /// ExperienceFactionGainMultiplier of what its organizations gained,
-    /// up to the faction's experience_max (Templates/template_faction_aa:
-    /// 5000). Abilities spending it are not implemented.
+    /// The kingdom's commander (+0x230) tracks periodic and organization
+    /// gains, special operation costs and the faction's experience cap.
+    /// Without a commander, estimate the balance from the starting value
+    /// and the two experience gain rules.
     fn faction_experience(&self) -> Option<aa_ui::hud::FactionExperience> {
         let (b, w) = (self.battle?, self.world()?);
         // no view kingdom: no experience counter ([O] 12-ingame-3s.png)
         b.view_kingdom()?;
-        // the commander's balance and maximum (special operations spend it)
+        // 0x4CE3A0 formats XP with %.0f. Keep the fractional balance until
+        // then. Only stockpiled resources are floored before formatting.
         if let Some((value, max)) = aa_play::special_ops::experience(w, b.local) {
-            return Some(aa_ui::hud::FactionExperience { value: value.floor(), max });
+            return Some(aa_ui::hud::FactionExperience { value, max });
         }
         let periodic = w.data.rule_ci("ExperienceFactionGainPeriodic").unwrap_or(1.0);
         let mult = w.data.rule_ci("ExperienceFactionGainMultiplier").unwrap_or(1.0);
         let gained: f32 = w.orgs.iter().filter(|o| o.kingdom == b.local).map(|o| o.experience.max(0.0)).sum();
         let max = 5000.0;
         // the faction starts with the StartingExperience world rule
-        Some(aa_ui::hud::FactionExperience { value: (self.starting_experience + periodic * w.time + mult * gained).floor().min(max), max })
+        Some(aa_ui::hud::FactionExperience { value: (self.starting_experience + periodic * w.time + mult * gained).min(max), max })
     }
 
     fn faction_abilities(&self) -> Vec<aa_ui::hud::HudAbility> {
@@ -3567,6 +3622,64 @@ mod hotkey_tests {
     use super::*;
 
     #[test]
+    fn prepared_battle_dialogs_match_an_early_escape_and_keep_live_buttons() {
+        use aa_ui::fs::DataRoot;
+        use aa_ui::message_box::{GAME, MessageBoxRequest};
+        use aa_ui::state::widget_flag::ENABLED;
+        use std::time::Duration;
+
+        let data = DataRoot::workspace_default();
+        if !data.root().is_dir() {
+            return;
+        }
+        let mut ui = Ui::new(data, aa_ui::layout::Screen { width: 1280, height: 720 });
+        ui.set_skin(Some("GBR"), DataRoot::workspace_skins());
+        let mut hud = GameHud::show(&mut ui, None);
+        hud.battle_files_enabled = true;
+        let mut loader = ui.widget_loader();
+        let menu = BattleDialogs::prepare(&mut loader);
+        let hints = loader.take_prepared_art();
+        for panel in ["menutile", "messageboxtile"] {
+            assert_eq!(hints.iter().filter(|(path, _, _)| path.to_ascii_lowercase().contains(panel)).count(), 6);
+        }
+
+        // Hold the worker until after a live click. Even a slow preparation
+        // must leave Escape usable and never replace an already open modal.
+        let (tx, rx) = std::sync::mpsc::channel();
+        hud.dialogs.pending = Some(std::thread::spawn(move || {
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            (loader, menu)
+        }));
+        let req = MessageBoxRequest { text: "Battle saved.".into(), buttons: vec![("OK".into(), "Close".into())] };
+        hud.open_menu(&mut ui);
+        ui.show_message_box(GAME, req.clone());
+        assert!(hud.dialogs.pending.is_some());
+        let first = ui.draw_list();
+        tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while hud.dialogs.pending.is_some() {
+            hud.dialogs.poll(&mut ui);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(hud.dialogs.menu.is_some());
+        assert_eq!(ui.message_box_command(0).as_deref(), Some("Close"));
+        assert_eq!(first, ui.draw_list());
+        ui.close_message_box();
+        hud.close_menu(&mut ui);
+        hud.open_menu(&mut ui);
+        ui.show_message_box(GAME, req);
+        assert_eq!(first, ui.draw_list());
+        ui.close_message_box();
+        hud.close_menu(&mut ui);
+        hud.battle_files_enabled = false;
+        hud.open_menu(&mut ui);
+        for path in ["Root/GameMenuDialog/ButtonSave", "Root/GameMenuDialog/ButtonLoad"] {
+            assert_eq!(ui.widget(path).unwrap().flags & ENABLED, 0);
+        }
+    }
+
+    #[test]
     fn terrain_icons_follow_the_movers_tile_and_required_properties() {
         let mut data = aa_play::GameData::default();
         data.defs.push(aa_play::Def {
@@ -3624,6 +3737,44 @@ mod hotkey_tests {
         let world = World::new_skirmish(data, map.into(), &setup).unwrap();
         let ui = Ui::new(aa_ui::fs::DataRoot::expanded(&root.join("reconstruction")), aa_ui::layout::Screen { width: 1600, height: 900 });
         (world, ui)
+    }
+
+    #[test]
+    #[ignore = "requires AA_GAME_ROOT and the supplied Expanded HUD"]
+    fn faction_experience_rounds_only_at_the_one_second_label_refresh() {
+        use aa_play::special_ops::{self, General, GeneralData};
+        let (mut world, mut ui) = supplied_hud_skirmish();
+        let general = General { id: "test".into(), experience_max: 5000., ..Default::default() };
+        special_ops::attach(&mut world, std::sync::Arc::new(GeneralData { generals: vec![general], ..Default::default() }));
+        special_ops::set_general(&mut world, 0, Some("test")).unwrap();
+        special_ops::restore_commander(&mut world, 0, 219.75, vec![]);
+        let mut b = Battle::new(world, 0);
+        let stock = b.world.kingdoms[0].stockpile;
+        let label = |ui: &Ui| {
+            let widget = ui.widget("Root/Game/FactionExperience").unwrap();
+            let aa_ui::ve::VeKind::Label(l) = &widget.sub_ve.as_ref().unwrap().kind else { panic!("missing XP label") };
+            l.text.clone()
+        };
+        let mut hud = GameHud::show(&mut ui, Some(&b));
+        assert!(label(&ui).ends_with(" 220/5000"));
+        assert_eq!(special_ops::experience(&b.world, 0), Some((219.75, 5000.)));
+
+        special_ops::restore_commander(&mut b.world, 0, 221.25, vec![]);
+        ui.update(999);
+        hud.update(&mut ui, &b);
+        assert!(label(&ui).ends_with(" 220/5000"));
+        ui.update(1000);
+        hud.update(&mut ui, &b);
+        assert!(label(&ui).ends_with(" 221/5000"));
+        assert_eq!(special_ops::experience(&b.world, 0), Some((221.25, 5000.)));
+
+        // Without a general the estimate goes through the same formatter.
+        b.world.special_ops.commanders.clear();
+        hud.starting_experience = 32.75;
+        ui.update(2000);
+        hud.update(&mut ui, &b);
+        assert!(label(&ui).ends_with(" 33/5000"));
+        assert_eq!(b.world.kingdoms[0].stockpile, stock);
     }
 
     #[test]

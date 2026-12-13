@@ -1,7 +1,7 @@
 """Checks for local capture integrity without a game installation."""
 import unittest
 
-from native import coverage, verify_log
+from native import coverage, recording_hashes, verify_log
 
 
 LOG = """APP: Version: 1.0.5.16 English AA Build: 4129.7
@@ -23,6 +23,15 @@ A 3 c f=0
 
 
 class NativeReceipts(unittest.TestCase):
+    def test_extended_recording_cannot_substitute_for_the_current_pair(self):
+        movie, labels = recording_hashes(1, True)
+        for index in (0, 1):
+            primary, table = recording_hashes(index, False)
+            self.assertNotEqual(movie, primary)
+            self.assertNotEqual(labels, table)
+        with self.assertRaises(ValueError):
+            recording_hashes(0, True)
+
     def test_game_version_film_and_successful_end_are_required(self):
         self.assertEqual(verify_log(LOG, 0), 0xffffffff)
         with self.assertRaises(ValueError):

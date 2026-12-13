@@ -67,6 +67,15 @@ fn set_label_text(w: &mut Widget, text: &str) {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct Template {
+    widget: Widget,
+    min: [f32; 2],
+    max: [f32; 2],
+    spacing: f32,
+    border: f32,
+}
+
 impl Ui {
     /// Show a message box (`_Display` 0x66DF90) on top of Root, modal.
     pub fn show_message_box(&mut self, path: &str, req: MessageBoxRequest) {
@@ -101,7 +110,7 @@ impl Ui {
         self.layout();
     }
 
-    fn display_message_box(&mut self, path: &str, req: MessageBoxRequest, edit: Option<&str>) {
+    fn message_box_template(&mut self, path: &str) -> Template {
         let mut mb = build(path);
         self.load_widget(&mut mb, None);
         let node = self.store.node(path).ok();
@@ -111,6 +120,24 @@ impl Ui {
         let max = p2("maximum_size", [1024.0, 768.0]);
         let spacing = f("widget_spacing");
         let border = f("border_size");
+        Template { widget: mb, min, max, spacing, border }
+    }
+
+    /// Prepare only the static game box on a detached widget loader. Each
+    /// request still sets its own text, buttons, edit focus and layout.
+    pub fn prepare_game_message_box(&mut self) {
+        let template = self.message_box_template(GAME);
+        if template.widget.diagnostics.is_empty() {
+            self.prepare_widget_textures(&template.widget);
+            self.prepared_game_box = Some(Box::new(template));
+        }
+    }
+
+    fn display_message_box(&mut self, path: &str, req: MessageBoxRequest, edit: Option<&str>) {
+        let Template { widget: mb, min, max, spacing, border } = self.prepared_game_box.as_deref()
+            .filter(|_| path == GAME)
+            .cloned()
+            .unwrap_or_else(|| self.message_box_template(path));
         let label_justify = mb
             .child("MessageBoxLabel")
             .and_then(|l| match &l.sub_ve {
@@ -258,5 +285,45 @@ impl Ui {
         };
         let (w, h, rows) = self.measure_text(&font, text, wrap);
         (w, h, rows.max(0) as usize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{fs::DataRoot, layout::Screen};
+
+    #[test]
+    fn prepared_game_box_is_scoped_to_the_hud_and_never_retains_a_request() {
+        let data = DataRoot::workspace_default();
+        if !data.root().is_dir() {
+            return;
+        }
+        let mut ui = Ui::new(data, Screen { width: 1280, height: 720 });
+        let mut loader = ui.widget_loader();
+        loader.prepare_game_message_box();
+        assert!(loader.prepared_game_box.is_some());
+        assert!(loader.message_box.is_none() && loader.modal.is_none());
+        ui.set_screen(Screen { width: 1600, height: 900 });
+        assert!(!ui.accept_widget_loader(&mut loader));
+        assert!(ui.prepared_game_box.is_none());
+        ui.set_screen(loader.screen);
+        assert!(ui.accept_widget_loader(&mut loader));
+        assert!(ui.prepared_game_box.is_some());
+        let request = |text: &str, command: &str| MessageBoxRequest {
+            text: text.into(),
+            buttons: vec![("OK".into(), command.into())],
+        };
+        ui.show_prompt_box(GAME, request("Name", "Save %s"), "Test");
+        assert_eq!(ui.message_box_command(0).as_deref(), Some("Save Test"));
+        ui.close_message_box();
+        ui.show_message_box(GAME, request("Result", "Continue"));
+        assert_eq!(ui.message_box_command(0).as_deref(), Some("Continue"));
+        assert_eq!(ui.widget("Root/GameMessageBox/MessageBoxEditbox").unwrap().flags & 1, 0);
+        ui.close_message_box();
+        ui.show_message_box(SHARED, request("Other", "Done"));
+        assert_eq!(ui.modal.as_deref(), Some("SharedMessageBox"));
+        ui.clear();
+        assert!(ui.prepared_game_box.is_none());
     }
 }

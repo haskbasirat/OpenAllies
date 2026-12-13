@@ -4,15 +4,18 @@ import json
 from pathlib import Path
 import re
 
-from reference import DATA_SHA, FILMS, GAME, VERSION, digest, film, require
+from reference import DATA_SHA, EXE_SHA, FILMS, GAME, VERSION, digest, film, require
+from native import recording_hashes, verify_log
 
 
 LOGS = (
     "5a8ddcb9bd36de5891ffee4d133e55cd8750888dfce4d1fceefc5b14cab20732",
     "f6fc89e1c2fe94ac0b66f7c73ab834e9ff4ab191717485c358c7bfd2b8c67cce",
 )
-RECORDS = (6093, 3536)
-CHECKS = (134, 57)
+RECORDS = (6093, 3536, 15353)
+CHECKS = (134, 57, 249)
+EXTENDED = 2
+RECORDINGS = (*FILMS, recording_hashes(1, True)[0])
 KINDS = ("owner", "swap", "reattach", "outside_range")
 
 
@@ -27,15 +30,16 @@ def original_event(line):
         return dict(kind="outside_range", id=int(m[1]), attacker=int(m[2]))
 
 
-def original(index):
-    log = GAME / f"Logs/log-{index}-ok.log"
-    require(log, LOGS[index])
+def original(index, log):
     text = log.read_text(encoding="latin-1")
     versions = re.findall(r"APP: Version: ([\d.]+) English AA Build: ([\d.]+)", text)
     opened = re.findall(r": opening film (\w+)", text)
     seeds = re.findall(r"\(about to GenerateMap\) RNG Seed: (-?\d+)", text)
     counts = re.findall(r"StaticMapAnalysis complete with (\d+) rectangles, (\d+) regions, and (\d+) islands", text)
-    if versions != [(VERSION, "4129.7")] or opened != [f"LastFilm_{index}"] or len(seeds) != 1:
+    if index == EXTENDED:
+        if verify_log(text, 1) != 1476156518:
+            raise ValueError("Wrong extended recording seed")
+    elif versions != [(VERSION, "4129.7")] or opened != [f"LastFilm_{index}"] or len(seeds) != 1:
         raise ValueError("Unexpected log version, recording or seed")
     if len(counts) != 3 or len(set(counts)) != 1:
         raise ValueError("Original map analysis missing or inconsistent")
@@ -53,7 +57,7 @@ def read_trace(index, rows, seed, size):
         raise ValueError("Trace is from another game version")
     if target.get("data") != DATA_SHA:
         raise ValueError("Trace used different game definitions")
-    if head["source"] != {"bytes": size, "sha256": FILMS[index]} or head["seed"] != seed:
+    if head["source"] != {"bytes": size, "sha256": RECORDINGS[index]} or head["seed"] != seed:
         raise ValueError("Trace is from another map or recording")
     if (head["from"], head["until"], head["records"]) != (0, RECORDS[index], RECORDS[index]):
         raise ValueError("A complete recording is required")
@@ -118,15 +122,36 @@ def compare(expected, actual):
                 missing=missing, extra=extra)
 
 
-def evaluate(index, path):
-    seed, counts, expected = original(index)
+def evaluate(index, path, control=None):
+    if index == EXTENDED:
+        # Only use a completed native.py capture for the extra recording.
+        # The two supplied recordings have a different log format.
+        log = control.with_suffix(".log")
+        receipt = json.loads(control.read_text(encoding="utf-8"))
+        movie, labels = recording_hashes(1, True)
+        identity = dict(edition="v16.1", version=VERSION, game=EXE_SHA, data=DATA_SHA,
+                        film=movie, text=labels, case="extended", recorded_with="v16", seed=1476156518)
+        if any(receipt.get(k) != v for k, v in identity.items()) or receipt["coverage"]["dense_until"] != RECORDS[index]:
+            raise ValueError("Wrong extended reference")
+        require(log, receipt["log"])
+        require(control.with_suffix(".txt"), receipt["trace"])
+        source = control.parent / "game/Profile/data/Films/LastFilm_1.RFM"
+        if not source.exists():
+            source = control.parent / "hold/LastFilm_1.RFM"
+        require(source, movie)
+        require(source.with_suffix(".TGI"), labels)
+    else:
+        log = GAME / f"Logs/log-{index}-ok.log"
+        require(log, LOGS[index])
+        source = film(index)
+    seed, counts, expected = original(index, log)
     with path.open(encoding="utf-8") as stream:
-        head, actual, summary = read_trace(index, map(json.loads, stream), seed, film(index).stat().st_size)
+        head, actual, summary = read_trace(index, map(json.loads, stream), seed, source.stat().st_size)
     by_kind = {}
     for kind in KINDS:
         by_kind[kind] = compare(*([r for r in rows if r["event"]["kind"] == kind]
                                   for rows in (expected, actual)))
-    return dict(log=LOGS[index], trace=digest(path), recording=FILMS[index], seed=seed,
+    return dict(log=digest(log), trace=digest(path), recording=RECORDINGS[index], seed=seed,
                 target=head["target"], topology=dict(native=counts, rust=head["topology"],
                                                       matched=counts == head["topology"]),
                 summary=summary, sequence=compare(expected, actual), by_kind=by_kind)
@@ -136,13 +161,17 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("traces", type=Path, nargs=2, help="Full LastFilm_0 and LastFilm_1 traces, in order")
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--extended", type=Path, nargs=2, metavar=("TRACE", "NATIVE_RECEIPT"))
     args = parser.parse_args()
     results = [evaluate(i, path) for i, path in enumerate(args.traces)]
+    if args.extended:
+        results.append(evaluate(EXTENDED, *args.extended))
     with args.out.open("x", encoding="utf-8") as stream:
         json.dump(results, stream, indent=2)
         stream.write("\n")
     for i, result in enumerate(results):
         seq = result["sequence"]
-        print(f"LastFilm_{i} ordered prefix {seq['prefix']}/{seq['native']}, "
+        name = "Extended control" if i == EXTENDED else f"LastFilm_{i}"
+        print(f"{name} ordered prefix {seq['prefix']}/{seq['native']}, "
               f"matched in order {seq['aligned']}, extra {len(seq['extra'])}, "
               f"map counts agree {result['topology']['matched']}, first difference {seq['first']}")

@@ -115,6 +115,9 @@ fn quads_land_where_the_original_drew_them() {
 fn label_text_lands_on_the_original_ink() {
     let ev = evidence();
     let mut ui = Ui::new(DataRoot::workspace_default(), Screen { width: 2560, height: 1440 });
+    // This screenshot predates the Expanded overlay. Recreate its version
+    // string just for this archived ink measurement, including the last glyph.
+    ui.avars.values.insert("version".into(), "1.0.5.0".into());
     let mut checked = 0;
     for screen in ev["screens"].as_array().unwrap() {
         let name = screen["name"].as_str().unwrap();
@@ -158,6 +161,31 @@ fn label_text_lands_on_the_original_ink() {
         }
     }
     assert!(checked >= 15, "only {checked} labels checked");
+}
+
+#[test]
+fn installed_version_uses_the_current_menu_label_and_baseline() {
+    if aa_rules::runtime::historical() {
+        return;
+    }
+    // Expanded 16.1, 01-main-menu.png at 1600x900. The original label
+    // has bright ink in [204,873)..[271,886), measured at RGB >= 192.
+    let mut ui = Ui::new(DataRoot::workspace_default(), Screen { width: 1600, height: 900 });
+    screens::main_menu(&mut ui);
+    let dl = ui.draw_list();
+    let label = dl.commands.iter().find_map(|cmd| match &cmd.kind {
+        DrawKind::Text(t) if cmd.widget == "Root/MainMenuLabelVersion" => Some(t),
+        _ => None,
+    }).expect("version label");
+    assert_eq!(label.text, "1.0.5.16 AA");
+    let mut ink = label.glyphs.iter().filter(|g| !g.highlight);
+    let first = ink.next().expect("first digit");
+    let last = ink.next_back().expect("AA suffix");
+    let x = first.rect.l - first.cell[0];
+    let y = first.rect.t - first.cell[1];
+    assert!((0.0..=2.0).contains(&(204.0 - x)), "version pen x {x}");
+    assert!((0.0..=8.0).contains(&(873.0 - y)), "version pen y {y}");
+    assert!((last.rect.r - 271.0).abs() <= 4.0, "version right edge {}", last.rect.r);
 }
 
 #[test]

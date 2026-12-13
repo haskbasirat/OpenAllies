@@ -244,6 +244,27 @@ fn supplied_current_films_reach_their_last_record() {
                         assert_eq!(world.actors[a as usize].activity, activity, "body {id} at {t}");
                     }
                 }
+                // Slot values are not part of every synchronization
+                // checkpoint. Catch the last personal Engage removal,
+                // detached terrain crossings, and Smoke Barrage directly.
+                let expected_value = match world.clock.tick {
+                    3054 => Some((2574, 0x429cb10c, 0x4319495e)),
+                    3918 => Some((2616, 0x434a0c38, 0x434a0c38)),
+                    3934 => Some((2616, 0x4349a050, 0x4349a050)),
+                    3998 => Some((2616, 0x43491586, 0x43491586)),
+                    5508 => Some((2751, 0x434c7168, 0x434c7168)),
+                    5642 => Some((2639, 0x43403590, 0x43403590)),
+                    _ => None,
+                };
+                if let Some((gtid, current, maximum)) = expected_value {
+                    let t = world.clock.tick;
+                    let Some(aa_play::ids::Thing::Org(o)) = world.ids.thing(gtid) else {
+                        panic!("regiment {gtid} missing at {t}");
+                    };
+                    let st = &world.combat.orgs[o as usize];
+                    assert_eq!(st.current_combat_value.to_bits(), current, "regiment {gtid} at {t}");
+                    assert_eq!(st.maximum_combat_value.to_bits(), maximum, "regiment {gtid} at {t}");
+                }
                 match world.clock.tick {
                     2922 => assert_eq!(world.native_rng.state, 0xc1a59087),
                     2929 => assert_eq!(world.native_rng.state, 0x6507da05),

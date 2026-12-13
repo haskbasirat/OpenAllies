@@ -1,10 +1,22 @@
 """The log comparison must reject partial traces and preserve repeated events."""
 import unittest
 
-from events import DATA_SHA, FILMS, RECORDS, VERSION, compare, original_event, read_trace
+from events import DATA_SHA, EXTENDED, FILMS, RECORDINGS, RECORDS, VERSION, compare, original_event, read_trace
 
 
 class LogComparison(unittest.TestCase):
+    def test_extended_recording_is_distinct_from_the_second_primary_film(self):
+        head = {"target": dict(version=VERSION, edition="v16.1", build=4129.7, data=DATA_SHA),
+                "source": dict(sha256=FILMS[1], bytes=6087), "seed": 1476156518,
+                "from": 0, "until": RECORDS[EXTENDED], "records": RECORDS[EXTENDED]}
+        with self.assertRaisesRegex(ValueError, "another map or recording"):
+            read_trace(EXTENDED, iter([head]), head["seed"], 6087)
+        head["source"]["sha256"] = RECORDINGS[EXTENDED]
+        with self.assertRaisesRegex(ValueError, "Incomplete recording"):
+            read_trace(EXTENDED, iter([head]), head["seed"], 6087)
+        with self.assertRaisesRegex(ValueError, "another map or recording"):
+            read_trace(1, iter([head]), head["seed"], 6087)
+
     def test_event_identity(self):
         self.assertEqual(original_event(": reattach teleport 130 to 23.0,2.4"),
                          dict(kind="reattach", id=130, point=[23.0, 2.4]))

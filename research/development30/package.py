@@ -1,7 +1,7 @@
 """Create and verify a Windows update from a clean source commit.
 
-    python -B research/development30/package.py stage --build 39 [--local-eos]
-    python -B research/development30/package.py verify --build 39
+    python -B research/development30/package.py stage --build 40 [--local-eos]
+    python -B research/development30/package.py verify --build 40
 
 The default build remains 30 for the archived release instructions.
 The ZIP is built exclusively from the public payload below. No directory
@@ -119,7 +119,7 @@ def verify():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=["stage", "verify"])
-    parser.add_argument("--build", type=int, choices=[30, 38, 39], default=30)
+    parser.add_argument("--build", type=int, choices=[30, 38, 39, 40], default=30)
     parser.add_argument("--local-eos", action="store_true")
     args = parser.parse_args()
     BUILD = args.build

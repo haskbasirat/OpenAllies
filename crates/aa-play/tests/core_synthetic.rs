@@ -286,6 +286,42 @@ fn economy_flows_per_minute_and_buys_upkeep_shortfalls() {
 }
 
 #[test]
+fn last_casualty_releases_regiment_upkeep_in_the_death_tick() {
+    // Expanded 16.1 extended control T5824: 2836 dies and 2835 leaves
+    // the field, reducing ammo 40 -> 30 and occupied slots 4 -> 3.
+    let (mut w, ids) = world(&[0]);
+    let hq = spawn(&mut w, ids.hq, 0, Vec2::new(100., 100.), 0.);
+    for i in 0..4 {
+        aa_play::production::spawn_organization(&mut w, ids.regiment, 0, Vec2::new(80. + 10. * i as f32, 110.), 0., Some(hq));
+    }
+    aa_play::economy::refresh(&mut w);
+    aa_play::economy::after_queue(&mut w);
+    let members = w.orgs[0].members.clone();
+    for &member in &members[1..] {
+        w.actors[member as usize].health = 0.;
+    }
+    aa_play::combat::tick(&mut w);
+    assert_eq!(w.orgs[0].members, vec![members[0]]);
+    assert_eq!(w.books.kingdom(0).unwrap().consumed[AMMO], 40.);
+    assert_eq!(w.kingdoms[0].units_used, 4.);
+    w.actors[members[0] as usize].health = 0.;
+    aa_play::combat::tick(&mut w);
+    assert!(!w.orgs[0].alive);
+    let check = |w: &World| {
+        let k = w.books.kingdom(0).unwrap();
+        assert_eq!(k.consumed[AMMO], 30.);
+        assert_eq!(k.consumed[UL_CONSUMED], 3.);
+        assert_eq!(k.consumed[MONEY], 20.); // 10 missing ammo at 2 each
+        assert_eq!(w.kingdoms[0].units_used, 3.);
+        assert_eq!(w.kingdoms[0].income[MONEY], 40.);
+    };
+    check(&w);
+    aa_play::economy::refresh(&mut w);
+    aa_play::economy::after_queue(&mut w);
+    check(&w);
+}
+
+#[test]
 fn running_out_of_money_sets_the_shortage_ratio() {
     let (mut w, ids) = world(&[0]);
     let hq = spawn(&mut w, ids.hq, 0, Vec2::new(100.0, 100.0), 0.0);

@@ -599,7 +599,7 @@ fn means(data: &GameData, rules: &Rules) -> Means {
 }
 
 /// `45E090` (aa_combat::combat_value::ability_value) for one ability of a
-/// definition without modifiers: 0 for an ignore_for_cv ability (`+54` bit
+/// definition or a live actor: 0 for an ignore_for_cv ability (`+54` bit
 /// 7); the offense `fstp(area_factor * fstp(range^RangePower) * rate)`
 /// with `rate = fstp(max(power - mean defense, CombatDamageMinimum) /
 /// cycle)`; lifetime, movement, weighted offense, life ratio and defense
@@ -608,18 +608,20 @@ fn means(data: &GameData, rules: &Rules) -> Means {
 /// shipped data). Where the original would divide by zero (a zero cycle,
 /// zero mean movement or lifetime: degenerate data, never the shipped
 /// one) the value stays finite.
-fn ability_value(w: &Weapon, defense: f32, health: f32, speed: f32, m: &Means, r: &Rules) -> f32 {
+fn ability_value(w: &Weapon, power: f32, cycle: f64, defense: f32, health: f32, speed: f32, m: &Means, r: &Rules) -> f32 {
     if w.flags & 0x80 != 0 {
         return 0.0;
     }
     let ranged = !(w.range < r.cv_ranged_minimum);
     let mut offense = 0.0f32;
     if w.damage > 0.0 {
-        let mut damage = fstp(x87::sub(ld(w.damage), ld(m.defense)));
+        // 45E090 checks the definition for a damaging ability, then
+        // 4BE3F0 reads its power with the Performer's modifiers.
+        let mut damage = fstp(x87::sub(ld(power), ld(m.defense)));
         if damage < r.damage_minimum {
             damage = r.damage_minimum;
         }
-        let rate = fstp(x87::div(ld(damage), ld(w.recharge.max(EPSILON))));
+        let rate = fstp(x87::div(ld(damage), cycle.max(ld(EPSILON))));
         let range_factor = fstp(crt_pow(ld(w.range), ld(r.cv_range_power)));
         let area = x87::add(x87::mul(ld(w.area), 0.5), 1.0);
         let area_factor = crt_pow(area, ld(r.cv_area_power));
@@ -662,7 +664,7 @@ pub fn combat_values(data: &GameData, rules: &Rules) -> Vec<f32> {
             def.weapons
                 .iter()
                 .filter(|w| !w.defender)
-                .map(|w| ability_value(w, defense, health, speed, &m, rules))
+                .map(|w| ability_value(w, w.damage, ld(w.recharge), defense, health, speed, &m, rules))
                 .fold(0.0f32, |best, v| if !(best > v) { v } else { best })
         })
         .collect()
@@ -676,6 +678,24 @@ pub fn combat_values(data: &GameData, rules: &Rules) -> Vec<f32> {
 /// `+1E4`, which leaves the Defender out; experience, the AI's definition
 /// values and the other `+1E4` readers stay on it.
 fn performer_value_of(def: &crate::data::Def, defense: f32, health: f32, speed: f32, m: &Means, rules: &Rules) -> f32 {
+    performer_value_with_modifiers(def, defense, health, speed, m, rules, |w| (w.damage, ld(w.recharge)))
+}
+
+/// 45E1AE -> 4BE4B0 -> 501560. The derived local recharge (+18)
+/// is divided at PC53, then compared with the stored first animation
+/// length plus reload time. The winning quotient stays unstored.
+fn credit_cycle(w: &Weapon, multiplier: f32) -> f64 {
+    if multiplier == 1.0 {
+        return ld(w.recharge);
+    }
+    let first = w.aspect_clips.first().unwrap_or(&w.attack_clips).first().map_or(0.0, |c| c[0]);
+    let floor = fstp(x87::add(ld(first), ld(w.reload_time)));
+    x87::div(ld(w.recharge), ld(multiplier)).max(ld(floor))
+}
+
+fn performer_value_with_modifiers(
+    def: &crate::data::Def, defense: f32, health: f32, speed: f32, m: &Means, rules: &Rules, modifiers: impl Fn(&Weapon) -> (f32, f64),
+) -> f32 {
     let c = Components::of(def);
     if !c.performer {
         return 0.0;
@@ -686,7 +706,10 @@ fn performer_value_of(def: &crate::data::Def, defense: f32, health: f32, speed: 
         .iter()
         .filter(|w| !w.defender)
         .chain(def.weapons.iter().filter(|w| w.defender))
-        .map(|w| ability_value(w, defense, health, speed, m, rules))
+        .map(|w| {
+            let (power, cycle) = modifiers(w);
+            ability_value(w, power, cycle, defense, health, speed, m, rules)
+        })
         .fold(0.0f32, |best, v| if !(best > v) { v } else { best })
 }
 
@@ -877,6 +900,10 @@ pub struct OrgCombat {
     /// `+64` living members on morale lines and the definition slot count.
     pub living: i32,
     pub slots: i32,
+    /// 5788B0: +68 health-weighted value and +6C maximum at the last
+    /// creation, member addition or maintenance callback.
+    pub current_combat_value: f32,
+    pub maximum_combat_value: f32,
     /// Enemy organizations whose engage list holds this one (actor `+118`).
     pub engaged_by: Vec<OrgId>,
     /// Defenders holding a member as an ability's target (`567140`, the same
@@ -994,6 +1021,9 @@ pub struct ActorCombat {
     pub(crate) credit_speed_before_removal: Option<f32>,
     /// Terrain DV seen by the Performer during a shared terrain change.
     pub(crate) credit_terrain_dv: Option<f32>,
+    /// A recruit's original TerrainData (+F8) when a local property
+    /// required a definition grant that did not exist at InitExisting.
+    initial_terrain: Option<u16>,
     /// Targets this unit hit (+130), in most recently added order.
     pub bombarding: Vec<BombardTarget>,
     /// Reverse links to the units bombarding this one (+128).
@@ -1236,6 +1266,25 @@ impl CombatState {
         }
     }
 
+    /// Initial component state before shared regiment properties arrive.
+    fn initialize_actor(&mut self, world: &World, a: &crate::world::Actor) {
+        let s = &mut self.actors[a.id as usize];
+        s.initialized = true;
+        s.max_health = crate::production::max_health(world, a.kingdom, a.def);
+        s.next_think = world.time + (a.id % 16) as f32 * DT;
+        let def = world.data.def(a.def);
+        // Mover +0x28 as 576C70 sets it at creation: the definition's speed
+        // through the technologies (stance and formation come later).
+        let factor = a.kingdom.map_or(1.0, |k| crate::production::multiply_factor(world, k, &def.properties, "SPEED_MAX"));
+        let extras = self.extras.as_deref().expect("definition tables");
+        s.performer_value = performer_value_of(def, def.defense, s.max_health, def.speed_max * factor, &extras.means, self.rules.as_deref().expect("definition tables"));
+        // 57F4D0: every turret starts at yaw_start - pi/2 (wrapped once).
+        s.turrets = def.turrets.iter().map(|t| {
+            let yaw = wrap_once(t.yaw_start - FRAC_PI_2);
+            TurretState { yaw, prev: yaw, last_used: 0.0, active: false, aim: None }
+        }).collect();
+    }
+
     /// Bring the per-battle tables up to date (data change, new actors and
     /// organizations, kingdom teams, organization positions and engaged-by).
     pub(crate) fn prepare(&mut self, world: &mut World) {
@@ -1255,23 +1304,10 @@ impl CombatState {
             self.actors.resize_with(world.actors.len(), ActorCombat::default);
         }
         for a in &world.actors {
-            let s = &mut self.actors[a.id as usize];
-            if !s.initialized {
-                s.initialized = true;
-                s.max_health = crate::production::max_health(world, a.kingdom, a.def);
-                s.next_think = now + (a.id % 16) as f32 * DT;
-                let def = world.data.def(a.def);
-                // Mover +0x28 as 576C70 sets it at creation: the definition's speed
-                // through the technologies (stance and formation come later).
-                let factor = a.kingdom.map_or(1.0, |k| crate::production::multiply_factor(world, k, &def.properties, "SPEED_MAX"));
-                let extras = self.extras.as_deref().expect("definition tables");
-                s.performer_value = performer_value_of(def, def.defense, s.max_health, def.speed_max * factor, &extras.means, self.rules.as_deref().expect("definition tables"));
-                // 57F4D0: every turret starts at yaw_start - pi/2 (wrapped once).
-                s.turrets = world.data.def(a.def).turrets.iter().map(|t| {
-                    let yaw = wrap_once(t.yaw_start - FRAC_PI_2);
-                    TurretState { yaw, prev: yaw, last_used: 0.0, active: false, aim: None }
-                }).collect();
+            if !self.actors[a.id as usize].initialized {
+                self.initialize_actor(world, a);
             }
+            let s = &mut self.actors[a.id as usize];
             s.targeted = false;
             s.defended_by.clear();
         }
@@ -1524,7 +1560,7 @@ pub(crate) fn type_factor(world: &World, st: &CombatState, damage_type: u32, tar
     }
     // 501650 / 502440: the terrain's RESIST_DAMAGE and the technologies' too.
     let resist = |m: &crate::data::Modifier| m.kind.eq_ignore_ascii_case("RESIST_DAMAGE") && m.damage_type == Some(damage_type);
-    for p in terrain_properties(world, target) {
+    for p in terrain_properties(world, st, target) {
         for m in p.modifiers.iter().filter(|m| resist(m)) {
             add(m.amount);
         }
@@ -1558,7 +1594,7 @@ pub fn display_power(world: &World, actor: &crate::world::Actor, ability: &Weapo
 }
 
 fn target_defense(world: &World, st: &CombatState, target: &crate::world::Actor) -> f32 {
-    defense_with_terrain(world, st, target, terrain_properties(world, target).map(terrain_dv).sum())
+    defense_with_terrain(world, st, target, terrain_properties(world, st, target).map(terrain_dv).sum())
 }
 
 fn defense_with_terrain(world: &World, st: &CombatState, target: &crate::world::Actor, terrain: f32) -> f32 {
@@ -1582,22 +1618,38 @@ fn add_of(m: &crate::data::Modifier, attribute: &str) -> bool {
     m.kind.eq_ignore_ascii_case("ADD") && m.attribute.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(attribute))
 }
 
-/// `4D4130`: the properties of the terrain under a thing that may take them (gates:
-/// a Mover, not attached to a carrier), each applying when the thing has its
-/// required_properties (`4CEF10`). The original keeps them from tile change to tile
-/// change on the thing; this reads the tile at the time of asking.
-fn terrain_properties<'a>(world: &'a World, a: &'a crate::world::Actor) -> impl Iterator<Item = &'a crate::data::PropertyDef> {
-    terrain_properties_at(world, a, a.pos.truncate())
+/// 4D4130 asks Element 570560 for the terrain. An attached member takes
+/// its living organization's terrain (+F8), even while crossing a different
+/// tile. A detached member uses its own tile (54ECE0), but keeps the
+/// parent's shared properties (5784C0, 5787F0). 503680 suppresses duplicates.
+fn terrain_properties<'a>(world: &'a World, st: &'a CombatState, a: &'a crate::world::Actor) -> impl Iterator<Item = &'a crate::data::PropertyDef> {
+    let parent = attached_org(world, a).map(|o| world.orgs[o as usize].anchor);
+    let attached = parent.is_some() && crate::movement::element_is_attached(world, a.id);
+    let own = a.pos.truncate();
+    let pos = parent.filter(|_| attached).unwrap_or(own);
+    let pending = !attached && st.actor(a.id).is_some_and(|s| s.initial_terrain.is_some());
+    let eligible = move |p: &&crate::data::PropertyDef| !pending || p.required_properties.is_empty();
+    let shared = parent.filter(|_| !attached).into_iter()
+        .flat_map(move |p| terrain_properties_at(world, a, p))
+        .filter(move |p| !p.exclude_members && !terrain_properties_at(world, a, own).filter(eligible).any(|q| p.id == q.id));
+    terrain_properties_at(world, a, pos).filter(eligible).chain(shared)
+}
+
+fn terrain_variation(world: &World, pos: Vec2) -> Option<u16> {
+    let (x, y) = world.map.cell_of(pos)?;
+    world.map.cell_variation.get((y * world.map.width + x) as usize).copied()
+}
+
+fn terrain_data(world: &World, variation: u16) -> Option<&crate::map::TerrainVariationDef> {
+    world.map.variations.get(variation as usize).and_then(|id| world.data.terrain.find(id))
 }
 
 fn terrain_properties_at<'a>(world: &'a World, a: &'a crate::world::Actor, pos: Vec2) -> impl Iterator<Item = &'a crate::data::PropertyDef> {
     let def = world.data.def(a.def);
     let terrain = (def.speed_max > 0.0)
-        .then(|| world.map.cell_of(pos))
+        .then(|| terrain_variation(world, pos))
         .flatten()
-        .and_then(|(x, y)| world.map.cell_variation.get((y * world.map.width + x) as usize))
-        .and_then(|&v| world.map.variations.get(v as usize))
-        .and_then(|id| world.data.terrain.find(id));
+        .and_then(|v| terrain_data(world, v));
     terrain
         .into_iter()
         .flat_map(|t| t.properties.iter())
@@ -1609,12 +1661,114 @@ fn terrain_dv(p: &crate::data::PropertyDef) -> f32 {
     p.modifiers.iter().filter(|m| add_of(m, "DV")).map(|m| m.amount).sum()
 }
 
+/// InitExisting (4D7230) stores the recruit's terrain before PostCreate
+/// (4CF300 -> 581880) supplies the definition properties. 5035E0 therefore
+/// refuses terrain grants requiring those properties. Joining (5705A0)
+/// leaves +F8 unchanged. The regiment's own grants still arrive at 5784C0.
+pub(crate) fn member_initial_terrain(world: &mut World, actor: ActorId) {
+    let a = &world.actors[actor as usize];
+    let pos = a.pos.truncate();
+    if terrain_properties_at(world, a, pos).any(|p| !p.required_properties.is_empty()) {
+        world.combat.actors[actor as usize].initial_terrain = terrain_variation(world, pos);
+    }
+}
+
+/// 4D4130 compares TerrainData, not the cell or the variation. Until it
+/// changes there is no second eligibility test, even on detachment.
+fn refresh_initial_terrain(world: &mut World, actor: ActorId, pos: Vec2) -> bool {
+    let Some(previous) = world.combat.actor(actor).and_then(|s| s.initial_terrain) else { return false };
+    let old = terrain_data(world, previous);
+    let new = terrain_variation(world, pos).and_then(|v| terrain_data(world, v));
+    if old.zip(new).is_some_and(|(a, b)| a.terrain.eq_ignore_ascii_case(&b.terrain)) {
+        return true;
+    }
+    world.combat.actors[actor as usize].initial_terrain = None;
+    false
+}
+
+/// 5709D0 changes which terrain the element grants itself (570560).
+/// The regiment's shared grant stays in place. Only a non-duplicate
+/// local grant notifies the Performer on separation or return.
+pub(crate) fn member_attachment_changed(world: &mut World, actor: ActorId, attached: bool) {
+    let a = &world.actors[actor as usize];
+    let Some(o) = attached_org(world, a) else { return };
+    let (own, parent) = (a.pos.truncate(), world.orgs[o as usize].anchor);
+    let (before, after) = if attached { (own, parent) } else { (parent, own) };
+    local_terrain_changed(world, actor, before, after);
+}
+
+/// 4D6350 also runs 4D4130 on an element's own tile changes. Only a
+/// detached member reads its own tile (570560). Attached elements
+/// receive terrain changes from their moving regiment instead.
+pub(crate) fn member_moved(world: &mut World, actor: ActorId, before: Vec2) {
+    let a = &world.actors[actor as usize];
+    let Some(o) = attached_org(world, a) else { return };
+    let after = a.pos.truncate();
+    if world.map.cell_of(before) != world.map.cell_of(after) {
+        if crate::movement::element_is_attached(world, actor) {
+            let parent = world.orgs[o as usize].anchor;
+            refresh_initial_terrain(world, actor, parent);
+        } else {
+            local_terrain_changed(world, actor, before, after);
+        }
+    }
+}
+
+fn local_terrain_changed(world: &mut World, actor: ActorId, before: Vec2, after: Vec2) {
+    let a = &world.actors[actor as usize];
+    let Some(o) = attached_org(world, a) else { return };
+    if crate::transport::is_falling(world, actor) {
+        return;
+    }
+    let fixed = world.orgs[o as usize].anchor;
+    detached_terrain_changed(world, actor, before, after, false, fixed);
+}
+
+/// When detached, a change to one source leaves the other grant in
+/// place. An identical grant from that source takes over silently (5034F0).
+fn detached_terrain_changed(world: &mut World, actor: ActorId, before: Vec2, after: Vec2, parent_moved: bool, fixed: Vec2) {
+    let initial = world.combat.actor(actor).is_some_and(|s| s.initial_terrain.is_some());
+    if !parent_moved && initial && refresh_initial_terrain(world, actor, after) {
+        return;
+    }
+    let a = &world.actors[actor as usize];
+    let held: Vec<_> = terrain_properties_at(world, a, fixed)
+        .filter(|p| if parent_moved { !initial || p.required_properties.is_empty() } else { !p.exclude_members }).collect();
+    let changing = |pos| terrain_properties_at(world, a, pos)
+        .filter(|p| (!parent_moved || !p.exclude_members) && !held.iter().any(|q| p.id == q.id));
+    let old: Vec<_> = changing(before).filter(|p| parent_moved || !initial || p.required_properties.is_empty()).collect();
+    let new: Vec<_> = changing(after).collect();
+    if old.is_empty() && new.is_empty() {
+        return;
+    }
+    // 4D4130 compares the terrain records. Two distinct records can
+    // grant the same property, in which case the local grant is removed
+    // and re-applied. A variation of the same record triggers no callback.
+    let terrain = |p| terrain_variation(world, p).and_then(|v| terrain_data(world, v));
+    if terrain(before).zip(terrain(after)).is_some_and(|(x, y)| x.terrain.eq_ignore_ascii_case(&y.terrain)) {
+        return;
+    }
+    // 581810: the last removed grant still contributes its DV.
+    // A replacement grant supersedes this snapshot after applying (581630).
+    let retained = old.last().filter(|_| new.is_empty())
+        .map(|p| held.iter().map(|q| terrain_dv(q)).sum::<f32>() + terrain_dv(p));
+    if let Some(c) = world.combat.actors.get_mut(actor as usize) {
+        c.credit_speed_before_removal = None;
+        c.credit_terrain_dv = retained;
+    }
+}
+
 /// 4D4130 calls 579EB0 before withdrawing the organization's old terrain.
 /// Attached elements take the new terrain first (570560). The last old
 /// grant calls the Performer before recalculating DV (581810), while the
 /// duplicate new grant makes no callback (503680). Only the credit value
 /// can retain both modifiers. Actual damage always sees the current DV.
 pub(crate) fn member_terrain_changed(world: &mut World, actor: ActorId, before: Vec2, after: Vec2) {
+    if !crate::movement::element_is_attached(world, actor) {
+        let fixed = world.actors[actor as usize].pos.truncate();
+        return detached_terrain_changed(world, actor, before, after, true, fixed);
+    }
+    refresh_initial_terrain(world, actor, after);
     let a = &world.actors[actor as usize];
     let shared = |pos| terrain_properties_at(world, a, pos).filter(|p| !p.exclude_members);
     let old: Vec<_> = shared(before).collect();
@@ -2221,15 +2375,14 @@ fn attacks(world: &World, actor: ActorId, us: ActorId) -> bool {
     t == us || (our_org.is_some() && world.actors.get(t as usize).and_then(|x| x.org) == our_org)
 }
 
-/// The organization an actor is attached to (membership `+80` with its
-/// `+10` organization and the attached byte `+1C`).
+/// Live parent organization (Element +10), including a separated member.
 fn attached_org(world: &World, actor: &crate::world::Actor) -> Option<OrgId> {
     actor.org.filter(|&o| world.orgs.get(o as usize).is_some_and(|x| x.alive))
 }
 
-/// 52DD0D and 537583/53759D require the current attachment byte. A
-/// separated member retains its parent but uses its own Mind's priority.
-fn priority_org(world: &World, actor: &crate::world::Actor) -> Option<OrgId> {
+/// 570560, 52DD0D and 537583/53759D also require the current attachment
+/// byte (Element +1C) for shared terrain and Mind priority.
+fn member_org(world: &World, actor: &crate::world::Actor) -> Option<OrgId> {
     attached_org(world, actor).filter(|_| crate::movement::element_is_attached(world, actor.id))
 }
 
@@ -2243,7 +2396,7 @@ fn mind_aggressive(world: &World, st: &CombatState, t: TargetRef) -> bool {
         TargetRef::Org(o) => behavior(world, st, o).0,
         TargetRef::Actor(a) => {
             let Some(actor) = world.actors.get(a as usize) else { return false };
-            if let Some(o) = priority_org(world, actor) {
+            if let Some(o) = member_org(world, actor) {
                 return behavior(world, st, o).0;
             }
             let def = world.data.def(actor.def);
@@ -2286,14 +2439,14 @@ fn element_priority(world: &World, st: &CombatState, shooter: ActorId, target: A
     if !targetable(world, target) || !st.hostile(s.kingdom, t.kingdom) {
         return 0;
     }
-    let current = match priority_org(world, s) {
+    let current = match member_org(world, s) {
         Some(o) => st.orgs[o as usize].explicit.filter(|c| match c {
             TargetRef::Actor(a) => world.actors.get(*a as usize).is_none_or(|x| !world.data.def(x.def).has_component("WallComponent")),
             TargetRef::Org(_) => true,
         }),
         None => s.combat.target.map(TargetRef::Actor),
     };
-    let target_org = priority_org(world, t);
+    let target_org = member_org(world, t);
     let is_current = current.is_some_and(|c| c == TargetRef::Actor(target) || target_org.is_some_and(|o| c == TargetRef::Org(o)));
     if is_current && st.rules().kill_target_highest {
         return 6;
@@ -2527,7 +2680,7 @@ pub(crate) fn thing_is_fleeing(world: &World, t: TargetRef) -> bool {
             let c = world.combat.org(o);
             c.is_some_and(|c| c.routing.is_some())
                 || crate::orders::retreating(world, o)
-                || match crate::morale::regiment_state(world, o) {
+                || match crate::morale::reported_state(world, &world.combat, o) {
                     crate::morale::RegimentState::Move => true,
                     crate::morale::RegimentState::Kill => c.is_some_and(|c| c.kill_is_move),
                     _ => false,
@@ -3693,8 +3846,8 @@ fn advance_projectile(world: &mut World, st: &mut CombatState, i: usize, elapsed
 fn deliver(world: &mut World, st: &mut CombatState, shooter: ActorId, weapon: usize, target: Option<ActorId>, point: Vec2, event_kind: u32) {
     let data = world.data.clone();
     let w = &data.def(world.actors[shooter as usize].def).weapons[weapon];
-    // Body::Damage (0x5625C0) can still replace the hit record at zero
-    // health before BeginDeath. Only the death enqueue is deduplicated.
+    // Body::Damage (0x5625C0) can still replace the hit record and
+    // enqueue another death notice at zero health before BeginDeath.
     let present = target.filter(|&t| targetable(world, t));
     if w.area <= 0.0 {
         if let Some(t) = present {
@@ -3940,9 +4093,8 @@ fn apply_hit(world: &mut World, st: &mut CombatState, shooter: ActorId, w: &Weap
         h.push((now, amount));
     }
     let kingdom = world.actors[shooter as usize].kingdom;
-    if dead && !st.actors[target as usize].queued_death && !zero_health(world, st, kingdom, target) {
-        st.actors[target as usize].queued_death = true;
-        st.deaths.push(target);
+    if dead {
+        queue_zero_health(world, st, kingdom, target);
     }
     // ABILITY_EFFECT modifiers of the shooter (special operations): their
     // ADD_DAMAGE (type factor x amount) joins every attack of the type.
@@ -3954,9 +4106,8 @@ fn apply_hit(world: &mut World, st: &mut CombatState, shooter: ActorId, w: &Weap
                 let now_dead = new_health <= 0.0;
                 crate::movement::set_actor_health_and_siege(world, st, target, new_health, None);
                 world.events.push(Event::Hit { target, damage: add });
-                if now_dead && !st.actors[target as usize].queued_death && !zero_health(world, st, kingdom, target) {
-                    st.actors[target as usize].queued_death = true;
-                    st.deaths.push(target);
+                if now_dead {
+                    queue_zero_health(world, st, kingdom, target);
                 }
             }
         }
@@ -3996,6 +4147,16 @@ fn apply_hit(world: &mut World, st: &mut CombatState, shooter: ActorId, w: &Weap
                 crate::morale::lose_kind(world, st, o, amount, 0);
             }
         }
+    }
+}
+
+/// 5625C0 -> 4F1A90: each damage record leaving a destructible body at
+/// zero adds a notice at the head, even if an earlier hit also killed it.
+/// Filter repeated notices at BeginDeath so the last hit determines order.
+fn queue_zero_health(world: &mut World, st: &mut CombatState, kingdom: Option<KingdomId>, target: ActorId) {
+    if st.actors[target as usize].queued_death || !zero_health(world, st, kingdom, target) {
+        st.actors[target as usize].queued_death = true;
+        st.deaths.push(target);
     }
 }
 
@@ -4088,9 +4249,8 @@ pub(crate) fn damage_from_kingdom(world: &mut World, st: &mut CombatState, kingd
     }
     st.actors[i].last_hit = None;
     st.actors[i].last_damage = Some((amount, damage_type));
-    if dead && !st.actors[i].queued_death && !zero_health(world, st, Some(kingdom), target) {
-        st.actors[i].queued_death = true;
-        st.deaths.push(target);
+    if dead {
+        queue_zero_health(world, st, Some(kingdom), target);
     }
 }
 
@@ -4109,10 +4269,29 @@ pub(crate) fn periodic_damage(world: &mut World, st: &mut CombatState, target: A
     }
     st.actors[i].last_hit = None;
     st.actors[i].last_damage = Some((amount, Some(damage_type)));
-    if dead && !st.actors[i].queued_death && !zero_health(world, st, None, target) {
-        st.actors[i].queued_death = true;
-        st.deaths.push(target);
+    if dead {
+        queue_zero_health(world, st, None, target);
     }
+}
+
+/// 57CCC5 shares the existing regiment's properties with the arrival,
+/// after the initial 5788B0 value calculation. A reinforcement can enter
+/// before the next combat pass initializes its Body and Performer.
+pub(crate) fn inherit_level_health(world: &mut World, member: ActorId) {
+    let Some(a) = world.actor(member) else { return };
+    if !level_of(world, &world.combat, a).is_some_and(|l| l.health != 0.) {
+        return;
+    }
+    let mut st = std::mem::take(&mut world.combat);
+    let i = member as usize;
+    if st.actors.len() <= i {
+        st.actors.resize_with(i + 1, ActorCombat::default);
+    }
+    if !st.actors[i].initialized {
+        st.initialize_actor(world, &world.actors[i]);
+    }
+    refresh_max_health(world, &mut st, member);
+    world.combat = st;
 }
 
 /// Maximum health from the definition, the regiment's level and the
@@ -4335,10 +4514,34 @@ pub(crate) fn remove_actor_technologies(world: &mut World, actor: ActorId) {
     world.combat = st;
 }
 
+/// 579A90 -> 581810. Removing the shared entrenchment property notifies
+/// each recipient before recalculating its defense. Subsequent properties
+/// can refresh this value again, independently of the live damage formula.
+pub(crate) fn leave_entrenchment(world: &mut World, o: OrgId) {
+    let Some(org) = world.combat.orgs.get_mut(o as usize) else { return };
+    org.rest_since = None;
+    if !std::mem::take(&mut org.entrenched) {
+        return;
+    }
+    let Some(extras) = world.combat.extras.clone() else { return };
+    for &id in &world.orgs[o as usize].members {
+        let a = &world.actors[id as usize];
+        let dv = extras.def(a.def).entrench_dv;
+        if dv == 0.0 {
+            continue;
+        }
+        let terrain = terrain_properties(world, &world.combat, a).map(terrain_dv).sum::<f32>();
+        if let Some(c) = world.combat.actors.get_mut(id as usize) {
+            c.credit_speed_before_removal = None;
+            c.credit_terrain_dv = Some(terrain + dv);
+        }
+    }
+}
+
 /// 4D01E0(actor, 0) reads Performer +60 for an individual combatant.
 /// 57E430 passes Body +18 (defense including DV) and +14 (maximum health)
 /// to 45E090. Use the speed before BeginDeath drops stance and membership.
-fn credit_value(world: &World, actor: ActorId) -> f32 {
+pub(crate) fn credit_value(world: &World, actor: ActorId) -> f32 {
     let st = &world.combat;
     let body = &world.actors[actor as usize];
     let def = world.data.def(body.def);
@@ -4347,7 +4550,29 @@ fn credit_value(world: &World, actor: ActorId) -> f32 {
     let health = st.actor(actor).map_or(def.health, |s| s.max_health);
     let speed = st.actor(actor).and_then(|s| s.credit_speed_before_removal)
         .unwrap_or_else(|| crate::movement::actor_max_speed(world, actor));
-    performer_value_of(def, defense, health, speed, &st.extras().means, st.rules())
+    let multiplier = crate::special_ops::mods(world, actor).map_or(1.0, |m| (1.0 + m.recharge).max(st.rules().clamp_multiply));
+    performer_value_with_modifiers(def, defense, health, speed, &st.extras().means, st.rules(), |w| {
+        (shooter_power(world, st, body, w), credit_cycle(w, multiplier))
+    })
+}
+
+/// 4D57C0 computes XP from the original values (571960) and awards it
+/// (4CE770) before 4CEB40 -> 578F10 reads the killer's Performer again.
+/// A promotion can therefore affect the morale gain on this very kill.
+fn award_member_kill(
+    world: &mut World, st: &mut CombatState, org: OrgId, killer: ActorId, amount: f32, killer_value: f32, victim_value: f32,
+) {
+    let level = st.orgs[org as usize].level;
+    crate::morale::award(world, st, org, amount);
+    let source = if level != st.orgs[org as usize].level {
+        std::mem::swap(&mut world.combat, st);
+        let promoted = credit_value(world, killer);
+        std::mem::swap(&mut world.combat, st);
+        promoted
+    } else {
+        killer_value
+    };
+    crate::morale::slayer(world, st, org, source, victim_value);
 }
 
 /// 4D7960: a Body (+60) with no Character (+68) or Aircraft (+BC)
@@ -4371,6 +4596,9 @@ fn process_deaths(world: &mut World, st: &mut CombatState) {
     // fatalities in a single impact take their animation draws in reverse
     // hit order. Newly queued deaths must also survive the callbacks.
     while let Some(v) = st.deaths.pop() {
+        if !world.actors[v as usize].alive {
+            continue;
+        }
         let victim_def = world.actors[v as usize].def;
         let def = data.def(victim_def);
         // 4D57C0 kill credit: last hostile damage within KillCreditTimeout.
@@ -4381,6 +4609,7 @@ fn process_deaths(world: &mut World, st: &mut CombatState) {
             .filter(|&k| st.hostile(world.actors[k as usize].kingdom, world.actors[v as usize].kingdom));
         std::mem::swap(&mut world.combat, st);
         let credit = killer.map(|k| (k, credit_value(world, k), credit_value(world, v)));
+        crate::zones::begin_death(world, v);
         // 4D7B3D sets Dead and 4D6792 clears UnderSiege before Character
         // selects the die set (563B49). Only a non-interruptible animation
         // defers that stance change (563909), retaining the prior set.
@@ -4406,6 +4635,7 @@ fn process_deaths(world: &mut World, st: &mut CombatState) {
         crate::production::stop_on_death(world, v);
         performer::cancel(world, st, v);
         crate::movement::ground_mover_died(world, v);
+        defender::begin_death(world, st, v);
         world.set_activity(v, Activity::Dying);
         crate::movement::refresh_death_placement(world, v);
         world.events.push(Event::Died { actor: v });
@@ -4448,9 +4678,10 @@ fn process_deaths(world: &mut World, st: &mut CombatState) {
                 &rules,
             );
             if let Some(ko) = killer_org {
-                crate::morale::award(world, st, ko, amount);
                 if victim_org.is_some() {
-                    crate::morale::slayer(world, st, ko, killer_value, victim_value);
+                    award_member_kill(world, st, ko, k, amount, killer_value, victim_value);
+                } else {
+                    crate::morale::award(world, st, ko, amount);
                 }
             }
         }
@@ -4458,18 +4689,32 @@ fn process_deaths(world: &mut World, st: &mut CombatState) {
         if let Some(o) = victim_org {
             let oi = o as usize;
             crate::movement::member_speed_removed(world, st, o, v);
+            let had_level_health = level_of(world, st, &world.actors[v as usize]).is_some_and(|l| l.health != 0.);
             world.orgs[oi].members.retain(|&m| m != v);
             world.actors[v as usize].org = None;
-            world.actors[v as usize].slot = None;
+            // 57CD70 withdraws the owner's properties from this member.
+            // A changed HEALTH multiplier runs 561D40 even on a dying
+            // body. Its minimum of one does not undo BeginDeath.
+            if had_level_health {
+                refresh_max_health(world, st, v);
+            }
+            // 57CE09..57CF17 clears the slot, then applies morale loss
+            // before publishing the new living count or selecting a leader.
+            // Even the last casualty can break the formation and award
+            // rout experience before the organization is destroyed.
+            let loss = def.morale_value * rules.morale_death_factor;
+            crate::morale::lose(world, st, o, loss);
+            // The banner step on promotion reads the surviving Movers'
+            // current shared speed properties, including targeted.
+            std::mem::swap(&mut world.combat, st);
             crate::movement::replace_lost_leader(world, o, v);
+            std::mem::swap(&mut world.combat, st);
+            world.actors[v as usize].slot = None;
             st.orgs[oi].living = {
                 let line = &world.data.def(world.orgs[oi].def).slot_morale_line;
                 world.orgs[oi].members.iter().filter(|&&m| world.actors.get(m as usize).is_some_and(|a| a.alive && !a.removed && (line.is_empty() || a.slot.is_some_and(|i| line.get(i as usize).copied().unwrap_or(false))))).count() as i32
             };
-            let loss = def.morale_value * rules.morale_death_factor;
-            if world.orgs[oi].members.iter().any(|&m| alive(world, m)) {
-                crate::morale::lose(world, st, o, loss);
-            } else {
+            if !world.orgs[oi].members.iter().any(|&m| alive(world, m)) {
                 destroy_org(world, st, o, killer);
             }
         }
@@ -4490,6 +4735,7 @@ fn destroy_org(world: &mut World, st: &mut CombatState, o: OrgId, killer: Option
     st.orgs[oi].routing = None;
     world.orgs[oi].alive = false;
     world.orgs[oi].order = Order::Idle;
+    crate::economy::org_died(world, o);
     world.events.push(Event::OrgDestroyed { org: o });
     let killer = killer.or_else(|| {
         st.orgs[oi].last_hit.filter(|(_, t)| world.time - *t <= rules.kill_credit_timeout).map(|(k, _)| k)
@@ -4506,16 +4752,62 @@ fn destroy_org(world: &mut World, st: &mut CombatState, o: OrgId, killer: Option
     }
 }
 
-/// `4D01E0` of an organization: its `+6C` maximum combat value (the slot
-/// definitions' values, members and vacant slots alike).
-pub fn org_value(world: &World, st: &CombatState, o: OrgId) -> f32 {
+/// 4D01E0 -> 578C00(0) reads the stored maximum, even during a kill
+/// before the next maintenance callback can see the vacant slot.
+pub fn org_value(_world: &World, st: &CombatState, o: OrgId) -> f32 {
+    st.org(o).map_or(0.0, |s| s.maximum_combat_value)
+}
+
+/// 5788B0. A live member contributes Performer +60, including Defender
+/// abilities. Only a vacant slot uses the recruit definition's +1E4.
+/// 57CBF4 runs before the arriving member inherits formation properties.
+pub(crate) fn refresh_org_value(world: &mut World, o: OrgId, joining: Option<ActorId>) {
+    let st = &world.combat;
+    if !st.org(o).is_some_and(|s| s.initialized) || st.extras.is_none() {
+        return;
+    }
     let org = &world.orgs[o as usize];
     let def = world.data.def(org.def);
     let ex = st.extras();
-    if def.slots.is_empty() {
-        return org.members.iter().map(|&m| ex.def(world.actors[m as usize].def).combat_value).sum();
+    let mut current = 0.0;
+    let mut maximum = 0.0;
+    let slots = if def.slots.is_empty() { org.members.len() } else { def.slots.len() };
+    for slot in 0..slots {
+        let member = org.members.iter().enumerate().find_map(|(i, &id)| {
+            let a = world.actors.get(id as usize)?;
+            let index = if def.slots.is_empty() { i } else { a.slot.map_or(i, usize::from) };
+            (a.alive && !a.removed && index == slot).then_some(a)
+        });
+        let value = if let Some(a) = member {
+            let d = world.data.def(a.def);
+            // 4D21A0 leaves +74 unassembled during construction and
+            // unpacking. The occupied slot does not use its truck value.
+            if !Components::of(d).performer || crate::zones::unpacking(world, a.id)
+                || world.books.actor(a.id).is_some_and(|b| b.constructing)
+            {
+                continue;
+            }
+            let health = st.actor(a.id).map_or(d.health, |s| s.max_health);
+            let value = if Some(a.id) == joining {
+                st.actor(a.id).filter(|s| s.initialized).map_or(ex.def(a.def).performer_value, |s| s.performer_value)
+            } else {
+                credit_value(world, a.id)
+            };
+            let ratio = if health > 0.0 { x87::div(ld(a.health), ld(health)) } else { 1.0 };
+            current = fstp(x87::add(x87::mul(ratio, ld(value)), ld(current)));
+            value
+        } else {
+            let Some(id) = crate::production::slot_element(world, o, slot).filter(|&d| d != crate::data::NO_DEF) else { continue };
+            if !Components::of(world.data.def(id)).performer {
+                continue;
+            }
+            ex.def(id).combat_value
+        };
+        maximum = fstp(x87::add(ld(value), ld(maximum)));
     }
-    def.slots.iter().filter(|(d, _)| *d != u32::MAX).map(|(d, _)| ex.def(*d).combat_value).sum()
+    let s = &mut world.combat.orgs[o as usize];
+    s.current_combat_value = current;
+    s.maximum_combat_value = maximum;
 }
 
 /// Dying -> Dead after the death clip; corpse removed after rot + sink.
@@ -4548,6 +4840,151 @@ pub fn org_state(world: &World, org: OrgId) -> Option<&OrgCombat> {
 #[cfg(test)]
 mod native_tests {
     use super::*;
+
+    #[test]
+    fn reinforcements_inherit_an_existing_level_at_enrollment() {
+        use crate::data::{Def, ExperienceLevel, Modifier};
+        use crate::world::Organization;
+
+        // Expanded v16.1: the two replacements in 2857 at T11221
+        // and T11285 arrive at full promoted health in their first frame.
+        for (health, expected) in [(200., 0x4351_ffff), (150., 0x431d_8000)] {
+            let soldier = Def {
+                class: Some(DefClass::Member), health, speed_max: 2.5, morale_value: 5.,
+                weapons: vec![Weapon { damage: 10., range: 12., recharge: 2., ..Default::default() }],
+                ..Default::default()
+            };
+            let regiment = Def {
+                class: Some(DefClass::Organization), leader_slot: Some(0),
+                slots: vec![(0, [0., 0.]), (0, [2., 0.])],
+                experience_levels: vec![ExperienceLevel::default(), ExperienceLevel {
+                    required: 1., modifiers: vec![Modifier {
+                        kind: "MULTIPLY".into(), attribute: Some("HEALTH".into()), amount: 0.05, ..Default::default()
+                    }],
+                }],
+                ..Default::default()
+            };
+            let data = GameData { defs: vec![soldier, regiment], ..Default::default() };
+            let map = crate::map::GameMap { width: 16, height: 16, cell_size: 2., flags: vec![0; 256], ..Default::default() };
+            let mut world = World::empty(data.into(), map.into(), 1);
+            let anchor = Vec2::splat(8.);
+            let leader = world.spawn_actor_no_overlaps(0, Some(0), anchor.extend(0.), 0.);
+            world.actors[leader as usize].org = Some(0);
+            world.actors[leader as usize].slot = Some(0);
+            world.orgs.push(Organization {
+                id: 0, def: 1, kingdom: 0, members: vec![leader], hq: None, order: Order::Idle,
+                anchor, heading: 0., morale: 10., experience: 1., alive: true,
+            });
+            let mut st = CombatState::default();
+            st.prepare(&mut world);
+            assert_eq!(st.orgs[0].level, 1);
+            world.combat = st;
+            let recruit = crate::production::spawn_member(&mut world, 0, 1).unwrap();
+            assert_eq!(world.actors[recruit as usize].health.to_bits(), expected);
+            assert_eq!(world.combat.actor(recruit).unwrap().max_health.to_bits(), expected);
+            let mut st = std::mem::take(&mut world.combat);
+            st.prepare(&mut world);
+            for id in [leader, recruit] {
+                assert_eq!(st.actor(id).unwrap().max_health.to_bits(), expected);
+                assert_eq!(world.actors[id as usize].health.to_bits(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn dying_member_loses_the_regiment_health_bonus_without_reviving() {
+        use crate::data::{Def, ExperienceLevel, Modifier};
+        use crate::world::Organization;
+
+        // Expanded v16.1, 3267 gains 5% at T10959. Its T11053 death
+        // removes that property and changes 0/157.5 to 1/150. Without
+        // a HEALTH change there is no recalculation and zero stays zero.
+        for (bonus, promoted_max, dead_health) in [(0.05, 157.5, 1.), (0., 150., 0.)] {
+            let member = Def {
+                class: Some(DefClass::Member), health: 150., destructible: true,
+                components: 1 | (1 << crate::character::SLOT), morale_value: 5., ..Default::default()
+            };
+            let regiment = Def {
+                class: Some(DefClass::Organization), slots: vec![(0, [0.; 2]); 2],
+                experience_levels: vec![ExperienceLevel::default(), ExperienceLevel {
+                    required: 1., modifiers: vec![Modifier {
+                        kind: "MULTIPLY".into(), attribute: Some("HEALTH".into()), amount: bonus, ..Default::default()
+                    }],
+                }],
+                ..Default::default()
+            };
+            let data = GameData { defs: vec![member, regiment], ..Default::default() };
+            let mut world = World::empty(data.into(), Default::default(), 1);
+            let mut members = Vec::new();
+            for slot in 0..2 {
+                let id = world.spawn_actor_no_overlaps(0, Some(0), glam::Vec3::X * slot as f32, 0.);
+                world.actors[id as usize].org = Some(0);
+                world.actors[id as usize].slot = Some(slot);
+                members.push(id);
+            }
+            let (survivor, victim) = (members[0] as usize, members[1] as usize);
+            world.orgs.push(Organization {
+                id: 0, def: 1, kingdom: 0, members, hq: None, order: Order::Idle,
+                anchor: Vec2::ZERO, heading: 0., morale: 10., experience: 0., alive: true,
+            });
+            let mut st = CombatState::default();
+            st.prepare(&mut world);
+            crate::morale::award(&mut world, &mut st, 0, 1.);
+            assert_eq!(st.actors[victim].max_health, promoted_max);
+            world.actors[victim].health = 0.;
+            queue_other_deaths(&mut world, &mut st);
+            process_deaths(&mut world, &mut st);
+            assert_eq!(st.actors[survivor].max_health, promoted_max);
+            assert_eq!(st.actors[victim].max_health, 150.);
+            assert_eq!(world.actors[victim].health, dead_health);
+            assert_eq!(world.actors[victim].activity, Activity::Dying);
+            assert!(!world.actors[victim].alive);
+            assert_eq!(world.actors[victim].org, None);
+        }
+    }
+
+    #[test]
+    fn repeated_lethal_hits_use_last_hit_order_but_begin_death_only_once() {
+        use crate::data::{DeathClip, Def};
+
+        // Expanded v16.1 extended control T7692. Two impacts traverse the
+        // same two victims in opposite orders. The last hit on 2975 takes
+        // the first die roll (3 s), then 2962 takes the second (1 s).
+        let clip = |id: &str, length| DeathClip {
+            id: id.into(), length, weight: 1., damage_filter: 0., damage_threshold: 0.,
+        };
+        let def = Def {
+            class: Some(DefClass::Member), health: 10., destructible: true,
+            components: 1 | (1 << crate::character::SLOT), rot_time: 5., sink_time: 3.,
+            death_clips: vec![clip("die1", 1.), clip("die2", 3.)], ..Default::default()
+        };
+        let data = GameData { defs: vec![def], damage_types: vec!["gunfire".into()], ..Default::default() };
+        let mut world = World::empty(data.into(), Default::default(), 1);
+        let source = world.spawn_actor_no_overlaps(0, None, glam::Vec3::ZERO, 0.);
+        let a = world.spawn_actor_no_overlaps(0, None, glam::Vec3::X, 0.);
+        let b = world.spawn_actor_no_overlaps(0, None, glam::Vec3::Y, 0.);
+        let mut st = CombatState::default();
+        st.prepare(&mut world);
+        world.time = 7692. * DT;
+        for (damage, targets) in [(19., [b, a]), (13., [a, b])] {
+            let weapon = Weapon { damage, ..Default::default() };
+            for target in targets {
+                apply_hit(&mut world, &mut st, source, &weapon, target, 1., 2);
+            }
+        }
+        world.native_rng.state = 0xb021_5197;
+        process_deaths(&mut world, &mut st);
+        let deaths: Vec<_> = world.events.iter().filter_map(|e| match e {
+            Event::Died { actor } => Some(*actor),
+            _ => None,
+        }).collect();
+        assert_eq!(deaths, [b, a]);
+        assert_eq!(world.native_rng.state, 0x2c29_636d);
+        for (actor, tick) in [(a, 7708.), (b, 7740.)] {
+            assert_eq!(st.actors[actor as usize].dead_at, tick * DT);
+            assert_eq!(st.actors[actor as usize].remove_at, (tick + 128.) * DT);
+        }
+    }
 
     #[test]
     fn death_uses_the_active_stances_thresholds_and_duration() {
@@ -4755,12 +5192,57 @@ mod native_tests {
     }
 
     #[test]
+    fn smoke_barrage_changes_the_live_regiment_value() {
+        use crate::data::Def;
+        // LastFilm_0 tick 5642. Regiment 2639, British mechanized
+        // infantry on city terrain, after Smoke Barrage at tick 5630.
+        let (world, _, _) = credit_scene();
+        let means = &world.combat.extras().means;
+        let rules = world.combat.rules();
+        let w = |damage, range, area, recharge| Weapon { damage, range, area, recharge, ..Default::default() };
+        let row = |health, defense, speed_max, weapons| Def { health, defense, speed_max, weapons, ..Default::default() };
+        let rifle = row(200., 5., 2.5, vec![w(10., 12., 0., 3.), w(20., 9., 2., 15.)]);
+        let tank = row(300., 4., 3.5, vec![w(50., 18., 1., 6.)]);
+        let mg = row(150., 5., 2.5, vec![w(15., 12., 1.5, 2.)]);
+        let track = row(250., 3., 4.5, vec![w(14., 14., 1.5, 2.)]);
+        let car = row(250., 2., 4.5, vec![w(12., 14., 1.5, 2.)]);
+        let mut total = 0.0f32;
+        for d in [&rifle, &rifle, &rifle, &rifle, &tank, &mg, &track, &track, &car] {
+            total += performer_value_with_modifiers(d, d.defense, d.health, d.speed_max * 0.5, means, rules, |w| {
+                (w.damage, credit_cycle(w, 0.5))
+            });
+        }
+        assert_eq!(total.to_bits(), 0x4340_3590);
+        // A faster recharge cannot shorten the animation or its reload.
+        let fast = Weapon { recharge: 2., reload_time: 0.25, attack_clips: vec![[1.5, 0.]], ..Default::default() };
+        assert_eq!(credit_cycle(&fast, 2.), 1.75);
+        assert_eq!(credit_cycle(&fast, 1.), 2.);
+    }
+
+    #[test]
+    fn entrenchment_removal_updates_credit_before_defense() {
+        let (mut world, soldier, _) = credit_scene();
+        world.orgs[0].anchor = Vec2::new(3., 1.);
+        world.combat.orgs[0].entrenched = true;
+        Arc::make_mut(world.combat.extras.as_mut().unwrap()).defs[0].entrench_dv = 4.;
+        let defense = |w: &World| display_defense(w, &w.actors[soldier as usize]);
+        let before = (defense(&world), credit_value(&world, soldier));
+        world.combat.actors[soldier as usize].credit_speed_before_removal = Some(2.25);
+        leave_entrenchment(&mut world, 0);
+        assert_eq!(defense(&world), before.0 - 4.);
+        assert_eq!(world.combat.actors[soldier as usize].credit_speed_before_removal, None);
+        assert_eq!(credit_value(&world, soldier), before.1);
+        world.combat.actors[soldier as usize].credit_terrain_dv = None;
+        assert!(credit_value(&world, soldier) < before.1);
+    }
+
+    #[test]
     fn kill_credit_uses_current_defense_for_infantry_in_cover() {
         // LastFilm_0, Expanded 16.1, tick 5463. The paratrooper has +4 DV
         // from cover. The armored car on covered terrain is ineligible.
         let (mut world, soldier, vehicle) = credit_scene();
         for (x, expected) in [(1., 0x4222_4db6), (3., 0x4222_551e)] {
-            world.actors[soldier as usize].pos.x = x;
+            world.orgs[0].anchor.x = x;
             world.orgs[0].morale = 40.;
             let (killer, victim) = (credit_value(&world, soldier), credit_value(&world, vehicle));
             let mut st = std::mem::take(&mut world.combat);
@@ -4768,6 +5250,225 @@ mod native_tests {
             world.combat = st;
             assert_eq!(world.orgs[0].morale.to_bits(), expected);
         }
+    }
+
+    #[test]
+    fn attached_infantry_use_regiment_terrain_until_detached() {
+        // Expanded 16.1, LastFilm_1 tick 7659. The member crossed into
+        // forest, but its entrenched regiment was still on open ground.
+        let (mut world, _, _) = credit_scene();
+        let member = world.spawn_actor(3, Some(0), glam::Vec3::new(1., 1., 0.), 0.);
+        world.actors[member as usize].org = Some(0);
+        world.orgs[0].members.push(member);
+        world.orgs[0].anchor = Vec2::new(3., 1.);
+        world.combat.orgs[0].entrenched = true;
+        Arc::make_mut(world.combat.extras.as_mut().unwrap()).defs[3].entrench_dv = 4.;
+        let defense = |w: &World| display_defense(w, &w.actors[member as usize]);
+        assert_eq!(defense(&world), 5.);
+        let hit = damage_amount(14., f32::from_bits(0x3f4a_3d70), 1., defense(&world), 1., 0x8000, 1.);
+        assert_eq!((200. - hit).to_bits(), 0x4341_f0a4);
+
+        // The second member is outside the synthetic regiment's zone.
+        // Its parent remains valid while its own tile supplies cover.
+        let mut engine = crate::zones::Engine::new(&world).unwrap();
+        engine.observe(&world);
+        assert_eq!(engine.attached(member), Some(false));
+        world.fog.engine = Some(engine);
+        assert_eq!(defense(&world), 9.);
+    }
+
+    #[test]
+    fn terrain_eligibility_waits_for_a_change_from_the_recruits_initial_terrain() {
+        let (mut world, _, _) = credit_scene();
+        let (forest, grass, edge) = (Vec2::new(1., 1.), Vec2::new(3., 1.), Vec2::new(3., 3.));
+        let member = world.spawn_actor(3, None, forest.extend(0.), 0.);
+        world.actors[member as usize].org = Some(0);
+        world.orgs[0].members.push(member);
+        world.orgs[0].anchor = grass;
+        member_initial_terrain(&mut world, member);
+        let mut engine = crate::zones::Engine::new(&world).unwrap();
+        engine.observe(&world);
+        assert_eq!(engine.attached(member), Some(false));
+        world.fog.engine = Some(engine);
+        let defense = |w: &World| display_defense(w, &w.actors[member as usize]);
+        // T4235: the element detached before taking its first step
+        // across a tile boundary. The original forest grant was refused.
+        member_attachment_changed(&mut world, member, false);
+        assert_eq!(defense(&world), 1.);
+        // A different variation of the same TerrainData keeps +F8.
+        let terrain = &mut Arc::make_mut(&mut world.data).terrain.variations;
+        let forest_def = terrain["forest"].clone();
+        terrain.insert("city_edge".into(), forest_def);
+        world.actors[member as usize].pos = edge.extend(0.);
+        member_moved(&mut world, member, forest);
+        assert_eq!(defense(&world), 1.);
+        // The shared grant is independent and should never be doubled.
+        world.orgs[0].anchor = forest;
+        member_terrain_changed(&mut world, member, grass, forest);
+        assert_eq!(defense(&world), 5.);
+        world.orgs[0].anchor = grass;
+        member_terrain_changed(&mut world, member, forest, grass);
+        assert_eq!(defense(&world), 1.);
+        world.actors[member as usize].pos = grass.extend(0.);
+        member_moved(&mut world, member, edge);
+        world.actors[member as usize].pos = forest.extend(0.);
+        member_moved(&mut world, member, grass);
+        assert_eq!(defense(&world), 5.);
+    }
+
+    #[test]
+    fn detached_infantry_keep_one_copy_of_shared_regiment_cover() {
+        let (mut world, _, _) = credit_scene();
+        let (forest, grass, city) = (Vec2::new(1., 1.), Vec2::new(3., 1.), Vec2::new(1., 3.));
+        let member = world.spawn_actor(3, None, grass.extend(0.), 0.);
+        world.actors[member as usize].org = Some(0);
+        world.orgs[0].members.push(member);
+        world.orgs[0].anchor = forest;
+        let mut st = std::mem::take(&mut world.combat);
+        st.prepare(&mut world);
+        world.combat = st;
+        let mut engine = crate::zones::Engine::new(&world).unwrap();
+        engine.observe(&world);
+        assert_eq!(engine.attached(member), Some(false));
+        world.fog.engine = Some(engine);
+        let defense = |w: &World| display_defense(w, &w.actors[member as usize]);
+        // T8636 and T8700: an arriving infantryman has not reached
+        // the regiment's forest yet. The shared grant is already active.
+        assert_eq!(defense(&world), 5.);
+        let covered = credit_value(&world, member);
+        world.actors[member as usize].pos = forest.extend(0.);
+        member_moved(&mut world, member, grass);
+        assert_eq!(defense(&world), 5.);
+        world.actors[member as usize].pos = city.extend(0.);
+        member_moved(&mut world, member, forest);
+        assert_eq!(defense(&world), 9.);
+        world.actors[member as usize].pos = grass.extend(0.);
+        member_moved(&mut world, member, city);
+        assert_eq!(defense(&world), 5.);
+        world.orgs[0].anchor = grass;
+        member_terrain_changed(&mut world, member, forest, grass);
+        assert_eq!(defense(&world), 1.);
+        assert_eq!(credit_value(&world, member), covered);
+    }
+
+    #[test]
+    fn rejoining_on_open_ground_keeps_local_cover_only_for_kill_credit() {
+        let (mut world, _, _) = credit_scene();
+        let member = world.spawn_actor(3, Some(0), glam::Vec3::new(1., 1., 0.), 0.);
+        world.actors[member as usize].org = Some(0);
+        world.orgs[0].members.push(member);
+        world.orgs[0].anchor = Vec2::new(3., 1.);
+        let mut st = std::mem::take(&mut world.combat);
+        st.prepare(&mut world);
+        world.combat = st;
+        let mut engine = crate::zones::Engine::new(&world).unwrap();
+        engine.observe(&world);
+        assert_eq!(engine.attached(member), Some(false));
+        world.fog.engine = Some(engine);
+        let covered = credit_value(&world, member);
+        // Expanded 16.1: the detached element rejoined at T8308.
+        // Make it leader here to force that same attachment transition.
+        world.orgs[0].members.swap(0, 1);
+        assert_eq!(crate::fog::element_refresh(&mut world, member), Some((false, true)));
+        let defense = display_defense(&world, &world.actors[member as usize]);
+        assert_eq!(defense, 1.);
+        assert_eq!(credit_value(&world, member), covered);
+        let mut st = std::mem::take(&mut world.combat);
+        world.orgs[0].morale = f32::from_bits(0x4204_2f66);
+        crate::morale::slayer(&mut world, &mut st, 0, 24.121986, covered);
+        assert_eq!(world.orgs[0].morale.to_bits(), 0x4206_168e, "tick 8329");
+        world.combat = st;
+        world.orgs[0].members.swap(0, 1);
+        assert_eq!(crate::fog::element_refresh(&mut world, member), Some((true, false)));
+        assert_eq!(world.combat.actors[member as usize].credit_terrain_dv, None);
+    }
+
+    fn infantry_credit_scene() -> (World, ActorId) {
+        let (mut world, _, _) = credit_scene();
+        let means = world.combat.extras().means;
+        let data = Arc::make_mut(&mut world.data);
+        data.defs[0].morale_value = 45.;
+        let def = &mut data.defs[3];
+        def.speed_max = 2.5;
+        def.health = 150.;
+        def.weapons[0].damage = 14.;
+        def.weapons[0].area = 1.5;
+        def.weapons[0].recharge = 2.;
+        let forest = Vec2::new(1., 1.);
+        let grass = Vec2::new(3., 1.);
+        let member = world.spawn_actor(3, Some(0), forest.extend(0.), 0.);
+        world.actors[member as usize].org = Some(0);
+        world.orgs[0].members.push(member);
+        world.orgs[0].anchor = grass;
+        let mut st = std::mem::take(&mut world.combat);
+        st.prepare(&mut world);
+        Arc::make_mut(st.extras.as_mut().unwrap()).means = means;
+        world.combat = st;
+        (world, member)
+    }
+
+    #[test]
+    fn promotion_updates_the_killers_power_before_the_same_kills_morale_gain() {
+        let (mut world, member) = infantry_credit_scene();
+        world.orgs[0].morale = f32::from_bits(0x41f6_9563);
+        world.orgs[0].experience = 149.5;
+        let before = credit_value(&world, member);
+        let mut st = std::mem::take(&mut world.combat);
+        Arc::make_mut(st.extras.as_mut().unwrap()).defs[2].levels = vec![
+            ExperienceLevel::default(),
+            ExperienceLevel { required: 150., av: 4., dv: 1., health: 0.05, ..Default::default() },
+        ];
+        // T10959: XP uses the old power (14). The level 1 bonus is
+        // already active when 578F10 scores this defeat for morale.
+        let victim = 18.747921;
+        let xp = experience_ratio(victim, -1., before, st.rules()) as f32;
+        award_member_kill(&mut world, &mut st, 0, member, xp, before, victim);
+        assert_eq!(st.orgs[0].level, 1);
+        assert_eq!(world.orgs[0].morale.to_bits(), 0x41f9_f837);
+    }
+
+    #[test]
+    fn detached_city_edge_reapplies_cover_even_when_the_grant_name_matches() {
+        let (mut world, member) = infantry_credit_scene();
+        let city = Vec2::new(1., 3.);
+        let edge = Vec2::new(3., 3.);
+        let mut engine = crate::zones::Engine::new(&world).unwrap();
+        engine.observe(&world);
+        assert_eq!(engine.attached(member), Some(false));
+        world.fog.engine = Some(engine);
+        let i = member as usize;
+        world.actors[i].pos = edge.extend(0.);
+        world.combat.actors[i].credit_terrain_dv = Some(8.);
+        let previous = credit_value(&world, member);
+        // The regiment is on grass. Only this member crosses the city edge.
+        member_moved(&mut world, member, city);
+        assert_eq!(world.combat.actors[i].credit_terrain_dv, None);
+        assert_eq!(display_defense(&world, &world.actors[i]), 5.);
+        assert!(credit_value(&world, member) < previous);
+    }
+
+    #[test]
+    fn detached_member_loses_live_cover_but_keeps_credit_when_rejoining_on_grass() {
+        let (mut world, member) = infantry_credit_scene();
+        let forest = world.actors[member as usize].pos.truncate();
+        let grass = world.orgs[0].anchor;
+        let mut engine = crate::zones::Engine::new(&world).unwrap();
+        engine.observe(&world);
+        assert_eq!(engine.attached(member), Some(false));
+        world.fog.engine = Some(engine);
+        // T10347: detached infantry leave forest. T10368: the member
+        // rejoins on grass, which supplies no further property changes.
+        let covered = credit_value(&world, member);
+        world.actors[member as usize].pos = grass.extend(0.);
+        member_moved(&mut world, member, forest);
+        assert_eq!(display_defense(&world, &world.actors[member as usize]), 1.);
+        world.orgs[0].members.swap(0, 1);
+        assert_eq!(crate::fog::element_refresh(&mut world, member), Some((false, true)));
+        assert_eq!(credit_value(&world, member), covered);
+        world.orgs[0].morale = f32::from_bits(0x4223_1c72);
+        let mut st = std::mem::take(&mut world.combat);
+        crate::morale::slayer(&mut world, &mut st, 0, covered, 18.747921);
+        assert_eq!(world.orgs[0].morale.to_bits(), 0x4224_dcd5, "tick 10807");
     }
 
     #[test]

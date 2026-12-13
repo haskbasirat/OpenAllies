@@ -215,6 +215,18 @@ pub fn detection_delivery(world: &mut World, key: crate::zones::Key) {
     put_engine(world, e);
 }
 
+/// 5709D0 refreshes the member's terrain (4D4130) as soon as the
+/// attachment byte changes, before notifying the regiment.
+fn update_attachment(world: &mut World, e: &mut Engine, a: ActorId) -> Option<(bool, bool)> {
+    let before = e.attached(a);
+    e.element_update(world, a);
+    let (before, after) = before.zip(e.attached(a))?;
+    if before != after {
+        crate::combat::member_attachment_changed(world, a, after);
+    }
+    Some((before, after))
+}
+
 /// Element Tick `0x570B90` of member `a` (its Updatable +0x14, one second in
 /// its bucket, registered by `0x563FD0`): `0x5709D0`, then the detached teleport
 /// (`crate::movement`). The siege refresh follows those steps.
@@ -226,13 +238,10 @@ pub fn element_delivery(world: &mut World, a: ActorId) {
     };
     e.observe_update(world);
     e.observe_key(world, crate::zones::Key::Actor(a));
-    let before = e.attached(a);
-    e.element_update(world, a);
-    let after = e.attached(a);
+    let change = update_attachment(world, &mut e, a);
     put_engine(world, e);
     // 0x578ED0 -> 0x522840: the regiment lists a member that joined.
-    if after == Some(true)
-        && before == Some(false)
+    if change == Some((false, true))
         && let Some(o) = world.actors[a as usize].org
     {
         crate::movement::member_attached(world, o, a);
@@ -270,11 +279,9 @@ pub fn element_refresh(world: &mut World, a: ActorId) -> Option<(bool, bool)> {
     let mut e = take_engine(world)?;
     e.observe_update(world);
     e.observe_key(world, crate::zones::Key::Actor(a));
-    let before = e.attached(a);
-    e.element_update(world, a);
-    let after = e.attached(a);
+    let change = update_attachment(world, &mut e, a);
     put_engine(world, e);
-    Some((before?, after?))
+    change
 }
 
 /// The Element Ticks of this update until the scheduler delivers them
@@ -313,17 +320,18 @@ pub fn element_pass(world: &mut World) {
         table.unregistered = (0..world.actors.len() as ActorId).filter(|&a| e.attached(a).is_some() && !registered.contains(&a)).collect();
         world.fog.elements = table;
     }
-    let table = &world.fog.elements;
+    let table = std::mem::take(&mut world.fog.elements);
     if !table.buckets.is_empty() {
         let n = table.buckets.len() as u64;
         let bucket = ((table.read_at.1 as u64 + world.tick.wrapping_sub(table.read_at.0) % n) % n) as usize;
         for &a in &table.buckets[bucket] {
-            e.element_update(world, a);
+            update_attachment(world, &mut e, a);
         }
     }
     for &a in &table.unregistered {
-        e.element_update(world, a);
+        update_attachment(world, &mut e, a);
     }
+    world.fog.elements = table;
     put_engine(world, e);
 }
 

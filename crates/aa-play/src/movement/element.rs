@@ -167,6 +167,7 @@ pub(super) fn restore(ms: &mut MovementState, world: &mut World, id: ActorId, sa
     let moving = minds.state(id, offsets::MOVE).and_then(|s| minds.arena.states.get(&s)).is_some_and(|s| s.status == 2);
     let am = &mut ms.actors[id as usize];
     am.active = moving;
+    am.resting = minds.top_offset(id) == Some(offsets::SLEEP);
     mirror(am, &payload);
     am.payload = Some(payload);
     let facing = Vec2::new(placed.facing[0], placed.facing[1]);
@@ -232,6 +233,7 @@ pub(super) fn ensure_mind(ms: &mut MovementState, world: &mut World, id: ActorId
                 }
             }
             world.books.actor_mut(id).element_engaged = Some(false);
+            ms.actors[id as usize].resting = true;
             // Mind +8 `0x529EC0` -> +0x1A0 at creation: the Sleep thinks in this pass.
             if !world.is_scheduled(Sched::Mind(id)) {
                 think_mind_in(world, id, 0.0);
@@ -267,8 +269,6 @@ pub struct Host<'w> {
     died: bool,
     /// [B3D2D4]: the Mind default `0x52D7C0` is running.
     resetting: bool,
-    /// `0x532070` is replacing Engage with Engage for a new target.
-    retargeting_engage: bool,
     /// The census name of the ActionGo a port is about to run.
     go_site: &'static str,
 }
@@ -290,7 +290,7 @@ pub(super) fn with_mind_in<T>(ms: &mut MovementState, world: &mut World, rules: 
     std::mem::swap(&mut world.books.minds.arena, arena);
     let mut p = ms.actors[id as usize].payload.take().unwrap_or_else(new_payload);
     let (r, unpack, died) = {
-        let mut host = Host { ms, world, rules, id, unpack: None, died: false, resetting: false, retargeting_engage: false, go_site: GO_SITE };
+        let mut host = Host { ms, world, rules, id, unpack: None, died: false, resetting: false, go_site: GO_SITE };
         let r = f(&mut host, &mut p, arena);
         (r, host.unpack, host.died)
     };
@@ -367,6 +367,18 @@ impl aa_mind::World for Stack<'_, '_> {
                 // 0x52FC20: status 2, then 0x4CFC80 unless actor +0x104 bit 1 (the
                 // world's first update; the Mind is built without an Enter here).
                 a.state_mut(state)?.status = 2;
+                // Sleep switches the current component. An accepted pending
+                // Move bypasses Sleep, leaving an ongoing ability to finish.
+                let id = self.host.id;
+                if let Some(run) = self.host.world.combat.actor(id).map(|c| &c.performer).filter(|r| r.current) {
+                    let interrupted = run.running();
+                    // Even a finished action can be holding its attack clip.
+                    crate::combat::performer::cancel_world(self.host.world, id);
+                    // 57DCB0 -> Mind +13C (52D9B0) on interruption.
+                    if interrupted {
+                        think_mind_in(self.host.world, id, 0.0);
+                    }
+                }
                 self.host.deactivate();
                 Ok(())
             }
@@ -448,11 +460,24 @@ impl aa_mind::World for Stack<'_, '_> {
     /// 0x52D710 -> 0x52F350 -> 0x4D64F0. The new state has already
     /// entered, so its speed can be changed by its own property updates.
     fn state_changed(&mut self, mind: MindId, a: &mut Arena) -> aa_mind::Result<()> {
-        let engaged = a.mind(mind)?.stack.front().copied().flatten()
-            .is_some_and(|top| matches!(self.host.offset_of(top), offsets::KILL | offsets::ENGAGE));
+        let top = a.mind(mind)?.stack.front().copied().flatten().map(|s| self.host.offset_of(s));
+        let engaged = matches!(top, Some(offsets::KILL | offsets::ENGAGE));
         let id = self.host.id;
+        let resting = top == Some(offsets::SLEEP);
+        let was_resting = std::mem::replace(&mut self.host.am().resting, resting);
         if self.host.world.books.actor(id).and_then(|b| b.element_engaged) != Some(engaged) {
             self.with_move_speed(|h| update_element_engagement(h.ms, h.world, id, engaged));
+        }
+        // 581630 / 581810 refresh Performer +60 on the first resting
+        // grant or last removal. A shared copy suppresses that callback.
+        let world = &mut *self.host.world;
+        if was_resting != resting
+            && !world.actors[id as usize].org.and_then(|o| self.host.ms.orgs.get(o as usize)).is_some_and(|s| s.resting)
+            && world.data.actor_states.get("mind_resting").is_some_and(|s| !s.properties.is_empty())
+            && let Some(c) = world.combat.actors.get_mut(id as usize)
+        {
+            c.credit_speed_before_removal = None;
+            c.credit_terrain_dv = None;
         }
         Ok(())
     }
@@ -1659,6 +1684,52 @@ pub(super) fn find_org_place(ms: &mut MovementState, world: &World, id: ActorId,
 
 fn leader_moving(host: &Host<'_>) -> bool {
     host.org().and_then(|o| host.ms.orgs[o as usize].leader).is_some_and(|l| host.ms.actors.get(l as usize).is_some_and(|a| a.mover.active))
+}
+
+#[test]
+fn losing_the_last_resting_grant_refreshes_credit_after_targeted_expires() {
+    use crate::combat::{EngageTarget, TargetRef};
+    use crate::data::{ActorStateDef, Formation, Modifier, PropertyDef};
+    use crate::world::Organization;
+
+    let speed = |amount| Modifier {
+        kind: "MULTIPLY".into(), attribute: Some("SPEED_MAX".into()), amount, ..Default::default()
+    };
+    let mut data = GameData::default();
+    data.defs.push(Def { health: 150., speed_max: 2.5, ..Default::default() });
+    data.defs.push(Def { formations: vec![Formation { id: "combat".into(), ..Default::default() }], ..Default::default() });
+    data.formation_modifiers.insert("combat".into(), vec![speed(-0.25)]);
+    for (name, modifiers) in [("mind_resting", vec![]), ("mind_engaged", vec![speed(0.25)]), ("targeted", vec![speed(-0.1)])] {
+        data.properties.insert(name.into(), PropertyDef { modifiers, ..Default::default() });
+        data.actor_states.insert(name.into(), ActorStateDef { properties: vec![name.into()], ..Default::default() });
+    }
+    let mut world = World::empty(std::sync::Arc::new(data), Default::default(), 1);
+    let id = world.spawn_actor(0, None, glam::Vec3::ZERO, 0.);
+    let target = world.spawn_actor(0, None, glam::Vec3::X, 0.);
+    world.actors[id as usize].org = Some(0);
+    world.orgs.push(Organization {
+        id: 0, def: 1, kingdom: 0, members: vec![id], hq: None, order: Order::Idle,
+        anchor: Vec2::ZERO, heading: 0., morale: 45., experience: 0., alive: true,
+    });
+    world.player_orders.current_formation.insert(0, Some(0));
+    world.combat.actors[id as usize].initialized = true;
+    let mut ms = MovementState::default();
+    ms.ensure(&world);
+    ensure_mind(&mut ms, &mut world, id);
+    world.combat.orgs[0].targeted_state = true;
+    world.combat.orgs[0].engage.push(EngageTarget { target: TargetRef::Actor(target), priority: 1 });
+    update_org_targeted_in(&mut ms, &mut world, 0);
+    // LastFilm_1: 2832's regiment entered Engage before this member did.
+    // The final resting grant is removed only when the member leaves Sleep.
+    assert_eq!(world.combat.actors[id as usize].credit_speed_before_removal, Some(2.25));
+    let rules = MoveRules::from_data(&world.data);
+    with_mind(&mut ms, &mut world, rules, id, |host, p, arena| {
+        let engage = host.state(offsets::ENGAGE).unwrap();
+        arena.mind_mut(MindId(id)).unwrap().stack.push_front(Some(engage));
+        aa_mind::World::state_changed(&mut Stack { host, p }, MindId(id), arena).unwrap();
+    });
+    assert_eq!(world.combat.actors[id as usize].credit_speed_before_removal, None);
+    assert_eq!(actor_max_speed(&world, id), 2.5);
 }
 
 #[test]

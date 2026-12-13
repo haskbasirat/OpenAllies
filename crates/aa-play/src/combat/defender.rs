@@ -36,8 +36,8 @@ pub const SLOT: u8 = 20;
 /// `0x50ACC0(0x3F800000)`.
 const LIST_SECONDS: f32 = 1.0;
 
-/// One thing's Defender. `+0x1C` holds GTIDs; a dead one simply stops resolving,
-/// so a dead thing here stands for an entry that no longer resolves.
+/// One thing's Defender. `+0x1C` holds GTIDs. A defeated intruder can
+/// remain on the list until the next deferred sweep.
 #[derive(Clone, Debug, Default)]
 pub struct DefenderState {
     /// `+0x1C`: the intruders, head first (`0x4D0900`).
@@ -119,11 +119,11 @@ fn point_of(world: &World, h: u32) -> aa_combat::Result<[aa_body::F32; 2]> {
     Ok([aa_body::F32(x.pos.x.to_bits()), aa_body::F32(x.pos.y.to_bits())])
 }
 
-/// The handle table's answer: an actor that still stands (a dead thing stands
-/// for a handle that no longer resolves), an organization that is alive.
+/// 567960 tests GTID resolution separately from the actor's dead bit.
+/// A corpse still resolves until removal, even after leaving its regiment.
 fn resolves(world: &World, h: u32) -> Option<u32> {
     let known = match actor_of(h) {
-        Some(a) => world.actors.get(a as usize).is_some_and(|x| x.alive),
+        Some(a) => world.actor(a).is_some(),
         None => h & ORG != 0 && world.orgs.get((h & !ORG) as usize).is_some_and(|g| g.alive),
     };
     known.then_some(h)
@@ -228,7 +228,7 @@ impl aa_combat::defender::DefenderWorld for Host<'_> {
         Ok(resolves(self.world, h))
     }
     fn removed(&self, actor: u32) -> aa_combat::Result<bool> {
-        Ok(self.world.actors[self.actor(actor)? as usize].removed)
+        Ok(!super::alive(self.world, self.actor(actor)?))
     }
     fn handle_of(&self, actor: u32) -> aa_combat::Result<u32> {
         Ok(actor)
@@ -246,6 +246,36 @@ impl aa_combat::defender::DefenderWorld for Host<'_> {
     fn can_use(&mut self, ability: u32, context: &mut aa_combat::performer::Context, check_range: bool) -> aa_combat::Result<u32> {
         let (weapon, _) = self.row(ability)?;
         let Some(t) = context.target.and_then(actor_of) else { return Ok(1) };
+        // 567530 can consider an individual intruder still on the list
+        // after death. 4C8F20 converts its center to a ground point for
+        // area abilities. The candidate's handle still drives 57E730.
+        if let Some(body) = self.world.actor(t).filter(|x| !x.alive) {
+            let w = weapon_of(self.world, self.a, weapon)?;
+            if !super::accepts_location(w) {
+                return Ok(1);
+            }
+            let point = body.pos.truncate();
+            context.target = None;
+            context.target_position = [aa_body::F32(point.x.to_bits()), aa_body::F32(point.y.to_bits()), aa_body::F32::ZERO];
+            if !check_range {
+                return Ok(0);
+            }
+            let source = super::range_placement(self.world, self.a);
+            let within = |range: f32, inverted| aa_spatial::range::shape_point_in_range(
+                &source, point.to_array().map(f32::to_bits), range.to_bits(), inverted, PC,
+            ).unwrap_or(false);
+            if w.min_range > 0.0 && !within(w.min_range, true) {
+                return Ok(2);
+            }
+            if !super::in_turret_arc(self.world, self.a, w, point) {
+                return Ok(3);
+            }
+            if !within(super::effective_range(self.world, self.a, w), false) {
+                return Ok(5);
+            }
+            let busy = self.world.actors[self.a as usize].combat.recharge.get(weapon).is_some_and(|&r| r > 0.0);
+            return Ok(if busy { 8 } else { 0 });
+        }
         Ok(super::admission_with(self.world, self.st, self.a, weapon, t, check_range))
     }
     fn set_target(&mut self, ability: u32, target: Option<u32>) -> aa_combat::Result<()> {
@@ -378,18 +408,11 @@ pub(crate) fn deferred(world: &mut World, a: ActorId) {
     let engine = world.fog.engine.as_ref();
     list.retain(|&t| target_exists(world, t) && engine.is_some_and(|e| e.in_zoc(world, key_of(t), a)) && reachable(world, &st, a, t));
     let empty = list.is_empty();
-    let mut cleared = Vec::new();
     if let Some(s) = st.actors.get_mut(a as usize) {
         s.defender.intruders = list;
-        if empty {
-            for row in &mut s.defender.targets {
-                row.1 = None;
-            }
-            cleared = std::mem::take(&mut s.defender.engaged);
-        }
     }
-    for (_, holder) in cleared {
-        remove_defended_by(&mut st, a, holder);
+    if empty {
+        clear_targets(&mut st, a);
     }
     world.combat = st;
     let owner = crate::scheduler::Owner::Component(a, SLOT);
@@ -397,6 +420,24 @@ pub(crate) fn deferred(world: &mut World, a: ActorId) {
         world.unschedule(owner);
     } else {
         world.schedule_after(crate::scheduler::DEFERRED, owner, 0, LIST_SECONDS);
+    }
+}
+
+/// 0x567680: cancel the Defender's updates, then clear every ability's
+/// target through 0x567140. This precedes Element removal (0x570670).
+/// Otherwise a destroyed building still slows regiments leaving Engage.
+pub(super) fn begin_death(world: &mut World, st: &mut CombatState, a: ActorId) {
+    world.unschedule(crate::scheduler::Owner::Component(a, SLOT));
+    clear_targets(st, a);
+}
+
+fn clear_targets(st: &mut CombatState, a: ActorId) {
+    let Some(s) = st.actors.get_mut(a as usize) else { return };
+    for row in &mut s.defender.targets {
+        row.1 = None;
+    }
+    for (_, holder) in std::mem::take(&mut s.defender.engaged) {
+        remove_defended_by(st, a, holder);
     }
 }
 
@@ -469,6 +510,84 @@ pub(crate) fn tick(world: &mut World, a: ActorId) {
     let done = aa_combat::defender::tick(&mut state, &mut host, PC);
     debug_assert!(done.is_ok(), "defender update: {done:?}");
     world.combat = st;
+}
+
+#[test]
+fn area_defender_can_reacquire_a_dying_intruder_until_the_list_sweep() {
+    use aa_combat::defender::{Defender, DefenderWorld, best_candidate};
+    use crate::data::{Def, GameData, Weapon};
+    use glam::Vec3;
+    use std::sync::Arc;
+
+    let mut data = GameData::default();
+    let ability = |area| Weapon { defender: true, area, range: 20., turret: -1, ..Default::default() };
+    data.defs.push(Def { health: 2000., weapons: vec![ability(2.), ability(0.)], ..Default::default() });
+    data.defs.push(Def { health: 200., weapons: vec![Weapon::default()], ..Default::default() });
+    let mut world = World::empty(Arc::new(data), Default::default(), 1);
+    let owner = world.spawn_actor(0, None, Vec3::ZERO, 0.);
+    let victim = world.spawn_actor(1, None, Vec3::new(5., -7., 0.), 0.);
+    world.actors[victim as usize].alive = false;
+    let mut st = CombatState::default();
+    st.actors[owner as usize].defender.targets = vec![(0, None), (1, None)];
+    let state = Defender {
+        owner: handle(owner), abilities: vec![0, 1], intruders: vec![handle(victim)],
+        radius: aa_body::F32::ZERO, radius_dirty: false,
+    };
+    let mut host = Host { world: &mut world, st: &mut st, a: owner };
+    let choose = |host: &mut Host<'_>, ability| {
+        let target = host.resolve(handle(victim)).unwrap();
+        let mut distance = aa_body::F32(f32::MAX.to_bits());
+        best_candidate(&state, target, ability, &mut -1, &mut distance, host, PC).unwrap()
+    };
+    // A dead target is dropped at 567960, yet its position remains
+    // available to 567530 until the sweep or actual GTID removal.
+    assert!(host.removed(handle(victim)).unwrap());
+    assert_eq!(choose(&mut host, 1), None);
+    assert_eq!(choose(&mut host, 0), Some(handle(victim)));
+    host.world.actors[owner as usize].combat.recharge[0] = 1.;
+    assert_eq!(choose(&mut host, 0), None);
+    host.world.actors[owner as usize].combat.recharge[0] = 0.;
+    host.world.actors[victim as usize].pos.x = 30.;
+    assert_eq!(choose(&mut host, 0), None);
+    host.world.actors[victim as usize].pos.x = 5.;
+    host.world.actors[victim as usize].removed = true;
+    assert_eq!(host.resolve(handle(victim)).unwrap(), None);
+    assert_eq!(choose(&mut host, 0), None);
+}
+
+#[test]
+fn destroyed_defender_releases_all_targets_before_their_next_mind_update() {
+    use crate::data::{Def, GameData};
+    use crate::scheduler::{Owner, DEFERRED, EVERY_TICK};
+    use crate::world::{Order, Organization};
+    use glam::{Vec2, Vec3};
+
+    let data = GameData { defs: vec![Def { health: 10., ..Default::default() }], ..Default::default() };
+    let mut world = World::empty(data.into(), Default::default(), 1);
+    let defender = world.spawn_actor(0, None, Vec3::ZERO, 0.);
+    let target = world.spawn_actor(0, None, Vec3::X, 0.);
+    world.actors[target as usize].org = Some(0);
+    world.orgs.push(Organization {
+        id: 0, def: 0, kingdom: 0, members: vec![target], hq: None, order: Order::Idle,
+        anchor: Vec2::X, heading: 0., morale: 1., experience: 0., alive: true,
+    });
+    let mut st = CombatState::default();
+    let d = &mut st.actors[defender as usize].defender;
+    d.targets = vec![(0, Some(target)), (1, Some(target))];
+    d.engaged = vec![(target, TargetRef::Org(0)); 2];
+    st.prepare(&mut world);
+    assert_eq!(st.orgs[0].defended_by, [defender, defender]);
+    let owner = Owner::Component(defender, SLOT);
+    world.schedule_periodic(EVERY_TICK, owner, 0);
+    world.schedule_after(DEFERRED, owner, 0, LIST_SECONDS);
+    assert!(world.is_scheduled(owner));
+    world.actors[defender as usize].alive = false;
+    begin_death(&mut world, &mut st, defender);
+    assert!(!world.is_scheduled(owner));
+    assert!(!st.orgs[0].is_engaged());
+    assert_eq!(st.actors[defender as usize].defender.targets, [(0, None), (1, None)]);
+    st.prepare(&mut world);
+    assert!(!st.orgs[0].is_engaged());
 }
 
 #[test]

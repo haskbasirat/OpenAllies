@@ -459,6 +459,10 @@ pub struct OrgBooks {
     /// `CAIStateGuard` is on top of the regiment Mind stack.
     #[serde(default)]
     pub guard_actor_state: Option<crate::movement::GuardActorState>,
+    /// Move's last reported actor state was resting (520250). The Mind
+    /// still owns the Follow order and can resume it on its next Think.
+    #[serde(default)]
+    pub follow_resting: bool,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]

@@ -1422,6 +1422,7 @@ struct TrailerView {
 struct TowSample {
     truck: Placement,
     registered: Option<(Vec2, Vec2)>,
+    parked: bool,
 }
 
 impl TowSample {
@@ -1433,10 +1434,25 @@ impl TowSample {
         // heading. Use the registered drawbar for that pivot, within the
         // mover's 1e-4 m position tolerance.
         let travel = (self.truck.origin - prev.origin).truncate();
-        if self.truck.facing != prev.facing && travel.dot(f) <= 1e-4
-            && let Some(registered) = self.registered
+        let along = travel.dot(f);
+        if self.truck.facing != prev.facing && along <= 1e-4
+            && let Some((center, heading)) = self.registered
         {
-            state.pivot(h, f, registered, ground);
+            // A truck can turn back down its approach as it parks. The
+            // collision trailer was committed on the incoming heading
+            // (5771B0), before this final turn. Clamping that backwards
+            // drawbar to 90° leaves it broadside. Re-seat it on the last
+            // travel line behind the visible hitch, including both ground
+            // samples. Keep ordinary pivots and moving turns unchanged.
+            let pose = if self.parked && along < -1e-4 && heading.dot(f) < 0.0
+                && Vec2::from_angle(prev.facing).dot(f) < 0.0
+            {
+                let dir = (-travel).normalize_or(f);
+                (h.truncate() + view::rot2d(state.hitch.truncate(), dir), dir)
+            } else {
+                (center, heading)
+            };
+            state.pivot(h, f, pose, ground);
         } else {
             state.advance(h, f, ground);
         }
@@ -1477,7 +1493,11 @@ impl TrailerSamples {
         self.next_actor = world.actors.len();
         self.by_truck.retain(|id, poses| {
             let Some(actor) = world.actor(*id) else { return false };
-            poses.push(TowSample { truck: Placement::of(world, actor), registered: aa_play::movement::trailer_pose(world, *id) });
+            poses.push(TowSample {
+                truck: Placement::of(world, actor),
+                registered: aa_play::movement::trailer_pose(world, *id),
+                parked: actor.activity == Activity::Idle,
+            });
             true
         });
     }
@@ -2178,7 +2198,8 @@ pub fn sync_actors(
                         pose.advance(view.prev, &mut t.state, t.truck_hitch, ground);
                         view.prev = pose.truck;
                     }
-                    TowSample { truck: view.cur, registered }.advance(view.prev, &mut t.state, t.truck_hitch, ground);
+                    TowSample { truck: view.cur, registered, parked: actor.activity == Activity::Idle }
+                        .advance(view.prev, &mut t.state, t.truck_hitch, ground);
                 } else {
                     let h = view.cur.matrix().transform_point3(t.truck_hitch);
                     t.state.seed(h, Vec2::from_angle(view.cur.facing), registered, ground);
@@ -2801,6 +2822,51 @@ mod blend_tests {
     }
 
     #[test]
+    fn reverse_parking_reseats_the_trailer_but_preserves_a_moving_pivot() {
+        // Southern Europe film, ticks 1824/1825. The second division
+        // approaches westward, then parks facing almost due east.
+        let before = Placement {
+            origin: Vec3::new(350.407_01, 131.060_65, 5.062_53),
+            facing: 3.091_417_3, up: Vec3::Z, rise: None,
+        };
+        let after = Placement {
+            origin: Vec3::new(350.228_4, 131.069_63, 5.046_567_4),
+            facing: -0.248_759_1, ..before
+        };
+        let hitch = Vec3::new(-0.018, 1.771, 0.528);
+        let h = after.matrix().transform_point3(hitch);
+        let f = Vec2::from_angle(after.facing);
+        let sample = TowSample {
+            truck: after, parked: true,
+            registered: Some((after.origin.truncate() + Vec2::new(1.78, -1.09), Vec2::Y)),
+        };
+        let run = |s: TowSample| {
+            let mut state = Trailer::spawn(
+                before.origin, Vec2::from_angle(before.facing), [0., -1.8, 0.5], [0., 1., 0.5],
+                Vec3::new(0., -1.029, 0.5), [Vec2::new(-0.75, -1.25), Vec2::new(0.75, -1.25)],
+            );
+            s.advance(before, &mut state, hitch, |p| {
+                if s.parked {
+                    assert!((p - h.truncate()).dot(f) < 0., "sampled ahead of the hitch");
+                }
+                after.origin.z
+            });
+            state.mirror(h, f, 1.);
+            let m = state.matrix();
+            assert!(m.transform_point3(state.hitch).distance(h) < 1e-4);
+            if s.parked {
+                s.advance(after, &mut state, hitch, |_| panic!("stationary trailer steered again"));
+                state.mirror(h, f, 1.);
+                assert_eq!(m, state.matrix());
+            }
+            m.transform_vector3(Vec3::NEG_Y).truncate().normalize()
+        };
+        let parked = run(sample);
+        assert!(parked.distance(Vec2::from_angle(-0.050_175)) < 0.001);
+        assert!(run(TowSample { parked: false, ..sample }).dot(f).abs() < 1e-5);
+    }
+
+    #[test]
     fn stop_turn_interpolates_from_the_prior_drawbar_and_holds_when_parked() {
         let prev = Placement { origin: Vec3::ZERO, up: Vec3::Z, facing: std::f32::consts::FRAC_PI_2, rise: None };
         let hitch = Vec3::new(0.0, 1.8, 0.5);
@@ -2815,7 +2881,7 @@ mod blend_tests {
         let parked = Placement { origin: Vec3::Y * 0.05, facing: 0.0, ..prev };
         let h = parked.matrix().transform_point3(hitch);
         let dir = Vec2::ONE.normalize();
-        let sample = TowSample { truck: parked, registered: Some((h.truncate() - dir, dir)) };
+        let sample = TowSample { truck: parked, registered: Some((h.truncate() - dir, dir)), parked: true };
         sample.advance(prev, &mut state, hitch, ground);
         state.mirror(start, Vec2::Y, 0.0);
         assert_eq!(state.matrix(), initial);

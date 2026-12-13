@@ -517,7 +517,12 @@ fn resume_live_battle_twice() {
             if tick == 40 {
                 assert!(!commands.is_empty(), "the save must include a pending player order");
             }
-            save(&path, &launch, world, recorder, 0, &commands).unwrap();
+            if tick == 40 {
+                aa_parity::battle_save::save_async(path.clone(), launch.clone(), world, recorder, 0, &commands)
+                    .unwrap().join().unwrap().unwrap();
+            } else {
+                save(&path, &launch, world, recorder, 0, &commands).unwrap();
+            }
             let saved = BattleSave::read(&path).unwrap();
             assert_eq!(saved.local, 0);
             assert_eq!(saved.tick, tick);
@@ -543,6 +548,8 @@ fn resume_live_battle_twice() {
     let mut bad = launch.clone();
     bad.setup.map_id = "../other".into();
     assert!(save(&path, &bad, &original, &source, 0, &[]).is_err());
+    let failed = aa_parity::battle_save::save_async(path.clone(), bad, &original, &source, 0, &[]).unwrap();
+    assert!(failed.join().unwrap().is_err());
     assert_eq!(BattleSave::read(&path).unwrap().tick, 550, "failed save kept the previous slot");
     let mut damaged = std::fs::read(&path).unwrap();
     damaged.pop();

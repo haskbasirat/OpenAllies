@@ -6,12 +6,47 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from capture import FIRST_HQ, RECON, SECOND_HQ, VIEWS, steps
-from reference import DATA_SHA
-from report import check_camera, compare_states, generate
+from capture import FIRST_HQ, RECON, SECOND_HQ, VIEWS, extended_reference, steps
+from reference import DATA_SHA, digest
+from report import check_camera, compare_states, generate, pair_events
 
 
 class Pairing(unittest.TestCase):
+    def test_event_counts_require_the_same_recording_and_full_trace(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("report.link", return_value="events.json"):
+            path = Path(tmp)
+            trace = path / "film.jsonl"
+            trace.write_text("complete trace", encoding="utf8")
+            pair = path / "film.comparison.json"
+            pair.write_text(json.dumps(dict(original=dict(seed=2, film="original"), rust={"matched": 2})))
+            events = path / "events.json"
+            row = dict(recording="original", seed=2, trace=digest(trace), summary={"matched": 2},
+                       sequence=dict(prefix=1, aligned=1, native=1, rust=2, missing=[], extra=[{}], first={}))
+            def check():
+                events.write_text(json.dumps([row]))
+                return pair_events(events, [pair])
+            self.assertEqual(check()["rows"][0]["extra"], 1)
+            row["sequence"]["extra"] = []
+            with self.assertRaisesRegex(ValueError, "totals"):
+                check()
+            row["sequence"]["extra"] = [{}]
+            row["seed"] = 1
+            with self.assertRaisesRegex(ValueError, "different battle"):
+                check()
+            row["seed"] = 2
+            trace.write_text("different trace", encoding="utf8")
+            with self.assertRaisesRegex(ValueError, "identity changed"):
+                check()
+
+    def test_extended_view_uses_separate_inputs_and_a_full_playback_deadline(self):
+        base = {"films": ["first", "second"], "text_tables": ["a", "b"]}
+        extra = extended_reference(base)
+        self.assertEqual(base["films"], ["first", "second"])
+        self.assertNotEqual(base["films"][1], extra["films"][1])
+        self.assertNotEqual(base["text_tables"][1], extra["text_tables"][1])
+        self.assertGreater(steps(1, [], False, True)[-3]["until_box"], 15353 / 16)
+        self.assertEqual(steps(1, [], False)[-3]["until_box"], 600)
+
     def test_named_comparisons_keep_old_evidence_and_link_the_matching_results(self):
         with tempfile.TemporaryDirectory() as folder, patch("report.OUTPUT", Path(folder)), \
                 patch("report.compare_all", return_value={"scenes": []}):

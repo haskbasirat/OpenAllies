@@ -50,9 +50,15 @@ aside p,details p{margin:10px 0}details{margin:20px 0}summary{cursor:pointer}#no
 <section id="stateSection" hidden>
 <h2>Original simulation compared with Rust</h2>
 <p>Each cell counts updates with matching sampled fields. A difference lists the first update, game object and field. The headless Rust runs use the same recordings and must reproduce the client’s checkpoint and command counts.</p>
-<div class="scroll"><table><thead><tr><th>Sample</th><th>LastFilm_0</th><th>LastFilm_1</th></tr></thead><tbody id="lanes"></tbody></table></div>
+<p id="extendedNote" hidden>The separate 15,353-update control was recorded with Expanded 16 and replayed in the same 16.1 client as the two primary recordings.</p>
+<div class="scroll"><table><thead><tr id="sampleHeaders"><th>Sample</th></tr></thead><tbody id="lanes"></tbody></table></div>
 <p>Random draws compare ordered values between updates. Caller labels use the recorded stack and can be uncertain. These checks cover the fields available in the recordings and local traces.</p>
 <div id="traceLinks" class="row"></div>
+</section>
+<section id="eventSection" hidden>
+<h2>Events in the original game log</h2>
+<div class="scroll"><table><thead><tr><th>Recording</th><th>Matched from the start</th><th>Matched in order</th><th>Missing</th><th>Extra</th><th>First differing Rust record</th></tr></thead><tbody id="eventRows"></tbody></table></div>
+<p>Only ownership changes, ID swaps, reattachments and attacks ignored outside range appear here. The log establishes order. The simulation table above checks timing separately. <a id="eventLink">Inspect individual events</a></p>
 </section>
 <h2>What still needs evidence</h2>
 <p id="issues"></p>
@@ -117,7 +123,9 @@ scenes.forEach((s,i)=>{
 get("areas").onchange=get("boxes").onchange=region;
 get("range").oninput=e=>split(e.target.value);get("left").onclick=()=>split(100);get("right").onclick=()=>split(0);get("split").onclick=()=>split(50);
 for(const f of report.films){
- const row=get("results").insertRow(),link=document.createElement("a");link.href=f.log;link.textContent="LastFilm_"+f.film;row.insertCell().append(link);
+ const row=get("results").insertRow(),link=document.createElement("a");link.href=f.log;link.textContent=f.label??("LastFilm_"+f.film);row.insertCell().append(link);
+ const header=document.createElement("th");header.textContent=link.textContent;get("sampleHeaders").append(header);
+ if(f.label)get("extendedNote").hidden=false;
  for(const field of [f.matched+" / "+f.checked,f.first_mismatch??"None",f.unresolved,f.no_equivalent,f.refused,f.dropped])row.insertCell().textContent=field;
  const label=row.insertCell();label.className=f.measured?"ok":"warn";label.textContent=f.measured?"2 · Measured":"1 · Partial";
 }
@@ -128,11 +136,13 @@ if(report.states){
   const cell=row.insertCell();cell.className=n===total?"ok":"warn";
   cell.textContent=n+" / "+total+extra;
  };
- const names={movement:"Movement",combat:"Combat",production:"Production",existence:"Object lifetime",economy:"Economy",fog:"Visibility",supply:"Supply",rng:"Random state"};
+ const names={movement:"Movement",combat:"Combat",combat_value:"Regiment combat values",production:"Production",existence:"Object lifetime",economy:"Economy",fog:"Visibility",supply:"Supply",rng:"Random state"};
  for(const [key,name] of Object.entries(names)){
   const row=rowFor(name);
   for(const run of report.states){
-   const c=run.lanes[key],unit=c.gtid==null?"":" · ID "+c.gtid;
+   const c=run.lanes[key];
+   if(!c){row.insertCell().textContent="Unmeasured";continue}
+   const unit=c.gtid==null?"":" · ID "+c.gtid;
    count(row,c.equal,run.ticks,c.first?" · Update "+c.first+unit+" · "+c.field:"");
   }
  }
@@ -140,8 +150,20 @@ if(report.states){
  report.states.forEach((run,i)=>{
   count(draws,run.windows,run.ticks);count(groups,run.groups,run.ticks);
   const a=document.createElement("a");a.href=run.report;
-  a.textContent="LastFilm_"+i+" · "+run.actors.toLocaleString("en-US")+" object samples · "+run.draws.toLocaleString("en-US")+" draws";
+  a.textContent=(report.films[i].label??("LastFilm_"+i))+" · "+run.actors.toLocaleString("en-US")+" object samples · "+run.draws.toLocaleString("en-US")+" draws";
   get("traceLinks").append(a);
+ });
+}
+if(report.events){
+ get("eventSection").hidden=false;
+ get("eventLink").href=report.events.report;
+ report.events.rows.forEach((e,i)=>{
+  const row=get("eventRows").insertRow(),f=report.films[i];
+  row.insertCell().textContent=f.label??("LastFilm_"+f.film);
+  const value=n=>e.native?n+" / "+e.native:"No original events";
+  for(const text of [value(e.prefix),value(e.aligned),e.missing,e.extra,e.first?.rust?.record??(e.first?"End of log":"None")]){
+   row.insertCell().textContent=text;
+  }
  });
 }
 get("issues").textContent=report.films[0].input_failures.length?

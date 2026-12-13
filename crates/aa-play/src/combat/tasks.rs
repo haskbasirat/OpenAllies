@@ -60,6 +60,7 @@ pub enum Task {
 pub(crate) enum PendingOrder {
     Kill { kingdom: crate::world::KingdomId, target: super::TargetRef },
     MoveOnto { kingdom: crate::world::KingdomId, target: super::TargetRef },
+    Move { kingdom: crate::world::KingdomId, to: Vec2, attack_move: bool, auxiliary: Vec2 },
     Bombard { kingdom: crate::world::KingdomId, actor: Option<super::TargetRef>, at: Vec2 },
     Guard { kingdom: crate::world::KingdomId, actor: Option<super::TargetRef>, at: Vec2, aux: Vec2 },
 }
@@ -73,6 +74,7 @@ impl PendingOrder {
     }
     pub(crate) fn hostile_target(self, world: &World, o: OrgId) -> Option<super::TargetRef> {
         let (kingdom, target) = match self {
+            Self::Move { .. } => return None,
             Self::Kill { kingdom, target } | Self::MoveOnto { kingdom, target } => (kingdom, target),
             Self::Bombard { kingdom, actor, .. } | Self::Guard { kingdom, actor, .. } => (kingdom, actor?),
         };

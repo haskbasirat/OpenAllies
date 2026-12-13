@@ -23,6 +23,8 @@
 //!   `Organization::anchor`;
 //! * `combat`: Body health `+10` and maximum `+14` against `Actor::health` and
 //!   `production::max_health`, and the dead flag `+8` bit 0;
+//! * `combat_value`: current and maximum regiment values used to award
+//!   experience, including the interval between maintenance updates;
 //! * `supply`: Supply `+18` stock against `ActorBooks::supply_stock`, and zone
 //!   slot 0 (ZOS) against the aa-zones engine's;
 //! * `fog`: zone slots 1 (RZOD), 4 (ZOC), 6 (ZOD), 8 and the Detection ZOD
@@ -48,13 +50,14 @@ use aa_play::ids::Thing;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const LANES: [&str; 8] = [
+pub const LANES: [&str; 9] = [
     "rng",
     "existence",
     "economy",
     "production",
     "movement",
     "combat",
+    "combat_value",
     "supply",
     "fog",
 ];
@@ -1008,6 +1011,12 @@ fn compare_thing(c: &mut Collector, gtid: u32, n: &NativeActor, thing: Thing, wo
             ("organization attack efficiency desired +88", m[7], st.attack_efficiency_desired.to_bits()),
         ] {
             c.bits("combat", g, field, |_, _| field.to_string(), native, ours);
+        }
+        for (field, native, ours) in [
+            ("organization current value +68", m[4], st.current_combat_value.to_bits()),
+            ("organization maximum value +6C", m[5], st.maximum_combat_value.to_bits()),
+        ] {
+            c.bits("combat_value", g, field, |_, _| field.to_string(), native, ours);
         }
         // The regiment's Mind state, by the state's vtable of the fight traces.
         if let Some([_, state]) = n.mind

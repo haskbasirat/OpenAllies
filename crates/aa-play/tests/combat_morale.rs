@@ -987,6 +987,25 @@ fn a_fight_that_ends_reforms() {
     assert!(run_until(&mut w, 180.0, |w, _| reformed(w, a) || reformed(w, b)).is_some(), "one side reforms when its targets are gone");
 }
 
+#[test]
+fn move_inside_arrival_radius_preserves_entrenchment_until_path_dispatch() {
+    let mut w = world_with(data());
+    let inf = spawn_org(&mut w, 4, 0, o(0.0, 0.0), 0.0);
+    let entrenched = |w: &World| combat::org_state(w, inf).unwrap().entrenched;
+    assert!(run_until(&mut w, 35.0, |w, _| entrenched(w)).is_some());
+    // The 0x52A1F0 arrival test accepts a destination within 0.5.
+    // 0x5276B0 finishes that order without sending any member paths.
+    let here = w.orgs[inf as usize].anchor;
+    w.orgs[inf as usize].order = Order::Move { to: here + Vec2::X * 0.25, attack_move: false };
+    for _ in 0..32 {
+        step(&mut w);
+        assert!(entrenched(&w));
+    }
+    assert_eq!(w.orgs[inf as usize].order, Order::Idle);
+    w.orgs[inf as usize].order = Order::Move { to: here + Vec2::X * 50.0, attack_move: false };
+    assert!(run_until(&mut w, 2.0, |w, _| !entrenched(w)).is_some());
+}
+
 /// Entrenchment: a resting regiment entrenches after entrenchment_time (30 s);
 /// infantry_entrench gives DV +4 and armor_piercing resist 0.4.
 #[test]

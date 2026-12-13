@@ -967,6 +967,9 @@ pub fn org_maintenance(world: &mut World, o: OrgId, elapsed: f32) {
         e.zoc_effects(world, Key::Org(o));
         crate::fog::put_engine(world, e);
     }
+    let mut st = std::mem::take(&mut world.combat);
+    crate::morale::check_entrenchment(world, &mut st, o);
+    world.combat = st;
 }
 
 /// One city zone candidate: a lone actor or an organization (as the native

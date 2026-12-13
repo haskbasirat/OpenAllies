@@ -28,7 +28,7 @@ mod ground_shadow;
 mod wind;
 use breakables::clear_doodads;
 
-pub const TITLE: &str = "OpenAllies - Development 39";
+pub const TITLE: &str = "OpenAllies - Development 40";
 /// Team colours mixed into team-masked textures: the direct start's player
 /// colour when the kingdom colour table is missing (display choice), and
 /// the replacement colour of a thing without a kingdom colour: AVar 30
@@ -882,12 +882,12 @@ fn prepare_scene(
     }
     // Terrain layers stream in over the next frames (`stream_terrain`).
     let terrain_enabled = std::env::var_os("AA_BEVY_NO_TERRAIN").is_none();
+    let mut surface = None;
     let ground = if terrain_enabled {
         let biome = loaded.world.as_ref().map(|w| w.map.biome.clone()).unwrap_or_default();
         // 431BC0 reads TerrainQuadSize once, when creating the visual heightfield.
         let step = front_quality.as_deref().map_or(1, |f| f.ui.uvars.get_i32("TerrainQuadSize"));
-        let surface = loaded.world.as_ref().and_then(|w| terrain::Surface::new(&w.map, &loaded.scene.map.terrain, step));
-        commands.insert_resource(TerrainQuality { surface, ..default() });
+        surface = loaded.world.as_ref().and_then(|w| terrain::Surface::new(&w.map, &loaded.scene.map.terrain, step));
         let on = front_quality.as_deref().is_none_or(|f| f.ui.uvars.get_bool("TerrainExtraQuality"));
         let ground = crate::ui::reconstruction_root().map(|r| look::load_ground_maps(&r, &biome, &mut images, on)).unwrap_or_default();
         commands.insert_resource(terrain::CloudScroll::default());
@@ -944,6 +944,8 @@ fn prepare_scene(
     let mut footprint_sizes = HashMap::new();
     let mut stencil_casters = HashMap::new();
     let light = loaded.sun.to_light();
+    let shadow_step = surface.as_ref().map_or(world.map.cell_size, |s| s.step);
+    let extent = Vec2::new(world.map.width as f32, world.map.height as f32) * world.map.cell_size;
     let mut scene_indices = Vec::new();
     for (instance, p) in loaded.scene.instances.iter().enumerate().filter(|_| !no_objects) {
         let category = loaded.scene.map.placements.types.get(&p.thing_id).and_then(|t| t.category.as_deref());
@@ -1006,8 +1008,11 @@ fn prepare_scene(
             let cell = (transform.translation.xz() / 64.0).floor().as_ivec2();
             let batch = chunk_builders.entry((cell.x, cell.y, material.id(), false))
                 .or_insert_with(|| DoodadChunkBuilder::new(material, false));
-            ground_shadow::append(batch, placed, transform.translation.xz(), size * p.scale.abs(), light, |xz| {
-                world.map.height_at(Vec2::new(xz.x, -xz.y))
+            ground_shadow::append(batch, placed, transform.translation.xz(), size * p.scale.abs(), light, shadow_step, extent, |xz| {
+                match &surface {
+                    Some(s) => s.corner(xz.x, xz.y),
+                    None => world.map.height_at(Vec2::new(xz.x, -xz.y)),
+                }
             });
         }
         if let Some(pid) = placed
@@ -1064,6 +1069,8 @@ fn prepare_scene(
         scenery: scenery.into_iter(), objects, shadow_on: shadow_lod > 0, terrain_enabled,
     });
     commands.insert_resource(doodad_chunks);
+    let base_only = front_quality.as_deref().is_some_and(|f| !f.ui.uvars.get_bool("TerrainTrilinearFilter"));
+    commands.insert_resource(TerrainQuality { surface, base_only, ..default() });
     loaded.scenery = scene_indices;
     commands.insert_resource(water::ShoreDoodads::new(shore));
     info!("load step static scene preparation: {:.0} ms", setup_started.elapsed().as_secs_f64() * 1000.0);
@@ -1288,7 +1295,7 @@ impl DoodadChunks {
         let handle = meshes.add(build_doodad_chunk_mesh(&b.positions, &b.normals, &b.uvs, &b.indices, &b.swivels));
         let mut entity = commands.spawn((Mesh3d(handle.clone()), MeshMaterial3d(b.material), Transform::IDENTITY, SceneEntity));
         if footprint {
-            entity.insert((ground_shadow::Footprint, ground_shadow::visibility(shadow_on)));
+            entity.insert((ground_shadow::Footprint::new(self.chunks.len(), &b.positions), ground_shadow::visibility(shadow_on)));
         }
         if !b.casts {
             entity.insert(bevy::light::NotShadowCaster);
@@ -1347,6 +1354,8 @@ struct TerrainStream {
 #[derive(Resource, Default)]
 pub(crate) struct TerrainQuality {
     pub(crate) surface: Option<terrain::Surface>,
+    /// 71CEF5 selects bilinear without mipmaps (1) or trilinear (2).
+    base_only: bool,
     materials: Vec<Handle<OriginalMaterial>>,
     ground: look::GroundMaps,
     /// The mesh of every terrain layer created so far, in layer order.
@@ -1375,7 +1384,7 @@ fn layer_mesh(draw: &terrain::Draw, surface: Option<&terrain::Surface>) -> Mesh 
 /// through the render query 0x122 (0x4F0E50), so a thing that flattened the base map
 /// (`aa_play::ground`, 0x4EB500 -> 0x551140 -> 0x50C310 -> 0x71D270 marks the touched
 /// terrain blocks) changes them. Only the layers that hold a touched tile are made again.
-fn follow_ground(battle: Option<Res<session::Battle>>, loaded: Option<ResMut<Loaded>>, drawn_corners: Option<Res<DrawnCorners>>, mut quality: ResMut<TerrainQuality>, mut meshes: ResMut<Assets<Mesh>>, water_view: Option<ResMut<water::WaterView>>) {
+fn follow_ground(battle: Option<Res<session::Battle>>, loaded: Option<ResMut<Loaded>>, drawn_corners: Option<Res<DrawnCorners>>, mut quality: ResMut<TerrainQuality>, mut meshes: ResMut<Assets<Mesh>>, water_view: Option<ResMut<water::WaterView>>, chunks: Option<ResMut<DoodadChunks>>, footprints: Query<&ground_shadow::Footprint>) {
     let (Some(battle), Some(mut loaded)) = (battle, loaded) else { return };
     let Some(native) = battle.world.map.native_terrain.as_ref() else { return };
     let quality = &mut *quality;
@@ -1437,6 +1446,9 @@ fn follow_ground(battle: Option<Res<session::Battle>>, loaded: Option<ResMut<Loa
         }
     }
     quality.ground_seen = native.changes.len();
+    if let Some(mut chunks) = chunks && let Some(surface) = &quality.surface {
+        ground_shadow::refresh(&mut chunks, &footprints, surface, &water_rects, cell, &mut meshes);
+    }
     if let Some(mut view) = water_view {
         water::follow_ground(&mut view, native, &water_rects, &mut meshes);
     }
@@ -1470,16 +1482,25 @@ fn terrain_quality(
         }
     }
     let on = front.ui.uvars.get_bool("TerrainExtraQuality");
-    if on == quality.ground.on || quality.materials.is_empty() {
+    let base_only = !front.ui.uvars.get_bool("TerrainTrilinearFilter");
+    if (on == quality.ground.on && base_only == quality.base_only) || quality.materials.is_empty() {
         return;
     }
     quality.ground.on = on;
+    quality.base_only = base_only;
     let params = look::ground_params(&quality.ground);
     for m in &quality.materials {
         if let Some(mut material) = materials.get_mut(m) {
             material.extension.params.ground = params;
+            terrain_filter(&mut material, base_only);
         }
     }
+}
+
+/// Only terrain layer handles pass through here. Tracks, water and scenery
+/// may share textures, so changing an image's sampler would affect those too.
+fn terrain_filter(material: &mut OriginalMaterial, base_only: bool) {
+    material.extension.params.cloud.z = if base_only && material.base.base_color_texture.is_some() { 1.0 } else { 0.0 };
 }
 
 /// One registration budget shared by scenery and terrain during loading.
@@ -1553,7 +1574,9 @@ fn upload_scene_batch(
                 let texture = draw.texture.as_ref().and_then(|t| stream.textures.get(&(t.clone(), Kind::Color)).cloned());
                 let mask = draw.mask.as_ref().and_then(|m| stream.textures.get(&(m.texture.clone(), Kind::Mask)).cloned());
                 let mask = mask.zip(draw.mask.as_ref().map(|m| m.rows));
-                let handle = materials.add(look::terrain_material(texture, draw.color, mask, draw.slot as usize, &stream.ground));
+                let mut layer = look::terrain_material(texture, draw.color, mask, draw.slot as usize, &stream.ground);
+                terrain_filter(&mut layer, quality.base_only);
+                let handle = materials.add(layer);
                 quality.materials.push(handle.clone());
                 handle
             })
@@ -1600,6 +1623,28 @@ fn sun_dir() -> Vec3 {
 mod tests {
     use super::*;
     use bevy::ecs::system::RunSystemOnce;
+
+    #[test]
+    fn terrain_filter_switches_only_textured_ground_and_keeps_the_mask_and_cloud() {
+        let maps = look::GroundMaps {
+            cloud: Some(Handle::default()),
+            cloud_per_metre: Vec2::new(0.125, 0.25),
+            ..default()
+        };
+        let mask = Some((Handle::default(), [[1., 0., 0., 0.], [0., 1., 0., 0.]]));
+        let mut layer = look::terrain_material(Some(Handle::default()), [1.; 4], mask, 1, &maps);
+        let original = layer.extension.params.cloud;
+        assert_eq!(original.z, 0.);
+        terrain_filter(&mut layer, true);
+        assert_eq!(layer.extension.params.cloud, Vec4::new(0.125, 0.25, 1., 0.));
+        assert_eq!(layer.extension.params.flags.x, 1.);
+        assert!(layer.extension.mask.is_some());
+        terrain_filter(&mut layer, false);
+        assert_eq!(layer.extension.params.cloud, original);
+        let mut plain = look::terrain_material(None, [0.5; 4], None, 0, &maps);
+        terrain_filter(&mut plain, true);
+        assert_eq!(plain.extension.params.cloud, original);
+    }
 
     #[test]
     fn wind_indices_keep_fixed_and_swaying_doodads_in_one_batch() {

@@ -6,7 +6,9 @@
 // shadow multiply of the camera's shadow quad (7016A0), plus the original
 // alpha test and the terrain transition mask alpha.
 #import bevy_pbr::{
-    pbr_fragment::pbr_input_from_standard_material,
+    pbr_fragment::{pbr_input_from_standard_material, pbr_input_from_vertex_output},
+    pbr_bindings,
+    pbr_types,
     forward_io::{VertexOutput, FragmentOutput},
     pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
     mesh_view_bindings as view_bindings,
@@ -38,7 +40,7 @@ struct Look {
     // A `lirp` tint (717E40): rgb the colour, a how far the final colour goes to it.
     lirp: vec4<f32>,
     // The terrain's cloud shadow (723E00, Terrain +0x34): x, y repeats per metre (0 = none).
-    // Water uses w to enable its shared UV translation (736D50).
+    // z: terrain diffuse at mip 0, w: water UV translation (736D50).
     cloud: vec4<f32>,
 }
 @group(#{MATERIAL_BIND_GROUP}) @binding(100) var<uniform> look: Look;
@@ -120,7 +122,22 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     }
 #endif
 #endif
-    var pbr_input = pbr_input_from_standard_material(surface, is_front);
+    var pbr_input: pbr_types::PbrInput;
+#ifdef VERTEX_UVS_B
+    // 71CEF5 / 88E314..88E358 / 8A0830: TerrainTrilinearFilter off is
+    // linear min/mag and no mip filter. Ground layers have a single
+    // colour map with identity UV transform. Use its existing binding.
+    if look.cloud.z > 0.5 {
+        pbr_input = pbr_input_from_vertex_output(surface, is_front, false);
+        pbr_input.material = pbr_bindings::material;
+        pbr_input.material.base_color *= textureSampleLevel(
+            pbr_bindings::base_color_texture, pbr_bindings::base_color_sampler, surface.uv, 0.0);
+    } else {
+        pbr_input = pbr_input_from_standard_material(surface, is_front);
+    }
+#else
+    pbr_input = pbr_input_from_standard_material(surface, is_front);
+#endif
     // Texture (sRGB-decoded) times the material colour.
     var base = pbr_input.material.base_color;
 #ifdef VERTEX_UVS_B
@@ -136,6 +153,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     }
     var out: FragmentOutput;
 #ifdef BLEND_MULTIPLY
+    // Scenery shadows use the same triangles as the ground. Clip the
+    // projected rectangle so its repeating texture cannot tile outside it.
+#ifdef VERTEX_UVS_A
+    if any(in.uv < vec2<f32>(0.0)) || any(in.uv > vec2<f32>(1.0)) {
+        discard;
+    }
+#endif
     // The grayscale texture stores the multiplier in RGB. White leaves
     // the ground unchanged. Bevy uses DST_COLOR, ONE_MINUS_SRC_ALPHA.
     out.color = vec4<f32>(base.rgb, 1.0);

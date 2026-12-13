@@ -14,8 +14,11 @@
 //! Faces: `.ttf` data files through GDI+ (em = px * 96 / 72; A&A.ttf is a
 //! bold-flagged face, so GDI+ synthesises nothing), other faces are GDI
 //! system fonts from %WINDIR%\Fonts (em = px; Arial / Arial Bold).
-//! Behaviour-faithful: the rasteriser is not GDI's, so hinting and
-//! antialiasing differ slightly.
+//! Windows uses the two original rasterisers for the HUD's numbers.
+//! Other characters, faces and platforms use the portable TrueType path.
+#[cfg(windows)]
+mod windows;
+
 use super::tex::{Variant, make_image};
 use ab_glyph::{Font, FontArc, PxScale, point};
 use aa_ui::text::FontFace;
@@ -58,12 +61,18 @@ pub struct GlyphAtlas {
     data: aa_ui::fs::DataRoot,
     fonts: HashMap<(String, bool, bool), Option<FontArc>>,
     cells: HashMap<String, HashMap<CellKey, Option<Cell>>>,
+    #[cfg(windows)]
+    numbers: windows::Numbers,
     pages: Vec<Page>,
 }
 
 impl GlyphAtlas {
     pub fn new(data: aa_ui::fs::DataRoot) -> Self {
-        Self { data, fonts: HashMap::new(), cells: HashMap::new(), pages: Vec::new() }
+        Self {
+            data, fonts: HashMap::new(), cells: HashMap::new(), pages: Vec::new(),
+            #[cfg(windows)]
+            numbers: windows::Numbers::default(),
+        }
     }
 
     pub fn page_image(&self, page: usize) -> Option<Handle<Image>> {
@@ -124,10 +133,18 @@ impl GlyphAtlas {
         if let Some(cell) = self.cells.get(&face.face).and_then(|cells| cells.get(&key)) {
             return *cell;
         }
-        let rendered = self.font(face).and_then(|f| render(&f, face, c));
+        let rendered = self.rasterize(face, &key);
         let cell = rendered.map(|(w, h, rgba)| self.place(w, h, &rgba, images));
         self.cells.entry(face.face.clone()).or_default().insert(key, cell);
         cell
+    }
+
+    fn rasterize(&mut self, face: &FontFace, key: &CellKey) -> Option<(u32, u32, Vec<u8>)> {
+        #[cfg(windows)]
+        if let Some(cell) = self.numbers.cell(&self.data, face, key) {
+            return Some(cell);
+        }
+        self.font(face).and_then(|f| render(&f, face, key.c))
     }
 
     fn place(&mut self, w: u32, h: u32, rgba: &[u8], images: &mut Assets<Image>) -> Cell {

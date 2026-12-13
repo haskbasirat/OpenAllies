@@ -67,7 +67,7 @@ pub fn descriptor(world: &World, st: &CombatState, id: OrgId) -> Descriptor {
     // gives it another group, 0x477FC0). The exhausted Mind state (Mind +270,
     // vtable 0xA32AEC) reports actor state 0xC at vtable +0x20 (0x7C5440):
     // mind_resting, so a regiment in it reads as resting below.
-    match state_in(world, st, id) {
+    match reported_state(world, st, id) {
         RegimentState::Rout => d(false, true, false), // mind_routing
         RegimentState::Engage => d(false, false, false), // mind_engaged
         RegimentState::Reform => d(true, false, false), // mind_reforming (DESIRED formation)
@@ -144,6 +144,16 @@ fn unpack_current(world: &World, id: OrgId) -> bool {
 /// (rout, reform, exhausted, engage, tasks), `crate::orders`, the hosted Mind.
 pub fn regiment_state(world: &World, id: OrgId) -> RegimentState {
     state_in(world, &world.combat, id)
+}
+
+/// 520250 reports mind_resting without leaving the Move Mind state.
+pub(crate) fn reported_state(world: &World, st: &CombatState, id: OrgId) -> RegimentState {
+    let state = state_in(world, st, id);
+    if state == RegimentState::Move && world.books.org(id).is_some_and(|b| b.follow_resting) {
+        RegimentState::Sleep
+    } else {
+        state
+    }
 }
 
 /// [`regiment_state`] while the combat state is taken out of the world.
@@ -244,7 +254,7 @@ fn morale_add(p: &crate::data::PropertyDef) -> f32 {
 /// 0x5035E0 checks the members first. A vacant slot can qualify the
 /// organization through its layout definition (0x503390), but has no
 /// Properties component of its own to receive the bonus.
-fn training_recipients(world: &World, id: OrgId, p: &crate::data::PropertyDef) -> (bool, usize) {
+fn property_recipients(world: &World, id: OrgId, p: &crate::data::PropertyDef) -> (bool, usize) {
     let org = &world.orgs[id as usize];
     let def = world.data.def(org.def);
     let qualifies = |d: &crate::Def, extra: &[String]| {
@@ -267,8 +277,30 @@ fn training_recipients(world: &World, id: OrgId, p: &crate::data::PropertyDef) -
             inherited |= qualifies(world.data.def(d), &[]);
         }
     }
-    // Direct matches are already included by zones::modifier_add.
+    // The first result excludes direct matches already included in the
+    // organization's modifiers. A shared property applies only once to it.
     (!direct && inherited, count + usize::from(direct || inherited))
+}
+
+/// 57A181 -> 501510 divides the engagement loss by the organization's
+/// modifier at +48. A shared property can qualify through any layout slot
+/// (5035E0), including one temporarily vacant.
+fn entrench_morale_rate(world: &World, st: &CombatState, id: OrgId) -> f32 {
+    let def = world.orgs[id as usize].def;
+    let mut amount = st.extras().def(def).entrench_morale_loss;
+    if let Some(state) = world.data.actor_states.get(combat::ENTRENCHED_STATE) {
+        for p in state.properties.iter().filter_map(|name| world.data.property(name)) {
+            if !property_recipients(world, id, p).0 {
+                continue;
+            }
+            for m in &p.modifiers {
+                if m.kind.eq_ignore_ascii_case("MULTIPLY") && m.attribute.as_deref().is_some_and(|a| a.eq_ignore_ascii_case("MORALE_LOSS_RATE")) {
+                    amount += m.amount;
+                }
+            }
+        }
+    }
+    1.0 + amount
 }
 
 /// `578300` +60: over the layout's slots with a definition, `45D580` of the
@@ -311,7 +343,7 @@ pub(crate) fn morale_maximum(world: &World, st: &CombatState, id: OrgId) -> f32 
     if let Some(k) = world.books.kingdom(world.orgs[i].kingdom) {
         for p in k.technologies.iter().filter_map(|t| world.data.property(t)) {
             let amount = morale_add(p);
-            if amount != 0.0 && training_recipients(world, id, p).0 {
+            if amount != 0.0 && property_recipients(world, id, p).0 {
                 org_add += amount;
             }
         }
@@ -346,7 +378,7 @@ pub(crate) fn kingdom_property_changed(world: &mut World, st: &mut CombatState, 
         if org.kingdom != kingdom || !org.alive || !st.org(id).is_some_and(|s| s.initialized && !s.destroyed) {
             continue;
         }
-        let (_, count) = training_recipients(world, id, p);
+        let (_, count) = property_recipients(world, id, p);
         if count == 0 {
             continue;
         }
@@ -411,7 +443,7 @@ fn formation_desired_efficiency(world: &World, st: &CombatState, id: OrgId, stat
 }
 
 fn desired_efficiency(world: &World, st: &mut CombatState, id: OrgId) -> f32 {
-    let state = state_in(world, st, id);
+    let state = reported_state(world, st, id);
     let active = is_actual_eff_state(state);
     let o = &mut st.orgs[id as usize];
     if active {
@@ -456,7 +488,7 @@ pub(crate) fn restore_saved_efficiency(world: &mut World) {
         if !world.orgs[i].alive || st.orgs[i].destroyed {
             continue;
         }
-        let state = state_in(world, &st, o);
+        let state = reported_state(world, &st, o);
         st.orgs[i].eff_actual_locked = true;
         st.orgs[i].actual_eff_state = is_actual_eff_state(state);
         if let Some(desired) = formation_desired_efficiency(world, &st, o, state)
@@ -498,6 +530,15 @@ pub(crate) fn init_org(world: &mut World, st: &mut CombatState, id: OrgId) {
     st.orgs[i].level = levels.iter().rposition(|l| l.required <= xp).unwrap_or(0);
     refresh_level_values(world, st, id);
     world.orgs[i].morale = st.orgs[i].morale_max;
+    // 4D738E, 57CBF4: the creation pass can finish attaching the first
+    // member before the combat table exists. Its own value is still the
+    // one from before the shared properties arrived (57CCC5).
+    let joining = world.orgs[i].members.last().copied().filter(|&a| {
+        world.books.actor(a).is_some_and(|b| b.created_at == world.time)
+    });
+    std::mem::swap(&mut world.combat, st);
+    combat::refresh_org_value(world, id, joining);
+    std::mem::swap(&mut world.combat, st);
 }
 
 /// `5786D0`: add, clamp to the maximum, clear `mind_exhausted` unless at 0.
@@ -564,8 +605,8 @@ fn record(world: &World, st: &CombatState, id: OrgId) -> exact::Organization {
         flare_word: 0,
         marker_pending: false,
         watched_target: 0,
-        current_combat_value: F32::ZERO,
-        maximum_combat_value: F32::ZERO,
+        current_combat_value: bits(o.current_combat_value),
+        maximum_combat_value: bits(o.maximum_combat_value),
         field_d8: F32::ZERO,
     }
 }
@@ -974,9 +1015,7 @@ fn maintenance(world: &mut World, st: &mut CombatState, id: OrgId, dt: f32) {
         let factor = x87::add(x87::mul(x87::sub(ld(rules.morale_engagement_loss_factor_max), 1.0), x87::sub(1.0, fraction)), 1.0);
         let mut loss = fstp(x87::mul(x87::mul(factor, ld(rules.morale_engagement_loss)), ld(dt)));
         if st.orgs[i].entrenched {
-            // organization_entrenched MORALE_LOSS_RATE, when the regiment
-            // itself meets the property's required_properties.
-            let rate = 1.0 + st.extras().def(world.orgs[i].def).entrench_morale_loss;
+            let rate = entrench_morale_rate(world, st, id);
             loss = fstp(x87::div(ld(loss), ld(rate.max(rules.clamp_multiply))));
         }
         // The gates of 57A0A0 are those of 579660 without the kind exception.
@@ -1024,6 +1063,34 @@ fn maintenance(world: &mut World, st: &mut CombatState, id: OrgId, dt: f32) {
             o.attack_efficiency = o.attack_efficiency_desired;
         }
     }
+    // 57C915 comes after 579600. Engagement XP reads the previous +6C.
+    std::mem::swap(&mut world.combat, st);
+    combat::refresh_org_value(world, id, None);
+    std::mem::swap(&mut world.combat, st);
+}
+
+/// 57CAE4 checks entrenchment after the slot totals, regeneration and
+/// zone rescan. A grant changes the next published value, not this one.
+pub(crate) fn check_entrenchment(world: &World, st: &mut CombatState, id: OrgId) {
+    let i = id as usize;
+    let Some(org) = st.org(id) else { return };
+    if !world.orgs[i].alive || org.destroyed || org.entrenched || !descriptor(world, st, id).entrenchable {
+        return;
+    }
+    let delay = world.data.def(world.orgs[i].def).entrenchment_time;
+    if delay > 0.0 && org.rest_since.is_some_and(|since| x87::add(ld(delay), ld(since)) <= ld(world.time)) {
+        st.orgs[i].entrenched = true;
+        // 581630 publishes the new modifier set before the Performer
+        // refresh, superseding the last removal snapshot.
+        for &m in &world.orgs[i].members {
+            if st.extras().def(world.actors[m as usize].def).entrench_dv != 0.0
+                && let Some(c) = st.actors.get_mut(m as usize)
+            {
+                c.credit_speed_before_removal = None;
+                c.credit_terrain_dv = None;
+            }
+        }
+    }
 }
 
 /// One organization's Mind reactions of an update: rout, entrenchment, the
@@ -1034,25 +1101,24 @@ fn org_tick(world: &mut World, st: &mut CombatState, id: OrgId) {
         return;
     }
     let now = world.time;
-    if !world.is_scheduled(crate::scheduler::Owner::OrgComponent(id, crate::scheduler::ORGANIZATION_SLOT)) {
+    let synthetic = !world.is_scheduled(crate::scheduler::Owner::OrgComponent(id, crate::scheduler::ORGANIZATION_SLOT));
+    if synthetic {
         maintenance(world, st, id, DT);
         if !world.orgs[i].alive || st.orgs[i].destroyed {
             return;
         }
     }
-    // 57C8E0 entrenchment: the unstored 45D520 delay plus the +B4 start not
-    // after now, once in an entrenchable state (resting); left when the
-    // regiment moves.
+    // 57C8E0: +1E of the Mind descriptor gates earning entrenchment.
+    // 57C400 restarts the +B4 timer on returning to an entrenchable
+    // state. Existing trenches last until member paths dispatch (525770).
     let desc = descriptor(world, st, id);
     if desc.entrenchable {
-        let since = *st.orgs[i].rest_since.get_or_insert(now);
-        let delay = world.data.def(world.orgs[i].def).entrenchment_time;
-        if !st.orgs[i].entrenched && delay > 0.0 && x87::add(ld(delay), ld(since)) <= ld(now) {
-            st.orgs[i].entrenched = true;
+        st.orgs[i].rest_since.get_or_insert(now);
+        if synthetic {
+            check_entrenchment(world, st, id);
         }
-    } else if !st.orgs[i].engaging() {
+    } else {
         st.orgs[i].rest_since = None;
-        st.orgs[i].entrenched = false;
     }
     // A new order replaces the exhausted Mind state (52A420). The rout, the exhausted
     // state and the Thinks that begin them are the regiment Mind's.
@@ -1145,6 +1211,147 @@ mod tests {
         st.prepare(&mut w);
         st.orgs[0].morale_max = slots as f32 * 5.0;
         (w, st)
+    }
+
+    #[test]
+    fn entrenchment_rate_qualifies_through_the_layout_once() {
+        use crate::data::{ActorStateDef, Modifier, PropertyDef};
+        // Expanded v16.1, 2808 at 5495 and 5511. The regiment has
+        // org_infantry, but the infantry_entrench requirement is infantry.
+        for (entrenched, direct, member, expected) in [
+            (true, false, true, 0x4232_aaab), // 45 - 0.5 / 1.5
+            (true, true, true, 0x4232_aaab),
+            (true, false, false, 44.5f32.to_bits()),
+            (false, false, true, 44.5f32.to_bits()),
+        ] {
+            let (mut w, _) = training_scene(9, 9);
+            let data = Arc::make_mut(&mut w.data);
+            data.defs[1].properties.push("org_infantry".into());
+            data.defs[1].morale_breakpoint = 20.0;
+            if direct {
+                data.defs[1].properties.push("infantry".into());
+            }
+            if !member {
+                data.defs[0].properties.clear();
+            }
+            data.actor_states.insert(combat::ENTRENCHED_STATE.into(), ActorStateDef {
+                properties: vec!["infantry_entrench".into()], ..Default::default()
+            });
+            data.properties.insert("infantry_entrench".into(), PropertyDef {
+                id: "infantry_entrench".into(), required_properties: vec!["infantry".into()],
+                modifiers: vec![Modifier { kind: "MULTIPLY".into(), attribute: Some("MORALE_LOSS_RATE".into()), amount: 0.5, ..Default::default() }],
+                ..Default::default()
+            });
+            let mut st = CombatState::default();
+            st.prepare(&mut w);
+            st.orgs[0].entrenched = entrenched;
+            st.orgs[0].engaged_by.push(1);
+            w.books.org_mut(0).out_of_supply = true;
+            maintenance(&mut w, &mut st, 0, 1.0);
+            assert_eq!(w.orgs[0].morale, 45.0);
+            maintenance(&mut w, &mut st, 0, 1.0);
+            assert_eq!(w.orgs[0].morale.to_bits(), expected);
+        }
+    }
+
+    #[test]
+    fn reform_keeps_existing_trenches_without_earning_new_ones() {
+        use crate::data::{ActorStateDef, Modifier, PropertyDef};
+        use crate::scheduler::{EVERY_SECOND, ORGANIZATION_SLOT, Owner};
+        // Expanded 16.1, 2826 enters Reform at 5798. The next two
+        // maintenance ticks replenish 2 and subtract 0.5 / 1.5.
+        let (mut w, _) = training_scene(9, 9);
+        let data = Arc::make_mut(&mut w.data);
+        data.defs[1].morale_breakpoint = 20.0;
+        data.defs[1].entrenchment_time = 30.0;
+        data.actor_states.insert(combat::ENTRENCHED_STATE.into(), ActorStateDef {
+            properties: vec!["infantry_entrench".into()], ..Default::default()
+        });
+        data.properties.insert("infantry_entrench".into(), PropertyDef {
+            id: "infantry_entrench".into(), required_properties: vec!["infantry".into()],
+            modifiers: vec![Modifier { kind: "MULTIPLY".into(), attribute: Some("MORALE_LOSS_RATE".into()), amount: 0.5, ..Default::default() }],
+            ..Default::default()
+        });
+        let mut st = CombatState::default();
+        st.prepare(&mut w);
+        w.schedule_periodic(EVERY_SECOND, Owner::OrgComponent(0, ORGANIZATION_SLOT), 0);
+        w.books.org_mut(0).out_of_supply = true;
+        w.orgs[0].morale = f32::from_bits(0x4221_fb59);
+        w.time = 5798.0 * DT;
+        st.orgs[0].reform = Some(combat::Reform { since: w.time, next_think: w.time + 1.0 });
+        st.orgs[0].entrenched = true;
+        st.orgs[0].engaged_by.push(1);
+        st.orgs[0].engaged_latch = true;
+        org_tick(&mut w, &mut st, 0);
+        assert!(st.orgs[0].entrenched);
+        for (tick, expected) in [(5802, 0x4228_a604), (5818, 0x422f_50af)] {
+            w.time = tick as f32 * DT;
+            maintenance(&mut w, &mut st, 0, 1.0);
+            assert_eq!(w.orgs[0].morale.to_bits(), expected);
+        }
+        st.orgs[0].entrenched = false;
+        st.orgs[0].rest_since = Some(0.0);
+        org_tick(&mut w, &mut st, 0);
+        assert!(!st.orgs[0].entrenched);
+        assert_eq!(st.orgs[0].rest_since, None);
+    }
+
+    #[test]
+    fn experience_reads_the_last_published_value_of_an_occupied_hq() {
+        use crate::data::Weapon;
+
+        // Expanded 16.1: 2867 engages 2790 and 2786. Each layout names a
+        // truck with no abilities. The deployed HQ has a Defender and
+        // contributes a positive live value even at partial health.
+        let (mut w, _) = scene();
+        let data = Arc::make_mut(&mut w.data);
+        data.defs[0].speed_max = 2.5;
+        data.defs[0].morale_value = 5.0;
+        data.defs[0].weapons = vec![Weapon { damage: 14.0, range: 12.0, recharge: 2.0, ..Default::default() }];
+        data.defs.push(Def { class: Some(DefClass::Truck), health: 500.0, ..Default::default() });
+        data.defs.push(Def {
+            class: Some(DefClass::Building), components: 1 | (1 << 5), health: 2000.0, defense: 5.0,
+            weapons: vec![Weapon { damage: 22.0, range: 20.0, recharge: 2.0, defender: true, ..Default::default() }],
+            ..Default::default()
+        });
+        data.defs.push(Def { class: Some(DefClass::Organization), slots: vec![(2, [0.0; 2])], ..Default::default() });
+        let hq = w.spawn_actor(3, Some(1), Vec3::ZERO, 0.0);
+        w.actors[hq as usize].org = Some(1);
+        w.actors[hq as usize].slot = Some(0);
+        w.orgs.push(Organization {
+            id: 1, def: 4, kingdom: 1, members: vec![hq], hq: None, order: Order::Idle,
+            anchor: Vec2::ZERO, heading: 0.0, morale: 0.0, experience: 0.0, alive: true,
+        });
+        let mut st = CombatState::default();
+        st.prepare(&mut w);
+        w.books.actor_mut(hq).deploy = Some(crate::books::Deployment {
+            kind: crate::books::DeployKind::Unpacking, into: 2, started: 0.0, done_at: 8.0,
+        });
+        maintenance(&mut w, &mut st, 1, 1.0);
+        assert_eq!(st.orgs[1].maximum_combat_value, 0.0);
+        w.books.actor_mut(hq).deploy = None;
+        w.actors[hq as usize].health = 1000.0;
+        maintenance(&mut w, &mut st, 1, 1.0);
+        let source = st.orgs[0].maximum_combat_value;
+        let target = st.orgs[1].maximum_combat_value;
+        assert!(source > 0.0 && target > 0.0);
+        assert_eq!(st.orgs[1].current_combat_value, target * 0.5);
+        assert_eq!(st.extras().def(3).combat_value, 0.0);
+        combat::insert_engage(&mut st, 0, TargetRef::Org(1), 1);
+        st.orgs[0].engage_latch = true;
+        maintenance(&mut w, &mut st, 0, 1.0);
+        assert_eq!(w.orgs[0].experience, fstp(combat::experience_ratio(target, -1.0, source, st.rules())));
+        // Removing a member does not erase the value used for kill credit.
+        w.orgs[1].members.clear();
+        assert_eq!(combat::org_value(&w, &st, 1), target);
+        maintenance(&mut w, &mut st, 1, 1.0);
+        assert_eq!(st.orgs[1].current_combat_value, 0.0);
+        assert_eq!(st.orgs[1].maximum_combat_value, 0.0);
+        // A vacant slot naming a combatant still counts toward +6C.
+        w.books.org_mut(1).elements = Some(vec![0]);
+        maintenance(&mut w, &mut st, 1, 1.0);
+        assert_eq!(st.orgs[1].current_combat_value, 0.0);
+        assert_eq!(st.orgs[1].maximum_combat_value, st.extras().def(0).combat_value);
     }
 
     #[test]

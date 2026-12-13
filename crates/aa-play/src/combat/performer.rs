@@ -121,6 +121,25 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn completed_attack_holds_its_clip_until_the_next_component_takes_over() {
+        let defs = vec![Def { health: 200.0, ..Default::default() }];
+        let mut world = World::empty(Arc::new(GameData { defs, ..Default::default() }), Arc::default(), 1);
+        let id = world.spawn_actor(0, None, Vec3::ZERO, 0.0);
+        let mut state = fresh(&world, id);
+        state.stage = DONE;
+        let held = |w: &World| crate::movement::in_non_interruptible_anim(w, id);
+        let run = &mut world.combat.actors[id as usize].performer;
+        run.current = true;
+        run.state = Some(state);
+        assert!(!held(&world));
+        world.combat.actors[id as usize].performer.state.as_mut().unwrap().animation = Some(1);
+        assert!(held(&world));
+        assert!(!world.combat.actors[id as usize].performer.running());
+        left_current(&mut world, id);
+        assert!(!held(&world));
+    }
+
+    #[test]
     fn area_use_after_target_death_uses_center_until_removal_then_saved_point() {
         let weapons = vec![
             Weapon { area: 2.0, ..Default::default() },
@@ -422,7 +441,7 @@ pub(crate) fn cancel(world: &mut World, st: &mut CombatState, id: ActorId) {
     }
 }
 
-/// Leaving Engage cancels the action, but the living actor's turrets still reset.
+/// Switching to Sleep interrupts the action, but the living actor's turrets still reset.
 pub(crate) fn cancel_world(world: &mut World, id: ActorId) {
     left_current(world, id);
     if let Some(a) = world.combat.actors.get_mut(id as usize)

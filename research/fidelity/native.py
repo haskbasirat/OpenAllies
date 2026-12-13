@@ -7,6 +7,17 @@ import re
 from reference import DATA_SHA, EXE_SHA, FILMS, TEXT_TABLES, VERSION, audit, digest, require
 
 
+def recording_hashes(index, extended):
+    if not extended:
+        return FILMS[index], TEXT_TABLES[index]
+    # A separate, longer Southern Europe input captured with Expanded 16.
+    # It occupies slot 1 in its own profile, never in the primary film pair.
+    if index != 1:
+        raise ValueError("The extended control must use its own LastFilm_1 slot")
+    return ("ecbe55674a4c07c8b1cc948d371b5eeb8d1a71341af5a61b3a6d24c8fbb09c54",
+            "f7263c2982ee96270558eff159c058b16de45e02ff777438f9a7ab355ffcae47")
+
+
 def verify_log(text, index):
     """Require a successful native viewing of a single recording."""
     versions = re.findall(r"APP: Version: ([\d.]+) English AA Build: ([\d.]+)", text)
@@ -73,7 +84,7 @@ def coverage(lines):
     return dict(ticks=samples, last_tick=last, dense_until=dense, getters=getters, actors=actors)
 
 
-def receipt(folder, index, log, trace):
+def receipt(folder, index, log, trace, extended=False):
     game = folder / "game"
     require(game / "AA.exe", EXE_SHA)
     # Only the display/audio settings differ in the private QA Data tree.
@@ -90,15 +101,19 @@ def receipt(folder, index, log, trace):
     film = game / "Profile/data/Films" / rfm
     if not film.exists():
         film = folder / "hold" / rfm
-    require(film, FILMS[index])
-    require(film.with_suffix(".TGI"), TEXT_TABLES[index])
+    movie, labels = recording_hashes(index, extended)
+    require(film, movie)
+    require(film.with_suffix(".TGI"), labels)
     seed = verify_log(log.read_text(encoding="latin-1"), index)
     with trace.open(encoding="utf-8") as stream:
         stats = coverage(stream)
+    if extended and (seed != 1476156518 or stats["dense_until"] != 15353 or stats["last_tick"] != 15353):
+        raise ValueError("Expected the complete extended Southern Europe control")
     return dict(edition="v16.1", version=VERSION, game=EXE_SHA, data=DATA_SHA,
-                film=FILMS[index], text=TEXT_TABLES[index], seed=seed,
+                film=movie, text=labels, seed=seed,
                 log=digest(log), trace=digest(trace), coverage=stats,
-                preferences=digest(game / "Data/UVars_Restored.tgi"))
+                preferences=digest(game / "Data/UVars_Restored.tgi"),
+                **({"recorded_with": "v16", "case": "extended"} if extended else {}))
 
 
 if __name__ == "__main__":
@@ -107,6 +122,7 @@ if __name__ == "__main__":
     parser.add_argument("index", type=int, choices=range(len(FILMS)))
     parser.add_argument("log", type=Path)
     parser.add_argument("trace", type=Path)
+    parser.add_argument("--extended", action="store_true", help="Verify a full 16.1 playback of the separate 15,353-tick Expanded 16 input")
     args = parser.parse_args()
     audit()
     checked = receipt(**vars(args))

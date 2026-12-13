@@ -148,7 +148,7 @@ fn action_go_caller(chain: &[u32]) -> u32 {
             0x5372A3 | 0x537A71 | 0x536DBA => return word,
             0x4CEE78 | 0x4D0C07 | 0x4D1178 | 0x4D56B3 | 0x4D56C7 | 0x4E1E7D
             | 0x4EABEE | 0x4EAC0F | 0x50ABC7 | 0x50ADAC | 0x50AF65 | 0x50BB15
-            | 0x5227CC | 0x52DC7A | 0x52FD80 | 0x537A2C | 0x537FC5 | 0x566D9A
+            | 0x5227CC | 0x52DC7A | 0x52FD80 | 0x52FE7F | 0x537A2C | 0x537FC5 | 0x566D9A
             | 0x57E68B | 0x58AD01 | 0x58B015 | 0x6F73DD | 0x6F77EF | 0x6F7835 => {}
             _ => break,
         }
@@ -166,15 +166,25 @@ fn queue_wait_avoidance(chain: &[u32]) -> bool {
         | [0x5350AA | 0x535190, 0x535198, callers @ ..] => callers,
         _ => return false,
     };
+    // A collision with a second obstacle can return via 4D6926 instead
+    // of 4D68B0. Require the complete nested wait and collision sequence.
+    if matches!(callers,
+        [0x6F7835, 0x536B12, 0x6F7471, 0x4D6926, 0x4D5687, 0x4D56B3 | 0x4D56C7, 0x5370A4, ..]
+    ) {
+        return true;
+    }
     // Full 16.1 samples also retain stale ability/queue words between
     // placement and wait. Require the wait and both of its surrounding
     // collision frames, and never cross a direct call from 536F40.
-    if matches!(callers.first(), Some(0x552390 | 0x55239E)) {
+    if matches!(callers.first(), Some(0x552390 | 0x55239E | 0x43B79F)) {
         for tail in callers.windows(4).take(4) {
             if matches!(tail[0], 0x537106 | 0x537142 | 0x53713A) {
                 break;
             }
-            if matches!(tail, [0x536B12, 0x4D68B0, 0x4D5687 | 0x4D1EC5 | 0x6F77EF, 0x4D5687 | 0x4D56B3]) {
+            if matches!(tail,
+                [0x536B12, 0x4D68B0, 0x4D5687, 0x4D56B3 | 0x4D56C7]
+                | [0x536B12, 0x4D68B0, 0x4D1EC5 | 0x6F77EF | 0x43B87F, 0x4D5687]
+            ) {
                 return true;
             }
         }
@@ -574,6 +584,12 @@ G 5 t1 tick 4 gw 2 state 21e5d5bb site 530384 chain 537251,53725f
     #[test]
     fn queue_wait_needs_a_nested_avoidance_call() {
         let group = |chain: &[u32]| getter_group(0x530384, chain);
+        // 52FE7F returns from 52A240, not ActionGo. Only skip it in front
+        // of a recognized caller, preserving an unresolved raw sample.
+        assert_eq!(group(&[0x52FE7F, 0x5372A3, 0x52DC7A]), "ActionGo from 537150");
+        assert_eq!(group(&[0x52FE7F, 0x52DC7A]), "ActionGo from 52fe7f");
+        assert_eq!(group(&[0x533699, 0x46F0F5, 0x53505C, 0x55239E, 0x43B79F, 0x536B12, 0x4D68B0, 0x4D5687, 0x4D56C7]), "ActionGo from queue wait 536AD0");
+        assert_eq!(group(&[0x533699, 0x46F0F5, 0x53505C, 0x43B79F, 0x536B12, 0x4D68B0, 0x4D5687, 0x4D56C7]), "ActionGo from queue wait 536AD0");
         assert_eq!(group(&[0x533699, 0x46F0F5, 0x53505C, 0x552390, 0x55239E, 0x536B12]), "ActionGo from queue wait 536AD0");
         assert_eq!(group(&[0x535190, 0x535198, 0x536B12]), "ActionGo from queue wait 536AD0");
         assert_eq!(group(&[0x535190, 0x535198, 0x552390, 0x78B5DC, 0x536B12]), "ActionGo from queue wait 536AD0");
@@ -581,7 +597,12 @@ G 5 t1 tick 4 gw 2 state 21e5d5bb site 530384 chain 537251,53725f
         assert_eq!(group(&[0x533699, 0x46F0F5, 0x53505C, 0x55239E, 0x70FC7C, 0x536B12]), "ActionGo from queue wait 536AD0");
         assert_eq!(group(&[0x533699, 0x53505C, 0x70FC7C, 0x536B12]), "ActionGo from queue wait 536AD0");
         assert_eq!(group(&[0x533699, 0x53505C, 0x537106, 0x536B12]), "ActionGo from 533140");
+        assert_eq!(group(&[0x533699, 0x53505C, 0x6F7835, 0x536B12, 0x6F7471, 0x4D6926, 0x4D5687, 0x4D56C7, 0x5370A4]), "ActionGo from queue wait 536AD0");
+        assert_eq!(group(&[0x533699, 0x46F0F5, 0x53505C, 0x6F7835, 0x536B12, 0x6F7471, 0x4D6926, 0x4D5687, 0x4D56B3, 0x5370A4]), "ActionGo from queue wait 536AD0");
+        assert_eq!(group(&[0x533699, 0x53505C, 0x6F7835, 0x536B12, 0x6F7471]), "ActionGo from 533140");
         assert_eq!(group(&[0x533699, 0x53505C, 0x552390, 0x4C84BF, 0x57EA5F, 0x536B12, 0x4D68B0, 0x4D1EC5, 0x4D5687]), "ActionGo from queue wait 536AD0");
+        assert_eq!(group(&[0x535190, 0x535198, 0x55239E, 0x57E57A, 0x536B12, 0x4D68B0, 0x43B87F, 0x4D5687, 0x4D56B3]), "ActionGo from queue wait 536AD0");
+        assert_eq!(group(&[0x535190, 0x535198, 0x55239E, 0x57E57A, 0x536B12, 0x4D68B0, 0x43B87F]), "ActionGo from 535190");
         assert_eq!(group(&[0x533699, 0x53505C, 0x552390, 0x537106, 0x536B12, 0x4D68B0, 0x4D5687, 0x4D56B3]), "ActionGo from 533140");
         assert_eq!(group(&[0x533699, 0x536B12]), "ActionGo from 533140");
     }

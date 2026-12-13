@@ -8,7 +8,8 @@ import shutil
 import subprocess
 import tempfile
 
-from reference import OUTPUT, ROOT, VERSION, audit, digest, film
+from reference import OUTPUT, ROOT, VERSION, audit, digest, film, require
+from native import recording_hashes
 
 
 # Each camera target is in map coordinates. The original screenshots have
@@ -47,7 +48,7 @@ def player_input(frame):
     }.get(frame, [])
 
 
-def steps(index, views, player):
+def steps(index, views, player, extended=False):
     actions = [{"wait": 1.2}, {"click": "MainMenuInterface/MainMenu/MainMenuButtonFilm"},
                {"wait": 1.3}, {"click": "StagingFileLoadSavedDialog/SelectButton"},
                {"until_state": "Battle"}, {"wait": .7}, {"click": "LoadingScreen/ReadyButton"},
@@ -72,17 +73,33 @@ def steps(index, views, player):
         actions += [{"until_tick": tick}, {"stats": label, "scene": True, "scenery": frame == 5},
                     {"shot": label + ".png"}, {"dump": label + ".json"}]
     actions += [{"film_speed_exponent": 4}]
-    return actions + [{"until_box": 600}, {"shot": f"end{index}.png"}, {"exit": True}]
+    # This clock advances at replay speed. The separate control takes
+    # nearly 960 simulated seconds, well past the two shorter runs.
+    return actions + [{"until_box": 1200 if extended else 600}, {"shot": f"end{index}.png"}, {"exit": True}]
 
 
-def run(exe, index, views, player=False):
+def extended_reference(source):
+    movie, labels = recording_hashes(1, True)
+    return {**source, "case": "extended", "recorded_with": "v16",
+            "films": [source["films"][0], movie], "text_tables": [source["text_tables"][0], labels]}
+
+
+def run(exe, index, views, player=False, extended=False):
     source = audit()
+    if extended:
+        if index != 1 or views or player:
+            raise ValueError("The separate control is observer-only in slot 1")
+        source = extended_reference(source)
+        original = OUTPUT / "native-40/game/Profile/data/Films/LastFilm_1.RFM"
+        require(original, source["films"][1])
+        require(original.with_suffix(".TGI"), source["text_tables"][1])
+    else:
+        original = film(index)
     OUTPUT.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix=f"current-{index}-", dir=OUTPUT))
     print(work, flush=True)
     home = work / "original/data/Films"
     home.mkdir(parents=True)
-    original = film(index)
     for path in (original, original.with_suffix(".TGI")):
         shutil.copyfile(path, home / path.name)
     settings = work / "profile/AxisAlliesRust"
@@ -91,7 +108,7 @@ def run(exe, index, views, player=False):
         "lan_name": "Player", "uvars": {"AudioMainVolume": "0", "AudioMusicVolume": "0"}
     }), encoding="utf-8")
     script = work / "input.json"
-    script.write_text(json.dumps(steps(index, views, player)), encoding="utf-8")
+    script.write_text(json.dumps(steps(index, views, player, extended)), encoding="utf-8")
     env = dict(os.environ, APPDATA=str(settings.parent), AA_GAME_ROOT=str(ROOT.parent),
                AA_BEVY_VSYNC="1", AA_BEVY_WINDOW="1600x900", AA_UI_SCRIPT=str(script),
                AA_FILM_ORIGINAL_PERSONAL=str(work / "original"), RUST_LOG="info,wgpu=error,naga=error")
@@ -146,7 +163,11 @@ if __name__ == "__main__":
     parser.add_argument("exe", type=Path)
     parser.add_argument("--film", type=int, choices=[0, 1], default=0)
     parser.add_argument("--player", action="store_true", help="Use the recorded player's HUD and selection")
+    parser.add_argument("--extended", action="store_true", help="Use the longer Southern Europe control in its own profile")
     parser.add_argument("--views", type=Path, help="Camera calibration list of [frame, tick, zoom, [x,y]]")
     args = parser.parse_args()
     selected = json.loads(args.views.read_text(encoding="utf-8")) if args.views else VIEWS
-    run(args.exe.resolve(strict=True), args.film, [] if args.film else selected, args.player)
+    if args.extended and (args.player or args.views):
+        parser.error("--extended requires the observer view with no camera overrides")
+    index = 1 if args.extended else args.film
+    run(args.exe.resolve(strict=True), index, [] if index else selected, args.player, args.extended)

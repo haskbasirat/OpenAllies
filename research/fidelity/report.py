@@ -8,7 +8,7 @@ import re
 from urllib.parse import quote
 
 from metrics import compare
-from capture import VIEWS, steps
+from capture import VIEWS, extended_reference, steps
 from reference import DATA_SHA, OUTPUT, ROOT, audit, digest, reference_frame, require
 
 
@@ -90,7 +90,8 @@ def checked_run(folder, index, binary, baseline):
         raise ValueError(f"Wrong build, reference or recording in {folder}")
     require(folder / "run.log", report["log_sha256"])
     require(folder / "input.json", report["script_sha256"])
-    if read(folder / "input.json") != steps(index, [] if index else VIEWS, index == 0):
+    extended = baseline.get("case") == "extended"
+    if read(folder / "input.json") != steps(index, [] if index else VIEWS, index == 0, extended):
         raise ValueError("Calibration runs and altered camera scripts must be reviewed separately")
     for ext, key in [("RFM", "films"), ("TGI", "text_tables")]:
         require(folder / f"original/data/Films/LastFilm_{index}.{ext}", baseline[key][index])
@@ -107,9 +108,17 @@ def checked_run(folder, index, binary, baseline):
     stats = re.search(r"checkpoints_checked: (\d+), checkpoints_matched: (\d+)", end)
     if not stats or tuple(map(int, stats.groups())) != (report["checked"], report["matched"]):
         raise ValueError("Checkpoint report and client log disagree")
-    if report["checked"] != EXPECTED[index] or not (folder / f"end{index}.png").is_file():
+    # Reading past the last record posts the end event and advances the
+    # simulation. More world steps may occur before the UI draws the dialog.
+    records = [int(n) for n in re.findall(r"film: consumed (\d+) records", text)]
+    if records and records != [15353 if extended else (6093, 3536)[index]]:
+        raise ValueError("The client did not consume the expected recording")
+    if extended and (index != 1 or report["end_tick"] < 15353 or report["player"] or not records):
+        raise ValueError("The extended observer run must consume all 15353 records")
+    expected = 249 if extended else EXPECTED[index]
+    if report["checked"] != expected or not (folder / f"end{index}.png").is_file():
         raise ValueError(f"Missing end or checkpoints in recording {index}")
-    summary["measured"] = (not summary["out_of_sync"] and summary["matched"] == EXPECTED[index]
+    summary["measured"] = (not summary["out_of_sync"] and summary["matched"] == expected
                            and summary["first_mismatch"] is None and not any(summary[k] for k in fields))
     summary["log"] = link(folder / "run.log")
     return summary, report["camera_samples"]
@@ -177,7 +186,10 @@ def compare_states(path, run, reference):
             or counts["getters"] != data["getters_compared"] or not counts["actors"] or not ticks):
         raise ValueError("State report requires all original gameplay samples")
     lanes = {}
-    for key in ("movement", "combat", "production", "existence", "economy", "fog", "supply", "rng"):
+    for key in ("movement", "combat", "combat_value", "production", "existence", "economy", "fog", "supply", "rng"):
+        if key == "combat_value" and key not in states["lanes"]:
+            # Older samples predate the separate experience-value check.
+            continue
         row = states["lanes"][key]
         delta = row["ticks_differing"]
         first = row["first"]
@@ -222,7 +234,29 @@ def paired_menus(folder, binary):
     return result
 
 
-def generate(exe, views, second, comparisons=None, menus=None, name="scorecard"):
+def pair_events(event_file, comparisons):
+    """Each event row must refer to the same complete trace and outcome."""
+    items = read(event_file)
+    rows = []
+    for events, paired in zip(items, comparisons, strict=True):
+        match = read(paired)
+        source = match["original"]
+        if (events["recording"] != source["film"] or events["seed"] != source["seed"]
+                or events["summary"] != match["rust"]
+                or (source.get("case") == "extended" and events["log"] != source["log"])):
+            raise ValueError("Events refer to a different battle or outcome")
+        require(paired.with_suffix("").with_suffix(".jsonl"), events["trace"])
+        seq = events["sequence"]
+        if (not 0 <= seq["prefix"] <= seq["aligned"] <= min(seq["native"], seq["rust"])
+                or len(seq["missing"]) + seq["aligned"] != seq["native"]
+                or len(seq["extra"]) + seq["aligned"] != seq["rust"]):
+            raise ValueError("Inconsistent event totals")
+        rows.append(dict(native=seq["native"], prefix=seq["prefix"], aligned=seq["aligned"],
+                         missing=len(seq["missing"]), extra=len(seq["extra"]), first=seq["first"]))
+    return dict(rows=rows, report=link(event_file), sha256=digest(event_file))
+
+
+def generate(exe, views, second, comparisons=None, menus=None, name="scorecard", extended=None, events=None):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name):
         raise ValueError("Use a simple name for the local comparison")
     path = OUTPUT / (name + ".html")
@@ -235,6 +269,22 @@ def generate(exe, views, second, comparisons=None, menus=None, name="scorecard")
     if comparisons:
         report["states"] = [compare_states(p, r, report["reference"]) for p, r in
                             zip(comparisons, report["films"], strict=True)]
+    if extended:
+        if not comparisons:
+            raise ValueError("Include both primary comparisons before adding the extended control")
+        folder, paired = extended
+        baseline = extended_reference(report["reference"])
+        run, _ = checked_run(folder, 1, report["binary"], baseline)
+        original = read(paired)["original"]
+        if (original.get("case"), original.get("recorded_with"), original["seed"]) != ("extended", "v16", 1476156518):
+            raise ValueError("Missing provenance for the extended recording")
+        report["states"].append(compare_states(paired, run, baseline))
+        run["label"] = "Extended control"
+        report["films"].append(run)
+    if events:
+        if not comparisons:
+            raise ValueError("Event comparisons require the full simulation traces")
+        report["events"] = pair_events(events, [*comparisons, *([extended[1]] if extended else [])])
     template = Path(__file__).with_name("review.html").read_text(encoding="utf-8")
     encoded = json.dumps(report, indent=2, allow_nan=False)
     template = template.replace('href="scorecard.json"', f'href="{raw.name}"')
@@ -252,5 +302,8 @@ if __name__ == "__main__":
         parser.add_argument(argument, type=Path)
     parser.add_argument("--comparisons", type=Path, nargs=2, help="Complete headless comparison JSON per film")
     parser.add_argument("--menus", type=Path, help="Folder with the seven verified menu pairs")
+    parser.add_argument("--extended", type=Path, nargs=2, metavar=("CLIENT", "COMPARISON"),
+                        help="Separate observer run folder and its paired 16.1 comparison JSON")
     parser.add_argument("--name", default="scorecard", help="Preserve a named HTML and JSON comparison")
+    parser.add_argument("--events", type=Path, help="Matching events.py results for the selected recordings")
     generate(**vars(parser.parse_args()))

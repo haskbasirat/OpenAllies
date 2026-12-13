@@ -94,6 +94,7 @@ pub struct Front {
     pub ui: Ui,
     pub page: Page,
     built_for: Option<(i32, i32, Page)>,
+    menu_load: Option<std::thread::JoinHandle<Ui>>,
     /// Message box on screen (path, request); re-shown after a rebuild.
     dialog: Option<(String, aa_ui::message_box::MessageBoxRequest)>,
     options: Option<aa_ui::options::Options>,
@@ -215,10 +216,31 @@ const NOT_BUILT: &[&str] = &[
     "CheckForUpdates",
 ];
 
+/// Use the same widget tree and image headers as the eventual menu. The
+/// live UI activates its own controls and produces the first draw list.
+fn prepare_menu(loader: &mut Ui) {
+    loader.text_env();
+    screens::main_menu(loader);
+    for widget in std::mem::take(&mut loader.root.children) {
+        loader.prepare_widget_textures(&widget);
+    }
+}
+
 impl Front {
-    pub(super) fn new(root: &Path, artwork: super::tex::Prefetch) -> Self {
+    pub(super) fn new(root: &Path, artwork: super::tex::Prefetch, screen: Option<Screen>) -> Self {
         let data = DataRoot::expanded(root);
         let mut ui = Ui::new(data, Screen { width: 1024, height: 768 });
+        let menu_load = screen.filter(|s| s.width > 0 && s.height > 0).and_then(|screen| {
+            let mut loader = ui.widget_loader();
+            loader.set_screen(screen);
+            loader.fonts.clone_from(&ui.fonts);
+            let art = artwork.clone();
+            std::thread::Builder::new().name("menu-load".into()).spawn(move || {
+                prepare_menu(&mut loader);
+                art.prepared(&mut loader);
+                loader
+            }).ok()
+        });
         info!("Expanded game version {} / data {}", ui.avars.get("Version").unwrap_or("missing"), aa_rules::runtime::cache_tag());
         let settings_path = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("AxisAlliesRust").join("settings.json"));
         // user variables saved by an earlier options OK (same file as aa-client)
@@ -244,6 +266,7 @@ impl Front {
             ui,
             page: if super::video::intro_enabled() { Page::Intro } else { Page::MainMenu },
             built_for: None,
+            menu_load,
             dialog: None,
             options: None,
             credits: None,
@@ -586,6 +609,13 @@ impl Front {
         // a rebuilt screen has no tooltip connected
         self.tooltips = Default::default();
         self.ui.set_screen(Screen { width: size.0, height: size.1 });
+        if self.page != Page::Intro
+            && let Some(job) = self.menu_load.take()
+            && self.page == Page::MainMenu && job.is_finished()
+            && let Ok(mut loader) = job.join()
+        {
+            self.ui.accept_menu_loader(&mut loader);
+        }
         if self.page == Page::Credits && self.credits.is_some() {
             self.ui.layout();
             self.built_for = Some((size.0, size.1, self.page));
@@ -1732,6 +1762,11 @@ pub fn frame(
                     // a 328's kingdom name: `World::kingdoms[k].name` has it
                     FilmEvent::KingdomRenamed { kingdom, name } => info!("film: kingdom {kingdom} is now {name}"),
                     FilmEvent::EndOfFilm { out_of_sync } => {
+                        if let Some(player) = &b.film {
+                            // The world may have advanced again before the UI
+                            // reads this event, especially at high film speed.
+                            info!("film: consumed {} records", player.next_record());
+                        }
                         info!("film: END_OF_FILM out_of_sync={out_of_sync} at tick {tick}: {:?}", b.film.as_ref().map(|p| p.stats()));
                         f.film_end(out_of_sync, !aa_play::triggers::cutscene(&b.world));
                     }
@@ -2098,6 +2133,50 @@ fn clipboard_get() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::mission_result_lost;
+
+    #[test]
+    fn startup_menu_reuses_only_matching_metrics_and_draws_the_same_menu() {
+        use super::{DataRoot, Screen, Ui, prepare_menu, screens};
+        use std::sync::Arc;
+
+        let data = DataRoot::workspace_default();
+        if !data.root().is_dir() {
+            return;
+        }
+        let screen = Screen { width: 1280, height: 720 };
+        let resized = Screen { width: 1600, height: 900 };
+        let mut ui = Ui::new(data.clone(), screen);
+        let mut loader = ui.widget_loader();
+        loader.fonts.clone_from(&ui.fonts);
+        prepare_menu(&mut loader);
+        let metrics = loader.ui_fonts();
+        assert!(!metrics.fonts.is_empty());
+        assert!(!loader.take_prepared_art().is_empty());
+
+        ui.set_screen(resized);
+        assert!(!ui.accept_menu_loader(&mut loader));
+        ui.set_screen(screen);
+        ui.set_skin(Some("USA"), DataRoot::workspace_skins());
+        assert!(!ui.accept_menu_loader(&mut loader));
+        ui.set_skin(None, DataRoot::workspace_skins());
+        let definitions = std::mem::take(&mut loader.fonts);
+        assert!(!ui.accept_menu_loader(&mut loader));
+        loader.fonts = definitions;
+        assert!(ui.accept_menu_loader(&mut loader));
+        assert!(Arc::ptr_eq(&metrics, &ui.ui_fonts()));
+        assert!(ui.root.children.is_empty());
+
+        let mut cold = Ui::new(data, screen);
+        screens::main_menu(&mut cold);
+        screens::main_menu(&mut ui);
+        assert_eq!(ui.draw_list(), cold.draw_list());
+        for font in &metrics.fonts {
+            let digits = "0123456789";
+            assert_eq!(ui.measure_text(&font.ids, digits, 0.), cold.measure_text(&font.ids, digits, 0.));
+        }
+        ui.set_screen(resized);
+        assert!(!Arc::ptr_eq(&metrics, &ui.ui_fonts()));
+    }
 
     #[test]
     fn mission_result_follows_the_winner_and_the_defeat() {

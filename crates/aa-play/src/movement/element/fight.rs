@@ -67,14 +67,12 @@ pub(in crate::movement) fn engage_event(ms: &mut MovementState, world: &mut Worl
         if host.is_current(a, offsets::KILL)? && host.word(KILL_TARGET) == g {
             return Ok(false);
         }
-        // 0x52E7B0(2, target).
+        // 0x52E7E5 writes the target before 0x52A810 tests priority. A
+        // deploying recruit can reject Engage and still reveal its position
+        // to the target's side through 0x535F10 (Mind +0x13C).
         host.set_word(ENGAGE_TARGET, g);
-        // 0x52A420 leaves the old state even when re-entering Engage.
-        // Retargeting alone never transfers the active component to a Mover.
-        host.retargeting_engage = current;
-        let activated = aa_mind::activate(engage, 2, a, &mut Stack { host, p });
-        host.retargeting_engage = false;
-        if !activated? {
+        host.world.combat.actors[id as usize].engage_target = Some(target);
+        if !aa_mind::activate(engage, 2, a, &mut Stack { host, p })? {
             return Ok(false);
         }
         // Enter schedules an immediate Think. If a previous action is still
@@ -86,9 +84,6 @@ pub(in crate::movement) fn engage_event(ms: &mut MovementState, world: &mut Worl
         // 0x53215B: 0x530E50, the abilities' range jitter.
         let word = host.world.random_u32_for_actor(crate::trace::sites::MIND_JITTER, id);
         host.world.books.actor_mut(id).ability_jitter = combat::mind_jitter(word);
-        if let Some(c) = host.world.combat.actors.get_mut(id as usize) {
-            c.engage_target = Some(target);
-        }
         Ok(true)
     });
     after_mind(ms, world, id, unpack, died);
@@ -99,6 +94,26 @@ pub(in crate::movement) fn engage_event(ms: &mut MovementState, world: &mut Worl
             false
         }
     }
+}
+
+#[test]
+fn deployment_blocks_engage_but_keeps_its_target_for_detection() {
+    use crate::data::{Def, GameData, Weapon};
+
+    let def = Def { health: 100.0, speed_max: 2.0, weapons: vec![Weapon::default()], ..Default::default() };
+    let mut world = World::empty(std::sync::Arc::new(GameData { defs: vec![def], ..Default::default() }), Default::default(), 1);
+    let id = world.spawn_actor(0, None, glam::Vec3::ZERO, 0.0);
+    let target = world.spawn_actor(0, None, glam::Vec3::Y, 0.0);
+    let mut ms = MovementState::default();
+    ms.ensure(&world);
+    let rules = ms.prepare(&world);
+    begin_deploy(&mut ms, &mut world, rules, id, Vec2::X * 6.0, 0);
+    assert_eq!(world.books.minds.top_offset(id), Some(offsets::DEPLOY));
+    assert!(!engage_event(&mut ms, &mut world, rules, id, TargetRef::Actor(target)));
+    assert_eq!(world.books.minds.top_offset(id), Some(offsets::DEPLOY));
+    assert_eq!(world.books.minds.word(id, ENGAGE_TARGET), thing_gtid(target));
+    assert_eq!(world.combat.actors[id as usize].engage_target, Some(TargetRef::Actor(target)));
+    assert_eq!(world.actors[id as usize].combat.target, None);
 }
 
 #[test]
@@ -183,7 +198,7 @@ fn a_running_ability_wakes_the_new_engage_state_when_it_finishes() {
 }
 
 #[test]
-fn retargeting_engage_keeps_the_active_performer_until_a_real_exit() {
+fn retargeting_engage_keeps_the_active_performer_until_sleep() {
     use aa_body::F32;
     use crate::data::{Def, GameData, Weapon};
 
@@ -223,6 +238,57 @@ fn retargeting_engage_keeps_the_active_performer_until_a_real_exit() {
     assert!(!world.combat.actors[id as usize].performer.running());
     assert_eq!(world.combat.actors[id as usize].engage_target, Some(TargetRef::Actor(next)));
     assert!(!world.is_scheduled(owner));
+    assert!(world.is_scheduled(Sched::Mind(id)));
+}
+
+#[test]
+fn resuming_a_pending_move_after_engage_waits_for_the_current_ability() {
+    use aa_body::F32;
+    use crate::data::{Def, GameData, Weapon};
+
+    let def = Def { health: 100.0, speed_max: 2.0, weapons: vec![Weapon::default()], ..Default::default() };
+    let data = GameData { defs: vec![def], ..Default::default() };
+    let mut world = World::empty(std::sync::Arc::new(data), Default::default(), 1);
+    let id = world.spawn_actor(0, None, glam::Vec3::ZERO, 0.0);
+    let target = world.spawn_actor(0, None, glam::Vec3::Y, 0.0);
+    let mut ms = MovementState::default();
+    ms.ensure(&world);
+    let rules = ms.prepare(&world);
+    assert!(engage_event(&mut ms, &mut world, rules, id, TargetRef::Actor(target)));
+    world.unschedule(Sched::Mind(id));
+    let run = &mut world.combat.actors[id as usize].performer;
+    run.current = true;
+    run.state = Some(aa_combat::performer::Performer {
+        owner: id, stage: 2, abilities: vec![0], mana: F32(0), target_id: target + 1,
+        target_position: [F32(0); 2], active_ability: Some(0), active_index: 0,
+        started_at: F32(0), animation_length: F32(1.0f32.to_bits()), event_kind: 1, animation: Some(0), turret_index: -1,
+    });
+    let owner = Sched::Component(id, combat::performer::SLOT);
+    world.schedule_after(crate::scheduler::DEFERRED, owner, 2, 0.5);
+    // A slot order deferred during deployment remains queued while the
+    // regiment supplies paths directly (532310). 52D7C0 resumes it first.
+    let cmd = world.books.minds.new_command(MOVE_COMMAND, None, Some(bits(Vec2::X * 6.0)));
+    world.books.minds.commands.get_mut(&cmd).unwrap().refs = 1;
+    let mut arena = std::mem::take(&mut world.books.minds.arena);
+    arena.mind_mut(MindId(id)).unwrap().pending_commands.push_back(cmd);
+    regiment_left_engage(&mut ms, &mut world, rules, id, &mut arena);
+    assert!(arena.mind(MindId(id)).unwrap().pending_commands.is_empty());
+    world.books.minds.arena = arena;
+    assert_eq!(world.books.minds.top_offset(id), Some(offsets::MOVE));
+    assert!(world.combat.actors[id as usize].performer.running());
+    assert!(world.is_scheduled(owner));
+    assert!(!world.is_scheduled(Sched::Mind(id)));
+    assert!(!world.is_scheduled(Sched::Mover(id)));
+    world.unschedule(owner);
+    combat::performer::deliver_deferred(&mut world, id, 2);
+    assert!(!world.combat.actors[id as usize].performer.running());
+    assert!(world.is_scheduled(Sched::Mind(id)));
+    // 57DC90 leaves the clip in place. If Sleep takes over before the
+    // first step, it must release that clip so stance changes apply now.
+    assert!(in_non_interruptible_anim(&world, id));
+    clear(&mut ms, &mut world, rules, id);
+    assert_eq!(world.books.minds.top_offset(id), Some(offsets::SLEEP));
+    assert!(!in_non_interruptible_anim(&world, id));
 }
 
 /// Member Mind +0x194 `0x52DBB0` in the regiment's Engage exit.
@@ -281,14 +347,9 @@ pub(super) fn leave(stack: &mut Stack<'_, '_>, state: StateId, offset: u32, a: &
                 aa_mind::World::leave(stack, mv, a)?;
             }
             a.state_mut(state)?.status = 0;
-            let id = stack.host.id;
-            // 0x536DD0 leaves the target at +13C intact. Detection still
-            // reads it through 0x535F10 while the member rejoins the unit.
-            // A genuine exit hands off the active component (0x4CFC80).
-            // Engage re-entry keeps the existing action and its timed event.
-            if !stack.host.retargeting_engage {
-                crate::combat::performer::cancel_world(stack.host.world, id);
-            }
+            // 0x536DD0 preserves both the target at +13C and the current
+            // Performer. Until another component takes over, 0x52DC10
+            // defers Mind updates to that action's completion.
         }
         // 0x533F00: 0x533D90(0), then its status.
         offsets::KILL => {
@@ -996,6 +1057,10 @@ pub(in crate::movement) fn detached_tick(ms: &mut MovementState, world: &mut Wor
     let from = world.actors[id as usize].pos.truncate();
     let z = world.map.height_at(from);
     world.actors[id as usize].pos = glam::Vec3::new(p.x, p.y, z);
+    // 4EEB40 passes through the same terrain transition as a walking
+    // member. The old local grant expires while still detached, before
+    // the second 5709D0 check can switch to the banner's terrain.
+    combat::member_moved(world, id, from);
     if let Some(s) = ms.space.as_mut() {
         s.commit(id, [p.x.to_bits(), p.y.to_bits(), z.to_bits()]);
     }

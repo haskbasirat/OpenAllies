@@ -66,7 +66,7 @@ fn org_state_bits(world: &World, o: OrgId) -> u64 {
     let Some(org) = world.orgs.get(o as usize) else { return 0 };
     // 0x4D6F10 starts every thing on structure_normal; nothing moves an organization off it.
     let mut bits = 1u64 << state::STRUCTURE_NORMAL;
-    let regiment = crate::morale::regiment_state(world, o);
+    let regiment = crate::morale::reported_state(world, &world.combat, o);
     // What the current state reports at its vt+20. Unpack (0x51E2C0), Bombard (0x51D9E0),
     // Repair (0x51EC60), Construct (0x51DAE0) and Guard (0x51DC20) walking report their
     // Move state (Mind +74 == 2); a Kill of a move command reports the command's (0x51D8F0).

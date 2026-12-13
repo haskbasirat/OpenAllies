@@ -155,6 +155,7 @@ fn watch(world: &World, gtid: u32) -> Value {
                 "attached": world.fog.engine.as_ref().and_then(|e| e.attached(id)),
                 "pos": a.pos, "heading": a.facing, "goal": a.motion.goal,
                 "speed": a.motion.speed, "activity": a.activity, "hp": a.health,
+                "movement": aa_play::movement::speed_sample(world, aa_play::world::Unit::Actor(id)),
                 "target": a.combat.target.and_then(|t| world.ids.actor(t)),
                 "last_hit": last_hit.map(|(t,time)| (world.ids.actor(t), time)),
             })
@@ -167,6 +168,7 @@ fn watch(world: &World, gtid: u32) -> Value {
                 "kingdom": o.kingdom, "anchor": o.anchor, "heading": o.heading,
                 "pos": combat.map(|c| c.position), "morale": o.morale,
                 "mind": format!("{:?}", aa_play::morale::regiment_state(world, id)),
+                "movement": aa_play::movement::speed_sample(world, aa_play::world::Unit::Org(id)),
                 "desired_formation": aa_play::player_orders::desired_formation(world, id),
                 "combat_formation": world.data.def(o.def).combat_formation,
                 "kill_is_move": combat.map(|c| c.kill_is_move),

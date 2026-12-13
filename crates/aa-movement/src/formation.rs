@@ -75,6 +75,17 @@ fn unit_draw_fast(draw: u32, precision: Precision) -> Result<Fast> {
     Ok(value.mul(&Fast::from_f64_bits(0x3df0_0000_0010_0000)?, precision)?)
 }
 
+/// 5798CD..57990F scales the direction of an empty formation slot.
+pub fn scatter_offset(heading: [f32; 2], distance: u32, precision: Precision) -> Result<[f32; 2]> {
+    let scale = unit_draw_fast(distance, precision)?
+        .mul(&bin(4.0)?, precision)?
+        .add(&bin(0.5)?, precision)?;
+    Ok([
+        store(&scale.mul(&bin(heading[0])?, precision)?)?,
+        store(&scale.mul(&bin(heading[1])?, precision)?)?,
+    ])
+}
+
 /// Organization member (actor pointer in native slot array +0x28).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Member {
@@ -220,13 +231,7 @@ pub fn compute_slot_position<W: FormationWorld>(
         }
         let heading = random_direction(world.next_random_u32()?);
         organization.slot_positions[index] = heading;
-        let scale = unit_draw_fast(world.next_random_u32()?, precision)?
-            .mul(&bin(4.0)?, precision)?
-            .add(&bin(0.5)?, precision)?;
-        organization.slot_positions[index] = [
-            store(&scale.mul(&bin(heading[0])?, precision)?)?,
-            store(&scale.mul(&bin(heading[1])?, precision)?)?,
-        ];
+        organization.slot_positions[index] = scatter_offset(heading, world.next_random_u32()?, precision)?;
         return Ok(SlotOutcome::Scattered);
     };
     if member.attached {

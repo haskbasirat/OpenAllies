@@ -198,6 +198,9 @@ struct OrderMove {
     deploy_facing: Option<f32>,
     /// A move to `target` (`0x520320`, `Command::Follow`), not an attack.
     follow: bool,
+    /// Organization addressed by a regiment's Follow. Its representative
+    /// supplies an actor handle, but the Move pursues the banner position.
+    follow_org: Option<OrgId>,
     /// Where the leader stood at the last re-plan of a cut route.
     capped_from: Option<Vec2>,
     /// (orders) Move state +0x24 / +0x28, the command's direction (Enter 0x523080
@@ -215,6 +218,11 @@ struct OrgMove {
     order: OrderMove,
     seen: Option<Order>,
     leader: Option<ActorId>,
+    /// Actor state 12 as last published by the regiment Mind. A Follow
+    /// order can report resting without leaving the Move state.
+    resting: bool,
+    /// Actor state 15 grants a distinct shared property until Reform ends.
+    reforming: bool,
     /// Organization owner facing (+0x2C).
     facing: Vec2,
     /// Slot offsets (+0x78) by slot index, world frame.
@@ -248,6 +256,8 @@ struct OrgTerrain {
 struct ActorMove {
     /// Element move state current.
     active: bool,
+    /// Last Sleep state published by this member's own Mind (actor bit 12).
+    resting: bool,
     /// Move state +0x30: 0 ordinary, 1 to the exact point, 3 formation
     /// following.
     mode: u8,
@@ -574,9 +584,49 @@ pub(crate) fn actor_max_speed(world: &World, id: ActorId) -> f32 {
     max_speed(&mut SpeedCache::default(), world, id)
 }
 
+/// Read a command's speed separately from the displacement accumulated this
+/// tick. Suspended moves keep their request while a regiment reforms.
+#[derive(Debug, serde::Serialize)]
+pub struct SpeedSample {
+    pub active: bool,
+    pub requested: f32,
+    pub limit: f32,
+    pub mover_request: Option<f32>,
+    pub mover_destination: Option<[f32; 2]>,
+    pub group_request: Option<f32>,
+}
+
+/// Diagnostics only. Do not prepare a missing Mind or mutate a live cache.
+pub fn speed_sample(world: &World, unit: Unit) -> Option<SpeedSample> {
+    let ms = &world.movement;
+    match unit {
+        Unit::Org(id) => {
+            let order = &ms.orgs.get(id as usize)?.order;
+            world.orgs.get(id as usize)?;
+            Some(SpeedSample {
+                active: order.active, requested: order.speed,
+                limit: speed_cap(&mut SpeedCache::default(), world, Owner::Org(id)),
+                mover_request: None, mover_destination: None, group_request: order.group_speed,
+            })
+        }
+        Unit::Actor(id) => {
+            let actor = ms.actors.get(id as usize)?;
+            world.actors.get(id as usize)?;
+            Some(SpeedSample {
+                active: actor.active, requested: actor.requested,
+                limit: actor_max_speed(world, id), mover_request: Some(actor.mover.requested),
+                mover_destination: Some(actor.mover.dest.to_array()), group_request: None,
+            })
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MemberProperties {
     All,
+    /// 52A4C5 re-enters the suspended Move before 51E6C0 replaces
+    /// mind_engaged. The engage list is already empty at this point.
+    LeavingEngage,
     /// Between removing the previous formation and adding its replacement.
     WithoutFormation,
     /// Before joining or after the organization has withdrawn its properties.
@@ -604,9 +654,17 @@ fn max_speed_with(cache: &mut SpeedCache, world: &World, id: ActorId, properties
     let stance = stance_speed_amount(world, id);
     // The organization's formation property (0x57BF50 -> 0x4CEF10), which
     // reaches the member's 0x45D6F0 through its organization.
-    let formed_mod = if properties == MemberProperties::All { formation_speed_amount(cache, world, id) } else { 0.0 };
+    let formed_mod = if matches!(properties, MemberProperties::All | MemberProperties::LeavingEngage) {
+        formation_speed_amount(cache, world, id)
+    } else {
+        0.0
+    };
     // ActorState SharedProperties (`mind_engaged` +25%, `targeted` -10%).
-    let state = if properties == MemberProperties::Detached { 0.0 } else { actor_state_speed_amount(world, id) };
+    let state = if properties == MemberProperties::Detached {
+        0.0
+    } else {
+        actor_state_speed_amount(world, id, properties == MemberProperties::LeavingEngage)
+    };
     if enchanted != 0.0 || stance != 0.0 || formed_mod != 0.0 || state != 0.0 {
         let clamp = world.data.rule_ci("ModifierAttributeClampMultiply").unwrap_or(0.05);
         return def.speed_max * (factor + enchanted + stance + formed_mod + state).max(clamp);
@@ -672,7 +730,7 @@ fn state_property_speed(world: &World, def: &crate::data::Def, state_id: &str) -
         .sum()
 }
 
-fn actor_state_speed_amount(world: &World, id: ActorId) -> f32 {
+fn actor_state_speed_amount(world: &World, id: ActorId, leaving_engage: bool) -> f32 {
     let Some(actor) = world.actors.get(id as usize) else {
         return 0.0;
     };
@@ -683,7 +741,7 @@ fn actor_state_speed_amount(world: &World, id: ActorId) -> f32 {
     // keeps one copy when both sources grant it. Stances still read only
     // the element's own state bit.
     let org = actor.org.and_then(|o| world.combat.org(o));
-    if actor_mind_engaged(world, id) || org.is_some_and(|o| o.mind_engaged()) {
+    if leaving_engage || actor_mind_engaged(world, id) || org.is_some_and(|o| o.mind_engaged()) {
         amount += state_property_speed(world, def, "mind_engaged");
     }
     if org.is_some_and(|o| o.targeted_state) {
@@ -750,7 +808,14 @@ pub(crate) fn in_non_interruptible_anim(world: &World, id: ActorId) -> bool {
     let perf_clip = world
         .combat
         .actor(id)
-        .is_some_and(|c| c.performer.current && c.performer.state.as_ref().is_some_and(|s| matches!(s.stage, 1 | 2)));
+        .is_some_and(|c| {
+            // 57DC90 publishes stage 4 without changing Character's clip.
+            // A hit before the next movement clip must not apply the queued
+            // stance early. The first step uses the previous speed (57784D).
+            c.performer.current && c.performer.state.as_ref().is_some_and(|s| {
+                matches!(s.stage, 1 | 2) || (s.stage == crate::combat::performer::DONE && s.animation.is_some())
+            })
+        });
     let char_clip = world.books.actor(id).is_some_and(|b| b.character.active && matches!(b.character.mode, 1 | 2));
     perf_clip || char_clip
 }
@@ -1371,24 +1436,33 @@ fn replace_orders(world: &mut World, kingdom: KingdomId, units: &[Unit], command
                 && !matches!(command, Command::Stop { .. })
                 && !regiment::permits_move(world, o, retreat)
             {
-                if let Command::Attack { target, .. } | Command::Follow { target, .. } = command {
-                    use crate::combat::tasks::PendingOrder;
+                use crate::combat::tasks::PendingOrder;
+                let pending = if let Command::Attack { target, .. } | Command::Follow { target, .. } = command {
                     // Move onto a thing (command 5) can arrive as Follow or
                     // as the MoveOnto marker followed by Attack. Both wake
                     // the current state through 0x52C070 even if the target
                     // is beyond the regiment's current operating radius.
                     let moved = crate::orders::take_move_onto(world, o) || matches!(command, Command::Follow { .. });
                     let target = crate::combat::target_ref(world, *target);
-                    let pending = if moved {
+                    if moved {
                         PendingOrder::MoveOnto { kingdom, target }
                     } else {
                         PendingOrder::Kill { kingdom, target }
-                    };
-                    let mut st = std::mem::take(&mut world.combat);
-                    st.prepare(world);
-                    defer_regiment_order(world, o, &mut st.orgs[o as usize], pending);
-                    world.combat = st;
-                }
+                    }
+                } else if let Command::Move { to, attack_move, .. } = command {
+                    // 52C070 queues a point order too. The wake-up matters
+                    // even if the regiment remains in Engage for many ticks.
+                    PendingOrder::Move {
+                        kingdom, to: *to, attack_move: *attack_move,
+                        auxiliary: world.orders.next_aux.unwrap_or(Vec2::ZERO),
+                    }
+                } else {
+                    continue;
+                };
+                let mut st = std::mem::take(&mut world.combat);
+                st.prepare(world);
+                defer_regiment_order(world, o, &mut st.orgs[o as usize], pending);
+                world.combat = st;
                 continue;
             }
             let retreat_move = retreat && matches!(command, Command::Move { .. }) && matches!(unit, Unit::Org(_));
@@ -1487,17 +1561,22 @@ fn apply_command(ms: &mut MovementState, world: &mut World, command: &Command, r
         // `0x520320`; a lone actor: KKC_UAIStateMove to an actor `0x532930`):
         // the group offsets around the target, the group speed.
         Command::Follow { kingdom, units, target } => {
-            let tp = pos2(world, *target);
             let owners = replace_orders(world, *kingdom, units, command, retreat)?;
-            let offsets = group_offsets(world, &ms.occupancy.cells, &owners, tp);
             let mut slowest = f32::INFINITY;
             for &o in &owners {
                 slowest = slowest.min(speed_cap(&mut ms.speeds, world, o));
             }
             let group_speed = (owners.len() > 1).then(|| slowest.max(rules.group_speed_minimum));
-            for (&owner, &offset) in owners.iter().zip(&offsets) {
+            for owner in owners {
+                let follow_org = match (owner, crate::combat::target_ref(world, *target)) {
+                    (Owner::Org(_), crate::combat::TargetRef::Org(o)) => Some(o),
+                    _ => None,
+                };
+                let tp = follow_org.map_or_else(|| pos2(world, *target), |o| world.orgs[o as usize].anchor);
+                let offset = crate::orders::group::member_offset(world, owner_unit(owner), tp);
                 start(ms, world, owner, tp, offset, Some(*target), false, group_speed, None);
                 ms.order(owner).follow = true;
+                ms.order(owner).follow_org = follow_org;
                 regiment_move_to_actor(ms, world, owner, *target, rules);
                 set_order(world, ms, owner, Order::Move { to: clamp_extent(world, tp + offset), attack_move: false });
             }
@@ -1897,7 +1976,9 @@ pub(crate) fn actor_replan(world: &mut World, a: ActorId) {
 
 /// Activation and Enter (`0x520440` / `0x523080`).
 #[allow(clippy::too_many_arguments)]
-fn start(ms: &mut MovementState, world: &mut World, owner: Owner, to: Vec2, offset: Vec2, target: Option<ActorId>, attack_move: bool, group_speed: Option<f32>, deploy_facing: Option<f32>) {
+// Pending commands resume inside the active Mind's arena. Prepare the
+// same movement fields without taking a second arena out of the world.
+fn prepare_move(ms: &mut MovementState, world: &mut World, owner: Owner, to: Vec2, offset: Vec2, target: Option<ActorId>, attack_move: bool, group_speed: Option<f32>, deploy_facing: Option<f32>) {
     let cap = speed_cap(&mut ms.speeds, world, owner);
     let now = world.time;
     let destination = clamp_extent(world, to);
@@ -1924,11 +2005,16 @@ fn start(ms: &mut MovementState, world: &mut World, owner: Owner, to: Vec2, offs
         held: false,
         deploy_facing,
         follow: false,
+        follow_org: None,
         capped_from: None,
         auxiliary: world.orders.next_aux.unwrap_or(Vec2::ZERO),
         formation_word: 0,
         generation,
     };
+}
+
+fn start(ms: &mut MovementState, world: &mut World, owner: Owner, to: Vec2, offset: Vec2, target: Option<ActorId>, attack_move: bool, group_speed: Option<f32>, deploy_facing: Option<f32>) {
+    prepare_move(ms, world, owner, to, offset, target, attack_move, group_speed, deploy_facing);
     // The regiment's Move state, for all but a kill order. Its Enter thinks in this
     // update's queue 4.
     if let Owner::Org(org) = owner
@@ -1945,6 +2031,7 @@ fn start(ms: &mut MovementState, world: &mut World, owner: Owner, to: Vec2, offs
         && deploy_facing.is_none()
     {
         let rules = ms.rules.unwrap_or_else(|| MoveRules::from_data(&world.data));
+        let path_dest = ms.order(owner).path_dest;
         element::deliver_lone_move(ms, world, rules, a, bits2(path_dest), None, group_speed.map(f32::to_bits));
     }
 }
@@ -2270,6 +2357,8 @@ pub(crate) fn restore_saved_overlaps(world: &mut World) {
 /// `0x57CBA0`'s `0x524B80` for a member that joined `o` (after `walk_member` when it
 /// walks out of a structure).
 pub fn member_added(world: &mut World, o: OrgId, member: ActorId) {
+    crate::combat::member_initial_terrain(world, member);
+    crate::combat::refresh_org_value(world, o, Some(member));
     let mut ms = std::mem::take(&mut world.movement);
     let rules = ms.prepare(world);
     ms.ensure(world);
@@ -2293,7 +2382,8 @@ pub fn member_added(world: &mut World, o: OrgId, member: ActorId) {
     // regiment and individual speed callbacks reach the new Move, or
     // the existing Deploy if the recruit is walking out of a building.
     ms.speeds.joining = previous;
-    refresh_member_speed(&mut ms, world, member, bare, Some((o, cap.min(bare))));
+    crate::combat::inherit_level_health(world, member);
+    refresh_member_speed(&mut ms, world, member, bare, Some((o, cap.min(bare))), SpeedChange::Granted);
     flush(&mut ms, world);
     world.movement = ms;
 }
@@ -2327,10 +2417,17 @@ fn a_joining_primary_advances_the_moving_banner_after_receiving_its_slot() {
     ms.orgs[0].leader = Some(prior);
     ms.orgs[0].slots = vec![Vec2::ZERO, Vec2::X];
     ms.orgs[0].order.active = true;
+    ms.orgs[0].order.formation_word = 3;
+    world.books.minds.set_word(crate::minds::ORGANIZATION_MIND, 0x50, 3);
     world.movement = ms;
 
     member_added(&mut world, 0, recruit);
     assert_eq!(world.movement.orgs[0].leader, Some(recruit));
+    // 51D280 invalidates Move and Sleep. 524B80 queues the arrival
+    // alone, leaving Move to redistribute the whole formation.
+    assert_eq!(world.movement.orgs[0].order.formation_word, 1);
+    assert_eq!(world.books.minds.word(crate::minds::ORGANIZATION_MIND, 0x50), 1);
+    assert_eq!(world.movement.orgs[0].pending, [recruit]);
     assert_eq!(element::move_destination(&world.movement, recruit), Some(bits2(anchor)));
     assert_eq!(world.movement.orgs[0].goal, Some(goal));
     assert_eq!(world.orgs[0].anchor, anchor + Vec2::X * (2.5 * 1.75 * crate::DT));
@@ -2376,10 +2473,12 @@ fn field_recruit_receives_formation_speed_after_its_slot_order() {
         ms.orgs[0].leader = Some(leader);
         ms.orgs[0].slots = vec![Vec2::ZERO; 2];
         ms.orgs[0].order.active = active;
+        ms.orgs[0].order.formation_word = 2;
         ms.orgs[0].order.speed = 3.125;
         world.movement = ms;
 
         member_added(&mut world, 0, recruit);
+        assert_eq!(world.movement.orgs[0].order.formation_word, 2, "same leader");
         let movement = &world.movement.actors[recruit as usize];
         assert!(movement.active);
         // Only an active regiment's cap change also scales the Move.
@@ -2391,11 +2490,46 @@ fn field_recruit_receives_formation_speed_after_its_slot_order() {
 }
 
 /// 0x57CD70 selects the first attached survivor before any detached
-/// survivor. 0x5797E0 then resets the new leader's cached slot to zero.
+/// survivor. 0x5797E0 recalculates the vacated slot before resetting
+/// the new leader's cached slot to zero.
 /// The other members keep their offsets until the next formation change.
 pub(crate) fn replace_lost_leader(world: &mut World, o: OrgId, member: ActorId) {
     if world.movement.orgs.get(o as usize).and_then(|om| om.leader) != Some(member) {
         return;
+    }
+    // 57A640 sets the last survivor's group speed cap to zero. An active
+    // rout move fails through 520530 before the old slot is recalculated.
+    // A rout just entered on this death has no such move yet.
+    if world.orgs[o as usize].members.is_empty()
+        && org_active(&world.movement, world, o)
+        && world.books.minds.top_offset(crate::minds::ORGANIZATION_MIND | o) == Some(regiment::fight::ROUT)
+    {
+        let mut ms = std::mem::take(&mut world.movement);
+        let rules = ms.prepare(world);
+        regiment::fight::rout_lost_mover(&mut ms, world, rules, o);
+        world.movement = ms;
+    }
+    // 57CFEF: the roster no longer contains the outgoing leader. The
+    // primary slot stays at the origin, but a promoted leader may have
+    // vacated a slot with a formation offset or a new scatter direction.
+    if let Some(old) = world.actors[member as usize].slot.map(usize::from) {
+        use aa_movement::formation as native;
+        let def = world.data.def(world.orgs[o as usize].def);
+        let current = crate::player_orders::formation(world, o);
+        let offset = if primary_slot(def) == Some(old) {
+            Vec2::ZERO
+        } else if let Some(shape) = current.and_then(|i| def.formations.get(i)).filter(|f| f.organized) {
+            let point = shape.positions.get(old).copied().unwrap_or_default();
+            let facing = world.movement.orgs[o as usize].facing;
+            Vec2::from_array(native::rotate_offset(point, facing.to_array(), PC53).unwrap_or_default())
+        } else {
+            let site = crate::trace::sites::ORGANIZATION_SCATTER;
+            let heading = native::random_direction(world.random_u32_at(site));
+            Vec2::from_array(native::scatter_offset(heading, world.random_u32_at(site), PC53).unwrap_or_default())
+        };
+        if let Some(slot) = world.movement.orgs[o as usize].slots.get_mut(old) {
+            *slot = offset;
+        }
     }
     let leader = alive_members(world, o)
         .filter(|&m| m != member)
@@ -2405,6 +2539,68 @@ pub(crate) fn replace_lost_leader(world: &mut World, o: OrgId, member: ActorId) 
     om.leader = leader;
     if let Some(offset) = slot.and_then(|i| om.slots.get_mut(i)) {
         *offset = Vec2::ZERO;
+    }
+    regiment::leader_changed(&mut world.books.minds, o, om);
+    // 57D040 -> 57C800: promotion itself publishes the new goal.
+    // If the banner reached the former leader, it takes a step and
+    // registers the remaining travel before any survivor moves again.
+    if leader.is_some() && org_active(&world.movement, world, o) {
+        org_follow_leader(world, o);
+    }
+}
+
+#[test]
+fn promotion_updates_a_moving_regiments_goal_before_the_next_mover_tick() {
+    use std::sync::Arc;
+    let defs = vec![
+        Def { health: 100., speed_max: 2.875, ..Default::default() },
+        Def { leader_slot: Some(0), slots: vec![(0, [0.; 2]); 2], ..Default::default() },
+    ];
+    let data = Arc::new(GameData { defs, ..Default::default() });
+    let map = Arc::new(crate::map::GameMap { width: 16, height: 16, cell_size: 2., flags: vec![0; 256], ..Default::default() });
+    let anchor = Vec2::splat(8.);
+    let replacement = anchor + 2. * Vec2::X;
+    for (moving, reached) in [(true, true), (true, false), (false, true)] {
+        let mut world = World::empty(data.clone(), map.clone(), 1);
+        let old = world.spawn_actor(0, None, anchor.extend(0.), 0.);
+        let new = world.spawn_actor(0, None, replacement.extend(0.), 0.);
+        world.actors[old as usize].alive = false;
+        world.actors[old as usize].slot = Some(0);
+        world.actors[new as usize].org = Some(0);
+        world.actors[new as usize].slot = Some(1);
+        world.orgs.push(crate::world::Organization {
+            id: 0, def: 1, kingdom: 0, members: vec![new], hq: None, order: Order::Idle,
+            anchor, heading: 0., morale: 1., experience: 0., alive: true,
+        });
+        let mut ms = MovementState::default();
+        ms.ensure(&world);
+        ms.orgs[0].leader = Some(old);
+        ms.orgs[0].order.active = moving;
+        ms.orgs[0].goal = Some(if reached { anchor } else { anchor + Vec2::Y });
+        world.movement = ms;
+        let owner = Sched::OrgComponent(0, ORGANIZATION_SLOT);
+        if !reached {
+            world.schedule_periodic_at(crate::trace::sites::ORGANIZATION_GOAL, crate::scheduler::EVERY_TICK, owner, GOAL_DATA);
+        }
+        let initial = world.native_rng.state;
+        replace_lost_leader(&mut world, 0, old);
+        assert_eq!(world.movement.orgs[0].leader, Some(new));
+        assert_eq!(world.movement.orgs[0].goal, Some(if moving { replacement } else { anchor }));
+        let advance = moving && reached;
+        assert_eq!(world.native_rng.state != initial, advance);
+        assert_eq!(world.orgs[0].anchor, if advance { anchor + Vec2::X * (2.875 * 1.75 * crate::DT) } else { anchor });
+        assert_eq!(world.sched.queues.has_from_owner_head(owner.key(), crate::scheduler::EVERY_TICK, GOAL_DATA), moving);
+
+        // An empty slot in a broken formation still scatters when there
+        // is no active rout to restore the organized formation first.
+        world.player_orders.current_formation.insert(0, None);
+        world.orgs[0].members.clear();
+        world.actors[new as usize].alive = false;
+        world.actors[new as usize].org = None;
+        let before = world.native_rng.state;
+        replace_lost_leader(&mut world, 0, new);
+        assert_eq!(world.movement.orgs[0].leader, None);
+        assert_ne!(world.native_rng.state, before);
     }
 }
 
@@ -3337,6 +3533,7 @@ impl aa_movement::GroundWorld for MoverHost<'_> {
         }
         // `0x4D0EE0`: `0x4EB820` -> `0x4D6350` (tile change & synchronous zone
         // entry) runs before `0x4D0F44` (`org_moved`).
+        crate::combat::member_moved(self.world, self.id, from);
         self.sync_mover_to_ms(mover);
         std::mem::swap(self.ms, &mut self.world.movement);
         crate::fog::key_moved(self.world, crate::zones::Key::Actor(self.id));
@@ -3526,9 +3723,7 @@ fn org_update_terrain(ms: &mut MovementState, world: &mut World, o: OrgId, befor
         }
         let (cell, own) = tile_terrain(world, pos2(world, m));
         let attached = element::element_attached(world, m);
-        if attached {
-            crate::combat::member_terrain_changed(world, m, before, anchor);
-        }
+        crate::combat::member_terrain_changed(world, m, before, anchor);
         if let Some(s) = ms.actors.get_mut(m as usize) {
             s.terrain = Some((cell, attached, if attached { cap } else { own }));
         }
@@ -4028,6 +4223,7 @@ pub fn member_replaced(world: &mut World, o: OrgId, old: ActorId, new: ActorId) 
     if let Some(om) = ms.orgs.get_mut(o as usize) {
         if om.leader.is_none() || om.leader == Some(old) {
             om.leader = Some(new);
+            regiment::leader_changed(&mut world.books.minds, o, om);
         }
         if alive(world, new) {
             org_moved(&mut ms, world, o, new, &rules);
@@ -4239,7 +4435,7 @@ pub(crate) fn set_actor_health_and_siege(world: &mut World, st: &mut crate::comb
     if world.books.actor(a).is_some_and(|b| b.deferred_stance.is_some()) {
         world.books.actor_mut(a).deferred_stance = None;
     }
-    refresh_member_speed(&mut ms, world, a, old, org.zip(old_cap));
+    refresh_member_speed(&mut ms, world, a, old, org.zip(old_cap), SpeedChange::Stance(cur_idx));
     flush(&mut ms, world);
     world.movement = ms;
     std::mem::swap(&mut world.combat, st);
@@ -4260,7 +4456,10 @@ fn update_element_engagement(ms: &mut MovementState, world: &mut World, id: Acto
     let book = world.books.actor_mut(id);
     book.element_engaged = Some(engaged);
     book.deferred_stance = Some(stance);
-    refresh_member_speed(ms, world, id, old, cap);
+    // The last personal Engage grant can outlive the regiment's grant.
+    // A later stance change overwrites this notification independently.
+    let change = if engaged { SpeedChange::Granted } else { SpeedChange::Removed };
+    refresh_member_speed(ms, world, id, old, cap, change);
 
     let next = stance_index_at(world, id, health, siege);
     if next == stance {
@@ -4272,9 +4471,9 @@ fn update_element_engagement(ms: &mut MovementState, world: &mut World, id: Acto
 
 /// `0x563770`: commit a pending `Character +0x2C` stance with `MovementState` taken out.
 pub(crate) fn flush_deferred_stance_in(ms: &mut MovementState, world: &mut World, a: ActorId) {
-    if world.books.actor(a).is_none_or(|b| b.deferred_stance.is_none()) {
+    let Some(previous) = world.books.actor(a).and_then(|b| b.deferred_stance) else {
         return;
-    }
+    };
     if !world.actors.get(a as usize).is_some_and(|x| x.alive && !x.removed) {
         world.books.actor_mut(a).deferred_stance = None;
         return;
@@ -4284,7 +4483,7 @@ pub(crate) fn flush_deferred_stance_in(ms: &mut MovementState, world: &mut World
     let org = world.actors.get(a as usize).and_then(|x| x.org).filter(|&o| world.orgs.get(o as usize).is_some_and(|x| x.alive));
     let old_cap = org.map(|o| speed_cap(&mut ms.speeds, world, Owner::Org(o)));
     world.books.actor_mut(a).deferred_stance = None;
-    refresh_member_speed(ms, world, a, old, org.zip(old_cap));
+    refresh_member_speed(ms, world, a, old, org.zip(old_cap), SpeedChange::Stance(previous));
 }
 
 /// `0x563770`: commit a pending `Character +0x2C` stance when both `world.movement`
@@ -4331,7 +4530,7 @@ pub(crate) fn update_actor_siege(world: &mut World, a: ActorId, wanted: bool) {
         b.saved_siege = wanted;
         b.deferred_stance = None;
     }
-    refresh_member_speed(&mut ms, world, a, old, org.zip(old_cap));
+    refresh_member_speed(&mut ms, world, a, old, org.zip(old_cap), SpeedChange::Stance(cur_idx));
     flush(&mut ms, world);
     world.movement = ms;
 }
@@ -4358,22 +4557,36 @@ pub(crate) fn sync_member_speed(world: &mut World, id: ActorId, change: impl FnO
     let org = world.actors[id as usize].org.filter(|&o| world.orgs.get(o as usize).is_some_and(|o| o.alive));
     let cap = org.map(|o| (o, speed_cap(&mut ms.speeds, world, Owner::Org(o))));
     change(world);
-    refresh_member_speed(&mut ms, world, id, old, cap);
+    refresh_member_speed(&mut ms, world, id, old, cap, SpeedChange::Granted);
     world.movement = ms;
+}
+
+enum SpeedChange {
+    Granted,
+    Removed,
+    Stance(Option<usize>),
 }
 
 /// 0x576C70 for a single member's stance, health or siege transition.
 /// The limit and Mover request change before the group recalculates its
 /// minimum. The member receives its own Mind callback last.
-fn refresh_member_speed(ms: &mut MovementState, world: &mut World, a: ActorId, old: f32, org: Option<(OrgId, f32)>) {
+fn refresh_member_speed(
+    ms: &mut MovementState, world: &mut World, a: ActorId, old: f32, org: Option<(OrgId, f32)>, change: SpeedChange,
+) {
     let new = max_speed(&mut ms.speeds, world, a);
     if (f64::from(old) - f64::from(new)).abs() < f64::from(EPSILON) {
         return;
     }
-    // A fresh stance or element modifier supersedes the prior shared
-    // notification. A duplicate of an active property has no callback.
+    // 4CFD90 removes the old stance before adding the next. On removal
+    // alone, 581810 notifies Performer +60 before updating Mover +28.
+    // A replacement's 581630 instead notifies after applying its speed.
+    let removed = match change {
+        SpeedChange::Removed => true,
+        SpeedChange::Stance(Some(_)) => stance(world, a).and_then(|s| s.property.as_ref()).is_none(),
+        _ => false,
+    };
     if let Some(c) = world.combat.actors.get_mut(a as usize) {
-        c.credit_speed_before_removal = None;
+        c.credit_speed_before_removal = removed.then_some(old);
         c.credit_terrain_dv = None;
     }
     ms.actors[a as usize].mover.requested = ms.actors[a as usize].mover.requested.min(new);
@@ -4836,6 +5049,64 @@ fn shared_property_expiry_notifies_the_performer_before_speed_recalculation() {
     });
     assert_eq!(actor_max_speed(&world, id), 2.5);
     assert_eq!(world.combat.actors[id as usize].credit_speed_before_removal, None);
+    // The personal copy remains in effect when the shared Engage ends.
+    sync_org_speeds_in(&mut ms, &mut world, 0, |w| w.combat.orgs[0].engage.clear());
+    assert_eq!(actor_max_speed(&world, id), 2.5);
+    assert_eq!(world.combat.actors[id as usize].credit_speed_before_removal, None);
+    update_element_engagement(&mut ms, &mut world, id, false);
+    assert_eq!(actor_max_speed(&world, id), 2.0);
+    assert_eq!(world.combat.actors[id as usize].credit_speed_before_removal, Some(2.5));
+    update_element_engagement(&mut ms, &mut world, id, true);
+    assert_eq!(world.combat.actors[id as usize].credit_speed_before_removal, None);
+}
+
+#[test]
+fn stance_removal_retains_the_previous_speed_for_credit_until_a_replacement() {
+    use crate::data::{Modifier, PropertyDef, StanceDef};
+    let mut data = GameData::default();
+    let mut def = Def { health: 200.0, speed_max: 2.5, ..Default::default() };
+    for (property, health, amount) in [("kneel", 1.0, -0.2), ("prone", 0.5, -0.6)] {
+        def.stances.push(StanceDef {
+            health, property: Some(property.into()), states: vec!["mind_engaged".into(), "under_siege".into()],
+            ..Default::default()
+        });
+        data.properties.insert(property.into(), PropertyDef {
+            modifiers: vec![Modifier {
+                kind: "MULTIPLY".into(), attribute: Some("SPEED_MAX".into()), amount, ..Default::default()
+            }],
+            ..Default::default()
+        });
+    }
+    data.defs.push(def);
+    let mut world = World::empty(std::sync::Arc::new(data), Default::default(), 1);
+    let id = world.spawn_actor(0, None, glam::Vec3::ZERO, 0.0);
+    let i = id as usize;
+    world.combat.actors[i].initialized = true;
+    world.combat.actors[i].max_health = 200.0;
+    world.books.actor_mut(id).element_engaged = Some(true);
+    update_actor_siege(&mut world, id, true);
+    assert_eq!(actor_max_speed(&world, id), 2.0);
+    let mut combat = std::mem::take(&mut world.combat);
+    set_actor_health_and_siege(&mut world, &mut combat, id, 5.0, None);
+    world.combat = combat;
+    let prone = f32::from_bits(0x3f7f_ffff);
+    assert_eq!(actor_max_speed(&world, id), prone);
+    assert_eq!(world.combat.actors[i].credit_speed_before_removal, None);
+
+    // v16.1: siege ends at T7816. The mover stands up immediately,
+    // but the T7887 kill still uses the prone combat value.
+    update_actor_siege(&mut world, id, false);
+    assert_eq!(actor_max_speed(&world, id), 2.5);
+    assert_eq!(world.combat.actors[i].credit_speed_before_removal, Some(prone));
+    update_actor_siege(&mut world, id, true);
+    assert_eq!(world.combat.actors[i].credit_speed_before_removal, None);
+    let book = world.books.actor_mut(id);
+    book.saved_siege = false;
+    book.deferred_stance = Some(Some(1));
+    assert_eq!(actor_max_speed(&world, id), prone);
+    flush_deferred_stance(&mut world, id);
+    assert_eq!(actor_max_speed(&world, id), 2.5);
+    assert_eq!(world.combat.actors[i].credit_speed_before_removal, Some(prone));
 }
 
 #[test]

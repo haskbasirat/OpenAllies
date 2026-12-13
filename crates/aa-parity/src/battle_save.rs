@@ -198,8 +198,29 @@ impl BattleSave {
 /// Write a complete snapshot without closing or interrupting the live film.
 /// A failed write leaves the previous save in place.
 pub fn save(path: &Path, launch: &Launch, world: &World, recorder: &Recorder, local: KingdomId, pending: &[Command]) -> Result<()> {
+    let snapshot = capture(launch.clone(), world, recorder, local, pending)?;
+    write_snapshot(path, &snapshot)
+}
+
+/// Capture a consistent simulation tick before returning to the main loop.
+/// Serialization, validation and durable disk I/O need no live world access.
+pub fn save_async(
+    path: std::path::PathBuf,
+    launch: Launch,
+    world: &World,
+    recorder: &Recorder,
+    local: KingdomId,
+    pending: &[Command],
+) -> Result<std::thread::JoinHandle<Result<()>>> {
+    let snapshot = capture(launch, world, recorder, local, pending)?;
+    std::thread::Builder::new()
+        .name("write battle save".into())
+        .spawn(move || write_snapshot(&path, &snapshot))
+        .context("Could not start writing the battle save")
+}
+
+fn capture(mut launch: Launch, world: &World, recorder: &Recorder, local: KingdomId, pending: &[Command]) -> Result<BattleSave> {
     ensure!(recorder.stats().records == world.clock.tick, "Recording does not cover the whole battle");
-    let mut launch = launch.clone();
     if let Some(mode) = world.fog.mode {
         launch.fog = Some(match mode {
             FogMode::None => "none",
@@ -207,7 +228,7 @@ pub fn save(path: &Path, launch: &Launch, world: &World, recorder: &Recorder, lo
             FogMode::Full => "full",
         }.into());
     }
-    let save = BattleSave {
+    Ok(BattleSave {
         launch,
         local,
         pending: pending.to_vec(),
@@ -218,9 +239,12 @@ pub fn save(path: &Path, launch: &Launch, world: &World, recorder: &Recorder, lo
         due: recorder.due,
         own_admin_clock: recorder.own_admin_clock,
         state_hash: state_hash(world)?,
-    };
+    })
+}
+
+fn write_snapshot(path: &Path, save: &BattleSave) -> Result<()> {
     save.validate()?;
-    let payload = serde_json::to_vec(&save)?;
+    let payload = serde_json::to_vec(save)?;
     ensure!(payload.len() + MAGIC.len() + 65 <= MAX_BYTES as usize, "Battle save is too large");
     // Non-finite command coordinates, for example, serialize as null in JSON.
     // Do not replace the previous save with one we cannot read.

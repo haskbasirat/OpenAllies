@@ -56,6 +56,23 @@ pub(super) struct Dialog {
     name: String,
     confirming: Option<PathBuf>,
     loading: Option<ResumeTask>,
+    writing: Option<PendingSave>,
+}
+
+struct PendingSave {
+    worker: std::thread::JoinHandle<Result<()>>,
+    path: PathBuf,
+    tick: u32,
+}
+
+impl Drop for Dialog {
+    fn drop(&mut self) {
+        // Leaving the client during an in-flight save must not detach the
+        // writer and lose a confirmed save. Ordinary frames only poll it.
+        if let Some(write) = self.writing.take() {
+            let _ = write.worker.join();
+        }
+    }
 }
 
 impl Dialog {
@@ -69,7 +86,7 @@ impl Dialog {
         } else {
             rows.first().cloned().unwrap_or_default()
         };
-        Ok(Self { saving: save_from.is_some(), folder, rows, name, confirming: None, loading: None })
+        Ok(Self { saving: save_from.is_some(), folder, rows, name, confirming: None, loading: None, writing: None })
     }
 
     pub(super) fn mount(&self, ui: &mut Ui) {
@@ -86,8 +103,10 @@ impl Dialog {
     }
 
     fn preview(&self, ui: &mut Ui) {
-        let busy = self.loading.is_some();
-        let text = if busy {
+        let busy = self.loading.is_some() || self.writing.is_some();
+        let text = if self.writing.is_some() {
+            "Saving battle…".to_owned()
+        } else if self.loading.is_some() {
             "Restoring battle…".to_owned()
         } else if self.name.is_empty() {
             "No saved custom battles yet.".to_owned()
@@ -115,15 +134,16 @@ impl Dialog {
         ui.viewport_refresh(&format!("{FILM_FD}/MapPreviewPanel/MapPreviewViewport"));
         ui.with_widget(&format!("{FILM_ROOT}/SelectButton"), |w| w.set_enabled(!busy && (self.saving || !self.rows.is_empty())));
         ui.with_widget(&format!("{FILM_ROOT}/DescriptionEditBox"), |w| w.set_enabled(!busy && self.saving));
+        ui.with_widget(&format!("{FILM_ROOT}/CancelButton"), |w| w.set_enabled(self.writing.is_none()));
         ui.with_widget(&format!("{FILM_ROOT}/SelectPanel/SelectListBox"), |w| w.set_enabled(!busy));
         ui.editbox_set_text(FILM_EDIT, &self.name);
-        if self.saving {
+        if self.saving && !busy {
             ui.focus_editbox(FILM_EDIT);
         }
         ui.layout();
     }
 
-    fn commit(&mut self, f: &mut Front, battle: Option<&Battle>, confirmed: bool) -> Result<bool> {
+    fn commit(&mut self, f: &mut Front, battle: Option<&Battle>, confirmed: bool) -> Result<()> {
         let path = if confirmed {
             self.confirming.take().context("No pending confirmation")?
         } else {
@@ -143,14 +163,14 @@ impl Dialog {
                 let ok = f.ui.strings.resolve("#button_ok");
                 let cancel = f.ui.strings.resolve("#button_cancel");
                 f.ask(&prompt, vec![(ok, "ConfirmBattleFile".into()), (cancel, String::new())]);
-                return Ok(false);
+                return Ok(());
             }
             path
         };
         if !self.saving {
             self.loading = Some(ResumeTask::begin(path)?);
             self.preview(&mut f.ui);
-            return Ok(false);
+            return Ok(());
         }
         ensure!(f.can_save_battle(battle), "This battle cannot be saved.");
         let b = battle.context("No running battle")?;
@@ -166,9 +186,11 @@ impl Dialog {
             kingdom_names: l.kingdom_names.clone(),
             fog: l.fog.map(|mode| format!("{mode:?}")),
         };
-        battle_save::save(&path, &launch, &b.world, b.recorder.as_ref().context("Missing order history")?, b.local, &b.pending)?;
-        info!("Battle saved at tick {} in {}", b.world.clock.tick, path.display());
-        Ok(true)
+        let recorder = b.recorder.as_ref().context("Missing order history")?;
+        let worker = battle_save::save_async(path.clone(), launch, &b.world, recorder, b.local, &b.pending)?;
+        self.writing = Some(PendingSave { worker, path, tick: b.world.clock.tick });
+        self.preview(&mut f.ui);
+        Ok(())
     }
 }
 
@@ -198,6 +220,12 @@ impl Front {
             }
             return true;
         };
+        if files.writing.is_some() {
+            // Do not allow a second write, an edit or a cancellation after
+            // committing. A restore remains cancellable as before.
+            self.battle_files = Some(files);
+            return true;
+        }
         if command == "Cancel" {
             if let Some(task) = &files.loading {
                 task.cancel();
@@ -219,17 +247,10 @@ impl Front {
                     files.preview(&mut self.ui);
                 }
             }
-            if double || matches!(command, "Commit" | "ConfirmBattleFile") {
-                match files.commit(self, battle, command == "ConfirmBattleFile") {
-                    Ok(true) => {
-                        self.ui.disconnect(FILM_ROOT);
-                        self.ui.layout();
-                        self.message(&format!("Battle saved as {}.", files.name));
-                        return true;
-                    }
-                    Ok(false) => {}
-                    Err(e) => self.message(&format!("{e:#}")),
-                }
+            if (double || matches!(command, "Commit" | "ConfirmBattleFile"))
+                && let Err(e) = files.commit(self, battle, command == "ConfirmBattleFile")
+            {
+                self.message(&format!("{e:#}"));
             }
         }
         self.battle_files = Some(files);
@@ -238,6 +259,24 @@ impl Front {
 
     pub(super) fn poll_resume(&mut self, commands: &mut Commands, next: &mut NextState<AppState>) {
         let Some(files) = self.battle_files.as_mut() else { return };
+        if let Some(write) = files.writing.take_if(|w| w.worker.is_finished()) {
+            let result = write.worker.join().unwrap_or_else(|_| Err(anyhow::anyhow!("Battle save failed")));
+            match result {
+                Ok(()) => {
+                    info!("Battle saved at tick {} in {}", write.tick, write.path.display());
+                    let message = format!("Battle saved as {}.", files.name);
+                    self.battle_files = None;
+                    self.ui.disconnect(FILM_ROOT);
+                    self.ui.layout();
+                    self.message(&message);
+                }
+                Err(e) => {
+                    files.preview(&mut self.ui);
+                    self.message(&format!("{e:#}"));
+                }
+            }
+            return;
+        }
         let Some(task) = files.loading.take_if(|task| task.finished()) else { return };
         let l = match task.queue(commands) {
             Ok(l) => l,
@@ -307,7 +346,7 @@ mod tests {
         hud.battle_files_enabled = true;
         hud.open_menu(&mut ui);
         let mut files =
-            Dialog { saving: true, name: "Berlin".into(), rows: Vec::new(), folder: PathBuf::new(), confirming: None, loading: None };
+            Dialog { saving: true, name: "Berlin".into(), rows: Vec::new(), folder: PathBuf::new(), confirming: None, loading: None, writing: None };
         files.mount(&mut ui);
         assert_eq!(ui.editbox_text(FILM_EDIT).as_deref(), Some("Berlin"));
         let select = format!("{FILM_FD}/SelectButton");
@@ -318,6 +357,14 @@ mod tests {
         ui.mouse_down(x, y, MouseButton::Left);
         ui.mouse_up(x, y, MouseButton::Left);
         assert!(ui.take_events().iter().any(|e| matches!(e, UiEvent::Command { command, .. } if command == "Commit")));
+        files.writing = Some(PendingSave { worker: std::thread::spawn(|| Ok(())), path: PathBuf::new(), tick: 10 });
+        files.preview(&mut ui);
+        assert_eq!(ui.widget(&select).unwrap().flags & wf::ENABLED, 0);
+        assert_eq!(ui.widget(&format!("{FILM_FD}/CancelButton")).unwrap().flags & wf::ENABLED, 0);
+        files.writing.take().unwrap().worker.join().unwrap().unwrap();
+        files.preview(&mut ui);
+        assert_ne!(ui.widget(&select).unwrap().flags & wf::ENABLED, 0);
+        assert_ne!(ui.widget(&format!("{FILM_FD}/CancelButton")).unwrap().flags & wf::ENABLED, 0);
         ui.disconnect(FILM_ROOT);
         files.saving = false;
         files.name.clear();

@@ -579,11 +579,22 @@ pub(crate) fn actor_died(world: &mut World, actor: ActorId) {
         let def = world.actors[actor as usize].def;
         crate::player_orders::credit_salvage(world, k, def);
     }
-    let Some(k) = world.books.actor(actor).and_then(|b| {
-        let c = &b.economy;
-        c.kingdom.filter(|_| c.provides || c.pays)
-    }) else { return };
-    refresh_thing(world, Thing::Actor(actor));
+    withdraw_on_death(world, Thing::Actor(actor));
+}
+
+/// The organization pays for its layout, including vacant slots, until
+/// the last member dies. Release its upkeep before the end of that tick.
+pub(crate) fn org_died(world: &mut World, org: OrgId) {
+    withdraw_on_death(world, Thing::Org(org));
+}
+
+fn withdraw_on_death(world: &mut World, thing: Thing) {
+    let applied = match thing {
+        Thing::Actor(a) => world.books.actor(a).map(|b| &b.economy),
+        Thing::Org(o) => world.books.org(o).map(|b| &b.economy),
+    };
+    let Some(k) = applied.and_then(|c| c.kingdom.filter(|_| c.provides || c.pays)) else { return };
+    refresh_thing(world, thing);
     publish(world, k);
 }
 

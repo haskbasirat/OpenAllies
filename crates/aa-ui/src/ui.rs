@@ -204,6 +204,8 @@ pub struct Ui {
     pub modal: Option<String>,
     /// The request of the message box on screen.
     pub message_box: Option<crate::message_box::MessageBoxRequest>,
+    /// Unconnected game dialog for the current HUD. Contains no request or focus.
+    pub(crate) prepared_game_box: Option<Box<crate::message_box::Template>>,
 }
 
 /// Path segments of a widget's children: the name, with `#k` appended for
@@ -326,6 +328,7 @@ impl Ui {
             uvars: Default::default(),
             modal: None,
             message_box: None,
+            prepared_game_box: None,
         }
     }
 
@@ -359,7 +362,7 @@ impl Ui {
         std::mem::take(&mut self.prepared_art)
     }
 
-    pub(crate) fn prepare_widget_textures(&mut self, widget: &Widget) {
+    pub fn prepare_widget_textures(&mut self, widget: &Widget) {
         fn visit(ui: &mut Ui, ve: &ViewElement) {
             let (paths, blend, effect): (&[Option<String>], _, _) = match &ve.kind {
                 VeKind::Decal(d) => (std::slice::from_ref(&d.texture), d.alpha_blending, d.effect),
@@ -382,6 +385,24 @@ impl Ui {
         });
     }
 
+    /// Startup can also prepare the CPU font table for the requested window.
+    /// Leave existing metrics and all renderer-owned glyphs in place.
+    pub fn accept_menu_loader(&mut self, loader: &mut Self) -> bool {
+        if self.fonts != loader.fonts || self.strings.special != loader.strings.special || !self.accept_widget_loader(loader) {
+            return false;
+        }
+        if self.ui_fonts.is_none() && loader.ui_fonts.is_some() {
+            self.ui_fonts = loader.ui_fonts.take();
+            if self.char_sets.is_empty() {
+                self.char_sets = std::mem::take(&mut loader.char_sets);
+            }
+            for (key, value) in loader.ttf_cache.drain().filter(|(_, value)| value.is_some()) {
+                self.ttf_cache.entry(key).or_insert(value);
+            }
+        }
+        true
+    }
+
     /// Accept the worker's headers only for the matching data and layout.
     /// A live UI keeps all its settings, font state and event queues.
     pub fn accept_widget_loader(&mut self, loader: &mut Self) -> bool {
@@ -393,6 +414,9 @@ impl Ui {
         }
         self.tex_size_cache.extend(loader.tex_size_cache.drain().filter(|(_, v)| v.is_some()));
         self.tex_raw_cache.extend(loader.tex_raw_cache.drain().filter(|(_, v)| v.1.is_some()));
+        if let Some(template) = loader.prepared_game_box.take() {
+            self.prepared_game_box = Some(template);
+        }
         true
     }
 
@@ -450,6 +474,7 @@ impl Ui {
         self.editboxes.clear();
         self.modal = None;
         self.message_box = None;
+        self.prepared_game_box = None;
     }
 
     /// Mutate the widget at `path` below Root (`Name/Child#k/...`).
@@ -502,6 +527,7 @@ impl Ui {
             self.tex_size_cache.clear();
             self.tex_raw_cache.clear();
             self.prepared_art.clear();
+            self.prepared_game_box = None;
         }
         self.screen = screen;
     }
@@ -611,6 +637,7 @@ impl Ui {
         self.tex_size_cache.clear();
         self.tex_raw_cache.clear();
         self.prepared_art.clear();
+        self.prepared_game_box = None;
         self.label_cache.clear();
         self.label_cache_previous.clear();
     }

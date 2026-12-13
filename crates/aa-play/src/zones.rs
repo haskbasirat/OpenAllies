@@ -40,7 +40,8 @@
 //! * an ownership change (`0x4D8450` zone part, a captured city or
 //!   building): every active zone released under the old owner and put back
 //!   on its tile for the new one (`0x4D5DE0` / `0x4CFD30`);
-//! * destruction: every zone of a removed actor is released (`0x514CE0`).
+//! * death: release all but types 1 and 6 (`0x4D7995`). Removal releases
+//!   the remaining zones and takes the actor off its tiles.
 //!
 //! The tile callbacks (`+0x64` reveal, `+0x68` hide, `+0x6C` unexplore) run
 //! [`detection::reveal`] / [`detection::hide`] / [`detection::unexplore`] on
@@ -518,6 +519,15 @@ pub struct Engine {
     pub parts: Parts,
     /// The tiles of each provider's supply zone (sorted), from the tile sets.
     pub supply_tiles: BTreeMap<ActorId, Arc<Vec<u32>>>,
+}
+
+/// `0x4D7960` releases an existing actor's non-sight zones before its
+/// dead flag is set. No tiles are entered by this release.
+pub(crate) fn begin_death(world: &mut World, id: ActorId) {
+    if let Some(mut engine) = world.fog.engine.take() {
+        engine.release_zones(world, actor_key(id), false);
+        world.fog.engine = Some(engine);
+    }
 }
 
 /// Identity of a key.
@@ -1483,14 +1493,14 @@ impl Engine {
         self.entered_all(world, key);
     }
 
-    /// A destroyed actor: release every zone (`0x514CE0`), leave the tiles.
-    fn destroy(&mut self, world: &World, key: ActorKey) {
+    /// 4D7995..4D79DF tests the zone flags at death. Only final removal
+    /// releases the ordinary and reverse sight zones as well.
+    fn release_zones(&mut self, world: &World, key: ActorKey, removing: bool) {
         let Some(s) = self.slot_mut(key) else { return };
-        s.gone = true;
         let n = s.zones.slots.len();
         for i in 0..n as u32 {
-            let active = self.slot_mut(key).and_then(|s| s.zone(i)).is_some_and(|z| z.active());
-            if !active {
+            let Some(z) = self.slot_mut(key).and_then(|s| s.zone(i)) else { continue };
+            if !z.active() || (!removing && zone::kept_on_dead_actor(z.flags as u8)) {
                 continue;
             }
             self.parts.stats.releases += 1;
@@ -1501,6 +1511,13 @@ impl Engine {
             }
             self.with(world, |map, c| c.release(map, key, i));
         }
+    }
+
+    /// A destroyed actor: release every zone (`0x514CE0`), leave the tiles.
+    fn destroy(&mut self, world: &World, key: ActorKey) {
+        let Some(s) = self.slot_mut(key) else { return };
+        s.gone = true;
+        self.release_zones(world, key, true);
         let tiles = self.slot_mut(key).map(|s| std::mem::take(&mut s.tiles)).unwrap_or_default();
         if let Some(s) = self.slot_mut(key) {
             s.shape.clear();
@@ -1868,8 +1885,10 @@ fn engagements(world: &World) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
             _ => 0,
         }
     };
+    // 0x56EE92 -> 0x5248B0 / 0x535F10 resolves the stored handle, then
+    // queries its owner. A dying actor still resolves until removal.
     let owner = |t: crate::combat::TargetRef| match t {
-        crate::combat::TargetRef::Actor(a) => world.actors.get(a as usize).filter(|x| x.alive && !x.removed).and_then(|x| x.kingdom),
+        crate::combat::TargetRef::Actor(a) => world.actor(a).and_then(|x| x.kingdom),
         crate::combat::TargetRef::Org(o) => world.orgs.get(o as usize).filter(|x| x.alive).map(|x| x.kingdom),
     };
     if reverse {
@@ -2469,6 +2488,33 @@ mod creation_tests {
     }
 
     #[test]
+    fn reverse_reveal_follows_a_dying_target_until_its_handle_expires() {
+        use crate::combat::{EngageTarget, TargetRef};
+
+        let mut data = GameData::default();
+        data.rules.insert("EngagementShowReverseRZOD".into(), 1.0);
+        data.defs.extend([
+            Def { class: Some(DefClass::Member), health: 10.0, ..Default::default() },
+            Def { class: Some(DefClass::Organization), ..Default::default() },
+        ]);
+        let mut world = test_world(data);
+        world.kingdoms.push(crate::world::Kingdom { id: 1, team: 1, ..world.kingdoms[0].clone() });
+        add_org(&mut world, 1, Vec2::ZERO);
+        let attacker = world.spawn_actor(0, Some(0), Vec3::X, 0.0);
+        let victim = world.spawn_actor(0, Some(1), Vec3::Y, 0.0);
+        let target = TargetRef::Actor(victim);
+        world.combat.orgs[0].engage.push(EngageTarget { target, priority: 0 });
+        world.combat.actors[attacker as usize].engage_target = Some(target);
+        world.actors[victim as usize].alive = false;
+        assert!(!crate::combat::target_alive(&world, target));
+        let (_, orgs, actors) = engagements(&world);
+        assert_eq!((orgs[0], actors[attacker as usize]), (2, 2));
+        world.actors[victim as usize].removed = true;
+        let (_, orgs, actors) = engagements(&world);
+        assert_eq!((orgs[0], actors[attacker as usize]), (0, 0));
+    }
+
+    #[test]
     fn staged_member_enters_city_before_attachment_but_defers_sight() {
         let mut data = GameData::default();
         data.defs.extend([
@@ -2523,6 +2569,39 @@ mod creation_tests {
         other.team = 1;
         world.kingdoms.push(other);
         world
+    }
+
+    #[test]
+    fn death_ends_supply_and_control_before_the_body_loses_sight() {
+        let mut data = GameData::default();
+        data.defs.push(Def {
+            health: 100., components: (1 << DEFENDER_SLOT) | (1 << DETECTION_SLOT),
+            control_range: 10., detection_range: 12., remote_detection_range: 8.,
+            ..Default::default()
+        });
+        let mut world = test_world(data);
+        let pos = Vec3::new(31., 31., 0.);
+        let id = world.spawn_actor(0, Some(0), pos, 0.);
+        let mut engine = Engine::new(&world).unwrap();
+        engine.observe_update(&world);
+        engine.supply_place(&world, id, [pos.x.to_bits(), pos.y.to_bits()], 16f32.to_bits());
+        engine.refresh_supply_tiles();
+        engine.with(&world, |map, c| component::enable_zone(map, c, actor_key(id), 1, true, 8f32.to_bits(), PC));
+        let active = |e: &Engine| [ZOS, ZOC, 1, 6].map(|i| e.parts.actors[id as usize].zone(i).unwrap().active());
+        assert_eq!(active(&engine), [true; 4]);
+        assert!(engine.supply_tiles.contains_key(&id));
+        world.fog.engine = Some(engine);
+        begin_death(&mut world, id);
+        world.actors[id as usize].alive = false;
+        let mut engine = world.fog.engine.take().unwrap();
+        engine.refresh_supply_tiles();
+        assert!(!engine.supply_tiles.contains_key(&id));
+        assert_eq!(active(&engine), [false, false, true, true]);
+        assert!(!engine.parts.actors[id as usize].gone);
+        world.actors[id as usize].removed = true;
+        engine.observe_key(&world, Key::Actor(id));
+        assert_eq!(active(&engine), [false; 4]);
+        assert!(engine.parts.actors[id as usize].gone);
     }
 
     fn radii(slot: &Slot) -> (f32, f32) {
