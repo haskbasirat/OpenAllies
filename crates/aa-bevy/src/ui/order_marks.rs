@@ -96,19 +96,47 @@ pub struct Waypoints {
 /// attack-move into one `Order::Move`.
 #[derive(Resource, Default, Debug)]
 pub struct Issued {
-    orders: Vec<(Unit, Vec2, &'static str)>,
+    orders: Vec<IssuedOrder>,
+}
+
+#[derive(Debug)]
+struct IssuedOrder {
+    unit: Unit,
+    to: Vec2,
+    vfx_ids: &'static str,
+    /// A point move can wait for the next simulation tick (or for unpause).
+    /// Once the command drains, always read the simulation's actual order.
+    pending: Option<(u32, usize)>,
 }
 
 impl Issued {
     /// `vfx_ids` is the command's `command_vfx_ids_actor`
     /// (Game/actor_commands*.tgi).
     pub fn give(&mut self, units: &[Unit], to: Vec2, vfx_ids: &'static str) {
-        self.orders.retain(|(u, _, _)| !units.contains(u));
-        self.orders.extend(units.iter().map(|u| (*u, to, vfx_ids)));
+        self.orders.retain(|o| !units.contains(&o.unit));
+        self.orders.extend(units.iter().map(|&unit| IssuedOrder { unit, to, vfx_ids, pending: None }));
+    }
+
+    /// Call just before pushing one move for this selection. Use the same
+    /// ordered selection and facing as the simulation, once per click.
+    pub fn give_move(&mut self, b: &Battle, marks: &mut PointVfx, units: &[Unit], to: Vec2, aux: Option<Vec2>) {
+        let pending = Some((b.world.clock.tick, b.pending.len()));
+        let goals = aa_play::movement::move_destinations_facing(&b.world, units, to, aux);
+        self.orders.retain(|o| !units.contains(&o.unit));
+        for (unit, to) in goals {
+            move_command(marks, to);
+            self.orders.push(IssuedOrder { unit, to, vfx_ids: "waypoint_move_location", pending });
+        }
+    }
+
+    fn pending_move(&self, b: &Battle, u: Unit) -> Option<&IssuedOrder> {
+        self.orders.iter().find(|o| {
+            o.unit == u && o.pending.is_some_and(|(tick, slot)| tick == b.world.clock.tick && slot < b.pending.len())
+        })
     }
 
     fn of(&self, u: Unit, to: Vec2) -> Option<&'static str> {
-        self.orders.iter().find(|(x, p, _)| *x == u && p.distance_squared(to) < 1e-4).map(|(_, _, v)| *v)
+        self.orders.iter().find(|o| o.unit == u && o.to.distance_squared(to) < 1e-4).map(|o| o.vfx_ids)
     }
 }
 
@@ -219,19 +247,21 @@ pub fn fill_waypoints(
             }
             continue;
         }
+        let owned = match u {
+            Unit::Org(o) => w.orgs.get(*o as usize).is_some_and(|g| g.alive && g.kingdom == b.local),
+            Unit::Actor(a) => w.actor(*a).is_some_and(|x| x.alive && !x.removed && x.kingdom == Some(b.local)),
+        };
+        if !owned {
+            continue;
+        }
+        if let Some(order) = issued.pending_move(&b, *u) {
+            out.push(WaypointMark { vfx_ids: order.vfx_ids.into(), at: ground(order.to) });
+            continue;
+        }
         // Check active combat/ability task first (Bombard / Repair / Construct)
         let task = match u {
-            Unit::Org(o) => w
-                .orgs
-                .get(*o as usize)
-                .filter(|g| g.alive && g.kingdom == b.local)
-                .and_then(|_| aa_play::combat::org_state(w, *o))
-                .and_then(|c| c.task.clone()),
-            Unit::Actor(a) => w
-                .actor(*a)
-                .filter(|x| x.alive && x.kingdom == Some(b.local))
-                .and_then(|_| w.combat.actor(*a))
-                .and_then(|c| c.task.clone()),
+            Unit::Org(o) => aa_play::combat::org_state(w, *o).and_then(|c| c.task.clone()),
+            Unit::Actor(a) => w.combat.actor(*a).and_then(|c| c.task.clone()),
         };
         if let Some(task) = task {
             match task {
@@ -261,13 +291,6 @@ pub fn fill_waypoints(
         // Attack -> `waypoint_attack_actor` (3D crossed rifles over enemy banner/building),
         // Follow -> `waypoint_move_actor` (3D team flag over friendly banner/building),
         // Guard  -> `waypoint_defend_actor`.
-        let owned = match u {
-            Unit::Org(o) => w.orgs.get(*o as usize).is_some_and(|g| g.alive && g.kingdom == b.local),
-            Unit::Actor(a) => w.actor(*a).is_some_and(|x| x.alive && x.kingdom == Some(b.local)),
-        };
-        if !owned {
-            continue;
-        }
         if let Some((tref, vfx_ids)) = aa_play::movement::actor_waypoint_target(w, *u) {
             if let Some(at) = target_pos(tref) {
                 out.push(WaypointMark { vfx_ids: vfx_ids.into(), at });

@@ -162,9 +162,13 @@ impl Textures {
             .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
             .collect();
         let name = format!("{stem}_{tag}.png");
-        let _ = std::fs::create_dir_all(&self.out_dir);
-        if img.save(self.out_dir.join(&name)).is_err() {
-            return -1;
+        // Metadata-only readers have no export directory. Preserve the
+        // texture index without writing artwork into the working directory.
+        if !self.out_dir.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(&self.out_dir);
+            if img.save(self.out_dir.join(&name)).is_err() {
+                return -1;
+            }
         }
         let key = format!("embedded:{name}");
         self.embedded.insert(digest, key.clone());

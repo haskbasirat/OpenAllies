@@ -174,7 +174,13 @@ fn preload_from(things: &[(String, Option<String>)], folder: Option<&Path>) -> a
         let lists = [&fx.created, &fx.destroyed, &fx.health, &fx.selected, &fx.constructed, &fx.start_moving, &fx.stop_moving, &fx.enter, &fx.leave];
         lists.iter().any(|l| l.iter().any(|f| !f.location.is_empty())) || fx.weapons.iter().any(|w| w.start.iter().chain(&w.do_).chain(&w.end).any(|f| !f.location.is_empty()))
     };
-    let models: Vec<String> = things.iter().filter(|(id, _)| l.tables.actors.get(&id.to_ascii_lowercase()).is_some_and(at_bones)).filter_map(|(_, m)| m.clone()).collect();
+    let mut models: Vec<String> = things.iter().filter(|(id, _)| l.tables.actors.get(&id.to_ascii_lowercase()).is_some_and(at_bones)).filter_map(|(_, m)| m.clone()).collect();
+    // Trailers are secondary views. They need their own socket tables even
+    // when the battle's actor list includes only the towing vehicle.
+    models.extend(l.tables.actors.values().filter_map(|a| {
+        let trailer = l.tables.actors.get(a.view.trailer.as_ref()?)?;
+        Some(format!("{}.nif", trailer.resource_prefix.as_ref()?))
+    }));
     l.bones.preload_models(&models);
     let atlas = render::atlas_image(&l.layers);
     Ok(Preloaded {
@@ -350,6 +356,54 @@ fn light_particles(quads: &mut [Quad], sun: &crate::look::SceneSun, back: Vec3) 
     }
 }
 
+fn night_fixture<'a>(f: &Fxc, tables: &'a FxTables) -> Option<&'a VfxDef> {
+    let d = tables.vfx.get(&f.ids)?;
+    (f.kind == "CREATE_VFX" && f.attached && f.at == "SELF" && f.frequency > 0
+        && f.duration <= 0.0 && d.nightonly && d.permanent && d.category == "VFXMODEL").then_some(d)
+}
+
+/// Headlight.nif and Taillight.nif use crossed, full ONE/ONE quads for
+/// each bulb. Their DDS textures are opaque, so force unit coverage when
+/// using the crossing-sheet path in particles.wgsl. The cone, if present,
+/// uses half-quads with real alpha. Count both mounted beams in the overlap
+/// estimate, keeping each bulb's flare independent of the opposite bulb.
+fn lamp_overlap(quads: &mut [Quad], mounts: u8) {
+    let bulb = quads.iter().filter(|q| q.blend == 2).count().min(253) as u8;
+    for q in quads {
+        if q.blend == 2 && bulb > 1 {
+            q.color[3] = 1.0;
+            q.blend = 2 + bulb;
+        } else if q.blend > 2 {
+            q.blend = (q.blend - 2).saturating_mul(mounts).saturating_add(2);
+        }
+    }
+}
+
+/// The trailer's WhenCreated lights attach to its own TailLight AE nodes.
+/// Cache static socket transforms and sprites once per towing definition.
+fn trailer_fixtures(
+    tables: &FxTables, nif: &'static NifTable, bones: &mut bones::Bones, white: u16, truck: &str,
+) -> Vec<(Mat4, Player)> {
+    let Some(trailer) = tables.actors.get(&truck.to_ascii_lowercase())
+        .and_then(|fx| fx.view.trailer.as_ref()).and_then(|id| tables.actors.get(id))
+    else { return Vec::new() };
+    let Some(prefix) = &trailer.resource_prefix else { return Vec::new() };
+    let source = bones.source(&format!("{prefix}.nif"));
+    trailer.created.iter().filter_map(|f| {
+        let d = night_fixture(f, tables)?;
+        if d.model != "effects/headlight/taillight.nif" {
+            return None;
+        }
+        let fx = nif.effects.get(d.model.strip_prefix("effects/").unwrap_or(&d.model))?;
+        let name = tables.bones.get(&f.location).unwrap_or(&f.location);
+        let socket = source.node(name, 0, Activity::Idle, 0.0, 0.0, None)?;
+        let local = socket * Mat4::from_translation(to_render(f.translation.into()));
+        let mut player = Player::new(fx, local, 1.0, f32::INFINITY, 1, white);
+        player.self_lit = !d.respect_lighting;
+        Some((local, player))
+    }).collect()
+}
+
 /// Sync battle biome ground maps, sun tint, and shore doodads into `FxState`.
 fn take_shore(
     shore: Option<Res<crate::water::ShoreDoodads>>,
@@ -404,11 +458,7 @@ fn take_shore(
     let tables = state.tables.clone();
     let fixtures: HashMap<_, _> = tables.actors.iter().filter_map(|(name, fx)| {
         let cmds: Vec<_> = fx.created.iter().filter_map(|f| {
-            let d = tables.vfx.get(&f.ids)?;
-            if f.kind != "CREATE_VFX" || !f.attached || f.at != "SELF" || f.frequency <= 0
-                || f.duration > 0.0 || !d.nightonly || !d.permanent || d.category != "VFXMODEL" {
-                return None;
-            }
+            let d = night_fixture(f, &tables)?;
             let model = nif.effects.get(d.model.strip_prefix("effects/").unwrap_or(&d.model))?;
             Some((f, d, model))
         }).collect();
@@ -715,6 +765,8 @@ fn is_unpack_decal(f: &Fxc, tables: &FxTables) -> bool {
 
 struct LiveFx {
     player: Player,
+    /// Count of matching vehicle lights on this view, zero for other VFX.
+    lamp_mounts: u8,
     /// A state can begin during the last tick of a catch-up frame.
     started_at: Option<f32>,
     attach: Option<(ActorId, Option<String>)>,
@@ -1159,6 +1211,7 @@ pub struct FxState {
     /// The doodads at the water's edge: where each stands, its model playing.
     shore: Vec<(Vec3, Player)>,
     lamps: Vec<(usize, Player)>,
+    trailer_lamps: HashMap<aa_play::DefId, Vec<(Mat4, Player)>>,
     /// The battle `shore` was taken from.
     shore_of: Option<u64>,
     shore_clock: f32,
@@ -1345,6 +1398,7 @@ fn poll_loading(
         fog_hidden: Default::default(),
         shore: Vec::new(),
         lamps: Vec::new(),
+        trailer_lamps: HashMap::new(),
         shore_of: None,
         shore_clock: 0.0,
         view: View::default(),
@@ -2035,12 +2089,23 @@ impl FxState {
             let seed = self.next_seed();
             let mut player = Player::new(fx, place, 1.0, emit_until, seed, self.white);
             player.self_lit = def.nightonly && !def.respect_lighting;
+            let lamp_mounts = if player.self_lit && list == ListKind::Created
+                && matches!(key.as_str(), "headlight/headlight.nif" | "headlight/taillight.nif")
+                && let Some(a) = attached_actor.and_then(|id| frame.world.actor(id))
+                && let Some(actor_fx) = self.def_fx.get(a.def as usize).and_then(Option::as_deref)
+            {
+                actor_fx.created.iter().filter(|f| f.ids == fxc.ids && night_fixture(f, &self.tables).is_some())
+                    .count().clamp(1, u8::MAX as usize) as u8
+            } else {
+                0
+            };
             let src = self.src_of(fxc);
             let chain_src = if src == fxc as *const Fxc as usize { fxc.chain.as_ptr() as usize } else { 0 };
             self.born += 1;
             let born = self.born;
             self.effects.push(LiveFx {
                 player,
+                lamp_mounts,
                 started_at: owner.and_then(|id| frame.world.actor(id)).and_then(|actor| {
                     let starts_now = matches!(fxc.state.as_str(), "structure_unpacking" | "structure_packing")
                         || (list == ListKind::Moving && actor.activity == Activity::Moving);
@@ -3438,7 +3503,7 @@ impl FxState {
         });
     }
 
-    fn draw(&mut self, battle: &Battle, spawn: &mut Spawn, transforms: &mut Query<(&mut Transform, Option<&mut Mesh3d>), Without<ActorView>>) -> usize {
+    fn draw(&mut self, battle: &Battle, trailers: &[(ActorId, Mat4)], spawn: &mut Spawn, transforms: &mut Query<(&mut Transform, Option<&mut Mesh3d>), Without<ActorView>>) -> usize {
         // Advance each tint once. Attached lights share the owner's multiplier
         // with the mesh rendered this frame. Leave smoke and impact effects alone.
         self.frame_tints = self.tint_colours(self.time);
@@ -3466,6 +3531,9 @@ impl FxState {
             }
             let start = quads.len();
             e.player.render(&view, &mut quads, MAX_QUADS);
+            if e.lamp_mounts > 0 {
+                lamp_overlap(&mut quads[start..], e.lamp_mounts);
+            }
             if e.permanent && e.nightonly && e.attach.is_some()
                 && let Some((rgb, _)) = e.owner.and_then(|id| self.frame_tints.get(&id))
             {
@@ -3474,6 +3542,26 @@ impl FxState {
                         q.color[i] *= rgb[i];
                     }
                 }
+            }
+        }
+        for &(id, pose) in trailers {
+            if quads.len() >= MAX_QUADS {
+                break;
+            }
+            let Some(a) = battle.world.actor(id) else { continue };
+            if !a.alive || matches!(a.activity, Activity::Dying | Activity::Dead) || !crate::ui::fog::drawn(battle, id) {
+                continue;
+            }
+            let lamps = self.trailer_lamps.entry(a.def).or_insert_with(|| {
+                trailer_fixtures(&self.tables, self.nif, &mut self.bones, self.white, &battle.world.data.def(a.def).id)
+            });
+            let tint = self.frame_tints.get(&id).map_or(Vec4::ONE, |(rgb, _)| Vec3::from(*rgb).extend(1.0));
+            for (local, player) in lamps {
+                player.set_placement(pose * *local);
+                player.tint = tint;
+                let start = quads.len();
+                player.render(&view, &mut quads, MAX_QUADS);
+                lamp_overlap(&mut quads[start..], 1);
             }
         }
         // Ribbon extrusions (contrails, grenade streaks).
@@ -3832,9 +3920,14 @@ fn run(
         state.focus = to_render(native.target);
     }
     let mut drawn_map = vec![None; battle.world.actors.len()];
+    let mut trailers = Vec::new();
+    let is_night = crate::look::is_night();
     for (view, transform) in &drawn {
         if let Some(slot) = drawn_map.get_mut(view.id as usize) {
             *slot = Some(transform);
+            if is_night && let Some(pose) = view.trailer_matrix() {
+                trailers.push((view.id, pose));
+            }
         }
     }
     state.bone_cache.clear();
@@ -3890,7 +3983,6 @@ fn run(
         state.fog_hidden = hidden;
         state.decals_dirty = true;
     }
-    let is_night = crate::look::is_night();
     for m in &mut state.models {
         let show = (!m.nightonly || is_night) && !m.owner.is_some_and(|a| state.fog_hidden.contains(&a));
         if show != m.visible {
@@ -3903,7 +3995,7 @@ fn run(
     state.step(dt, particle_dt, &frame, &mut spawn, &mut transforms);
     state.flush_pending(&frame, &mut spawn, &mut views);
     let t3 = Instant::now();
-    let quads = state.draw(&battle, &mut spawn, &mut transforms);
+    let quads = state.draw(&battle, &trailers, &mut spawn, &mut transforms);
     let t4 = Instant::now();
     for (k, d) in [t1 - t0, t2 - t1, t3 - t2, t4 - t3].into_iter().enumerate() {
         stats.phases[k] += d.as_secs_f32() * 1e6;
@@ -4010,6 +4102,75 @@ mod state_stop_tests {
         f.duration = 0.0;
         f.kind = "PLAY_SFX".into();
         assert!(!lasting_self_vfx(&f, &tables));
+    }
+
+    #[test]
+    fn a_single_projector_keeps_its_four_sheet_beam_and_real_coverage() {
+        let color = Vec4::new(0.204, 0.2, 0.188, 0.7);
+        let beam = Quad::billboard(&View::default(), Vec3::ZERO, 1., 0., color, 0, 2 + 4);
+        let mut sheets = [beam; 8];
+        lamp_overlap(&mut sheets, 1);
+        assert!(sheets.iter().all(|q| q.blend == 2 + 4 && q.color == color.to_array()));
+    }
+
+    #[test]
+    fn paired_headlights_share_beam_overlap_but_each_bulb_has_three_full_sheets() {
+        let bulb = Quad::billboard(&View::default(), Vec3::ZERO, 1., 0., Vec4::new(0.26, 0.26, 0.13, 0.19), 0, 2);
+        let beam = Quad { blend: 2 + 4, color: [0.204, 0.2, 0.188, 0.7], ..bulb };
+        let mut lamp = [beam; 11];
+        lamp[..3].fill(bulb);
+        lamp_overlap(&mut lamp, 2);
+        assert!(lamp[..3].iter().all(|q| q.blend == 2 + 3 && q.color == [0.26, 0.26, 0.13, 1.0]));
+        assert!(lamp[3..].iter().all(|q| q.blend == 2 + 8 && q.color == beam.color));
+        let mut tail = [bulb; 2];
+        lamp_overlap(&mut tail, 2);
+        assert!(tail.iter().all(|q| q.blend == 2 + 2 && q.color[3] == 1.0));
+    }
+
+    #[test]
+    fn trailer_fixtures_are_permanent_attached_night_models_only() {
+        let mut tables = FxTables::default();
+        tables.vfx.insert("lamp".into(), VfxDef {
+            category: "VFXMODEL".into(), permanent: true, nightonly: true, ..Default::default()
+        });
+        let mut f = create("", "lamp", "SELF");
+        assert!(night_fixture(&f, &tables).is_some());
+        f.attached = false;
+        assert!(night_fixture(&f, &tables).is_none());
+        f.attached = true;
+        f.duration = 2.0;
+        assert!(night_fixture(&f, &tables).is_none());
+        f.duration = 0.0;
+        tables.vfx.get_mut("lamp").unwrap().nightonly = false;
+        assert!(night_fixture(&f, &tables).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires the original actor definitions and trailer NIFs"]
+    fn infantry_trailers_draw_both_tail_lights_on_their_own_sockets() {
+        let root = reconstruction_root().unwrap();
+        let mut sources = aa_play::data::Sources::open(root.parent().unwrap()).unwrap();
+        let catalog = aa_rules::actors::ActorCatalog::load_v14(&mut sources.files).unwrap();
+        let trucks = ["rus", "ger", "gbr", "usa", "jpn"].map(|id| format!("{id}_truck_infantry"));
+        let tables = data::extract(&catalog, &trucks);
+        let assets = root.join("assets/original/Data");
+        let models = [tables.vfx["taillight_01"].model.clone()];
+        let nif: &'static NifTable = Box::leak(Box::new(extract::build(&assets, &models, std::env::temp_dir())));
+        let mut bones = bones::Bones::new(None, assets);
+        let turn = Mat4::from_rotation_translation(Quat::from_rotation_y(1.4), Vec3::new(30., 1., -40.));
+        for truck in trucks {
+            let mut mounts = trailer_fixtures(&tables, nif, &mut bones, 0, &truck);
+            assert_eq!(mounts.len(), 2, "{truck}");
+            assert!(mounts[0].0.w_axis.distance(mounts[1].0.w_axis) > 0.1);
+            let mut quads = Vec::new();
+            for (socket, player) in &mut mounts {
+                player.set_placement(turn * *socket);
+                player.render(&View::default(), &mut quads, MAX_QUADS);
+                assert!(player.origin().distance(turn.transform_point3(socket.w_axis.truncate())) < 1e-4);
+            }
+            assert_eq!(quads.len(), 4);
+            assert!(quads.iter().all(|q| q.blend == 2 && q.color[0] > q.color[1]));
+        }
     }
 
     #[test]

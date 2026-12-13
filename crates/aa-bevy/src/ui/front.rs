@@ -20,7 +20,7 @@ use super::custom::Custom;
 use super::hud::GameHud;
 use super::scoring;
 use crate::session::{AppState, Battle, LoadProgress};
-use aa_parity::playback::{FilmData, FilmEvent, FilmFailure, FilmPlayer, SyncMode, open_film};
+use aa_parity::playback::{FilmData, FilmEvent, FilmFailure, FilmPlayer, SyncMode, open_viewer_film};
 use aa_ui::fs::DataRoot;
 use aa_ui::layout::Screen;
 use aa_ui::screens;
@@ -359,7 +359,7 @@ impl Front {
             }
             // a panic of the load is the task's failure, not a screen that
             // waits for ever
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open_film(&path, &data, sync)))
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open_viewer_film(&path, &data, sync)))
                 .unwrap_or_else(|_| Err(FilmFailure::CreateWorld { detail: "the film's load panicked".into() }));
             info!("film: opened in {:.2} s", started.elapsed().as_secs_f32());
             // Its effects and sounds too; the first film on a folder reads them here,
@@ -1325,7 +1325,7 @@ pub struct PointerInput {
     pub wheel: f32,
 }
 
-fn digit_key(text: &str) -> Option<KeyCode> {
+pub(super) fn digit_key(text: &str) -> Option<KeyCode> {
     Some(match text {
         "0" => KeyCode::Digit0,
         "1" => KeyCode::Digit1,

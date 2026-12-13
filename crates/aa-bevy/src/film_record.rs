@@ -102,16 +102,25 @@ pub fn start(mut commands: Commands, battle: Option<ResMut<Battle>>, session: Op
     if let Some(recorder) = b.recorder.as_mut() {
         // A validated resume has already replayed through this recorder. Only
         // now rotate the film, after the player has committed to the new game.
+        let profile = std::env::var_os("AA_FRAME_PROFILE").map(|_| std::time::Instant::now());
         if let Some(f) = front.as_deref_mut()
             && let Some(target) = film_target(&f.ui)
         {
-            match recorder.open_restored_film(&target) {
+            let lookup = profile.map(|t| t.elapsed());
+            let result = recorder.open_restored_film(&target);
+            let opened_at = profile.map(|t| t.elapsed());
+            match result {
                 Ok(Some(opened)) => {
                     store_last_film_index(opened.next_index);
                     f.session_film = Some(opened);
                 }
                 Ok(None) => {}
                 Err(e) => warn!("film: cannot record the resumed battle: {e:#}"),
+            }
+            if let (Some(t), Some(lookup), Some(opened_at)) = (profile, lookup, opened_at) {
+                info!("scene transition: resume film lookup {:.2} ms, open {:.2} ms, settings {:.2} ms",
+                    lookup.as_secs_f64() * 1000., opened_at.saturating_sub(lookup).as_secs_f64() * 1000.,
+                    t.elapsed().saturating_sub(opened_at).as_secs_f64() * 1000.);
             }
         }
         return;

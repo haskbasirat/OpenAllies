@@ -171,7 +171,7 @@ struct Inst {
     fade: u8,
     fade_t0: f64,
     playing: bool,
-    /// Waiting for a streamed part to decode.
+    /// Waiting for a stream decode or a replacement for a failed loop part.
     waiting: bool,
     interrupts: u32,
     claimed_by: u32,
@@ -183,7 +183,7 @@ struct Inst {
 /// Decoded sound files (WAV now, MP3 on a loader thread).
 pub trait Files {
     fn pcm(&mut self, path: &str) -> Option<Arc<Pcm>>;
-    /// None while a streamed file is still decoding.
+    /// Some(None) while decoding, None if unavailable.
     fn stream(&mut self, path: &str) -> Option<Option<Arc<Pcm>>>;
 }
 
@@ -215,7 +215,7 @@ pub struct Manager {
     pub log: Option<Vec<String>>,
     warned: HashSet<String>,
     now: f64,
-    last: f64,
+    last: Option<f64>,
 }
 
 fn same_def(a: &Arc<AudioDef>, b: &Arc<AudioDef>) -> bool {
@@ -256,7 +256,7 @@ impl Manager {
             log: std::env::var_os("AA_BEVY_SOUND_LOG").map(|_| Vec::new()),
             warned: HashSet::new(),
             now: 0.0,
-            last: 0.0,
+            last: None,
         }
     }
 
@@ -309,7 +309,7 @@ impl Manager {
         }
     }
 
-    /// 7474F0 PlaySound (747630 when `looping`). Returns the instance id.
+    /// 7474F0 PlaySound (747630 for global looping music). Returns the instance id.
     pub fn play(&mut self, ids: &str, place: Place, owner: Option<u32>, voice: Option<u64>, looping: bool, world: &impl World) -> Option<u32> {
         let Some(def) = self.def(ids) else {
             if self.warned.insert(ids.to_ascii_lowercase()) {
@@ -352,13 +352,20 @@ impl Manager {
             channel: false,
         };
         self.instances.push(inst);
-        if self.can_play(id, voice, world) {
-            self.queue.push((id, self.now));
-            Some(id)
-        } else {
+        if let Err(reason) = self.can_play(id, voice, world) {
+            if let Some(log) = self.log.as_mut() {
+                let distance = position.distance(self.mic);
+                log.push(format!("{ids} rejected {reason} at {distance:.1} m ({place:?})"));
+            }
             self.release(id);
             self.instances.retain(|i| i.id != id);
             None
+        } else {
+            // 747630: music is a persistent request. 7474F0 timestamps
+            // ordinary FX, including looping sounds attached to objects.
+            let at = if looping && place == Place::Global && def.category == 1 { 0.0 } else { self.now };
+            self.queue.push((id, at));
+            Some(id)
         }
     }
 
@@ -370,8 +377,8 @@ impl Manager {
     }
 
     /// 7471E0.
-    fn can_play(&mut self, id: u32, voice: Option<u64>, world: &impl World) -> bool {
-        let Some(inst) = self.inst(id) else { return false };
+    fn can_play(&mut self, id: u32, voice: Option<u64>, world: &impl World) -> Result<(), &'static str> {
+        let inst = self.inst(id).ok_or("unknown instance")?;
         // 746300 ShouldPlayLocally.
         let who = inst.def.who;
         if who & 0x21 == 0 {
@@ -384,17 +391,18 @@ impl Manager {
                     _ => false,
                 };
                 if !ok {
-                    return false;
+                    return Err("owner");
                 }
             }
         }
-        // 745C20 in range of the microphone, and WORLD_FOGGED (world_flags & 2) gate.
+        // 745C20 checks distance. 748790 checks fog at each volume update:
+        // a shot can start in fog and be heard as its source is revealed.
         if inst.def.control & CONTROL_WORLD != 0 && inst.place != Place::Global {
-            if inst.def.world & WORLD_FOGGED != 0 && !world.fog_audible(inst.position) {
-                return false;
+            if let Place::Object(object) = inst.place && world.object_position(object).is_none() {
+                return Err("gone");
             }
             if inst.def.world & WORLD_GLOBAL == 0 && self.camera.is_some() && self.mic.distance(inst.position) >= inst.def.range[1] {
-                return false;
+                return Err("distance");
             }
         }
         // 746410 the object's voice.
@@ -403,17 +411,41 @@ impl Manager {
             && let Some(v) = voice
         {
             if self.voices.contains(&v) {
-                return false;
+                return Err("voice");
             }
             self.voices.insert(v);
             if let Some(i) = self.inst_mut(id) {
                 i.voice = Some(v);
             }
         }
-        if !self.over_limit(id) && self.reserve_channel(id) {
-            return true;
+        let limited = self.over_limit(id);
+        if !limited && self.reserve_channel(id) {
+            return Ok(());
         }
-        self.interrupt(id)
+        // A silent tail must not monopolize an audible shot's slot. At
+        // the per-sound limit only replace the same sound. At the 3-D
+        // channel limit any muted 3-D voice can yield its slot.
+        if let Some(incoming) = self.inst(id)
+            && incoming.kind == 1
+            && !self.muted(incoming, world)
+            && let Some(victim) = self.instances.iter().find(|other| {
+                other.kind == 1 && other.channel && !other.released && other.claimed_by == 0
+                    && (!limited || same_def(&incoming.def, &other.def)) && self.muted(other, world)
+            }).map(|i| i.id)
+        {
+            self.stop(victim, false);
+            self.sweep();
+            if self.reserve_channel(id) {
+                return Ok(());
+            }
+        }
+        self.interrupt(id).then_some(()).ok_or(if limited { "simultaneous limit" } else { "channels" })
+    }
+
+    fn muted(&self, i: &Inst, world: &impl World) -> bool {
+        let fogged = i.def.world & (WORLD_FOGGED | WORLD_GLOBAL) == WORLD_FOGGED;
+        let centered = self.camera.map_or(0., |c| c.zoom) * self.vars.centered_radius;
+        (fogged && !world.fog_audible(i.position)) || self.mic.distance(i.position) > i.def.range[1] + centered
     }
 
     fn list_ids(&self, kind: u8) -> Vec<u32> {
@@ -713,6 +745,18 @@ impl Manager {
             if self.warned.insert(path.clone()) {
                 self.missing.push(format!("audio file {path} not found or not decodable"));
             }
+            // Ending a loop's main part immediately chooses another main
+            // part. If the file is absent, recursively trying the same
+            // track would overflow the stack. Try a remaining track on
+            // the next update, or let an exhausted loop reach its fallout.
+            if let Some(i) = self.instances.iter_mut().find(|i| i.id == id && i.state == 2 && i.looping) {
+                if let Some(next) = i.def.files.iter().find(|p| !self.warned.contains(*p)) {
+                    i.current = Some(next.clone());
+                    i.waiting = true;
+                    return;
+                }
+                i.looping = false;
+            }
             // A missing part ends at once (59B030 raw data null -> end of sample).
             self.end_of_part(id, files, world);
             return;
@@ -729,7 +773,9 @@ impl Manager {
             log.push(format!("{} kind {} plays {} gain {:.3}/{:.3} pitch {:.3} at {:.1} m", i.def.ids, i.kind, path, gains[0], gains[1], pitch, d));
         }
         self.mixer.start(id, pcm, gains, pitch);
-        if self.paused {
+        // A stream can finish decoding while paused. Music must keep
+        // playing because 745A30 also excludes it on resume.
+        if self.paused && self.inst(id).is_some_and(|i| i.def.category != 1 && i.def.who & 1 == 0) {
             self.mixer.pause(id, true);
         }
     }
@@ -753,6 +799,7 @@ impl Manager {
         }
         self.mixer.stop(id);
         self.release(id);
+        self.queue.retain(|(queued, _)| *queued != id);
     }
 
     /// 7471B0-style stop of every playing instance of an IDS on an object.
@@ -763,14 +810,22 @@ impl Manager {
             self.stop(id, true);
         }
     }
-    /// Stop every sound of a category (0 SOUND, 1 MUSIC, 2 SPEECH).
+    /// Hand the shared mixer back with no queued starts, pending endings,
+    /// or reserved channels. The other manager can reuse these IDs.
     pub fn stop_all(&mut self) {
-        let found: Vec<u32> = self.instances.iter().map(|i| i.id).collect();
-        for id in found {
-            self.mixer.stop(id);
-            self.release(id);
+        for inst in self.instances.drain(..) {
+            self.mixer.stop(inst.id);
         }
         self.queue.clear();
+        self.mixer.take_ended();
+        self.voices.clear();
+        self.available = self.vars.channels;
+        self.music = 0;
+        self.speech = 0;
+        self.fades = [(1.0, 1.0, 0.0); 4];
+        self.fading = false;
+        self.recover_at = None;
+        self.last = None;
     }
 
     /// Pause world sounds while the game is paused (745A30; never MUSIC).
@@ -843,7 +898,7 @@ impl Manager {
             return Some([volume * b[0], volume * b[1]]);
         }
         let _ = place;
-        if world_flags & WORLD_FOGGED != 0 && !world.fog_audible(position) {
+        if world_flags & (WORLD_FOGGED | WORLD_GLOBAL) == WORLD_FOGGED && !world.fog_audible(position) {
             return Some([0.0, 0.0]);
         }
         // 7485B0: pulled toward the microphone by zoom * centered radius.
@@ -866,8 +921,9 @@ impl Manager {
         Some([gain * b[0], gain * b[1]])
     }
 
-    /// 747A80 Update.
-    pub fn update(&mut self, now: f64, camera: Option<Camera>, files: &mut impl Files, world: &impl World) {
+    /// Set the current clock and listener before play() checks audibility
+    /// and timestamps requests, including the first frame after loading.
+    pub fn begin_frame(&mut self, now: f64, camera: Option<Camera>) {
         self.now = now;
         // 745FA0 microphone.
         if let Some(c) = camera {
@@ -879,35 +935,13 @@ impl Manager {
             self.right = Vec3::new(face.y, -face.x, 0.0);
         }
         self.camera = camera;
-        // End-of-sample callbacks first.
-        for id in self.mixer.take_ended() {
-            if self.inst(id).is_some_and(|i| !i.released) {
-                self.end_of_part(id, files, world);
-            }
-        }
-        // Parts waiting for a stream decode.
-        let waiting: Vec<u32> = self.instances.iter().filter(|i| i.waiting && !i.released).map(|i| i.id).collect();
-        for id in waiting {
-            self.play_part(id, files, world);
-        }
-        // Queued starts (7477F0), dropped after AudioDropTimeout.
-        let queue = std::mem::take(&mut self.queue);
-        for (id, at) in queue {
-            if (now - at) as f32 > self.vars.drop_timeout {
-                self.release(id);
-                continue;
-            }
-            self.start(id, files, world);
-        }
-        // Group fades (7455E0).
-        let dt = (now - self.last_update()) as f32;
-        for g in &mut self.fades {
-            if g.0 != g.1 {
-                let step = g.2.max(1e-3) * dt.max(0.0);
-                if g.0 < g.1 { g.0 = (g.0 + step).min(g.1) } else { g.0 = (g.0 - step).max(g.1) }
-            }
-        }
-        // Object sounds follow their actor; gone actors stop them (745D60).
+    }
+
+    /// Collect callbacks before testing the next frame's simultaneous
+    /// limits. A completed sample has already left the mixer's voice list.
+    pub fn collect_finished(&mut self, files: &mut impl Files, world: &impl World) {
+        // Refresh positions for object-attached sounds and retire missing
+        // objects (745D60) before deciding which channels are available.
         let mut gone = Vec::new();
         for i in self.instances.iter_mut().filter(|i| i.playing && !i.released) {
             if let Place::Object(o) = i.place {
@@ -920,6 +954,39 @@ impl Manager {
         }
         for id in gone {
             self.stop(id, false);
+        }
+        for id in self.mixer.take_ended() {
+            if self.inst(id).is_some_and(|i| !i.released) {
+                self.end_of_part(id, files, world);
+            }
+        }
+        self.sweep();
+    }
+
+    /// 747A80 Update.
+    pub fn update(&mut self, files: &mut impl Files, world: &impl World) {
+        let now = self.now;
+        // Parts waiting for a stream decode.
+        let waiting: Vec<u32> = self.instances.iter().filter(|i| i.waiting && !i.released).map(|i| i.id).collect();
+        for id in waiting {
+            self.play_part(id, files, world);
+        }
+        // Queued starts (7477F0), dropped after AudioDropTimeout.
+        let queue = std::mem::take(&mut self.queue);
+        for (id, at) in queue {
+            if at != 0.0 && (now - at) as f32 > self.vars.drop_timeout {
+                self.release(id);
+                continue;
+            }
+            self.start(id, files, world);
+        }
+        // Group fades (7455E0).
+        let dt = (now - self.last.unwrap_or(now)) as f32;
+        for g in &mut self.fades {
+            if g.0 != g.1 {
+                let step = g.2.max(1e-3) * dt.max(0.0);
+                if g.0 < g.1 { g.0 = (g.0 + step).min(g.1) } else { g.0 = (g.0 - step).max(g.1) }
+            }
         }
         // Volumes and 3-D positions to the mixer.
         let ids: Vec<u32> = self.instances.iter().filter(|i| i.playing && !i.released).map(|i| i.id).collect();
@@ -952,7 +1019,15 @@ impl Manager {
                 }
             }
         }
-        // 746830 sweep: released instances give back channels and voices.
+        self.sweep();
+        self.last = Some(now);
+    }
+
+    /// 746830 sweep: released instances give back channels and voices.
+    fn sweep(&mut self) {
+        if !self.instances.iter().any(|i| i.released) {
+            return;
+        }
         let mut kept = Vec::with_capacity(self.instances.len());
         for i in std::mem::take(&mut self.instances) {
             if i.released {
@@ -975,10 +1050,112 @@ impl Manager {
             }
         }
         self.instances = kept;
-        self.last = now;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::{NoWorld, mixer::MixerAsset};
+    use bevy::audio::Decodable;
+
+    struct Samples;
+
+    impl Files for Samples {
+        fn pcm(&mut self, path: &str) -> Option<Arc<Pcm>> {
+            (path != "missing.mp3").then(|| Arc::new(Pcm { samples: vec![8000; 12], channels: 1, rate: 44_100 }))
+        }
+        fn stream(&mut self, path: &str) -> Option<Option<Arc<Pcm>>> {
+            self.pcm(path).map(Some)
+        }
     }
 
-    fn last_update(&self) -> f64 {
-        self.last
+    fn manager(mixer: Mixer, tracks: &[&str]) -> Manager {
+        let music = AudioDef {
+            ids: "ambient".into(), category: 1, who: 1, volume: 1.0, simultaneous_limit: 1,
+            control: CONTROL_SEQUENTIAL, files: tracks.iter().map(|p| p.to_string()).collect(),
+            ..Default::default()
+        };
+        let sound = AudioDef {
+            ids: "rustle".into(), control: CONTROL_WORLD, who: 0x20, volume: 1.0, range: [4., 64.],
+            simultaneous_limit: 2, files: vec!["grass.wav".into()], ..Default::default()
+        };
+        let defs = [(music.ids.clone(), music), (sound.ids.clone(), sound)].into_iter().collect();
+        Manager::new(Vars::default(), Arc::new(defs), mixer)
+    }
+
+    #[test]
+    fn first_frame_after_loading_uses_the_current_clock_and_microphone() {
+        let mut m = manager(Mixer::default(), &["theme.mp3"]);
+        let center = Vec3::new(200., 300., 0.);
+        let camera = Camera { center, eye: Vec3::new(200., 200., 80.), zoom: 1. };
+        m.begin_frame(120., Some(camera));
+        let theme = m.play("ambient", Place::Global, None, None, true, &NoWorld).unwrap();
+        assert!(m.play("rustle", Place::Location(Vec3::ZERO), None, None, false, &NoWorld).is_none());
+        let grass = m.play("rustle", Place::Location(center), None, None, false, &NoWorld).unwrap();
+        assert_eq!(m.queue, [(theme, 0.), (grass, 120.)]);
+        m.update(&mut Samples, &NoWorld);
+        assert_eq!(m.playing_count(), 2);
+        assert_eq!(m.inst(theme).unwrap().start, 120.);
+        assert_eq!(m.inst(grass).unwrap().start, 120.);
+    }
+
+    #[test]
+    fn only_the_music_request_survives_a_genuinely_stale_queue() {
+        let mut m = manager(Mixer::default(), &["theme.mp3"]);
+        m.begin_frame(120., None);
+        let theme = m.play("ambient", Place::Global, None, None, true, &NoWorld).unwrap();
+        m.play("rustle", Place::Location(Vec3::ZERO), None, None, true, &NoWorld).unwrap();
+        m.begin_frame(126., None);
+        m.update(&mut Samples, &NoWorld);
+        assert_eq!(m.playing_count(), 1);
+        assert_eq!(m.inst(theme).unwrap().start, 126.);
+        assert_eq!(m.available[1], m.vars.channels[1]);
+    }
+
+    #[test]
+    fn mixer_handoff_discards_menu_completions_and_battle_music_loops_while_paused() {
+        let mixer = Mixer::default();
+        let mut menu = manager(mixer.clone(), &["title.mp3"]);
+        menu.begin_frame(90., None);
+        let title = menu.play("ambient", Place::Global, None, None, true, &NoWorld).unwrap();
+        menu.update(&mut Samples, &NoWorld);
+        // One block completes the 12-frame sample, leaving its ID pending.
+        assert!(MixerAsset { mixer: mixer.clone() }.decoder().next().unwrap() > 0.);
+        menu.stop_all();
+        assert_eq!(menu.available, menu.vars.channels);
+        assert!(mixer.take_ended().is_empty());
+
+        let mut battle = manager(mixer.clone(), &["a.mp3", "b.mp3"]);
+        battle.begin_frame(95., None);
+        battle.set_paused(true);
+        let theme = battle.play("ambient", Place::Global, None, None, true, &NoWorld).unwrap();
+        assert_eq!(theme, title);
+        battle.update(&mut Samples, &NoWorld);
+        assert_eq!(battle.inst(theme).unwrap().current.as_deref(), Some("a.mp3"));
+        assert!(MixerAsset { mixer }.decoder().next().unwrap() > 0.);
+        battle.begin_frame(95.1, None);
+        battle.collect_finished(&mut Samples, &NoWorld);
+        battle.update(&mut Samples, &NoWorld);
+        assert_eq!(battle.inst(theme).unwrap().current.as_deref(), Some("b.mp3"));
+    }
+
+    #[test]
+    fn missing_loop_tracks_fall_back_or_release_without_unbounded_retries() {
+        for (tracks, remaining) in [(&["missing.mp3"][..], 0), (&["missing.mp3", "ok.mp3"][..], 1)] {
+            let mut m = manager(Mixer::default(), tracks);
+            m.begin_frame(10., None);
+            let id = m.play("ambient", Place::Global, None, None, true, &NoWorld).unwrap();
+            m.update(&mut Samples, &NoWorld);
+            m.begin_frame(10.1, None);
+            m.update(&mut Samples, &NoWorld);
+            assert_eq!(m.missing.len(), 1);
+            assert_eq!(m.playing_count(), remaining);
+            if remaining == 0 {
+                assert_eq!(m.available, m.vars.channels);
+            } else {
+                assert_eq!(m.inst(id).unwrap().current.as_deref(), Some("ok.mp3"));
+            }
+        }
     }
 }

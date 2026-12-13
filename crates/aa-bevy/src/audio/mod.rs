@@ -10,8 +10,8 @@
 //!   4F96D0 -> 747630 does: each repeat draws a random file of its list.
 //! - Ambient: map-placed audio doodads (Doodads/Audio) play their
 //!   ObjectAnimation PlaySFX at random intervals (RANDOM start_min..max),
-//!   and disturbable doodads play when units come within affect_radius
-//!   (DisturbableDynamicDoodadComponent, recharge_time_min..max).
+//!   and disturbable doodads play on the simulation's movement notices
+//!   (DisturbableDynamicDoodadComponent, 5902C0).
 //! - Unit responses: a new selection plays the selected organization's View
 //!   WhenSelected PlaySFX; a local Move / Attack command its WhenCommanded or
 //!   WhenCommandedAggressive (attack moves and attacks).
@@ -73,6 +73,7 @@ impl Plugin for SoundPlugin {
             .init_resource::<VoiceSeen>()
             .init_resource::<CarriedMusic>()
             .add_systems(Startup, start_output)
+            .add_systems(OnEnter(AppState::Battle), enter_battle)
             .add_systems(OnExit(AppState::Battle), leave_battle)
             .add_systems(
                 Update,
@@ -80,7 +81,7 @@ impl Plugin for SoundPlugin {
                     voices.after(crate::input::battle_input).before(crate::session::step_battle),
                     voices_consumed.after(crate::session::step_battle),
                     update.after(crate::effects::EffectsSet).run_if(in_state(AppState::Battle)),
-                    menu_sound.after(crate::ui::front::frame),
+                    menu_sound.after(crate::ui::front::frame).run_if(not(in_state(AppState::Battle))),
                 ),
             );
     }
@@ -110,6 +111,17 @@ struct MenuSound {
 /// The music of the game that ended, for [`menu_sound`].
 #[derive(Resource, Default)]
 struct CarriedMusic(Option<String>);
+
+/// Both managers use one mixer, including its completion callbacks. The
+/// menu must relinquish it before battle IDs start at 2 again, and must
+/// not consume battle completions (which release channels and loop music).
+fn enter_battle(menu: Option<ResMut<MenuSound>>) {
+    if let Some(mut menu) = menu {
+        menu.manager.stop_all();
+        menu.music = false;
+        menu.carried = false;
+    }
+}
 
 struct NoWorld;
 impl manager::World for NoWorld {
@@ -143,7 +155,6 @@ fn user_volumes(front: &crate::ui::front::Front, manager: &mut Manager) {
 fn menu_sound(
     mut commands: Commands,
     time: Res<Time>,
-    state: Res<State<AppState>>,
     front: Option<Res<crate::ui::front::Front>>,
     output: Option<Res<Output>>,
     menu: Option<ResMut<MenuSound>>,
@@ -153,11 +164,7 @@ fn menu_sound(
 ) {
     use crate::ui::front::Page;
     let Some(front) = front else { return };
-    let in_battle = *state.get() == AppState::Battle;
     let Some(mut menu) = menu else {
-        if in_battle {
-            return;
-        }
         let Some(reconstruction) = crate::effects::reconstruction_root() else { return };
         if !*started {
             *started = true;
@@ -180,6 +187,8 @@ fn menu_sound(
     let world = NoWorld;
     menu.files.poll();
     user_volumes(&front, &mut menu.manager);
+    menu.manager.begin_frame(time.elapsed_secs_f64(), None);
+    menu.manager.collect_finished(&mut menu.files, &world);
     // the loading page has no music of its own: the game's first tick replaces what plays (4F96D0)
     let music = front.page != Page::Game;
     if menu.music && (!music || (menu.carried && front.page == Page::MainMenu)) {
@@ -187,7 +196,7 @@ fn menu_sound(
         menu.music = false;
         menu.carried = false;
     }
-    if music && !menu.music && !in_battle && front.page != Page::MainMenu
+    if music && !menu.music && front.page != Page::MainMenu
         && let Some(ids) = carried.0.take()
     {
         menu.music = true;
@@ -199,13 +208,11 @@ fn menu_sound(
         let id = menu.manager.play("main_title_music", Place::Global, None, None, true, &world);
         info!("sound: interface music main_title_music, {id:?}");
     }
-    if !in_battle {
-        for s in std::mem::take(&mut queue.play) {
-            menu.manager.play(&s.ids, s.place, s.owner, s.voice, s.looping, &world);
-        }
-        queue.stop.clear();
+    for s in std::mem::take(&mut queue.play) {
+        menu.manager.play(&s.ids, s.place, s.owner, s.voice, s.looping, &world);
     }
-    menu.manager.update(time.elapsed_secs_f64(), None, &mut menu.files, &world);
+    queue.stop.clear();
+    menu.manager.update(&mut menu.files, &world);
     for m in menu.manager.missing.drain(..) {
         warn!("sound: {m}");
     }
@@ -298,6 +305,11 @@ impl Files {
         find(path).or_else(|| match path.replace('\\', "/").to_ascii_lowercase().as_str() {
             "audio/music/cinematicaxismoscowfall.mp3" => find("Audio/Music/CinematicAxisMoscowFalls.mp3"),
             "audio/music/cinematicaxislondonfall.mp3" => find("Audio/Music/CinematicAxisLondonFalls.mp3"),
+            // Expanded 16.1 defines both rocket truck attacks without
+            // shipping either WAV. Use the same nation's matching rocket
+            // variants only when the exact file (including overrides) is absent.
+            "audio/sounds/rus/attack/rusrockettruck01.wav" => find("Audio/Sounds/RUS/Attack/RUSRocket01.wav"),
+            "audio/sounds/rus/attack/rusrockettruck02.wav" => find("Audio/Sounds/RUS/Attack/RUSRocket02.wav"),
             _ => None,
         })
     }
@@ -375,8 +387,92 @@ struct Emitter {
     pos: Vec3,
     def: AmbientDef,
     next_random: f32,
-    next_check: f32,
-    ready_at: f32,
+}
+
+/// 5901F0 checks moving units only. 5902C0 also rearms its cooldown
+/// on movement during the cooldown. Both decisions belong to aa-play.
+/// Consume each emitted action once, including multiple ticks per frame.
+#[derive(Default)]
+struct Disturbances {
+    seen: usize,
+    by_placed: HashMap<usize, usize>,
+}
+
+impl Disturbances {
+    fn collect(&mut self, notices: &[aa_play::books::Notice], emitters: &[Emitter], out: &mut Vec<Sfx>) {
+        let first = std::mem::replace(&mut self.seen, notices.len());
+        for notice in notices.get(first..).unwrap_or(notices) {
+            let aa_play::books::Notice::DoodadDisturbed { placed } = notice else { continue };
+            let Some(e) = self.by_placed.get(placed).and_then(|&i| emitters.get(i)) else { continue };
+            // One object animation plays per disturbance. Several grass
+            // aspects can reference the same rustle in the effects table.
+            if let Some(ids) = e.def.sounds.first() {
+                out.push(Sfx { ids: ids.clone(), place: Place::Location(e.pos), owner: None, voice: None, looping: false });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod disturbance_tests {
+    use super::*;
+    use aa_play::books::Notice::{DoodadBroken, DoodadDisturbed};
+
+    fn emitter(ids: &str, pos: Vec3) -> Emitter {
+        Emitter {
+            pos,
+            def: AmbientDef { sounds: vec![ids.into()], ..Default::default() },
+            next_random: f32::INFINITY,
+        }
+    }
+
+    #[test]
+    fn moving_units_trigger_the_placed_sound_on_the_simulated_cooldown() {
+        // Expanded 16.1 AADoodadAudio uses a 5 s check and 30..60 s
+        // recharge. Movement during recharge pushes the next action out.
+        let rule = aa_play::data::DisturbableDef {
+            update_time: 5., affect_radius: 4., recharge_time_min: 30., recharge_time_max: 60., actions: 1,
+        };
+        let pos = Vec3::new(35., 70., 8.);
+        let emitters = [emitter("am_branches", pos)];
+        let mut cursor = Disturbances { seen: 0, by_placed: HashMap::from([(7, 0)]) };
+        let (mut notices, mut out) = (Vec::new(), Vec::new());
+        let mut ready = 0.;
+        for (now, moving, count) in [(0., false, 0), (5., true, 1), (30., true, 1), (35., true, 1), (65., true, 2)] {
+            let event = aa_play::doodad::disturbable_step(moving, ready, now, &rule, || 0);
+            ready = event.next;
+            if event.acted {
+                notices.push(DoodadDisturbed { placed: 7 });
+            }
+            cursor.collect(&notices, &emitters, &mut out);
+            cursor.collect(&notices, &emitters, &mut out);
+            assert_eq!(out.len(), count);
+        }
+        assert!(out.iter().all(|s| s.ids == "am_branches" && s.place == Place::Location(pos) && !s.looping));
+    }
+
+    #[test]
+    fn multiple_ticks_keep_notice_order_and_skip_old_or_unrelated_actions() {
+        let mut grass = emitter("am_grass_rustle", Vec3::X);
+        grass.def.sounds = vec!["am_grass_rustle".to_string(); 3];
+        let emitters = [grass, emitter("am_birds", Vec3::Y)];
+        let mut cursor = Disturbances { seen: 1, by_placed: HashMap::from([(3, 0), (24, 1)]) };
+        let notices = [
+            DoodadDisturbed { placed: 3 },
+            DoodadBroken { placed: 24 },
+            DoodadDisturbed { placed: 999 },
+            DoodadDisturbed { placed: 24 },
+            DoodadDisturbed { placed: 3 },
+        ];
+        let mut out = Vec::new();
+        cursor.collect(&notices, &emitters, &mut out);
+        assert_eq!(out.iter().map(|s| s.ids.as_str()).collect::<Vec<_>>(), ["am_birds", "am_grass_rustle"]);
+        assert_eq!(out[0].place, Place::Location(Vec3::Y));
+        assert_eq!(out[1].place, Place::Location(Vec3::X));
+        // A replaced notice history starts at the new beginning.
+        cursor.collect(&notices[..1], &emitters, &mut out);
+        assert_eq!(out.len(), 3);
+    }
 }
 
 #[derive(Resource)]
@@ -384,8 +480,7 @@ struct Sound {
     manager: Manager,
     files: Files,
     emitters: Vec<Emitter>,
-    /// Spatial buckets of the emitters that react to units (8 m cells).
-    disturbable: HashMap<(i32, i32), Vec<usize>>,
+    disturbances: Disturbances,
     music_started: bool,
     /// The game's music (4F96D0).
     music: Option<String>,
@@ -423,7 +518,9 @@ impl manager::World for BattleWorld<'_> {
             let member = org.members.iter().find_map(|m| self.world.actor(*m).filter(|a| a.alive && !a.removed))?;
             return Some(member.pos);
         }
-        self.world.actor(object as u32).filter(|a| a.alive && !a.removed).map(|a| a.pos)
+        // 745D60 follows the object's handle until removal. An actor
+        // killed this tick can still be playing its final shot.
+        self.world.actor(object as u32).map(|a| a.pos)
     }
     fn relation(&self, kingdom: Option<u32>) -> Option<u32> {
         let k = kingdom?;
@@ -598,9 +695,10 @@ fn update(
         let vars = bank.vars.clone();
         let defs = Arc::new(data.0.audio.clone());
         let manager = Manager::new(vars, defs, output.0.clone());
-        let mut s = Sound { manager, files: Files::new(&reconstruction, Some(bank)), emitters: Vec::new(), disturbable: HashMap::new(), music_started: false, music: None, capturing: false, time: 0.0, rng: 0x2545_F491 };
+        let disturbances = Disturbances { seen: battle.world.books.notices.len(), ..Default::default() };
+        let mut s = Sound { manager, files: Files::new(&reconstruction, Some(bank)), emitters: Vec::new(), disturbances, music_started: false, music: None, capturing: false, time: 0.0, rng: 0x2545_F491 };
         // Map-placed audio doodads.
-        for p in &battle.world.map.placed {
+        for (placed, p) in battle.world.map.placed.iter().enumerate() {
             if let Some(def) = data.0.ambient.get(&p.thing_id.to_ascii_lowercase()) {
                 if def.start[1] <= 0.0 && def.disturb_radius <= 0.0 {
                     continue;
@@ -608,9 +706,9 @@ fn update(
                 let first = if def.start[1] > 0.0 { def.start[0] + (def.start[1] - def.start[0]) * s.unit() } else { f32::INFINITY };
                 let i = s.emitters.len();
                 if def.disturb_radius > 0.0 {
-                    s.disturbable.entry(((p.position[0] / 8.0).floor() as i32, (p.position[1] / 8.0).floor() as i32)).or_default().push(i);
+                    s.disturbances.by_placed.insert(placed, i);
                 }
-                s.emitters.push(Emitter { pos: Vec3::from(p.position), def: def.clone(), next_random: first, next_check: 0.0, ready_at: 0.0 });
+                s.emitters.push(Emitter { pos: Vec3::from(p.position), def: def.clone(), next_random: first });
             }
         }
         info!("sound: {} definitions, {} ambient emitters, set up in {:.1} ms", data.0.audio.len(), s.emitters.len(), started.elapsed().as_secs_f32() * 1000.0);
@@ -622,6 +720,14 @@ fn update(
     let bw = BattleWorld { world, local: battle.local, viewer: battle.view_kingdom(), objects: queue.objects.clone() };
     sound.files.poll();
     user_volumes(&front, &mut sound.manager);
+    let real = time.elapsed_secs_f64();
+    let camera = cameras.iter().next().map(|c| Camera { center: c.target, eye: c.eye(), zoom: c.zoom });
+    sound.manager.begin_frame(real, camera);
+    sound.manager.set_paused(battle.paused);
+    for (ids, place) in queue.stop.drain(..) {
+        sound.manager.stop_ids(&ids, place);
+    }
+    sound.manager.collect_finished(&mut sound.files, &bw);
     // 4F96D0 first-tick music: the local player's nation game_music, looping.
     if !sound.music_started {
         sound.music_started = true;
@@ -660,53 +766,14 @@ fn update(
             }
         }
     }
-    // Disturbable doodads: units within affect_radius, every update_time.
-    if !sound.disturbable.is_empty() {
-        let mut near: Vec<usize> = Vec::new();
-        for a in world.actors.iter().filter(|a| a.alive && !a.removed && a.kingdom.is_some()) {
-            let (cx, cy) = ((a.pos.x / 8.0).floor() as i32, (a.pos.y / 8.0).floor() as i32);
-            for dx in -1..=1 {
-                for dy in -1..=1 {
-                    if let Some(list) = sound.disturbable.get(&(cx + dx, cy + dy)) {
-                        for &i in list {
-                            let e = &sound.emitters[i];
-                            if now >= e.next_check && e.pos.truncate().distance(a.pos.truncate()) <= e.def.disturb_radius {
-                                near.push(i);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        near.sort_unstable();
-        near.dedup();
-        for i in near {
-            let u = sound.unit();
-            let e = &mut sound.emitters[i];
-            e.next_check = now + e.def.disturb_update.max(0.1);
-            if now >= e.ready_at {
-                let (lo, hi) = (e.def.disturb_recharge[0], e.def.disturb_recharge[1]);
-                e.ready_at = now + lo + (hi - lo) * u;
-                // The Disturbable action plays the object animation once.
-                if let Some(s) = e.def.sounds.first() {
-                    ambient.push(Sfx { ids: s.clone(), place: Place::Location(e.pos), owner: None, voice: None, looping: false });
-                }
-            }
-        }
-    }
-    let camera = cameras.iter().next().map(|c| Camera { center: c.target, eye: c.eye(), zoom: c.zoom });
-    sound.manager.set_paused(battle.paused);
-    for (ids, place) in queue.stop.drain(..) {
-        sound.manager.stop_ids(&ids, place);
-    }
+    sound.disturbances.collect(&world.books.notices, &sound.emitters, &mut ambient);
     let requests: Vec<Sfx> = queue.play.drain(..).chain(ambient).collect();
     // 7474F0 queues; the update (747A80) starts them this frame.
     let started = std::time::Instant::now();
     for r in requests {
         sound.manager.play(&r.ids, r.place, r.owner, r.voice, r.looping, &bw);
     }
-    let real = time.elapsed_secs_f64();
-    sound.manager.update(real, camera, &mut sound.files, &bw);
+    sound.manager.update(&mut sound.files, &bw);
     let micros = started.elapsed().as_secs_f32() * 1e6;
     if std::env::var_os("AA_BEVY_FX_STATS").is_some() && (real % 2.0) < time.delta_secs_f64() {
         info!("sound stats: {} playing, update {:.0} us", sound.manager.playing_count(), micros);
@@ -715,6 +782,10 @@ fn update(
         warn!("sound: {m}");
     }
     if let Some(log) = sound.manager.log.as_mut() {
+        let shots = battle.frame_events.iter().filter(|e| matches!(e, aa_play::Event::Fired { .. } | aa_play::Event::FiredAt { .. })).count();
+        if shots > 0 {
+            info!("sound: tick {} shots {} listener {:?}", world.tick, shots, camera.map(|c| c.center));
+        }
         for l in log.drain(..) {
             info!("sound: {l}");
         }

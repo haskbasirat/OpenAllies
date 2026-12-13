@@ -1,7 +1,8 @@
 //! The friendly supply zone border, as the original's zone renderer draws it
 //! (KKC_RZones `0x72EC90`: zone type 0, "friendly supply").
 //!
-//! * The zone is the local kingdom's supply zone tiles. The original asks
+//! * The zone combines the viewed kingdom's and its allies' supply tiles.
+//!   The original asks
 //!   for zone membership per terrain vertex (`0x72C0D0` -> `0x72B6B0`); we
 //!   use the zone tiles of the supply flood, so the border runs along tile
 //!   edges.
@@ -40,12 +41,34 @@ use std::collections::HashMap;
 /// AVar TerrainZoneHeightBias (hard-coded default, no data file sets it).
 pub const HEIGHT_BIAS: f32 = 0.2;
 
-/// The local kingdom's supply tiles (map cell index -> inside).
+/// The same allied major kingdoms as the simulation's shared supply query
+/// (0x54F8B0). Spectators inherit the side they follow. A free observer has
+/// no friendly network, even when the map has no fog.
+pub(super) fn supply_mask(b: &Battle) -> u16 {
+    let Some(viewer) = b.view_kingdom() else { return 0 };
+    let world = &b.world;
+    if let Some(k) = world.fog.engine.as_ref().and_then(|engine| engine.kingdom(viewer)) {
+        return k.supply_mask;
+    }
+    // Before engine initialization, use the same directed alliance rule as
+    // aa_zones::tile::kingdom_masks, including the map's explicit diplomacy.
+    if viewer >= aa_play::zones::KINGDOM_BITS || world.kingdoms.get(viewer as usize).is_none_or(|k| k.independent) {
+        return 0;
+    }
+    world.kingdoms.iter().filter(|k| {
+        !k.independent && k.id < aa_play::zones::KINGDOM_BITS
+            && matches!(aa_play::setup::relation(world, Some(viewer), Some(k.id)), aa_play::books::SELF | aa_play::books::FRIEND)
+    }).fold(0, |mask, k| mask | (1u16 << k.id))
+}
+
+/// Union before tracing the outline, so adjacent friendly providers do not
+/// draw a seam across the shared network.
 pub fn supply_tiles(b: &Battle) -> Vec<bool> {
     let m = &b.world.map;
     let mut inside = vec![false; (m.width * m.height) as usize];
+    let mask = supply_mask(b);
     for (i, z) in b.world.books.zones.iter().enumerate() {
-        if z.kingdom != b.local {
+        if z.kingdom >= aa_play::zones::KINGDOM_BITS || mask & (1u16 << z.kingdom) == 0 {
             continue;
         }
         for &tile in b.world.books.zone_tiles.get(i).map_or(&[][..], |s| s.as_slice()) {
@@ -219,6 +242,7 @@ pub struct ZoneBorder {
     material: Option<Handle<StandardMaterial>>,
     tiles: Vec<bool>,
     checked_at: Option<f32>,
+    mask: u16,
     /// Map id the ribbon was built for.
     map: Option<String>,
     looks: Option<Looks>,
@@ -351,7 +375,7 @@ fn ribbon_mesh(b: &Battle, inside: &[bool], width: f32, ground: &dyn Fn(f32, f32
     Some(mesh)
 }
 
-/// Keep the ribbon of the local kingdom's supply zones up to date.
+/// Keep the ribbon of the friendly supply network up to date.
 #[allow(clippy::too_many_arguments)]
 pub fn update(
     mut commands: Commands,
@@ -391,10 +415,12 @@ pub fn update(
         }
     }
     let now = b.world.time;
-    let new_map = state.map.as_deref() != Some(b.world.map.id.as_str());
-    if !new_map && state.checked_at.is_some_and(|t| now - t < looks.period && now >= t) {
+    let new_map = b.is_added() || state.map.as_deref() != Some(b.world.map.id.as_str());
+    let mask = supply_mask(&b);
+    if !new_map && state.mask == mask && state.checked_at.is_some_and(|t| now - t < looks.period && now >= t) {
         return;
     }
+    state.mask = mask;
     state.checked_at = Some(now);
     let tiles = supply_tiles(&b);
     if !new_map && tiles == state.tiles {
@@ -438,4 +464,73 @@ pub fn update(
         ))
         .id();
     state.entity = Some(e);
+}
+
+#[cfg(test)]
+pub(super) fn supply_fixture() -> Battle {
+    use aa_play::{Controller, GameMap, Kingdom, books::SupplyZone};
+    let map = GameMap { width: 10, height: 10, cell_size: 2., ..Default::default() };
+    let mut world = aa_play::World::empty(Default::default(), map.into(), 1);
+    for (id, team) in [0, 0, 1, 0].into_iter().enumerate() {
+        world.kingdoms.push(Kingdom {
+            id: id as u32, team, independent: id == 3,
+            controller: if id == 3 { Controller::Independent } else { Controller::Human },
+            name: id.to_string(), nation: "usa".into(), color: [0; 3], stockpile: [0.; 3],
+            income: [0.; 3], unit_limit: 0., units_used: 0., defeated: false,
+        });
+    }
+    aa_play::fog::ensure(&mut world);
+    for (kingdom, tiles) in [(0, vec![11, 12]), (1, vec![12, 13, 34]), (2, vec![17]), (3, vec![26]), (16, vec![28])] {
+        world.books.zones.push(SupplyZone { provider: kingdom, kingdom, centre: Default::default(), radius: 2. });
+        world.books.zone_tiles.push(tiles.into());
+    }
+    Battle::new(world, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn friendly_supply_joins_overlaps_and_remote_allied_zones_for_both_seats() {
+        let mut b = supply_fixture();
+        assert_eq!(b.world.fog.engine.as_ref().unwrap().kingdom(0).unwrap().supply_mask, 0b11);
+        let mut expected = vec![false; 100];
+        for tile in [11, 12, 13, 34] {
+            expected[tile] = true;
+        }
+        for seat in [0, 1] {
+            b.local = seat;
+            let inside = supply_tiles(&b);
+            assert_eq!(inside, expected);
+            // One 3×1 network and one separate 1×1 island, no interior seam.
+            assert_eq!(segments(10, 10, &inside).len(), 8 + 4);
+            assert!(ribbon_mesh(&b, &inside, 1.25, &|_, _| 0.).is_some());
+        }
+        b.world.fog.mode = Some(aa_play::fog::FogMode::None);
+        assert!(!supply_tiles(&b)[17]);
+        b.observe();
+        assert!(supply_tiles(&b).iter().all(|v| !v));
+        b.set_view_kingdom(Some(2));
+        let enemy_view = supply_tiles(&b);
+        assert!(enemy_view[17]);
+        assert_eq!(enemy_view.iter().filter(|&&v| v).count(), 1);
+        b.set_view_kingdom(Some(3));
+        assert_eq!(supply_mask(&b), 0);
+    }
+
+    #[test]
+    fn friendly_supply_respects_directed_diplomacy_with_and_without_zone_engine() {
+        use aa_play::books::{SELF, FRIEND, NEUTRAL};
+        let mut b = supply_fixture();
+        let mut engine = b.world.fog.engine.take().unwrap();
+        b.world.books.relations = vec![vec![SELF, NEUTRAL, FRIEND, FRIEND]];
+        assert_eq!(supply_mask(&b), 0b101);
+        engine.observe(&b.world);
+        b.world.fog.engine = Some(engine);
+        assert_eq!(supply_mask(&b), 0b101);
+        let inside = supply_tiles(&b);
+        assert!(inside[11] && inside[17]);
+        assert!(!inside[13] && !inside[26] && !inside[28]);
+    }
 }

@@ -138,22 +138,40 @@ pub struct NativeTrace {
     pub creations: Vec<NativeCreation>,
 }
 
-/// The sampler scans stack words. Paired Q ActionGo records show that up to
-/// two stale leaves can precede the caller in a G record. Only skip known
-/// leaves, and only when a confirmed call immediately follows them.
-fn action_go_caller(chain: &[u32]) -> u32 {
+/// Return addresses of direct calls to ActionGo (5300A0) in 16.1. The
+/// shared avoidance return 535198 cannot identify a group by itself.
+/// In particular, never promote an outer Mind frame past a nearer one.
+fn action_go_group(chain: &[u32]) -> String {
     let raw = chain.first().copied().unwrap_or(0);
+    // Paired Q records show up to two stale leaves in the G stack scan.
+    // 4D1464 returns from the component callback at 4D145E and 5380CD
+    // from the low path call at 5380C8. Neither calls ActionGo.
     for &word in chain.iter().take(3) {
         match word {
-            0x5372A3 | 0x537A71 | 0x536DBA => return word,
-            0x4CEE78 | 0x4D0C07 | 0x4D1178 | 0x4D56B3 | 0x4D56C7 | 0x4E1E7D
+            0x53725F | 0x5372A3 => return "ActionGo from 537150".into(),
+            0x5379F7 | 0x537A71 | 0x537AAF => return "ActionGo from continuation 5379C0".into(),
+            0x532C57 | 0x5330DA => return "ActionGo from get-back-to-path 532B50".into(),
+            0x533699 => return "ActionGo from 533140".into(),
+            0x533C10 => return "ActionGo from low path 5336B0".into(),
+            0x5314FE => return "ActionGo from continue turn 5313F0".into(),
+            0x536F88 | 0x537005 => return "ActionGo from 536F40".into(),
+            0x531766 => return "ActionGo from 531520".into(),
+            0x536DBA => return "ActionGo from queue wait 536AD0".into(),
+            0x4CEE78 | 0x4D0C07 | 0x4D1178 | 0x4D1464 | 0x4D56B3 | 0x4D56C7 | 0x4E1E7D
             | 0x4EABEE | 0x4EAC0F | 0x50ABC7 | 0x50ADAC | 0x50AF65 | 0x50BB15
-            | 0x5227CC | 0x52DC7A | 0x52FD80 | 0x52FE7F | 0x537A2C | 0x537FC5 | 0x566D9A
+            | 0x5227CC | 0x52DC7A | 0x52FD80 | 0x52FE7F | 0x537A2C | 0x537FC5 | 0x5380CD | 0x566D9A
             | 0x57E68B | 0x58AD01 | 0x58B015 | 0x6F73DD | 0x6F77EF | 0x6F7835 => {}
             _ => break,
         }
     }
-    raw
+    // Context-specific markers are valid only in the first position.
+    match raw {
+        0x537251 | 0x53728B => "ActionGo from 537150".into(),
+        0x537A9B | 0x537A8F | 0x537AE4 => "ActionGo from continuation 5379C0".into(),
+        0x537106 | 0x53713A | 0x537142 | 0x5370A4 => "ActionGo from 536F40".into(),
+        0x536BEE => "ActionGo from queue wait 536AD0".into(),
+        o => format!("ActionGo from {o:x}"),
+    }
 }
 
 /// Both 536AD0 (stop_distance) and 536F40 (collision_plan) can use
@@ -239,20 +257,7 @@ pub fn getter_group(site: u32, chain: &[u32]) -> String {
             o => format!("periodic registration from {o:x}"),
         },
         0x530384 if queue_wait_avoidance(chain) => "ActionGo from queue wait 536AD0".into(),
-        0x530384 => match action_go_caller(chain) {
-            0x537251 | 0x5372A3 | 0x53728B | 0x53725F => "ActionGo from 537150".into(),
-            0x537A71 | 0x537A9B | 0x5379F7 | 0x537A8F | 0x537AE4 => {
-                "ActionGo from continuation 5379C0".into()
-            }
-            0x5330DA => "ActionGo from get-back-to-path 532B50".into(),
-            0x533699 => "ActionGo from 533140".into(),
-            0x533C10 => "ActionGo from low path 5336B0".into(),
-            0x5314FE => "ActionGo from continue turn 5313F0".into(),
-            0x537005 | 0x537106 | 0x53713A | 0x537142 | 0x5370A4 => "ActionGo from 536F40".into(),
-            0x531766 => "ActionGo from 531520".into(),
-            0x536DBA | 0x536BEE => "ActionGo from queue wait 536AD0".into(),
-            o => format!("ActionGo from {o:x}"),
-        },
+        0x530384 => action_go_group(chain),
         0x4E9FF8 => "random scale InitCreate 4E9FC0".into(),
         0x530E5F => "element mind jitter 530E50".into(),
         0x50AB60 => "mover countdown phase 50AB10".into(),
@@ -568,6 +573,23 @@ G 5 t1 tick 4 gw 2 state 21e5d5bb site 530384 chain 537251,53725f
         assert_eq!(group(&[0x58B015]), "ActionGo from 58b015");
         assert_eq!(group(&[0x42, 0x5372A3]), "ActionGo from 42");
         assert_eq!(group(&[0x58AD01, 0x58B015, 0x52DC7A, 0x537A71]), "ActionGo from 58ad01");
+    }
+
+    #[test]
+    fn action_go_distinguishes_direct_returns_from_context_markers() {
+        let group = |chain: &[u32]| getter_group(0x530384, chain);
+        assert_eq!(group(&[0x4D1464, 0x5372A3, 0x527070]), "ActionGo from 537150");
+        assert_eq!(group(&[0x5380CD, 0x5372A3, 0x4CEE78]), "ActionGo from 537150");
+        assert_eq!(group(&[0x4D1464, 0x5380CD, 0x532C57]), "ActionGo from get-back-to-path 532B50");
+        assert_eq!(group(&[0x5380CD, 0x536F88, 0x537A71]), "ActionGo from 536F40");
+        assert_eq!(group(&[0x4D1464, 0x537AAF]), "ActionGo from continuation 5379C0");
+        // A marker can identify its own context but cannot resolve an
+        // unknown leaf. Neither a shared return nor an outer caller can
+        // overrule it.
+        assert_eq!(group(&[0x4D1464, 0x537251, 0x537A71]), "ActionGo from 4d1464");
+        assert_eq!(group(&[0x5380CD, 0x535198, 0x537005]), "ActionGo from 5380cd");
+        assert_eq!(group(&[0x537A8F, 0x5372A3]), "ActionGo from continuation 5379C0");
+        assert_eq!(group(&[0x537251, 0x53725F, 0x537AE4]), "ActionGo from 537150");
     }
 
     #[test]

@@ -45,7 +45,7 @@ impl Rng {
         self.next() * 2.0 - 1.0
     }
 
-    /// NiPSysEmitter and NiPSysBoxEmitter use the 15-bit draw at 0x971AED.
+    /// NiPSysEmitter and its volume emitters use the 15-bit draw at 0x971AED.
     /// Keep its state local to the effect, separate from the simulation.
     fn particle_draw(&mut self) -> f32 {
         self.0 = self.0.wrapping_mul(0x343fd).wrapping_add(0x269ec3);
@@ -66,7 +66,9 @@ struct Particle {
 
 #[derive(Default)]
 struct EmitterState {
-    acc: f32,
+    // A slow emitter can span hundreds of frames between births. Keep
+    // the fractional count accurate across repeated interval crossings.
+    acc: f64,
     particles: Vec<Particle>,
 }
 
@@ -388,11 +390,11 @@ impl Player {
         let rate = ctl.rate.as_ref().map_or(0.0, |r| r.eval1(lt)).max(0.0);
         let max = e.max.map_or(DEFAULT_MAX, |m| m as usize).clamp(1, 512);
         let state = &mut self.emitters[ei];
-        state.acc += rate * h;
+        state.acc += f64::from(rate) * f64::from(h);
         let room = max.saturating_sub(state.particles.len());
         let births = state.acc.floor() as usize;
-        state.acc -= births as f32;
-        let fraction = state.acc;
+        state.acc -= births as f64;
+        let fraction = state.acc as f32;
         let mut n = births;
         if n > room {
             n = room;
@@ -415,12 +417,12 @@ impl Player {
         let base_speed = e.ctl.speed.as_ref().map_or(shape.speed, |r| r.eval1(t.max(0.0)));
         // The legacy NiParticleSystemController is also represented as
         // a box, but has no NiPSysData vertex count or volume dimensions.
-        let volume_box = e.max.is_some() && shape.shape == "box";
+        let volume = e.max.is_some() && matches!(shape.shape.as_str(), "box" | "sphere" | "cylinder");
         for index in 0..n {
             let rng = &mut self.rng;
             // 0x8E9A5C..0x8E9B49 draws speed, declination, planar angle
             // and lifetime before the volume samples even for zero variance.
-            let draws = volume_box.then(|| std::array::from_fn::<_, 4, _>(|_| rng.particle_draw() - 0.5));
+            let draws = volume.then(|| std::array::from_fn::<_, 4, _>(|_| rng.particle_draw() - 0.5));
             let decl = shape.decl + shape.decl_var * draws.map_or_else(|| rng.sym(), |d| d[1] * 2.0);
             let planar = shape.planar + shape.planar_var * draws.map_or_else(|| rng.sym(), |d| d[2] * 2.0);
             let local_dir = Vec3::new(decl.sin() * planar.cos(), decl.sin() * planar.sin(), decl.cos());
@@ -442,18 +444,21 @@ impl Player {
                         (Vec3::new(p[0], p[1], p[2]), tilt * local_dir)
                     }
                 }
-                "sphere" => {
-                    let d = Vec3::new(rng.sym(), rng.sym(), rng.sym()).normalize_or_zero();
-                    let r = size[0] * rng.next().cbrt();
-                    (obj.transform_point3(d * r), obj_rot * local_dir)
+                "sphere" | "cylinder" => {
+                    // 0x8E2370 / 0x8E6580 sample a linear radius first.
+                    // Uniform volume sampling pushes too much smoke to the rim.
+                    let r = rng.particle_draw() * size[0];
+                    let (sin, cos) = (rng.particle_draw() * std::f32::consts::TAU).sin_cos();
+                    let third = rng.particle_draw();
+                    let (xy, z) = if shape.shape == "sphere" {
+                        let (s, c) = (third * std::f32::consts::TAU).sin_cos();
+                        (r * s, r * c)
+                    } else {
+                        (r, (third - 0.5) * size[1])
+                    };
+                    (obj.transform_point3(Vec3::new(cos * xy, sin * xy, z)), obj_rot * local_dir)
                 }
-                "cylinder" => {
-                    let a = rng.next() * std::f32::consts::TAU;
-                    let r = size[0] * rng.next().sqrt();
-                    let z = (rng.next() - 0.5) * size[1];
-                    (obj.transform_point3(Vec3::new(a.cos() * r, a.sin() * r, z)), obj_rot * local_dir)
-                }
-                _ if volume_box => {
+                _ if volume => {
                     // 0x8E6C77: the first two random coordinates are Y, X.
                     let y = (rng.particle_draw() - 0.5) * size[1];
                     let x = (rng.particle_draw() - 0.5) * size[0];
@@ -467,7 +472,7 @@ impl Player {
             };
             let speed = (base_speed + shape.speed_var * draws.map_or_else(|| rng.sym() * 0.5, |d| d[0])).max(0.0);
             let life = (shape.life + shape.life_var * draws.map_or_else(|| rng.sym() * 0.5, |d| d[3])).max(shape.life * 0.3).max(0.05);
-            let (lag, spin, angle) = if volume_box {
+            let (lag, spin, angle) = if volume {
                 // 0x89CF60 computes age since each emission interval
                 // crossed. The rotation modifier starts at zero (0x8E350D)
                 // and advances by elapsed * initial_speed (0x8E33BC).
@@ -684,7 +689,12 @@ mod tests {
     use super::*;
 
     fn dust() -> Player {
-        let fx: NifEffect = serde_json::from_str(r#"{
+        let fx = dust_effect();
+        Player::new(Box::leak(Box::new(fx)), Mat4::IDENTITY, 1.0, f32::INFINITY, 19, 0)
+    }
+
+    fn dust_effect() -> NifEffect {
+        serde_json::from_str(r#"{
             "duration": 1, "nodes": [], "sprites": [],
             "emitters": [{
                 "world": true, "node": 0, "max": 120, "blended": true,
@@ -695,8 +705,65 @@ mod tests {
                     "color":[1,1,1,1], "radius":1
                 }
             }]
-        }"#).unwrap();
-        Player::new(Box::leak(Box::new(fx)), Mat4::IDENTITY, 1.0, f32::INFINITY, 19, 0)
+        }"#).unwrap()
+    }
+
+    #[test]
+    fn round_volumes_draw_radius_then_azimuth_then_inclination_or_height() {
+        // For seed 19 the location draws after the four common emitter
+        // draws are 18223, 2996, 9099. Expected points include NIF_TO_RENDER.
+        for (shape, point) in [
+            ("sphere", Vec3::new(0.9196272, -0.1925265, -0.5952989)),
+            ("cylinder", Vec3::new(0.9337212, -0.8892483, -0.6044223)),
+        ] {
+            let mut fx = dust_effect();
+            let e = &mut fx.emitters[0];
+            e.emitter.shape = shape.into();
+            e.emitter.size = Some([2.0, 4.0, 0.0]);
+            e.rot_speed = Some(3.0);
+            let mut player = Player::new(Box::leak(Box::new(fx)), Mat4::IDENTITY, 1.0, f32::INFINITY, 19, 0);
+            assert_eq!(player.step(1.5 / 60.0, 8), 1);
+            let p = &player.emitters[0].particles[0];
+            assert!(p.pos.distance(point) < 1e-6, "{shape}: {:?}", p.pos);
+            assert!((p.age - 0.5 / 60.0).abs() < 1e-6);
+            assert!((p.angle - 0.025).abs() < 1e-6);
+            assert_eq!(player.rng.0, 2743833888);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the supplied smoke effect NIFs"]
+    fn round_smoke_keeps_positions_and_rotation_across_frame_rates() {
+        use crate::effects::extract;
+        for (path, index, expected) in [
+            ("Effects/SpecialOps/SmokeBarrage/SmokeLargeCloud.nif", 0, 3),
+            ("Effects/BurningEffects/LingeringSmoke.nif", 2, 2),
+        ] {
+            let bytes = aa_ui::fs::DataRoot::workspace_default().read(path).unwrap();
+            let file = aa_formats::nif::load(&bytes).unwrap();
+            let fx: &'static NifEffect = Box::leak(Box::new(extract::extract(&file, path, &mut extract::Textures::default()).unwrap()));
+            let at_second = |fps: usize| {
+                let mut player = Player::new(fx, Mat4::IDENTITY, 1.0, f32::INFINITY, 19, 0);
+                for _ in 0..fps {
+                    player.update(1.0 / fps as f32, 90);
+                }
+                player
+            };
+            let normal = at_second(60);
+            let reference = &normal.emitters[index].particles;
+            assert_eq!(reference.len(), expected, "{path} at 60 FPS");
+            for fps in [240, 600] {
+                let fast = at_second(fps);
+                let particles = &fast.emitters[index].particles;
+                assert_eq!(particles.len(), expected, "{path} at {fps} FPS");
+                for (a, b) in reference.iter().zip(particles) {
+                    assert!(a.pos.distance(b.pos) < 1e-4, "{path} at {fps} FPS: {:?} vs {:?}", a.pos, b.pos);
+                    assert!((a.age - b.age).abs() < 1e-5);
+                    assert!((a.angle - b.angle).abs() < 1e-5);
+                    assert!((a.angle - a.age * fx.emitters[index].rot_speed.unwrap()).abs() < 1e-5);
+                }
+            }
+        }
     }
 
     #[test]

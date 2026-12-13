@@ -184,7 +184,7 @@ impl FilmData {
     }
 }
 
-/// The nine rules of the v14 world rule registry, in slot order, with the
+/// The nine rules of the world rule registry, in slot order, with the
 /// defaults of `Game/world_rules*.tgi` a random map starts from.
 fn default_rules(world: &World) -> Vec<RuleRow> {
     let fixed = |name: &str, default: f32| world.data.rule_ci(name).unwrap_or(default).to_bits();
@@ -196,7 +196,7 @@ fn default_rules(world: &World) -> Vec<RuleRow> {
         ("DifficultyLevel".into(), 3, 1),
         ("FogOfWar".into(), 3, 1),
         ("ResourceStockpileDefault".into(), 2, fixed("ResourceStockpileDefault", 500.0)),
-        ("StartingExperience".into(), 2, fixed("StartingExperience", 200.0)),
+        ("StartingExperience".into(), 2, aa_play::special_ops::starting_experience(world).to_bits()),
         ("Sun".into(), 3, 0),
     ]
 }
@@ -287,7 +287,8 @@ pub struct FilmSession {
     pub seed: u64,
     /// The local player's kingdom; none for an observer.
     pub local: Option<KingdomId>,
-    /// The world rules; empty: the map's own (a random map's defaults).
+    /// With no staging rows, use map defaults and the world's effective
+    /// commander experience rule. Explicit values, including zero, win.
     pub rules: Vec<RuleRow>,
     /// Kingdoms whose general the creator leaves to 0x50E8B0's draw: their
     /// creator row has no faction, the header row has the pick. They must have
@@ -715,7 +716,16 @@ fn build_prelude(world: &World, game_root: &Path, session: &FilmSession, editabl
                 base.rules
                     .rules
                     .iter()
-                    .map(|r| (String::from_utf16_lossy(&r.key), r.kind, r.value))
+                    .map(|r| {
+                        let key = String::from_utf16_lossy(&r.key);
+                        // A stock map can store zero here even though the
+                        // live general was initialized from the game data.
+                        if key.eq_ignore_ascii_case("StartingExperience") {
+                            (key, 2, aa_play::special_ops::starting_experience(world).to_bits())
+                        } else {
+                            (key, r.kind, r.value)
+                        }
+                    })
                     .collect()
             } else {
                 session.rules.clone()

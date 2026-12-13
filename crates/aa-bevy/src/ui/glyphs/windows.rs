@@ -1,18 +1,20 @@
-//! Windows number glyphs for the two bold HUD faces. One off-screen strip
-//! per face and size supplies all the digits and separators. Only the masks
-//! survive the batch, so Bevy can use them on any thread.
+//! Windows glyphs for the two bold menu and HUD faces. One off-screen
+//! strip per face and size supplies the English UI. Only the masks survive
+//! the batch, so Bevy can use them on any thread.
 use super::{CellKey, FontFace};
 use aa_ui::fs::DataRoot;
 use std::{collections::HashMap, ptr::null_mut};
 use windows_sys::Win32::Graphics::{Gdi as gdi, GdiPlus as plus};
 
-const CHARS: &[u8] = b"0123456789/+-.():";
+// Printable ASCII and the legal label's copyright glyph. Special glyph
+// IDs 128..159 are images and are handled by the renderer separately.
+const CHARS: &[u8] = b"!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\xa9";
 const PRIVATE: &str = "fonts/truetype/A&A.TTF";
 
 #[derive(Default)]
-pub(super) struct Numbers {
+pub(super) struct TextMasks {
     // Only bold, upright Arial and A&A.ttf enter this cache. Remember
-    // failures too, so a missing face doesn't retry on every new digit.
+    // failures too, so a missing face doesn't retry on every new glyph.
     strips: HashMap<(bool, i32), Option<Strip>>,
 }
 
@@ -22,7 +24,7 @@ struct Strip {
     mask: Vec<[u8; 2]>,
 }
 
-impl Numbers {
+impl TextMasks {
     pub(super) fn cell(&mut self, data: &DataRoot, face: &FontFace, key: &CellKey) -> Option<(u32, u32, Vec<u8>)> {
         let ch = u8::try_from(key.c).ok()?;
         let index = CHARS.iter().position(|&c| c == ch)?;
@@ -285,7 +287,7 @@ mod tests {
         let mut images = Assets::<Image>::default();
         let mut face = face(false);
         let first = atlas.cell(&face, '8' as u32, &mut images).unwrap();
-        let mask = |atlas: &GlyphAtlas| atlas.numbers.strips[&(false, 14)].as_ref().unwrap().mask.as_ptr();
+        let mask = |atlas: &GlyphAtlas| atlas.text.strips[&(false, 14)].as_ref().unwrap().mask.as_ptr();
         let initial = mask(&atlas);
         for &ch in CHARS {
             atlas.cell(&face, u32::from(ch), &mut images).unwrap();
@@ -296,7 +298,7 @@ mod tests {
         face.shadow = false;
         let plain = atlas.cell(&face, '8' as u32, &mut images).unwrap();
         assert_eq!(initial, mask(&atlas));
-        assert_eq!(atlas.numbers.strips.len(), 1);
+        assert_eq!(atlas.text.strips.len(), 1);
         assert!(atlas.fonts.is_empty());
         let image = atlas.page_image(first.page).unwrap();
         let pixels = images.get(&image).unwrap().data.as_ref().unwrap();
@@ -321,7 +323,7 @@ mod tests {
         face.px = 16;
         face.em_px = 16.;
         atlas.cell(&face, '8' as u32, &mut images).unwrap();
-        assert_eq!(atlas.numbers.strips.len(), 2);
+        assert_eq!(atlas.text.strips.len(), 2);
     }
 
     #[test]
@@ -329,15 +331,15 @@ mod tests {
         let mut atlas = GlyphAtlas::new(DataRoot::new("."));
         let mut images = Assets::<Image>::default();
         let mut arial = face(false);
-        atlas.cell(&arial, 'A' as u32, &mut images);
+        atlas.cell(&arial, '\u{20ac}' as u32, &mut images);
         arial.italic = true;
         atlas.cell(&arial, '0' as u32, &mut images);
-        assert!(atlas.numbers.strips.is_empty());
+        assert!(atlas.text.strips.is_empty());
         assert!(!atlas.fonts.is_empty());
         for ch in ['1', '2'] {
             assert!(atlas.cell(&face(true), ch as u32, &mut images).is_none());
         }
-        assert!(atlas.numbers.strips[&(true, 14)].is_none());
+        assert!(atlas.text.strips[&(true, 14)].is_none());
     }
 
     #[test]
@@ -349,7 +351,28 @@ mod tests {
             atlas.cell(&face(true), ch as u32, &mut images).unwrap();
         }
         assert!(atlas.fonts.is_empty());
-        assert!(atlas.numbers.strips[&(true, 14)].is_some());
-        assert_eq!(atlas.numbers.strips.len(), 1);
+        assert!(atlas.text.strips[&(true, 14)].is_some());
+        assert_eq!(atlas.text.strips.len(), 1);
+    }
+
+    #[test]
+    #[ignore = "requires the supplied A&A.TTF"]
+    fn menu_letters_and_numbers_share_one_batch_per_size() {
+        let mut atlas = GlyphAtlas::new(DataRoot::workspace_default());
+        let mut images = Assets::<Image>::default();
+        let mut f = face(true);
+        for px in [12, 14, 17, 19, 23] {
+            f.px = px;
+            f.em_px = px as f32 * 96. / 72.;
+            let first = atlas.cell(&f, '1' as u32, &mut images).unwrap();
+            for ch in "1.0.5.16 AA © 2004, Atari, Inc. Battle of Kursk Finished Loading".chars().filter(|c| !c.is_whitespace()) {
+                atlas.cell(&f, ch as u32, &mut images).unwrap();
+            }
+            atlas.finish_frame();
+            let last = atlas.cell(&f, '1' as u32, &mut images).unwrap();
+            assert_eq!((first.page, first.x, first.y), (last.page, last.x, last.y));
+        }
+        assert!(atlas.fonts.is_empty());
+        assert_eq!(atlas.text.strips.len(), 5);
     }
 }

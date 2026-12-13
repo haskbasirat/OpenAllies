@@ -1,9 +1,10 @@
-//! Texture shadows for map scenery. Each footprint belongs to the same
-//! placement as its meshes, so clearing and regrowth affect both together.
+//! Battlefield sun shadows and scenery texture shadows. Each footprint
+//! belongs to the same placement as its meshes, including on regrowth.
 use super::{DoodadChunkBuilder, DoodadChunks, SceneEntity, build_doodad_chunk_mesh};
+use crate::{camera, preload::ShadowType};
 use crate::ui::render::UiCamera;
 use aa_assets::{AssetStore, PreparedModel};
-use bevy::light::Cascades;
+use bevy::light::{CascadeShadowConfig, Cascades};
 use bevy::prelude::*;
 
 #[derive(Component)]
@@ -64,17 +65,66 @@ pub(super) fn refresh(
     }
 }
 
+/// Bevy selects cascades by positive view depth. At zoom 2.1 the
+/// target is 327 m away and the level
+/// ground at the top of the viewport is already 370 m away. Hills and
+/// scripted views can use the entire frustum. Keep fixed, overlapping
+/// slices so zoom and scrolling retain Bevy's texel-snapped projection.
+pub(super) fn sun_cascades() -> CascadeShadowConfig {
+    // The shader uses a strict < far_bound comparison.
+    let far = camera::FAR + camera::NEAR;
+    let step = far / 3.0;
+    CascadeShadowConfig {
+        minimum_distance: 0.0,
+        bounds: vec![step, 2.0 * step, far],
+        overlap_proportion: 0.1,
+    }
+}
+
 /// Bevy 0.19 builds sun cascades for every active camera. The 2D overlay
 /// never samples them, but leaving them in would cull every scene caster
 /// against its screen-sized frusta. Keep all 3D views, including UI icons.
-pub(super) fn exclude_overlay_cascades(
+pub(super) fn prepare_cascades(
     overlays: Query<Entity, (With<UiCamera>, With<Camera2d>, Without<Camera3d>)>,
-    mut lights: Query<&mut Cascades, (With<SceneEntity>, With<DirectionalLight>)>,
+    battlefield: Query<Entity, With<camera::RtsCamera>>,
+    mut lights: Query<(&DirectionalLight, &mut Cascades), With<SceneEntity>>,
 ) {
-    for mut light in &mut lights {
+    for (sun, mut light) in &mut lights {
         for view in &overlays {
             light.cascades.remove(&view);
         }
+        // Disabled lights retain last frame's matrices. Never re-pad them.
+        if !sun.shadow_maps_enabled {
+            continue;
+        }
+        for view in &battlefield {
+            let Some(slices) = light.cascades.get_mut(&view) else { continue };
+            for slice in slices {
+                // Bevy fits depth exactly to the eight frustum corners, then
+                // offsets the receiver by its normal and depth bias. Reserve
+                // that much space at each end before culling and sampling.
+                // Leave the snapped XY grid untouched.
+                let bias = sun.shadow_depth_bias.abs()
+                    + sun.shadow_normal_bias.abs() * std::f32::consts::SQRT_2 * slice.texel_size;
+                let dz = bias * slice.clip_from_cascade.z_axis.z;
+                let scale = (1.0 + 2.0 * dz).recip();
+                let pad = Mat4::from_cols(Vec4::X, Vec4::Y, Vec4::Z * scale, Vec4::W + Vec4::Z * (dz * scale));
+                slice.clip_from_cascade = pad * slice.clip_from_cascade;
+                slice.clip_from_world = pad * slice.clip_from_world;
+            }
+        }
+    }
+}
+
+/// Camera visibility and the shadow switch are evaluated separately.
+/// A missing texture can use geometry, but a real footprint must never
+/// have a second hard shadow drawn over it.
+pub(super) fn casts_geometry(kind: Option<ShadowType>, footprint: bool, stencil: impl FnOnce() -> bool) -> bool {
+    match kind {
+        Some(ShadowType::None) => false,
+        Some(ShadowType::Texture) => !footprint,
+        Some(ShadowType::Stencil) => stencil(),
+        Some(ShadowType::Projected) | None => true,
     }
 }
 
@@ -194,10 +244,81 @@ pub(super) fn append(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::ecs::system::RunSystemOnce;
+
+    #[test]
+    fn sun_covers_the_viewport_at_every_gameplay_zoom() {
+        use bevy::camera::CameraProjection;
+        use bevy::light::{DirectionalLightShadowMap, cascade::build_directional_light_cascades};
+
+        let mut world = World::new();
+        world.insert_resource(DirectionalLightShadowMap::default());
+        let config = sun_cascades();
+        assert!(config.minimum_distance <= camera::NEAR && config.bounds.last().unwrap() > &camera::FAR);
+        let to_light = Vec3::new(-1., 2., 1.).normalize();
+        let sun = world.spawn((
+            DirectionalLight { shadow_maps_enabled: true, ..default() }, SceneEntity, config.clone(),
+            GlobalTransform::from(Transform::default().looking_to(-to_light, Vec3::Y)),
+        )).id();
+        let target = Vec3::new(405., 12., -312.);
+        let view = world.spawn((Camera3d::default(), camera::RtsCamera {
+            focus: target, home: target, yaw: 0., pitch: 0., distance: 0.,
+            min: Vec2::ZERO, max: Vec2::splat(1024.),
+        })).id();
+        let pitch = camera::PITCH_DEG.to_radians();
+        let mut first_grid = None;
+        let mut beyond_old_limit = false;
+        for (width, height, yaw) in [(1024., 768., -45_f32), (1920., 1080., 0.), (3440., 1440., 117.)] {
+            let mut projection = camera::NativeProjection::new();
+            projection.update(width, height);
+            let rays = projection.get_frustum_corners(-1., -1.);
+            world.entity_mut(view).insert(Projection::custom(projection));
+            let (s, c) = yaw.to_radians().sin_cos();
+            let dir = Vec3::new(s * pitch.cos(), -pitch.sin(), -c * pitch.cos());
+            for i in 0..=14 {
+                let zoom = camera::ZOOM_MIN.lerp(camera::ZOOM_MAX, i as f32 / 14.);
+                let eye = target - dir * (zoom * camera::HEIGHT / pitch.sin());
+                let pose = Transform::from_translation(eye).looking_at(target, Vec3::Y);
+                world.entity_mut(view).insert(GlobalTransform::from(pose));
+                world.run_system_once(build_directional_light_cascades).unwrap();
+                world.run_system_once(prepare_cascades).unwrap();
+                let slices = &world.get::<Cascades>(sun).unwrap().cascades[&view];
+                let grid = slices.iter().map(|slice| slice.texel_size).collect::<Vec<_>>();
+                assert_eq!(first_grid.get_or_insert_with(|| grid.clone()), &grid);
+                for &corner in &rays[..4] {
+                    let ray = pose.rotation * Vec3::from(corner);
+                    let ground = (target.y - eye.y) / ray.y;
+                    beyond_old_limit |= ground > 360.;
+                    // Raised roofs, flat ground, downhill terrain and both
+                    // projection limits. Use the shader's strict depth test.
+                    for depth in [camera::NEAR, ground + 10. / ray.y, ground, ground - 20. / ray.y, camera::FAR] {
+                        let index = config.bounds.iter().position(|&far| depth < far).unwrap();
+                        let slice = &slices[index];
+                        let p = eye + ray * depth;
+                        let clip = slice.clip_from_world.transform_point3(p);
+                        assert!(clip.xy().abs().max_element() < 1. && (0.0..=1.).contains(&clip.z),
+                            "{width}x{height}, zoom {zoom}, depth {depth}, clip {clip:?}");
+                    }
+                }
+            }
+        }
+        assert!(beyond_old_limit);
+    }
+
+    #[test]
+    fn scenery_keeps_casting_eligibility_across_shadow_toggles() {
+        assert!(casts_geometry(Some(ShadowType::Stencil), false, || true));
+        assert!(!casts_geometry(Some(ShadowType::Stencil), false, || false));
+        assert!(casts_geometry(Some(ShadowType::Projected), false, || unreachable!()));
+        assert!(!casts_geometry(Some(ShadowType::None), false, || unreachable!()));
+        assert!(!casts_geometry(Some(ShadowType::Texture), true, || unreachable!()));
+        assert!(casts_geometry(Some(ShadowType::Texture), false, || unreachable!()));
+        assert_eq!(visibility(false), Visibility::Hidden);
+        assert_eq!(visibility(true), Visibility::Inherited);
+    }
 
     #[test]
     fn only_the_scene_suns_2d_overlay_cascades_are_pruned() {
-        use bevy::ecs::system::RunSystemOnce;
         let mut world = World::new();
         let ui = world.spawn((Camera2d, UiCamera)).id();
         let other_2d = world.spawn(Camera2d).id();
@@ -209,7 +330,7 @@ mod tests {
         }
         let sun = world.spawn((DirectionalLight::default(), SceneEntity, cascades.clone())).id();
         let other_light = world.spawn((DirectionalLight::default(), cascades)).id();
-        world.run_system_once(exclude_overlay_cascades).unwrap();
+        world.run_system_once(prepare_cascades).unwrap();
         let kept = &world.get::<Cascades>(sun).unwrap().cascades;
         assert!(!kept.contains_key(&ui));
         for view in [other_2d, battle, icon] {

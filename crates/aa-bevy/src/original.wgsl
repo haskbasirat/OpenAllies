@@ -40,7 +40,8 @@ struct Look {
     // A `lirp` tint (717E40): rgb the colour, a how far the final colour goes to it.
     lirp: vec4<f32>,
     // The terrain's cloud shadow (723E00, Terrain +0x34): x, y repeats per metre (0 = none).
-    // z: terrain diffuse at mip 0, w: water UV translation (736D50).
+    // z: terrain diffuse (0 trilinear, 1 mip 0, 2 block pool),
+    // w: water UV translation (736D50).
     cloud: vec4<f32>,
 }
 @group(#{MATERIAL_BIND_GROUP}) @binding(100) var<uniform> look: Look;
@@ -56,6 +57,9 @@ struct Look {
 @group(#{MATERIAL_BIND_GROUP}) @binding(108) var cloud_texture: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(109) var cloud_sampler: sampler;
 @group(#{MATERIAL_BIND_GROUP}) @binding(110) var<storage, read> cloud_offset: vec4<f32>;
+#ifdef VERTEX_UVS_B
+@group(#{MATERIAL_BIND_GROUP}) @binding(112) var<storage, read> terrain_pool: array<u32>;
+#endif
 
 // Each 8 m block has sixteen samples from boundary to boundary (720AD0).
 // Interpolate between the first and last texel centres. The adjoining
@@ -130,8 +134,23 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     if look.cloud.z > 0.5 {
         pbr_input = pbr_input_from_vertex_output(surface, is_front, false);
         pbr_input.material = pbr_bindings::material;
-        pbr_input.material.base_color *= textureSampleLevel(
-            pbr_bindings::base_color_texture, pbr_bindings::base_color_sampler, surface.uv, 0.0);
+        if look.cloud.z > 1.5 {
+            // Compute derivatives before the block test so a limit between
+            // neighbouring blocks never leaks into the selected mip level.
+            let dx = dpdx(surface.uv);
+            let dy = dpdy(surface.uv);
+            let dims = vec2<u32>(terrain_pool[0], terrain_pool[1]);
+            let ground_xy = vec2<f32>(surface.world_position.x, -surface.world_position.z);
+            let cell = min(vec2<u32>(ground_xy / f32(terrain_pool[2])), dims - vec2<u32>(1u));
+            let index = cell.y * dims.x + cell.x;
+            let resident = (terrain_pool[3u + index / 32u] & (1u << (index % 32u))) != 0u;
+            let scale = select(1.0, 0.0, resident);
+            pbr_input.material.base_color *= textureSampleGrad(
+                pbr_bindings::base_color_texture, pbr_bindings::base_color_sampler, surface.uv, dx * scale, dy * scale);
+        } else {
+            pbr_input.material.base_color *= textureSampleLevel(
+                pbr_bindings::base_color_texture, pbr_bindings::base_color_sampler, surface.uv, 0.0);
+        }
     } else {
         pbr_input = pbr_input_from_standard_material(surface, is_front);
     }

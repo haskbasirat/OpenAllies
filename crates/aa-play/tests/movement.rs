@@ -715,6 +715,79 @@ fn a_selection_keeps_its_spread_on_a_move() {
     assert!((pa - Vec2::new(90.0, 300.0)).length() < 0.6 && (pb - Vec2::new(110.0, 300.0)).length() < 0.6, "anchors {pa:?} {pb:?}");
 }
 
+fn six_regiments(data: GameData, def: u32) -> (World, Vec<Unit>) {
+    let mut w = world(open_map(128, 128, 4.0), data);
+    let units = (0..6).map(|i| {
+        let p = Vec2::new(87.0 + 13.0 * (i % 3) as f32, 94.0 + 12.0 * (i / 3) as f32);
+        Unit::Org(spawn_regiment(&mut w, def, 0, p, FRAC_PI_2))
+    }).collect();
+    (w, units)
+}
+
+fn check_six_moves(w: &World, goals: &[(Unit, Vec2)]) {
+    assert_eq!(goals.len(), 6);
+    for (i, &(unit, to)) in goals.iter().enumerate() {
+        let Unit::Org(o) = unit else { panic!("expected regiment") };
+        assert_eq!(w.orgs[o as usize].order, Order::Move { to, attack_move: false });
+        assert!(goals[..i].iter().all(|&(u, p)| u != unit && p.distance(to) > 1.0), "{goals:?}");
+    }
+}
+
+#[test]
+fn six_regiments_right_click_keep_their_spacing_through_arrival() {
+    let (data, ids) = data();
+    let (mut w, mut units) = six_regiments(data, ids.regiment);
+    units.reverse(); // right-click wire selection order
+    let to = Vec2::new(100.0, 144.0);
+    let goals = movement::move_destinations(&w, &units, to);
+    for &(u, p) in &goals {
+        let Unit::Org(o) = u else { unreachable!() };
+        assert_eq!(p, w.orgs[o as usize].anchor + Vec2::new(0.0, 44.0));
+    }
+    w.apply(Command::Hot { kingdom: 0, units, command: None, target: None, at: Some(to), aux: Some(Vec2::ZERO), alt: false, queue: false });
+    check_six_moves(&w, &goals);
+    assert!(run_until(&mut w, 60.0, |w| (0..6).all(|o| org_settled(w, o))));
+    for (unit, goal) in goals {
+        let Unit::Org(o) = unit else { unreachable!() };
+        let actual = w.orgs[o as usize].anchor;
+        assert!(actual.distance(goal) < 0.6, "{unit:?} at {actual:?}, expected {goal:?}");
+    }
+}
+
+#[test]
+fn six_regiments_do_not_stack_on_the_range_limit_or_when_already_overlapping() {
+    let (data, ids) = data();
+    let (mut w, units) = six_regiments(data, ids.regiment);
+    let to = Vec2::new(180.0, 220.0);
+    for (i, org) in w.orgs.iter_mut().enumerate() {
+        org.anchor = Vec2::new(60.0 + 16.0 * i as f32, 100.0);
+    }
+    let goals = movement::move_destinations(&w, &units, to);
+    order(&mut w, Command::Move { kingdom: 0, units: units.clone(), to, attack_move: false });
+    check_six_moves(&w, &goals);
+    assert!(goals.windows(2).all(|pair| pair[1].1 - pair[0].1 == Vec2::new(16.0, 0.0)));
+    for org in &mut w.orgs {
+        org.anchor = Vec2::new(100.0, 100.0);
+    }
+    let goals = movement::move_destinations(&w, &units, to);
+    w.apply(Command::Move { kingdom: 0, units, to, attack_move: false });
+    check_six_moves(&w, &goals);
+}
+
+#[test]
+fn six_regiments_grouped_facing_drag_matches_the_preview() {
+    let (data, ids) = data();
+    let (mut w, units) = six_regiments(data, ids.regiment);
+    w.apply(Command::Order { kingdom: 0, units: units.clone(), order: aa_play::orders::ActorOrder::GroupBehavior { enable: true, boolean: None } });
+    let to = Vec2::new(100.0, 200.0);
+    let goals = movement::move_destinations_facing(&w, &units, to, Some(Vec2::X));
+    assert!(w.orders.groups.live.is_empty());
+    w.apply(Command::Hot { kingdom: 0, units, command: Some(5), target: None, at: Some(to), aux: Some(Vec2::X), alt: false, queue: false });
+    assert_eq!(w.orders.groups.live.len(), 1);
+    check_six_moves(&w, &goals);
+    assert_eq!(goals[0].1, to + Vec2::new(10.0, -6.5));
+}
+
 #[test]
 fn moving_truck_goes_around_a_parked_tank() {
     let (data, ids) = data();

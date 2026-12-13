@@ -14,7 +14,7 @@
 //!   local kingdom's fog layer: per target pixel the bilinear blend of the
 //!   four tiles around it, visible 1.0, explored 0.7, never explored 0
 //!   (`0x433620`), refreshed every AVar MinimapPeriodUpdateFog seconds;
-//! * the local kingdom's supply border (`0x433470`): the zone renderer's
+//! * the friendly supply border (`0x433470`): the zone renderer's
 //!   border segments of its supply zones (`zone_border::segments`), one
 //!   pixel wide in ViewZoneFriendlySupplyColor, the segment starts at half
 //!   alpha, blended over the fogged terrain, every MinimapPeriodUpdateSupply
@@ -49,7 +49,7 @@
 //!     times the icon pixel) alternate between the drawn colour and the
 //!     flash colour, toggled after every rebuild and every half
 //!     MinimapPeriodUpdateObjects (`0x4361B0` / `0x432F60`);
-//!   - last, over everything, the last own selected object's rally point
+//!   - last, over everything, each own selected unit's rally point
 //!     (static: `rallypoint_icon`) or its current order's target (mobile:
 //!     `waypoint_icon`);
 //! * the camera's view on the ground in `color_white`;
@@ -156,6 +156,7 @@ pub struct MinimapArt {
     /// refresh, and whether it was shown.
     supply_alpha: Vec<u8>,
     supply_shown: bool,
+    supply_mask: u16,
     /// AVar ViewZoneFriendlySupplyColor (AVars_AA 0,1,0).
     pub supply_color: [f32; 3],
     /// Icon pixels by Data path.
@@ -358,7 +359,7 @@ impl MinimapArt {
         }
         // the supply border (0x433470), every MinimapPeriodUpdateSupply
         // seconds while UVar ViewShowZoneFriendlySupply is set: every border
-        // segment of the local kingdom's supply zones (the zone renderer's
+        // segment of the shared friendly supply network (the zone renderer's
         // axis-aligned tile-edge segments, `zone_border::segments`) drawn by
         // 0x4329A0 in ViewZoneFriendlySupplyColor, one pixel wide: from the
         // lower end to the upper one in whole pixel steps, the first (and
@@ -366,6 +367,15 @@ impl MinimapArt {
         // blended over the fogged terrain by its alpha (0x712900 mode 1)
         let now = self.real_now();
         let mut supply_changed = false;
+        // A changed side must not display the previous side's coverage or
+        // fogged icons until the next scheduled refresh, even when paused.
+        let mask = super::zone_border::supply_mask(b);
+        if mask != self.supply_mask || self.fog_local != Some(b.view_kingdom().unwrap_or(crate::session::NO_KINGDOM)) {
+            self.supply_mask = mask;
+            self.supply_at = f32::NEG_INFINITY;
+            self.fog_local = None;
+            self.objects_at = None;
+        }
         if now - self.supply_at >= self.period_supply || now < self.supply_at || show_supply != self.supply_shown {
             self.supply_at = now;
             self.supply_shown = show_supply;
@@ -541,8 +551,9 @@ impl MinimapArt {
         let local_team = w.kingdoms.iter().find(|k| k.id == b.local).map(|k| k.team);
         // 0x435BC0: MINIMAP_NO_FOG draws every object as if it were seen
         let no_fog = minimap_no_fog(b);
-        // the last own selected object (0x433E40 records it)
-        let mut marked: Option<aa_play::ActorId> = None;
+        // Radar sees individual soldiers. Keep just one representative of
+        // each selected regiment, preserving the last visible member's ID.
+        let mut marked = Vec::<(Unit, aa_play::ActorId)>::new();
         let mut objects: Vec<(aa_play::DefId, Vec3, f32, Option<u32>, bool, Option<aa_play::ActorId>)> = Vec::new();
         for a in w.actors.iter().filter(|a| a.alive && !a.removed) {
             // only radar things are on the minimap (Thing [Flags] radar:
@@ -612,7 +623,14 @@ impl MinimapArt {
                     p = p.wrapping_mul(self.mul_owned);
                     if selected {
                         p = p.wrapping_mul(self.mul_selected);
-                        marked = id.or(marked);
+                        if let Some(id) = id {
+                            let unit = w.actors[id as usize].org.map(Unit::Org).unwrap_or(Unit::Actor(id));
+                            if let Some((_, representative)) = marked.iter_mut().find(|(u, _)| *u == unit) {
+                                *representative = id;
+                            } else {
+                                marked.push((unit, id));
+                            }
+                        }
                     }
                 }
                 Relation::Allied => p = p.wrapping_mul(self.mul_friendly),
@@ -640,11 +658,11 @@ impl MinimapArt {
                 footprint(&mut r, &shape, at, Vec2::new(facing.cos(), facing.sin()), sx, sy, c, p);
             }
         }
-        // the marked object's rally point (static) or its current order's
+        // Each marked unit's rally point (static) or its current order's
         // target (mobile), over everything (priority 0xFF, colour
         // 0xFFFEFFFF: the icon's own colours)
         r.flash = None;
-        if let Some(id) = marked {
+        for (_, id) in marked {
             let a = &w.actors[id as usize];
             let def = w.data.def(a.def);
             let mobile = def.speed_max > 0.0 || matches!(def.class, Some(DefClass::Member) | Some(DefClass::Truck));
@@ -1109,6 +1127,35 @@ pub fn draw(ui: &aa_ui::ui::Ui, art: &mut MinimapArt, b: &Battle, rect: aa_ui::l
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn friendly_supply_on_minimap_switches_sides_immediately_while_paused() {
+        let mut b = crate::ui::zone_border::supply_fixture();
+        b.paused = true;
+        let data = aa_ui::fs::DataRoot::new(".");
+        let mut images = Assets::<Image>::default();
+        let mut art = MinimapArt {
+            colors: Some(HashMap::new()),
+            period_supply: 60., period_fog: 60., period_objects: 60.,
+            supply_color: [0., 1., 0.],
+            ..Default::default()
+        };
+        // Two pixels per tile. Sample the middle of each left border.
+        let border = |x: usize, y: usize| (19 - (y * 2 + 1)) * 20 + x * 2;
+        let ally = border(4, 3);
+        let other = border(7, 1);
+        art.terrain(&data, &b, &mut images, 20, true);
+        assert_eq!((art.supply_alpha[ally], art.supply_alpha[other]), (255, 0));
+        b.observe();
+        b.set_view_kingdom(Some(2));
+        art.terrain(&data, &b, &mut images, 20, true);
+        assert_eq!((art.supply_alpha[ally], art.supply_alpha[other]), (0, 255));
+        art.terrain(&data, &b, &mut images, 20, false);
+        assert!(art.supply_alpha.iter().all(|&a| a == 0));
+        b.set_view_kingdom(None);
+        art.terrain(&data, &b, &mut images, 20, true);
+        assert!(art.supply_alpha.iter().all(|&a| a == 0));
+    }
 
     #[test]
     fn minimap_palette_matches_per_pixel_lookup_for_odd_scales_and_missing_cells() {

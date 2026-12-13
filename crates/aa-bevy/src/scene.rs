@@ -9,7 +9,6 @@ use aa_parity::playback::FilmPlayer;
 use aa_assets::{AssetStore, HeightMode, PreparedModel, PreparedScene};
 use anyhow::{Context, Result};
 use bevy::asset::{RenderAssetUsages, uuid_handle};
-use bevy::light::CascadeShadowConfigBuilder;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use crate::look::{self, OriginalMaterial};
 use bevy::prelude::*;
@@ -28,7 +27,7 @@ mod ground_shadow;
 mod wind;
 use breakables::clear_doodads;
 
-pub const TITLE: &str = "OpenAllies - Development 40";
+pub const TITLE: &str = "OpenAllies - Development 41";
 /// Team colours mixed into team-masked textures: the direct start's player
 /// colour when the kingdom colour table is missing (display choice), and
 /// the replacement colour of a thing without a kingdom colour: AVar 30
@@ -616,6 +615,9 @@ impl ResumeTask {
 
     pub(crate) fn queue(self, commands: &mut Commands) -> Result<aa_parity::battle_save::Launch> {
         let (loaded, launch) = self.job.join().map_err(|_| anyhow::anyhow!("Failed to rebuild the saved battle"))??;
+        if std::env::var_os("AA_FRAME_PROFILE").is_some() {
+            info!("scene transition: verified restore queued");
+        }
         commands.insert_resource(LoadTask(Arc::new(Mutex::new(Some(Ok(loaded))))));
         Ok(launch)
     }
@@ -635,6 +637,9 @@ fn start_loading(
 ) {
     if ready.is_some() {
         // ResumeTask already prepared and validated this scene.
+        if std::env::var_os("AA_FRAME_PROFILE").is_some() {
+            info!("scene transition: entered loading");
+        }
         return;
     }
     let mut film = pending_film.and_then(|p| p.0.lock().ok().and_then(|mut f| f.take()));
@@ -715,17 +720,21 @@ impl Plugin for ScenePlugin {
             )
             .add_systems(OnEnter(session::AppState::Battle), setup)
             .add_systems(OnExit(session::AppState::Battle), leave_battle)
+            .add_systems(PostUpdate, release_retired_views.run_if(resource_exists::<RetiredViews>))
             .add_plugins(crate::battle_view::BattleViewPlugin)
             .init_resource::<TerrainQuality>()
             .add_systems(
                 PostUpdate,
-                ground_shadow::exclude_overlay_cascades
+                ground_shadow::prepare_cascades
                     .after(bevy::light::SimulationLightSystems::UpdateDirectionalLightCascades)
                     .before(bevy::light::SimulationLightSystems::UpdateLightFrusta)
                     .run_if(in_state(session::AppState::Battle)),
             )
             .add_systems(Update, (terrain::scroll_clouds.after(session::step_battle), wind::update, water::flip).chain().run_if(in_state(session::AppState::Battle)))
             .add_systems(Update, (hud, crate::debug_battle::spawn, follow_ground, clear_doodads, terrain_quality, look::apply_sun).run_if(in_state(session::AppState::Battle)));
+        if std::env::var("AA_BEVY_TERRAIN_POOL").as_deref() == Ok("1") {
+            app.add_systems(PostUpdate, update_terrain_pool.run_if(in_state(session::AppState::Battle)));
+        }
         if let Some((path, seconds)) = self.args.shot.clone() {
             app.insert_resource(ShotPlan { path, seconds, taken: false, frames: 0 }).add_systems(Update, screenshot);
         }
@@ -767,14 +776,69 @@ fn cancel_loading(mut commands: Commands) {
     commands.remove_resource::<session::PendingLocalKingdom>();
 }
 
+// Mark the actual application of deferred scene commands. Timing the
+// scheduling loop alone misses all of the teardown and deallocation.
+fn profile_exit(commands: &mut Commands, start: Option<Instant>, name: &'static str) {
+    if let Some(start) = start {
+        commands.queue(move |_: &mut World| {
+            info!("scene transition: {name} at {:.2} ms", start.elapsed().as_secs_f64() * 1000.);
+        });
+    }
+}
+
+/// A verified restore prepares the next map in the very same Update.
+/// Hold the detached caches until PostUpdate so large frees do not contend
+/// with fresh map allocations. One worker drains both during streaming.
+#[derive(Resource, Default)]
+struct RetiredViews(Vec<Box<dyn FnOnce() + Send + Sync>>);
+
+fn release_retired_views(mut commands: Commands, mut retired: ResMut<RetiredViews>) {
+    let jobs = std::mem::take(&mut retired.0);
+    commands.remove_resource::<RetiredViews>();
+    rayon::spawn(move || {
+        for release in jobs {
+            release();
+        }
+    });
+}
+
+/// Remove the cache in command order so no later system can see the old
+/// scene. Let a worker release the owned CPU allocations and asset handles.
+/// Bevy handles notify their asset stores on last drop from any thread.
+/// Keep this limited to view caches with no session or save side effects.
+fn retire_view_cache<T: Resource>(commands: &mut Commands, start: Option<Instant>, name: &'static str) {
+    commands.queue(move |world: &mut World| {
+        let Some(cache) = world.remove_resource::<T>() else { return };
+        let release_cache = move || {
+            let release = Instant::now();
+            drop(cache);
+            if let Some(start) = start {
+                info!("scene transition: released {name} in {:.2} ms off-thread, {:.2} ms after exit",
+                    release.elapsed().as_secs_f64() * 1000., start.elapsed().as_secs_f64() * 1000.);
+            }
+        };
+        if world.contains_resource::<LoadTask>() {
+            world.get_resource_or_init::<RetiredViews>().0.push(Box::new(release_cache));
+        } else {
+            rayon::spawn(release_cache);
+        }
+    });
+}
+
 /// The battle ended (`RequestFinished` 0x6125A0, ui/front.rs): its drawing
 /// and per-battle state go with its world, so the next launch (the staging's
 /// Launch, the score screen's Replay) starts from nothing. The actor views
 /// are battle_view's, the effects and sounds their owners'.
 fn leave_battle(mut commands: Commands, scene: Query<Entity, With<SceneEntity>>, loaded: Option<Res<Loaded>>) {
+    let start = std::env::var_os("AA_FRAME_PROFILE").map(|_| Instant::now());
+    if start.is_some() {
+        info!("scene transition: leaving battle, {} entities", scene.iter().len());
+    }
+    profile_exit(&mut commands, start, "before despawn");
     for e in &scene {
         commands.entity(e).despawn();
     }
+    profile_exit(&mut commands, start, "after despawn");
     commands.remove_resource::<TerrainStream>();
     commands.insert_resource(TerrainQuality::default());
     commands.remove_resource::<ActiveGroundMaps>();
@@ -782,11 +846,14 @@ fn leave_battle(mut commands: Commands, scene: Query<Entity, With<SceneEntity>>,
     commands.remove_resource::<wind::Wind>();
     commands.remove_resource::<water::WaterView>();
     commands.remove_resource::<water::ShoreDoodads>();
-    commands.remove_resource::<DoodadChunks>();
+    profile_exit(&mut commands, start, "after terrain and water");
+    retire_view_cache::<DoodadChunks>(&mut commands, start, "scenery chunks");
     commands.remove_resource::<Loaded>();
+    profile_exit(&mut commands, start, "after loaded map");
     commands.remove_resource::<camera::Ground>();
     commands.remove_resource::<DrawnCorners>();
-    commands.remove_resource::<crate::battle_view::Library>();
+    profile_exit(&mut commands, start, "after camera");
+    retire_view_cache::<crate::battle_view::Library>(&mut commands, start, "actor library");
     commands.remove_resource::<look::SceneSun>();
     commands.insert_resource(session::ObjectAnimations::default());
     commands.insert_resource(crate::input::Selecting::default());
@@ -795,6 +862,7 @@ fn leave_battle(mut commands: Commands, scene: Query<Entity, With<SceneEntity>>,
     commands.insert_resource(crate::ui::placement::Ghost::default());
     commands.insert_resource(crate::ui::order_marks::PointVfx::default());
     commands.insert_resource(crate::ui::order_marks::Issued::default());
+    profile_exit(&mut commands, start, "after scene resets");
     // A film on a profile's data has drawn its art (ui/front.rs launch_film).
     if let Some(loaded) = loaded {
         loaded.store.set_art_overlay(None);
@@ -866,6 +934,9 @@ fn prepare_scene(
 ) {
     let Some(mut loaded) = loaded.filter(|l| l.is_added()) else { return };
     let setup_started = Instant::now();
+    if std::env::var_os("AA_FRAME_PROFILE").is_some() {
+        info!("scene transition: preparing map");
+    }
     if let Some(world) = loaded.world.as_ref() {
         crate::ui::fog::prepare_texture(&mut images, world.map.width, world.map.height, world.map.cell_size);
     }
@@ -993,13 +1064,11 @@ fn prepare_scene(
             let image = tex.get(&(url.to_owned(), Kind::Color))?;
             Some(footprints.entry(image.id()).or_insert_with(|| materials.add(look::texture_shadow(image.clone()))).clone())
         });
-        let casts = match shadow {
-            Some(crate::preload::ShadowType::None) => false,
-            Some(crate::preload::ShadowType::Texture) => footprint.is_none() && shadow_lod >= 3,
-            Some(crate::preload::ShadowType::Stencil) => shadow_lod > 0 && *stencil_casters.entry(model_key)
-                .or_insert_with(|| ground_shadow::casts_stencil(&loaded.store, model)),
-            _ => shadow_lod > 0,
-        };
+        // Chunks and moving breakables survive an options change. Only the
+        // light and footprint visibility depend on the live shadow switch.
+        let casts = ground_shadow::casts_geometry(shadow, footprint.is_some(), || {
+            *stencil_casters.entry(model_key).or_insert_with(|| ground_shadow::casts_stencil(&loaded.store, model))
+        });
         if let Some(material) = footprint {
             let size = *footprint_sizes.entry((p.thing_id.as_str(), model_key)).or_insert_with(|| {
                 let radius = loaded.shadows.as_ref().and_then(|s| s.ground_radius(&p.thing_id, model_key));
@@ -1070,7 +1139,8 @@ fn prepare_scene(
     });
     commands.insert_resource(doodad_chunks);
     let base_only = front_quality.as_deref().is_some_and(|f| !f.ui.uvars.get_bool("TerrainTrilinearFilter"));
-    commands.insert_resource(TerrainQuality { surface, base_only, ..default() });
+    let pool = surface.as_ref().and_then(|_| terrain::GroundPool::enabled(front_quality.as_deref(), extent, &mut buffers));
+    commands.insert_resource(TerrainQuality { surface, base_only, pool, ..default() });
     loaded.scenery = scene_indices;
     commands.insert_resource(water::ShoreDoodads::new(shore));
     info!("load step static scene preparation: {:.0} ms", setup_started.elapsed().as_secs_f64() * 1000.0);
@@ -1192,9 +1262,7 @@ fn setup(
             ..default()
         },
         Transform::default().looking_to(-to_light, Vec3::Y),
-        // The original camera looks from about 155 m (CameraHeight 100 / sin 40 deg,
-        // zoom 0.7..2.1 = 110..325 m): the sharp cascade covers the playable range tightly.
-        CascadeShadowConfigBuilder { num_cascades: 2, minimum_distance: 40.0, first_cascade_far_bound: 210.0, maximum_distance: 360.0, ..default() }.build(),
+        ground_shadow::sun_cascades(),
         SceneEntity,
     ));
     let b = loaded.scene.terrain.bounds;
@@ -1354,6 +1422,7 @@ struct TerrainStream {
 #[derive(Resource, Default)]
 pub(crate) struct TerrainQuality {
     pub(crate) surface: Option<terrain::Surface>,
+    pool: Option<terrain::GroundPool>,
     /// 71CEF5 selects bilinear without mipmaps (1) or trilinear (2).
     base_only: bool,
     materials: Vec<Handle<OriginalMaterial>>,
@@ -1460,6 +1529,18 @@ fn follow_ground(battle: Option<Res<session::Battle>>, loaded: Option<ResMut<Loa
     }
 }
 
+fn update_terrain_pool(
+    camera: Query<&camera::NativeCamera>,
+    battle: Option<Res<session::Battle>>,
+    mut quality: ResMut<TerrainQuality>,
+    mut buffers: ResMut<Assets<bevy::render::storage::ShaderBuffer>>,
+) {
+    let (Ok(view), Some(battle), Some(pool)) = (camera.single(), battle, quality.pool.as_mut()) else { return };
+    if let Some(map) = battle.world.map.native_terrain.as_deref() {
+        pool.update(view, map, &mut buffers);
+    }
+}
+
 fn terrain_quality(
     front: Option<Res<crate::ui::front::Front>>,
     mut quality: ResMut<TerrainQuality>,
@@ -1492,15 +1573,24 @@ fn terrain_quality(
     for m in &quality.materials {
         if let Some(mut material) = materials.get_mut(m) {
             material.extension.params.ground = params;
-            terrain_filter(&mut material, base_only);
+            terrain_filter(&mut material, base_only, quality.pool.as_ref());
         }
     }
 }
 
 /// Only terrain layer handles pass through here. Tracks, water and scenery
 /// may share textures, so changing an image's sampler would affect those too.
-fn terrain_filter(material: &mut OriginalMaterial, base_only: bool) {
-    material.extension.params.cloud.z = if base_only && material.base.base_color_texture.is_some() { 1.0 } else { 0.0 };
+fn terrain_filter(material: &mut OriginalMaterial, base_only: bool, pool: Option<&terrain::GroundPool>) {
+    material.extension.params.cloud.z = if material.base.base_color_texture.is_none() {
+        0.0
+    } else if base_only {
+        1.0
+    } else if let Some(pool) = pool {
+        material.extension.swivels = pool.buffer.clone();
+        2.0
+    } else {
+        0.0
+    };
 }
 
 /// One registration budget shared by scenery and terrain during loading.
@@ -1575,7 +1665,7 @@ fn upload_scene_batch(
                 let mask = draw.mask.as_ref().and_then(|m| stream.textures.get(&(m.texture.clone(), Kind::Mask)).cloned());
                 let mask = mask.zip(draw.mask.as_ref().map(|m| m.rows));
                 let mut layer = look::terrain_material(texture, draw.color, mask, draw.slot as usize, &stream.ground);
-                terrain_filter(&mut layer, quality.base_only);
+                terrain_filter(&mut layer, quality.base_only, quality.pool.as_ref());
                 let handle = materials.add(layer);
                 quality.materials.push(handle.clone());
                 handle
@@ -1635,14 +1725,14 @@ mod tests {
         let mut layer = look::terrain_material(Some(Handle::default()), [1.; 4], mask, 1, &maps);
         let original = layer.extension.params.cloud;
         assert_eq!(original.z, 0.);
-        terrain_filter(&mut layer, true);
+        terrain_filter(&mut layer, true, None);
         assert_eq!(layer.extension.params.cloud, Vec4::new(0.125, 0.25, 1., 0.));
         assert_eq!(layer.extension.params.flags.x, 1.);
         assert!(layer.extension.mask.is_some());
-        terrain_filter(&mut layer, false);
+        terrain_filter(&mut layer, false, None);
         assert_eq!(layer.extension.params.cloud, original);
         let mut plain = look::terrain_material(None, [0.5; 4], None, 0, &maps);
-        terrain_filter(&mut plain, true);
+        terrain_filter(&mut plain, true, None);
         assert_eq!(plain.extension.params.cloud, original);
     }
 
@@ -1774,6 +1864,44 @@ mod tests {
         let mut indexed = start.clone();
         apply_sun_rule(&mut indexed, &root, None, Some(2));
         assert_eq!(indexed.diffuse, [1.0, 0.8, 0.55]);
+    }
+
+    #[test]
+    fn retiring_view_cache_releases_only_the_old_resource_off_thread() {
+        use std::sync::mpsc::{self, Sender};
+        use std::thread::{self, ThreadId};
+        use std::time::Duration;
+
+        #[derive(Resource)]
+        struct Cache(u8, Sender<(u8, ThreadId)>);
+        impl Drop for Cache {
+            fn drop(&mut self) {
+                let _ = self.1.send((self.0, thread::current().id()));
+            }
+        }
+
+        for restoring in [false, true] {
+            let mut world = World::new();
+            if restoring {
+                world.insert_resource(LoadTask(Arc::new(Mutex::new(None))));
+            }
+            let (tx, rx) = mpsc::channel();
+            world.insert_resource(Cache(1, tx.clone()));
+            let mut commands = world.commands();
+            retire_view_cache::<Cache>(&mut commands, None, "test");
+            commands.queue(|world: &mut World| assert!(!world.contains_resource::<Cache>()));
+            commands.insert_resource(Cache(2, tx));
+            world.flush();
+            if restoring {
+                assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+                world.run_system_once(release_retired_views).unwrap();
+            }
+            assert!(!world.contains_resource::<RetiredViews>());
+            let (retired, worker) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(retired, 1);
+            assert_ne!(worker, thread::current().id());
+            assert_eq!(world.resource::<Cache>().0, 2);
+        }
     }
 
     #[test]

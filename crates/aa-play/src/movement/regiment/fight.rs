@@ -416,6 +416,16 @@ pub(super) fn leave(host: &mut Regiment<'_>, state: StateId, offset: u32, a: &mu
             let o = host.o;
             host.world.books.minds.set_byte(key(o), GUARD_PLACED, 0);
             host.set_word(GUARD_ACTION, 0);
+            // 5294D5 -> 51E6C0 runs while Guard is still on the stack.
+            // With +10 clear, 51DC20 delegates to Move. 5202DD reports
+            // mind_attacking for command 0 and mind_moving for command 5.
+            // Publish before the next order broadcasts the regiment cap.
+            if host.is_top(a, GUARD) {
+                let reported = if host.activating_direct_attack { GuardActorState::Kill } else { GuardActorState::Move };
+                host.world.books.org_mut(o).guard_actor_state = Some(reported);
+                formation_follow(host, a);
+                update_org_targeted_in(host.ms, host.world, o);
+            }
             host.world.books.org_mut(o).guard_actor_state = None;
             a.state_mut(state)?.status = 0;
             host.world.orders.orgs.remove(&o);
@@ -531,12 +541,7 @@ pub(super) fn resume_order(host: &mut Regiment<'_>, a: &mut Arena) -> aa_mind::R
             set_order(host.world, host.ms, Owner::Org(host.o), Order::Move { to, attack_move: false });
             return Ok(true);
         }
-        if let Some(s) = host.combat_org() {
-            s.kill_is_move = moved;
-        }
-        host.set_word(KILL_TARGET, gtid(t));
-        let kill = host.state(KILL)?;
-        return aa_mind::activate(kill, 2, a, host);
+        return activate_kill_command(host, a, t, moved);
     }
     if let combat::tasks::PendingOrder::Guard { kingdom, actor, at, aux } = order {
         let org = &host.world.orgs[host.o as usize];
@@ -1568,6 +1573,21 @@ pub(in crate::movement) fn add_target(ms: &mut MovementState, world: &mut World,
     }
 }
 
+/// 52A420 leaves the previous state before entering Kill. Only this
+/// transition sees the incoming kind. The persistent kill_is_move can
+/// refer to an older order when Guard exits for a regular move.
+fn activate_kill_command(host: &mut Regiment<'_>, a: &mut Arena, target: TargetRef, moved: bool) -> aa_mind::Result<bool> {
+    host.set_word(KILL_TARGET, gtid(target));
+    let kill = host.state(KILL)?;
+    if let Some(s) = host.combat_org() {
+        s.kill_is_move = moved;
+    }
+    let prior = std::mem::replace(&mut host.activating_direct_attack, !moved);
+    let result = aa_mind::activate(kill, 2, a, host);
+    host.activating_direct_attack = prior;
+    result
+}
+
 /// `0x51D920(2, target)` from the kill command `0x527FB0`, or the move command's
 /// `0x527E30` on a hostile thing (`Mind +0x20`'s kind 5). False when refused
 /// (`0x57A500`), which leaves the handlers' Move at the thing.
@@ -1600,12 +1620,7 @@ pub(in crate::movement) fn kill_command(ms: &mut MovementState, world: &mut Worl
         if !combat::kill_accepts_thing(host.world, host.o, t) {
             return Ok(false);
         }
-        host.set_word(KILL_TARGET, g);
-        let kill = host.state(KILL)?;
-        if let Some(s) = host.combat_org() {
-            s.kill_is_move = moved;
-        }
-        aa_mind::activate(kill, 2, a, host)
+        activate_kill_command(host, a, t, moved)
     });
     match result {
         Ok(r) => r,
@@ -1953,6 +1968,121 @@ fn leave_embedded(host: &mut Regiment<'_>, a: &mut Arena) -> aa_mind::Result<()>
         }
     }
     Ok(())
+}
+
+#[test]
+fn guard_exit_uses_the_incoming_command_when_kill_starts_its_move() {
+    use crate::data::{Formation, Modifier};
+    use crate::world::Organization;
+
+    // In Southern Europe T5242 direct command 0 keeps 2736 at 1.875.
+    // Berlin T6724 command 5 on a hostile objective restores travel
+    // formation before the embedded Move issues its 2.0 group cap.
+    for (moved, slowest, expected) in [(false, 2.5, 1.875), (true, 2., 2.)] {
+        let mut data = GameData::default();
+        data.defs.extend([
+            Def { speed_max: 2.5, health: 200., ..Default::default() },
+            Def { speed_max: slowest, health: 150., ..Default::default() },
+            Def {
+                formations: vec![
+                    Formation { id: "guard".into(), ..Default::default() },
+                    Formation { id: "travel".into(), ..Default::default() },
+                ],
+                combat_formation: Some(0), default_formation: Some(1), ..Default::default()
+            },
+        ]);
+        data.formation_modifiers.insert("guard".into(), vec![Modifier {
+            kind: "MULTIPLY".into(), attribute: Some("SPEED_MAX".into()), amount: -0.25, ..Default::default()
+        }]);
+        let map = crate::map::GameMap { width: 32, height: 32, cell_size: 2., ..Default::default() };
+        let mut world = World::empty(data.into(), map.into(), 1);
+        let members = [0, 1].map(|def| world.spawn_actor(def, None, glam::Vec3::ZERO, 0.));
+        let target = world.spawn_actor(0, None, Vec2::splat(20.).extend(0.), 0.);
+        for (slot, &m) in members.iter().enumerate() {
+            world.actors[m as usize].org = Some(0);
+            world.actors[m as usize].slot = Some(slot as u16);
+        }
+        world.orgs.push(Organization {
+            id: 0, def: 2, kingdom: 0, members: members.to_vec(), hq: None, order: Order::Idle,
+            anchor: Vec2::ZERO, heading: 0., morale: 1., experience: 0., alive: true,
+        });
+        world.combat.orgs[0].kill_is_move = !moved;
+        let mut ms = MovementState::default();
+        ms.ensure(&world);
+        let rules = MoveRules::from_data(&world.data);
+        with_regiment(&mut ms, &mut world, rules, 0, |host, arena| {
+            let guard = host.state(GUARD).unwrap();
+            arena.mind_mut(MindId(key(0))).unwrap().stack.push_front(Some(guard));
+            arena.state_mut(guard).unwrap().status = 2;
+            host.set_word(GUARD_ACTION, 1);
+            push_guard_actor_state(host, arena);
+            formation_follow(host, arena);
+            assert_eq!(crate::player_orders::formation(host.world, 0), Some(0));
+            host.ms.actors[0].active = true;
+            host.ms.actors[0].requested = 1.875;
+            host.ms.actors[0].mover.requested = 1.875;
+            assert!(activate_kill_command(host, arena, TargetRef::Actor(target), moved).unwrap());
+            assert!(host.is_top(arena, KILL));
+            assert!(!host.activating_direct_attack);
+            assert_eq!(crate::player_orders::formation(host.world, 0), Some(usize::from(moved)));
+            assert_eq!(host.ms.orgs[0].order.speed, expected);
+            assert_eq!(host.ms.actors[0].mover.requested, expected);
+        });
+    }
+}
+
+#[test]
+fn leaving_a_stationary_guard_restores_formation_before_the_next_move() {
+    use crate::data::{Formation, Modifier};
+    use crate::world::Organization;
+
+    let mut data = GameData::default();
+    data.defs.extend([
+        Def { speed_max: 2.5, health: 200., ..Default::default() },
+        Def { speed_max: 2., health: 150., ..Default::default() },
+        Def {
+            formations: vec![
+                Formation { id: "guard".into(), ..Default::default() },
+                Formation { id: "travel".into(), ..Default::default() },
+            ],
+            combat_formation: Some(0), default_formation: Some(1), ..Default::default()
+        },
+    ]);
+    data.formation_modifiers.insert("guard".into(), vec![Modifier {
+        kind: "MULTIPLY".into(), attribute: Some("SPEED_MAX".into()), amount: -0.25, ..Default::default()
+    }]);
+    let map = crate::map::GameMap { width: 32, height: 32, cell_size: 2., ..Default::default() };
+    let mut world = World::empty(data.into(), map.into(), 1);
+    let members = [0, 1].map(|def| world.spawn_actor(def, None, glam::Vec3::ZERO, 0.));
+    for (slot, &m) in members.iter().enumerate() {
+        world.actors[m as usize].org = Some(0);
+        world.actors[m as usize].slot = Some(slot as u16);
+    }
+    world.orgs.push(Organization {
+        id: 0, def: 2, kingdom: 0, members: members.to_vec(), hq: None, order: Order::Idle,
+        anchor: Vec2::ZERO, heading: 0., morale: 1., experience: 0., alive: true,
+    });
+    let mut ms = MovementState::default();
+    ms.ensure(&world);
+    let rules = MoveRules::from_data(&world.data);
+    with_regiment(&mut ms, &mut world, rules, 0, |host, arena| {
+        let guard = host.state(GUARD).unwrap();
+        arena.mind_mut(MindId(key(0))).unwrap().stack.push_front(Some(guard));
+        arena.state_mut(guard).unwrap().status = 2;
+        host.set_word(GUARD_ACTION, 1);
+        push_guard_actor_state(host, arena);
+        formation_follow(host, arena);
+        assert_eq!(crate::player_orders::formation(host.world, 0), Some(0));
+        // Berlin T6723: an infantry member is still walking to its slot.
+        host.ms.actors[0].active = true;
+        host.ms.actors[0].requested = 1.875;
+        host.ms.actors[0].mover.requested = 1.875;
+        aa_mind::World::leave(host, guard, arena).unwrap();
+        assert_eq!(crate::player_orders::formation(host.world, 0), Some(1));
+        host.activate_move_fields(Vec2::splat(20.), 0, 0, [0, 0], arena).unwrap();
+        assert_eq!(host.ms.orgs[0].order.speed, 2.);
+        assert_eq!(host.ms.actors[0].mover.requested, 2.);
+    });
 }
 
 /// `0x51EE20`: the point of a guarded thing, from it along the direction (+0x24, else from

@@ -455,6 +455,12 @@ pub fn attach(world: &mut World, data: Arc<GeneralData>) {
     world.special_ops.data = Some(data);
 }
 
+/// The rule used when assigning a general, including the data default for
+/// games started without a staging screen. Independent of experience earned.
+pub fn starting_experience(world: &World) -> f32 {
+    world.special_ops.starting_experience.or_else(|| world.data.rule_ci("StartingExperience")).unwrap_or(0.0)
+}
+
 /// The session's StartingExperience world rule (staging screen value).
 pub fn set_starting_experience(world: &mut World, value: f32) {
     world.special_ops.starting_experience = Some(value);
@@ -512,7 +518,7 @@ pub fn set_general(world: &mut World, kingdom: KingdomId, general: Option<&str>)
             }
         }
     }?;
-    let starting = world.special_ops.starting_experience.or_else(|| world.data.rule_ci("StartingExperience")).unwrap_or(0.0);
+    let starting = starting_experience(world);
     let g = &data.generals[index];
     let n = g.abilities.len();
     let max = g.experience_max;

@@ -129,6 +129,11 @@ impl Mixer {
             for v in &mut t.voices {
                 if let Some((_, g)) = gains.iter().find(|(id, _)| *id == v.id) {
                     v.target = *g;
+                    // Do not smooth audible samples across a fog boundary.
+                    // The voice keeps advancing in silence until revealed.
+                    if *g == [0.0; 2] {
+                        v.gain = *g;
+                    }
                 }
             }
         }

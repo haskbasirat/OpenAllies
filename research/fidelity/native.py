@@ -84,8 +84,7 @@ def coverage(lines):
     return dict(ticks=samples, last_tick=last, dense_until=dense, getters=getters, actors=actors)
 
 
-def receipt(folder, index, log, trace, extended=False):
-    game = folder / "game"
+def verify_game(game):
     require(game / "AA.exe", EXE_SHA)
     # Only the display/audio settings differ in the private QA Data tree.
     from reference import GAME
@@ -97,6 +96,11 @@ def receipt(folder, index, log, trace, extended=False):
         if rel.name.lower() != "uvars_restored.tgi":
             require(game / rel, digest(GAME / rel))
     require(game / "Data.rwd", digest(GAME / "Data.rwd"))
+
+
+def receipt(folder, index, log, trace, extended=False):
+    game = folder / "game"
+    verify_game(game)
     rfm = f"LastFilm_{index}.RFM"
     film = game / "Profile/data/Films" / rfm
     if not film.exists():

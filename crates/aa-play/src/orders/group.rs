@@ -395,7 +395,9 @@ impl Group {
 
 /// `[+18C]` GroupZoneRangeMin.
 fn range_min(world: &World) -> f32 {
-    world.data.rule_ci("GroupZoneRangeMin").unwrap_or(0.0)
+    // SVars_AA.tgi. A map or ruleset omitting this setting must still
+    // preserve the selection instead of shrinking its radius to zero.
+    world.data.rule_ci("GroupZoneRangeMin").unwrap_or(18.0)
 }
 /// 0x409230.
 fn normalize(v: Vec2) -> Vec2 {
@@ -645,20 +647,14 @@ fn insertion_index(values: impl Fn(usize) -> i32, count: usize, value: i32) -> u
     low
 }
 
-/// 0x4FBE10, 0x4E0940 and 0x4E2940: the selection becomes a new group; the
-/// facing of the group it had goes to the new one. The id and its scale draw
-/// (0x49B440); no other draw shows in the Berlin film.
-fn form(world: &mut World, kingdom: KingdomId, units: &[Unit]) -> Option<u32> {
+/// Build the layout without registering a group, leaving a previous one or
+/// advancing the simulation. The move preview uses the same insertion order.
+fn layout(world: &World, kingdom: KingdomId, units: &[Unit], id: Gtid) -> Group {
     let settings = world.orders.groups.settings.get(&kingdom).copied().unwrap_or_default();
-    world.orders.groups.next += 1;
-    let key = world.orders.groups.next;
-    let id = world.ids.created_group(key)?;
-    world.random_u32_at(crate::trace::sites::RANDOM_SCALE);
     let facing = settings.group.and_then(|k| world.orders.groups.live.get(&k)).map_or(Vec2::new(0.0, -1.0), |g| g.facing);
     let mut members: Vec<Entry> = Vec::with_capacity(units.len());
     for &u in units {
         if alive(world, u) {
-            leave(world, u);
             let at = insertion_index(|i| group_value(world, members[i].unit), members.len(), group_value(world, u));
             members.insert(at, Entry { unit: u, offset: Vec2::ZERO, in_formation: false, near: true });
         }
@@ -680,6 +676,23 @@ fn form(world: &mut World, kingdom: KingdomId, units: &[Unit]) -> Option<u32> {
     };
     g.position = g.center(world);
     g.read_members(world);
+    g
+}
+
+/// 0x4FBE10, 0x4E0940 and 0x4E2940: the selection becomes a new group; the
+/// facing of the group it had goes to the new one. The id and its scale draw
+/// (0x49B440); no other draw shows in the Berlin film.
+fn form(world: &mut World, kingdom: KingdomId, units: &[Unit]) -> Option<u32> {
+    world.orders.groups.next += 1;
+    let key = world.orders.groups.next;
+    let id = world.ids.created_group(key)?;
+    world.random_u32_at(crate::trace::sites::RANDOM_SCALE);
+    let g = layout(world, kingdom, units, id);
+    for &u in units {
+        if alive(world, u) {
+            leave(world, u);
+        }
+    }
     world.orders.groups.live.insert(key, g);
     world.orders.groups.settings.entry(kingdom).or_default().group = Some(key);
     schedule(world, key, AT_ONCE);
@@ -747,14 +760,8 @@ fn run(world: &mut World, key: u32, mut request: Request) -> bool {
             finish(world, key, center, true);
             return false;
         };
-        let direction = normalize(destination - center);
         let g = world.orders.groups.live.get_mut(&key).expect("live");
-        g.zone = Some(zone::Area::new(&world.map, destination, g.radius));
-        g.facing = match request.aux {
-            Some(a) if a != Vec2::ZERO => a,
-            _ => direction,
-        };
-        facing_used = direction;
+        facing_used = aim_group(g, &world.map, center, destination, request.aux);
     } else {
         facing_used = world.orders.groups.live[&key].facing;
     }
@@ -766,6 +773,13 @@ fn run(world: &mut World, key: u32, mut request: Request) -> bool {
         schedule(world, key, ONE_SECOND);
     }
     true
+}
+
+fn aim_group(g: &mut Group, map: &crate::map::GameMap, center: Vec2, destination: Vec2, aux: Option<Vec2>) -> Vec2 {
+    let direction = normalize(destination - center);
+    g.zone = Some(zone::Area::new(map, destination, g.radius));
+    g.facing = aux.filter(|a| *a != Vec2::ZERO).unwrap_or(direction);
+    direction
 }
 
 /// 0x4DF100: 0x4DE7F0 for each member still in the group.
@@ -1199,6 +1213,88 @@ fn update_attacked(world: &mut World, key: u32) {
 
 // ---- what the rest of the game asks ---------------------------------------
 
+/// 0x4ED59A compares the unstored square at PC53. 0x4DD860 projects
+/// outliers onto the edge of the selection's radius.
+fn spread_offset(p: Vec2, center: Vec2, range: f32) -> Vec2 {
+    let (dx, dy) = (center.x as f64 - p.x as f64, center.y as f64 - p.y as f64);
+    let l = p - center;
+    if (range as f64 * range as f64) < dy * dy + dx * dx { normalize(l) * range } else { l }
+}
+
+/// Dispatch and the preview must use a single snapshot, before the first
+/// recipient changes groups. Keep the normal offsets unless they actually
+/// coincide (e.g. collinear units projected onto the same edge of the circle).
+fn move_offsets(world: &World, kingdom: KingdomId, units: &[Unit], center: Vec2, to: Vec2, aux: Option<Vec2>) -> Vec<Vec2> {
+    let range = range_min(world);
+    let at: Vec<_> = units.iter().map(|&u| position(world, u).unwrap_or(center)).collect();
+    let mut offsets: Vec<_> = at.iter().map(|&p| spread_offset(p, center, range)).collect();
+    let overlaps = |v: &[Vec2]| {
+        v.iter().enumerate().any(|(i, &p)| {
+            let goal = clamp_525d0(world, to + p);
+            v[..i].iter().any(|&other| goal.distance_squared(clamp_525d0(world, to + other)) < NO_DIRECTION * NO_DIRECTION)
+        })
+    };
+    if units.len() < 2 || !overlaps(&offsets) {
+        return offsets;
+    }
+    // Translate the whole selection when clipping would stack distinct
+    // anchors. At a map edge shift it as a unit instead of flattening a row.
+    let mean = robust_center(at.clone(), f32::INFINITY);
+    for (offset, p) in offsets.iter_mut().zip(at) {
+        *offset = p - mean;
+    }
+    let fit = |offsets: &mut [Vec2]| {
+        let lo = offsets.iter().copied().fold(Vec2::ZERO, Vec2::min);
+        let hi = offsets.iter().copied().fold(Vec2::ZERO, Vec2::max);
+        let shift = clamp_525d0(world, to + lo) - (to + lo) + (clamp_525d0(world, to + hi) - (to + hi));
+        for p in offsets {
+            *p += shift;
+        }
+    };
+    fit(&mut offsets);
+    if !overlaps(&offsets) {
+        return offsets;
+    }
+    // Already stacked regiments have no relative positions to preserve.
+    // Use their shared slots, or the default defensive ranks for mixed units.
+    let g = layout(world, kingdom, units, Gtid::NULL);
+    let slots = g.formation.as_ref().map(|f| f.1.as_slice()).filter(|s| s.len() >= units.len());
+    let facing = aux.filter(|&a| a != Vec2::ZERO).unwrap_or_else(|| normalize(to - center));
+    let facing = if facing == Vec2::ZERO { Vec2::Y } else { facing };
+    let default = crate::formation::GROUP_DEFENSIVE;
+    for (i, offset) in offsets.iter_mut().enumerate() {
+        let slot = slots.map_or_else(|| {
+            let [x, y] = default[i % default.len()];
+            [x, y - (i / default.len()) as f32 * (default[0][1] - default[4][1] + default[0][1] - default[2][1])]
+        }, |s| s[i]);
+        *offset = crate::formation::rotate_offset(Vec2::from_array(slot), facing);
+    }
+    let mean = offsets.iter().copied().sum::<Vec2>() / offsets.len() as f32;
+    for offset in &mut offsets {
+        *offset -= mean;
+    }
+    fit(&mut offsets);
+    offsets
+}
+
+/// Read-only prediction of a point Move in the incoming selection order.
+pub(crate) fn preview_move(world: &World, kingdom: KingdomId, units: &[Unit], to: Vec2, aux: Option<Vec2>) -> Vec<(Unit, Vec2)> {
+    let Some(center) = center_of(world, units) else { return Vec::new() };
+    if units.len() == 1 {
+        return vec![(units[0], clamp_525d0(world, to))];
+    }
+    if world.orders.groups.settings.get(&kingdom).is_some_and(|s| s.on) {
+        let mut g = layout(world, kingdom, units, Gtid::NULL);
+        let center = g.position;
+        g.set_near(world, center, true);
+        let direction = aim_group(&mut g, &world.map, center, clamp_552640(world, to), aux);
+        g.place(world, center, direction);
+        return units.iter().filter_map(|&u| g.entry(u).map(|e| (u, clamp_525d0(world, to + g.offset_at(world, e, to))))).collect();
+    }
+    units.iter().copied().zip(move_offsets(world, kingdom, units, center, to, aux))
+        .map(|(u, offset)| (u, clamp_525d0(world, to + offset))).collect()
+}
+
 /// 0x4ED360: a command with `units` on its way to the systems. A command to more
 /// than one thing goes to a new group with the behaviour on, or to each thing with
 /// its offset; the result is None then. Otherwise it goes on, and a thing given a
@@ -1242,18 +1338,16 @@ pub fn selection(world: &mut World, command: Command) -> Option<Command> {
     let center = spread.unwrap_or_else(|| robust_center(selected.iter().filter_map(|&u| position(world, u)).collect(), range_min(world)));
     let range = range_min(world);
     let offsets = request.position.is_some() && request.applies_offset();
+    let goals = match &request.command {
+        Command::Move { to, attack_move: false, .. } => Some(move_offsets(world, request.kingdom, &selected, center, *to, request.aux)),
+        _ => None,
+    };
     // Each thing's own command comes back through here as a command to one thing.
     world.orders.selection_center = None;
-    for u in selected {
-        let offset = match position(world, u).filter(|_| offsets) {
-            Some(p) => {
-                // 0x4ED59A: the compare is of the unstored square, `fcompp` at PC53.
-                let (dx, dy) = (center.x as f64 - p.x as f64, center.y as f64 - p.y as f64);
-                let near = !(range as f64 * range as f64) .lt(&(dy * dy + dx * dx));
-                // 0x4DD860.
-                let l = p - center;
-                if near { l } else { normalize(l) * range }
-            }
+    for (i, u) in selected.into_iter().enumerate() {
+        let offset = match &goals {
+            Some(goals) => goals[i],
+            None if offsets => position(world, u).map_or(Vec2::ZERO, |p| spread_offset(p, center, range)),
             None => Vec2::ZERO,
         };
         if accepts(world, request.kingdom, u, request.kind) {

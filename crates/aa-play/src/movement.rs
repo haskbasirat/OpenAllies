@@ -1376,8 +1376,44 @@ pub(crate) fn invalid_target(world: &World, command: &Command) -> Option<&'stati
     }
 }
 
+/// Point Move goals in selection order, before terrain pathfinding.
+pub fn move_destinations(world: &World, units: &[Unit], to: Vec2) -> Vec<(Unit, Vec2)> {
+    move_destinations_facing(world, units, to, None)
+}
+
+/// As [`move_destinations`], including the optional direction from a facing drag.
+/// Predicting a selection creates no live group, consumes no IDs and draws no RNG.
+pub fn move_destinations_facing(world: &World, units: &[Unit], to: Vec2, aux: Option<Vec2>) -> Vec<(Unit, Vec2)> {
+    if !to.is_finite() {
+        return Vec::new();
+    }
+    let kingdom = units.iter().find_map(|&unit| match unit {
+        Unit::Org(o) => world.orgs.get(o as usize).filter(|x| x.alive).map(|x| x.kingdom),
+        Unit::Actor(a) => world.actor(a).filter(|x| x.alive).and_then(|x| x.kingdom),
+    });
+    let Some(kingdom) = kingdom else { return Vec::new() };
+    let selected = move_selection(world, kingdom, units);
+    crate::orders::group::preview_move(world, kingdom, &selected, to, aux)
+}
+
 /// Apply a player or computer command; Err is the refusal reason.
 pub fn command(world: &mut World, command: &Command) -> Result<(), String> {
+    // Direct callers (without World::apply) must also enter the selection
+    // dispatcher before a Move is handed to each Mind. Its deliveries are
+    // single-unit orders and never re-enter this branch.
+    if let Command::Move { kingdom, units, to, attack_move: false } = command
+        && units.len() > 1
+    {
+        if let Some(reason) = invalid_target(world, command) {
+            return Err(reason.into());
+        }
+        let selected = move_selection(world, *kingdom, units);
+        if selected.is_empty() {
+            return Err("no unit of this kingdom can move".into());
+        }
+        world.apply(Command::Move { kingdom: *kingdom, units: selected, to: *to, attack_move: false });
+        return Ok(());
+    }
     command_with_retreat(world, command, false)
 }
 
@@ -1396,31 +1432,46 @@ pub(crate) fn command_with_retreat(world: &mut World, command: &Command, retreat
     result
 }
 
-/// Resolve the units that can take this order, then replace their current
-/// actions. Call once the order's destination or target has been validated.
-fn replace_orders(world: &mut World, kingdom: KingdomId, units: &[Unit], command: &Command, retreat: bool) -> Result<Vec<Owner>, String> {
-    let mut out: Vec<Owner> = Vec::new();
-    let mut eligible = false;
+fn move_owner(world: &World, kingdom: KingdomId, unit: Unit) -> Option<Owner> {
     // A routing regiment does not take orders (morale.rs rout_think).
     let org_ok = |world: &World, o: OrgId| {
         world.orgs.get(o as usize).is_some_and(|x| x.alive && x.kingdom == kingdom)
             && !routing(world, o)
             && alive_members(world, o).any(|m| def_of(world, m).speed_max > 0.0)
     };
-    for unit in units {
-        let owner = match *unit {
-            Unit::Org(o) => org_ok(world, o).then_some(Owner::Org(o)),
-            Unit::Actor(a) => {
-                if !alive(world, a) || world.actors[a as usize].kingdom != Some(kingdom) {
-                    None
-                } else if let Some(o) = world.actors[a as usize].org {
-                    org_ok(world, o).then_some(Owner::Org(o))
-                } else {
-                    (def_of(world, a).speed_max > 0.0).then_some(Owner::Actor(a))
-                }
+    match unit {
+        Unit::Org(o) => org_ok(world, o).then_some(Owner::Org(o)),
+        Unit::Actor(a) => {
+            if !alive(world, a) || world.actors[a as usize].kingdom != Some(kingdom) {
+                None
+            } else if let Some(o) = world.actors[a as usize].org {
+                org_ok(world, o).then_some(Owner::Org(o))
+            } else {
+                (def_of(world, a).speed_max > 0.0).then_some(Owner::Actor(a))
             }
-        };
-        if let Some(owner) = owner {
+        }
+    }
+}
+
+fn move_selection(world: &World, kingdom: KingdomId, units: &[Unit]) -> Vec<Unit> {
+    let mut selected = Vec::with_capacity(units.len());
+    for &u in units {
+        if let Some(owner) = move_owner(world, kingdom, u).map(owner_unit)
+            && !selected.contains(&owner)
+        {
+            selected.push(owner);
+        }
+    }
+    selected
+}
+
+/// Resolve the units that can take this order, then replace their current
+/// actions. Call once the order's destination or target has been validated.
+fn replace_orders(world: &mut World, kingdom: KingdomId, units: &[Unit], command: &Command, retreat: bool) -> Result<Vec<Owner>, String> {
+    let mut out: Vec<Owner> = Vec::new();
+    let mut eligible = false;
+    for unit in units {
+        if let Some(owner) = move_owner(world, kingdom, *unit) {
             eligible = true;
             if let Owner::Org(o) = owner {
                 // A fresh Mind command replaces a deferred order even

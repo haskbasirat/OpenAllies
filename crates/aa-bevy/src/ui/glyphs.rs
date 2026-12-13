@@ -14,8 +14,8 @@
 //! Faces: `.ttf` data files through GDI+ (em = px * 96 / 72; A&A.ttf is a
 //! bold-flagged face, so GDI+ synthesises nothing), other faces are GDI
 //! system fonts from %WINDIR%\Fonts (em = px; Arial / Arial Bold).
-//! Windows uses the two original rasterisers for the HUD's numbers.
-//! Other characters, faces and platforms use the portable TrueType path.
+//! Windows uses the two original rasterisers for English menu and HUD
+//! text. Other characters, faces and platforms use the portable path.
 #[cfg(windows)]
 mod windows;
 
@@ -62,7 +62,7 @@ pub struct GlyphAtlas {
     fonts: HashMap<(String, bool, bool), Option<FontArc>>,
     cells: HashMap<String, HashMap<CellKey, Option<Cell>>>,
     #[cfg(windows)]
-    numbers: windows::Numbers,
+    text: windows::TextMasks,
     pages: Vec<Page>,
 }
 
@@ -71,7 +71,7 @@ impl GlyphAtlas {
         Self {
             data, fonts: HashMap::new(), cells: HashMap::new(), pages: Vec::new(),
             #[cfg(windows)]
-            numbers: windows::Numbers::default(),
+            text: windows::TextMasks::default(),
         }
     }
 
@@ -141,7 +141,7 @@ impl GlyphAtlas {
 
     fn rasterize(&mut self, face: &FontFace, key: &CellKey) -> Option<(u32, u32, Vec<u8>)> {
         #[cfg(windows)]
-        if let Some(cell) = self.numbers.cell(&self.data, face, key) {
+        if let Some(cell) = self.text.cell(&self.data, face, key) {
             return Some(cell);
         }
         self.font(face).and_then(|f| render(&f, face, key.c))

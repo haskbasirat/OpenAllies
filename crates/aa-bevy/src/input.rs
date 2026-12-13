@@ -170,34 +170,68 @@ pub(crate) struct FacingDrag {
     command: Option<(u32, &'static str)>,
 }
 
-/// What `0x620760` sends over the world or the minimap.
-fn send_hot(b: &mut Battle, target: Option<Unit>, at: Option<Vec2>, aux: Option<Vec2>, alt: bool, queue: bool) {
+/// Default right-click on an object.
+fn send_target_hot(b: &mut Battle, target: Unit, alt: bool, queue: bool) {
     let units = b.selection.iter().rev().copied().collect();
     let kingdom = b.local;
-    b.pending.push(Command::Hot { kingdom, units, command: None, target, at, aux, alt, queue });
+    b.pending.push(Command::Hot { kingdom, units, command: None, target: Some(target), at: None, aux: None, alt, queue });
 }
 
-/// 0x61E150 -> `0x436950`: some selected object of the local kingdom takes this
-/// default order (`0x4CF430`: its guess `0x4DA570`, then vt+0x154).
-fn can_send_hot(b: &Battle, target: Option<Unit>, at: bool, aux: bool, alt: bool) -> bool {
-    let mut flags = 0x10;
-    if at {
-        flags |= 4;
+/// 0x61E150 -> 0x436950: use the same target and group exclusions as the
+/// default command decoder.
+fn can_target_hot(b: &Battle, target: Unit, alt: bool) -> bool {
+    let Ok(w) = aa_play::player_orders::native::hot_wire(&b.world, None, Some(target), None, None, alt, false) else { return false };
+    let fields = aa_play::orders::guess::Fields { flags: w.flags, target: w.word };
+    b.selection.iter().any(|u| unit_kingdom(b, *u) == Some(b.local) && aa_play::orders::guess::guess(&b.world, *u, fields, b.selection.len() > 1).is_some())
+}
+
+/// 0x620760: retain one oldest-first selection on the wire. Only units
+/// accepting a Move participate in the formation and its click feedback.
+fn send_point_hot(b: &mut Battle, issued: &mut Issued, marks: &mut PointVfx, at: Vec2, aux: Option<Vec2>, alt: bool, queue: bool) {
+    use aa_play::orders::guess::{Fields, MOVE, guess};
+    let Ok(w) = aa_play::player_orders::native::hot_wire(&b.world, None, None, Some(at), aux, alt, queue) else { return };
+    let fields = Fields { flags: w.flags, target: w.word };
+    let units: Vec<_> = b.selection.iter().rev().copied().collect();
+    let mut moving = Vec::new();
+    let mut other = false;
+    for &unit in &units {
+        if unit_kingdom(b, unit) != Some(b.local) {
+            continue;
+        }
+        match guess(&b.world, unit, fields, units.len() > 1) {
+            Some(MOVE) => moving.push(unit),
+            Some(_) => other = true,
+            None => {}
+        }
     }
-    if aux {
-        flags |= 8;
+    if !moving.is_empty() {
+        issued.give_move(b, marks, &moving, at, aux);
+    } else if other {
+        order_marks::move_command(marks, at);
+        if alt {
+            issued.give(&own_movable(b), at, "waypoint_run_location");
+        }
+    } else {
+        return;
     }
-    if alt {
-        flags |= 0x400;
+    b.pending.push(Command::Hot { kingdom: b.local, units, command: None, target: None, at: Some(at), aux, alt, queue });
+}
+
+/// The Move button uses the same selection order as right-clicks. A
+/// direction drag additionally carries the command's auxiliary vector.
+fn send_move(b: &mut Battle, issued: &mut Issued, marks: &mut PointVfx, mut units: Vec<Unit>, to: Vec2, facing: Option<(Vec2, bool)>) {
+    if units.is_empty() {
+        return;
     }
-    let mut word = 0;
-    if let Some(t) = target {
-        let Some(g) = aa_play::player_orders::native::gtid_of_unit(&b.world, t) else { return false };
-        flags |= 1;
-        word = g;
-    }
-    let fields = aa_play::orders::guess::Fields { flags, target: word };
-    b.selection.iter().any(|u| unit_kingdom(b, *u) == Some(b.local) && aa_play::orders::guess::guess(&b.world, *u, fields, false).is_some())
+    units.reverse();
+    issued.give_move(b, marks, &units, to, facing.map(|(aim, _)| aim));
+    let kingdom = b.local;
+    b.pending.push(match facing {
+        Some((aim, queue)) => Command::Hot {
+            kingdom, units, command: Some(aa_play::orders::guess::MOVE), target: None, at: Some(to), aux: Some(aim), alt: false, queue,
+        },
+        None => Command::Move { kingdom, units, to, attack_move: false },
+    });
 }
 
 fn unit_kingdom(b: &Battle, u: Unit) -> Option<aa_play::KingdomId> {
@@ -740,10 +774,7 @@ pub fn battle_input(
                                 true
                             }
                             TargetOrder::Move => {
-                                if !target_units.is_empty() {
-                                    b.pending.push(Command::Move { kingdom: local, units: target_units, to: pt, attack_move: false });
-                                    crate::ui::order_marks::move_command(&mut marks, pt);
-                                }
+                                send_move(&mut b, &mut issued, &mut marks, target_units, pt, None);
                                 true
                             }
                             TargetOrder::Attack => {
@@ -1203,9 +1234,15 @@ pub fn battle_input(
                             b.pending.push(Command::Deploy { kingdom: local, truck, at: a.at, facing: a.facing });
                         }
                     }
-                    // move (5), Run (7), guard (2) and explore (9): a location,
+                    TargetOrder::Move => {
+                        let units = sel.armed_unit.take().map(|u| vec![u]).unwrap_or_else(|| own_movable(&b));
+                        if let Some(g) = ground {
+                            send_move(&mut b, &mut issued, &mut marks, units, g.truncate(), None);
+                        }
+                    }
+                    // Run (7), guard (2) and explore (9): a location,
                     // for guard also the clicked object
-                    TargetOrder::Move | TargetOrder::Run | TargetOrder::Guard | TargetOrder::Explore => {
+                    TargetOrder::Run | TargetOrder::Guard | TargetOrder::Explore => {
                         let units = match sel.armed_unit.take() {
                             Some(u) => vec![u],
                             None => own_movable(&b),
@@ -1226,22 +1263,19 @@ pub fn battle_input(
                                     TargetOrder::Run => "waypoint_run_location",
                                     TargetOrder::Guard => if object.is_some() { "waypoint_defend_actor" } else { "waypoint_defend_location" },
                                     TargetOrder::Explore => "waypoint_explore_location",
-                                    _ => "waypoint_move_location",
+                                    _ => unreachable!(),
                                 };
                                 issued.give(&units, to, vfx);
                                 // retreat (7) 0x51D1E0, guard (2) 0x51F360 and
                                 // explore (9) 0x5249A0 are their own Mind states
                                 // (`aa_play::orders`).
                                 let order = match order {
-                                    TargetOrder::Run => Some(aa_play::orders::ActorOrder::Retreat { target: None, at: to }),
-                                    TargetOrder::Guard => Some(aa_play::orders::ActorOrder::Guard { target: hit.filter(|_| object.is_some()).map(Unit::Actor), at: to, aux: None }),
-                                    TargetOrder::Explore => Some(aa_play::orders::ActorOrder::Explore { at: to, scalar: None }),
-                                    _ => None,
+                                    TargetOrder::Run => aa_play::orders::ActorOrder::Retreat { target: None, at: to },
+                                    TargetOrder::Guard => aa_play::orders::ActorOrder::Guard { target: hit.filter(|_| object.is_some()).map(Unit::Actor), at: to, aux: None },
+                                    TargetOrder::Explore => aa_play::orders::ActorOrder::Explore { at: to, scalar: None },
+                                    _ => unreachable!(),
                                 };
-                                match order {
-                                    Some(order) => b.pending.push(Command::Order { kingdom: local, units, order }),
-                                    None => b.pending.push(Command::Move { kingdom: local, units, to, attack_move: false }),
-                                }
+                                b.pending.push(Command::Order { kingdom: local, units, order });
                             }
                         }
                     }
@@ -1404,9 +1438,7 @@ pub fn battle_input(
                     // 0x620976: flag 8 with the zero vector at 0xB279C0, sent at once,
                     // then the marker 0x43DB10.
                     debug!("order: default at {to:?} (minimap)");
-                    order_marks::move_command(&mut marks, to);
-                    issued.give(&own_movable(&b), to, if alt { "waypoint_run_location" } else { "waypoint_move_location" });
-                    send_hot(&mut b, None, Some(to), Some(Vec2::ZERO), alt, add);
+                    send_point_hot(&mut b, &mut issued, &mut marks, to, Some(Vec2::ZERO), alt, add);
                 }
             }
         }
@@ -1447,19 +1479,19 @@ pub fn battle_input(
                 None => own_movable(&b),
             };
             if let (false, Some((command, vfx))) = (units.is_empty(), f.command) {
-                order_marks::move_command(&mut marks, f.at);
-                issued.give(&units, f.at, vfx);
-                b.pending.push(Command::Hot { kingdom: local, units, command: Some(command), target: None, at: Some(f.at), aux: Some(aim), alt: false, queue: f.queue });
+                if command == aa_play::orders::guess::MOVE {
+                    send_move(&mut b, &mut issued, &mut marks, units, f.at, Some((aim, f.queue)));
+                } else {
+                    order_marks::move_command(&mut marks, f.at);
+                    issued.give(&units, f.at, vfx);
+                    b.pending.push(Command::Hot { kingdom: local, units, command: Some(command), target: None, at: Some(f.at), aux: Some(aim), alt: false, queue: f.queue });
+                }
             }
         } else if !f.left && front.pointer.right_released {
             sel.facing = None;
             let aim = if f.dragging { f.aim } else { Vec2::ZERO };
-            if can_send_hot(&b, None, true, true, f.alt) {
-                debug!("order: default at {:?}, direction {aim:?}", f.at);
-                order_marks::move_command(&mut marks, f.at);
-                issued.give(&own_movable(&b), f.at, if f.alt { "waypoint_run_location" } else { "waypoint_move_location" });
-                send_hot(&mut b, None, Some(f.at), Some(aim), f.alt, f.queue);
-            }
+            debug!("order: default at {:?}, direction {aim:?}", f.at);
+            send_point_hot(&mut b, &mut issued, &mut marks, f.at, Some(aim), f.alt, f.queue);
         }
     } else if front.pointer.right_pressed && !front.pointer_over_ui {
         if sel.armed.is_some() || sel.drag.is_some() {
@@ -1508,14 +1540,14 @@ pub fn battle_input(
                             if !non_combat.is_empty() {
                                 b.pending.push(Command::Hot { kingdom: local, units: non_combat, command: None, target: Some(t), at: None, aux: None, alt: false, queue: add });
                             }
-                        } else if can_send_hot(&b, Some(t), false, false, alt) {
+                        } else if can_target_hot(&b, t, alt) {
                             flash_target(&mut flash, &front.ui, &b.world, t, time.elapsed_secs());
-                            send_hot(&mut b, Some(t), None, None, alt, add);
+                            send_target_hot(&mut b, t, alt, add);
                         }
-                    } else if can_send_hot(&b, Some(t), false, false, alt) {
+                    } else if can_target_hot(&b, t, alt) {
                         debug!("order: default on {t:?}");
                         flash_target(&mut flash, &front.ui, &b.world, t, time.elapsed_secs());
-                        send_hot(&mut b, Some(t), None, None, alt, add);
+                        send_target_hot(&mut b, t, alt, add);
                     }
                 } else if let (Some(g), Some(c)) = (ray.and_then(|r| ground_hit(&b, r)).map(|g| g.truncate()), cursor) {
                     if takes_direction(&b) {
@@ -1525,10 +1557,7 @@ pub fn battle_input(
                         // 0x620A51: at once, then the marker. A lone own structure's is
                         // set_rally_point (16, 0x14 and no direction).
                         debug!("order: default at {g:?}");
-                        if can_send_hot(&b, None, true, false, alt) {
-                            order_marks::move_command(&mut marks, g);
-                            send_hot(&mut b, None, Some(g), None, alt, add);
-                        }
+                        send_point_hot(&mut b, &mut issued, &mut marks, g, None, alt, add);
                     }
                 }
             }

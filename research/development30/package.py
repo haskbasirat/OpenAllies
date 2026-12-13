@@ -119,7 +119,7 @@ def verify():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=["stage", "verify"])
-    parser.add_argument("--build", type=int, choices=[30, 38, 39, 40], default=30)
+    parser.add_argument("--build", type=int, choices=[30, 38, 39, 40, 41], default=30)
     parser.add_argument("--local-eos", action="store_true")
     args = parser.parse_args()
     BUILD = args.build

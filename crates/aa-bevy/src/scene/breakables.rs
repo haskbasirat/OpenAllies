@@ -4,6 +4,7 @@
 use super::{DoodadChunk, DoodadChunks, OriginalMaterial, SceneEntity, build_doodad_chunk_mesh};
 use aa_assets::{AssetStore, PreparedScene};
 use aa_play::doodad::BreakableVisual;
+use aa_play::fog::{self, TileView};
 use bevy::prelude::*;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -75,10 +76,70 @@ struct Instance {
     trampled: Option<Arc<Model>>,
 }
 
+/// Always test the original placement, including while the crown is
+/// toppled across a fog boundary. This also gates the impact action list.
+pub(crate) fn scenery_visible(world: &aa_play::World, viewer: Option<aa_play::KingdomId>, pid: usize) -> bool {
+    let Some(p) = world.map.placed.get(pid) else { return false };
+    fog::point_view(world, viewer, Vec2::new(p.position[0], p.position[1])) == TileView::Visible
+}
+
+/// An absent entry is the standing mesh. A hidden object retains its last
+/// actual pose, including partial sinking or regrowth, without a live clock.
+#[derive(Clone, Copy)]
+enum Appearance {
+    Broken(BreakableVisual),
+    Cleared,
+}
+
+#[derive(Default)]
+struct Memory {
+    seen: HashMap<usize, Appearance>,
+    pending: Vec<usize>,
+    cleared: usize,
+    fog_revision: u64,
+}
+
+impl Memory {
+    fn observe(&mut self, world: &aa_play::World, viewer: Option<aa_play::KingdomId>, subtick: f32) {
+        let books = &world.books;
+        let visible = |pid| scenery_visible(world, viewer, pid);
+        // A regrown tree leaves the simulation's sparse list. Only restore
+        // its standing mesh once the viewer can see the site again.
+        self.seen.retain(|&pid, old| {
+            matches!(old, Appearance::Cleared) || books.doodad_breakable.contains_key(&(pid as u32)) || !visible(pid)
+        });
+        for &index in books.doodad_breakable.keys() {
+            let pid = index as usize;
+            if visible(pid) {
+                if let Some(state) = aa_play::doodad::visual_at(world, index, subtick) {
+                    self.seen.insert(pid, Appearance::Broken(state));
+                } else {
+                    self.seen.remove(&pid);
+                }
+            }
+        }
+        // Construction removals persist. Keep those still under fog pending
+        // and revisit them only when visibility or the removal list changes.
+        if self.fog_revision != world.fog.revision || self.cleared != books.cleared_doodads.len() {
+            self.pending.extend_from_slice(&books.cleared_doodads[self.cleared..]);
+            self.cleared = books.cleared_doodads.len();
+            self.fog_revision = world.fog.revision;
+            self.pending.retain(|&pid| {
+                if !visible(pid) {
+                    return true;
+                }
+                self.seen.insert(pid, Appearance::Cleared);
+                false
+            });
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Dynamic {
     instances: HashMap<usize, Instance>,
     active: HashMap<usize, Moving>,
+    views: HashMap<Option<aa_play::KingdomId>, Memory>,
 }
 
 impl Dynamic {
@@ -87,8 +148,8 @@ impl Dynamic {
     }
 }
 
-/// Mesh indices are restored only after temporary damage, never after
-/// ClearDoodads permanently removes a tree under a new structure.
+/// A view switch can restore even a permanently cleared placement. The
+/// same range list covers the object and all of its ground shadow meshes.
 struct Span {
     chunk: usize,
     start: usize,
@@ -209,50 +270,37 @@ pub(super) fn clear_doodads(
     let (Some(battle), Some(mut batches)) = (battle, chunks) else { return };
     let world = &battle.world;
     let books = &world.books;
-    if batches.cleared == books.cleared_doodads.len() && books.doodad_breakable.is_empty() && batches.dynamic.active.is_empty() {
+    if books.cleared_doodads.is_empty() && books.doodad_breakable.is_empty() && batches.dynamic.views.is_empty() {
         return;
     }
     let mut touched = BTreeSet::new();
-    let DoodadChunks { chunks, by_placed, cleared, dynamic } = &mut *batches;
-    for &pid in books.cleared_doodads.iter().skip(*cleared) {
-        dynamic.instances.remove(&pid);
-        if let Some(mut old) = dynamic.active.remove(&pid) {
-            old.despawn(&mut commands);
-        } else if let Some(list) = by_placed.get(&pid) {
-            mask(chunks, list, pid, false, &mut touched);
-        }
-        by_placed.remove(&pid);
-    }
-    *cleared = books.cleared_doodads.len();
+    let DoodadChunks { chunks, by_placed, dynamic, .. } = &mut *batches;
+    let viewer = battle.view_kingdom().filter(|_| fog::enabled(world));
+    let memory = dynamic.views.entry(viewer).or_default();
     let subtick = crate::session::tick_fraction(&battle) * aa_play::DT;
+    memory.observe(world, viewer, subtick);
     dynamic.active.retain(|&pid, active| {
-        // A trampled aspect is static until the simulation clears the
-        // placement. Its source definition need not be looked up every frame.
-        if active.trampled && books.doodad_breakable.get(&(pid as u32)).is_some_and(|w| w.state == 1) {
-            return true;
-        }
-        if let Some(state) = aa_play::doodad::visual_at(world, pid as u32, subtick)
-            && let Some(source) = dynamic.instances.get(&pid)
-        {
-            active.update(source, state, &mut commands, &mut transforms);
+        if memory.seen.contains_key(&pid) {
             return true;
         }
         active.despawn(&mut commands);
         restore(chunks, &active.hidden, &mut touched);
         false
     });
-    for &index in books.doodad_breakable.keys() {
-        let pid = index as usize;
-        if dynamic.active.contains_key(&pid) {
-            continue;
-        }
-        let Some(source) = dynamic.instances.get(&pid) else { continue };
-        let Some(state) = aa_play::doodad::visual_at(world, index, subtick) else { continue };
+    for (&pid, &appearance) in &memory.seen {
         let Some(list) = by_placed.get(&pid) else { continue };
-        let hidden = mask(chunks, list, pid, true, &mut touched);
-        let mut active = Moving { hidden, ..Default::default() };
-        active.update(source, state, &mut commands, &mut transforms);
-        dynamic.active.insert(pid, active);
+        let active = dynamic.active.entry(pid).or_insert_with(|| Moving {
+            hidden: mask(chunks, list, pid, true, &mut touched),
+            ..Default::default()
+        });
+        match appearance {
+            Appearance::Cleared => active.despawn(&mut commands),
+            Appearance::Broken(state) => {
+                if let Some(source) = dynamic.instances.get(&pid) {
+                    active.update(source, state, &mut commands, &mut transforms);
+                }
+            }
+        }
     }
     // Rebuild once per affected chunk on entry or recovery. Animation
     // frames update only the independent model transforms.

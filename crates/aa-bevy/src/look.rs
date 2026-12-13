@@ -45,9 +45,9 @@ pub struct OriginalLook {
     pub cloud: Option<Handle<Image>>,
     #[storage(110, read_only)]
     pub cloud_offset: Handle<ShaderBuffer>,
-    /// Only scenery batches with WIND_INDEX read this. Static materials
-    /// reuse the existing small buffer as an unused binding.
-    #[storage(112, read_only, visibility(vertex))]
+    /// Scenery reads wind transforms in the vertex stage. Terrain meshes
+    /// never use WIND_INDEX and can reuse the slot for block residency.
+    #[storage(112, read_only, visibility(vertex, fragment))]
     pub swivels: Handle<ShaderBuffer>,
 }
 

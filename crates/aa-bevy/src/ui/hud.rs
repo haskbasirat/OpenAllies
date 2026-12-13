@@ -763,6 +763,15 @@ impl BattleDialogs {
         loader.load_widget(&mut menu, None);
         loader.prepare_widget_textures(&menu);
         loader.prepare_game_message_box();
+        // The file list binds its first row one frame after Load. Its hidden
+        // ItemLook already has both focused and selected artwork on activation.
+        // Use the detached chooser without reading any profile or save files.
+        super::dialogs::FilmDialog::mount(loader, false);
+        if let Some(dialog) = loader.disconnect(super::dialogs::FILM_ROOT)
+            && let Some(row) = dialog.find("SelectPanel/SelectListBox/ItemLook")
+        {
+            loader.prepare_widget_textures(row);
+        }
         menu
     }
 
@@ -2735,10 +2744,10 @@ impl View<'_> {
     }
     /// The observer panel, `0x5F7E50`: binoculars tinted with the kingdom's
     /// colour (`0x5F7150`, `SelectObservingKingdom <i>`) for up to 10 kingdoms
-    /// from the page start, a page arrow when more follow or the world's list
-    /// is longer than 11 (GWorld+0x158, every shot of a four-kingdom film
-    /// shows it, so the list holds its null slots too: [I], the same 16 slots
-    /// as the score graph), and the globe with no argument in its slot.
+    /// from the page start. The page arrow also accounts for unused major
+    /// slots in the original creator list (GWorld+0x158). A four-player
+    /// scenario can fit on one page even when a generated map with the
+    /// same number of active players has a second page.
     fn observer_panel(&self) -> Vec<Option<HudAction>> {
         let mut v: Vec<Option<HudAction>> = vec![None; 12];
         let Some(w) = self.world() else { return v };
@@ -2749,7 +2758,13 @@ impl View<'_> {
             let Some(k) = w.kingdoms.iter().find(|k| k.id == *id) else { continue };
             v[slot] = button(&o.kingdom.texture, format!("SelectObservingKingdom {slot}"), Some(k.color.map(|c| c as f32 / 255.0)));
         }
-        if let Some(i) = usize::try_from(o.page.index).ok().filter(|i| *i < 12) {
+        let authored_slots = self.battle.and_then(|b| b.film.as_ref()).map_or_else(
+            || w.map.slots.iter().filter(|k| !k.independent).count(),
+            |p| p.film().header.creator_kingdoms.iter().filter(|k| !k.independent).count(),
+        );
+        if (more.is_some() || self.observer_page != 0 || authored_slots > 11)
+            && let Some(i) = usize::try_from(o.page.index).ok().filter(|i| *i < 12)
+        {
             v[i] = button(&o.page.texture, format!("SelectObservingKingdomPage {}", more.unwrap_or(0)), None);
         }
         if let Some(i) = usize::try_from(o.no_kingdom.index).ok().filter(|i| *i < 12) {
@@ -3642,6 +3657,10 @@ mod hotkey_tests {
         for panel in ["menutile", "messageboxtile"] {
             assert_eq!(hints.iter().filter(|(path, _, _)| path.to_ascii_lowercase().contains(panel)).count(), 6);
         }
+        for row in ["listselected", "listhighlight"] {
+            assert_eq!(hints.iter().filter(|(path, _, _)| path.to_ascii_lowercase().contains(row)).count(), 2);
+        }
+        assert!(loader.root.children.is_empty());
 
         // Hold the worker until after a live click. Even a slow preparation
         // must leave Escape usable and never replace an already open modal.
@@ -3737,6 +3756,35 @@ mod hotkey_tests {
         let world = World::new_skirmish(data, map.into(), &setup).unwrap();
         let ui = Ui::new(aa_ui::fs::DataRoot::expanded(&root.join("reconstruction")), aa_ui::layout::Screen { width: 1600, height: 900 });
         (world, ui)
+    }
+
+    #[test]
+    #[ignore = "requires AA_GAME_ROOT and the supplied Expanded HUD"]
+    fn observer_number_keys_match_buttons_and_switch_the_view_only() {
+        let (world, mut ui) = supplied_hud_skirmish();
+        let mut b = Battle::new(world, 0);
+        b.observe();
+        let mut hud = GameHud::show(&mut ui, Some(&b));
+        let shown = |ui: &Ui, path| ui.widget(path).is_some_and(|w| w.flags & 1 != 0);
+        assert!(!shown(&ui, "Root/Game/EconomyBar"));
+        assert!(!shown(&ui, "Root/Game/FactionExperience"));
+        assert!(hud.slot_commands[10].is_none());
+
+        for (step, (key, slot, view)) in [
+            (KeyCode::Digit1, 0, Some(0)), (KeyCode::Digit2, 1, Some(1)), (KeyCode::Digit0, 11, None)
+        ].into_iter().enumerate() {
+            let click = hud.slot_commands[slot].clone().unwrap();
+            let expected = Some(vec![GameAction::ObserveKingdom(view)]);
+            assert_eq!(hud.hotkey(&mut ui, key), expected);
+            assert_eq!(hud.command(&mut ui, &click), expected);
+            b.set_view_kingdom(view);
+            ui.update((step as u64 + 1) * 1000);
+            hud.update(&mut ui, &b);
+            assert_eq!(b.view_kingdom(), view);
+            assert_eq!(b.local_kingdom(), None);
+            assert_eq!(shown(&ui, "Root/Game/EconomyBar"), view.is_some());
+            assert_eq!(shown(&ui, "Root/Game/FactionExperience"), view.is_some());
+        }
     }
 
     #[test]

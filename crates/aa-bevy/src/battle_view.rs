@@ -1442,12 +1442,15 @@ impl TowSample {
             // collision trailer was committed on the incoming heading
             // (5771B0), before this final turn. Clamping that backwards
             // drawbar to 90° leaves it broadside. Re-seat it on the last
-            // travel line behind the visible hitch, including both ground
-            // samples. Keep ordinary pivots and moving turns unchanged.
-            let pose = if self.parked && along < -1e-4 && heading.dot(f) < 0.0
-                && Vec2::from_angle(prev.facing).dot(f) < 0.0
-            {
-                let dir = (-travel).normalize_or(f);
+            // travel line behind the visible hitch.
+            let reverse = along < -1e-4 && heading.dot(f) < 0.0
+                && Vec2::from_angle(prev.facing).dot(f) < 0.0;
+            // A quarter turn can leave the collision centre ahead of the
+            // hitch even with a valid heading. Keep that heading, but take
+            // both ground samples behind the drawn hitch (45CF48).
+            let ahead = heading.dot(f) >= 0.0 && (center - h.truncate()).dot(heading) > 0.0;
+            let pose = if self.parked && (reverse || ahead) {
+                let dir = if reverse { (-travel).normalize_or(f) } else { heading.normalize_or(f) };
                 (h.truncate() + view::rot2d(state.hitch.truncate(), dir), dir)
             } else {
                 (center, heading)
@@ -1623,6 +1626,13 @@ impl ActorView {
     /// A trailer has its own wheel tracks but no independent ActorView.
     pub(crate) fn trailer_track_positions(&self) -> Option<(Vec3, Vec2)> {
         Some(self.look.trailer.as_ref()?.state.track_positions())
+    }
+
+    /// Render-space placement of the interpolated trailer, for its own sockets.
+    pub(crate) fn trailer_matrix(&self) -> Option<Mat4> {
+        let model = self.look.trailer.as_ref()?.state.matrix();
+        let c = view::to_render_basis();
+        Some(c * model * c.inverse())
     }
 }
 
@@ -2864,6 +2874,41 @@ mod blend_tests {
         let parked = run(sample);
         assert!(parked.distance(Vec2::from_angle(-0.050_175)) < 0.001);
         assert!(run(TowSample { parked: false, ..sample }).dot(f).abs() < 1e-5);
+    }
+
+    #[test]
+    fn parked_turn_samples_the_drawn_axle_slope_and_keeps_its_heading() {
+        // Southern Europe, ticks 2579/2580. The collision centre still
+        // lies on the high side of the slope after a 90° stop turn.
+        let before = Placement {
+            origin: Vec3::new(350.910_92, 157.755_1, 5.21),
+            facing: -2.883_37, up: Vec3::Z, rise: None,
+        };
+        let after = Placement {
+            origin: Vec3::new(350.853_88, 157.740_04, 5.169_018),
+            facing: 1.829_023_1, ..before
+        };
+        let hitch = Vec3::new(-0.018, 1.771, 0.528);
+        let h = after.matrix().transform_point3(hitch);
+        let f = Vec2::from_angle(after.facing);
+        let dir = Vec2::from_angle(112.04_f32.to_radians());
+        let registered = Some((after.origin.truncate() + Vec2::new(2.116, -0.467), dir));
+        let run = |parked| {
+            let mut state = Trailer::spawn(
+                before.origin, Vec2::from_angle(before.facing), [0., -1.8, 0.5], [0., 1., 0.5],
+                Vec3::new(0., -1.029, 0.5), [Vec2::new(-0.75, -1.25), Vec2::new(0.75, -1.25)],
+            );
+            let sample = TowSample { truck: after, parked, registered };
+            sample.advance(before, &mut state, hitch, |p| if p.y < 155.0 { 4.9 } else { 5.5 });
+            state.mirror(h, f, 1.);
+            let m = state.matrix();
+            assert!(m.transform_point3(state.hitch).distance(h) < 1e-4);
+            let forward = m.transform_vector3(Vec3::NEG_Y);
+            assert!(forward.truncate().normalize().distance(dir) < 1e-4);
+            forward.z
+        };
+        assert!(run(true) > 0.1);
+        assert!(run(false) < -0.1);
     }
 
     #[test]

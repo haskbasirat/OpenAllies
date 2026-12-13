@@ -218,6 +218,8 @@ impl Script {
         if let Some(k) = step.get("key").and_then(|v| v.as_str()) {
             if let Some(code) = key_code(k) {
                 typed.push((code, None));
+            } else {
+                error!("script: unknown key {k:?}");
             }
             self.next();
             return;
@@ -232,6 +234,11 @@ impl Script {
 }
 
 fn key_code(name: &str) -> Option<KeyCode> {
+    // Number-row observer and control-group hotkeys, as a key name
+    // ("Digit1") or as a single digit ("1"). Do not synthesize text.
+    if let Some(key) = super::front::digit_key(name.strip_prefix("Digit").unwrap_or(name)) {
+        return Some(key);
+    }
     Some(match name {
         "Escape" => KeyCode::Escape,
         "Enter" => KeyCode::Enter,
@@ -265,6 +272,22 @@ fn key_code(name: &str) -> Option<KeyCode> {
         }
         _ => return None,
     })
+}
+
+#[test]
+fn number_row_keys_support_both_spellings_without_aliasing_the_keypad() {
+    let row = [
+        KeyCode::Digit0, KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4,
+        KeyCode::Digit5, KeyCode::Digit6, KeyCode::Digit7, KeyCode::Digit8, KeyCode::Digit9,
+    ];
+    for (n, code) in row.into_iter().enumerate() {
+        assert_eq!(key_code(&format!("Digit{n}")), Some(code));
+        assert_eq!(key_code(&n.to_string()), Some(code));
+    }
+    for invalid in ["Digit", "DigitA", "Digit10", "10", "Numpad1"] {
+        assert_eq!(key_code(invalid), None);
+    }
+    assert_eq!(key_code("KeyP"), Some(KeyCode::KeyP));
 }
 
 /// The events of this frame that tell how a side plays, as log lines of a scripted run.

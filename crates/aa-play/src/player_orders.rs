@@ -1138,13 +1138,26 @@ pub mod native {
         let Some(c) = w.command else {
             let excluded = units.len() > 1;
             let fields = crate::orders::guess::Fields { flags: w.flags, target: w.word };
-            let mut out = Vec::new();
+            // The point belongs to the selection. Dispatching the guesses as
+            // single-unit Moves loses the centre before 0x4ED360 can spread
+            // them. Keep adjacent point Moves together, as the film mapper does.
+            let mut batches: Vec<(u32, Vec<Unit>)> = Vec::new();
             for u in units {
                 if let Some(index) = crate::orders::guess::guess(world, u, fields, excluded) {
-                    let mut one = w.clone();
-                    one.command = Some(index);
-                    out.extend(decode_command(world, tables, kingdom, &one, vec![u])?);
+                    if index == command::MOVE && has(POSITION) && !has(WORD)
+                        && let Some((command::MOVE, batch)) = batches.last_mut()
+                    {
+                        batch.push(u);
+                    } else {
+                        batches.push((index, vec![u]));
+                    }
                 }
+            }
+            let mut out = Vec::new();
+            for (index, batch) in batches {
+                let mut one = w.clone();
+                one.command = Some(index);
+                out.extend(decode_command(world, tables, kingdom, &one, batch)?);
             }
             return Ok(out);
         };
@@ -1159,7 +1172,13 @@ pub mod native {
                 None => Vec::new(),
             },
             command::KILL | command::MOVE if has(POSITION) && !has(WORD) => {
-                vec![Command::Move { kingdom, units, to: point(w.position), attack_move: c == command::KILL }]
+                let mut out = Vec::new();
+                let aux = point(w.auxiliary);
+                if c == command::MOVE && has(AUXILIARY) && aux != Vec2::ZERO {
+                    out.push(Command::Order { kingdom, units: units.clone(), order: crate::orders::ActorOrder::Facing { aux } });
+                }
+                out.push(Command::Move { kingdom, units, to: point(w.position), attack_move: c == command::KILL });
+                out
             }
             command::MOVE if has(WORD) => match target() {
                 Some(t) => vec![Command::Follow { kingdom, units, target: t }],

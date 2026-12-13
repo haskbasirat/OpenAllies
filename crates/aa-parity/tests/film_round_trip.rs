@@ -263,7 +263,7 @@ fn first_difference(a: &Snapshot, b: &Snapshot, w: &World) -> String {
 struct Recorded {
     path: PathBuf,
     digests: Vec<TickDigest>,
-    snapshots: Vec<Snapshot>,
+    snapshots: Vec<(usize, Snapshot)>,
     world: World,
     stats: recording::RecordingStats,
     kinds: BTreeSet<&'static str>,
@@ -356,15 +356,17 @@ fn record(mut world: World, session: &FilmSession, name: &str, ticks: u32, scrip
     let mut recorder = Recorder::new(&world, registries(), Some((file, opened)));
     let mut digests = Vec::new();
     let mut snapshots = Vec::new();
+    let snapshot_start = std::env::var("AA_ROUND_TRIP_SNAPSHOT_START").ok().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
     let mut kinds = BTreeSet::new();
     for t in 0..ticks {
         let commands = if scripted { Script::commands(&world, t, 0) } else { Vec::new() };
         kinds.extend(commands.iter().chain(world.sai_orders.iter()).map(kind));
         recorder.step(&mut world, commands);
         digests.push(digest(&world));
-        // Only to name a first difference; a long battle keeps the first ones.
-        if t < SNAPSHOT_TICKS {
-            snapshots.push(snapshot(&world));
+        // The full digests are always checked. Keep detailed snapshots
+        // within a bounded window so late mismatches can also be diagnosed.
+        if t >= snapshot_start && t - snapshot_start < SNAPSHOT_TICKS {
+            snapshots.push((t as usize, snapshot(&world)));
         }
         // A film has no end of its own; the trace log need not grow for hours.
         world.trace.digests.clear();
@@ -414,7 +416,8 @@ fn replay_film(path: &Path, recorded: &Recorded) {
         if let (None, Some(r)) = (&first, recorded.digests.get(step)) {
             let d = digest(&world);
             if (r.world, r.rng_state, r.s_end, r.s_hash) != (d.world, d.rng_state, d.s_end, d.s_hash) {
-                let at = recorded.snapshots.get(step).map_or_else(|| "(no snapshot kept)".to_owned(), |s| first_difference(s, &snapshot(&world), &world));
+                let at = recorded.snapshots.iter().find(|(t, _)| *t == step)
+                    .map_or_else(|| "(no snapshot kept)".to_owned(), |(_, s)| first_difference(s, &snapshot(&world), &world));
                 first = Some((step, *r, d, at));
             }
         }
@@ -685,6 +688,31 @@ fn stock_map_round_trip() {
         assert!(recorded.kinds.contains(k), "the battle never issued {k}");
     }
     replay_film(&recorded.path, &recorded);
+}
+
+#[test]
+#[ignore = "reads the supplied map and game data; set AA_GAME_ROOT"]
+fn stock_film_keeps_commander_experience_with_and_without_staging() {
+    let root = game_root();
+    let map = Arc::new(GameMap::load_with(&root, MAP, &data()).unwrap());
+    let setup = setup(&map, Controller::Human, 0x1234_5678, 1);
+    let picks = vec![StartPick { random_nation: false, random_general: true }; setup.players.len()];
+    let mut world = build(map, &setup, &picks);
+    let mut session = session(FilmSource::Map { id: MAP.into() }, &setup, &picks, Some(0));
+    let metadata = recording::FilmData::load(&root).unwrap();
+    let check = |w: &World, s: &FilmSession, expected: f32| {
+        let header = metadata.prelude(w, &root, s).unwrap().header;
+        for table in [header.rules, header.creator.rules] {
+            let xp = table.rules.iter().find(|r| String::from_utf16_lossy(&r.key).eq_ignore_ascii_case("StartingExperience")).unwrap();
+            assert_eq!((xp.kind, xp.value), (2, expected.to_bits()));
+        }
+    };
+    let initial = aa_play::special_ops::experience(&world, 1).unwrap().0;
+    check(&world, &session, initial);
+    aa_play::special_ops::set_starting_experience(&mut world, 125.0);
+    check(&world, &session, 125.0);
+    session.rules = vec![("StartingExperience".into(), 2, 0.0f32.to_bits())];
+    check(&world, &session, 0.0);
 }
 
 /// A stock map with only the computers giving orders (the first slot idle): the

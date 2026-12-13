@@ -203,7 +203,7 @@ fn resting_property_refreshes_credit_on_first_grant_and_final_removal() {
     ms.ensure(&world);
     ms.actors[asleep as usize].resting = true;
     let rules = MoveRules::from_data(&world.data);
-    let mut host = Regiment { ms: &mut ms, world: &mut world, rules, o: 0, resetting: false, resuming_from_engage: false };
+    let mut host = Regiment { ms: &mut ms, world: &mut world, rules, o: 0, resetting: false, resuming_from_engage: false, activating_direct_attack: false };
     // 2857 entered resting on the final queue of tick 5957. Its
     // next eligible maintenance is exactly 480 ticks later.
     host.world.time = 5957.0 * crate::DT;
@@ -280,7 +280,7 @@ fn a_stopped_follow_reports_resting_only_on_move_think() {
     ms.orgs[1].order.active = true;
     let rules = MoveRules::from_data(&world.data);
     let publish = |ms: &mut MovementState, w: &mut World| {
-        let mut host = Regiment { ms, world: w, rules, o: 0, resetting: false, resuming_from_engage: false };
+        let mut host = Regiment { ms, world: w, rules, o: 0, resetting: false, resuming_from_engage: false, activating_direct_attack: false };
         cm::CompanyThinkWorld::mind_virtual_b8(&mut host).unwrap();
         morale::refresh_efficiency_targets(w);
         assert_eq!(morale::regiment_state(w, 0), RegimentState::Move);
@@ -687,6 +687,9 @@ pub(super) struct Regiment<'w> {
     resetting: bool,
     /// One 523080 re-entry inside 52A470 before Reform replaces Engage.
     resuming_from_engage: bool,
+    /// Mind +20 command kind 0 during a Kill replacement, before the
+    /// incoming order is reflected by state_changed.
+    activating_direct_attack: bool,
 }
 
 /// Run `f` on `o`'s Mind with the arena out of its store.
@@ -694,7 +697,7 @@ fn with_regiment<T>(ms: &mut MovementState, world: &mut World, rules: MoveRules,
     ensure(ms, world, o);
     let mut arena = std::mem::take(&mut world.books.minds.arena);
     let r = {
-        let mut host = Regiment { ms, world, rules, o, resetting: false, resuming_from_engage: false };
+        let mut host = Regiment { ms, world, rules, o, resetting: false, resuming_from_engage: false, activating_direct_attack: false };
         f(&mut host, &mut arena)
     };
     world.books.minds.arena = arena;
@@ -1429,7 +1432,7 @@ fn routing_members_leave_their_own_engagement_in_slot_order() {
     ms.orgs[0].order.active = true;
     ms.orgs[0].order.speed = speed_cap(&mut ms.speeds, &world, Owner::Org(0));
     let rules = MoveRules::from_data(&world.data);
-    let mut host = Regiment { ms: &mut ms, world: &mut world, rules, o: 0, resetting: false, resuming_from_engage: false };
+    let mut host = Regiment { ms: &mut ms, world: &mut world, rules, o: 0, resetting: false, resuming_from_engage: false, activating_direct_attack: false };
     host.run_on_fields(|fields, host| {
         for &id in &members {
             let member = host.member(id);
@@ -2066,7 +2069,7 @@ pub(super) fn list_member(ms: &mut MovementState, o: OrgId, member: ActorId) {
 
 /// Mind +0x14C `0x51F7A0` from the leader's node reached, inside the element's Mind.
 pub(super) fn leader_node_reached(ms: &mut MovementState, world: &mut World, rules: MoveRules, o: OrgId, leader: ActorId, leader_nodes: usize, a: &mut Arena) {
-    let mut host = Regiment { ms, world, rules, o, resetting: false, resuming_from_engage: false };
+    let mut host = Regiment { ms, world, rules, o, resetting: false, resuming_from_engage: false, activating_direct_attack: false };
     if let Err(e) = node_reached(&mut host, leader, leader_nodes, a) {
         ms_note(&mut host, format!("regiment {o} node: {e}"));
     }

@@ -1339,11 +1339,55 @@ pub fn open_film(
     data: &FilmData,
     sync: SyncMode,
 ) -> Result<(World, FilmPlayer), FilmFailure> {
+    open_on_installation(path, data, sync, false)
+}
+
+/// The interactive film viewer can use the stock release bundled with the
+/// installation. Keep verification tools bound to their selected release.
+/// Only definitions change for a stock film. Maps and saves still resolve
+/// relative to its original profile, and art uses the installed game cache.
+pub fn open_viewer_film(
+    path: &Path,
+    data: &FilmData,
+    sync: SyncMode,
+) -> Result<(World, FilmPlayer), FilmFailure> {
+    open_on_installation(path, data, sync, true)
+}
+
+fn stock_film_data(data: &FilmData, version: &str, application: &str) -> Option<FilmData> {
+    if version != "1.0.5.0" || application != "A&A" || data.force_playback || data.definition_overlay().is_some() {
+        return None;
+    }
+    let stock = data.game_root.join("reconstruction/assets/original/Data");
+    if !stock.join("index_aa.lst").is_file()
+        || version_var(&data.game_root, Some(&stock)).ok()?.as_str() != version
+    {
+        return None;
+    }
+    let mut selected = data.clone();
+    selected.overlay = Some(stock);
+    selected.preloaded = Preloaded::default();
+    Some(selected)
+}
+
+fn open_on_installation(
+    path: &Path,
+    profile: &FilmData,
+    sync: SyncMode,
+    viewer: bool,
+) -> Result<(World, FilmPlayer), FilmFailure> {
     let name = file_title(path);
     let missing = || FilmFailure::MissingFile { name: name.clone() };
     let bytes = std::fs::read(path).map_err(|_| missing())?;
     let head = film::read_header(bytes.clone()).map_err(|_| missing())?;
     let create_world = |detail: String| FilmFailure::CreateWorld { detail };
+    let header = &head.header.map_header;
+    let stock = if viewer {
+        stock_film_data(profile, &utf16(&header.string_58), &utf16(&header.string_5c))
+    } else {
+        None
+    };
+    let data = stock.as_ref().unwrap_or(profile);
     let set = data_set(data).map_err(|e| create_world(format!("the data set: {e:#}")))?;
     if !header_factions_defined(&head.header, &set.registries) {
         return Err(missing());
@@ -1359,7 +1403,7 @@ pub fn open_film(
             }
         }
     }
-    let source = find_source(&head.header, data, Some(&set.registries.rmc_ids)).ok_or_else(|| {
+    let source = find_source(&head.header, profile, Some(&set.registries.rmc_ids)).ok_or_else(|| {
         FilmFailure::SourceMapMissing {
             source: utf16(&head.header.map_header.string_38).replace('\\', "/"),
         }
@@ -1379,7 +1423,7 @@ pub fn open_film(
     let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         create_film_world(&film, &head, &source, data, &set, sync)
     }));
-    let (world, scene, notes) = match built {
+    let (world, scene, mut notes) = match built {
         Ok(Ok(built)) => built,
         Ok(Err(e)) => return Err(e),
         Err(panic) => {
@@ -1391,6 +1435,9 @@ pub fn open_film(
             return Err(create_world(format!("the world's creation panicked: {text}")));
         }
     };
+    if stock.is_some() {
+        notes.push(format!("Using the installed stock {} definitions for this recording", set.version));
+    }
     let driver = FilmDriver::new(&film, &world);
     let view_locked = !head.header.map_header.string_3c.is_empty();
     let player = FilmPlayer {
@@ -1639,6 +1686,28 @@ mod tests {
         assert_eq!((t.hour, t.minute, t.second), (0, 53, 7));
         // 2026-10-24 was a Saturday.
         assert_eq!(system_time(0x01dd_63cd_cf27_1245).day_of_week, 6);
+    }
+
+    #[test]
+    fn viewer_uses_matching_stock_definitions_without_overriding_profile_or_forcing_playback() {
+        let root = std::env::temp_dir().join(format!("aa-viewer-{}-{}", std::process::id(), std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let stock = root.join("reconstruction/assets/original/Data");
+        std::fs::create_dir_all(&stock).unwrap();
+        std::fs::write(stock.join("index_aa.lst"), "").unwrap();
+        std::fs::write(stock.join("AVars_version.tgi"), "[Vars]\n{\nstring Version = 1.0.5.0\n}\n").unwrap();
+        let profile = root.join("profile/data");
+        let data = FilmData::for_film(&root, &profile.join("Films/game.RFM"));
+        let selected = stock_film_data(&data, "1.0.5.0", "A&A").unwrap();
+        assert_eq!(selected.definition_overlay(), Some(stock.as_path()));
+        assert!(!selected.force_playback);
+        assert_eq!(data.overlay.as_ref(), Some(&profile));
+        assert!(stock_film_data(&data, "1.0.5.16", "A&A").is_none());
+        assert!(stock_film_data(&data, "1.0.5.0", "other").is_none());
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join("index_aa.lst"), "").unwrap();
+        assert!(stock_film_data(&data, "1.0.5.0", "A&A").is_none());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// 0x68E340: the first units of the name against `last_film_filename`,

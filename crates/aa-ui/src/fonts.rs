@@ -4,10 +4,8 @@
 //! * TrueType faces (`*.TTF`, GDI+ private collection, `GdipCreateFont(px,
 //!   UnitPoint)`, `GdipMeasureString` with GenericTypographic | 0x800):
 //!   cell = (ceil(adv * em / upem), ceil((hhea asc - desc + gap) * em /
-//!   upem)) with em = px * 96 / 72 in f32 steps. The research subagent
-//!   checked this formula against live GDI+ for every character 32..383 at
-//!   8..48 px (one difference: U+00AD). Every code point has a cell (no
-//!   coverage check in the GDI+ path).
+//!   upem)) with em = px * (96 / 72) in f32 steps. Every code point
+//!   has a cell (no coverage check in the GDI+ path).
 //! * Other faces (Arial: GDI `CreateFontW(-px ...)`,
 //!   `GetTextExtentPoint32W`): hinted cells baked from GDI on the build
 //!   machine (research/phase8-ui/gdi_metrics.py ->
@@ -25,6 +23,14 @@ use crate::rtext::{Glyph, GlyphTable};
 use crate::text::{FontDef, FontFace, TtfMetrics};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
+
+/// UnitPoint measurement at 96 dpi. Round the conversion scale to
+/// binary32 first. At 14 points, a 375/1000 em advance then measures
+/// 7.0000005 pixels, matching the 8-pixel advance in the 16.1 loading
+/// screen. Multiplying by 96 before dividing by 72 loses that pixel.
+fn point_em(px: i32) -> f32 {
+    px as f32 * (96.0f32 / 72.0f32)
+}
 
 /// A special glyph definition (`Glyph` template, loader `0x493500`).
 #[derive(Clone, Debug, PartialEq)]
@@ -116,7 +122,7 @@ impl UiFont {
                     return None;
                 }
                 let ch = char::from_u32(c)?;
-                let em = (self.face.px as f32 * 96.0f32) / 72.0f32;
+                let em = point_em(self.face.px);
                 let upem = m.units_per_em as f32;
                 let w = ((m.advance_units(ch) as f32 * em) / upem).ceil() as u16;
                 let h = (((m.hhea_ascent as f32 - m.hhea_descent as f32 + m.hhea_gap as f32) * em) / upem).ceil() as u16;
@@ -198,7 +204,7 @@ impl UiFonts {
             // font+0xC: widest padded cell + 2 (0x707833, 0x708F66)
             let widest = match &font.kind {
                 Kind::GdiPlus(m) => {
-                    let em = (font.face.px as f32 * 96.0f32) / 72.0f32;
+                    let em = point_em(font.face.px);
                     ((m.max_advance() as f32 * em) / m.units_per_em as f32).ceil() as i32 + font.pad() as i32
                 }
                 Kind::Gdi { bold, px } => gdi_table().get(&(*bold, *px)).map(|f| f.widest as i32 + font.pad() as i32).unwrap_or(0),
@@ -233,5 +239,27 @@ impl GlyphTable for UiFonts {
     }
     fn own_color(&self, c: u32) -> bool {
         self.own.get(&c).copied().unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{fs::DataRoot, layout::Screen, ui::Ui};
+
+    #[test]
+    fn menu_label_advances_follow_the_supplied_screen_sizes() {
+        // The 1024, 1600 and 1920 menu captures have different point
+        // sizes. The middle size lands on a rounding boundary.
+        for (width, height, status, version) in [(1024, 768, 87, 64), (1600, 900, 101, 70), (1920, 1080, 122, 87)] {
+            let fonts = Ui::new(DataRoot::workspace_default(), Screen { width, height }).ui_fonts();
+            let small = fonts.id("small");
+            let advance = |s: &str| s.chars().map(|c| fonts.glyph(small, c as u32).unwrap().advance()).sum::<i32>();
+            assert_eq!(advance("Finished Loading"), status, "loading status at {width}x{height}");
+            assert_eq!(advance("1.0.5.16 AA"), version, "version at {width}x{height}");
+            if height == 900 {
+                assert_eq!(advance("Battle of Kursk"), 94);
+            }
+        }
     }
 }
