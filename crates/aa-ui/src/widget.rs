@@ -394,14 +394,23 @@ impl Widget {
     /// Propagate the effective visible (bit 1, `0x5EFB00`) and effective
     /// enabled (bit 19, `0x5EFB30`) flags from the parent.
     pub fn update_effective(&mut self, parent_visible: bool, parent_enabled: bool) {
+        let _ = self.update_effective_changed(parent_visible, parent_enabled);
+    }
+
+    /// Same as [`Self::update_effective`], returning `true` when any widget's
+    /// effective visible or enabled bit changed.
+    pub(crate) fn update_effective_changed(&mut self, parent_visible: bool, parent_enabled: bool) -> bool {
         let vis = parent_visible && self.flags & 1 != 0;
         let en = parent_enabled && self.flags & 4 != 0;
-        self.flags = (self.flags & !(widget_flag::SHOWN | widget_flag::ENABLED))
+        let next = (self.flags & !(widget_flag::SHOWN | widget_flag::ENABLED))
             | if vis { widget_flag::SHOWN } else { 0 }
             | if en { widget_flag::ENABLED } else { 0 };
+        let mut changed = next != self.flags;
+        self.flags = next;
         for c in &mut self.children {
-            c.update_effective(vis, en);
+            changed |= c.update_effective_changed(vis, en);
         }
+        changed
     }
 
     /// Load this widget and its code-created children.

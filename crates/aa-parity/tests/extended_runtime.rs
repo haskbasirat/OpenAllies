@@ -109,8 +109,9 @@ fn extended_battle_matches_every_checkpoint_and_final_rng() {
                 let Some(Thing::Org(o)) = world.ids.thing(2983) else { panic!("lost addressee") };
                 assert_eq!(aa_play::morale::regiment_state(&world, o), aa_play::morale::RegimentState::Exhausted);
                 assert!(playback.stats().dropped.is_empty());
+                assert!(playback.stats().gated.is_empty());
             }
-            8686 => assert_eq!(playback.stats().dropped.get("default order: unit guessed nothing"), Some(&1)),
+            8686 => assert_eq!(playback.stats().gated.get("default order: unit guessed nothing"), Some(&1)),
             8772 => assert_eq!(member(2849).health.to_bits(), 0x42f34c9a),
             8773 => {
                 for id in [2846, 2986] {
@@ -118,7 +119,7 @@ fn extended_battle_matches_every_checkpoint_and_final_rng() {
                     assert_eq!(aa_play::morale::regiment_state(&world, o), aa_play::morale::RegimentState::Rout);
                 }
             }
-            8774 => assert_eq!(playback.stats().dropped.get("default order: unit guessed nothing"), Some(&3)),
+            8774 => assert_eq!(playback.stats().gated.get("default order: unit guessed nothing"), Some(&3)),
             // The HQ reacquires on the next cycle after the old target dies.
             8806 => {
                 assert_eq!(member(2849).health.to_bits(), 0x42c94c9a);
@@ -184,6 +185,7 @@ fn extended_battle_matches_every_checkpoint_and_final_rng() {
     assert_eq!(stats.first_mismatch, None);
     assert_eq!((stats.checkpoints_matched, stats.checkpoints_checked), (249, 249));
     assert_eq!(stats.commands, 70);
-    assert_eq!(stats.dropped.values().sum::<u64>(), 3);
+    assert!(stats.dropped.is_empty());
+    assert_eq!(stats.gated.values().sum::<u64>(), 3);
     assert!(stats.unresolved.is_empty() && stats.no_equivalent.is_empty() && stats.refused.is_empty());
 }

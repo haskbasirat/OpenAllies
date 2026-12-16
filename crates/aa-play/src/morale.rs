@@ -184,14 +184,14 @@ fn state_in(world: &World, st: &CombatState, id: OrgId) -> RegimentState {
     if o.engaging() {
         return RegimentState::Engage;
     }
+    if crate::orders::guarding(world, id) {
+        return RegimentState::Guard;
+    }
     match o.task {
         Some(combat::tasks::Task::Bombard(_)) => return RegimentState::Bombard,
         Some(combat::tasks::Task::Repair(_)) => return RegimentState::Repair,
         Some(combat::tasks::Task::Construct { .. }) => return RegimentState::Construct,
         None => {}
-    }
-    if crate::orders::guarding(world, id) {
-        return RegimentState::Guard;
     }
     if crate::orders::exploring(world, id) {
         return RegimentState::Explore;

@@ -309,6 +309,8 @@ pub struct FilmStats {
     pub refused: BTreeMap<String, u64>,
     /// Order fields aa-play's `Command` cannot carry, by name.
     pub dropped: BTreeMap<String, u64>,
+    /// Orders or targets natively ignored by delivery gates (command mask, empty default guess, gone slot).
+    pub gated: BTreeMap<String, u64>,
     /// Commands that reached the world.
     pub commands: u64,
     /// Orders under a player the film session does not have.
@@ -473,6 +475,9 @@ impl FilmPlayer {
         }
         for (name, count) in &self.driver.mapper.dropped {
             self.stats.dropped.insert((*name).to_owned(), u64::from(*count));
+        }
+        for (name, count) in &self.driver.mapper.gated {
+            self.stats.gated.insert((*name).to_owned(), u64::from(*count));
         }
         events
     }

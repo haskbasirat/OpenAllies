@@ -132,7 +132,7 @@ pub fn single_player_menu(ui: &mut Ui) {
 /// `ready` shows the ReadyButton (hidden at 0x6E8BDF until loading ends).
 pub fn loading_screen(ui: &mut Ui, ready: bool) {
     ui.clear();
-    ui.depth_mode = crate::ui::DepthMode::TwoLists;
+    ui.set_depth_mode(crate::ui::DepthMode::TwoLists);
     let mut ls = w(C::Interface, "UI/Loading/loading_screen.tgi:LoadingScreen", false);
     ls.add_child(w(C::Label, "/MapNameLabel", false));
     ls.add_child(w(C::Label, "/MapDescriptionLabel", false));

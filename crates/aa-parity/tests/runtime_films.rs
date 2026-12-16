@@ -176,7 +176,7 @@ fn supplied_current_films_reach_their_last_record() {
         world.trace.observations = Some(Vec::new());
         for index in 0..=ticks {
             world.trace.observations.as_mut().unwrap().clear();
-            let before = player.stats().dropped.values().sum::<u64>();
+            let before = player.stats().gated.values().sum::<u64>();
             let blocked = if n == 0 { unavailable_retreat(index) } else { None };
             if let Some((id, state)) = blocked {
                 let Some(aa_play::ids::Thing::Org(o)) = world.ids.thing(id) else {
@@ -217,9 +217,10 @@ fn supplied_current_films_reach_their_last_record() {
                     ended = Some(out_of_sync);
                 }
             }
-            let dropped = player.stats().dropped.values().sum::<u64>() - before;
-            assert_eq!(dropped, u64::from(blocked.is_some()), "unexpected command disposition at record {index}");
-            confirmed_masks += dropped;
+            let gated = player.stats().gated.values().sum::<u64>() - before;
+            assert_eq!(gated, u64::from(blocked.is_some()), "unexpected command disposition at record {index}");
+            assert!(player.stats().dropped.is_empty(), "unexpected dropped order field at record {index}: {:?}", player.stats().dropped);
+            confirmed_masks += gated;
             if n == 0 {
                 use aa_play::trace::Observation;
                 // Two independent v16.1 playbacks agree on these updates.
@@ -528,7 +529,7 @@ fn supplied_current_films_reach_their_last_record() {
                 let k = world.books.kingdom(kingdom).unwrap();
                 assert_eq!(k.stockpiled[0].to_bits(), 0x4382582a);
             }
-            if !player.stats().dropped.is_empty() {
+            if !player.stats().gated.is_empty() {
                 first_masked.get_or_insert(index);
             }
             if !player.stats().unresolved.is_empty() {
@@ -569,10 +570,11 @@ fn supplied_current_films_reach_their_last_record() {
             // Check both causes, and reject any other dropped command.
             let missing = stats.unresolved.get("retreat: ActorCommand retreat with an empty selection")
                 .copied().unwrap_or(0);
-            let masked = stats.dropped.get("retreat: not in the command mask")
+            let masked = stats.gated.get("retreat: not in the command mask")
                 .copied().unwrap_or(0);
             eprintln!("LastFilm_0 retreats missing={missing} masked={masked} first_masked={first_masked:?}");
-            assert_eq!(stats.dropped.values().sum::<u64>(), masked);
+            assert!(stats.dropped.is_empty());
+            assert_eq!(stats.gated.values().sum::<u64>(), masked);
             assert_eq!(masked, confirmed_masks);
             assert_eq!(masked, 12);
             assert_eq!(missing, 0);
@@ -581,6 +583,7 @@ fn supplied_current_films_reach_their_last_record() {
             assert!(stats.unresolved.is_empty());
             assert!(stats.refused.is_empty());
             assert!(stats.dropped.is_empty());
+            assert!(stats.gated.is_empty());
             assert!(first_refusal.is_none());
         }
         assert!(!player.film_running());

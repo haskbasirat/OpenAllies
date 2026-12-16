@@ -364,22 +364,24 @@ impl aa_mind::World for Stack<'_, '_> {
                 Ok(())
             }
             offsets::SLEEP => {
-                // 0x52FC20: status 2, then 0x4CFC80 unless actor +0x104 bit 1 (the
-                // world's first update; the Mind is built without an Enter here).
+                // 0x52FC20: status 2, then 0x4CFC80 unless actor +0x104 bit 1
+                // (state 0x21, landing: set by 0x563D50, cleared by 0x563E10 case 2).
                 a.state_mut(state)?.status = 2;
-                // Sleep switches the current component. An accepted pending
-                // Move bypasses Sleep, leaving an ongoing ability to finish.
                 let id = self.host.id;
-                if let Some(run) = self.host.world.combat.actor(id).map(|c| &c.performer).filter(|r| r.current) {
-                    let interrupted = run.running();
-                    // Even a finished action can be holding its attack clip.
-                    crate::combat::performer::cancel_world(self.host.world, id);
-                    // 57DCB0 -> Mind +13C (52D9B0) on interruption.
-                    if interrupted {
-                        think_mind_in(self.host.world, id, 0.0);
+                if !crate::character::landing(self.host.world, id) {
+                    // Sleep switches the current component. An accepted pending
+                    // Move bypasses Sleep, leaving an ongoing ability to finish.
+                    if let Some(run) = self.host.world.combat.actor(id).map(|c| &c.performer).filter(|r| r.current) {
+                        let interrupted = run.running();
+                        // Even a finished action can be holding its attack clip.
+                        crate::combat::performer::cancel_world(self.host.world, id);
+                        // 57DCB0 -> Mind +13C (52D9B0) on interruption.
+                        if interrupted {
+                            think_mind_in(self.host.world, id, 0.0);
+                        }
                     }
+                    self.host.deactivate();
                 }
-                self.host.deactivate();
                 Ok(())
             }
             offsets::ENGAGE | offsets::KILL => {
@@ -1828,7 +1830,7 @@ fn movement_tracks_the_regiment_target_with_one_turret_registration() {
 
     let turret = |can_preaim| TurretDef { can_preaim, yaw_rate: 1.0, yaw_half_range: 3.0, ..Default::default() };
     let def = Def {
-        health: 100.0, speed_max: 2.0, turrets: vec![turret(true), turret(false)],
+        health: 100.0, speed_max: 2.0, targetable: true, turrets: vec![turret(true), turret(false)],
         weapons: vec![Weapon { turret: 0, ..Default::default() }, Weapon { turret: 1, ..Default::default() }],
         ..Default::default()
     };
@@ -1873,6 +1875,133 @@ fn movement_tracks_the_regiment_target_with_one_turret_registration() {
         host.world.combat.actors[id as usize].performer.last_ability = Some(1);
         host.component74_target(performer, 1, Some(aim), point, p, a).unwrap();
         assert_eq!(host.world.combat.actors[id as usize].turrets[0].aim, Some(Vec2::Y));
+    });
+}
+
+#[test]
+fn other_turrets_aim_runs_phase0_admission_and_keeps_org_targets() {
+    use crate::combat::{TargetRef, TurretState};
+    use crate::data::{TurretDef, Weapon};
+    use aa_mind::element_move::World as MoveWorld;
+
+    let turret = TurretDef {
+        can_preaim: true,
+        yaw_rate: 1.0,
+        yaw_half_range: 0.4,
+        yaw_half_range_cos: 0.4f32.cos(),
+        ..Default::default()
+    };
+    let def = Def {
+        health: 100.0,
+        speed_max: 2.0,
+        targetable: true,
+        turrets: vec![turret],
+        weapons: vec![Weapon { turret: 0, range: 5.0, targets_required: 1, ..Default::default() }],
+        ..Default::default()
+    };
+    let enemy_def = Def { health: 100.0, speed_max: 2.0, targetable: true, target_flags: 1, ..Default::default() };
+    let data = GameData { defs: vec![def, enemy_def], ..Default::default() };
+    let mut world = World::empty(std::sync::Arc::new(data), Default::default(), 2);
+    let id = world.spawn_actor(0, Some(0), glam::Vec3::ZERO, 0.0);
+    let in_arc_far = world.spawn_actor(1, Some(1), glam::Vec3::new(20.0, 0.0, 0.0), 0.0);
+    let out_of_arc = world.spawn_actor(1, Some(1), glam::Vec3::new(-20.0, 0.0, 0.0), 0.0);
+    let ineligible = world.spawn_actor(0, Some(1), glam::Vec3::new(10.0, 0.0, 0.0), 0.0);
+    world.actors[id as usize].org = Some(0);
+    world.actors[in_arc_far as usize].org = Some(1);
+    world.orgs.push(crate::world::Organization {
+        id: 0, def: 0, kingdom: 0, members: vec![id], hq: None, order: Order::Attack { target: in_arc_far },
+        anchor: Vec2::ZERO, heading: 0.0, morale: 1.0, experience: 0.0, alive: true,
+    });
+    world.orgs.push(crate::world::Organization {
+        id: 1, def: 1, kingdom: 1, members: vec![in_arc_far], hq: None, order: Order::Idle,
+        anchor: Vec2::new(20.0, 0.0), heading: 0.0, morale: 1.0, experience: 0.0, alive: true,
+    });
+    {
+        let mut st = std::mem::take(&mut world.combat);
+        st.prepare(&mut world);
+        world.combat = st;
+    }
+    world.combat.orgs[0].explicit = Some(TargetRef::Org(1));
+    world.combat.actors[id as usize].turrets = vec![TurretState::default()];
+    let mut ms = MovementState::default();
+    ms.ensure(&world);
+    let rules = ms.prepare(&world);
+    with_mind(&mut ms, &mut world, rules, id, |host, p, a| {
+        let performer = MoveWorld::actor(host, id).unwrap().component74.unwrap();
+        let org = MoveWorld::element(host, id).unwrap().organization_actor.unwrap();
+        let mind = MoveWorld::actor(host, org).unwrap().mind.unwrap();
+        // 0x522700 returns the organization target itself, not a member.
+        assert_eq!(host.mind_target(mind, 0x4c, p, a).unwrap(), Some(1 | ORG));
+
+        // 0x57DD90 runs phase-0 admission with check_range=false: out-of-range
+        // eligible target in arc pre-aims, while out-of-arc, recharging, and
+        // filter-rejected targets are rejected even for event kinds 1 and 3.
+        host.component74_target(performer, 1, Some(out_of_arc), bits(Vec2::new(-20.0, 0.0)), p, a).unwrap();
+        assert_eq!(host.world.combat.actors[id as usize].turrets[0].aim, None);
+        host.component74_target(performer, 3, Some(ineligible), bits(Vec2::new(10.0, 0.0)), p, a).unwrap();
+        assert_eq!(host.world.combat.actors[id as usize].turrets[0].aim, None);
+        host.world.actors[id as usize].combat.recharge = vec![2.0];
+        host.component74_target(performer, 1, Some(in_arc_far), bits(Vec2::new(20.0, 0.0)), p, a).unwrap();
+        assert_eq!(host.world.combat.actors[id as usize].turrets[0].aim, None);
+
+        host.world.actors[id as usize].combat.recharge = vec![0.0];
+        host.component74_target(performer, 1, Some(in_arc_far), bits(Vec2::new(20.0, 0.0)), p, a).unwrap();
+        assert_eq!(host.world.combat.actors[id as usize].turrets[0].aim, Some(Vec2::new(20.0, 0.0)));
+
+        // An organization target fails 0x4C8740 without clearing an existing aim.
+        host.component74_target(performer, 1, Some(1 | ORG), bits(Vec2::new(20.0, 0.0)), p, a).unwrap();
+        assert_eq!(host.world.combat.actors[id as usize].turrets[0].aim, Some(Vec2::new(20.0, 0.0)));
+    });
+}
+
+#[test]
+fn landing_state_gates_sleep_deactivation_and_mind_update() {
+    use crate::data::{AnimSet, CharacterDef};
+    use aa_mind::element_update::{self, World as UpdateWorld};
+
+    let def = Def {
+        health: 100.0,
+        speed_max: 2.0,
+        character: Some(CharacterDef {
+            idle_loops: [1, 1],
+            base: AnimSet { first_idle: 1.0, lands: vec![(1.5, 1.0)], ..Default::default() },
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let data = GameData { defs: vec![def], ..Default::default() };
+    let mut world = World::empty(std::sync::Arc::new(data), Default::default(), 1);
+    let id = world.spawn_actor(0, Some(0), glam::Vec3::ZERO, 0.0);
+    let mut ms = MovementState::default();
+    ms.ensure(&world);
+    let rules = ms.prepare(&world);
+    ensure_mind(&mut ms, &mut world, id);
+
+    // 0x563D50 turns on actor state 0x21 (+0x104 bit 1) for mode 2 landing.
+    crate::character::landed(&mut world, id);
+    assert!(crate::character::landing(&world, id));
+    ms.actors[id as usize].mover.active = true;
+    world.schedule_after(crate::scheduler::THINK, Sched::Mind(id), 0, 1.0);
+    with_mind(&mut ms, &mut world, rules, id, |host, p, arena| {
+        {
+            let mut up = Update { host, p, a: arena };
+            assert_eq!(up.actor_state_high(id).unwrap(), 2);
+            // 0x531D30 returns early without touching the Mind while landing.
+            element_update::update(&mut up, MindId(id)).unwrap();
+        }
+        // 0x52FC20 (Sleep::OnEnter) skips 0x4CFC80 deactivation while landing.
+        let sleep = host.state(offsets::SLEEP).unwrap();
+        let mut stack = Stack { host, p };
+        aa_mind::World::enter(&mut stack, sleep, arena).unwrap();
+        assert!(stack.host.ms.actors[id as usize].mover.active);
+    });
+
+    // 0x563E10 mode 2 completion clears actor state 0x21 before resuming idle.
+    crate::character::deliver(&mut world, id, 2);
+    assert!(!crate::character::landing(&world, id));
+    with_mind(&mut ms, &mut world, rules, id, |host, p, arena| {
+        let mut up = Update { host, p, a: arena };
+        assert_eq!(up.actor_state_high(id).unwrap(), 0);
     });
 }
 
@@ -2057,19 +2186,21 @@ impl element_move::World for Host<'_> {
     }
     // Move Think `0x537F0B` asks the regiment's +4C (`0x522700`) for its
     // explicit order, before the next ActionGo. A lone element uses its own.
+    // `0x522700` returns the explicit target actor itself (including an
+    // Organization actor `o | ORG`, which `0x57DD90`'s `0x4C8740` then rejects).
     fn mind_target(&mut self, mind: MindId, slot: u32, _: &mut Payload, _: &mut Arena) -> aa_mind::Result<Option<u32>> {
-        let target = match slot {
-            0x4c if mind.0 & ORG != 0 => self.world.combat.org(mind.0 & !ORG)
-                .and_then(|s| s.explicit)
-                .and_then(|t| crate::combat::representative(self.world, t)),
-            0x4c => self.world.actors.get(mind.0 as usize).and_then(|a| a.combat.target),
-            0x50 => match moving_bombard(self.world, mind) {
-                Some(crate::world::AbilityTarget::Actor(id)) => Some(id),
+        match slot {
+            0x4c if mind.0 & ORG != 0 => Ok(self.world.combat.org(mind.0 & !ORG).and_then(|s| s.explicit).and_then(|t| match t {
+                crate::combat::TargetRef::Org(o) => self.world.orgs.get(o as usize).is_some_and(|org| org.alive).then_some(o | ORG),
+                crate::combat::TargetRef::Actor(id) => alive(self.world, id).then_some(id),
+            })),
+            0x4c => Ok(self.world.actors.get(mind.0 as usize).and_then(|a| a.combat.target).filter(|&id| alive(self.world, id))),
+            0x50 => Ok(match moving_bombard(self.world, mind) {
+                Some(crate::world::AbilityTarget::Actor(id)) if alive(self.world, id) => Some(id),
                 _ => None,
-            },
-            _ => None,
-        };
-        Ok(target.filter(|&id| alive(self.world, id)))
+            }),
+            _ => Ok(None),
+        }
     }
     fn mind_has_location(&mut self, mind: MindId, _: &mut Payload, _: &mut Arena) -> aa_mind::Result<bool> {
         Ok(moving_bombard(self.world, mind).is_some())
@@ -2081,11 +2212,26 @@ impl element_move::World for Host<'_> {
         })
     }
     fn target_point(&mut self, target: u32, property: u32, point: &mut [u32; 2], _: &mut Payload, _: &mut Arena) -> aa_mind::Result<bool> {
-        let Some(seen) = fight::seen_point(self.world, target, (property != u32::MAX).then_some(property)) else { return Ok(false) };
+        let kingdom = (property != u32::MAX).then_some(property);
+        let seen = if target & ORG != 0 {
+            let o = target & !ORG;
+            self.world.orgs.get(o as usize).filter(|org| org.alive).and_then(|org| {
+                org.members.iter().find_map(|&m| fight::seen_point(self.world, m, kingdom)).map(|_| org.anchor)
+            })
+        } else {
+            fight::seen_point(self.world, target, kingdom)
+        };
+        let Some(seen) = seen else { return Ok(false) };
         *point = bits(seen);
         Ok(true)
     }
     fn component74_target(&mut self, id: u32, event_kind: u32, target: Option<u32>, point: [u32; 2], _: &mut Payload, _: &mut Arena) -> aa_mind::Result<()> {
+        // An Organization actor (`target & ORG != 0`) is neither targetable nor
+        // has a BodyComponent, so `0x57DD90` -> `0x4C8F20` -> `0x4C8740` rejects it
+        // without clearing existing pending turret aims.
+        if target.is_some_and(|t| t & ORG != 0) {
+            return Ok(());
+        }
         fight::approach(self.world, id, event_kind, target, vec2(point));
         Ok(())
     }
@@ -2988,8 +3134,8 @@ impl aa_mind::element_update::World for Update<'_, '_> {
         Ok(u32::from(!alive(self.host.world, actor))
             | (u32::from(crate::special_ops::is_paralyzed(self.host.world, actor)) << 6))
     }
-    fn actor_state_high(&mut self, _: ActorId) -> aa_mind::Result<u32> {
-        Ok(0)
+    fn actor_state_high(&mut self, actor: ActorId) -> aa_mind::Result<u32> {
+        Ok(u32::from(crate::character::landing(self.host.world, actor)) << 1)
     }
     /// Step 3: expire failed routes before the current state chooses a target.
     fn expire_bad_targets(&mut self, _: MindId) -> aa_mind::Result<()> {

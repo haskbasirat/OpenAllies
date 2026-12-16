@@ -131,6 +131,35 @@ pub enum MouseButton {
     Right,
 }
 
+/// Snapshot of public scalar configuration fields that affect layout or
+/// rendering, so direct edits to them are folded into [`Ui::visual_generation`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VisualConfig {
+    screen: Screen,
+    reference: [u32; 2],
+    precision: Precision,
+    render_level: i32,
+    depth_mode: DepthMode,
+}
+
+impl VisualConfig {
+    #[inline]
+    fn mix(mut x: u64) -> u64 {
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+
+    fn fingerprint(self) -> u64 {
+        let mut h = Self::mix(((self.screen.width as u32 as u64) << 32) | (self.screen.height as u32 as u64));
+        h = Self::mix(h ^ (((self.reference[0] as u64) << 32) | (self.reference[1] as u64)));
+        let flags = ((self.precision as u64) << 8) | (self.depth_mode as u64);
+        Self::mix(h ^ (((self.render_level as u32 as u64) << 16) | flags))
+    }
+}
+
 pub struct Ui {
     ///Sole UI+D4 random stream.5CAFD0 invokes the actual85D870 constructor;
     ///it is distinct from the authoritative simulation RNG and is not reset
@@ -206,6 +235,14 @@ pub struct Ui {
     pub message_box: Option<crate::message_box::MessageBoxRequest>,
     /// Unconnected game dialog for the current HUD. Contains no request or focus.
     pub(crate) prepared_game_box: Option<Box<crate::message_box::Template>>,
+    /// Monotonic counter bumped whenever visual UI state mutates.
+    visual_gen: u64,
+    /// Generation and config snapshot after the last completed [`Self::layout`].
+    laid_out: Option<(u64, VisualConfig)>,
+    /// [`Self::visual_generation`] after the last completed `sync_labels`.
+    labels_synced: Option<u64>,
+    /// Cached idle `mouse_move` pick: `(visual_generation(), x.to_bits(), y.to_bits())`.
+    pub(crate) last_hover_pick: Option<(u64, u32, u32)>,
 }
 
 /// Path segments of a widget's children: the name, with `#k` appended for
@@ -329,7 +366,117 @@ impl Ui {
             modal: None,
             message_box: None,
             prepared_game_box: None,
+            visual_gen: 1,
+            laid_out: None,
+            labels_synced: None,
+            last_hover_pick: None,
         }
+    }
+
+    #[inline]
+    fn visual_config(&self) -> VisualConfig {
+        VisualConfig {
+            screen: self.screen,
+            reference: [self.reference.width.to_bits(), self.reference.height.to_bits()],
+            precision: self.precision,
+            render_level: self.render_level,
+            depth_mode: self.depth_mode,
+        }
+    }
+
+    /// Generation token for all visual UI state (layout and [`DrawList`]).
+    ///
+    /// Changes whenever any layout- or render-visible state mutates, including
+    /// direct edits to public visual config fields (`screen`, `reference`,
+    /// `precision`, `render_level`, `depth_mode`). Remains stable across
+    /// read-only queries and no-op `update()` / `mouse_move()` calls so
+    /// callers can safely cache `layout()` and `draw_list()`.
+    pub fn visual_generation(&self) -> u64 {
+        let cfg = self.visual_config().fingerprint();
+        VisualConfig::mix(self.visual_gen.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ cfg)
+    }
+
+    /// Mark visual UI state dirty (e.g. after mutating [`Self::root`] directly).
+    pub fn mark_dirty(&mut self) {
+        self.visual_gen = self.visual_gen.wrapping_add(1);
+        self.last_hover_pick = None;
+    }
+
+    /// Whether [`Self::layout`] needs to run before reading rects or drawing.
+    pub fn is_layout_dirty(&self) -> bool {
+        self.laid_out != Some((self.visual_gen, self.visual_config()))
+    }
+
+    /// Run [`Self::layout`] only when visual state or configuration has changed
+    /// since the last completed layout. Returns `true` if layout ran.
+    pub fn layout_if_dirty(&mut self) -> bool {
+        if !self.is_layout_dirty() {
+            return false;
+        }
+        self.layout();
+        true
+    }
+
+    /// Update [`Self::render_level`], marking visual state dirty if it changed.
+    pub fn set_render_level(&mut self, level: i32) {
+        if self.render_level != level {
+            self.render_level = level;
+            self.mark_dirty();
+        }
+    }
+
+    /// Update [`Self::depth_mode`], marking visual state dirty if it changed.
+    pub fn set_depth_mode(&mut self, mode: DepthMode) {
+        if self.depth_mode != mode {
+            self.depth_mode = mode;
+            self.mark_dirty();
+        }
+    }
+
+    /// Mutate [`Self::root`] directly while keeping [`Self::visual_generation`]
+    /// coherent.
+    pub fn with_root_mut<R>(&mut self, f: impl FnOnce(&mut Widget) -> R) -> R {
+        let out = f(&mut self.root);
+        self.mark_dirty();
+        out
+    }
+
+    /// Set the requested visibility (flag bit 0) of the widget at
+    /// `path` below Root, bumping [`Self::visual_generation`] only if it changed.
+    pub fn set_visible(&mut self, path: &str, visible: bool) -> bool {
+        let mut changed = false;
+        let found = match path_mut(&mut self.root, path) {
+            Some(w) => {
+                let old = w.flags;
+                w.set_visible(visible);
+                changed = w.flags != old;
+                true
+            }
+            None => false,
+        };
+        if changed {
+            self.mark_dirty();
+        }
+        found
+    }
+
+    /// Set the requested enabled flag of the widget at `path` below Root,
+    /// bumping [`Self::visual_generation`] only if it changed.
+    pub fn set_enabled(&mut self, path: &str, enabled: bool) -> bool {
+        let mut changed = false;
+        let found = match path_mut(&mut self.root, path) {
+            Some(w) => {
+                let old = w.flags;
+                w.set_enabled(enabled);
+                changed = w.flags != old;
+                true
+            }
+            None => false,
+        };
+        if changed {
+            self.mark_dirty();
+        }
+        found
     }
 
     /// Static inputs only. Parsed templates and strings share immutable
@@ -444,6 +591,7 @@ impl Ui {
         let seg = w.name.trim_start_matches('/').to_string();
         self.root.children.retain(|c| c.name != w.name || c.file != w.file);
         self.root.add_child(w);
+        self.mark_dirty();
         let path = format!("{}/{seg}", self.root.name.trim_start_matches('/'));
         self.activate(&path);
     }
@@ -459,7 +607,9 @@ impl Ui {
         if self.pressed.as_deref().is_some_and(|h| h == path || h.starts_with(&format!("{path}/"))) {
             self.pressed = None;
         }
-        Some(self.root.children.remove(i))
+        let removed = self.root.children.remove(i);
+        self.mark_dirty();
+        Some(removed)
     }
 
     pub fn clear(&mut self) {
@@ -475,6 +625,7 @@ impl Ui {
         self.modal = None;
         self.message_box = None;
         self.prepared_game_box = None;
+        self.mark_dirty();
     }
 
     /// Mutate the widget at `path` below Root (`Name/Child#k/...`).
@@ -482,6 +633,7 @@ impl Ui {
         match path_mut(&mut self.root, path) {
             Some(w) => {
                 f(w);
+                self.mark_dirty();
                 true
             }
             None => false,
@@ -491,21 +643,33 @@ impl Ui {
     /// Set the text of a label widget (`[Label]` view element) or of a
     /// button's client label (label vtable+0xC8 SetText).
     pub fn set_label(&mut self, path: &str, text: &str) -> bool {
-        self.with_widget(path, |w| {
-            let target = if w.class.is_button() {
-                let client = w.client_name.clone();
-                w.children.iter_mut().find(|c| c.name == client)
-            } else {
-                Some(w)
-            };
-            if let Some(t) = target {
-                for ve in t.sub_ve.iter_mut().chain(t.view.iter_mut()) {
-                    if let crate::ve::VeKind::Label(l) = &mut ve.kind {
-                        l.text = text.to_string();
+        let mut changed = false;
+        let found = match path_mut(&mut self.root, path) {
+            Some(w) => {
+                let target = if w.class.is_button() {
+                    let client = w.client_name.clone();
+                    w.children.iter_mut().find(|c| c.name == client)
+                } else {
+                    Some(w)
+                };
+                if let Some(t) = target {
+                    for ve in t.sub_ve.iter_mut().chain(t.view.iter_mut()) {
+                        if let crate::ve::VeKind::Label(l) = &mut ve.kind
+                            && l.text != text
+                        {
+                            l.text = text.to_string();
+                            changed = true;
+                        }
                     }
                 }
+                true
             }
-        })
+            None => false,
+        };
+        if changed {
+            self.mark_dirty();
+        }
+        found
     }
 
     /// The widget at `path` below Root.
@@ -528,8 +692,10 @@ impl Ui {
             self.tex_raw_cache.clear();
             self.prepared_art.clear();
             self.prepared_game_box = None;
+            reset_label_states(&mut self.root);
+            self.screen = screen;
+            self.mark_dirty();
         }
-        self.screen = screen;
     }
 
     /// The font atlas tables of the current screen size.
@@ -640,6 +806,7 @@ impl Ui {
         self.prepared_game_box = None;
         self.label_cache.clear();
         self.label_cache_previous.clear();
+        self.mark_dirty();
     }
 
     /// [`Ui::label_rebuild`] through the two-frame cache used by the draw list.
@@ -680,9 +847,13 @@ impl Ui {
 
     /// Lay out the whole tree (`0x5E34B0` per view element).
     pub fn layout(&mut self) {
-        self.root.update_effective(true, true);
+        let mut changed = self.root.update_effective_changed(true, true);
         let (screen, reference, p) = (self.screen, self.reference, self.precision);
-        layout_widget(&mut self.root, None, screen, reference, p);
+        changed |= layout_widget(&mut self.root, None, screen, reference, p);
+        if changed {
+            self.mark_dirty();
+        }
+        self.laid_out = Some((self.visual_gen, self.visual_config()));
     }
 
     // ------------------------------------------------------------ drawing
@@ -737,8 +908,24 @@ impl Ui {
         def.face_for(self.screen.height, self.reference.height)
     }
 
+    /// Synchronize persistent `TGC_LabelVE` / `KKC_RScreenText` area and
+    /// translation state (`0x5E3910`, `0x7311A0`) for every visible label.
+    pub(crate) fn sync_labels(&mut self) {
+        let p = self.precision;
+        let level = self.render_level;
+        sync_widget_labels(&mut self.root, level, p);
+        self.labels_synced = Some(self.visual_generation());
+    }
+
+    pub(crate) fn sync_labels_if_dirty(&mut self) {
+        if self.labels_synced != Some(self.visual_generation()) {
+            self.sync_labels();
+        }
+    }
+
     /// Build the draw list for the current state.
     pub fn draw_list(&mut self) -> DrawList {
+        self.sync_labels();
         let mut out = DrawList {
             screen: [self.screen.width, self.screen.height],
             skin: self.store.root.skin().map(str::to_string),
@@ -916,20 +1103,17 @@ impl Ui {
                 push_quads(quads, out);
             }
             VeKind::Label(l) => {
-                let state = state::state_bits(w.flags);
-                // 0x5E2C10: the first override (list head = last declared)
-                // whose when-mask matches supplies its attributes.
-                let ov = l.overrides.iter().find(|o| o.when & state == o.when);
-                let text = ov.and_then(|o| o.text.clone()).unwrap_or_else(|| l.text.clone());
-                let font = ov.and_then(|o| o.font.clone()).unwrap_or_else(|| l.font.clone());
-                let justify = ov.and_then(|o| o.justify).unwrap_or(l.justify);
-                let color = ov.and_then(|o| o.color).unwrap_or(l.color);
-                let background = ov.and_then(|o| o.background_color).unwrap_or(l.background_color);
+                let (text, font, justify, color, background) = effective_label(l, w.flags);
                 if !text.is_empty() {
+                    let (build_rect, build_clip, tx, ty) = if l.render.built {
+                        (l.render.build_area, l.render.build_clip, l.render.translate[0], l.render.translate[1])
+                    } else {
+                        (rect, ve.layout.outer.clip, 0.0, 0.0)
+                    };
                     let spec = LabelSpec {
                         font: &font,
-                        rect,
-                        clip: ve.layout.outer.clip,
+                        rect: build_rect,
+                        clip: build_clip,
                         justify,
                         multiline: l.multiline,
                         color,
@@ -953,13 +1137,18 @@ impl Ui {
                         glyphs.push(crate::draw::GlyphQuad {
                             c: q.glyph,
                             face,
-                            rect: Rect::new(q.geo[0], q.geo[1], q.geo[2], q.geo[3]),
+                            rect: Rect::new(q.geo[0] + tx, q.geo[1] + ty, q.geo[2] + tx, q.geo[3] + ty),
                             cell: [q.geo[4], q.geo[5]],
                             color: q.color,
                             highlight: q.highlight,
                             image: f.and_then(|f| f.images.get(&q.glyph)).map(|i| i.path.clone()),
                         });
                     }
+                    let clip = if tx != 0.0 || ty != 0.0 {
+                        Rect::new(build_rect.l.floor() + tx, build_rect.t.floor() + ty, build_rect.r.floor() + tx, build_rect.b.floor() + ty)
+                    } else {
+                        rect
+                    };
                     // justification comes from the Justify enum (no 0x404EA0
                     // error); a null-font crash case draws nothing
                     out.commands.push(DrawCmd {
@@ -975,7 +1164,7 @@ impl Ui {
                             justify,
                             multiline: l.multiline,
                             color,
-                            clip: Some(rect),
+                            clip: Some(clip),
                         }),
                     });
                 }
@@ -1018,12 +1207,233 @@ impl Ui {
     }
 }
 
-fn layout_tree(ve: &mut ViewElement, parent: &VeLayout, screen: Screen, reference: Reference, p: Precision) {
-    layout_ve(&mut ve.layout, Some(parent), screen, reference, p);
+pub(crate) fn effective_label(l: &crate::ve::LabelData, widget_flags: u32) -> (String, String, crate::ve::Justify, [f32; 4], [f32; 4]) {
+    let state = state::state_bits(widget_flags);
+    // 0x5E2C10: the first override (list head = last declared) whose
+    // when-mask matches supplies its attributes.
+    let ov = l.overrides.iter().find(|o| o.when & state == o.when);
+    let text = ov.and_then(|o| o.text.clone()).unwrap_or_else(|| l.text.clone());
+    let font = ov.and_then(|o| o.font.clone()).unwrap_or_else(|| l.font.clone());
+    let justify = ov.and_then(|o| o.justify).unwrap_or(l.justify);
+    let color = ov.and_then(|o| o.color).unwrap_or(l.color);
+    let background = ov.and_then(|o| o.background_color).unwrap_or(l.background_color);
+    (text, font, justify, color, background)
+}
+
+/// `0x5E2C90` (`BuildRText`): initialize a label's `KKC_RScreenText` state on
+/// activation once it has been laid out, or destroy it (`0x5E1EC0`) on
+/// deactivation.
+pub(crate) fn activate_ve_labels(ve: &mut ViewElement, widget_flags: u32, on: bool) {
+    if on {
+        ve.layout.flags |= crate::layout::ve_flag::ACTIVE;
+        if let VeKind::Label(l) = &mut ve.kind
+            && ve.layout.flags & crate::layout::ve_flag::LAID_OUT != 0
+            && !l.render.built
+        {
+            let (text, font, justify, color, background) = effective_label(l, widget_flags);
+            let rect = ve.layout.outer.rect;
+            let clip = ve.layout.outer.clip;
+            l.render = crate::ve::LabelRenderState {
+                built: true,
+                area: rect,
+                clip,
+                build_area: rect,
+                build_clip: clip,
+                translate: [0.0, 0.0],
+                has_batches: !text.is_empty(),
+                built_text: text,
+                built_font: font,
+                built_justify: justify,
+                built_color: color,
+                built_background: background,
+                built_scroll: l.scroll_px,
+            };
+            ve.layout.flags &= !crate::layout::ve_flag::GEOMETRY_DIRTY;
+        }
+    } else {
+        ve.layout.flags &= !crate::layout::ve_flag::ACTIVE;
+        if let VeKind::Label(l) = &mut ve.kind {
+            l.render = crate::ve::LabelRenderState::default();
+        }
+    }
+    for c in &mut ve.children {
+        activate_ve_labels(c, widget_flags, on);
+    }
+}
+
+fn reset_ve_labels(ve: &mut ViewElement) {
+    if let VeKind::Label(l) = &mut ve.kind {
+        l.render = crate::ve::LabelRenderState::default();
+    }
+    for c in &mut ve.children {
+        reset_ve_labels(c);
+    }
+}
+
+pub(crate) fn reset_label_states(w: &mut Widget) {
+    if let Some(v) = &mut w.view {
+        reset_ve_labels(v);
+    }
+    if let Some(v) = &mut w.sub_ve {
+        reset_ve_labels(v);
+    }
+    for c in &mut w.children {
+        reset_label_states(c);
+    }
+}
+
+/// `0x5E3910` (`LabelVE::Update`) + `0x7311A0` (`KKC_RScreenText::SetArea`).
+fn sync_ve_labels(ve: &mut ViewElement, widget_flags: u32, render_threshold: i32, render_level: i32, p: Precision) {
+    if ve.layout.flags & crate::layout::ve_flag::VISIBLE == 0
+        || ve.layout.flags & crate::layout::ve_flag::EMPTY != 0
+        || !ve_visible(ve.when, widget_flags, render_threshold, render_level)
+    {
+        return;
+    }
+    if let VeKind::Label(l) = &mut ve.kind {
+        let (text, font, justify, color, background) = effective_label(l, widget_flags);
+        let rect = ve.layout.outer.rect;
+        let clip = ve.layout.outer.clip;
+        let scroll = l.scroll_px;
+        let dirty = ve.layout.flags & crate::layout::ve_flag::GEOMETRY_DIRTY != 0;
+        if !l.render.built {
+            l.render = crate::ve::LabelRenderState {
+                built: true,
+                area: rect,
+                clip,
+                build_area: rect,
+                build_clip: clip,
+                translate: [0.0, 0.0],
+                has_batches: !text.is_empty(),
+                built_text: text,
+                built_font: font,
+                built_justify: justify,
+                built_color: color,
+                built_background: background,
+                built_scroll: scroll,
+            };
+            ve.layout.flags &= !crate::layout::ve_flag::GEOMETRY_DIRTY;
+        } else {
+            // Style/override changes mark full rebuild (0x5E13A0, 0x5E1420, 0x5E2C10).
+            let mut full_rebuild = font != l.render.built_font
+                || justify != l.render.built_justify
+                || color != l.render.built_color
+                || background != l.render.built_background;
+            // 0x5E391E: pending text/scroll change runs SetText against the
+            // current `rtext.area` BEFORE SetArea runs.
+            if text != l.render.built_text || scroll != l.render.built_scroll {
+                l.render.build_area = l.render.area;
+                l.render.build_clip = l.render.clip;
+                l.render.translate = [0.0, 0.0];
+                l.render.has_batches = !text.is_empty();
+                l.render.built_text = text.clone();
+                l.render.built_scroll = scroll;
+            }
+            // 0x5E3952: if geometry is dirty and no full rebuild is pending,
+            // call `KKC_RScreenText::SetArea` (0x7311A0).
+            if !full_rebuild && dirty {
+                ve.layout.flags &= !crate::layout::ve_flag::GEOMETRY_DIRTY;
+                let rint = |v: f32| p.add(v as f64, 0.5).trunc() as i32;
+                let (ol, ot, or_, ob) = (rint(l.render.area.l), rint(l.render.area.t), rint(l.render.area.r), rint(l.render.area.b));
+                let (nl, nt, nr, nb) = (rint(rect.l), rint(rect.t), rint(rect.r), rint(rect.b));
+                if ol == nl && or_ == nr && ot == nt && ob == nb {
+                    // 0x731247..0x73127D: same rounded rect; clip mismatch triggers rebuild.
+                    if clip != l.render.clip {
+                        full_rebuild = true;
+                    }
+                } else {
+                    l.render.clip = clip;
+                    let dx = nl - ol;
+                    let dy = nt - ot;
+                    let dw = (nr - or_) - dx;
+                    let dh = (nb - ob) - dy;
+                    if l.render.has_batches && (dw != 0 || dh != 0) {
+                        // 0x7312CF..0x7312E1: rounded size changed -> full rebuild.
+                        full_rebuild = true;
+                    } else {
+                        // 0x7312E4..0x73136C: update area and translate existing quads.
+                        l.render.area = rect;
+                        if l.render.has_batches && (dx != 0 || dy != 0) {
+                            l.render.translate[0] += dx as f32;
+                            l.render.translate[1] += dy as f32;
+                        }
+                    }
+                }
+            }
+            if full_rebuild {
+                l.render = crate::ve::LabelRenderState {
+                    built: true,
+                    area: rect,
+                    clip,
+                    build_area: rect,
+                    build_clip: clip,
+                    translate: [0.0, 0.0],
+                    has_batches: !text.is_empty(),
+                    built_text: text,
+                    built_font: font,
+                    built_justify: justify,
+                    built_color: color,
+                    built_background: background,
+                    built_scroll: scroll,
+                };
+                ve.layout.flags &= !crate::layout::ve_flag::GEOMETRY_DIRTY;
+            }
+        }
+    }
+    for c in &mut ve.children {
+        sync_ve_labels(c, widget_flags, render_threshold, render_level, p);
+    }
+}
+
+fn sync_widget_labels(w: &mut Widget, render_level: i32, p: Precision) {
+    if w.flags & widget_flag::SHOWN == 0 || !w.loaded {
+        return;
+    }
+    let flags = w.flags;
+    let threshold = w.render_threshold;
+    if let Some(v) = &mut w.view {
+        sync_ve_labels(v, flags, threshold, render_level, p);
+    }
+    if let Some(v) = &mut w.sub_ve {
+        sync_ve_labels(v, flags, threshold, render_level, p);
+    }
+    if w.class.internals_ported() {
+        for c in &mut w.children {
+            sync_widget_labels(c, render_level, p);
+        }
+    }
+}
+
+#[inline]
+fn rect_bits(r: Rect) -> [u32; 4] {
+    [r.l.to_bits(), r.t.to_bits(), r.r.to_bits(), r.b.to_bits()]
+}
+
+#[inline]
+fn f4_bits(a: [f32; 4]) -> [u32; 4] {
+    a.map(f32::to_bits)
+}
+
+fn layout_ve_changed(ve: &mut VeLayout, parent: Option<&VeLayout>, screen: Screen, reference: Reference, p: Precision) -> bool {
+    const LAYOUT_BITS: u32 = crate::layout::ve_flag::EMPTY | crate::layout::ve_flag::LAID_OUT;
+    let old_outer = rect_bits(ve.outer.rect);
+    let old_clip = f4_bits(ve.outer.clip);
+    let old_client = rect_bits(ve.client.rect);
+    let old_flags = ve.flags & LAYOUT_BITS;
+    layout_ve(ve, parent, screen, reference, p);
+    rect_bits(ve.outer.rect) != old_outer
+        || f4_bits(ve.outer.clip) != old_clip
+        || rect_bits(ve.client.rect) != old_client
+        || (ve.flags & LAYOUT_BITS) != old_flags
+}
+
+fn layout_tree(ve: &mut ViewElement, parent: &VeLayout, screen: Screen, reference: Reference, p: Precision) -> bool {
+    let mut changed = layout_ve_changed(&mut ve.layout, Some(parent), screen, reference, p);
     let me = ve.layout;
     for c in &mut ve.children {
-        layout_tree(c, &me, screen, reference, p);
+        changed |= layout_tree(c, &me, screen, reference, p);
     }
+    changed
 }
 
 fn layout_widget(
@@ -1032,32 +1442,36 @@ fn layout_widget(
     screen: Screen,
     reference: Reference,
     p: Precision,
-) {
+) -> bool {
+    let mut changed = false;
     // a pressed button's client takes the pressed client bounds (0x5F2DF0)
     if w.class.is_button() {
         let is_pressed = w.flags & widget_flag::PRESSED != 0;
         let b = if is_pressed { w.pressed_client } else { w.client_bounds };
         if let Some(b) = b
             && let Some(c) = w.children.iter_mut().find(|c| c.name == w.client_name)
+            && (f4_bits(c.root.outer.raw) != f4_bits(b.raw) || c.root.outer.flags != b.flags)
         {
             c.root.outer.raw = b.raw;
             c.root.outer.flags = b.flags;
+            changed = true;
         }
     }
-    layout_ve(&mut w.root, parent, screen, reference, p);
+    changed |= layout_ve_changed(&mut w.root, parent, screen, reference, p);
     let me = w.root;
     if let Some(v) = &mut w.view {
-        layout_tree(v, &me, screen, reference, p);
+        changed |= layout_tree(v, &me, screen, reference, p);
     }
     if let Some(v) = &mut w.sub_ve {
-        layout_tree(v, &me, screen, reference, p);
+        changed |= layout_tree(v, &me, screen, reference, p);
     }
     let dropdown_active = w.class == WidgetClass::DropDown && w.flags & widget_flag::ACTIVE != 0;
     for c in &mut w.children {
         // an active drop-down's list box belongs to the UI overlay (0x5D4430)
         let parent = if dropdown_active && c.class == WidgetClass::Listbox { None } else { Some(&me) };
-        layout_widget(c, parent, screen, reference, p);
+        changed |= layout_widget(c, parent, screen, reference, p);
     }
+    changed
 }
 
 /// An active drop-down's list box is not its child for drawing and

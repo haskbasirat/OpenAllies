@@ -144,13 +144,17 @@ fn interactive(w: &Widget) -> bool {
 
 fn set_ve_active(w: &mut Widget, on: bool) {
     let f = crate::layout::ve_flag::ACTIVE;
-    let set = |flags: &mut u32| if on { *flags |= f } else { *flags &= !f };
-    set(&mut w.root.flags);
+    if on {
+        w.root.flags |= f;
+    } else {
+        w.root.flags &= !f;
+    }
+    let flags = w.flags;
     if let Some(v) = &mut w.view {
-        set(&mut v.layout.flags);
+        crate::ui::activate_ve_labels(v, flags, on);
     }
     if let Some(v) = &mut w.sub_ve {
-        set(&mut v.layout.flags);
+        crate::ui::activate_ve_labels(v, flags, on);
     }
 }
 
@@ -211,17 +215,31 @@ impl Ui {
         path_ref(&self.root, rel(path))
     }
 
+    pub(crate) fn widget_mut_raw(&mut self, path: &str) -> Option<&mut Widget> {
+        path_mut(&mut self.root, rel(path))
+    }
+
     pub fn widget_mut(&mut self, path: &str) -> Option<&mut Widget> {
+        if path_ref(&self.root, rel(path)).is_none() {
+            return None;
+        }
+        self.mark_dirty();
         path_mut(&mut self.root, rel(path))
     }
 
     pub fn set_flag(&mut self, path: &str, bit: u32, on: bool) {
-        if let Some(w) = self.widget_mut(path) {
+        let mut changed = false;
+        if let Some(w) = self.widget_mut_raw(path) {
+            let old = w.flags;
             if on {
                 w.flags |= bit;
             } else {
                 w.flags &= !bit;
             }
+            changed = w.flags != old;
+        }
+        if changed {
+            self.mark_dirty();
         }
     }
 
@@ -260,8 +278,9 @@ impl Ui {
                 clear(c);
             }
         }
-        if let Some(w) = self.widget_mut(path) {
+        if let Some(w) = self.widget_mut_raw(path) {
             clear(w);
+            self.mark_dirty();
         }
     }
 
@@ -290,9 +309,10 @@ impl Ui {
             C::NumericEditbox => self.numeric_set_step(path, 1),
             _ => {}
         }
-        if let Some(w) = self.widget_mut(path) {
+        if let Some(w) = self.widget_mut_raw(path) {
             w.flags |= wf::ACTIVE;
             set_ve_active(w, true);
+            self.mark_dirty();
         }
         for (kid, skip) in kids {
             if !skip {
@@ -302,9 +322,10 @@ impl Ui {
         match class {
             C::Slider | C::SliderAdvanced => {
                 let g = self.geo();
-                if let Some(w) = self.widget_mut(path) {
+                if let Some(w) = self.widget_mut_raw(path) {
                     k::layout_background(w, g);
                     k::update_grip(w, g);
+                    self.mark_dirty();
                 }
                 self.slider_labels(path);
             }
@@ -342,8 +363,9 @@ impl Ui {
     /// `SetValue(v, snap)`.
     pub fn slider_set_value(&mut self, path: &str, v: f32, snap: bool) -> bool {
         let g = self.geo();
-        let changed = self.widget_mut(path).is_some_and(|w| k::set_value(w, v, snap, g));
+        let changed = self.widget_mut_raw(path).is_some_and(|w| k::set_value(w, v, snap, g));
         if changed {
+            self.mark_dirty();
             self.slider_labels(path);
         }
         changed
@@ -352,9 +374,17 @@ impl Ui {
     /// `SetMin` / `SetMax`.
     pub fn slider_set_range(&mut self, path: &str, min: f32, max: f32) {
         let g = self.geo();
-        if let Some(w) = self.widget_mut(path) {
+        let mut changed = false;
+        if let Some(w) = self.widget_mut_raw(path) {
+            let old = w.slider().map(|s| (s.min, s.max));
             k::set_min(w, min, g);
             k::set_max(w, max, g);
+            if let Some((old_min, old_max)) = old {
+                changed = (min - old_min).abs() >= k::EPS || (max - old_max).abs() >= k::EPS;
+            }
+        }
+        if changed {
+            self.mark_dirty();
         }
         self.slider_labels(path);
     }
@@ -416,7 +446,7 @@ impl Ui {
         let Some(s) = w.slider().cloned() else { return };
         let Some((gl, _)) = k::grip_ref(w, g) else { return };
         let (start, _) = k::usage_abs(w, &s, g);
-        if let Some(sm) = self.widget_mut(&slider).and_then(|w| w.slider_mut()) {
+        if let Some(sm) = self.widget_mut_raw(&slider).and_then(|w| w.slider_mut()) {
             sm.grab = gl - start;
         }
         self.set_flag(grip, wf::PRESSED, true);
@@ -477,28 +507,30 @@ impl Ui {
             n = 1;
         }
         if resize && n != nv {
-            if let Some(w) = self.widget_mut(path) {
+            if let Some(w) = self.widget_mut_raw(path) {
                 k::apply_list_height(w, n);
+                self.mark_dirty();
             }
         }
-        if let Some(lb) = self.widget_mut(path).and_then(|w| w.listbox_mut()) {
+        if let Some(lb) = self.widget_mut_raw(path).and_then(|w| w.listbox_mut()) {
             lb.num_visible = n;
         }
-        if let Some(s) = self.widget_mut(&format!("{path}/Scrollbar/Slider")).and_then(|w| w.slider_mut()) {
+        if let Some(s) = self.widget_mut_raw(&format!("{path}/Scrollbar/Slider")).and_then(|w| w.slider_mut()) {
             s.page = n as f32;
         }
         let slots = self.widget(path).and_then(|w| w.listbox()).map(|l| l.slots).unwrap_or(0);
         if slots == 0 {
             self.listbox_create_slot(path);
-            if let Some(item) = self.widget_mut(&format!("{path}/ItemLook")) {
+            if let Some(item) = self.widget_mut_raw(&format!("{path}/ItemLook")) {
                 item.set_visible(false);
+                self.mark_dirty();
             }
         }
         self.listbox_mark_dirty(path);
     }
 
     fn listbox_mark_dirty(&mut self, path: &str) {
-        if let Some(lb) = self.widget_mut(path).and_then(|w| w.listbox_mut()) {
+        if let Some(lb) = self.widget_mut_raw(path).and_then(|w| w.listbox_mut()) {
             for e in &mut lb.items {
                 e.flags |= 2;
             }
@@ -522,11 +554,12 @@ impl Ui {
             item.load(&mut self.store, Some((&root, &root)), Some(threshold), &resolve);
         }
         k::place_item(&mut item, slot, ih, off);
-        if let Some(w) = self.widget_mut(path) {
+        if let Some(w) = self.widget_mut_raw(path) {
             w.add_child(item);
             if let Some(lb) = w.listbox_mut() {
                 lb.slots += 1;
             }
+            self.mark_dirty();
         }
     }
 
@@ -559,18 +592,24 @@ impl Ui {
             (Some((_, e)), None) => (e.text.clone(), false),
             (None, _) => (String::new(), false),
         };
-        if let Some(w) = self.widget_mut(item) {
+        let mut changed = false;
+        if let Some(w) = self.widget_mut_raw(item) {
+            let old_flags = w.flags;
             let selected = entry.as_ref().is_some_and(|(_, e)| e.selected());
             if selected {
                 w.flags |= wf::SELECTED;
             } else {
                 w.flags &= !wf::SELECTED;
             }
+            changed |= w.flags != old_flags;
             // 0x5EDFE0: the entry colour replaces the label's (when the item
             // has its label view element, widget+0x6C)
             if let Some((_, e)) = &entry {
                 if let Some(crate::ve::ViewElement { kind: VeKind::Label(l), .. }) = &mut w.sub_ve {
-                    l.color = e.color;
+                    if l.color.map(f32::to_bits) != e.color.map(f32::to_bits) {
+                        l.color = e.color;
+                        changed = true;
+                    }
                 }
             }
             if let Some(it) = w.list_item_mut() {
@@ -589,6 +628,9 @@ impl Ui {
                 it.truncated = truncated;
             }
         }
+        if changed {
+            self.mark_dirty();
+        }
         self.set_label(rel(item), &text);
     }
 
@@ -598,6 +640,7 @@ impl Ui {
         let Some(lb) = self.widget(path).and_then(|w| w.listbox()).cloned() else { return false };
         let count = lb.items.len();
         let mut created = false;
+        let mut changed = false;
         let mut slots = lb.slots;
         for slot in 0..lb.num_visible.max(0) as usize {
             let idx = lb.top.max(0) as usize + slot;
@@ -608,16 +651,21 @@ impl Ui {
                     if dirty {
                         self.bind_item(&ip, Some((idx, lb.items[idx].clone())));
                     }
-                    if let Some(w) = self.widget_mut(&ip) {
+                    if let Some(w) = self.widget_mut_raw(&ip) {
+                        let old = w.flags;
                         w.set_visible(true);
+                        changed |= w.flags != old;
                     }
-                } else if let Some(w) = self.widget_mut(&ip) {
+                } else if let Some(w) = self.widget_mut_raw(&ip) {
+                    let old = w.flags;
                     w.set_visible(false);
+                    changed |= w.flags != old;
                 }
             } else if idx < count {
                 self.listbox_create_slot(path);
                 slots += 1;
                 created = true;
+                changed = true;
             }
         }
         if created {
@@ -632,11 +680,13 @@ impl Ui {
             }
         }
         for slot in lb.num_visible.max(0) as usize..slots {
-            if let Some(w) = self.widget_mut(&Self::item_path(path, slot)) {
+            if let Some(w) = self.widget_mut_raw(&Self::item_path(path, slot)) {
+                let old = w.flags;
                 w.set_visible(false);
+                changed |= w.flags != old;
             }
         }
-        if let Some(l) = self.widget_mut(path).and_then(|w| w.listbox_mut()) {
+        if let Some(l) = self.widget_mut_raw(path).and_then(|w| w.listbox_mut()) {
             for e in &mut l.items {
                 e.flags &= !2;
             }
@@ -645,30 +695,52 @@ impl Ui {
         // scroll range
         let slider = format!("{path}/Scrollbar/Slider");
         if count as i32 <= lb.num_visible {
-            if let Some(sb) = self.widget_mut(&format!("{path}/Scrollbar")) {
+            if let Some(sb) = self.widget_mut_raw(&format!("{path}/Scrollbar")) {
+                let old = sb.flags;
                 sb.set_visible(false);
+                changed |= sb.flags != old;
             }
             self.slider_set_value_notify(&slider, 0.0);
         } else {
-            if let Some(sb) = self.widget_mut(&format!("{path}/Scrollbar")) {
+            if let Some(sb) = self.widget_mut_raw(&format!("{path}/Scrollbar")) {
+                let old = sb.flags;
                 sb.set_visible(true);
+                changed |= sb.flags != old;
             }
             let g = self.geo();
-            if let Some(w) = self.widget_mut(&slider) {
-                k::set_max(w, (count as i32 - lb.num_visible) as f32, g);
+            let target_max = (count as i32 - lb.num_visible) as f32;
+            if let Some(w) = self.widget_mut_raw(&slider) {
+                let old_max = w.slider().map(|s| s.max);
+                k::set_max(w, target_max, g);
+                if let Some(om) = old_max {
+                    changed |= (target_max - om).abs() >= k::EPS;
+                }
             }
+        }
+        if changed {
+            self.mark_dirty();
         }
         created
     }
 
     /// Add an entry (text, param); returns its index.
     pub fn listbox_add(&mut self, path: &str, text: &str, param: &str) -> usize {
-        self.widget_mut(path).map(|w| crate::control_load::add_entry(w, ListEntry::new(text, param))).unwrap_or(0)
+        let Some(w) = self.widget_mut_raw(path) else { return 0 };
+        let idx = crate::control_load::add_entry(w, ListEntry::new(text, param));
+        self.mark_dirty();
+        idx
     }
 
     pub fn listbox_clear(&mut self, path: &str) {
-        if let Some(w) = self.widget_mut(path) {
+        let mut changed = false;
+        if let Some(w) = self.widget_mut_raw(path) {
+            if let Some(lb) = w.listbox() {
+                changed = !lb.items.is_empty() || !lb.selection.is_empty() || lb.top != 0;
+            }
             crate::control_load::clear_entries(w);
+        }
+        if changed {
+            self.mark_dirty();
         }
     }
 
@@ -688,7 +760,7 @@ impl Ui {
     /// `Select(idx, toggle)` (`0x5D4030`). Returns whether the selection
     /// changed.
     pub fn listbox_select(&mut self, path: &str, idx: usize, toggle: bool) -> bool {
-        let Some(lb) = self.widget_mut(path).and_then(|w| w.listbox_mut()) else { return false };
+        let Some(lb) = self.widget_mut_raw(path).and_then(|w| w.listbox_mut()) else { return false };
         if idx >= lb.items.len() {
             return false;
         }
@@ -706,11 +778,13 @@ impl Ui {
         } else if toggle && lb.selection.contains(&idx) {
             lb.selection.retain(|s| *s != idx);
             lb.items[idx].flags = (lb.items[idx].flags & !4) | 2;
+            self.mark_dirty();
             return true;
         }
         lb.selection.push(idx);
         lb.items[idx].flags |= 6;
         let (top, nv) = (lb.top, lb.num_visible);
+        self.mark_dirty();
         let i = idx as i32;
         if i < top || i >= top + nv {
             self.slider_set_value_notify(&format!("{path}/Scrollbar/Slider"), (i - (nv - 1) / 2) as f32);
@@ -740,12 +814,13 @@ impl Ui {
     /// Scroll bar functor of a list box (`0x5D2CC0`).
     fn listbox_scrolled(&mut self, path: &str, value: f32) {
         let top = (value + 0.5) as i32;
-        let changed = self.widget_mut(path).and_then(|w| w.listbox_mut()).is_some_and(|lb| {
+        let changed = self.widget_mut_raw(path).and_then(|w| w.listbox_mut()).is_some_and(|lb| {
             let c = lb.top != top;
             lb.top = top;
             c
         });
         if changed {
+            self.mark_dirty();
             self.listbox_mark_dirty(path);
         }
     }
@@ -766,19 +841,28 @@ impl Ui {
         let Some(lb) = self.widget(&lbp).and_then(|l| l.listbox()) else { return };
         let (height, offset) = (lb.item_height, lb.vertical_item_offset);
         let n = (lb.items.len() as i32).min(dd.max_visible).max(1);
+        let mut changed = false;
         if lb.resize_to_fit && n != lb.num_visible {
-            if let Some(l) = self.widget_mut(&lbp) {
+            if let Some(l) = self.widget_mut_raw(&lbp) {
                 if let Some(x) = l.listbox_mut() {
                     x.num_visible = n;
                 }
                 k::apply_list_height(l, n);
+                changed = true;
             }
         }
         let nv = self.widget(&lbp).and_then(|l| l.listbox()).map(|l| l.num_visible).unwrap_or(n);
         let h = nv as f32 * height + (offset + offset);
         let t = if dd.dropup { r.t / g.sy - h } else { r.b / g.sy };
-        if let Some(l) = self.widget_mut(&lbp) {
-            k::set_bounds(&mut l.root.outer, [r.l / g.sx, t, r.r / g.sx, h], 0x200);
+        let new_raw = [r.l / g.sx, t, r.r / g.sx, h];
+        if let Some(l) = self.widget_mut_raw(&lbp) {
+            if l.root.outer.raw.map(f32::to_bits) != new_raw.map(f32::to_bits) || l.root.outer.flags != 0x200 {
+                k::set_bounds(&mut l.root.outer, new_raw, 0x200);
+                changed = true;
+            }
+        }
+        if changed {
+            self.mark_dirty();
         }
     }
 
@@ -801,13 +885,14 @@ impl Ui {
         self.dropdown_place(path);
         let dd = self.widget(path).and_then(|w| w.dropdown()).cloned().unwrap_or_default();
         self.sound(&dd.sound_open);
-        if let Some(w) = self.widget_mut(path) {
+        if let Some(w) = self.widget_mut_raw(path) {
             w.flags |= wf::DROPDOWN_OPEN | wf::OPEN;
         }
         if !self.overlay.iter().any(|p| p == path) {
             self.overlay.push(path.to_string());
         }
         self.capture.push(path.to_string());
+        self.mark_dirty();
         self.layout();
         let lbp = format!("{path}/Listbox");
         self.activate_rec(&lbp);
@@ -823,12 +908,20 @@ impl Ui {
             let dd = self.widget(path).and_then(|w| w.dropdown()).cloned().unwrap_or_default();
             self.sound(&dd.sound_close);
         }
-        if let Some(w) = self.widget_mut(path) {
+        let mut changed = open;
+        if let Some(w) = self.widget_mut_raw(path) {
+            let old = w.flags;
             w.flags &= !(wf::DROPDOWN_OPEN | wf::OPEN);
+            changed |= w.flags != old;
         }
+        let old_overlay = self.overlay.len();
         self.overlay.retain(|p| p != path);
+        changed |= self.overlay.len() != old_overlay;
         if self.capture.last().map(String::as_str) == Some(path) {
             self.capture.pop();
+        }
+        if changed {
+            self.mark_dirty();
         }
     }
 
@@ -863,7 +956,7 @@ impl Ui {
 
     /// Set the drop-down's command (`+0x7C`, `0x5D6100` factories).
     pub fn dropdown_set_command(&mut self, path: &str, command: &str) {
-        if let Some(k::Control::DropDown(d)) = self.widget_mut(path).and_then(|w| w.control.as_deref_mut()) {
+        if let Some(k::Control::DropDown(d)) = self.widget_mut_raw(path).and_then(|w| w.control.as_deref_mut()) {
             d.command = Some(command.to_string());
         }
     }
@@ -912,9 +1005,12 @@ impl Ui {
         let g = self.geo();
         let scroll_visible = self.widget(&format!("{path}/Scrollbar")).is_some_and(|w| w.flags & 1 != 0);
         let scroll = self.widget(path).and_then(|w| w.viewport()).map(|v| v.scroll).unwrap_or(0.0);
-        if let Some(panel) = self.widget_mut(&format!("{path}/ItemPanel")) {
+        let mut changed = false;
+        if let Some(panel) = self.widget_mut_raw(&format!("{path}/ItemPanel")) {
             let mut y = 0.0f32;
             for c in &mut panel.children {
+                let old_raw = c.root.outer.raw.map(f32::to_bits);
+                let old_flags = c.root.outer.flags;
                 let h = Self::viewport_item_height(c, g.sy);
                 let yy = if scroll_visible { y - scroll } else { y };
                 let o = &mut c.root.outer;
@@ -922,8 +1018,12 @@ impl Ui {
                     o.raw[1] = yy;
                     o.flags &= !0x22;
                 }
+                changed |= o.raw.map(f32::to_bits) != old_raw || o.flags != old_flags;
                 y += h;
             }
+        }
+        if changed {
+            self.mark_dirty();
         }
     }
 
@@ -937,20 +1037,26 @@ impl Ui {
         }
         let over = vp.total - self.viewport_panel_height(path);
         let slider = format!("{sbp}/Slider");
+        let mut changed = false;
         if over <= 0.0 {
-            if let Some(w) = self.widget_mut(&sbp) {
+            if let Some(w) = self.widget_mut_raw(&sbp) {
+                let old = w.flags;
                 w.set_visible(false);
+                changed |= w.flags != old;
             }
-            if let Some(v) = self.widget_mut(path).and_then(|w| w.viewport_mut()) {
+            if let Some(v) = self.widget_mut_raw(path).and_then(|w| w.viewport_mut()) {
+                changed |= v.scroll.to_bits() != 0.0f32.to_bits();
                 v.scroll = 0.0;
             }
         } else {
             let was_visible = self.widget(&sbp).is_some_and(|w| w.flags & 1 != 0);
-            if let Some(w) = self.widget_mut(&sbp) {
+            if let Some(w) = self.widget_mut_raw(&sbp) {
+                let old = w.flags;
                 w.set_visible(true);
+                changed |= w.flags != old;
             }
             if !was_visible {
-                if let Some(v) = self.widget_mut(path).and_then(|w| w.viewport_mut()) {
+                if let Some(v) = self.widget_mut_raw(path).and_then(|w| w.viewport_mut()) {
                     v.at_bottom = v.bottom_anchored;
                 }
             }
@@ -958,14 +1064,26 @@ impl Ui {
             let at_bottom = self.widget(path).and_then(|w| w.viewport()).is_some_and(|v| v.at_bottom);
             let pin = force_bottom || at_bottom || s.value >= s.max - k::EPS || s.value >= over - k::EPS;
             let g = self.geo();
-            let changed = self.widget_mut(&slider).is_some_and(|w| k::set_max(w, over, g));
-            if pin && !changed {
+            let clamped = self.widget_mut_raw(&slider).is_some_and(|w| {
+                let old_max = w.slider().map(|x| x.max);
+                let c = k::set_max(w, over, g);
+                if let Some(om) = old_max {
+                    changed |= (over - om).abs() >= k::EPS;
+                }
+                c
+            });
+            changed |= clamped;
+            if pin && !clamped {
                 self.slider_set_value(&slider, over, true);
             }
             let v = self.slider_value(&slider).unwrap_or(0.0);
-            if let Some(vp) = self.widget_mut(path).and_then(|w| w.viewport_mut()) {
+            if let Some(vp) = self.widget_mut_raw(path).and_then(|w| w.viewport_mut()) {
+                changed |= vp.scroll.to_bits() != v.to_bits();
                 vp.scroll = v;
             }
+        }
+        if changed {
+            self.mark_dirty();
         }
         self.viewport_layout(path);
     }
@@ -978,8 +1096,8 @@ impl Ui {
         // its height is read
         self.layout();
         let g = self.geo();
-        let h = self.widget_mut(&item_path).map(|w| Self::viewport_item_height(w, g.sy)).unwrap_or(0.0);
-        if let Some(v) = self.widget_mut(path).and_then(|w| w.viewport_mut()) {
+        let h = self.widget_mut_raw(&item_path).map(|w| Self::viewport_item_height(w, g.sy)).unwrap_or(0.0);
+        if let Some(v) = self.widget_mut_raw(path).and_then(|w| w.viewport_mut()) {
             v.total += h;
         }
         self.viewport_update(path, false);
@@ -990,10 +1108,31 @@ impl Ui {
     /// scrollbar's range require one measurement pass for the entire roster.
     pub fn viewport_fill_rows(&mut self, path: &str, rows: Vec<Widget>) {
         let panel_path = format!("{path}/ItemPanel");
-        let Some(panel) = self.widget_mut(&panel_path) else { return };
+        let had_rows = !rows.is_empty();
+        let Some(panel) = self.widget_mut_raw(&panel_path) else { return };
         let active = panel.flags & wf::ACTIVE != 0;
-        for row in rows {
+        // Two-column slot containers (e.g. `WorldRuleSlot`, native `0x6A1360`)
+        // place the empty slot row into the viewport before attaching each
+        // column's rule widget (`0x69FE30`), so column items initialize at
+        // their final row Y rather than translating from y = 0.
+        let mut deferred_columns: Vec<(usize, usize, Vec<Widget>)> = Vec::new();
+        let base_idx = panel.children.len();
+        for (ri, mut row) in rows.into_iter().enumerate() {
+            if row.class == C::Panel
+                && !row.children.is_empty()
+                && row.children.iter().all(|c| c.class == C::Panel)
+                && row.children.iter().any(|c| !c.children.is_empty())
+            {
+                for (ci, col) in row.children.iter_mut().enumerate() {
+                    if !col.children.is_empty() {
+                        deferred_columns.push((base_idx + ri, ci, std::mem::take(&mut col.children)));
+                    }
+                }
+            }
             panel.add_child(row);
+        }
+        if had_rows {
+            self.mark_dirty();
         }
         self.layout();
         if active {
@@ -1001,6 +1140,37 @@ impl Ui {
         }
         self.viewport_refresh(path);
         self.layout();
+        if !deferred_columns.is_empty() {
+            let mut activate_paths = Vec::new();
+            if let Some(panel) = self.widget_mut_raw(&panel_path) {
+                let row_segs = child_segments(panel);
+                for (ri, ci, items) in deferred_columns {
+                    let Some(row_seg) = row_segs.get(ri).cloned() else { continue };
+                    if let Some(row) = panel.children.get_mut(ri) {
+                        let col_segs = child_segments(row);
+                        let Some(col_seg) = col_segs.get(ci).cloned() else { continue };
+                        if let Some(col) = row.children.get_mut(ci) {
+                            let start = col.children.len();
+                            for item in items {
+                                col.add_child(item);
+                            }
+                            let item_segs = child_segments(col);
+                            for seg in item_segs.into_iter().skip(start) {
+                                activate_paths.push(format!("{panel_path}/{row_seg}/{col_seg}/{seg}"));
+                            }
+                        }
+                    }
+                }
+            }
+            self.mark_dirty();
+            self.layout();
+            if active {
+                for p in activate_paths {
+                    self.activate_subtree(&p, true);
+                }
+            }
+            self.layout();
+        }
     }
 
     /// AddChild (`0x5F0080`, append) to the widget at `parent`; a child
@@ -1008,9 +1178,10 @@ impl Ui {
     /// the parent's active bit). Returns the child's path.
     pub fn attach(&mut self, parent: &str, child: Widget) -> Option<String> {
         let tag_name = child.name.trim_start_matches('/').to_string();
-        let p = self.widget_mut(parent)?;
+        let p = self.widget_mut_raw(parent)?;
         let active = p.flags & wf::ACTIVE != 0;
         p.add_child(child);
+        self.mark_dirty();
         // the new child is the last of its name among equal keys: find its
         // segment by position
         let p = self.widget(parent)?;
@@ -1028,9 +1199,10 @@ impl Ui {
     /// `front`) to the widget at `parent`, activated like [`Ui::attach`].
     pub fn attach_front(&mut self, parent: &str, child: Widget) -> Option<String> {
         let tag_name = child.name.trim_start_matches('/').to_string();
-        let p = self.widget_mut(parent)?;
+        let p = self.widget_mut_raw(parent)?;
         let active = p.flags & wf::ACTIVE != 0;
         p.add_child_front(child);
+        self.mark_dirty();
         // the new child is the first of its name among equal keys
         let p = self.widget(parent)?;
         let segs = child_segments(p);
@@ -1049,14 +1221,14 @@ impl Ui {
     pub fn viewport_refresh(&mut self, path: &str) {
         let g = self.geo();
         let total = self
-            .widget_mut(&format!("{path}/ItemPanel"))
+            .widget_mut_raw(&format!("{path}/ItemPanel"))
             .map(|p| p.children.iter_mut().map(|c| Self::viewport_item_height(c, g.sy)).sum::<f32>())
             .unwrap_or(0.0);
-        if let Some(v) = self.widget_mut(path).and_then(|w| w.viewport_mut()) {
+        if let Some(v) = self.widget_mut_raw(path).and_then(|w| w.viewport_mut()) {
             v.total = total;
         }
         let page = self.viewport_panel_height(path);
-        if let Some(s) = self.widget_mut(&format!("{path}/Scrollbar/Slider")).and_then(|w| w.slider_mut()) {
+        if let Some(s) = self.widget_mut_raw(&format!("{path}/Scrollbar/Slider")).and_then(|w| w.slider_mut()) {
             s.page = page;
         }
         self.viewport_update(path, false);
@@ -1118,9 +1290,14 @@ impl Ui {
     fn viewport_scrolled(&mut self, path: &str, value: f32) {
         let snapped = self.viewport_snap(path, value, 0);
         let max = self.slider_value_max(&format!("{path}/Scrollbar/Slider"));
-        if let Some(v) = self.widget_mut(path).and_then(|w| w.viewport_mut()) {
+        let mut changed = false;
+        if let Some(v) = self.widget_mut_raw(path).and_then(|w| w.viewport_mut()) {
+            changed = v.scroll.to_bits() != snapped.to_bits();
             v.scroll = snapped;
             v.at_bottom = snapped >= max - k::EPS;
+        }
+        if changed {
+            self.mark_dirty();
         }
         self.viewport_layout(path);
     }
@@ -1128,7 +1305,7 @@ impl Ui {
     // ------------------------------------------------------------ edit box
 
     fn editbox_focus(&mut self, path: &str) {
-        if let Some(w) = self.widget_mut(path) {
+        if let Some(w) = self.widget_mut_raw(path) {
             w.flags |= wf::EDIT_FOCUS;
             if let Some(e) = w.editbox_mut() {
                 let n = e.text.chars().count();
@@ -1136,6 +1313,7 @@ impl Ui {
                 e.caret = n;
                 e.blink_ms = 0;
             }
+            self.mark_dirty();
         }
         if self.capture.last().map(String::as_str) != Some(path) {
             self.capture.push(path.to_string());
@@ -1170,10 +1348,16 @@ impl Ui {
                 break;
             }
         }
-        if let Some(x) = self.widget_mut(path).and_then(|w| w.editbox_mut()) {
-            x.caret = caret.min(x.text.chars().count());
+        let mut changed = false;
+        if let Some(x) = self.widget_mut_raw(path).and_then(|w| w.editbox_mut()) {
+            let next_caret = caret.min(x.text.chars().count());
+            changed = x.caret != next_caret || x.selection.is_some() || x.blink_ms != 0;
+            x.caret = next_caret;
             x.selection = None;
             x.blink_ms = 0;
+        }
+        if changed {
+            self.mark_dirty();
         }
     }
 
@@ -1184,11 +1368,17 @@ impl Ui {
         if commit {
             self.editbox_commit(path);
         }
-        if let Some(w) = self.widget_mut(path) {
+        let mut changed = false;
+        if let Some(w) = self.widget_mut_raw(path) {
+            let old = w.flags;
             w.flags &= !wf::EDIT_FOCUS;
+            changed |= w.flags != old;
             if let Some(e) = w.editbox_mut() {
-                e.selection = None;
+                changed |= e.selection.take().is_some();
             }
+        }
+        if changed {
+            self.mark_dirty();
         }
         self.capture.retain(|c| c != path);
     }
@@ -1200,7 +1390,7 @@ impl Ui {
             let command = k::sprintf1(c, &Arg::Str(e.text.clone()));
             self.events.push(UiEvent::Command { widget: path.to_string(), command });
         }
-        if let Some(x) = self.widget_mut(path).and_then(|w| w.editbox_mut()) {
+        if let Some(x) = self.widget_mut_raw(path).and_then(|w| w.editbox_mut()) {
             x.committed = true;
         }
     }
@@ -1212,17 +1402,18 @@ impl Ui {
             let command = k::sprintf1(c, &Arg::Str(e.text.clone()));
             self.events.push(UiEvent::Command { widget: path.to_string(), command });
         }
-        if let Some(x) = self.widget_mut(path).and_then(|w| w.editbox_mut()) {
+        if let Some(x) = self.widget_mut_raw(path).and_then(|w| w.editbox_mut()) {
             x.committed = false;
             x.blink_ms = 0;
         }
+        self.mark_dirty();
         self.set_label(&format!("{}/Label", rel(path)), &e.text);
     }
 
     /// Insert a character (`0x5D11F0`).
     fn editbox_insert(&mut self, path: &str, ch: char) -> bool {
         let overwrite = self.widget(path).is_some_and(|w| w.flags & wf::OVERWRITE != 0);
-        let Some(e) = self.widget_mut(path).and_then(|w| w.editbox_mut()) else { return false };
+        let Some(e) = self.widget_mut_raw(path).and_then(|w| w.editbox_mut()) else { return false };
         if e.integer_only && !ch.is_ascii_digit() {
             return false;
         }
@@ -1300,14 +1491,18 @@ impl Ui {
                         false
                     }
                     UiKey::Insert => {
-                        if let Some(w) = self.widget_mut(&path) {
+                        if let Some(w) = self.widget_mut_raw(&path) {
                             w.flags ^= wf::OVERWRITE;
+                            self.mark_dirty();
                         }
                         true
                     }
                     _ => {
                         let mut changed = false;
-                        if let Some(e) = self.widget_mut(&path).and_then(|w| w.editbox_mut()) {
+                        let mut visual = false;
+                        if let Some(e) = self.widget_mut_raw(&path).and_then(|w| w.editbox_mut()) {
+                            let old_caret = e.caret;
+                            let old_blink = e.blink_ms;
                             let mut chars: Vec<char> = e.text.chars().collect();
                             let sel = e.selection.take().filter(|(a, b)| a < b && *b <= chars.len());
                             match key {
@@ -1334,6 +1529,10 @@ impl Ui {
                             }
                             e.text = chars.into_iter().collect();
                             e.blink_ms = 0;
+                            visual = changed || sel.is_some() || e.caret != old_caret || old_blink != 0;
+                        }
+                        if visual {
+                            self.mark_dirty();
                         }
                         if changed {
                             self.editbox_changed(&path);
@@ -1376,8 +1575,14 @@ impl Ui {
         let Some(w) = self.widget(path) else { return };
         let cursor = format!("{path}/Cursor");
         if !focused {
-            if let Some(c) = self.widget_mut(&cursor) {
+            let mut changed = false;
+            if let Some(c) = self.widget_mut_raw(&cursor) {
+                let old = c.flags;
                 c.set_visible(false);
+                changed = c.flags != old;
+            }
+            if changed {
+                self.mark_dirty();
             }
             return;
         }
@@ -1391,7 +1596,7 @@ impl Ui {
         let now = self.now_ms;
         let blink_start = if e.blink_ms == 0 { now } else { e.blink_ms };
         let on = ((now.saturating_sub(blink_start)) / 500) % 2 == 0;
-        if let Some(x) = self.widget_mut(path).and_then(|w| w.editbox_mut()) {
+        if let Some(x) = self.widget_mut_raw(path).and_then(|w| w.editbox_mut()) {
             x.blink_ms = blink_start;
         }
         let glyph_name = if overwrite { "ch_overwrite" } else { "ch_insert" };
@@ -1431,35 +1636,56 @@ impl Ui {
                 scroll += r[0];
             }
         }
-        if let Some(x) = self.widget_mut(path).and_then(|w| w.editbox_mut()) {
-            x.scroll = scroll;
+        let mut changed = false;
+        if scroll.to_bits() != e.scroll.to_bits() {
+            if let Some(x) = self.widget_mut_raw(path).and_then(|w| w.editbox_mut()) {
+                x.scroll = scroll;
+            }
+            changed = true;
         }
-        if let Some(l) = self.widget_mut(&format!("{path}/Label")) {
+        if let Some(l) = self.widget_mut_raw(&format!("{path}/Label")) {
             if let Some(crate::ve::ViewElement { kind: VeKind::Label(d), .. }) = &mut l.sub_ve {
-                d.scroll_px = scroll;
+                if d.scroll_px.to_bits() != scroll.to_bits() {
+                    d.scroll_px = scroll;
+                    changed = true;
+                }
             }
         }
         // caret placement 0x5CF9B0: GlyphRect(caret) / screen scale + 1,
         // plus the label's raw position; size = the cursor glyph cell and
         // the label font's line height
         let drawn = if scroll != e.scroll { self.label_rebuild(&d.text, &spec(scroll)) } else { drawn };
-        let Some(r) = drawn.glyphs.get(e.caret).map(|g| g.rect) else { return };
+        let Some(r) = drawn.glyphs.get(e.caret).map(|g| g.rect) else {
+            if changed {
+                self.mark_dirty();
+            }
+            return;
+        };
         let fonts = self.ui_fonts();
         let fid = fonts.id(&d.font);
         use crate::rtext::GlyphTable;
         let fid = if fid == 0 { self.text_env().default_font } else { fid };
         let cw = fonts.glyph(fid, cursor_char as u32).map(|c| c.w as f32).unwrap_or(0.0);
         let lh = fonts.glyph(fid, 'A' as u32).map(|c| c.h as f32).unwrap_or(0.0);
-        if let Some(c) = self.widget_mut(&cursor) {
-            k::set_bounds(&mut c.root.outer, [r[0] / g.sx + 1.0 + raw[0], r[1] / g.sy + raw[1], cw / g.sx, lh / g.sy], 0x300);
+        let new_raw = [r[0] / g.sx + 1.0 + raw[0], r[1] / g.sy + raw[1], cw / g.sx, lh / g.sy];
+        if let Some(c) = self.widget_mut_raw(&cursor) {
+            let old_flags = c.flags;
+            if c.root.outer.raw.map(f32::to_bits) != new_raw.map(f32::to_bits) || c.root.outer.flags != 0x300 {
+                k::set_bounds(&mut c.root.outer, new_raw, 0x300);
+                changed = true;
+            }
             c.set_visible(on);
+            changed |= c.flags != old_flags;
+        }
+        if changed {
+            self.mark_dirty();
         }
         self.set_label(&format!("{}/Cursor", rel(path)), &cursor_char.to_string());
     }
 
     /// SetStep (`0x5D7910`): the arrow labels show "+%i" / "-%i".
     pub fn numeric_set_step(&mut self, path: &str, step: i32) {
-        if let Some(w) = self.widget_mut(path) {
+        if let Some(w) = self.widget_mut_raw(path) {
             w.control = Some(Box::new(k::Control::Numeric(step)));
         }
         let r = rel(path).to_string();
@@ -1499,9 +1725,15 @@ impl Ui {
         }
         match cmd {
             "EditboxSelectAll" => {
-                if let Some(e) = self.widget_mut(&path).and_then(|w| w.editbox_mut()) {
+                let mut changed = false;
+                if let Some(e) = self.widget_mut_raw(&path).and_then(|w| w.editbox_mut()) {
                     let n = e.text.chars().count();
-                    e.selection = if n > 0 { Some((0, n)) } else { None };
+                    let next = if n > 0 { Some((0, n)) } else { None };
+                    changed = e.selection != next;
+                    e.selection = next;
+                }
+                if changed {
+                    self.mark_dirty();
                 }
             }
             "EditboxCopy" | "EditboxCut" => {
@@ -1519,7 +1751,7 @@ impl Ui {
                     self.events.push(UiEvent::Clipboard { text });
                     if cmd == "EditboxCut" {
                         // 0x5D0E40: delete, caret = start, change command
-                        if let Some(x) = self.widget_mut(&path).and_then(|w| w.editbox_mut()) {
+                        if let Some(x) = self.widget_mut_raw(&path).and_then(|w| w.editbox_mut()) {
                             let mut chars: Vec<char> = x.text.chars().collect();
                             chars.drain(a..b);
                             x.text = chars.into_iter().collect();
@@ -1622,16 +1854,24 @@ impl Ui {
     }
 
     pub fn editbox_set_text(&mut self, path: &str, text: &str) {
-        if let Some(e) = self.widget_mut(path).and_then(|w| w.editbox_mut()) {
-            e.text = text.to_string();
-            e.caret = text.chars().count();
+        let mut changed = false;
+        if let Some(e) = self.widget_mut_raw(path).and_then(|w| w.editbox_mut()) {
+            let n = text.chars().count();
+            changed = e.text != text || e.caret != n || e.selection.is_some();
+            if e.text != text {
+                e.text = text.to_string();
+            }
+            e.caret = n;
             e.selection = None;
+        }
+        if changed {
+            self.mark_dirty();
         }
         self.set_label(&format!("{}/Label", rel(path)), text);
     }
 
     pub fn editbox_set_max(&mut self, path: &str, max: i32) {
-        if let Some(e) = self.widget_mut(path).and_then(|w| w.editbox_mut()) {
+        if let Some(e) = self.widget_mut_raw(path).and_then(|w| w.editbox_mut()) {
             e.max_characters = max;
         }
     }
@@ -1647,7 +1887,8 @@ impl Ui {
         if recheck || !self.queue.is_empty() {
             self.run_queue();
         }
-        self.layout();
+        self.layout_if_dirty();
+        self.sync_labels_if_dirty();
     }
 
     /// Start a mover (`0x5C3260`, replacing none: the caller removes an
@@ -1672,10 +1913,18 @@ impl Ui {
     /// size kept as relative R/B.
     pub fn set_position(&mut self, path: &str, x: f32, y: f32) {
         let g = self.geo();
-        if let Some(w) = self.widget_mut(path) {
+        let mut changed = false;
+        if let Some(w) = self.widget_mut_raw(path) {
             let r = w.root.outer.rect;
             let (wd, ht) = ((r.r - r.l) / g.sx, (r.b - r.t) / g.sy);
-            k::set_bounds(&mut w.root.outer, [x, y, wd, ht], 0x300);
+            let new_raw = [x, y, wd, ht];
+            if w.root.outer.raw.map(f32::to_bits) != new_raw.map(f32::to_bits) || w.root.outer.flags != 0x300 {
+                k::set_bounds(&mut w.root.outer, new_raw, 0x300);
+                changed = true;
+            }
+        }
+        if changed {
+            self.mark_dirty();
         }
     }
 
@@ -1702,7 +1951,7 @@ impl Ui {
             }
         }
         self.movers = keep;
-        self.layout();
+        self.layout_if_dirty();
     }
 
     fn update_controls(&mut self) -> bool {
@@ -1896,7 +2145,12 @@ impl Ui {
         if self.drag.is_some() {
             self.grip_drag(x, y);
             self.run_queue();
-            self.layout();
+            self.layout_if_dirty();
+            return;
+        }
+        let visual_gen = self.visual_generation();
+        let key = (visual_gen, x.to_bits(), y.to_bits());
+        if self.last_hover_pick == Some(key) {
             return;
         }
         let hit = self.pick(x, y);
@@ -1912,6 +2166,7 @@ impl Ui {
             }
             self.hovered = hit;
         }
+        self.last_hover_pick = Some((self.visual_generation(), x.to_bits(), y.to_bits()));
     }
 
     pub fn mouse_down(&mut self, x: f32, y: f32, button: MouseButton) {
@@ -1970,7 +2225,7 @@ impl Ui {
             _ => {}
         }
         self.run_queue();
-        self.layout();
+        self.layout_if_dirty();
     }
 
     /// Select a selectable panel in its group (`0x5DCA90`): the others in
@@ -1978,14 +2233,20 @@ impl Ui {
     pub fn select_panel(&mut self, path: &str) {
         let Some(w) = self.widget(path) else { return };
         let (group, tag) = (w.radio_group, w.tag);
+        let mut changed = false;
         if let Some(parent) = parent_of(path).map(str::to_string) {
-            if let Some(pw) = self.widget_mut(&parent) {
+            if let Some(pw) = self.widget_mut_raw(&parent) {
                 for c in &mut pw.children {
                     if c.class == C::SelectablePanel && c.radio_group == group {
+                        let old = c.flags;
                         c.flags &= !wf::SELECTED;
+                        changed |= c.flags != old;
                     }
                 }
             }
+        }
+        if changed {
+            self.mark_dirty();
         }
         self.set_flag(path, wf::SELECTED, true);
         self.events.push(UiEvent::Selected { widget: path.to_string(), tag });
@@ -2007,10 +2268,18 @@ impl Ui {
     /// Viewport Clear (vtable+0xCC `0x5ED880`): the items leave the item
     /// panel (returned to the caller's pools); total height 0.
     pub fn viewport_clear(&mut self, path: &str) -> Vec<Widget> {
-        let items = self.widget_mut(&format!("{path}/ItemPanel")).map(|p| std::mem::take(&mut p.children)).unwrap_or_default();
-        if let Some(v) = self.widget_mut(path).and_then(|w| w.viewport_mut()) {
+        let mut items = self.widget_mut_raw(&format!("{path}/ItemPanel")).map(|p| std::mem::take(&mut p.children)).unwrap_or_default();
+        for item in &mut items {
+            crate::ui::reset_label_states(item);
+        }
+        let mut changed = !items.is_empty();
+        if let Some(v) = self.widget_mut_raw(path).and_then(|w| w.viewport_mut()) {
+            changed |= v.total.to_bits() != 0.0f32.to_bits() || v.scroll.to_bits() != 0.0f32.to_bits();
             v.total = 0.0;
             v.scroll = 0.0;
+        }
+        if changed {
+            self.mark_dirty();
         }
         self.viewport_update(path, false);
         items
@@ -2022,7 +2291,7 @@ impl Ui {
         }
         if let Some((grip, _, _)) = self.drag.take() {
             self.set_flag(&grip, wf::PRESSED, false);
-            self.layout();
+            self.layout_if_dirty();
             return;
         }
         self.mouse_move(x, y);
@@ -2041,7 +2310,7 @@ impl Ui {
                 }
             }
             self.run_queue();
-            self.layout();
+            self.layout_if_dirty();
             return;
         }
         if button != MouseButton::Left {
@@ -2049,7 +2318,7 @@ impl Ui {
         }
         self.set_flag(&p, wf::PRESSED, false);
         if !same {
-            self.layout();
+            self.layout_if_dirty();
             return;
         }
         let (command, group, unset) = match self.widget(&p) {
@@ -2060,14 +2329,20 @@ impl Ui {
             let sel = self.widget(&p).is_some_and(|w| w.flags & wf::SELECTED != 0);
             if group != 0 {
                 // radio group (0x5F0420): the clicked toggle is selected
+                let mut changed = false;
                 if let Some(parent) = parent_of(&p).map(str::to_string) {
-                    if let Some(pw) = self.widget_mut(&parent) {
+                    if let Some(pw) = self.widget_mut_raw(&parent) {
                         for c in &mut pw.children {
                             if c.radio_group == group {
+                                let old = c.flags;
                                 c.flags &= !wf::SELECTED;
+                                changed |= c.flags != old;
                             }
                         }
                     }
+                }
+                if changed {
+                    self.mark_dirty();
                 }
                 self.set_flag(&p, wf::SELECTED, true);
             } else if !self.widget(&p).is_some_and(|w| w.no_auto_toggle) {
@@ -2083,7 +2358,7 @@ impl Ui {
                 let name = p.rsplit('/').next().unwrap_or("").to_string();
                 if name.eq_ignore_ascii_case("UpButton") || name.eq_ignore_ascii_case("DownButton") {
                     self.numeric_step(&ne, name.eq_ignore_ascii_case("UpButton"));
-                    self.layout();
+                    self.layout_if_dirty();
                     return;
                 }
             }
@@ -2095,7 +2370,7 @@ impl Ui {
                 if name.eq_ignore_ascii_case("LessButton") || name.eq_ignore_ascii_case("MoreButton") {
                     self.scrollbar_step(&sb, name.eq_ignore_ascii_case("MoreButton"));
                     self.run_queue();
-                    self.layout();
+                    self.layout_if_dirty();
                     return;
                 }
             }
@@ -2109,14 +2384,14 @@ impl Ui {
                     if let Some(cmd) = cmd {
                         self.events.push(UiEvent::Command { widget: p, command: cmd });
                     }
-                    self.layout();
+                    self.layout_if_dirty();
                     return;
                 }
             }
             self.events.push(UiEvent::Command { widget: p, command: c });
         }
         self.run_queue();
-        self.layout();
+        self.layout_if_dirty();
     }
 
     /// A double click (event 0x108 left / 0x109 right) in place of the
@@ -2140,7 +2415,7 @@ impl Ui {
             }
             self.pressed = Some(h);
             self.run_queue();
-            self.layout();
+            self.layout_if_dirty();
             return;
         }
         self.mouse_down(x, y, button);
@@ -2192,7 +2467,7 @@ impl Ui {
                     if visible {
                         self.viewport_step(&p, delta < 0.0);
                         self.run_queue();
-                        self.layout();
+                        self.layout_if_dirty();
                     }
                     return;
                 }
@@ -2202,7 +2477,7 @@ impl Ui {
                     if visible {
                         self.scrollbar_step(&sb, delta < 0.0);
                         self.run_queue();
-                        self.layout();
+                        self.layout_if_dirty();
                     }
                     return;
                 }

@@ -331,6 +331,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             "draws": draws, "subjects": subjects, "commands": commands, "sync": world.trace.checkpoint(),
             "applied": stats.commands - previous.commands,
             "dropped": increments(&previous.dropped, &stats.dropped),
+            "gated": increments(&previous.gated, &stats.gated),
             "unresolved": increments(&previous.unresolved, &stats.unresolved),
             "refused": increments(&previous.refused, &stats.refused),
             "observations": world.trace.observations, "next_slot": world.ids.next_slot(),
@@ -343,7 +344,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         "matched": stats.checkpoints_matched, "first_mismatch": stats.first_mismatch,
         "local_hash_at_expected_index": stats.first_mismatch_details.and_then(|m| m.local_hash),
         "commands_applied": stats.commands, "refused": stats.refused,
-        "unresolved": stats.unresolved, "dropped": stats.dropped, "no_equivalent": stats.no_equivalent});
+        "unresolved": stats.unresolved, "dropped": stats.dropped, "gated": stats.gated, "no_equivalent": stats.no_equivalent});
     writeln!(out, "{summary}")?;
     out.flush()?;
     if let Some(native) = reference {

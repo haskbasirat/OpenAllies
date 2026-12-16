@@ -1748,7 +1748,16 @@ pub(crate) fn required_formation(world: &World, o: OrgId) -> Option<usize> {
 pub(crate) use regiment::defer_regiment_order;
 
 pub(crate) fn hosted_bombard(world: &World, o: OrgId) -> bool {
-    world.books.minds.top_offset(crate::minds::ORGANIZATION_MIND | o) == Some(regiment::fight::BOMBARD)
+    let k = crate::minds::ORGANIZATION_MIND | o;
+    let top = world.books.minds.top_offset(k);
+    top == Some(regiment::fight::BOMBARD)
+        || (top == Some(regiment::fight::GUARD)
+            && world
+                .books
+                .minds
+                .state(k, regiment::fight::BOMBARD)
+                .and_then(|s| world.books.minds.arena.state(s).ok())
+                .is_some_and(|s| s.status == 2))
 }
 
 /// Start an accepted bombardment in command order, before the next queue-4 pass.
@@ -2208,23 +2217,19 @@ pub fn tick(world: &mut World) {
             reform(&mut ms, world, o as OrgId, &rules);
         }
     }
-    // The element minds think on update queue 4 (`mind_tick`); a dead
-    // element's state ends here.
-    for a in 0..world.actors.len() {
-        if ms.actors[a].active && !alive(world, a as ActorId) {
-            complete_element(&mut ms, world, a as ActorId);
-        }
-    }
     publish(&mut ms, world);
     ms.stats.queued = ms.jobs.len();
     flush(&mut ms, world);
     world.movement = ms;
 }
 
-/// BeginDeath calls the ground Mover's +0x34 (0x577180) before cleanup
-/// of the corpse. Leaving the active component clears +0x20 and +0x1C
-/// (0x576B60). The normal motion publisher skips actors already dying.
+/// BeginDeath (`0x4D7960`) calls each component's `+0x34` before corpse
+/// cleanup: the ground Mover's `0x577180` leaves the active component
+/// (`0x576B60`, clearing `+0x20`/`+0x1C`) and the Mind's `0x4DB080`
+/// unschedules its Updatable without clearing the state stack (so a dying
+/// corpse still reports its active Engage state to `0x534A40` until removal).
 pub(crate) fn ground_mover_died(world: &mut World, id: ActorId) {
+    world.unschedule(Sched::Mind(id));
     if crate::transport::is_falling(world, id) || def_of(world, id).aircraft.is_some() {
         return;
     }
@@ -2235,6 +2240,8 @@ pub(crate) fn ground_mover_died(world: &mut World, id: ActorId) {
         am.mover.speed = 0.0;
         am.mover.last_step = 0.0;
         am.step_speed = 0.0;
+        am.pursue = None;
+        am.task = None;
     }
     world.actors[id as usize].motion = Default::default();
 }
@@ -5439,4 +5446,43 @@ fn multi_member_speed_changes_reach_the_org_in_slot_order() {
     assert_eq!(ms.actors[1].requested, scaled(scaled(2.0, 2.5, 2.5 * 0.9), 2.0, cap));
     assert_eq!(ms.actors[0].requested, scaled(cap, 3.0, 3.0 * 0.9));
     assert_eq!(ms.actors[2].requested, scaled(cap, 2.0, cap));
+}
+
+#[test]
+fn ground_mover_death_preserves_engage_stack_while_unscheduling_mind() {
+    use crate::data::{Def, GameData};
+
+    let data = GameData { defs: vec![Def { speed_max: 2.0, health: 100.0, ..Default::default() }], ..Default::default() };
+    let mut world = World::empty(std::sync::Arc::new(data), Default::default(), 1);
+    let id = world.spawn_actor(0, Some(0), glam::Vec3::ZERO, 0.0);
+    let mut ms = MovementState::default();
+    ms.ensure(&world);
+    element::ensure_mind(&mut ms, &mut world, id);
+    ms.actors[id as usize].active = true;
+    ms.actors[id as usize].mover.active = true;
+    ms.actors[id as usize].pursue = Some((id, 1.0, Vec2::ZERO));
+    {
+        let engage = world.books.minds.state(id, aa_mind::uai_thinks::element::ENGAGE).unwrap();
+        world.books.minds.arena.mind_mut(aa_mind::MindId(id)).unwrap().stack.push_front(Some(engage));
+        world.books.minds.arena.state_mut(engage).unwrap().status = 2;
+    }
+    world.movement = ms;
+    world.schedule_after(crate::scheduler::THINK, Sched::Mind(id), 0, 0.5);
+    world.schedule_periodic(crate::scheduler::EVERY_TICK, Sched::Mover(id), 0);
+
+    // BeginDeath (`0x4D7960`): `UAI::vt+0x34` (`0x4DB080`) unschedules the Mind
+    // without popping UAIStateEngage, so dying corpses still report Engage to
+    // `0x534A40` until corpse removal.
+    world.actors[id as usize].alive = false;
+    world.actors[id as usize].activity = Activity::Dying;
+    ground_mover_died(&mut world, id);
+    assert!(!world.is_scheduled(Sched::Mind(id)));
+    assert!(!world.is_scheduled(Sched::Mover(id)));
+    assert!(!world.movement.actors[id as usize].mover.active);
+    assert_eq!(world.movement.actors[id as usize].pursue, None);
+    assert_eq!(world.books.minds.top_offset(id), Some(aa_mind::uai_thinks::element::ENGAGE));
+
+    // A subsequent movement tick must not clear the dying corpse's Mind stack.
+    tick(&mut world);
+    assert_eq!(world.books.minds.top_offset(id), Some(aa_mind::uai_thinks::element::ENGAGE));
 }

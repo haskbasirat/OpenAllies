@@ -279,8 +279,8 @@ impl Credits {
     }
 
     /// Path segment of the label with `tag` (`Name#k`).
-    fn path_seg(&self, ui: &mut Ui, tag: u64) -> String {
-        let Some(w) = Self::iface(ui) else { return String::new() };
+    fn path_seg(&self, ui: &Ui, tag: u64) -> String {
+        let Some(w) = ui.widget(PATH) else { return String::new() };
         let segs = crate::ui::child_segments(w);
         w.children.iter().zip(segs).find(|(c, _)| c.tag == tag).map(|(_, s)| s).unwrap_or_default()
     }
@@ -329,7 +329,7 @@ impl Credits {
     /// Place every active label (`T = H - y`, `B = h` as a size).
     fn place(&mut self, ui: &mut Ui) {
         let g = ui.geo();
-        let h_ref = Self::iface(ui).map(|w| (1.0 / g.sy) * w.root.outer.rect.b - (1.0 / g.sy) * w.root.outer.rect.t).unwrap_or(0.0);
+        let h_ref = ui.widget(PATH).map(|w| (1.0 / g.sy) * w.root.outer.rect.b - (1.0 / g.sy) * w.root.outer.rect.t).unwrap_or(0.0);
         for e in &self.active {
             if let Some(w) = Self::label_mut(ui, e.tag) {
                 let o = &mut w.root.outer;
@@ -353,7 +353,7 @@ impl Credits {
         self.fade_step(ui, d);
         self.fade_step(ui, d);
         let g = ui.geo();
-        let h_ref = Self::iface(ui).map(|w| (1.0 / g.sy) * w.root.outer.rect.b - (1.0 / g.sy) * w.root.outer.rect.t).unwrap_or(0.0);
+        let h_ref = ui.widget(PATH).map(|w| (1.0 / g.sy) * w.root.outer.rect.b - (1.0 / g.sy) * w.root.outer.rect.t).unwrap_or(0.0);
         for e in &mut self.active {
             e.y += d;
         }

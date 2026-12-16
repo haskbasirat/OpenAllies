@@ -582,14 +582,19 @@ fn activate_bombard(host: &mut Regiment<'_>, a: &mut Arena, order: combat::tasks
     aa_mind::activate(state, 2, a, host)
 }
 
-/// Guard uses the task as an embedded state. A player order
-/// occupies the stack head and runs the native member dispatch on queue 4.
+/// Both top-level Bombard and Guard's embedded Bombard (`0x527CE0(3, t)`)
+/// run the native `0x5207F0` member dispatch on queue 4.
 fn bombard_think(host: &mut Regiment<'_>, state: StateId, a: &mut Arena) -> aa_mind::Result<()> {
     let bombarding = host.combat_org().is_some_and(|s| matches!(s.task, Some(combat::tasks::Task::Bombard(_))));
-    if bombarding && host.is_top(a, BOMBARD) {
+    let top = host.is_top(a, BOMBARD);
+    if bombarding && (top || a.state(state)?.status == 2) {
         let g = host.word(BOMBARD + 0x10);
         if g != 0 && resolve_gtid(host.world, g).is_none() {
-            return aa_mind::pop(MindId(key(host.o)), a, host);
+            return if top {
+                aa_mind::pop(MindId(key(host.o)), a, host)
+            } else {
+                target_gone(host, g, a)
+            };
         }
         cai_thinks::bombard::think(state, a, host, PC)?;
         // Reflect the embedded approach without issuing another Move.
@@ -604,8 +609,10 @@ fn bombard_think(host: &mut Regiment<'_>, state: StateId, a: &mut Arena) -> aa_m
                 s.task_order = Some(order.clone());
             }
             set_order(host.world, host.ms, Owner::Org(host.o), order);
+        } else if host.is_top(a, GUARD) {
+            guard_reflect(host, a);
         }
-    } else if !bombarding && host.is_top(a, BOMBARD) {
+    } else if !bombarding && top {
         aa_mind::pop(MindId(key(host.o)), a, host)?;
     } else if !bombarding && a.state(state)?.status != 0 {
         aa_mind::World::leave(host, state, a)?;
@@ -2085,6 +2092,80 @@ fn leaving_a_stationary_guard_restores_formation_before_the_next_move() {
     });
 }
 
+#[test]
+fn guard_embedded_bombard_keeps_guard_order_and_state_across_sync() {
+    use crate::data::Weapon;
+    use crate::world::Organization;
+    use aa_mind::cai_guard::GuardThinkWorld;
+
+    let mut data = GameData::default();
+    data.defs.extend([
+        Def {
+            speed_max: 2.0,
+            health: 150.0,
+            targetable: true,
+            weapons: vec![Weapon {
+                range: 30.0,
+                min_range: 5.0,
+                flags: combat::tasks::BOMBARD_FLAG,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        Def { speed_max: 2.0, health: 150.0, targetable: true, ..Default::default() },
+        Def { ..Default::default() },
+    ]);
+    let map = crate::map::GameMap { width: 64, height: 64, cell_size: 2.0, ..Default::default() };
+    let mut world = World::empty(data.into(), map.into(), 2);
+    let gun = world.spawn_actor(0, Some(0), glam::Vec3::new(10.0, 10.0, 0.0), 0.0);
+    let enemy = world.spawn_actor(1, Some(1), glam::Vec3::new(60.0, 10.0, 0.0), 0.0);
+    world.actors[gun as usize].org = Some(0);
+    world.actors[enemy as usize].org = Some(1);
+    world.orgs.push(Organization {
+        id: 0, def: 2, kingdom: 0, members: vec![gun], hq: None, order: Order::Idle,
+        anchor: Vec2::new(10.0, 10.0), heading: 0.0, morale: 1.0, experience: 0.0, alive: true,
+    });
+    world.orgs.push(Organization {
+        id: 1, def: 2, kingdom: 1, members: vec![enemy], hq: None, order: Order::Idle,
+        anchor: Vec2::new(60.0, 10.0), heading: 0.0, morale: 1.0, experience: 0.0, alive: true,
+    });
+    {
+        let mut st = std::mem::take(&mut world.combat);
+        st.prepare(&mut world);
+        world.combat = st;
+    }
+    let mut ms = MovementState::default();
+    ms.ensure(&world);
+    world.orders.orgs.insert(0, crate::orders::MindState::Guard);
+    let rules = MoveRules::from_data(&world.data);
+    with_regiment(&mut ms, &mut world, rules, 0, |host, arena| {
+        let guard = host.state(GUARD).unwrap();
+        arena.mind_mut(MindId(key(0))).unwrap().stack.push_front(Some(guard));
+        arena.state_mut(guard).unwrap().status = 2;
+        host.ms.orgs[0].seen = Some(Order::Idle);
+
+        // 0x4D4FF0(object, 3, 0): Guard bombard relation ignores max weapon range.
+        assert_eq!(GuardThinkWorld::relation(host, MindId(key(0)), 1 | ORG).unwrap(), 0);
+
+        // 0x527CE0(3, object) activates embedded BOMBARD, writes +0x10/+0x18/+0x1c,
+        // and keeps ms.orgs[0].seen synced with Order::Idle so sync_orders does
+        // not pop GUARD on the next tick.
+        GuardThinkWorld::guard_527ce0(host, guard, 3, 1 | ORG, arena).unwrap();
+        assert_eq!(host.word(BOMBARD + 0x10), gtid(TargetRef::Org(1)));
+        assert_eq!(f32::from_bits(host.word(BOMBARD + 0x18)), 60.0);
+        assert_eq!(f32::from_bits(host.word(BOMBARD + 0x1c)), 10.0);
+        assert_eq!(host.ms.orgs[0].seen, Some(Order::Idle));
+        assert_eq!(host.world.orgs[0].order, Order::Idle);
+        let bombard = host.state(BOMBARD).unwrap();
+        assert_eq!(arena.state(bombard).unwrap().status, 2);
+    });
+    assert!(hosted_bombard(&world, 0));
+    assert_eq!(crate::movement::org_guard_actor_state(&world, 0), GuardActorState::Bombard);
+    assert_eq!(crate::morale::regiment_state(&world, 0), crate::morale::RegimentState::Guard);
+    sync_orders(&mut ms, &mut world);
+    assert!(crate::orders::guarding(&world, 0));
+}
+
 /// `0x51EE20`: the point of a guarded thing, from it along the direction (+0x24, else from
 /// the thing to the regiment via `0x409230`, else the regiment's facing) by `0x4D1E30` (the
 /// thing's soft shape radius) and half the regiment's `0x45D4C0(0)` control range. True when
@@ -2143,7 +2224,7 @@ fn guard_reflect(host: &mut Regiment<'_>, a: &Arena) {
     } else {
         Order::Idle
     };
-    if host.world.orgs[o as usize].order != order {
+    if host.world.orgs[o as usize].order != order || host.ms.orgs[o as usize].seen.as_ref() != Some(&order) {
         set_order(host.world, host.ms, Owner::Org(o), order);
     }
 }
@@ -2305,14 +2386,13 @@ impl cai_guard::GuardThinkWorld for Regiment<'_> {
     fn embedded_think(&mut self, _: MindId, offset: u32, a: &mut Arena) -> aa_mind::Result<()> {
         think_state(self, offset, a)
     }
-    /// `0x4D4FF0(object, 3, 0)`. **Rendition:** a layout that fires indirect with a member
-    /// that reaches the point (`crate::combat::tasks::point_relation`).
+    /// `0x4D4FF0(object, 3, 0)`.
     fn relation(&mut self, _: MindId, object: u32) -> aa_mind::Result<i32> {
-        let Some(rep) = combat::representative(self.world, thing(object)) else { return Ok(1) };
-        let at = pos2(self.world, rep);
-        let o = self.o;
-        let reaches = crate::orders::guess::bombard_layout(self.world, o) && self.world.orgs[o as usize].members.iter().any(|&m| alive(self.world, m) && combat::tasks::point_relation(self.world, m, at) == 0);
-        Ok(i32::from(!reaches))
+        let target = thing(object);
+        Ok(alive_members(self.world, self.o)
+            .map(|m| combat::bombard_relation(self.world, m, target, false))
+            .min()
+            .unwrap_or(6))
     }
     /// `0x527CE0(mode, object)`.
     fn guard_527ce0(&mut self, _: StateId, mode: u32, object: u32, a: &mut Arena) -> aa_mind::Result<()> {
@@ -2331,10 +2411,14 @@ impl cai_guard::GuardThinkWorld for Regiment<'_> {
             3 => {
                 let t = thing(object);
                 let Some(rep) = combat::representative(self.world, t) else { return Ok(()) };
+                let point = self.walk_position(t);
                 let mut st = std::mem::take(&mut self.world.combat);
                 combat::tasks::begin_guard_bombard(self.world, &mut st, o, crate::world::AbilityTarget::Actor(rep));
                 self.world.combat = st;
                 self.set_word(BOMBARD + 0x10, gtid(t));
+                self.set_word(BOMBARD + 0x18, point.x.to_bits());
+                self.set_word(BOMBARD + 0x1c, point.y.to_bits());
+                set_order(self.world, self.ms, Owner::Org(o), Order::Idle);
                 let bombard = self.state(BOMBARD)?;
                 aa_mind::activate(bombard, 0, a, self)?;
             }

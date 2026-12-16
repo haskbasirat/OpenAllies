@@ -106,8 +106,8 @@ impl Ui {
     pub fn set_message_box_text(&mut self, text: &str) {
         let Some(name) = self.modal.clone() else { return };
         let label = format!("{name}/MessageBoxLabel");
-        self.with_widget(&label, |w| set_label_text(w, text));
-        self.layout();
+        self.set_label(&label, text);
+        self.layout_if_dirty();
     }
 
     fn message_box_template(&mut self, path: &str) -> Template {
@@ -269,10 +269,16 @@ impl Ui {
 
     /// Close the message box (Disconnect).
     pub fn close_message_box(&mut self) {
-        if let Some(name) = self.modal.take() {
+        let had_modal = if let Some(name) = self.modal.take() {
             self.disconnect(&name);
+            true
+        } else {
+            false
+        };
+        let had_req = self.message_box.take().is_some();
+        if had_modal || had_req {
+            self.mark_dirty();
         }
-        self.message_box = None;
     }
 
     /// Text size of a label in reference units: (width, height, rows),

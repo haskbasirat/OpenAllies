@@ -558,6 +558,8 @@ pub struct ReplayReport {
     pub orders: Vec<OrderRow>,
     /// Order fields aa-play's `Command` cannot carry, by name.
     pub dropped: BTreeMap<&'static str, u32>,
+    /// Orders or targets natively ignored by delivery gates (command mask, empty default guess, gone slot).
+    pub gated: BTreeMap<&'static str, u32>,
 }
 
 fn outcome_key(m: &Mapped) -> String {
@@ -1331,6 +1333,7 @@ pub fn run_observed(
         }
     }
     report.dropped = driver.mapper.dropped.clone();
+    report.gated = driver.mapper.gated.clone();
     report
 }
 

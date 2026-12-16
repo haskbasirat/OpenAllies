@@ -38,11 +38,14 @@ pub const SLOT: u8 = 2;
 /// The 0.0001 s of 0x563E10's re-arm (0x38D1B717).
 const STUNNED_REARM: u32 = 0x38d1_b717;
 
-/// Component +0x28 and whether `actor+0xE4` is this Character.
+/// Component +0x28, whether `actor+0xE4` is this Character, and actor state 0x21
+/// (actor +0x104 bit 1, landing: set by `0x563D50`, cleared by `0x563E10` case 2).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CharacterState {
     pub active: bool,
     pub mode: u32,
+    #[serde(default)]
+    pub landing: bool,
 }
 
 fn def_of(world: &World, a: ActorId) -> Option<&CharacterDef> {
@@ -194,9 +197,13 @@ pub fn deliver(world: &mut World, a: ActorId, data: u32) {
             fidget(world, a)
         }
         // The transport already added a falling member to its organization.
-        // At the end of landing (2), let the scheduled Mind update run the
-        // ordinary overlap escape before the regiment assigns its next move.
-        1 | 2 | 5 => default_stance_at(world, a, sites::CHARACTER_TICK_STANCE),
+        // At the end of landing (2), `0x563E10` clears state 0x21 before
+        // `0x563BA0`, and the scheduled Mind update runs overlap escape.
+        2 => {
+            world.books.actor_mut(a).character.landing = false;
+            default_stance_at(world, a, sites::CHARACTER_TICK_STANCE);
+        }
+        1 | 5 => default_stance_at(world, a, sites::CHARACTER_TICK_STANCE),
         _ => {}
     }
 }
@@ -235,8 +242,8 @@ pub fn mover_started(world: &mut World, a: ActorId) {
 }
 
 /// 0x563D50 from the landing 0x4D64A0: the Character activates, the getter, the kind 5
-/// animation (0x45EB70 -> 0x45DA40, weighted), mode 2 with its event, and the Mind thinks
-/// at its end (0x529CE0). State 33 is not kept.
+/// animation (0x45EB70 -> 0x45DA40, weighted), mode 2 with its event, the Mind thinks
+/// at its end (0x529CE0), and actor state 0x21 (+0x104 bit 1) turns on until mode 2 ends.
 pub fn landed(world: &mut World, a: ActorId) {
     let Some(def) = def_of(world, a).cloned() else { return };
     if !activate(world, a) {
@@ -253,6 +260,12 @@ pub fn landed(world: &mut World, a: ActorId) {
     world.books.actor_mut(a).character.mode = 2;
     world.schedule_after(DEFERRED, Owner::Component(a, SLOT), 2, length);
     crate::movement::think_mind_in(world, a, length);
+    world.books.actor_mut(a).character.landing = true;
+}
+
+/// Whether actor state 0x21 (actor +0x104 bit 1, landing) is active.
+pub fn landing(world: &World, a: ActorId) -> bool {
+    world.books.actor(a).is_some_and(|b| b.character.landing)
 }
 
 /// Whether `a` plays its Character: `actor+0xE4` is the Character.

@@ -1918,16 +1918,11 @@ fn status_on(world: &World, shooter: ActorId, target: ActorId, w: &Weapon, recha
     }
 }
 
-/// `4C8F20(context, 1)` for ability `weapon` of `source` on `target`, phase 0:
-/// 1 not eligible (`4C8740`), 2 inside the minimum range, 3 outside the turret's
-/// arc, 5 out of range, 7 no mana, 8 recharging, 0 usable. The payment (4) and
-/// the summon limits (9, 10) have no source on a weapon.
-pub(crate) fn admission(world: &World, st: &CombatState, source: ActorId, weapon: usize, target: ActorId) -> u32 {
-    admission_with(world, st, source, weapon, target, true)
-}
-
-/// [`admission`] with `4C8F20`'s second argument: the use frame `0x57E8C0` does not
-/// ask about the range, and the recharge comes with it.
+/// `4C8F20(context, check_range)` for ability `weapon` of `source` on `target`,
+/// phase 0: 1 not eligible (`4C8740`), 2 inside the minimum range, 3 outside
+/// the turret's arc (`4C76E0`), 5 out of range, 7 no mana, 8 recharging
+/// (`4C8A40`), 0 usable. Phase 0 still runs `4C8740`, turret arc, and recharge
+/// even when `check_range` is false.
 pub(crate) fn admission_with(world: &World, st: &CombatState, source: ActorId, weapon: usize, target: ActorId, check_range: bool) -> u32 {
     let def = world.data.def(world.actors[source as usize].def);
     let Some(w) = def.weapons.get(weapon) else { return 1 };
@@ -1935,16 +1930,13 @@ pub(crate) fn admission_with(world: &World, st: &CombatState, source: ActorId, w
     if !world.data.def(t.def).targetable || !admits(world, st, source, w, target) {
         return 1;
     }
-    if !check_range {
-        return 0;
-    }
-    if w.min_range > 0.0 && !in_range(world, source, target, w.min_range, true) {
+    if check_range && w.min_range > 0.0 && !in_range(world, source, target, w.min_range, true) {
         return 2;
     }
     if !in_turret_arc(world, source, w, t.pos.truncate()) {
         return 3;
     }
-    if !in_range(world, source, target, effective_range(world, source, w), false) {
+    if check_range && !in_range(world, source, target, effective_range(world, source, w), false) {
         return 5;
     }
     if world.actors[source as usize].combat.recharge.get(weapon).is_some_and(|&r| r > 0.0) {
@@ -3708,7 +3700,7 @@ pub(crate) fn turret_draws(world: &mut World, st: &mut CombatState, id: usize) {
 }
 
 /// `57DD90`: other abilities' turrets follow the pending aim (`+C`, `+10`).
-pub(crate) fn other_turrets_aim(world: &mut World, st: &mut CombatState, id: ActorId, active: Option<usize>, event_kind: u32, target: Option<ActorId>, point: Vec2) {
+pub(crate) fn other_turrets_aim(world: &mut World, st: &mut CombatState, id: ActorId, active: Option<usize>, _event_kind: u32, target: Option<ActorId>, point: Vec2) {
     let data = world.data.clone();
     let i = id as usize;
     let def = data.def(world.actors[i].def);
@@ -3721,8 +3713,31 @@ pub(crate) fn other_turrets_aim(world: &mut World, st: &mut CombatState, id: Act
         if w.defender || Some(k) == active || !t.can_preaim {
             continue;
         }
-        // `0x4C9028` skips 0x4C8740 for attack and bombard tracking.
-        if !matches!(event_kind, 1 | 3) && target.is_none_or(|t| admission_with(world, st, id, k, t, false) != 0) {
+        // `0x57DD90` initializes the event with `0x4C8300(event_kind)`, which sets
+        // `[event+4] = 0` (phase 0), and calls `0x4C8F20(&event, 0)`: `0x4C8740`,
+        // turret arc (`0x4C76E0`), and recharge (`0x4C8A40`) run for every event kind.
+        let admitted = match target {
+            Some(tid) => match world.actors.get(tid as usize) {
+                Some(a) if a.alive && !a.removed => {
+                    if tasks::heals(w) {
+                        tasks::repair_allowed(world, st, id, k, tid, false)
+                    } else {
+                        admission_with(world, st, id, k, tid, false) == 0
+                    }
+                }
+                Some(a) if !a.removed && accepts_location(w) && !tasks::heals(w) => {
+                    in_turret_arc(world, id, w, a.pos.truncate())
+                        && !world.actors[i].combat.recharge.get(k).is_some_and(|&r| r > 0.0)
+                }
+                _ => false,
+            },
+            None => {
+                accepts_location(w)
+                    && in_turret_arc(world, id, w, point)
+                    && !world.actors[i].combat.recharge.get(k).is_some_and(|&r| r > 0.0)
+            }
+        };
+        if !admitted {
             continue;
         }
         let pending = turrets_pending(&st.actors[i]);

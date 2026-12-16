@@ -146,6 +146,32 @@ pub struct LabelOverride {
     pub background_color: Option<[f32; 4]>,
 }
 
+/// Persistent `KKC_RScreenText` area/translation state (`0x5E2C90`, `0x5E3910`, `0x7311A0`).
+///
+/// When an activated label's bounds shift without changing its rounded pixel
+/// dimensions (`ftol(v + 0.5)`), `0x7311A0` translates the existing glyph quads
+/// by `(new_l - old_l, new_t - old_t)` instead of rebuilding against the new
+/// fractional coordinates. Rebuilding occurs on first build, rounded size
+/// change, clip change on an unchanged rounded rect, style/override change,
+/// or text/scroll change (which rebuilds against the prior `area` before a
+/// pending `SetArea`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+pub struct LabelRenderState {
+    pub built: bool,
+    pub area: crate::layout::Rect,
+    pub clip: [f32; 4],
+    pub build_area: crate::layout::Rect,
+    pub build_clip: [f32; 4],
+    pub translate: [f32; 2],
+    pub has_batches: bool,
+    pub built_text: String,
+    pub built_font: String,
+    pub built_justify: Justify,
+    pub built_color: [f32; 4],
+    pub built_background: [f32; 4],
+    pub built_scroll: f32,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LabelData {
     pub text: String,
@@ -161,6 +187,9 @@ pub struct LabelData {
     /// set by the edit box (`0x5CF770`).
     #[serde(default)]
     pub scroll_px: f32,
+    /// Live `KKC_RScreenText` state kept across layouts (`0x5E3910` / `0x7311A0`).
+    #[serde(skip)]
+    pub render: LabelRenderState,
 }
 
 /// Status bar (VE type 7, ctor `0x5E3DE0`, vtable 0xA50C48; LoadData
@@ -550,5 +579,6 @@ fn load_label(node: &UiNode, diags: &mut Vec<String>, strings: &dyn Fn(&str) -> 
         multiline: node.bool_or("multiline", false).unwrap_or(false),
         overrides,
         scroll_px: 0.0,
+        render: LabelRenderState::default(),
     }
 }

@@ -53,8 +53,11 @@
 //! Delivery checks the thing's owner and command mask twice (0x4ED360 vt+150, 0x4D9B60
 //! vt+38), so a command the thing does not hold is not given: a retreat from an engaged
 //! regiment too low in morale, anything to a routing one, a recruit at a building with
-//! nothing to recruit. Those are counted in [`Mapper::dropped`] as `<command>: not in the
-//! command mask`. They are decided by `aa_play::orders::mask` (0x4D1350).
+//! nothing to recruit. Those native delivery rejections (along with dead selection slots,
+//! default orders that guess nothing, and ignored `hq_attach` targets) are counted in
+//! [`Mapper::gated`] rather than [`Mapper::dropped`], which tracks only order fields
+//! aa-play's `Command` cannot carry yet. They are decided by `aa_play::orders::mask`
+//! (0x4D1350).
 use crate::decree::Decree;
 use crate::film::FilmDecree;
 use aa_orders::commands::CommandWire;
@@ -147,6 +150,10 @@ pub struct Mapper {
     pub selections: BTreeMap<u32, Vec<u16>>,
     /// Order fields aa-play's `Command` cannot carry: how many, by name.
     pub dropped: BTreeMap<&'static str, u32>,
+    /// Orders or targets natively skipped by delivery gates (0x4ED360 / 0x4D9B60 / 0x57B0A0):
+    /// gone selection slots, default orders guessing nothing, commands outside the actor's
+    /// command mask, and ignored `hq_attach` target words.
+    pub gated: BTreeMap<&'static str, u32>,
     /// 68 GamePlayerKingdom: the kingdom a session player orders for now.
     pub kingdoms: BTreeMap<u32, KingdomId>,
     /// 0x4ED360 cases 0x25 / 0x26: VWorldState +24's +18, each player's group
@@ -506,7 +513,7 @@ impl Mapper {
         for slot in slots {
             match ids.thing(*slot) {
                 Some(u) => units.push(u),
-                None => *self.dropped.entry("selected thing gone").or_default() += 1,
+                None => *self.gated.entry("selected thing gone").or_default() += 1,
             }
         }
         if units.is_empty() {
@@ -524,7 +531,7 @@ impl Mapper {
             let mut groups: Vec<(u32, Vec<Unit>)> = Vec::new();
             for u in units {
                 let Some(index) = ids.guess(u, wire.flags, wire.word, excluded) else {
-                    *self.dropped.entry("default order: unit guessed nothing").or_default() += 1;
+                    *self.gated.entry("default order: unit guessed nothing").or_default() += 1;
                     continue;
                 };
                 match groups.last_mut() {
@@ -568,7 +575,7 @@ impl Mapper {
             let before = units.len();
             let units: Vec<Unit> = units.into_iter().filter(|u| ids.accepts(kingdom, *u, index)).collect();
             if units.len() != before {
-                *self.dropped.entry(masked_name(name)).or_default() += (before - units.len()) as u32;
+                *self.gated.entry(masked_name(name)).or_default() += (before - units.len()) as u32;
             }
             if units.is_empty() {
                 return Mapped::Commands(Vec::new());
@@ -900,7 +907,7 @@ impl Mapper {
             "hq_attach" => {
                 if has(0) {
                     // 0x57B0A0 reads no field of the command.
-                    *self.dropped.entry("hq_attach target (ignored by the cycle)").or_default() += 1;
+                    *self.gated.entry("hq_attach target (ignored by the cycle)").or_default() += 1;
                 }
                 vec![order(units, ActorOrder::HqCycle)]
             }
@@ -969,7 +976,7 @@ impl Mapper {
     }
 }
 
-/// [`Mapper::dropped`]'s name of a command the mask gate takes away.
+/// [`Mapper::gated`]'s name of a command the mask gate takes away.
 fn masked_name(name: &str) -> &'static str {
     const NAMES: [(&str, &str); 37] = [
         ("kill", "kill: not in the command mask"),
@@ -1314,7 +1321,39 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(m.map(&decree(Decree::TellSelectedCommand(retreat)), &Masked), Mapped::Commands(Vec::new()));
-        assert_eq!(m.dropped.get("retreat: not in the command mask"), Some(&1));
+        assert_eq!(m.gated.get("retreat: not in the command mask"), Some(&1));
+        assert!(m.dropped.is_empty());
+    }
+
+    /// Native delivery gates (mask blocks, empty default guesses) increment `gated`
+    /// without polluting `dropped`, while uncarried wire fields (non-zero move speed
+    /// scalar) still increment `dropped`.
+    #[test]
+    fn native_gates_and_uncarried_fields_are_tracked_separately() {
+        let mut m = Mapper::new();
+        m.map(&decree(Decree::SelectionSet { slot: 13399 }), &Ids);
+        let default_order = CommandWire {
+            flags: 0x04,
+            position: [160.0f32.to_bits(), 366.0f32.to_bits()],
+            ..Default::default()
+        };
+        assert_eq!(m.map(&decree(Decree::TellSelectedCommand(default_order)), &Ids), Mapped::Commands(Vec::new()));
+        assert_eq!(m.gated.get("default order: unit guessed nothing"), Some(&1));
+        assert!(m.dropped.is_empty());
+
+        let fast_move = CommandWire {
+            flags: 0x54,
+            command: Some(5),
+            position: [160.0f32.to_bits(), 366.0f32.to_bits()],
+            scalar: 4.5f32.to_bits(),
+            ..Default::default()
+        };
+        let Mapped::Commands(cmds) = m.map(&decree(Decree::TellSelectedCommand(fast_move)), &Ids) else {
+            panic!("expected move command");
+        };
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(m.dropped.get("move speed scalar"), Some(&1));
+        assert_eq!(m.gated.values().sum::<u32>(), 1);
     }
 
     /// Film flags 0x44: an unpack with a position and no auxiliary words,

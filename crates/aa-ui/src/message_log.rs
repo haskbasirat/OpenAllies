@@ -190,14 +190,25 @@ pub fn message_log(name: &str, max_lines_var: &str, fades: bool, auto_height: bo
     w
 }
 
-fn set_alpha(w: &mut Widget, a: f32) {
+fn set_alpha(w: &mut Widget, a: f32) -> bool {
     if let Some(ve) = &mut w.sub_ve {
         match &mut ve.kind {
-            VeKind::Label(l) => l.color[3] = a,
-            VeKind::Decal(d) => d.color[3] = a,
+            VeKind::Label(l) => {
+                if l.color[3].to_bits() != a.to_bits() {
+                    l.color[3] = a;
+                    return true;
+                }
+            }
+            VeKind::Decal(d) => {
+                if d.color[3].to_bits() != a.to_bits() {
+                    d.color[3] = a;
+                    return true;
+                }
+            }
             _ => {}
         }
     }
+    false
 }
 
 impl Ui {
@@ -209,7 +220,7 @@ impl Ui {
     }
 
     fn log_state_mut(&mut self, path: &str) -> Option<&mut MessageLogState> {
-        match self.widget_mut(path)?.control.as_deref_mut()? {
+        match self.widget_mut_raw(path)?.control.as_deref_mut()? {
             crate::controls::Control::MessageLog(s) => Some(s),
             _ => None,
         }
@@ -247,7 +258,8 @@ impl Ui {
         let panel = format!("{path}/ItemPanel");
         let idx = self.widget(&panel)?.children.iter().position(|c| c.tag == tag);
         if let Some(i) = idx {
-            let w = self.widget_mut(&panel)?.children.remove(i);
+            let w = self.widget_mut_raw(&panel)?.children.remove(i);
+            self.mark_dirty();
             self.viewport_refresh(path);
             return Some(w);
         }
@@ -340,8 +352,9 @@ impl Ui {
                 let g = self.geo();
                 let v1 = self.widget(path).map(|w| w.root.outer.rect.b / g.sy).unwrap_or(0.0);
                 if v1 != limit {
-                    if let Some(w) = self.widget_mut(path) {
+                    if let Some(w) = self.widget_mut_raw(path) {
                         crate::geometry::set_height(w, limit);
+                        self.mark_dirty();
                     }
                 }
             }
@@ -349,7 +362,8 @@ impl Ui {
         // row fades (MessageWidget Update 0x66F9A0)
         let fade_ms = self.uvars.get_i32("UIMessageLogFadeTime") as i64;
         let now = self.now_ms;
-        if let Some(p) = self.widget_mut(&panel) {
+        let mut faded = false;
+        if let Some(p) = self.widget_mut_raw(&panel) {
             for row in &mut p.children {
                 let Some(crate::controls::Control::MessageRow(r)) = row.control.as_deref().cloned() else { continue };
                 if !r.fades {
@@ -361,20 +375,26 @@ impl Ui {
                 }
                 let d = e - fade_ms;
                 if d > 1000 {
-                    row.set_visible(false);
+                    if row.flags & 1 != 0 {
+                        row.set_visible(false);
+                        faded = true;
+                    }
                     continue;
                 }
                 let a = 1.0f32 - d as f32 * 0.001f32;
                 if let Some(bg) = row.child_mut("MessageWidgetBackground") {
-                    set_alpha(bg, a * r.transparency);
+                    faded |= set_alpha(bg, a * r.transparency);
                 }
                 if let Some(t) = row.child_mut("MessageWidgetText") {
-                    set_alpha(t, a);
+                    faded |= set_alpha(t, a);
                 }
                 if let Some(b) = row.child_mut("MessageWidgetButton").and_then(|b| b.child_mut("MessageWidgetButtonDecal")) {
-                    set_alpha(b, a);
+                    faded |= set_alpha(b, a);
                 }
             }
+        }
+        if faded {
+            self.mark_dirty();
         }
     }
 
