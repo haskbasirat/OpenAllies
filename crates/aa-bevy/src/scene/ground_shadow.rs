@@ -132,6 +132,447 @@ pub(super) fn visibility(on: bool) -> Visibility {
     if on { Visibility::Inherited } else { Visibility::Hidden }
 }
 
+/// One extracted authored shadow helper mesh (`Sg` / `Sg2` / `Sgv`) from a NIF,
+/// already transformed into render space with its lower-case node ancestry so
+/// turret-mounted helpers rotate with their turret bone.
+pub(crate) struct ShadowMesh {
+    pub(crate) mesh: Mesh,
+    pub(crate) path: Vec<String>,
+}
+
+fn nif_text(bytes: Option<&[u8]>) -> String {
+    bytes.map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default()
+}
+
+/// Checks whether a NIF object carries `Sg`, `Sg2`, or `Sgv` shadow tags
+/// (`0x879A90`, matching `aa_assets::convert::has_shadow_geometry`).
+fn has_own_shadow_tag(nif: &aa_formats::nif::NifFile, o: &aa_formats::nif::NifObject) -> bool {
+    let mut extras: Vec<usize> = o
+        .fields
+        .links("extra_data_list")
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|&l| nif.target(l))
+        .collect();
+    let mut linked = o.fields.link("extra_data").and_then(|l| nif.target(l));
+    while let Some(e) = linked {
+        if extras.contains(&e) {
+            break;
+        }
+        extras.push(e);
+        linked = nif.objects[e].fields.link("next").and_then(|l| nif.target(l));
+    }
+    for e in extras {
+        let extra = &nif.objects[e];
+        let name = nif_text(extra.fields.string("extra_name").flatten());
+        let name = name.split('\0').next().unwrap_or("");
+        if name.eq_ignore_ascii_case("sg") || name.eq_ignore_ascii_case("sg2") || name.eq_ignore_ascii_case("sgv") {
+            return true;
+        }
+        if aa_formats::nif::is_kind_of(extra.class, "NiStringExtraData") {
+            let value = nif_text(extra.fields.string("string").flatten());
+            let value = value.split('\0').next().unwrap_or("");
+            for line in value.split("\r\n") {
+                let kw = line.rsplit_once('=').map_or(line, |(k, _)| k);
+                if kw.eq_ignore_ascii_case("sg") || kw.eq_ignore_ascii_case("sg2") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn nif_triangles(data: &aa_formats::nif::NifObject) -> Vec<u32> {
+    let mut out = Vec::new();
+    if data.is("NiTriShapeData") {
+        let count = data.fields.u16("triangle_count").unwrap_or(0) as usize;
+        if let Some(words) = data.fields.u16s("triangles") {
+            out.extend(words.iter().take(count * 3).map(|&i| u32::from(i)));
+        }
+    } else if data.is("NiTriStripsData") {
+        let (Some(lengths), Some(points)) = (data.fields.u16s("strip_lengths"), data.fields.u16s("points")) else {
+            return out;
+        };
+        let mut at = 0;
+        for &length in lengths {
+            let length = length as usize;
+            let Some(strip) = points.get(at..at + length) else { break };
+            at += length;
+            if length < 3 {
+                continue;
+            }
+            let mut even = false;
+            for w in strip.windows(3) {
+                even = !even;
+                let (t0, t1, t2) = (u32::from(w[0]), u32::from(w[1]), u32::from(w[2]));
+                if t0 == t1 || t1 == t2 || t2 == t0 {
+                    continue;
+                }
+                out.extend(if even { [t0, t1, t2] } else { [t0, t2, t1] });
+            }
+        }
+    }
+    out
+}
+
+fn quantize_f32(v: f32, scale: f32) -> i32 {
+    (v * scale).round() as i32
+}
+
+fn plane_basis(n: Vec3) -> (Vec3, Vec3) {
+    let ref_axis = if n.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+    let u = ref_axis.cross(n).normalize_or_zero();
+    let v = n.cross(u).normalize_or_zero();
+    (u, v)
+}
+
+fn point_in_tri_2d(p: Vec2, a: Vec2, b: Vec2, c: Vec2) -> bool {
+    let c1 = (b - a).perp_dot(p - a);
+    let c2 = (c - b).perp_dot(p - b);
+    let c3 = (a - c).perp_dot(p - c);
+    c1 >= -1e-6 && c2 >= -1e-6 && c3 >= -1e-6
+}
+
+fn triangulate_loop(pts: &[Vec3], normal: Vec3, out_pos: &mut Vec<[f32; 3]>, out_nrm: &mut Vec<[f32; 3]>, out_idx: &mut Vec<u32>) {
+    if pts.len() < 3 {
+        return;
+    }
+    let (u, v) = plane_basis(normal);
+    let mut poly2d: Vec<Vec2> = pts.iter().map(|&p| Vec2::new(p.dot(u), p.dot(v))).collect();
+    let mut ring: Vec<usize> = (0..pts.len()).collect();
+    let signed_area: f32 = (0..poly2d.len())
+        .map(|i| poly2d[i].perp_dot(poly2d[(i + 1) % poly2d.len()]))
+        .sum::<f32>()
+        * 0.5;
+    if signed_area.abs() < 1e-6 {
+        return;
+    }
+    if signed_area < 0.0 {
+        ring.reverse();
+        poly2d.reverse();
+    }
+    let base = out_pos.len() as u32;
+    for &p in pts {
+        out_pos.push(p.to_array());
+        out_nrm.push(normal.to_array());
+    }
+    // Map reversed indices back to original `pts` indices.
+    let mut verts: Vec<(u32, Vec2)> = if signed_area < 0.0 {
+        (0..pts.len()).rev().map(|i| (base + i as u32, Vec2::new(pts[i].dot(u), pts[i].dot(v)))).collect()
+    } else {
+        (0..pts.len()).map(|i| (base + i as u32, poly2d[i])).collect()
+    };
+    let mut guard = verts.len() * verts.len() + 8;
+    while verts.len() > 3 && guard > 0 {
+        guard -= 1;
+        let n = verts.len();
+        let mut clipped = false;
+        for i in 0..n {
+            let prev = verts[(i + n - 1) % n];
+            let curr = verts[i];
+            let next = verts[(i + 1) % n];
+            let cross = (curr.1 - prev.1).perp_dot(next.1 - prev.1);
+            if cross <= 1e-6 {
+                continue;
+            }
+            let any_inside = (0..n).any(|j| {
+                j != (i + n - 1) % n
+                    && j != i
+                    && j != (i + 1) % n
+                    && point_in_tri_2d(verts[j].1, prev.1, curr.1, next.1)
+            });
+            if !any_inside {
+                out_idx.extend([prev.0, curr.0, next.0]);
+                verts.remove(i);
+                clipped = true;
+                break;
+            }
+        }
+        if !clipped {
+            // Degenerate/collinear vertex fallback: drop the smallest-area corner.
+            let mut best = 0usize;
+            let mut best_abs = f32::INFINITY;
+            for i in 0..n {
+                let a = verts[(i + n - 1) % n].1;
+                let b = verts[i].1;
+                let c = verts[(i + 1) % n].1;
+                let area = (b - a).perp_dot(c - a).abs();
+                if area < best_abs {
+                    best_abs = area;
+                    best = i;
+                }
+            }
+            let prev = verts[(best + n - 1) % n];
+            let curr = verts[best];
+            let next = verts[(best + 1) % n];
+            if (curr.1 - prev.1).perp_dot(next.1 - prev.1).abs() > 1e-6 {
+                out_idx.extend([prev.0, curr.0, next.0]);
+            }
+            verts.remove(best);
+        }
+    }
+    if verts.len() == 3 {
+        out_idx.extend([verts[0].0, verts[1].0, verts[2].0]);
+    }
+}
+
+/// Preprocessed Gamebryo stencil shadow volumes (`Sgv`) store only zero-area
+/// silhouette-edge fins where each fin quad shares two pairs of coincident
+/// positions carrying the two adjacent face normals. Reconstruct the solid
+/// faces from those directed plane-grouped half-edges so Bevy's shadow map
+/// depth pass casts the exact authored shadow hull.
+fn reconstruct_shadow_mesh(positions: &[Vec3], normals: &[Vec3], indices: &[u32]) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u32>) {
+    let mut solid_idx = Vec::new();
+    let mut fin_tris = Vec::new();
+    for tri in indices.chunks_exact(3) {
+        let (a, b, c) = (positions[tri[0] as usize], positions[tri[1] as usize], positions[tri[2] as usize]);
+        if 0.5 * (b - a).cross(c - a).length() > 1e-6 {
+            solid_idx.extend_from_slice(tri);
+        } else {
+            fin_tris.push([tri[0] as usize, tri[1] as usize, tri[2] as usize]);
+        }
+    }
+    if !solid_idx.is_empty() || normals.len() != positions.len() {
+        let pos = positions.iter().map(|p| p.to_array()).collect();
+        let nrm = if normals.len() == positions.len() {
+            normals.iter().map(|n| n.to_array()).collect()
+        } else {
+            vec![[0.0, 1.0, 0.0]; positions.len()]
+        };
+        return (pos, nrm, solid_idx);
+    }
+
+    // Extract one undirected boundary edge per degenerate fin triangle: the two
+    // vertices with matching face normals and distinct positions. Group edges
+    // into coplanar faces by normal/offset tolerance (avoiding hash-bucket splits).
+    type PosKey = [i32; 3];
+    let pkey = |p: Vec3| -> PosKey { [quantize_f32(p.x, 1000.0), quantize_f32(p.y, 1000.0), quantize_f32(p.z, 1000.0)] };
+    let mut planes: Vec<(Vec3, f32, std::collections::BTreeMap<PosKey, Vec3>, Vec<(PosKey, PosKey)>)> = Vec::new();
+
+    for [i0, i1, i2] in fin_tris {
+        let pairs = [(i0, i1, i2), (i1, i2, i0), (i2, i0, i1)];
+        let Some((u, v, _other)) = pairs.into_iter().find(|&(a, b, _)| {
+            (positions[a] - positions[b]).length_squared() > 1e-8 && normals[a].dot(normals[b]) > 0.998
+        }) else {
+            continue;
+        };
+        let n = normals[u].normalize_or_zero();
+        if n.length_squared() < 0.5 {
+            continue;
+        }
+        let d = n.dot(positions[u]);
+        let ku = pkey(positions[u]);
+        let kv = pkey(positions[v]);
+        if ku == kv {
+            continue;
+        }
+        let plane = if let Some(p) = planes.iter_mut().find(|(pn, pd, _, _)| pn.dot(n) > 0.998 && (*pd - d).abs() < 0.01) {
+            p
+        } else {
+            planes.push((n, d, std::collections::BTreeMap::new(), Vec::new()));
+            planes.last_mut().unwrap()
+        };
+        plane.2.entry(ku).or_insert(positions[u]);
+        plane.2.entry(kv).or_insert(positions[v]);
+        plane.3.push((ku, kv));
+    }
+
+    let mut out_pos = Vec::new();
+    let mut out_nrm = Vec::new();
+    let mut out_idx = Vec::new();
+    for (n, _d, verts, edges) in planes {
+        // Sgv fin winding can emit a face's edges in either direction, and
+        // coplanar shared edges appear twice. Cancel duplicate undirected edges
+        // mod 2 so only the exact closed boundary loops of each planar face remain.
+        let mut edge_set: std::collections::BTreeSet<(PosKey, PosKey)> = std::collections::BTreeSet::new();
+        for (a, b) in edges {
+            let e = if a < b { (a, b) } else { (b, a) };
+            if !edge_set.remove(&e) {
+                edge_set.insert(e);
+            }
+        }
+        let mut adj: std::collections::BTreeMap<PosKey, Vec<PosKey>> = std::collections::BTreeMap::new();
+        for (a, b) in edge_set {
+            adj.entry(a).or_default().push(b);
+            adj.entry(b).or_default().push(a);
+        }
+        let (bu, bv) = plane_basis(n);
+        let to2d = |k: PosKey| -> Vec2 {
+            let p = verts[&k];
+            Vec2::new(p.dot(bu), p.dot(bv))
+        };
+        let remove_undirected = |adj: &mut std::collections::BTreeMap<PosKey, Vec<PosKey>>, a: PosKey, b: PosKey| {
+            if let Some(list) = adj.get_mut(&a)
+                && let Some(pos) = list.iter().position(|&x| x == b)
+            {
+                list.remove(pos);
+            }
+            if let Some(list) = adj.get_mut(&b)
+                && let Some(pos) = list.iter().position(|&x| x == a)
+            {
+                list.remove(pos);
+            }
+        };
+        loop {
+            let Some((&start, _)) = adj.iter().find(|(_, nexts)| !nexts.is_empty()) else {
+                break;
+            };
+            let mut loop_keys = vec![start];
+            let mut curr = start;
+            let mut prev_dir = Vec2::X;
+            let mut closed = false;
+            for step in 0..512 {
+                let next = {
+                    let Some(nexts) = adj.get(&curr) else { break };
+                    if nexts.is_empty() {
+                        break;
+                    }
+                    if nexts.len() == 1 || step == 0 {
+                        nexts[0]
+                    } else {
+                        let pc = to2d(curr);
+                        let mut best = nexts[0];
+                        let mut best_ang = f32::INFINITY;
+                        for &cand in nexts {
+                            let d = (to2d(cand) - pc).normalize_or_zero();
+                            let ang = (-prev_dir).angle_to(d).rem_euclid(std::f32::consts::TAU);
+                            if ang < best_ang {
+                                best_ang = ang;
+                                best = cand;
+                            }
+                        }
+                        best
+                    }
+                };
+                remove_undirected(&mut adj, curr, next);
+                prev_dir = (to2d(next) - to2d(curr)).normalize_or_zero();
+                if next == start {
+                    closed = true;
+                    break;
+                }
+                if let Some(at) = loop_keys.iter().position(|&k| k == next) {
+                    let sub: Vec<Vec3> = loop_keys[at..].iter().map(|k| verts[k]).collect();
+                    triangulate_loop(&sub, n, &mut out_pos, &mut out_nrm, &mut out_idx);
+                    loop_keys.truncate(at);
+                    curr = next;
+                    continue;
+                }
+                loop_keys.push(next);
+                curr = next;
+            }
+            if closed && loop_keys.len() >= 3 {
+                let pts: Vec<Vec3> = loop_keys.iter().map(|k| verts[k]).collect();
+                triangulate_loop(&pts, n, &mut out_pos, &mut out_nrm, &mut out_idx);
+            }
+        }
+    }
+    (out_pos, out_nrm, out_idx)
+}
+
+/// Extract authored `Sg`/`Sg2`/`Sgv` shadow-caster meshes from a raw NIF file
+/// in render space. Returns `None` if the NIF cannot be parsed or has no
+/// authored shadow helper meshes (so callers fall back to visible geometry).
+pub(crate) fn extract_shadow_meshes(bytes: &[u8]) -> Option<Vec<ShadowMesh>> {
+    let nif = aa_formats::nif::load(bytes).ok()?;
+    let mut seen = vec![false; nif.objects.len()];
+    let mut out = Vec::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        nif: &aa_formats::nif::NifFile,
+        node: Option<usize>,
+        parent: Mat4,
+        ancestry: &[String],
+        inherited_shadow: bool,
+        seen: &mut [bool],
+        out: &mut Vec<ShadowMesh>,
+    ) {
+        let Some(index) = node.filter(|&i| i < nif.objects.len()) else { return };
+        if seen[index] {
+            return;
+        }
+        let o = &nif.objects[index];
+        if !aa_formats::nif::is_kind_of(o.class, "NiAVObject") {
+            return;
+        }
+        seen[index] = true;
+        let name = nif_text(o.fields.string("name").flatten());
+        let lower = name.to_ascii_lowercase();
+        let mut path = ancestry.to_vec();
+        path.push(lower.clone());
+
+        let r = o.fields.f32s("rotation").map(crate::effects::extract::rotation).unwrap_or(Mat3::IDENTITY);
+        let t = o
+            .fields
+            .f32s("translation")
+            .filter(|v| v.len() >= 3)
+            .map(|v| Vec3::new(f32::from_bits(v[0]), f32::from_bits(v[1]), f32::from_bits(v[2])))
+            .unwrap_or(Vec3::ZERO);
+        let s = o.fields.f32("scale").map(f32::from_bits).unwrap_or(1.0);
+        let local = Mat4::from_cols((r.x_axis * s).extend(0.0), (r.y_axis * s).extend(0.0), (r.z_axis * s).extend(0.0), t.extend(1.0));
+        let world = parent * local;
+
+        let own_shadow = has_own_shadow_tag(nif, o)
+            || lower == "sg"
+            || lower == "sg2"
+            || lower.contains(" sg");
+        let is_geom = aa_formats::nif::is_kind_of(o.class, "NiGeometry");
+        let is_shadow = if is_geom { inherited_shadow || own_shadow } else { own_shadow };
+
+        let selection = lower.starts_with("selectionbox") || lower.starts_with("selection box") || lower.starts_with("collision");
+        if aa_formats::nif::is_kind_of(o.class, "NiTriBasedGeom") && is_shadow && !selection {
+            if let Some(data_idx) = o.fields.link("data").and_then(|l| nif.target(l)).filter(|&i| i < nif.objects.len()) {
+                let data = &nif.objects[data_idx];
+                let count = data.fields.u16("vertex_count").unwrap_or(0) as usize;
+                let verts = data.fields.f32s("vertices").unwrap_or(&[]);
+                let nrms = data.fields.f32s("normals").unwrap_or(&[]);
+                let indices = nif_triangles(data);
+                if count > 0 && verts.len() >= count * 3 && !indices.is_empty() && indices.iter().all(|&i| (i as usize) < count) {
+                    let mut raw_pos = Vec::with_capacity(count);
+                    for v in verts[..count * 3].chunks_exact(3) {
+                        let p = world.transform_point3(Vec3::new(f32::from_bits(v[0]), f32::from_bits(v[1]), f32::from_bits(v[2])));
+                        raw_pos.push(Vec3::new(p.x, p.z, -p.y));
+                    }
+                    let mut raw_nrm = Vec::new();
+                    if nrms.len() >= count * 3 {
+                        raw_nrm.reserve(count);
+                        for v in nrms[..count * 3].chunks_exact(3) {
+                            let n = world.transform_vector3(Vec3::new(f32::from_bits(v[0]), f32::from_bits(v[1]), f32::from_bits(v[2])));
+                            raw_nrm.push(Vec3::new(n.x, n.z, -n.y).normalize_or_zero());
+                        }
+                    }
+                    let (positions, normals, tri_indices) = reconstruct_shadow_mesh(&raw_pos, &raw_nrm, &indices);
+                    if !positions.is_empty() && !tri_indices.is_empty() {
+                        let mut mesh = Mesh::new(
+                            bevy::mesh::PrimitiveTopology::TriangleList,
+                            bevy::asset::RenderAssetUsages::MAIN_WORLD | bevy::asset::RenderAssetUsages::RENDER_WORLD,
+                        );
+                        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+                        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+                        mesh.insert_indices(bevy::mesh::Indices::U32(tri_indices));
+                        out.push(ShadowMesh { mesh, path: path.clone() });
+                    }
+                }
+            }
+        }
+
+        let mut children: Vec<u32> = o.fields.links("children").map(<[u32]>::to_vec).unwrap_or_default();
+        if aa_formats::nif::is_kind_of(o.class, "NiLODNode") {
+            children.truncate(1);
+        }
+        for link in children {
+            let child = nif.target(link);
+            walk(nif, child, world, &path, is_shadow, seen, out);
+        }
+    }
+
+    for &root in &nif.top_level {
+        walk(&nif, root, Mat4::IDENTITY, &[], false, &mut seen, &mut out);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// STENCIL is shared by every variation of a thing, but a foliage
 /// variation can omit the shadow helper. Its visible leaf cards are a
 /// poor substitute and project disconnected dark shapes down hills.
@@ -411,5 +852,51 @@ mod tests {
         }
         assert!(on_crest);
         assert!(b.indices.len() < 8 * 8 * 6);
+    }
+
+    #[test]
+    fn authored_building_shadow_helpers_extract_with_turret_ancestry() {
+        assert!(extract_shadow_meshes(b"not a nif").is_none());
+        let Some(root) = crate::ui::reconstruction_root() else { return };
+        let Ok(store) = AssetStore::open(root) else { return };
+        for (source, min_helpers, expect_turret) in [
+            ("Buildings/GER/GERCorps/GERCorps.nif", 1usize, false),
+            ("Buildings/GER/GERBunker/gerbunker.nif", 1usize, false),
+            ("Buildings/GER/GERBunkerAA/GERBunkerAA.nif", 1usize, true),
+            ("Buildings/GER/GERBunkerArtillery/GERBunkerArtillery.nif", 2usize, true),
+            ("Buildings/RUS/RUSHQInfantry/RUSHQInfantry.nif", 1usize, false),
+            ("Buildings/RUS/RUSBunker/RUSBunker.nif", 1usize, false),
+        ] {
+            let Ok(path) = store.resolve_url(&format!("/assets/original/Data/{source}")) else { continue };
+            let bytes = std::fs::read(path).unwrap();
+            let helpers = extract_shadow_meshes(&bytes).unwrap_or_else(|| panic!("expected shadow helpers in {source}"));
+            assert!(helpers.len() >= min_helpers, "{source}: got {} helpers", helpers.len());
+            for h in &helpers {
+                assert!(h.mesh.count_vertices() > 0);
+                assert!(h.mesh.indices().is_some_and(|i| !i.is_empty()));
+                let Some(bevy::mesh::VertexAttributeValues::Float32x3(pos)) = h.mesh.attribute(Mesh::ATTRIBUTE_POSITION) else { panic!() };
+                let Some(bevy::mesh::Indices::U32(idx)) = h.mesh.indices() else { panic!() };
+                let mut total_area = 0.0_f32;
+                let mut nonzero = 0usize;
+                for tri in idx.chunks_exact(3) {
+                    let a = Vec3::from(pos[tri[0] as usize]);
+                    let b = Vec3::from(pos[tri[1] as usize]);
+                    let c = Vec3::from(pos[tri[2] as usize]);
+                    let area = 0.5 * (b - a).cross(c - a).length();
+                    if area > 1e-5 {
+                        nonzero += 1;
+                        total_area += area;
+                    }
+                }
+                assert!(total_area > 0.1 && nonzero == idx.len() / 3, "{source} {:?}: reconstructed shadow mesh has degenerate area", h.path);
+            }
+            if expect_turret {
+                assert!(
+                    helpers.iter().any(|h| h.path.iter().any(|n| n.contains("turret") || n.contains("aa") || n.contains("cannon") || n.contains("barrel"))),
+                    "{source}: expected turret/gun shadow helper path, got {:?}",
+                    helpers.iter().map(|h| &h.path).collect::<Vec<_>>()
+                );
+            }
+        }
     }
 }

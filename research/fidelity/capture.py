@@ -43,7 +43,7 @@ def player_input(frame):
         3: [{"click_at": [.60, .57]}],
         4: [{"move_actor": FIRST_HQ}],
         5: [{"click_actor": FIRST_HQ}, {"move_at": [.42, .27]}],
-        6: [{"click_actor": SECOND_HQ}, {"key": "P"}, {"move_world": [359, 137]}],
+        6: [{"click_actor": SECOND_HQ}, {"key": "P"}, {"move_world": [361, 139]}],
         7: [{"move_at": [.53, .35]}],
     }.get(frame, [])
 

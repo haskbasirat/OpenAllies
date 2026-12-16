@@ -19,6 +19,31 @@ const LIFT: f32 = 0.015;
 /// `center`, rotated by `angle` about the vertical, on the terrain whose
 /// render height is `height(x, z)` with `cell`-metre cells.
 pub fn build(center: Vec3, size: f32, angle: f32, cell: f32, height: &dyn Fn(f32, f32) -> f32) -> Vec<Vert> {
+    let cell = cell.max(0.1);
+    let smooth = |x: f32, z: f32| -> Vec3 {
+        let gx = (x / cell).round() as i32;
+        let gy = (-z / cell).round() as i32;
+        let (xa, ya) = ((gx - 1).max(0), (gy - 1).max(0));
+        let h = |cx: i32, cy: i32| height(cx as f32 * cell, -(cy as f32) * cell);
+        // 4316A0: vertical component is 4 * step when using one-step neighbours.
+        let dx = h(xa, gy) - h(gx + 1, gy);
+        let dz = h(gx, gy + 1) - h(gx, ya);
+        Vec3::new(dx, 2.0 * ((gx + 1 - xa) as f32) * cell, dz).normalize_or_zero()
+    };
+    build_on(center, size, angle, cell, height, &smooth)
+}
+
+/// Same as [`build`], sampling both vertex height and vertex normal from the
+/// active visual terrain surface so lit ground decals match terrain shading
+/// and triangulation cell-for-cell.
+pub fn build_on(
+    center: Vec3,
+    size: f32,
+    angle: f32,
+    cell: f32,
+    height: &dyn Fn(f32, f32) -> f32,
+    normal: &dyn Fn(f32, f32) -> Vec3,
+) -> Vec<Vert> {
     let half = size * 0.5;
     let (s, c) = angle.sin_cos();
     // Square axes in render X/Z.
@@ -39,21 +64,12 @@ pub fn build(center: Vec3, size: f32, angle: f32, cell: f32, height: &dyn Fn(f32
         for gx in x0.max(0)..=x1 {
             // Cell corners 0 (x0,y0), 1 (x1,y0), 2 (x0,y1), 3 (x1,y1) in
             // native grid order; triangles (0,1,2) and (1,3,2).
-            let corner = |i: i32| -> Vec3 {
+            let corner = |i: i32| -> (Vec3, Vec3) {
                 let nx = (gx + (i & 1)) as f32 * cell;
                 let ny = (gy + (i >> 1)) as f32 * cell;
-                Vec3::new(nx, height(nx, -ny), -ny)
+                (Vec3::new(nx, height(nx, -ny), -ny), normal(nx, -ny))
             };
-            // The terrain mesh's own vertex normal at a corner (aa_assets' terrain
-            // preparation), so a lit decal shades as the ground under it does: a normal
-            // per triangle shows every cell's diagonal on a slope.
-            let smooth = |i: i32| -> Vec3 {
-                let (x, y) = (gx + (i & 1), gy + (i >> 1));
-                let (xa, ya) = ((x - 1).max(0), (y - 1).max(0));
-                let h = |cx: i32, cy: i32| height(cx as f32 * cell, -(cy as f32) * cell);
-                Vec3::new(-(h(x + 1, y) - h(xa, y)) / ((x + 1 - xa) as f32 * cell), 1.0, (h(x, y + 1) - h(x, ya)) / ((y + 1 - ya) as f32 * cell)).normalize_or_zero()
-            };
-            let q = [(corner(0), smooth(0)), (corner(1), smooth(1)), (corner(2), smooth(2)), (corner(3), smooth(3))];
+            let q = [corner(0), corner(1), corner(2), corner(3)];
             for tri in [[q[0], q[1], q[2]], [q[1], q[3], q[2]]] {
                 // Clip in the square's local frame (Sutherland-Hodgman).
                 let mut poly: Vec<(Vec2, f32, Vec3)> = tri.iter().map(|(p, n)| (local(Vec2::new(p.x, p.z)), p.y, *n)).collect();
@@ -100,4 +116,42 @@ pub fn build(center: Vec3, size: f32, angle: f32, cell: f32, height: &dyn Fn(f32
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_on_uses_surface_step_heights_and_normals() {
+        let slope = |x: f32, z: f32| 0.5 * x - 0.25 * z;
+        let expected_normal = Vec3::new(-1.0, 4.0, 0.5).normalize();
+        let verts = build_on(
+            Vec3::new(4.0, 0.0, -4.0),
+            2.0,
+            0.0,
+            1.0,
+            &slope,
+            &|_, _| expected_normal,
+        );
+        assert!(!verts.is_empty() && verts.len() % 3 == 0);
+        let mut area = 0.0_f32;
+        for tri in verts.chunks_exact(3) {
+            let e1 = tri[1].pos - tri[0].pos;
+            let e2 = tri[2].pos - tri[0].pos;
+            area += 0.5 * Vec2::new(e1.x, e1.z).perp_dot(Vec2::new(e2.x, e2.z)).abs();
+        }
+        assert!((area - 4.0).abs() < 1e-3, "expected 2x2 decal area 4.0, got {area}");
+        for v in &verts {
+            assert!((3.0 - 1e-4..=5.0 + 1e-4).contains(&v.pos.x));
+            assert!((-5.0 - 1e-4..=-3.0 + 1e-4).contains(&v.pos.z));
+            assert!((v.pos.y - (slope(v.pos.x, v.pos.z) + LIFT)).abs() < 1e-4);
+            assert!((v.normal - expected_normal).length() < 1e-4);
+        }
+        let fallback = build(Vec3::new(4.0, 0.0, -4.0), 2.0, 0.0, 1.0, &slope);
+        assert!(!fallback.is_empty());
+        for v in &fallback {
+            assert!((v.normal - expected_normal).length() < 1e-4);
+        }
+    }
 }

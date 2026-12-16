@@ -23,7 +23,7 @@ use textures::Kind;
 use std::sync::Mutex;
 
 mod breakables;
-mod ground_shadow;
+pub(crate) mod ground_shadow;
 mod wind;
 use breakables::clear_doodads;
 
@@ -731,7 +731,18 @@ impl Plugin for ScenePlugin {
                     .run_if(in_state(session::AppState::Battle)),
             )
             .add_systems(Update, (terrain::scroll_clouds.after(session::step_battle), wind::update, water::flip).chain().run_if(in_state(session::AppState::Battle)))
-            .add_systems(Update, (hud, crate::debug_battle::spawn, follow_ground, clear_doodads, terrain_quality, look::apply_sun).run_if(in_state(session::AppState::Battle)));
+            .add_systems(Update, (hud, crate::debug_battle::spawn, clear_doodads, terrain_quality, look::apply_sun).run_if(in_state(session::AppState::Battle)))
+            .add_systems(
+                Update,
+                follow_ground
+                    .after(session::step_battle)
+                    .after(crate::debug_battle::spawn)
+                    .before(crate::effects::EffectsSet)
+                    .before(crate::ui::selection::update)
+                    .before(crate::ui::zone_border::update)
+                    .before(crate::tracks::update)
+                    .run_if(in_state(session::AppState::Battle)),
+            );
         if std::env::var("AA_BEVY_TERRAIN_POOL").as_deref() == Ok("1") {
             app.add_systems(PostUpdate, update_terrain_pool.run_if(in_state(session::AppState::Battle)));
         }
@@ -1140,7 +1151,15 @@ fn prepare_scene(
     commands.insert_resource(doodad_chunks);
     let base_only = front_quality.as_deref().is_some_and(|f| !f.ui.uvars.get_bool("TerrainTrilinearFilter"));
     let pool = surface.as_ref().and_then(|_| terrain::GroundPool::enabled(front_quality.as_deref(), extent, &mut buffers));
-    commands.insert_resource(TerrainQuality { surface, base_only, pool, ..default() });
+    // Surface::new already sampled world.map.native_terrain (including starting
+    // buildings and any restored-save history). Only the fallback mesh path
+    // without a visual Surface still needs follow_ground to replay changes[0..].
+    let ground_seen = if surface.is_some() {
+        world.map.native_terrain.as_ref().map_or(0, |n| n.changes.len())
+    } else {
+        0
+    };
+    commands.insert_resource(TerrainQuality { surface, base_only, pool, ground_seen, ..default() });
     loaded.scenery = scene_indices;
     commands.insert_resource(water::ShoreDoodads::new(shore));
     info!("load step static scene preparation: {:.0} ms", setup_started.elapsed().as_secs_f64() * 1000.0);
@@ -1157,10 +1176,26 @@ fn setup(
     let objects = stream.objects;
     let world = loaded.world.take().expect("battle world");
     commands.remove_resource::<TerrainStream>();
-    // Use the loader's drawn heights for the same bilinear camera sampling.
-    let corners = std::mem::take(&mut loaded.corners);
+    // Use the world's current heights (including starting buildings and
+    // restored-save flattening) when native_terrain is present; otherwise
+    // keep the loader's raw prepared terrain corners.
+    let (gw, gh, cell) = {
+        let map = &loaded.scene.map.terrain;
+        (map.width, map.height, map.cell_size)
+    };
+    let corners = if world.map.native_terrain.is_some() {
+        let mut live = Vec::with_capacity(((gw + 1) * (gh + 1)) as usize);
+        for y in 0..=gh {
+            for x in 0..=gw {
+                live.push(world.map.height_at(Vec2::new(x as f32 * cell, y as f32 * cell)));
+            }
+        }
+        loaded.corners.clear();
+        live
+    } else {
+        std::mem::take(&mut loaded.corners)
+    };
     let map = &loaded.scene.map.terrain;
-    let (gw, gh, cell) = (map.width, map.height, map.cell_size);
     // AA_BEVY_TERRAIN_CHECK=1: the drawn terrain against the world the units
     // stand on, and the scenery the world keeps against what is drawn (test runs).
     if std::env::var_os("AA_BEVY_TERRAIN_CHECK").is_some() {
@@ -1429,6 +1464,8 @@ pub(crate) struct TerrainQuality {
     ground: look::GroundMaps,
     /// The mesh of every terrain layer created so far, in layer order.
     meshes: Vec<Handle<Mesh>>,
+    /// The spawned entity of every terrain layer created so far, in layer order.
+    mesh_entities: Vec<Entity>,
     /// The world's ground changes the layers follow already.
     ground_seen: usize,
     /// Tile -> (layer, first vertex) of its quads, made when the ground first changes.
@@ -1453,7 +1490,8 @@ fn layer_mesh(draw: &terrain::Draw, surface: Option<&terrain::Surface>) -> Mesh 
 /// through the render query 0x122 (0x4F0E50), so a thing that flattened the base map
 /// (`aa_play::ground`, 0x4EB500 -> 0x551140 -> 0x50C310 -> 0x71D270 marks the touched
 /// terrain blocks) changes them. Only the layers that hold a touched tile are made again.
-fn follow_ground(battle: Option<Res<session::Battle>>, loaded: Option<ResMut<Loaded>>, drawn_corners: Option<Res<DrawnCorners>>, mut quality: ResMut<TerrainQuality>, mut meshes: ResMut<Assets<Mesh>>, water_view: Option<ResMut<water::WaterView>>, chunks: Option<ResMut<DoodadChunks>>, footprints: Query<&ground_shadow::Footprint>) {
+#[allow(clippy::too_many_arguments)]
+fn follow_ground(mut commands: Commands, battle: Option<Res<session::Battle>>, loaded: Option<ResMut<Loaded>>, drawn_corners: Option<Res<DrawnCorners>>, mut quality: ResMut<TerrainQuality>, mut meshes: ResMut<Assets<Mesh>>, water_view: Option<ResMut<water::WaterView>>, chunks: Option<ResMut<DoodadChunks>>, footprints: Query<&ground_shadow::Footprint>) {
     let (Some(battle), Some(mut loaded)) = (battle, loaded) else { return };
     let Some(native) = battle.world.map.native_terrain.as_ref() else { return };
     let quality = &mut *quality;
@@ -1525,6 +1563,9 @@ fn follow_ground(battle: Option<Res<session::Battle>>, loaded: Option<ResMut<Loa
         // A layer still to come takes the new heights when it is created.
         if let Some(handle) = quality.meshes.get(layer) {
             let _ = meshes.insert(handle, layer_mesh(&loaded.terrain[layer], quality.surface.as_ref()));
+            if let Some(&entity) = quality.mesh_entities.get(layer) {
+                commands.entity(entity).remove::<bevy::camera::primitives::Aabb>();
+            }
         }
     }
 }
@@ -1642,8 +1683,11 @@ fn upload_scene_batch(
     if stream.frames == 0 {
         quality.materials.clear();
         quality.meshes.clear();
+        quality.mesh_entities.clear();
         quality.quads.clear();
-        quality.ground_seen = 0;
+        if quality.surface.is_none() {
+            quality.ground_seen = 0;
+        }
         quality.ground = stream.ground.clone();
     }
     let (count, layers) = scene_batch_counts(stream.scenery.len(), terrain.len() - stream.next);
@@ -1671,7 +1715,8 @@ fn upload_scene_batch(
                 handle
             })
             .clone();
-        commands.spawn((Mesh3d(mesh), MeshMaterial3d(material), bevy::light::NotShadowCaster, SceneEntity));
+        let entity = commands.spawn((Mesh3d(mesh), MeshMaterial3d(material), bevy::light::NotShadowCaster, SceneEntity)).id();
+        quality.mesh_entities.push(entity);
     }
     stream.next = end;
     stream.frames += 1;

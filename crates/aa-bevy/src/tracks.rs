@@ -502,7 +502,7 @@ struct Batch {
 }
 
 #[derive(Resource, Default)]
-struct Tracks {
+pub(crate) struct Tracks {
     table: Option<Arc<TrackTable>>,
     loading: Option<Arc<Mutex<Option<anyhow::Result<TrackTable>>>>>,
     actors: HashMap<(ActorId, TrackPart), ActorTracks>,
@@ -581,7 +581,7 @@ fn stride_for(fx: Option<&crate::effects::data::ActorFx>, speed: f32) -> Option<
 }
 
 #[allow(clippy::too_many_arguments)]
-fn update(
+pub(crate) fn update(
     mut commands: Commands,
     battle: Option<Res<Battle>>,
     front: Option<Res<crate::ui::front::Front>>,

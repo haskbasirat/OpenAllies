@@ -110,6 +110,8 @@ pub struct Library {
     skins: HashMap<(String, [u8; 3], String), Arc<Vec<Handle<OriginalMaterial>>>>,
     /// Def IDS -> its Character data.
     characters: HashMap<String, Arc<CharacterDef>>,
+    /// Static building NIF path (lower case) -> authored `Sg`/`Sg2`/`Sgv` shadow meshes.
+    shadow_models: HashMap<String, Option<Arc<Vec<(Handle<Mesh>, Vec<String>)>>>>,
 }
 
 pub struct Rig {
@@ -151,6 +153,7 @@ impl Library {
             parts_src: HashMap::new(),
             skins: HashMap::new(),
             characters: HashMap::new(),
+            shadow_models: HashMap::new(),
         }
     }
 
@@ -410,6 +413,27 @@ impl Library {
         }
         let ext = if any_slice && (slice_x > 0.0 || slice_z > 0.0) { (slice_x, slice_z) } else { (all_x, all_z) };
         self.ground_extents.insert(key, ext);
+    }
+
+    /// Authored NIF `Sg`/`Sg2`/`Sgv` shadow-caster meshes for static buildings
+    /// (`0x879A90`). Cached once per model path; `None` falls back to visible meshes.
+    fn shadow_model(&mut self, path: &str, assets: &mut Assets<Mesh>) -> Option<Arc<Vec<(Handle<Mesh>, Vec<String>)>>> {
+        let key = path.to_ascii_lowercase().replace('\\', "/");
+        if let Some(cached) = self.shadow_models.get(&key) {
+            return cached.clone();
+        }
+        let extracted = crate::effects::bones::find_file(&self.data_root, path)
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|bytes| crate::scene::ground_shadow::extract_shadow_meshes(&bytes))
+            .map(|list| {
+                Arc::new(
+                    list.into_iter()
+                        .map(|sm| (assets.add(sm.mesh), sm.path))
+                        .collect::<Vec<_>>(),
+                )
+            });
+        self.shadow_models.insert(key, extracted.clone());
+        extracted
     }
 
     fn static_model(&mut self, path: &str, team: [u8; 3], assets: &mut Assets<Mesh>, materials: &mut Assets<OriginalMaterial>, images: &mut Assets<Image>) -> Option<Parts> {
@@ -1611,6 +1635,9 @@ pub struct ActorView {
     pub id: ActorId,
     rig: Option<Arc<Rig>>,
     parts: Vec<Entity>,
+    /// Authored `Sg`/`Sg2`/`Sgv` shadow-only children (and their NIF node ancestry)
+    /// when a static building casts stencil shadows from helper geometry.
+    shadow_parts: Vec<(Entity, Vec<String>)>,
     /// The simulation's terrain placement at the last two ticks.
     prev: Placement,
     cur: Placement,
@@ -2332,6 +2359,16 @@ pub fn sync_actors(
                         *v = vis;
                     }
                 }
+                let shadow_vis = if waiting || view.look.in_hangar || view.look.aspect.as_ref().is_some_and(|a| a.ids != "aspect_normal") {
+                    Visibility::Hidden
+                } else {
+                    Visibility::Inherited
+                };
+                for &(se, _) in &view.shadow_parts {
+                    if let Ok((_, _, mut v)) = parts_q.get_mut(se) && *v != shadow_vis {
+                        *v = shadow_vis;
+                    }
+                }
             }
             if want == "aspect_normal" && view.look.aspect.is_none() && matches!(&loaded, Some(Some(m)) if m.frames <= 1) {
                 view.look.static_normal = true;
@@ -2345,9 +2382,20 @@ pub fn sync_actors(
                 // Children only enter the query next frame. Spawn directly
                 // on the current pose, including a completed one-shot.
                 let play = AspectPlay::new(want, m, actor.activity_since, now);
+                let use_shadow_helpers = want == "aspect_normal" && !view.shadow_parts.is_empty();
                 for (frames, material) in &play.model.parts {
                     if let Some(mesh) = frames.get(play.shown).or(frames.last()) {
-                        view.parts.push(commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()), ChildOf(entity))).id());
+                        let mut part = commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()), ChildOf(entity)));
+                        if use_shadow_helpers {
+                            part.insert(bevy::light::NotShadowCaster);
+                        }
+                        view.parts.push(part.id());
+                    }
+                }
+                let shadow_vis = if use_shadow_helpers && !view.look.in_hangar { Visibility::Inherited } else { Visibility::Hidden };
+                for &(se, _) in &view.shadow_parts {
+                    if let Ok((_, _, mut v)) = parts_q.get_mut(se) && *v != shadow_vis {
+                        *v = shadow_vis;
                     }
                 }
                 view.look.aspect = Some(play);
@@ -2420,6 +2468,13 @@ pub fn sync_actors(
                 for &p in &t.parts {
                     if let Some(&part) = view.parts.get(p)
                         && let Ok((_, mut pt, _)) = parts_q.get_mut(part)
+                    {
+                        *pt = tf;
+                    }
+                }
+                for (se, path) in &view.shadow_parts {
+                    if path.iter().any(|n| n == &t.node)
+                        && let Ok((_, mut pt, _)) = parts_q.get_mut(*se)
                     {
                         *pt = tf;
                     }
@@ -2586,10 +2641,19 @@ pub fn sync_actors(
         let model_matrix = drawn.matrix();
         let transform = view::render_transform(model_matrix);
         let mut parts = Vec::new();
+        let mut shadow_parts = Vec::new();
         let parent = commands.spawn((transform, Visibility::default())).id();
+        let shadow_helpers = (rig.is_none() && def.class == Some(DefClass::Building))
+            .then(|| library.shadow_model(&model, &mut meshes))
+            .flatten();
+        let use_shadow_helpers = shadow_helpers.as_ref().is_some_and(|s| !s.is_empty());
         let mut add = |mesh: &Handle<Mesh>, material: &Handle<OriginalMaterial>| {
             let vis = look.initial_visibility(parts.len());
-            parts.push(commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()), vis, ChildOf(parent))).id());
+            let mut e = commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()), vis, ChildOf(parent)));
+            if use_shadow_helpers {
+                e.insert(bevy::light::NotShadowCaster);
+            }
+            parts.push(e.id());
         };
         if let Some(rig) = &rig {
             let fallback = pose.is_empty().then(|| {
@@ -2605,10 +2669,26 @@ pub fn sync_actors(
                 add(pose.get(i).unwrap_or(mesh), material);
             }
         }
+        if let Some(helpers) = shadow_helpers {
+            let shadow_vis = if look.in_hangar || look.waiting_aspect { Visibility::Hidden } else { Visibility::Inherited };
+            for (mesh, path) in helpers.iter() {
+                let se = commands
+                    .spawn((
+                        Mesh3d(mesh.clone()),
+                        MeshMaterial3d(crate::look::SHADOW_ONLY_MATERIAL.clone()),
+                        bevy::light::NotShadowReceiver,
+                        shadow_vis,
+                        ChildOf(parent),
+                    ))
+                    .id();
+                shadow_parts.push((se, path.clone()));
+            }
+        }
         commands.entity(parent).insert(ActorView {
             id: actor.id,
             rig,
             parts,
+            shadow_parts,
             prev: placement,
             cur: placement,
             pose: drawn,

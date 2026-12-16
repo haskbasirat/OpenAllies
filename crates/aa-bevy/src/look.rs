@@ -18,6 +18,50 @@ pub(crate) const WIND_INDEX: bevy::mesh::MeshVertexAttribute = bevy::mesh::MeshV
 pub const FOG_IMAGE: Handle<Image> = uuid_handle!("8d2c5a3e-6f1b-4e07-a9c4-2b7d0e5f9a61");
 /// One current projected texture offset shared by all the terrain batches.
 pub(crate) const CLOUD_OFFSET: Handle<ShaderBuffer> = uuid_handle!("e71b381b-b690-427e-b575-0109c2d702b9");
+/// Shared shadow-only material for authored NIF shadow helper meshes (`Sg`/`Sg2`/`Sgv`).
+pub(crate) const SHADOW_ONLY_MATERIAL: Handle<ShadowOnlyMaterial> = uuid_handle!("b53f2a10-9c44-4d8a-a12f-4e6c7b8d9e01");
+
+/// Invisible in the main colour/depth pass while casting double-sided shadows
+/// in the directional light depth prepass, matching authored NIF stencil
+/// shadow volumes (`0x879A90`).
+#[derive(Asset, TypePath, AsBindGroup, Debug, Clone, Default)]
+pub struct ShadowOnlyMaterial {}
+
+impl bevy::pbr::Material for ShadowOnlyMaterial {
+    fn alpha_mode(&self) -> AlphaMode {
+        AlphaMode::Opaque
+    }
+
+    fn enable_prepass() -> bool {
+        true
+    }
+
+    fn enable_shadows() -> bool {
+        true
+    }
+
+    fn specialize(
+        _pipeline: &bevy::pbr::MaterialPipeline,
+        descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor,
+        _layout: &bevy::mesh::MeshVertexBufferLayoutRef,
+        key: bevy::pbr::MaterialPipelineKey<Self>,
+    ) -> Result<(), bevy::render::render_resource::SpecializedMeshPipelineError> {
+        if key.mesh_key.intersects(bevy::pbr::MeshPipelineKey::ALL_PREPASS_BITS) {
+            descriptor.primitive.cull_mode = None;
+        } else {
+            if let Some(fragment) = &mut descriptor.fragment {
+                for target in fragment.targets.iter_mut().flatten() {
+                    target.write_mask = bevy::render::render_resource::ColorWrites::empty();
+                }
+            }
+            if let Some(ds) = &mut descriptor.depth_stencil {
+                ds.depth_write_enabled = Some(false);
+                ds.depth_compare = Some(bevy::render::render_resource::CompareFunction::Never);
+            }
+        }
+        Ok(())
+    }
+}
 
 pub type OriginalMaterial = ExtendedMaterial<StandardMaterial, OriginalLook>;
 
@@ -113,7 +157,11 @@ impl MaterialExtension for OriginalLook {
 pub struct LookPlugin;
 impl Plugin for LookPlugin {
     fn build(&self, app: &mut App) {
-        app.add_plugins(MaterialPlugin::<OriginalMaterial>::default());
+        app.add_plugins((
+            MaterialPlugin::<OriginalMaterial>::default(),
+            MaterialPlugin::<ShadowOnlyMaterial>::default(),
+        ));
+        let _ = app.world_mut().resource_mut::<Assets<ShadowOnlyMaterial>>().insert(SHADOW_ONLY_MATERIAL.id(), ShadowOnlyMaterial::default());
         let _ = app.world_mut().resource_mut::<Assets<Shader>>().insert(LOOK_SHADER.id(), Shader::from_wgsl(include_str!("original.wgsl"), "aa_bevy/original.wgsl"));
         let _ = app.world_mut().resource_mut::<Assets<Shader>>().insert(WIND_SHADER.id(), Shader::from_wgsl(include_str!("scene/wind.wgsl"), "aa_bevy/scene/wind.wgsl"));
         // The first battle sets the actual dimensions using the map extent.

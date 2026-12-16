@@ -245,6 +245,8 @@ pub struct ZoneBorder {
     mask: u16,
     /// Map id the ribbon was built for.
     map: Option<String>,
+    /// Native terrain change count when the ribbon was last draped.
+    ground_changes: usize,
     looks: Option<Looks>,
 }
 
@@ -395,6 +397,7 @@ pub fn update(
         state.tiles.clear();
         state.checked_at = None;
         state.map = None;
+        state.ground_changes = 0;
         return;
     };
     let looks = match &state.looks {
@@ -415,17 +418,20 @@ pub fn update(
         }
     }
     let now = b.world.time;
+    let changes = b.world.map.native_terrain.as_ref().map_or(0, |n| n.changes.len());
+    let ground_changed = state.ground_changes != changes;
     let new_map = b.is_added() || state.map.as_deref() != Some(b.world.map.id.as_str());
     let mask = supply_mask(&b);
-    if !new_map && state.mask == mask && state.checked_at.is_some_and(|t| now - t < looks.period && now >= t) {
+    if !new_map && !ground_changed && state.mask == mask && state.checked_at.is_some_and(|t| now - t < looks.period && now >= t) {
         return;
     }
     state.mask = mask;
     state.checked_at = Some(now);
     let tiles = supply_tiles(&b);
-    if !new_map && tiles == state.tiles {
+    if !new_map && !ground_changed && tiles == state.tiles {
         return;
     }
+    state.ground_changes = changes;
     state.map = Some(b.world.map.id.clone());
     let map = &b.world.map;
     let height = |x: f32, z: f32| match &ground {

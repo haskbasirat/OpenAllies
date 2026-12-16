@@ -297,6 +297,7 @@ pub struct Changes {
 /// local rotation becomes the yaw from the sim's turret state, so every part
 /// below it (the barrel, the muzzle dummies) turns about the node.
 pub struct TurretView {
+    pub node: String,
     pub parts: Vec<usize>,
     a: Mat4,
     a_inv: Mat4,
@@ -313,7 +314,7 @@ impl TurretView {
     pub fn new(info: &ModelInfo, node: &str) -> Option<Self> {
         let b = info.nodes.get(node)?;
         let parts: Vec<usize> = info.parts.iter().enumerate().filter(|(_, p)| p.path.iter().any(|n| n == node)).map(|(i, _)| i).collect();
-        (!parts.is_empty()).then(|| TurretView { parts, a: b.pivot, a_inv: b.pivot.inverse(), r0t: Mat4::from_mat3(b.r0.transpose()), shown: f32::NAN, pitch: 0.0, shown_pitch: 0.0 })
+        (!parts.is_empty()).then(|| TurretView { node: node.to_owned(), parts, a: b.pivot, a_inv: b.pivot.inverse(), r0t: Mat4::from_mat3(b.r0.transpose()), shown: f32::NAN, pitch: 0.0, shown_pitch: 0.0 })
     }
 
     /// The turret node's pivot in model space (native frame).

@@ -815,6 +815,10 @@ struct Tracer {
 struct Decal {
     /// Triangles lying on the drawn terrain (render space).
     verts: Vec<decal::Vert>,
+    /// Original projection parameters so terrain flattening can re-drape it.
+    center: Vec3,
+    size: f32,
+    angle: f32,
     nightonly: bool,
     mount: Option<DecalMount>,
     /// Texture layer (unlit decals) and Data path (lit decals).
@@ -845,14 +849,21 @@ struct DecalMount {
 }
 
 impl DecalMount {
+    #[cfg(test)]
     fn follow(&mut self, socket: Mat4, cell: f32, height: &dyn Fn(f32, f32) -> f32) -> Option<Vec<decal::Vert>> {
+        self.follow_with(socket, false, |center, size, angle| decal::build(center, size, angle, cell, height))
+    }
+
+    fn follow_with(&mut self, socket: Mat4, force: bool, build: impl FnOnce(Vec3, f32, f32) -> Vec<decal::Vert>) -> Option<Vec<decal::Vert>> {
         let pose = socket * Mat4::from_translation(self.offset);
-        if self.pose == pose {
+        if !force && self.pose == pose {
             return None;
         }
         self.pose = pose;
         let x = pose.x_axis;
-        Some(decal::build(pose.w_axis.truncate(), self.size, x.z.atan2(x.x), cell, height))
+        // Native projected-texture U/V runs opposite the render X/Z axes (matching
+        // `update_arrow`'s `FRAC_PI_2 - facing`, so `v = 0` fans forward along +Z).
+        Some(build(pose.w_axis.truncate(), self.size, (-x.z).atan2(-x.x)))
     }
 }
 
@@ -1257,6 +1268,8 @@ pub struct FxState {
     decals_dirty: bool,
     unlit_decals_moved: bool,
     decals_night: bool,
+    /// Native terrain flatten rectangles already reflected in draped decals.
+    ground_changes: usize,
     decal_eye: Vec3,
     decal_time: f32,
     planes: Vec<Plane>,
@@ -1426,6 +1439,7 @@ fn poll_loading(
         decals_dirty: true,
         unlit_decals_moved: false,
         decals_night: false,
+        ground_changes: 0,
         decal_eye: Vec3::ZERO,
         decal_time: 0.0,
         planes: Vec::new(),
@@ -1475,10 +1489,26 @@ struct Frame<'a> {
     world: &'a World,
     /// The drawn terrain height (scene), render x/z -> y.
     ground: Option<&'a crate::camera::Ground>,
+    /// The active visual heightfield (1 m or 2 m step), matching terrain triangles and normals.
+    surface: Option<&'a crate::terrain::Surface>,
     /// Actor IDs are dense world slots. Most actors have no attached effect,
     /// so convert a transform to a matrix only when an effect requests it.
     drawn: &'a [Option<&'a Transform>],
     local: u32,
+}
+
+impl Frame<'_> {
+    fn decal_verts(&self, center: Vec3, size: f32, angle: f32) -> Vec<decal::Vert> {
+        if let Some(s) = self.surface {
+            decal::build_on(center, size, angle, s.step, &|x, z| s.corner(x, z), &|x, z| s.normal_at(x, z))
+        } else {
+            let height = |x: f32, z: f32| match self.ground {
+                Some(g) => (g.0)(x, z),
+                None => self.world.map.height_at(Vec2::new(x, -z)),
+            };
+            decal::build(center, size, angle, self.world.map.cell_size, &height)
+        }
+    }
 }
 
 /// Bevy access for spawning model VFX.
@@ -1967,26 +1997,27 @@ impl FxState {
                 if layer.is_none() && !def.respect_lighting {
                     return;
                 }
-                // Random, else oriented with the actor (template_vfx.tgi).
+                // Random, else oriented with the actor (template_vfx.tgi). Native
+                // projected-texture U/V aligns with (-x_axis, -z_axis) (matching
+                // `update_arrow`'s `FRAC_PI_2 - facing`, putting building ground-plane
+                // driveways and headlight beams on the actor's front).
                 let angle = if def.random_orientation {
                     self.rng.next() * std::f32::consts::TAU
                 } else {
                     let x = placement.x_axis;
-                    x.z.atan2(x.x)
+                    (-x.z).atan2(-x.x)
                 };
                 let size = if def.texture_size > 0.0 { def.texture_size } else { 2.0 };
-                let world = frame.world;
-                let height = |x: f32, z: f32| match frame.ground {
-                    Some(g) => (g.0)(x, z),
-                    None => world.map.height_at(Vec2::new(x, -z)),
-                };
-                let verts = decal::build(pos, size, angle, world.map.cell_size, &height);
+                let verts = frame.decal_verts(pos, size, angle);
                 // compare: decals of the map's own buildings start faded in
                 // (their decal_fade_time ran while the original loaded).
                 let age = if self.first_frame && list == ListKind::Constructed { def.decal_fade[0] } else { 0.0 };
                 self.decals_dirty = true;
                 self.decals.push(Decal {
                     verts,
+                    center: pos,
+                    size,
+                    angle,
                     nightonly: def.nightonly,
                     mount: match attach {
                         Some((_, Some(bone))) if bone != "position" && !def.random_orientation => {
@@ -2702,14 +2733,13 @@ impl FxState {
             return;
         }
         let Some(layer) = self.layer_index.get(&def.texture.to_ascii_lowercase()).copied() else { return };
-        let world = frame.world;
-        let height = |x: f32, z: f32| match frame.ground {
-            Some(g) => (g.0)(x, z),
-            None => world.map.height_at(Vec2::new(x, -z)),
-        };
-        let verts = decal::build(to_render(point), size, 0.0, world.map.cell_size, &height);
+        let center = to_render(point);
+        let verts = frame.decal_verts(center, size, 0.0);
         self.decals.push(Decal {
             verts,
+            center,
+            size,
+            angle: 0.0,
             nightonly: def.nightonly,
             mount: None,
             layer,
@@ -2745,17 +2775,15 @@ impl FxState {
         let Some((point, facing)) = self.arrow_shown else { return };
         let Some(def) = self.tables.vfx.get("facing_arrow_vfx").cloned() else { return };
         let Some(layer) = self.layer_index.get(&def.texture.to_ascii_lowercase()).copied() else { return };
-        let world = frame.world;
-        let height = |x: f32, z: f32| match frame.ground {
-            Some(g) => (g.0)(x, z),
-            None => world.map.height_at(Vec2::new(x, -z)),
-        };
-        // The arrow points to the texture's top (v 0): local -Y of the
-        // decal, turned so that it is the facing in render X/Z.
         let size = if def.texture_size > 0.0 { def.texture_size } else { 2.0 };
-        let verts = decal::build(to_render(point), size, std::f32::consts::FRAC_PI_2 - facing, world.map.cell_size, &height);
+        let center = to_render(point);
+        let angle = std::f32::consts::FRAC_PI_2 - facing;
+        let verts = frame.decal_verts(center, size, angle);
         self.decals.push(Decal {
             verts,
+            center,
+            size,
+            angle,
             nightonly: def.nightonly,
             mount: None,
             layer,
@@ -3396,6 +3424,43 @@ impl FxState {
             self.decals_night = night;
             self.decals_dirty = true;
         }
+        // Re-drape static decals over any newly flattened terrain rectangles
+        // (matching scene::follow_ground's tile halo) so building dirt pads
+        // never float or sink when nearby ground is levelled.
+        let mut ground_changed = false;
+        if let Some(native) = frame.world.map.native_terrain.as_ref() {
+            if native.changes.len() < self.ground_changes {
+                self.ground_changes = 0;
+            }
+            if native.changes.len() > self.ground_changes {
+                let scale = (native.tile_shift as i32 - native.shift as i32).max(0);
+                let cell = frame.world.map.cell_size;
+                let (mw, mh) = (frame.world.map.width as i32, frame.world.map.height as i32);
+                let boxes: Vec<[f32; 4]> = native.changes[self.ground_changes..]
+                    .iter()
+                    .map(|rect| {
+                        let x0 = ((rect[0] >> scale) - 2).max(0) as f32 * cell;
+                        let y0 = ((rect[1] >> scale) - 2).max(0) as f32 * cell;
+                        let x1 = (((rect[2] >> scale) + 1).min(mw - 1) + 1) as f32 * cell;
+                        let y1 = (((rect[3] >> scale) + 1).min(mh - 1) + 1) as f32 * cell;
+                        [x0, y0, x1, y1]
+                    })
+                    .collect();
+                self.ground_changes = native.changes.len();
+                ground_changed = !boxes.is_empty();
+                for d in &mut self.decals {
+                    if d.mount.is_some() {
+                        continue;
+                    }
+                    let reach = d.size * 0.5 * std::f32::consts::SQRT_2;
+                    let (nx, ny) = (d.center.x, -d.center.z);
+                    if boxes.iter().any(|b| nx + reach >= b[0] && nx - reach <= b[2] && ny + reach >= b[1] && ny - reach <= b[3]) {
+                        d.verts = frame.decal_verts(d.center, d.size, d.angle);
+                        self.decals_dirty = true;
+                    }
+                }
+            }
+        }
         // Reproject onto the ground after the vehicle moves or turns. A
         // hidden attachment catches up on the first visible frame.
         for i in 0..self.decals.len() {
@@ -3406,10 +3471,7 @@ impl FxState {
             let Some(owner) = d.owner else { continue };
             let Some(mut mount) = self.decals[i].mount.take() else { continue };
             if let Some(socket) = self.bone(frame, owner, &mount.bone)
-                && let Some(verts) = mount.follow(socket, frame.world.map.cell_size, &|x, z| match frame.ground {
-                    Some(g) => (g.0)(x, z),
-                    None => frame.world.map.height_at(Vec2::new(x, -z)),
-                })
+                && let Some(verts) = mount.follow_with(socket, ground_changed, |c, s, a| frame.decal_verts(c, s, a))
             {
                 self.decals[i].verts = verts;
                 if self.decals[i].lit {
@@ -3781,7 +3843,9 @@ impl FxState {
         };
         let mut material = crate::look::terrain_material(Some(image), [1.0; 4], None, 0, &self.cloud_maps);
         material.base.alpha_mode = AlphaMode::Blend;
-        material.base.depth_bias = 0.0;
+        // Draw after terrain overlays (slots 1..=8) and water, before tire
+        // tracks (-1e8 + 20_000), tree shadow footprints (+12.0), and dust/units.
+        material.base.depth_bias = -1.0e8 + 16_000.0;
         let mut mesh = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::RENDER_WORLD);
         lit_mesh(&mut mesh, Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mesh = spawn.meshes.add(mesh);
@@ -3896,7 +3960,7 @@ fn run(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<OriginalMaterial>>,
     mut images: ResMut<Assets<Image>>,
-    ground: Option<Res<crate::camera::Ground>>,
+    (ground, terrain): (Option<Res<crate::camera::Ground>>, Option<Res<crate::scene::TerrainQuality>>),
     mut object_animations: ResMut<crate::session::ObjectAnimations>,
 ) {
     let (Some(battle), Some(mut state)) = (battle, state) else { return };
@@ -3932,7 +3996,13 @@ fn run(
     }
     state.bone_cache.clear();
     state.shore_clock += time.delta_secs();
-    let frame = Frame { world: &battle.world, ground: ground.as_deref(), drawn: &drawn_map, local: battle.local };
+    let frame = Frame {
+        world: &battle.world,
+        ground: ground.as_deref(),
+        surface: terrain.as_deref().and_then(|q| q.surface.as_ref()),
+        drawn: &drawn_map,
+        local: battle.local,
+    };
     let _ = frame.local;
     // Object animations of removed actors are forgotten.
     object_animations.0.retain(|a, _| battle.world.actor(*a).is_some());
@@ -4176,7 +4246,7 @@ mod state_stop_tests {
     #[test]
     fn projected_headlights_follow_daylight_and_fog() {
         let mut decal = Decal {
-            verts: Vec::new(), nightonly: true, mount: None, layer: 0,
+            verts: Vec::new(), center: Vec3::ZERO, size: 1.0, angle: 0.0, nightonly: true, mount: None, layer: 0,
             texture: String::new(), lit: false, order: 0, color: [1.0; 3],
             additive: false, age: 0.0, duration: f32::INFINITY, fade: [0.0; 2],
             owner: Some(8), permanent: true, list: ListKind::Created, enchant: None,
@@ -4208,8 +4278,9 @@ mod state_stop_tests {
         assert!(!verts.is_empty());
         for v in verts {
             let offset = v.pos - Vec3::new(32.0, 0.0, -36.0);
-            assert!((offset.z + (v.uv[0] - 0.5) * 3.0).abs() < 1e-4);
-            assert!((offset.x - (v.uv[1] - 0.5) * 3.0).abs() < 1e-4);
+            // Rotated +90 deg around Y: socket forward (+Z -> +X) maps to v = 0 (beam front).
+            assert!((offset.z - (v.uv[0] - 0.5) * 3.0).abs() < 1e-4);
+            assert!((offset.x + (v.uv[1] - 0.5) * 3.0).abs() < 1e-4);
             assert!((v.pos.y - ground(v.pos.x, v.pos.z) - 0.015).abs() < 1e-4);
         }
         assert!(mount.follow(moved, 1.0, &ground).is_none());

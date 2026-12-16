@@ -29,9 +29,19 @@ impl Surface {
 
     /// Focus markers use the exact visual vertices, including at the map rim.
     pub(crate) fn corner(&self, x: f32, z: f32) -> f32 {
-        let x = ((x / self.step) as usize).min(self.cols - 1);
-        let y = ((-z / self.step) as usize).min(self.heights.len() / self.cols - 1);
+        let rows = self.heights.len() / self.cols;
+        let x = ((x / self.step).round().max(0.0) as usize).min(self.cols - 1);
+        let y = (((-z) / self.step).round().max(0.0) as usize).min(rows - 1);
         self.heights[y * self.cols + x]
+    }
+
+    /// Visual heightfield normal (4316A0) at a visual grid corner, so lit
+    /// ground decals shade identically to the terrain surface underneath.
+    pub(crate) fn normal_at(&self, x: f32, z: f32) -> Vec3 {
+        let rows = self.heights.len() / self.cols;
+        let xi = ((x / self.step).round().max(0.0) as usize).min(self.cols - 1);
+        let yi = (((-z) / self.step).round().max(0.0) as usize).min(rows - 1);
+        Vec3::from_array(self.normal(yi * self.cols + xi, xi))
     }
 
     fn sample(native: &NativeTerrain, cell: f32, step: i32) -> Option<Self> {
@@ -200,7 +210,15 @@ mod tests {
         assert_eq!(fine.corner(1., -1.), 3.);
         assert_eq!(fine.corner(-1., -4.), 3.);
         assert_eq!(fine.normal(4, 1), Vec3::Y.to_array());
+        assert_eq!(fine.normal_at(1., -1.), Vec3::Y);
         assert!(Surface::sample(&native, 2., 0).is_none());
         assert!(Surface::sample(&native, 4., 1).is_none());
+    }
+
+    #[test]
+    fn normal_at_matches_visual_mesh_corner_normal() {
+        let surface = Surface::sample(&saddle(), 2., 1).unwrap();
+        assert_eq!(surface.normal_at(1., -1.).to_array(), surface.normal(4, 1));
+        assert_eq!(surface.normal_at(2., -2.).to_array(), surface.normal(8, 2));
     }
 }
