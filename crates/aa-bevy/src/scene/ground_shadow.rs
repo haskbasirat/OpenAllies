@@ -68,29 +68,31 @@ pub(super) fn refresh(
 /// Bevy selects cascades by positive view depth. At zoom 2.1 the
 /// target is 327 m away and the level
 /// ground at the top of the viewport is already 370 m away. Hills and
-/// scripted views can use the entire frustum. Keep fixed, overlapping
-/// slices so zoom and scrolling retain Bevy's texel-snapped projection.
+/// scripted views can use the entire frustum. Two fixed, overlapping slices
+/// keep the entire default zoom 1.0 viewport (135..186 m ground depth) inside
+/// cascade 0 with no mid-screen seam while covering the full frustum up to
+/// `camera::FAR` and cutting shadow culling and draw calls by one third.
 pub(super) fn sun_cascades() -> CascadeShadowConfig {
     // The shader uses a strict < far_bound comparison.
     let far = camera::FAR + camera::NEAR;
-    let step = far / 3.0;
     CascadeShadowConfig {
         minimum_distance: 0.0,
-        bounds: vec![step, 2.0 * step, far],
+        bounds: vec![220.0, far],
         overlap_proportion: 0.1,
     }
 }
 
-/// Bevy 0.19 builds sun cascades for every active camera. The 2D overlay
-/// never samples them, but leaving them in would cull every scene caster
-/// against its screen-sized frusta. Keep all 3D views, including UI icons.
+/// Bevy 0.19 builds sun cascades for every active camera. Only the battlefield
+/// `RtsCamera` samples the scene sun's shadow maps; 2D UI overlays and the
+/// offscreen `PORTRAIT_LAYER` camera (`NotShadowCaster`/`NotShadowReceiver`)
+/// never read them, so prune all non-battlefield cameras from the scene sun.
 pub(super) fn prepare_cascades(
-    overlays: Query<Entity, (With<UiCamera>, With<Camera2d>, Without<Camera3d>)>,
+    non_battle: Query<Entity, (With<Camera>, Without<camera::RtsCamera>)>,
     battlefield: Query<Entity, With<camera::RtsCamera>>,
     mut lights: Query<(&DirectionalLight, &mut Cascades), With<SceneEntity>>,
 ) {
     for (sun, mut light) in &mut lights {
-        for view in &overlays {
+        for view in &non_battle {
             light.cascades.remove(&view);
         }
         // Disabled lights retain last frame's matrices. Never re-pad them.
@@ -759,11 +761,25 @@ mod tests {
     }
 
     #[test]
-    fn only_the_scene_suns_2d_overlay_cascades_are_pruned() {
+    fn only_the_scene_suns_non_battlefield_cascades_are_pruned() {
         let mut world = World::new();
         let ui = world.spawn((Camera2d, UiCamera)).id();
         let other_2d = world.spawn(Camera2d).id();
-        let battle = world.spawn((Camera3d::default(), SceneEntity)).id();
+        let battle = world
+            .spawn((
+                Camera3d::default(),
+                SceneEntity,
+                camera::RtsCamera {
+                    focus: Vec3::ZERO,
+                    home: Vec3::ZERO,
+                    yaw: 0.,
+                    pitch: 0.,
+                    distance: 0.,
+                    min: Vec2::ZERO,
+                    max: Vec2::splat(1024.),
+                },
+            ))
+            .id();
         let icon = world.spawn(Camera3d::default()).id();
         let mut cascades = Cascades::default();
         for view in [ui, other_2d, battle, icon] {
@@ -773,10 +789,10 @@ mod tests {
         let other_light = world.spawn((DirectionalLight::default(), cascades)).id();
         world.run_system_once(prepare_cascades).unwrap();
         let kept = &world.get::<Cascades>(sun).unwrap().cascades;
-        assert!(!kept.contains_key(&ui));
-        for view in [other_2d, battle, icon] {
-            assert_eq!(kept[&view].len(), 2);
+        for view in [ui, other_2d, icon] {
+            assert!(!kept.contains_key(&view));
         }
+        assert_eq!(kept[&battle].len(), 2);
         assert_eq!(world.get::<Cascades>(other_light).unwrap().cascades.len(), 4);
     }
 

@@ -312,7 +312,15 @@ impl Builder {
             let (l, t) = (widget.l + (w - s) * 0.5, widget.t + (h - s) * 0.5);
             Rect::new(l, t, l + s, t + s)
         };
-        self.quad(Some(image.clone()), r, [0., 0., 1., 1.], [1.; 4], Some(widget));
+        // Banner.nif DecalPlane authored UVs + NiAlphaProperty (alpha test > 130, blend OFF).
+        self.quad_fx(
+            Some(image.clone()),
+            r,
+            [0.00297, 0.00296, 0.99797, 0.99796],
+            [1.; 4],
+            Some(widget),
+            Some((false, 4, [0; 3])),
+        );
     }
     fn quad(&mut self, image: Option<Handle<Image>>, rect: Rect, uv: [f32; 4], color: [f32; 4], clip: Option<Rect>) {
         self.quad_fx(image, rect, uv, color, clip, None);
@@ -609,7 +617,9 @@ pub fn paint(
             for (a, e, c) in lines {
                 let (dx, dy) = (e.0 - a.0, e.1 - a.1);
                 let len = (dx * dx + dy * dy).sqrt().max(1e-3);
-                let (nx, ny) = (-dy / len * 0.5, dx / len * 0.5);
+                // D3D11/dgVoodoo2 rasterizes KKC_RLine D3DPT_LINELIST as 1.4-px-wide
+                // quadrilateral lines (half-width 0.7 px).
+                let (nx, ny) = (-dy / len * 0.7, dx / len * 0.7);
                 lb.poly(None, [(a.0 + nx, a.1 + ny), (e.0 + nx, e.1 + ny), (e.0 - nx, e.1 - ny), (a.0 - nx, a.1 - ny)], [[0.0, 0.0]; 4], *c);
             }
             if let Some(batch) = lb.batches.into_iter().next() {

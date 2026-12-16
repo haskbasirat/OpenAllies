@@ -70,6 +70,50 @@ fn morale_position(pos: Vec3, up: Vec3, zoom: f32, banner_top: f32, bar_center: 
     pos + (Vec3::Y * banner_top + up * bar_center) * zoom
 }
 
+/// Gamebryo `NiBillboardNode` mode 0 (`ALWAYS_FACE_CAMERA`): local +Z points
+/// from the billboard pivot toward the camera eye, with +Y aligned to camera up.
+fn billboard_always_face(pivot: Vec3, cam_pos: Vec3, cam_up: Vec3, fallback: Quat) -> Quat {
+    let forward = (cam_pos - pivot).normalize_or_zero();
+    let right = cam_up.cross(forward).normalize_or_zero();
+    let up = forward.cross(right).normalize_or_zero();
+    if right.length_squared() < 0.5 || up.length_squared() < 0.5 {
+        return fallback;
+    }
+    Quat::from_mat3(&Mat3::from_cols(right, up, forward))
+}
+
+/// Extract `(world_dummy_offset_render, plane_local_offset)` for a billboard
+/// plane (`DecalPlane` in `Banner.nif`, `EntrenchedPlane` in `BannerFocus.NIF`).
+fn billboard_offsets(bytes: &[u8], plane_name: &[u8]) -> Option<(Vec3, Vec3)> {
+    let file = aa_formats::nif::load(bytes).ok()?;
+    let plane = file.objects.iter().position(|o| {
+        o.fields.string("name").flatten().is_some_and(|n| n.eq_ignore_ascii_case(plane_name))
+    })?;
+    let vec3 = |i: usize| -> Option<Vec3> {
+        let t = file.objects[i].fields.f32s("translation")?;
+        Some(Vec3::new(f32::from_bits(t[0]), f32::from_bits(t[1]), f32::from_bits(t[2])))
+    };
+    let plane_local = vec3(plane)?;
+    let mut dummy_world = Vec3::ZERO;
+    let mut at = file.parents.get(plane).copied().flatten();
+    while let Some(i) = at {
+        if let Some(t) = vec3(i) {
+            dummy_world += t;
+        }
+        at = file.parents.get(i).copied().flatten();
+    }
+    Some((to_render(dummy_world), plane_local))
+}
+
+/// Per-organization anchor interpolation (`0x4519B0` / `0x57C080`), preserving
+/// the native catchup lag rather than snapping onto the leader's render position.
+#[derive(Clone, Copy)]
+struct Anchor {
+    tick: u64,
+    prev: Vec2,
+    cur: Vec2,
+}
+
 #[derive(Component)]
 pub struct BannerEntity;
 
@@ -121,9 +165,13 @@ pub struct BannerArt {
     pub(super) portrait_bounds: Option<aa_ui::layout::Rect>,
     loaded: bool,
     quad: Handle<Mesh>,
+    banner_quad: Handle<Mesh>,
     size: f32,
     banner_top: f32,
-    banner_center: Vec2,
+    banner_dummy: Vec3,
+    banner_local: Vec3,
+    focus_dummy: Vec3,
+    focus_local: Vec3,
     things: HashMap<String, ThingBanner>,
     /// banner ids -> resource prefix (Organizations/Banners/*.tgi).
     banners: HashMap<String, String>,
@@ -136,6 +184,7 @@ pub struct BannerArt {
     morale_size: Vec2,
     morale_center: f32,
     raise: Vec<Option<Raise>>,
+    anchors: Vec<Option<Anchor>>,
     raise_settings: Option<(f32, f32)>,
     pool: Vec<Entity>,
     /// Banners drawn this frame: (organization, render centre, half size),
@@ -191,6 +240,16 @@ impl BannerArt {
     fn load_inner(&mut self, front: &super::front::Front, images: &mut Assets<Image>, materials: &mut Assets<StandardMaterial>, meshes: &mut Assets<Mesh>) {
         self.loaded = true;
         self.quad = meshes.add(Rectangle::new(1.0, 1.0));
+        // Banner.nif DecalPlane uses authored slightly-inset UVs to keep the 1 px
+        // outer border crisp under bilinear filtering + alpha test.
+        let mut banner_mesh = Mesh::from(Rectangle::new(1.0, 1.0));
+        if let Some(bevy::mesh::VertexAttributeValues::Float32x2(uvs)) = banner_mesh.attribute_mut(Mesh::ATTRIBUTE_UV_0) {
+            for uv in uvs.iter_mut() {
+                uv[0] = 0.00297 + uv[0] * (0.99797 - 0.00297);
+                uv[1] = 0.00296 + uv[1] * (0.99796 - 0.00296);
+            }
+        }
+        self.banner_quad = meshes.add(banner_mesh);
         let data = &front.ui.store.root;
         // the TGI part, parsed in the background since startup ([`warm`])
         let warmed = WARM.lock().ok().and_then(|mut g| g.take()).and_then(|h| h.join().ok());
@@ -203,9 +262,7 @@ impl BannerArt {
         self.banner_top = self.size * 0.5;
         if let Ok(store) = crate::preload::store(&front.root) {
             if let Ok(model) = store.load_model(BANNER_PATH) {
-                let bounds = model.bounds;
-                self.banner_top = bounds.max[1];
-                self.banner_center = (Vec3::from_array(bounds.min) + Vec3::from_array(bounds.max)).xy() * 0.5;
+                self.banner_top = model.bounds.max[1];
             }
             if let Ok(model) = store.load_model(MORALE_PATH) {
                 self.morale_center = (model.bounds.min[1] + model.bounds.max[1]) * 0.5;
@@ -279,13 +336,22 @@ fn parse(data: &aa_ui::fs::DataRoot) -> Parsed {
 
 impl BannerArt {
     fn load_assets(&mut self, data: &aa_ui::fs::DataRoot, images: &mut Assets<Image>, materials: &mut Assets<StandardMaterial>) {
-        // model sizes
+        // model sizes and NiBillboardNode / plane offsets
         let banner = data.read(BANNER_PATH).ok();
         self.size = banner.as_deref().and_then(nifart::extent).map(|(w, _)| w).unwrap_or(2.41);
         self.portrait_bounds = banner.as_deref().and_then(super::portrait::banner_bounds);
-        if let Ok(bytes) = data.read("Effects/Selection/BannerFocus.NIF") {
-            self.focus_size = nifart::extent(&bytes).map(|(w, _)| w).unwrap_or(self.size);
+        (self.banner_dummy, self.banner_local) = banner
+            .as_deref()
+            .and_then(|b| billboard_offsets(b, b"DecalPlane"))
+            .unwrap_or((to_render(Vec3::new(0.030, -0.060, 0.036)), Vec3::new(-0.003906, 0.006639, 0.045209)));
+        let focus_bytes = data.read("Effects/Selection/BannerFocus.NIF").ok();
+        if let Some(bytes) = focus_bytes.as_deref() {
+            self.focus_size = nifart::extent(bytes).map(|(w, _)| w).unwrap_or(self.size);
         }
+        (self.focus_dummy, self.focus_local) = focus_bytes
+            .as_deref()
+            .and_then(|b| billboard_offsets(b, b"EntrenchedPlane"))
+            .unwrap_or((to_render(Vec3::new(0.030, -0.060, 0.036)), Vec3::new(-0.003906, 0.006639, 0.105184)));
         if let Some(img) = self.layer(data, "Effects/Selection/BannerFocusBase.tga") {
             for c in relation_colors() {
                 let mut i = super::tex::make_image(img.width(), img.height(), img.as_raw().clone(), super::tex::Variant::default(), false);
@@ -342,7 +408,10 @@ impl BannerArt {
             return m.clone();
         }
         debug!("banners: compose {:?} {:?}", key.color, key.layers);
-        let mut out = vec![0u8; 64 * 64 * 4];
+        // Initialize transparent pixels to white (255,255,255,0) matching
+        // *BannerBase.png's transparent border texels so bilinear filtering +
+        // alpha test (> 130/255) preserves the native light-grey outer bevel.
+        let mut out = [255u8, 255, 255, 0].repeat(64 * 64);
         if let Some(pc) = self.layer(data, "Organizations/Banners/Shared/BannerPlayerColor.png") {
             for (i, p) in pc.pixels().enumerate() {
                 if p[3] >= 128 {
@@ -353,16 +422,16 @@ impl BannerArt {
                 }
             }
         }
-        for l in &key.layers {
+        for (idx, l) in key.layers.iter().enumerate() {
             let Some(img) = self.layer(data, l) else { continue };
-            stamp_decal(&mut out, &img);
+            stamp_decal(&mut out, &img, idx == 0);
         }
         let mut img = super::tex::make_image(64, 64, out, super::tex::Variant::default(), false);
         img.sampler = bevy::image::ImageSampler::linear();
         let m = materials.add(StandardMaterial {
             base_color_texture: Some(images.add(img)),
             unlit: true,
-            alpha_mode: AlphaMode::Mask(0.5),
+            alpha_mode: AlphaMode::Mask(130.5 / 255.0),
             double_sided: true,
             cull_mode: None,
             ..default()
@@ -380,11 +449,13 @@ pub fn relation_colors() -> [[f32; 3]; 4] {
 
 /// The badge is the final decal. Transparent texels leave the regiment's
 /// icon and rank beneath it intact (Banner.nif DecalPlane alpha test).
-fn stamp_decal(out: &mut [u8], img: &image::RgbaImage) {
+fn stamp_decal(out: &mut [u8], img: &image::RgbaImage, copy_border_rgb: bool) {
     for (dst, p) in out.chunks_exact_mut(4).zip(img.pixels()) {
         if p[3] > 130 {
             dst[..3].copy_from_slice(&p.0[..3]);
             dst[3] = 255;
+        } else if copy_border_rgb && dst[3] == 0 {
+            dst[..3].copy_from_slice(&p.0[..3]);
         }
     }
 }
@@ -472,7 +543,7 @@ mod badge_tests {
     fn badge_alpha_preserves_the_underlying_regiment_icon() {
         let mut out = [1, 2, 3, 255, 4, 5, 6, 255];
         let layer = image::RgbaImage::from_raw(2, 1, vec![9, 8, 7, 130, 6, 5, 4, 131]).unwrap();
-        stamp_decal(&mut out, &layer);
+        stamp_decal(&mut out, &layer, false);
         assert_eq!(out, [1, 2, 3, 255, 6, 5, 4, 255]);
         assert_eq!(badge_path("GBR\\Badge.png"), "Nations/GBR/Badge.png");
         assert_eq!(badge_path("/Nations/USA/Badge.png"), "Nations/USA/Badge.png");
@@ -555,7 +626,7 @@ mod badge_tests {
             }
             let hq = &parsed.things[&format!("regiment_{short}_hq_infantry")];
             let icon = active.find(hq.icon.as_deref().unwrap()).unwrap();
-            stamp_decal(&mut frame, &super::super::tex::read_art(&icon).unwrap());
+            stamp_decal(&mut frame, &super::super::tex::read_art(&icon).unwrap(), false);
             let mut distinct = std::collections::HashSet::new();
             for (i, name) in badges.iter().enumerate() {
                 let gold = i >= original.len();
@@ -565,7 +636,7 @@ mod badge_tests {
                 let image = super::super::tex::read_art(&path).unwrap();
                 assert_eq!(image.dimensions(), (64, 64), "{name}");
                 let mut out = frame.clone();
-                stamp_decal(&mut out, &image);
+                stamp_decal(&mut out, &image, false);
                 assert_ne!(out, frame, "empty badge {name}");
                 assert!(distinct.insert(out), "duplicate rendered badge {name}");
             }
@@ -588,16 +659,16 @@ pub fn update(
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut entities: Query<(&mut Transform, &mut MeshMaterial3d<StandardMaterial>, &mut Visibility), With<BannerEntity>>,
+    mut entities: Query<(&mut Mesh3d, &mut Transform, &mut MeshMaterial3d<StandardMaterial>, &mut Visibility), With<BannerEntity>>,
 ) {
     let Some(b) = battle else { return };
     if !art.loaded {
         art.load(&front, &mut images, &mut materials, &mut meshes);
     }
     let Ok((cam, camera)) = cameras.single() else { return };
+    let cam_pos = cam.translation();
     let cam_rot = cam.compute_transform().rotation;
     let up = cam_rot * Vec3::Y;
-    let toward = cam_rot * Vec3::Z;
     let ambient = sun.map(|s| s.current(Some(&b))).map_or([1.; 3], |s| s.ambient.map(|x| x * s.dimmer));
     let w = &b.world;
     // Keep the cache bounded during a scripted change of sunlight.
@@ -614,9 +685,12 @@ pub fn update(
     }
     if b.is_added() {
         art.raise.clear();
+        art.anchors.clear();
     }
     art.raise.resize(w.orgs.len(), None);
-    let now = w.time + crate::session::tick_fraction(&b) * aa_play::DT;
+    art.anchors.resize(w.orgs.len(), None);
+    let frac = crate::session::tick_fraction(&b);
+    let now = w.time + frac * aa_play::DT;
     let data = &front.ui.store.root;
     let view_pos: HashMap<u32, Vec3> = views.iter().map(|(v, tf)| (v.id, tf.translation())).collect();
     let flash_on = (time.elapsed_secs() / FLASH_SECONDS) as u64 % 2 == 0;
@@ -634,7 +708,7 @@ pub fn update(
     focused.extend(sel.box_candidates.iter().filter_map(|u| if let Unit::Org(o) = u { Some(*o) } else { None }));
     // a target/trigger flash (0x459600) shows the same VFX, blinking
     focused.extend(flash.orgs.iter().filter(|(_, s)| flash.lit(**s, time.elapsed_secs())).map(|(o, _)| *o));
-    let mut want: Vec<(Handle<StandardMaterial>, Transform)> = Vec::new();
+    let mut want: Vec<(Handle<Mesh>, Handle<StandardMaterial>, Transform)> = Vec::new();
     let mut placed = Vec::new();
     // the object display's banner: the first selected organization's, or
     // the HQ organization of a selected HQ structure
@@ -673,13 +747,24 @@ pub fn update(
         let native = combat.map(|c| c.position).filter(|p| p.length_squared() > 0.0);
         let centre = match native {
             Some(p) => {
-                // the combat position is per tick; the leader's drawn
-                // position keeps it smooth between ticks
-                let leader = o.members.iter().filter_map(|m| w.actor(*m).filter(|a| a.alive).map(|a| (m, a.pos.truncate()))).min_by(|x, y| x.1.distance(p).total_cmp(&y.1.distance(p)));
-                match leader.and_then(|(m, lp)| view_pos.get(m).map(|v| (v, lp))) {
-                    Some((v, lp)) if lp.distance(p) < 0.5 => Vec2::new(v.x, -v.z),
-                    _ => p,
-                }
+                // 0x4519B0 / 0x57C080: interpolate the organization's own
+                // MoverCatchupSpeed anchor across ticks so moving banners keep
+                // their native trailing lag behind the leader.
+                let slot = &mut art.anchors[o.id as usize];
+                let anchor = match *slot {
+                    Some(a) if a.tick == w.tick => a,
+                    Some(a) if w.tick > a.tick && (w.tick <= a.tick + 2 || (p - a.cur).length_squared() < 4.0) => {
+                        let next = Anchor { tick: w.tick, prev: a.cur, cur: p };
+                        *slot = Some(next);
+                        next
+                    }
+                    _ => {
+                        let next = Anchor { tick: w.tick, prev: p, cur: p };
+                        *slot = Some(next);
+                        next
+                    }
+                };
+                anchor.prev.lerp(anchor.cur, frac)
             }
             None => {
                 let c = members.iter().copied().sum::<Vec3>() / members.len() as f32;
@@ -731,18 +816,24 @@ pub fn update(
         if selected.contains(&o.id) || (b.selection.len() == 1 && hq_org.is_some() && hq_org == shown_org) {
             art.by_org.insert(o.id, m.clone());
         }
-        // 0x44EAD1..0x44EB3B: Camera +0x208 is the zoom. The attachment
-        // offset is banner max Z times zoom, vertically in the world.
+        // 0x44EAD1..0x44EB3B: Camera +0x208 is the zoom. Apply Dummy's world
+        // offset outside billboard rotation, orient via NiBillboardNode mode 0
+        // (ALWAYS_FACE_CAMERA), then apply DecalPlane's local offset inside it.
         let k = camera.zoom;
         let size = art.size * k;
-        let center = pos + cam_rot * art.banner_center.extend(0.) * k;
-        want.push((m, Transform::from_translation(center).with_rotation(cam_rot).with_scale(Vec3::new(size, size, 1.0))));
+        let banner_pivot = pos + art.banner_dummy * k;
+        let bb_rot = billboard_always_face(banner_pivot, cam_pos, up, cam_rot);
+        let center = banner_pivot + bb_rot * art.banner_local * k;
+        want.push((art.banner_quad.clone(), m, Transform::from_translation(center).with_rotation(bb_rot).with_scale(Vec3::new(size, size, 1.0))));
         placed.push((o.id, center, size * 0.5));
         let relation = aa_play::setup::relation(w, Some(b.local), Some(o.kingdom)) as usize;
         if focused.contains(&o.id) {
             if let Some(f) = art.focus.get(relation.min(3)).cloned() {
                 let s = art.focus_size * k;
-                want.push((f, Transform::from_translation(pos + toward * 0.05 * k).with_rotation(cam_rot).with_scale(Vec3::new(s, s, 1.0))));
+                let focus_pivot = pos + art.focus_dummy * k;
+                let focus_rot = billboard_always_face(focus_pivot, cam_pos, up, cam_rot);
+                let focus_center = focus_pivot + focus_rot * art.focus_local * k;
+                want.push((art.quad.clone(), f, Transform::from_translation(focus_center).with_rotation(focus_rot).with_scale(Vec3::new(s, s, 1.0))));
             }
         }
         if selected.contains(&o.id) && !art.morale.is_empty() {
@@ -751,15 +842,17 @@ pub fn update(
             let i = morale_frame(o.morale, maximum, frames.len());
             let s = art.morale_size * k;
             let at = morale_position(pos, up, k, art.banner_top, art.morale_center);
-            want.push((frames[i].clone(), Transform::from_translation(at).with_rotation(cam_rot).with_scale(s.extend(1.0))));
+            let morale_rot = billboard_always_face(at, cam_pos, up, cam_rot);
+            want.push((art.quad.clone(), frames[i].clone(), Transform::from_translation(at).with_rotation(morale_rot).with_scale(s.extend(1.0))));
         }
     }
     art.placed = placed;
     while art.pool.len() < want.len() {
+        let (ref mesh, ref mat, _) = want[art.pool.len()];
         let e = commands
             .spawn((
-                Mesh3d(art.quad.clone()),
-                MeshMaterial3d(want[art.pool.len()].0.clone()),
+                Mesh3d(mesh.clone()),
+                MeshMaterial3d(mat.clone()),
                 Transform::default(),
                 Visibility::Hidden,
                 bevy::light::NotShadowCaster,
@@ -770,9 +863,12 @@ pub fn update(
         art.pool.push(e);
     }
     for (i, e) in art.pool.iter().enumerate() {
-        let Ok((mut tf, mut mat, mut vis)) = entities.get_mut(*e) else { continue };
+        let Ok((mut mesh, mut tf, mut mat, mut vis)) = entities.get_mut(*e) else { continue };
         match want.get(i) {
-            Some((m, t)) => {
+            Some((qm, m, t)) => {
+                if mesh.0 != *qm {
+                    mesh.0 = qm.clone();
+                }
                 if *tf != *t {
                     *tf = *t;
                 }

@@ -1085,7 +1085,7 @@ fn prepare_scene(
                 let radius = loaded.shadows.as_ref().and_then(|s| s.ground_radius(&p.thing_id, model_key));
                 ground_shadow::dimensions(model, radius)
             });
-            let cell = (transform.translation.xz() / 128.0).floor().as_ivec2();
+            let cell = (transform.translation.xz() / 256.0).floor().as_ivec2();
             let batch = chunk_builders.entry((cell.x, cell.y, material.id(), false))
                 .or_insert_with(|| DoodadChunkBuilder::new(material, false));
             ground_shadow::append(batch, placed, transform.translation.xz(), size * p.scale.abs(), light, shadow_step, extent, |xz| {
@@ -1111,7 +1111,7 @@ fn prepare_scene(
             .and_then(|spec| wind.register(spec, &transform, ground.cloud_motion));
         for &(mi, ref material, is_blend) in mat_list {
             let src = &model.meshes[mi];
-            let cell_m = if is_blend { 32.0f32 } else { 128.0f32 };
+            let cell_m = if is_blend { 96.0f32 } else { 256.0f32 };
             let cx = (p.position[0] / cell_m).floor() as i32;
             let cz = (p.position[2] / cell_m).floor() as i32;
             let b = chunk_builders.entry((cx, cz, material.id(), casts)).or_insert_with(|| DoodadChunkBuilder::new(material.clone(), casts));
@@ -1586,21 +1586,26 @@ fn terrain_quality(
     front: Option<Res<crate::ui::front::Front>>,
     mut quality: ResMut<TerrainQuality>,
     mut materials: ResMut<Assets<OriginalMaterial>>,
-    mut lights: Query<&mut DirectionalLight, With<SceneEntity>>,
+    mut lights: Query<(Entity, &mut DirectionalLight), With<SceneEntity>>,
     mut footprints: Query<&mut Visibility, With<ground_shadow::Footprint>>,
-    mut previous_shadow: Local<Option<bool>>,
+    mut previous_shadow: Local<Option<(bool, Option<Entity>)>>,
 ) {
     let Some(front) = front else { return };
     let shadow_on = front.ui.uvars.get_i32("RenderLODShadows") > 0;
-    if *previous_shadow != Some(shadow_on) {
-        *previous_shadow = Some(shadow_on);
-        for mut visible in &mut footprints {
-            *visible = ground_shadow::visibility(shadow_on);
+    let light_id = lights.iter().next().map(|(e, _)| e);
+    let key = (shadow_on, light_id);
+    if *previous_shadow != Some(key) {
+        let toggled = previous_shadow.is_none_or(|(prev, _)| prev != shadow_on);
+        *previous_shadow = Some(key);
+        if toggled {
+            for mut visible in &mut footprints {
+                *visible = ground_shadow::visibility(shadow_on);
+            }
         }
-    }
-    for mut light in &mut lights {
-        if light.shadow_maps_enabled != shadow_on {
-            light.shadow_maps_enabled = shadow_on;
+        for (_, mut light) in &mut lights {
+            if light.shadow_maps_enabled != shadow_on {
+                light.shadow_maps_enabled = shadow_on;
+            }
         }
     }
     let on = front.ui.uvars.get_bool("TerrainExtraQuality");

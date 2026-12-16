@@ -222,9 +222,22 @@ pub fn update(battle: Option<Res<Battle>>, mut fd: ResMut<FogDraw>, mut images: 
 
 /// Hide the actors the local kingdom does not see. Remembered static
 /// actors stay drawn; a remembered one that died out of sight is hidden.
-pub fn hide_unseen(battle: Option<Res<Battle>>, mut views: Query<(&ActorView, &mut Visibility)>) {
-    let Some(b) = battle else { return };
+pub fn hide_unseen(
+    battle: Option<Res<Battle>>,
+    mut views: Query<(&ActorView, &mut Visibility)>,
+    added: Query<(), Added<ActorView>>,
+    mut last: Local<Option<(u64, u64, Option<u32>, usize)>>,
+) {
+    let Some(b) = battle else {
+        *last = None;
+        return;
+    };
     let w = &b.world;
+    let key = (w.tick, w.fog.revision, b.view_kingdom(), w.actors.len());
+    if !b.is_added() && added.is_empty() && *last == Some(key) {
+        return;
+    }
+    *last = Some(key);
     for (view, mut vis) in &mut views {
         let show = match fog::sighting(w, view.id, b.view_kingdom()) {
             Sighting::Visible => true,

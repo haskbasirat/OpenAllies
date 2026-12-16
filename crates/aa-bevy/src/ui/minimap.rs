@@ -106,11 +106,14 @@ pub struct MinimapArt {
     /// real time it was drawn at.
     objects: Vec<u8>,
     objects_at: Option<f32>,
-    /// The minimap's real-time clock: `0x4361B0` compares every layer's
-    /// period AVar with the elapsed milliseconds of its timer (`0x59ABA0`,
-    /// QueryPerformanceCounter), so the layers refresh by wall-clock time,
-    /// also while the battle is paused or sped up.
+    /// Selection snapshot at the last objects refresh so clicks/deselections
+    /// rebuild immediately rather than waiting for `period_objects`.
+    objects_selection: Vec<Unit>,
+    /// Paused wall-clock offset so blinking still advances while paused,
+    /// while live/replayed battles track deterministic simulation time.
     clock: Option<std::time::Instant>,
+    paused_offset: f32,
+    paused_at: Option<std::time::Instant>,
     /// Minimap TGI values (`0x49B110`).
     pub point_size: i32,
     pub min_icon_radius: f32,
@@ -132,7 +135,7 @@ pub struct MinimapArt {
     /// toggle (the minimap timer `+0x64`, real time).
     flashes: Vec<(usize, [u8; 4], [u8; 4])>,
     flash_on: bool,
-    flash_timer: Option<std::time::Instant>,
+    flash_at: Option<f32>,
     /// Game event pings (FXC_CreateRFX, the radar FX list `+0x48`): icon,
     /// source / destination colour, refreshes left, native ground point.
     pings: Vec<(String, [u8; 4], [u8; 4], u32, Vec2)>,
@@ -189,24 +192,65 @@ fn rgba(c: [f32; 3]) -> [u8; 4] {
     [byte(c[0]), byte(c[1]), byte(c[2]), 255]
 }
 
-/// 4345D0 samples one variation per target pixel. Resolve each distinct
-/// palette entry once, including the fallback for missing map art.
+/// 0x432FD0 (called by 0x4348F0 when no prebaked minimap image is present):
+/// bilinearly blends the four neighboring cells' float `terrain_color`
+/// (`0x4B69E0`) using `(fx, fy) = (tx/t * w, ty/t * h)` and
+/// `x1 = floor(fx + 0.5)` (clamped to `w - 1`), then packs by truncation.
 fn terrain_pixels(map: &aa_play::map::GameMap, colors: &HashMap<String, [f32; 3]>, size: usize) -> Vec<u8> {
-    let fallback = rgba([0.5; 3]);
-    let palette: Vec<_> = map.variations.iter()
-        .map(|id| colors.get(&id.to_ascii_lowercase()).copied().map(rgba).unwrap_or(fallback))
+    let fallback = [0.5f32; 3];
+    let palette: Vec<[f32; 3]> = map
+        .variations
+        .iter()
+        .map(|id| colors.get(&id.to_ascii_lowercase()).copied().unwrap_or(fallback))
         .collect();
     let (w, h) = (map.width as usize, map.height as usize);
     let mut pixels = Vec::with_capacity(size * size * 4);
-    // Image row zero is the map's top. Invert after selecting each
-    // world row so non-integral scale factors use the original cells.
+    if w == 0 || h == 0 {
+        let fb = rgba(fallback);
+        for _ in 0..size * size {
+            pixels.extend_from_slice(&fb);
+        }
+        return pixels;
+    }
+    let cell_color = |x: usize, y: usize| -> [f32; 3] {
+        map.cell_variation
+            .get(y * w + x)
+            .and_then(|&v| palette.get(v as usize))
+            .copied()
+            .unwrap_or(fallback)
+    };
+    let inv_t = 1.0f32 / size as f32;
+    let wf = w as f32;
+    let hf = h as f32;
+    // Image row zero is the map's top (world y = H).
     for ty in (0..size).rev() {
-        let row = (ty * h / size) * w;
+        let fy = (ty as f32) * inv_t * hf;
+        let y0 = (fy.floor() as usize).min(h - 1);
+        let y1 = if (y0 as f32) < hf - 1.0 {
+            ((fy + 0.5).floor() as usize).min(h - 1)
+        } else {
+            y0
+        };
+        let wy = fy - y0 as f32;
         for tx in 0..size {
-            let color = map.cell_variation.get(row + tx * w / size)
-                .and_then(|&v| palette.get(v as usize))
-                .unwrap_or(&fallback);
-            pixels.extend_from_slice(color);
+            let fx = (tx as f32) * inv_t * wf;
+            let x0 = (fx.floor() as usize).min(w - 1);
+            let x1 = if (x0 as f32) < wf - 1.0 {
+                ((fx + 0.5).floor() as usize).min(w - 1)
+            } else {
+                x0
+            };
+            let wx = fx - x0 as f32;
+            let c00 = cell_color(x0, y0);
+            let c10 = cell_color(x1, y0);
+            let c01 = cell_color(x0, y1);
+            let c11 = cell_color(x1, y1);
+            let blended = std::array::from_fn(|k| {
+                let top = c00[k] + (c10[k] - c00[k]) * wx;
+                let bot = c01[k] + (c11[k] - c01[k]) * wx;
+                top + (bot - top) * wy
+            });
+            pixels.extend_from_slice(&rgba(blended));
         }
     }
     pixels
@@ -356,6 +400,8 @@ impl MinimapArt {
             self.supply_at = f32::NEG_INFINITY;
             self.fog_local = None;
             self.objects_at = None;
+            self.objects_selection.clear();
+            self.flash_at = None;
         }
         // the supply border (0x433470), every MinimapPeriodUpdateSupply
         // seconds while UVar ViewShowZoneFriendlySupply is set: every border
@@ -365,7 +411,7 @@ impl MinimapArt {
         // lower end to the upper one in whole pixel steps, the first (and
         // an exactly reached last) pixel at half alpha; the layer is then
         // blended over the fogged terrain by its alpha (0x712900 mode 1)
-        let now = self.real_now();
+        let now = self.battle_now(b);
         let mut supply_changed = false;
         // A changed side must not display the previous side's coverage or
         // fogged icons until the next scheduled refresh, even when paused.
@@ -374,6 +420,10 @@ impl MinimapArt {
             self.supply_mask = mask;
             self.supply_at = f32::NEG_INFINITY;
             self.fog_local = None;
+            self.objects_at = None;
+        }
+        if b.selection != self.objects_selection {
+            self.objects_selection.clone_from(&b.selection);
             self.objects_at = None;
         }
         if now - self.supply_at >= self.period_supply || now < self.supply_at || show_supply != self.supply_shown {
@@ -418,7 +468,7 @@ impl MinimapArt {
                 supply_changed = true;
             }
         }
-        let mut dirty = self.fog_layer(b, t, supply_changed);
+        let mut dirty = self.fog_layer(b, t, now, supply_changed);
         // the objects layer every MinimapPeriodUpdateObjects
         let rebuilt = self.objects_at.is_none_or(|at| now - at >= self.period_objects || now < at);
         if rebuilt {
@@ -431,9 +481,9 @@ impl MinimapArt {
         // 0x4361B0: the flashing pixels toggle right after a rebuild and
         // whenever half of AVar MinimapPeriodUpdateObjects (slot 0x38) has
         // passed since the last toggle (0x432F60 restarts the timer)
-        let half = std::time::Duration::from_secs_f32((self.period_objects * 0.5).max(0.0));
-        if rebuilt || self.flash_timer.is_none_or(|at| at.elapsed() > half) {
-            self.flash_timer = Some(std::time::Instant::now());
+        let half = (self.period_objects * 0.5).max(0.0);
+        if rebuilt || self.flash_at.is_none_or(|at| now - at > half || now < at) {
+            self.flash_at = Some(now);
             if !self.flashes.is_empty() {
                 self.toggle_flash();
                 dirty = true;
@@ -456,8 +506,7 @@ impl MinimapArt {
 
     /// The fog layer over the terrain, with the supply border, into
     /// `fogged`; whether it changed.
-    fn fog_layer(&mut self, b: &Battle, t: usize, supply_changed: bool) -> bool {
-        let now = self.real_now();
+    fn fog_layer(&mut self, b: &Battle, t: usize, now: f32, supply_changed: bool) -> bool {
         let due = now - self.fog_at >= self.period_fog || now < self.fog_at;
         let no_fog = minimap_no_fog(b);
         let view = b.view_kingdom().unwrap_or(crate::session::NO_KINGDOM);
@@ -702,9 +751,21 @@ impl MinimapArt {
         self.flash_on = false;
     }
 
-    /// Seconds on the minimap's real-time clock.
-    fn real_now(&mut self) -> f32 {
-        self.clock.get_or_insert_with(std::time::Instant::now).elapsed().as_secs_f32()
+    /// Simulation-paced minimap clock (seconds): tracks battle time during
+    /// play and fast replays so `period_objects`/`period_fog`/`period_supply`
+    /// stay aligned with simulation ticks, while continuing to advance by
+    /// wall-clock time while paused so flashing icons keep blinking.
+    fn battle_now(&mut self, b: &Battle) -> f32 {
+        let _ = self.clock.get_or_insert_with(std::time::Instant::now);
+        if b.paused {
+            let start = *self.paused_at.get_or_insert_with(std::time::Instant::now);
+            b.world.time + self.paused_offset + start.elapsed().as_secs_f32()
+        } else {
+            if let Some(start) = self.paused_at.take() {
+                self.paused_offset += start.elapsed().as_secs_f32();
+            }
+            b.world.time + crate::session::tick_fraction(b) * aa_play::DT + self.paused_offset
+        }
     }
 
     /// A game event's minimap ping (FXC_CreateRFX: `radar_icon`,
@@ -729,8 +790,9 @@ impl MinimapArt {
             if let Some(px) = self.icon(data, &icon) {
                 let (w, h, rgba) = (px.w, px.h, px.rgba.clone());
                 for row in 0..h {
+                    let src_row = h - 1 - row;
                     for col in 0..w {
-                        let k = ((row * w + col) * 4) as usize;
+                        let k = ((src_row * w + col) * 4) as usize;
                         let s = &rgba[k..k + 4];
                         if s[3] <= 0x7F {
                             continue;
@@ -879,10 +941,13 @@ fn blit(r: &mut Raster, icon: &IconPixels, at: Vec2, s: f32, c: [u8; 4], p: u8) 
     let white = c[0] == 0xFF && c[1] == 0xFF && c[2] == 0xFF;
     for row in 0..icon.h {
         let y = row - (icon.h >> 1) + cy;
+        // Icon pixels are loaded top-down by `image::open`, whereas `Raster`
+        // row `y` increases northward (inverted later into image row order).
+        let src_row = icon.h - 1 - row;
         for col in 0..icon.w {
             let x = cx - (icon.w >> 1) + col;
             let Some(i) = r.idx(x, y) else { continue };
-            let k = ((row * icon.w + col) * 4) as usize;
+            let k = ((src_row * icon.w + col) * 4) as usize;
             let src = &icon.rgba[k..k + 4];
             if r.prio[i] >= p || src[3] == 0 {
                 continue;
@@ -1166,14 +1231,33 @@ mod tests {
             ..Default::default()
         };
         let colors = HashMap::from([("grass".into(), [0.25, 1.0, 0.2]), ("stone".into(), [0.9, 0.8, 0.7])]);
+        let cell_color = |x: usize, y: usize| {
+            map.variations
+                .get(map.cell_variation[y * 3 + x] as usize)
+                .and_then(|v| colors.get(&v.to_ascii_lowercase()))
+                .copied()
+                .unwrap_or([0.5; 3])
+        };
         for size in [1, 2, 3, 5, 172] {
             let mut expected = vec![0; size * size * 4];
-            for y in 0..size {
-                for x in 0..size {
-                    let cell = y * 2 / size * 3 + x * 3 / size;
-                    let color = map.variations.get(map.cell_variation[cell] as usize)
-                        .and_then(|v| colors.get(&v.to_ascii_lowercase())).copied().unwrap_or([0.5; 3]);
-                    let i = ((size - 1 - y) * size + x) * 4;
+            let inv_t = 1.0f32 / size as f32;
+            for ty in 0..size {
+                let fy = ty as f32 * inv_t * 2.0;
+                let y0 = (fy.floor() as usize).min(1);
+                let y1 = if (y0 as f32) < 1.0 { ((fy + 0.5).floor() as usize).min(1) } else { y0 };
+                let wy = fy - y0 as f32;
+                for tx in 0..size {
+                    let fx = tx as f32 * inv_t * 3.0;
+                    let x0 = (fx.floor() as usize).min(2);
+                    let x1 = if (x0 as f32) < 2.0 { ((fx + 0.5).floor() as usize).min(2) } else { x0 };
+                    let wx = fx - x0 as f32;
+                    let (c00, c10, c01, c11) = (cell_color(x0, y0), cell_color(x1, y0), cell_color(x0, y1), cell_color(x1, y1));
+                    let color = std::array::from_fn(|k| {
+                        let top = c00[k] + (c10[k] - c00[k]) * wx;
+                        let bot = c01[k] + (c11[k] - c01[k]) * wx;
+                        top + (bot - top) * wy
+                    });
+                    let i = ((size - 1 - ty) * size + tx) * 4;
                     expected[i..i + 4].copy_from_slice(&rgba(color));
                 }
             }

@@ -29,7 +29,7 @@ impl Chat {
                 l.node.lock().ok().and_then(|n| n.as_ref()?.local_player()).is_some_and(|id| !l.kingdoms.contains_key(&id))
             });
         }
-        ui.with_widget("Game/ControlPanel/ButtonChat", |w| w.set_enabled(self.node.is_some()));
+        ui.set_enabled("Game/ControlPanel/ButtonChat", self.node.is_some());
         ui.set_flag(BUTTON, wf::SELECTED, self.open);
     }
 

@@ -40,14 +40,18 @@ impl CloudScroll {
             self.speed = max;
         }
         // 71E020: signed random acceleration, clamp velocity, then move.
-        // Approximation: use a private stream and one step per simulation
-        // tick. The original draws from the view RNG at render cadence.
-        // Extra renders and skipping frames must not change the replay.
+        // Subdivide each 16 Hz sim tick into 4 deterministic 64 Hz steps to
+        // match the native ~60 Hz render-frame step variance without depending
+        // on host frame rate or touching the simulation RNG.
+        const SUBSTEPS: u32 = 4;
+        let sub_dt = aa_play::DT / SUBSTEPS as f32;
         while self.tick < tick {
-            let unit = self.rng.next_u32() as f32 / 4_294_967_296.0;
-            let delta = (2.0 * unit - 1.0) * maps.cloud_acceleration * aa_play::DT;
-            self.speed = (self.speed + delta).clamp(min, max);
-            self.position += maps.cloud_motion * (self.speed * aa_play::DT);
+            for _ in 0..SUBSTEPS {
+                let unit = self.rng.next_u32() as f32 / 4_294_967_296.0;
+                let delta = (2.0 * unit - 1.0) * maps.cloud_acceleration * sub_dt;
+                self.speed = (self.speed + delta).clamp(min, max);
+                self.position += maps.cloud_motion * (self.speed * sub_dt);
+            }
             self.tick += 1;
         }
         (self.position + maps.cloud_motion * (self.speed * fraction * aa_play::DT)).fract_gl()
@@ -68,7 +72,9 @@ pub(crate) fn scroll_clouds(
         return;
     }
     let offset = scroll.sample(&maps.0, battle.world.tick, crate::session::tick_fraction(&battle));
-    if scroll.offset != Some(offset)
+    // Sub-0.01-texel motion does not visibly change the 128x128 cloud shadow
+    // map; skip redundant GPU buffer uploads on high-FPS frames.
+    if scroll.offset.is_none_or(|prev| (offset - prev).length_squared() >= 1e-9)
         && let Some(mut buffer) = buffers.get_mut(crate::look::CLOUD_OFFSET.id())
     {
         scroll.offset = Some(offset);
@@ -136,9 +142,10 @@ struct Metadata {
     transition_sets: BTreeMap<String, String>,
     texels_per_meter: u32,
 }
-/// Terrain cells per spatial chunk (64 cells = 256 m; keeps frustum culling
-/// effective while reducing static terrain chunk entity overhead ~3.5x).
-const CHUNK_CELLS: u16 = 64;
+/// Terrain cells per spatial chunk (128 cells = 512 m; cuts static terrain
+/// draw calls and visibility culling overhead ~4x while keeping local
+/// `follow_ground` rebuilds fast).
+const CHUNK_CELLS: u16 = 128;
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct BatchKey {

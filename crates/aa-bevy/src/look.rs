@@ -459,10 +459,27 @@ pub fn apply_sun(
     sun: Option<Res<SceneSun>>,
     battle: Option<Res<crate::session::Battle>>,
     mut ambient: ResMut<GlobalAmbientLight>,
-    mut lights: Query<(&mut DirectionalLight, &mut Transform)>,
+    mut lights: Query<(Entity, &mut DirectionalLight, &mut Transform)>,
+    mut last: Local<Option<(Option<Entity>, [u32; 3], [u32; 3], u32, [u32; 3])>>,
 ) {
-    let Some(sun) = sun.filter(|_| fixed_function()) else { return };
+    let Some(sun) = sun.filter(|_| fixed_function()) else {
+        *last = None;
+        return;
+    };
     let sun = sun.current(battle.as_deref());
+    let to_light = sun.to_light();
+    let light_id = lights.iter().next().map(|(e, _, _)| e);
+    let key = (
+        light_id,
+        sun.ambient.map(f32::to_bits),
+        sun.diffuse.map(f32::to_bits),
+        sun.dimmer.to_bits(),
+        to_light.to_array().map(f32::to_bits),
+    );
+    if *last == Some(key) {
+        return;
+    }
+    *last = Some(key);
     set_sun_for_night(sun.diffuse);
     let scaled = |c: [f32; 3]| Color::linear_rgb(c[0] * sun.dimmer, c[1] * sun.dimmer, c[2] * sun.dimmer);
     let colour = scaled(sun.ambient);
@@ -470,8 +487,7 @@ pub fn apply_sun(
         ambient.color = colour;
         ambient.brightness = 1.0;
     }
-    let to_light = sun.to_light();
-    for (mut light, mut transform) in &mut lights {
+    for (_, mut light, mut transform) in &mut lights {
         let colour = scaled(sun.diffuse);
         if light.color != colour || light.illuminance != 1.0 {
             light.color = colour;
@@ -613,14 +629,57 @@ pub fn load_ground_maps(reconstruction: &std::path::Path, biome: &str, images: &
     out
 }
 
+/// Decode an uncompressed 16-bit `A1R5G5B5` TGA using the engine's shift-only
+/// 5-to-8-bit expansion (`v << 3`, max 248/255 = 0.97255; `0x890C29`/`0x897900`),
+/// rather than bit replication `(v << 3) | (v >> 2)` which brightens the entire
+/// terrain by ~3% (`CloudMapMedium.tga`).
+fn decode_tga_a1r5g5b5_shift_only(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if bytes.len() < 18 || bytes[1] != 0 || bytes[2] != 2 || bytes[16] != 16 {
+        return None;
+    }
+    let id_len = bytes[0] as usize;
+    let width = u16::from_le_bytes([bytes[12], bytes[13]]) as usize;
+    let height = u16::from_le_bytes([bytes[14], bytes[15]]) as usize;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let start = 18 + id_len;
+    let pixel_bytes = width.checked_mul(height)?.checked_mul(2)?;
+    let src = bytes.get(start..start + pixel_bytes)?;
+    let descriptor = bytes[17];
+    let top_down = (descriptor & 0x20) != 0;
+    let right_to_left = (descriptor & 0x10) != 0;
+    let mut out = vec![0u8; width * height * 4];
+    for y in 0..height {
+        let dst_y = if top_down { y } else { height - 1 - y };
+        for x in 0..width {
+            let dst_x = if right_to_left { width - 1 - x } else { x };
+            let si = (y * width + x) * 2;
+            let p = u16::from_le_bytes([src[si], src[si + 1]]);
+            let di = (dst_y * width + dst_x) * 4;
+            out[di] = (((p >> 10) & 0x1f) as u8) << 3;
+            out[di + 1] = (((p >> 5) & 0x1f) as u8) << 3;
+            out[di + 2] = ((p & 0x1f) as u8) << 3;
+            out[di + 3] = 255;
+        }
+    }
+    Some((width as u32, height as u32, out))
+}
+
 /// The cloud map, a TGA: repeating (wrap 3), filtered without mips (filter 1).
 fn cloud_image(bytes: &[u8]) -> Option<Image> {
-    let rgba = image::load_from_memory_with_format(bytes, image::ImageFormat::Tga).ok()?.to_rgba8();
-    let (width, height) = rgba.dimensions();
+    let (width, height, raw) = match decode_tga_a1r5g5b5_shift_only(bytes) {
+        Some(decoded) => decoded,
+        None => {
+            let rgba = image::load_from_memory_with_format(bytes, image::ImageFormat::Tga).ok()?.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            (w, h, rgba.into_raw())
+        }
+    };
     let mut image = Image::new(
         bevy::render::render_resource::Extent3d { width, height, depth_or_array_layers: 1 },
         bevy::render::render_resource::TextureDimension::D2,
-        rgba.into_raw(),
+        raw,
         bevy::render::render_resource::TextureFormat::Rgba8Unorm,
         bevy::asset::RenderAssetUsages::RENDER_WORLD,
     );
@@ -912,5 +971,24 @@ mod tests {
         assert_eq!(number("0.8"), Some(0.8));
         assert_eq!(number(" 1 "), Some(1.0));
         assert_eq!(number("x"), None);
+    }
+
+    #[test]
+    fn cloud_tga_a1r5g5b5_decodes_shift_only() {
+        // 2x1 uncompressed 16-bit A1R5G5B5 TGA: pixel 0 = (31,31,31), pixel 1 = (24,16,8).
+        let mut tga = vec![0u8; 18 + 4];
+        tga[2] = 2;
+        tga[12] = 2; // width = 2
+        tga[14] = 1; // height = 1
+        tga[16] = 16; // bpp = 16
+        tga[17] = 0x20; // top-down
+        let p0: u16 = (31 << 10) | (31 << 5) | 31;
+        let p1: u16 = (24 << 10) | (16 << 5) | 8;
+        tga[18..20].copy_from_slice(&p0.to_le_bytes());
+        tga[20..22].copy_from_slice(&p1.to_le_bytes());
+        let (w, h, raw) = decode_tga_a1r5g5b5_shift_only(&tga).expect("decode 16-bit TGA");
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(&raw[0..4], &[248, 248, 248, 255]);
+        assert_eq!(&raw[4..8], &[192, 128, 64, 255]);
     }
 }

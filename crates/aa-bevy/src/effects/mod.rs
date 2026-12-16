@@ -1292,6 +1292,10 @@ pub struct FxState {
     /// The placement facing arrow (native point, facing) wanted and shown.
     arrow_request: Option<(Vec3, f32)>,
     arrow_shown: Option<(Vec3, f32)>,
+    /// Last simulation snapshot for which `scan()` ran.
+    last_scan_key: Option<(u64, usize, usize, usize)>,
+    /// Last fog + effect count snapshot for which `fog_hidden` was recomputed.
+    last_fog_key: Option<(u64, u64, Option<u32>, usize, usize, usize, usize)>,
 }
 
 fn poll_loading(
@@ -1454,6 +1458,8 @@ fn poll_loading(
         waypoint_slots: Vec::new(),
         arrow_request: None,
         arrow_shown: None,
+        last_scan_key: None,
+        last_fog_key: None,
     });
     if std::env::var_os("AA_BEVY_FX_FRAMES").is_some() {
         info!("effects: battle set up in {:.1} ms", started.elapsed().as_secs_f32() * 1000.0);
@@ -3023,7 +3029,6 @@ impl FxState {
             self.ops_prefetched = true;
             self.prefetch_ops(frame);
         }
-        self.update_cursor(frame);
         self.scan_orgs(frame, spawn);
         self.broken_doodads(frame, spawn);
         let n = frame.world.actors.len();
@@ -3366,10 +3371,19 @@ impl FxState {
             self.land(&f, frame, spawn);
         }
         // NIF effects follow their attachment.
+        let is_night = crate::look::is_night();
         let mut chains = Vec::new();
         let mut budget = EMIT_BUDGET;
         let mut k = 0;
         while k < self.effects.len() {
+            if self.effects[k].nightonly
+                && self.effects[k].permanent
+                && !is_night
+                && self.effects[k].owner.is_none_or(|a| frame.world.actor(a).is_some())
+            {
+                k += 1;
+                continue;
+            }
             let from = self.effects[k].player.origin();
             if let Some((actor, bone)) = self.effects[k].attach.take() {
                 if frame.world.actor(actor).is_some() {
@@ -3568,7 +3582,9 @@ impl FxState {
     fn draw(&mut self, battle: &Battle, trailers: &[(ActorId, Mat4)], spawn: &mut Spawn, transforms: &mut Query<(&mut Transform, Option<&mut Mesh3d>), Without<ActorView>>) -> usize {
         // Advance each tint once. Attached lights share the owner's multiplier
         // with the mesh rendered this frame. Leave smoke and impact effects alone.
-        self.frame_tints = self.tint_colours(self.time);
+        if !self.tints.is_empty() || !self.frame_tints.is_empty() {
+            self.frame_tints = self.tint_colours(self.time);
+        }
         let view = self.view;
         let is_night = crate::look::is_night();
         let viewer = battle.view_kingdom();
@@ -3966,9 +3982,12 @@ fn run(
     let (Some(battle), Some(mut state)) = (battle, state) else { return };
     let _profile = crate::frame_profile::span(crate::frame_profile::EFFECTS);
     // AA_BEVY_NO_FX=1: no effects at all (frame-cost comparison runs).
-    if std::env::var_os("AA_BEVY_NO_FX").is_some() {
+    static NO_FX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *NO_FX.get_or_init(|| std::env::var_os("AA_BEVY_NO_FX").is_some()) {
         return;
     }
+    static FX_STATS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let fx_stats = *FX_STATS.get_or_init(|| std::env::var_os("AA_BEVY_FX_STATS").is_some());
     let started = Instant::now();
     let state = &mut *state;
     if let Some((cam, native)) = cameras.iter().next() {
@@ -4004,11 +4023,21 @@ fn run(
         local: battle.local,
     };
     let _ = frame.local;
-    // Object animations of removed actors are forgotten.
-    object_animations.0.retain(|a, _| battle.world.actor(*a).is_some());
+    // Object animations of removed actors are forgotten on simulation changes.
     let mut spawn = Spawn { commands: &mut commands, meshes: &mut meshes, materials: &mut materials, images: &mut images, sfx: &mut sfx, object_animations: &mut object_animations };
     let t0 = Instant::now();
-    state.scan(&frame, &mut spawn);
+    state.update_cursor(&frame);
+    let scan_key = (
+        battle.world.tick,
+        battle.world.actors.len(),
+        battle.world.orgs.len(),
+        battle.world.books.notices.len(),
+    );
+    if state.first_frame || battle.is_added() || !battle.frame_events.is_empty() || state.last_scan_key != Some(scan_key) {
+        spawn.object_animations.0.retain(|a, _| battle.world.actor(*a).is_some());
+        state.scan(&frame, &mut spawn);
+        state.last_scan_key = Some(scan_key);
+    }
     // Point VFX the UI asked for (the move order marker, 43DB10): unattached
     // at a render-space point.
     for (ids, at) in std::mem::take(&mut state.point_requests) {
@@ -4031,7 +4060,7 @@ fn run(
             Event::SpecialOperation { kingdom, ref ability, at, target } => {
                 let t = Instant::now();
                 state.special_op(kingdom, ability, at, target, &frame, &mut spawn);
-                if std::env::var_os("AA_BEVY_FX_STATS").is_some() {
+                if fx_stats {
                     info!("fx: special operation {ability} of kingdom {kingdom} at {at:?}: {} us", t.elapsed().as_micros());
                 }
             }
@@ -4040,18 +4069,30 @@ fn run(
     }
     let t2 = Instant::now();
     // Fog of war: effects of actors the local player cannot see are hidden too.
-    let hidden: std::collections::HashSet<ActorId> = state
-        .decals
-        .iter()
-        .filter_map(|d| d.owner)
-        .chain(state.models.iter().filter_map(|m| m.owner))
-        .chain(state.effects.iter().filter_map(|e| e.owner))
-        .chain(state.extrusions.iter().filter_map(|e| e.owner))
-        .filter(|&a| !crate::ui::fog::drawn(&battle, a))
-        .collect();
-    if hidden != state.fog_hidden {
-        state.fog_hidden = hidden;
-        state.decals_dirty = true;
+    let fog_key = (
+        battle.world.tick,
+        battle.world.fog.revision,
+        battle.view_kingdom(),
+        state.decals.len(),
+        state.models.len(),
+        state.effects.len(),
+        state.extrusions.len(),
+    );
+    if state.first_frame || battle.is_added() || state.last_fog_key != Some(fog_key) {
+        state.last_fog_key = Some(fog_key);
+        let hidden: std::collections::HashSet<ActorId> = state
+            .decals
+            .iter()
+            .filter_map(|d| d.owner)
+            .chain(state.models.iter().filter_map(|m| m.owner))
+            .chain(state.effects.iter().filter_map(|e| e.owner))
+            .chain(state.extrusions.iter().filter_map(|e| e.owner))
+            .filter(|&a| !crate::ui::fog::drawn(&battle, a))
+            .collect();
+        if hidden != state.fog_hidden {
+            state.fog_hidden = hidden;
+            state.decals_dirty = true;
+        }
     }
     for m in &mut state.models {
         let show = (!m.nightonly || is_night) && !m.owner.is_some_and(|a| state.fog_hidden.contains(&a));
@@ -4088,7 +4129,7 @@ fn run(
     w.2 = w.2.max(micros);
     w.3 += time.delta_secs();
     if w.3 >= 2.0 {
-        if std::env::var_os("AA_BEVY_FX_STATS").is_some() {
+        if fx_stats {
             let shooting = battle.world.actors.iter().filter(|a| a.alive && !a.removed && a.activity == Activity::Attacking).count();
             // Object animations (recoil) started in the last 2 s, by name.
             let mut recent: Vec<&str> = object_animations.0.values().filter(|(_, t)| battle.world.time - *t < 2.0).map(|(n, _)| n.as_str()).collect();

@@ -190,6 +190,13 @@ pub struct Front {
     pub session_film: Option<aa_parity::recording::FilmOpened>,
     /// The score screen's film save dialog (`0x68DCE0(5, 0, 0)`).
     save_film: Option<crate::film_record::SaveFilmDialog>,
+    /// Cached `ui.draw_list()` for the last completed `visual_generation()`.
+    cached_ui_gen: Option<u64>,
+    cached_ui_list: aa_ui::draw::DrawList,
+    /// Cached `over_world_5c3bc0` query: `(visual_gen, x, y, result)`.
+    last_over_world: Option<(u64, i16, i16, bool)>,
+    /// Cached `ui.pick` query: `(visual_gen, x_bits, y_bits, path)`.
+    last_pick: Option<(u64, u32, u32, Option<String>)>,
     /// The multiplayer session (`crate::net`).
     pub lan: crate::net::Lan,
     /// The editor owns input and the entire drawing surface while it is open.
@@ -327,6 +334,10 @@ impl Front {
             film_from_menu: false,
             session_film: None,
             save_film: None,
+            cached_ui_gen: None,
+            cached_ui_list: aa_ui::draw::DrawList::default(),
+            last_over_world: None,
+            last_pick: None,
         }
     }
 
@@ -1552,7 +1563,21 @@ pub fn frame(
     }
     if let Some(p) = input.pos {
         let (x, y) = (p.x, p.y);
-        let over_world = f.page == Page::Game && f.ui.over_world_5c3bc0(x as i16, y as i16);
+        let over_world = if f.page == Page::Game {
+            let ui_gen = f.ui.visual_generation();
+            let (ix, iy) = (x as i16, y as i16);
+            if let Some((g, px, py, val)) = f.last_over_world
+                && g == ui_gen && px == ix && py == iy
+            {
+                val
+            } else {
+                let val = f.ui.over_world_5c3bc0(ix, iy);
+                f.last_over_world = Some((ui_gen, ix, iy, val));
+                val
+            }
+        } else {
+            false
+        };
         f.pointer_over_ui = !over_world;
         f.ui.mouse_move(x, y);
         if input.left_pressed {
@@ -1754,7 +1779,19 @@ pub fn frame(
     }
     // the HUD reads the battle every frame
     if f.page == Page::Game {
-        let hovered = input.pos.and_then(|p| f.ui.pick(p.x, p.y));
+        let hovered = input.pos.and_then(|p| {
+            let ui_gen = f.ui.visual_generation();
+            let (xb, yb) = (p.x.to_bits(), p.y.to_bits());
+            if let Some((g, lx, ly, ref hit)) = f.last_pick
+                && g == ui_gen && lx == xb && ly == yb
+            {
+                hit.clone()
+            } else {
+                let hit = f.ui.pick(p.x, p.y);
+                f.last_pick = Some((ui_gen, xb, yb, hit.clone()));
+                hit
+            }
+        });
         let starting_experience = f.starting_experience;
         let now_ms = f.now_ms();
         let battle_files_enabled = f.can_save_battle(battle.as_deref());
@@ -2008,8 +2045,13 @@ pub fn frame(
         f.tooltips.frame(&mut f.ui, pointer, pressed, now, game, &dynamic);
     }
     let _draw = crate::frame_profile::span(crate::frame_profile::DRAW);
-    f.ui.layout();
-    let mut list = f.ui.draw_list();
+    f.ui.layout_if_dirty();
+    let ui_gen = f.ui.visual_generation();
+    if f.cached_ui_gen != Some(ui_gen) {
+        f.cached_ui_list = f.ui.draw_list();
+        f.cached_ui_gen = Some(ui_gen);
+    }
+    let mut list = f.cached_ui_list.clone();
     // the drag box (0x5CD850): a flat screen rectangle of vertex colour
     // (0, 0, 0.5) at 30 % alpha, drawn with the world (under the HUD)
     if f.page == Page::Game {

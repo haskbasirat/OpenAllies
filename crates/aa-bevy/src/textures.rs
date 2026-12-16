@@ -192,9 +192,21 @@ fn load_for_biome(store: &AssetStore, url: &str, kind: Kind, subfolder: &str) ->
         Some((variant, path)) => (variant.as_str(), path.clone()),
         None => (url, store.resolve_url(url)?),
     };
-    let mut rgba = image::open(&path)?.to_rgba8();
+    let rgba = image::open(&path)?.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    let raw = rgba.into_raw();
+    // Preserve authored DDS mip chains for both Kind::Color and Kind::Team(_):
+    // match against the untinted base mip first, then apply team tinting across
+    // every mip level (mirroring D3D9 BLENDTEXTUREALPHA over the DDS mip chain).
+    let authored = matches!(kind, Kind::Color | Kind::Team(_))
+        .then(|| scenery_mips(store, url, width, height, &raw))
+        .flatten();
+    let (mut data, levels) = match authored {
+        Some(mips) => (mips, width.max(height).ilog2() + 1),
+        None => (raw, 1),
+    };
     if let Kind::Team(team) = kind {
-        for p in rgba.pixels_mut() {
+        for p in data.chunks_exact_mut(4) {
             let a = p[3] as f32 / 255.0;
             for c in 0..3 {
                 p[c] = (team[c] as f32 * (1.0 - a) + p[c] as f32 * a).round() as u8;
@@ -202,13 +214,10 @@ fn load_for_biome(store: &AssetStore, url: &str, kind: Kind, subfolder: &str) ->
             p[3] = 255;
         }
     }
-    let (width, height) = rgba.dimensions();
-    let mut data = rgba.into_raw();
-    let (data, levels) = if kind == Kind::Color && let Some(mips) = scenery_mips(store, url, width, height, &data) {
-        (mips, width.max(height).ilog2() + 1)
+    let levels = if levels > 1 {
+        levels
     } else {
-        let levels = append_box_mips(&mut data, width, height);
-        (data, levels)
+        append_box_mips(&mut data, width, height)
     };
     Ok(texture_image(width, height, data, levels, kind))
 }

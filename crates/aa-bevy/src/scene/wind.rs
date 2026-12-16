@@ -88,10 +88,20 @@ impl Wind {
     }
 
     fn step(&mut self, now: f64, paused: bool, velocity: f32) -> bool {
-        let Some(last) = self.last.replace(now) else { return false };
+        let Some(last) = self.last else {
+            self.last = Some(now);
+            return false;
+        };
         if paused || now <= last {
+            self.last = Some(now);
             return false;
         }
+        // Throttle wind integration and GPU storage buffer upload to ~65 Hz so
+        // high-FPS frames avoid rewriting thousands of tree swivels every 2 ms.
+        if now - last < 1.0 / 65.0 {
+            return false;
+        }
+        self.last = Some(now);
         let mut changed = false;
         for (joint, pose) in self.joints.iter_mut().zip(self.poses.chunks_exact_mut(2)) {
             if let Some(rotation) = joint.advance(now as f32, (now - last) as f32, velocity * self.motion) {

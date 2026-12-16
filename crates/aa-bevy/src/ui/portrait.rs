@@ -133,34 +133,71 @@ fn nif_camera(file: &aa_formats::nif::NifFile) -> Option<NifCamera> {
 }
 
 /// Banner.nif's two nearly coincident planes share a composed HUD image.
-/// Project the front plane once through its authored camera. Its normalized
-/// coordinates follow the whole ModelWidget, including its independent X/Y
-/// layout scales, just like a portrait rendered into the widget.
+/// Project the front plane through its authored camera using `NiBillboardNode`
+/// mode 0 (`ALWAYS_FACE_CAMERA`) on its parent `Dummy` node, matching the
+/// native ModelWidget 3D render.
 pub(super) fn banner_bounds(bytes: &[u8]) -> Option<aa_ui::layout::Rect> {
     let file = aa_formats::nif::load(bytes).ok()?;
     let camera = nif_camera(&file)?;
     let plane = file.objects.iter().position(|o| {
         o.fields.string("name").flatten().is_some_and(|name| name.eq_ignore_ascii_case(b"DecalPlane"))
     })?;
-    let (rotation, scale, offset) = world_transform(&file, plane)?;
     let vertices = file.objects[file.linked(plane, "data")?].fields.f32s("vertices")?;
     let right = camera.dir.cross(camera.up);
     let lens = Vec2::new(camera.aspect, -1.) * (camera.fov * 0.5).tan();
+    // If DecalPlane sits under an NiBillboardNode (Dummy), apply the parent
+    // translation in world space and orient its local axes via mode 0
+    // ALWAYS_FACE_CAMERA toward camera.eye with camera.up.
+    let bb_parent = file.parents.get(plane).copied().flatten().filter(|&p| file.objects[p].is("NiBillboardNode"));
     let mut lo = Vec2::splat(f32::INFINITY);
     let mut hi = Vec2::splat(f32::NEG_INFINITY);
-    for v in vertices.chunks_exact(3) {
-        let local = Vec3::new(f(v[0]), f(v[1]), f(v[2]));
-        let delta = to_render(offset + rotation * local * scale) - camera.eye;
-        let depth = delta.dot(camera.dir);
-        if !(camera.near..=camera.far).contains(&depth) {
-            return None;
+    if let Some(bb) = bb_parent {
+        let (_, bb_scale, bb_pos) = world_transform(&file, bb)?;
+        let pivot = to_render(bb_pos);
+        let forward = (camera.eye - pivot).normalize_or_zero();
+        let bb_right = camera.up.cross(forward).normalize_or_zero();
+        let bb_up = forward.cross(bb_right).normalize_or_zero();
+        let po = &file.objects[plane];
+        let pt = po.fields.f32s("translation")?;
+        let pr = po.fields.f32s("rotation")?;
+        let ps = po.fields.f32("scale").map(f).unwrap_or(1.0);
+        let local_rot = Mat3::from_cols(
+            Vec3::new(f(pr[0]), f(pr[3]), f(pr[6])),
+            Vec3::new(f(pr[1]), f(pr[4]), f(pr[7])),
+            Vec3::new(f(pr[2]), f(pr[5]), f(pr[8])),
+        );
+        let local_trans = Vec3::new(f(pt[0]), f(pt[1]), f(pt[2]));
+        for v in vertices.chunks_exact(3) {
+            let local = local_trans + local_rot * Vec3::new(f(v[0]), f(v[1]), f(v[2])) * ps;
+            let world = pivot + (bb_right * local.x + bb_up * local.y + forward * local.z) * bb_scale;
+            let delta = world - camera.eye;
+            let depth = delta.dot(camera.dir);
+            if !(camera.near..=camera.far).contains(&depth) {
+                return None;
+            }
+            let p = Vec2::splat(0.5) + Vec2::new(delta.dot(right), delta.dot(camera.up)) / lens * (0.5 / depth);
+            if !p.is_finite() {
+                return None;
+            }
+            lo = lo.min(p);
+            hi = hi.max(p);
         }
-        let p = Vec2::splat(0.5) + Vec2::new(delta.dot(right), delta.dot(camera.up)) / lens * (0.5 / depth);
-        if !p.is_finite() {
-            return None;
+    } else {
+        let (rotation, scale, offset) = world_transform(&file, plane)?;
+        for v in vertices.chunks_exact(3) {
+            let local = Vec3::new(f(v[0]), f(v[1]), f(v[2]));
+            let delta = to_render(offset + rotation * local * scale) - camera.eye;
+            let depth = delta.dot(camera.dir);
+            if !(camera.near..=camera.far).contains(&depth) {
+                return None;
+            }
+            let p = Vec2::splat(0.5) + Vec2::new(delta.dot(right), delta.dot(camera.up)) / lens * (0.5 / depth);
+            if !p.is_finite() {
+                return None;
+            }
+            lo = lo.min(p);
+            hi = hi.max(p);
         }
-        lo = lo.min(p);
-        hi = hi.max(p);
     }
     lo.cmplt(hi).all().then_some(aa_ui::layout::Rect::new(lo.x, lo.y, hi.x, hi.y))
 }

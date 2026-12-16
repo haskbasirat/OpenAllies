@@ -34,6 +34,8 @@ pub struct Tooltips {
     suppressed: Option<String>,
     /// The connected tooltip widget (its top-level name) and its text.
     shown: Option<(&'static str, String)>,
+    /// Cached empty tooltip hit-test: `(ui.visual_generation(), x_bits, y_bits)`.
+    last_empty_pick: Option<(u64, u32, u32)>,
 }
 
 fn top_name(file_node: &str) -> &'static str {
@@ -90,11 +92,24 @@ impl Tooltips {
         let Some((x, y)) = pointer.filter(|_| show) else {
             self.hide(ui);
             self.hover = None;
+            self.last_empty_pick = None;
             return;
         };
+        let pick_key = (ui.visual_generation(), x.to_bits(), y.to_bits());
+        if !pressed && self.shown.is_none() && self.hover.is_none() && self.last_empty_pick == Some(pick_key) {
+            return;
+        }
         // Pick topmost tooltip-eligible widget (including non-interactive Decals, Labels,
         // StatusBars, and Panels) while skipping the tooltip boxes themselves.
         let picked = ui.pick_tooltip(x, y).filter(|p| !p.contains("ToolTipGame") && !p.contains("ToolTipShared"));
+        if picked.is_none() {
+            self.hide(ui);
+            self.hover = None;
+            self.suppressed = None;
+            self.last_empty_pick = Some(pick_key);
+            return;
+        }
+        self.last_empty_pick = None;
         let found = picked.as_deref().and_then(|p| Self::source(ui, p, dynamic));
         let Some((path, (name, body))) = found.filter(|(_, (n, t))| !n.is_empty() || !t.is_empty()) else {
             self.hide(ui);

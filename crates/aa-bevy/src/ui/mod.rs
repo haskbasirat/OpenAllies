@@ -222,6 +222,56 @@ fn game_event_fx(
     }
 }
 
+/// Intersect a viewport ray against the 3D terrain heightfield
+/// (`AA.exe` `0x42EFEA..0x42F0BE` -> `RTerrain::IntersectRay` `0x71D840`),
+/// falling back to the horizontal `fallback_y` plane if the ray stays above
+/// the map.
+fn intersect_terrain_ray(ray: Ray3d, map: &aa_play::map::GameMap, fallback_y: f32) -> Option<Vec2> {
+    let dir = *ray.direction;
+    if dir.y >= -1e-4 {
+        return None;
+    }
+    let sample = |t: f32| -> (Vec3, f32) {
+        let p = ray.origin + dir * t;
+        let h = map.height_at(Vec2::new(p.x, -p.z));
+        (p, h)
+    };
+    let t_plane = (fallback_y - ray.origin.y) / dir.y;
+    let t_max = (t_plane * 2.5).clamp(200.0, 2000.0);
+    let step = (map.cell_size * 0.5).max(1.0);
+    let mut t_prev = 0.0f32;
+    let (p0, h0) = sample(0.0);
+    if p0.y <= h0 {
+        return Some(Vec2::new(p0.x, -p0.z));
+    }
+    let mut t = step;
+    while t <= t_max {
+        let (p, h) = sample(t);
+        if p.y <= h {
+            let (mut lo, mut hi) = (t_prev, t);
+            for _ in 0..10 {
+                let mid = 0.5 * (lo + hi);
+                let (pm, hm) = sample(mid);
+                if pm.y <= hm {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            let p_hit = ray.origin + dir * hi;
+            return Some(Vec2::new(p_hit.x, -p_hit.z));
+        }
+        t_prev = t;
+        t += step;
+    }
+    if t_plane > 0.0 {
+        let p = ray.origin + dir * t_plane;
+        Some(Vec2::new(p.x, -p.z))
+    } else {
+        None
+    }
+}
+
 /// The minimap's terrain image and points for this frame's draw list.
 fn minimap_update(
     front: Res<front::Front>,
@@ -251,8 +301,8 @@ fn minimap_update(
     };
     let show_supply = front.ui.uvars.get_bool("ViewShowZoneFriendlySupply");
     art.terrain(&front.ui.store.root, &b, &mut images, minimap::target_pixels(&front.ui), show_supply);
-    // the camera's view on the ground: the window corners' rays on the
-    // ground plane at the terrain height under the view centre
+    // 0x42EFEA..0x42F0BE: raycast each of the 4 frustum corners individually
+    // against the 3D terrain heightfield (`RTerrain::IntersectRay` 0x71D840).
     let view = (|| {
         let window = windows.single().ok()?;
         let (camera, tf) = cameras.single().ok()?;
@@ -265,15 +315,7 @@ fn minimap_update(
         let mut out = [Vec2::ZERO; 4];
         for (i, (x, y)) in [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)].into_iter().enumerate() {
             let r = ray(x, y)?;
-            if r.direction.y.abs() < 1e-4 {
-                return None;
-            }
-            let t = (ground - r.origin.y) / r.direction.y;
-            if t <= 0.0 {
-                return None;
-            }
-            let p = r.origin + *r.direction * t;
-            out[i] = Vec2::new(p.x, -p.z);
+            out[i] = intersect_terrain_ray(r, &b.world.map, ground)?;
         }
         Some(out)
     })();

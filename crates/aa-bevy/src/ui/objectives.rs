@@ -751,7 +751,7 @@ pub fn update(
             } else {
                 // the other TutorialWidgets: the formation buttons ("FormationChange 0 %i"),
                 // the floater's ShowButton, an ability's button
-                flash_command(&mut front.ui.root, command.trim_end_matches("%i").trim(), on);
+                front.ui.with_root_mut(|root| flash_command(root, command.trim_end_matches("%i").trim(), on));
             }
             for (i, slot) in &slots {
                 if slot.as_ref().and_then(|c| native_text(&b.world, c)).is_some_and(|t| t.eq_ignore_ascii_case(&command)) {

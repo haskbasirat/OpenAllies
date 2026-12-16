@@ -42,6 +42,17 @@ const WEIGHTS: vec3<f32> = vec3<f32>(133.0 / 255.0, 168.0 / 255.0, 142.0 / 255.0
 @fragment
 fn fragment(mesh: VertexOutput) -> @location(0) vec4<f32> {
     let texel = textureSample(texture, texture_sampler, mesh.uv);
+    if params.y == 4u {
+        // HUD banner alpha test (Banner.nif DecalPlane: NiAlphaProperty GREATER 130, blend OFF).
+        if texel.a <= 130.5 / 255.0 {
+            discard;
+        }
+        var out = vec4<f32>(texel.rgb, 1.0);
+#ifdef SRGB_OUTPUT
+        out = vec4<f32>(linear_to_srgb(out.rgb), 1.0);
+#endif
+        return out;
+    }
     let t = linear_to_srgb(texel.rgb);
     var diffuse = vec4<f32>(1.0);
 #ifdef VERTEX_COLORS

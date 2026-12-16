@@ -976,7 +976,7 @@ impl GameHud {
         self.connections.update(ui, b.lan.as_ref(), self.now_ms);
         self.chat.bind(ui, b.lan.as_ref());
         let blink_pause = b.paused && !self.menu_open && (self.now_ms / 1000) % 2 == 0;
-        ui.with_widget("Game/DisplayPause", |w| w.set_visible(blink_pause));
+        ui.set_visible("Game/DisplayPause", blink_pause);
         ui.set_flag("Root/Game/ControlPanel/ButtonPause", aa_ui::state::widget_flag::SELECTED, b.paused);
         ui.set_flag("Root/Game/ControlPanel/ButtonSupplyBorder", aa_ui::state::widget_flag::SELECTED, ui.uvars.get_bool("ViewShowZoneFriendlySupply"));
         let configuration = ui.uvars.get_str("HotkeyConfiguration");

@@ -206,7 +206,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             let light = &view_bindings::lights.directional_lights[0];
             sun_diffuse = (*light).color.rgb;
             to_sun = normalize((*light).direction_to_light);
-            if (pbr_input.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
+            // Back-facing and grazing surfaces (N.L <= 0.02) are already in
+            // ambient-only shade; in zpass stencil shadow volumes they do not
+            // self-shadow, whereas a shadow map always occludes them behind the
+            // mesh's sunlit front faces (double-darkening by StencilShadowColorMultiplier).
+            if dot(n, to_sun) > 0.02
+                && (pbr_input.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
                 && ((*light).flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u {
                 // The stencil shadows: the camera's full-screen quad (7016A0)
                 // blends ZERO / SRCCOLOR with emissive
