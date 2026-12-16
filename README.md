@@ -20,11 +20,11 @@ The goal is a game so close to the original that a player can barely tell the di
 
 ## Windows test build
 
-**[Download Development 38 for Windows x64](https://github.com/haskbasirat/OpenAllies/releases/tag/development-38)** · [Installation instructions](research/development38/README.txt)
+**[Download Development 42 for Windows x64](https://github.com/haskbasirat/OpenAllies/releases/tag/development-42)** · [Installation instructions](research/development42/README.txt)
 
-This update requires a prepared OpenAllies installation with Expanded 16.1 (game 1.0.5.16), converted assets and a local asset cache. Extract the ZIP to `rust-rebuild\release\Development-38` and run `Start.cmd`. Use the same build on both LAN clients. The public download excludes original game files, the Epic Online Services runtime and credentials.
+This update requires a prepared OpenAllies installation with Expanded 16.1 (game 1.0.5.16), converted assets and a local asset cache. Extract the ZIP to `rust-rebuild\release\Development-42` and run `Start.cmd`. Use the same build on both LAN clients. The public download excludes original game files, the Epic Online Services runtime and credentials.
 
-Development 38 improves retreat routes, combat timing, visibility, HQ controls, tree movement and smoke effects. Long recordings can still diverge. See the [comparison criteria](docs/parity-plan.md) and [replay and screenshot checks](research/fidelity/README.md).
+Development 42 matches all three Expanded 16.1 battle traces, advances long combat replays, fixes non-sRGB textures, 3D portraits, captured-city colors, menu alignment and frame-rate spikes (265–278 FPS), and adds full height sculpting, water editing and actor/prop tools to the Scenario Editor. Long recordings can still diverge. See the [comparison criteria](docs/parity-plan.md) and [replay and screenshot checks](research/fidelity/README.md).
 
 ## Screenshots
 
