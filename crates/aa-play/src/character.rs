@@ -201,9 +201,9 @@ pub fn deliver(world: &mut World, a: ActorId, data: u32) {
     }
 }
 
-/// 0x4D03D0: Properties +0x1C bit 1. See the module documentation.
-fn stunned(_world: &World, _a: ActorId) -> bool {
-    false
+/// 0x4D03D0: Properties +0x1C bit 1 (PARALYZE flag modifier, `0x4FE460` case 1).
+fn stunned(world: &World, a: ActorId) -> bool {
+    crate::special_ops::is_paralyzed(world, a)
 }
 
 /// 0x4CFC80 at creation (0x4D6FE0), between the Mind jitter and the trailer.

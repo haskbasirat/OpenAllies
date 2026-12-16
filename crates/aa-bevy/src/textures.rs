@@ -38,6 +38,38 @@ fn biome_variant(store: &AssetStore, url: &str, subfolder: &str) -> Option<(Stri
     Some((variant, path))
 }
 
+/// Converted models occasionally bake a biome subfolder texture path (for
+/// example `.../Arctic/PortraitSnowBase.png`) when the original NIF names only
+/// the base filename and non-Arctic maps fall back to `Shared/SharedTextures/`.
+/// Resolve those paths for the active biome following `0x5A77E0`.
+fn resolve_biome_url(store: &AssetStore, url: &str, subfolder: &str) -> Option<(String, PathBuf)> {
+    const BIOMES: [&str; 3] = ["Arctic", "Desert", "Tropical"];
+    if let Some((dir, file)) = url.rsplit_once('/')
+        && let Some((parent, tail)) = dir.rsplit_once('/')
+        && BIOMES.iter().any(|b| tail.eq_ignore_ascii_case(b))
+    {
+        if tail.eq_ignore_ascii_case(subfolder) {
+            return store.resolve_url(url).ok().map(|p| (url.to_owned(), p));
+        }
+        if !subfolder.is_empty() {
+            let candidate = format!("{parent}/{subfolder}/{file}");
+            if let Ok(path) = store.resolve_url(&candidate) {
+                return Some((candidate, path));
+            }
+        }
+        let base = format!("{parent}/{file}");
+        if let Ok(path) = store.resolve_url(&base) {
+            return Some((base, path));
+        }
+        let shared = format!("/assets/converted/textures/Shared/SharedTextures/{file}");
+        if let Ok(path) = store.resolve_url(&shared) {
+            return Some((shared, path));
+        }
+        return None;
+    }
+    biome_variant(store, url, subfolder)
+}
+
 /// How a texture is sampled and what its alpha means.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub enum Kind {
@@ -136,14 +168,17 @@ pub fn load(store: &AssetStore, url: &str, kind: Kind) -> Result<Image> {
     load_for_biome(store, url, kind, &active)
 }
 
-/// Alpha-tested foliage in particular depends on the authored coverage at
-/// each distance. Look up the same biome variant and active art overlay as
-/// the PNG. The scene's Requests deduplicate this work across all instances.
+/// Keep authored DDS mip chains for foliage, buildings, and non-team units.
+/// Look up the same biome variant and active art overlay as the PNG. The
+/// scene's Requests deduplicate this work across all instances.
 fn scenery_mips(store: &AssetStore, url: &str, width: u32, height: u32, base: &[u8]) -> Option<Vec<u8>> {
     let rel = url.strip_prefix("/assets/converted/textures/")?;
     let (folder, _) = rel.split_once('/')?;
     let (stem, ext) = rel.rsplit_once('.')?;
-    if !folder.eq_ignore_ascii_case("Doodads") || !ext.eq_ignore_ascii_case("png") {
+    let want = folder.eq_ignore_ascii_case("Doodads")
+        || folder.eq_ignore_ascii_case("Buildings")
+        || folder.eq_ignore_ascii_case("Units");
+    if !want || !ext.eq_ignore_ascii_case("png") {
         return None;
     }
     let source = store.resolve_url(&format!("/assets/original/Data/{stem}.dds")).ok()?;
@@ -152,7 +187,7 @@ fn scenery_mips(store: &AssetStore, url: &str, width: u32, height: u32, base: &[
 }
 
 fn load_for_biome(store: &AssetStore, url: &str, kind: Kind, subfolder: &str) -> Result<Image> {
-    let variant = biome_variant(store, url, subfolder);
+    let variant = resolve_biome_url(store, url, subfolder);
     let (url, path) = match &variant {
         Some((variant, path)) => (variant.as_str(), path.clone()),
         None => (url, store.resolve_url(url)?),
@@ -207,7 +242,14 @@ fn append_box_mips(data: &mut Vec<u8>, width: u32, height: u32) -> u32 {
 }
 
 pub(crate) fn texture_image(width: u32, height: u32, data: Vec<u8>, levels: u32, kind: Kind) -> Image {
-    let format = if kind == Kind::Mask { TextureFormat::Rgba8Unorm } else { TextureFormat::Rgba8UnormSrgb };
+    // D3D9 fixed-function samples non-sRGB textures so bilinear/trilinear
+    // filtering averages in gamma space rather than inflating contrast via
+    // linear-space mip/bilerp filtering followed by gamma re-encoding.
+    let format = if kind == Kind::Mask || crate::look::fixed_function() {
+        TextureFormat::Rgba8Unorm
+    } else {
+        TextureFormat::Rgba8UnormSrgb
+    };
     let mut image = Image::new(
         Extent3d { width, height, depth_or_array_layers: 1 },
         TextureDimension::D2,
@@ -264,6 +306,24 @@ mod tests {
             let image = load_for_biome(&store, &url, Kind::Color, "").unwrap();
             assert_eq!(image.texture_descriptor.mip_level_count, levels);
             assert_eq!(image.data.unwrap().last(), Some(&alpha));
+        }
+    }
+
+    #[test]
+    fn non_arctic_portraits_resolve_snow_and_breath_to_transparent_shared_textures() {
+        let Some(root) = crate::ui::reconstruction_root() else { return };
+        let Ok(store) = AssetStore::open(root) else { return };
+        for file in ["PortraitSnowBase.png", "PortraitBreathBase.png"] {
+            let url = format!("/assets/converted/textures/Units/GER/GERInfantryCO/Arctic/{file}");
+            if store.resolve_url(&url).is_err() {
+                continue;
+            }
+            let non_arctic = load_for_biome(&store, &url, Kind::Color, "").unwrap();
+            let raw = non_arctic.data.as_deref().unwrap();
+            assert!(raw.chunks_exact(4).all(|px| px[3] == 0), "{file} must be transparent outside Arctic");
+            let arctic = load_for_biome(&store, &url, Kind::Color, "Arctic").unwrap();
+            let arctic_raw = arctic.data.as_deref().unwrap();
+            assert!(arctic_raw.chunks_exact(4).any(|px| px[3] > 0), "{file} must stay visible in Arctic");
         }
     }
 }

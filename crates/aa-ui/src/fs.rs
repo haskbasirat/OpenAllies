@@ -22,19 +22,21 @@ struct Layer {
     /// Name reported to callers (`skin:USA`, `v14`, `data`).
     name: String,
     root: PathBuf,
-    /// directory path -> (lower-case entry name -> real name)
-    dirs: RwLock<HashMap<PathBuf, Option<Directory>>>,
+    /// directory path -> (lower-case entry name -> real name), shared across
+    /// clones so background widget/texture loaders and the live UI reuse
+    /// directory listings instead of re-reading Windows directories.
+    dirs: Arc<RwLock<HashMap<PathBuf, Option<Directory>>>>,
 }
 
 impl Clone for Layer {
     fn clone(&self) -> Self {
-        Layer { name: self.name.clone(), root: self.root.clone(), dirs: RwLock::new(HashMap::new()) }
+        Layer { name: self.name.clone(), root: self.root.clone(), dirs: Arc::clone(&self.dirs) }
     }
 }
 
 impl Layer {
     fn new(name: &str, root: PathBuf) -> Self {
-        Layer { name: name.to_string(), root, dirs: RwLock::new(HashMap::new()) }
+        Layer { name: name.to_string(), root, dirs: Arc::new(RwLock::new(HashMap::new())) }
     }
 
     fn listing(&self, dir: &Path) -> Option<Directory> {

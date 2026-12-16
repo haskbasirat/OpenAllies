@@ -799,6 +799,17 @@ impl HudLoad {
         let nation = local_nation(battle);
         let icons: Vec<_> = aa_play::special_ops::general(&battle.world, battle.local)
             .into_iter().flat_map(|g| &g.abilities).filter_map(|a| a.icon.clone()).collect();
+        let def_icons: Vec<String> = battle
+            .world
+            .data
+            .defs
+            .iter()
+            .filter_map(|d| d.icon.as_deref())
+            .filter(|s| !s.is_empty())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
         let mut dialog_loader = ui.widget_loader();
         dialog_loader.set_skin(nation.as_deref(), &skins);
         let dialog_art = artwork.clone();
@@ -825,11 +836,30 @@ impl HudLoad {
             ] {
                 loader.prepare_texture(&format!("/UI/%s/Game/{path}"));
             }
+            // Pre-resolve command, formation, team, and research icons already
+            // in HudParts so opening command/recruit sub-pages does not stall
+            // draw_list on cold file opens.
+            for path in parts.commands.iter().map(|c| c.icon.as_str())
+                .chain(parts.formations.values().map(|f| f.icon.as_str()))
+                .chain(parts.formations.values().filter_map(|f| f.property_icon.as_deref()))
+                .chain(parts.team_commands.iter().map(|t| t.icon.as_str()))
+                .chain([parts.command_all.texture.as_str(), parts.team_cancel.texture.as_str(), parts.command_cancel.texture.as_str()])
+                .chain(parts.property_icons.values().map(String::as_str))
+                .chain(parts.research_art.values().map(|r| r.icon.as_str()))
+            {
+                if !path.is_empty() {
+                    loader.prepare_texture(path);
+                }
+            }
             artwork.prepared(&mut loader);
             (loader, parts)
         }).ok()?;
         let pending = std::thread::Builder::new().name("hud-dialogs".into()).spawn(move || {
             let menu = BattleDialogs::prepare(&mut dialog_loader);
+            dialog_art.prepared(&mut dialog_loader);
+            for path in &def_icons {
+                dialog_loader.prepare_texture(path);
+            }
             dialog_art.prepared(&mut dialog_loader);
             (dialog_loader, menu)
         }).ok();

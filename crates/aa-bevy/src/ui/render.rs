@@ -421,9 +421,13 @@ pub fn paint(
             }
             DrawKind::Text(t) => {
                 let city = cmd.widget == super::names::CITY_WIDGET;
+                // rdraw AddQuad (0x72FA00) already clips glyph quads to floored
+                // area bounds; clipping again against un-floored fractional rect
+                // bounds drops the leftmost antialiased pixel column.
+                let clip = t.clip.map(|c| Rect::new(c.l.floor(), c.t.floor(), c.r.floor(), c.b.floor()));
                 for g in t.glyphs.iter().filter(|g| g.highlight) {
                     // <h_on> background list as a solid fill (INFERRED in aa-ui)
-                    b.quad(None, g.rect, [0.0, 0.0, 1.0, 1.0], g.color, t.clip);
+                    b.quad(None, g.rect, [0.0, 0.0, 1.0, 1.0], g.color, clip);
                 }
                 for g in t.glyphs.iter().filter(|g| !g.highlight) {
                     let (mut gw, mut gh) = (g.rect.r - g.rect.l, g.rect.b - g.rect.t);
@@ -437,7 +441,7 @@ pub fn paint(
                         let (iw, ih) = (e.size[0].max(1) as f32, e.size[1].max(1) as f32);
                         let uv = [g.cell[0] / iw, g.cell[1] / ih, (g.cell[0] + gw) / iw, (g.cell[1] + gh) / ih];
                         let image = e.image.clone();
-                        b.quad(Some(image), g.rect, uv, g.color, t.clip);
+                        b.quad(Some(image), g.rect, uv, g.color, clip);
                         continue;
                     }
                     let Some(face) = t.faces.get(g.face).and_then(|f| f.face.as_ref()) else { continue };
@@ -449,7 +453,7 @@ pub fn paint(
                     let p = PAGE as f32;
                     let (u0, v0) = ((cell.x as f32 + g.cell[0]) / p, (cell.y as f32 + g.cell[1]) / p);
                     let uv = [u0, v0, u0 + gw / p, v0 + gh / p];
-                    b.quad(Some(page), g.rect, uv, g.color, t.clip);
+                    b.quad(Some(page), g.rect, uv, g.color, clip);
                 }
             }
             DrawKind::Video(v) => {

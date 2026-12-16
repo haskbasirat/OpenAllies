@@ -126,14 +126,14 @@ fn properties_tick_passes_over_the_entry_after_a_removed_one() {
     set_general(&mut w, 0, Some("g"));
     let a = w.spawn_actor(0, Some(0), Vec3::ZERO, 0.0);
     for effect in 0..2 {
-        w.special_ops.enchantments.push(Enchanted { target: OpTarget::Actor(a), kingdom: 0, general: 0, ability: 0, effect, created: 0.0 });
+        w.special_ops.enchantments.push(Enchanted { target: OpTarget::Actor(a), kingdom: Some(0), source: EnchantmentSource::SpecialOp { general: 0, ability: 0, effect }, created: 0.0 });
     }
     // both expired at 5 s: the first goes, the second (shifted into its
     // place) waits for the next Tick (5818D0 increments after removal)
     w.clock.begin = aa_simulation::FloatBits(6.0f32.to_bits());
     run_properties(&mut w, PropertiesOwner::Actor(a), 1.0);
     assert_eq!(w.special_ops.enchantments.len(), 1);
-    assert_eq!(w.special_ops.enchantments[0].effect, 1);
+    assert!(matches!(w.special_ops.enchantments[0].source, EnchantmentSource::SpecialOp { effect: 1, .. }));
     run_properties(&mut w, PropertiesOwner::Actor(a), 1.0);
     assert!(w.special_ops.enchantments.is_empty());
 }
@@ -214,4 +214,61 @@ fn followup_flare_reaches_the_player_and_the_sai_stream_is_shared() {
     let region = w.ai.regions.as_ref().unwrap().region_at(Vec2::new(20.0, 64.0));
     assert_eq!(w.ai.players[0].flares, vec![(crate::ai::goals::Key::Attack(region), 500.0, 60.0)]);
     assert!(w.ai.rng.is_some(), "the draws come from the SAI stream");
+}
+
+#[test]
+fn weapon_paralyze_suspends_and_wakes_mind_on_expiry() {
+    use crate::scheduler::Owner as Sched;
+    use crate::world::{Order, Organization};
+    let mut w = world_with(GameMap::default());
+    let a = w.spawn_actor(0, Some(0), Vec3::ZERO, 0.0);
+    w.orgs.push(Organization {
+        id: 0,
+        def: 0,
+        kingdom: 0,
+        members: vec![a],
+        hq: None,
+        order: Order::Idle,
+        anchor: Vec2::ZERO,
+        heading: 0.0,
+        morale: 1.0,
+        experience: 0.0,
+        alive: true,
+    });
+    w.actors[a as usize].org = Some(0);
+
+    let stun = Enchantment {
+        id: "at_stun_rus1".into(),
+        duration: 1.0,
+        kind: "ench_type_generic".into(),
+        modifiers: vec![OpModifier::Flag { flag: "PARALYZE".into() }],
+        ..Default::default()
+    };
+
+    // Applied at t = 10.0 s (0x4CA130 -> 0x581700).
+    w.clock.begin = aa_simulation::FloatBits(10.0f32.to_bits());
+    let mut st = std::mem::take(&mut w.combat);
+    st.prepare(&mut w);
+    enchant_from_weapon(&mut w, &mut st, Some(1), a, &stun);
+    // Duplicate application while already held is skipped (0x581280).
+    w.clock.begin = aa_simulation::FloatBits(10.25f32.to_bits());
+    enchant_from_weapon(&mut w, &mut st, Some(1), a, &stun);
+    w.combat = st;
+    assert!(is_paralyzed(&w, a));
+    assert_eq!(w.special_ops.enchantments.len(), 1);
+    assert_eq!(w.special_ops.enchantments[0].created, 10.0);
+
+    // At t = 10.9375 s (< 1.0 s elapsed), PropertiesComponent tick does NOT expire it (0x5031B0).
+    w.clock.begin = aa_simulation::FloatBits(10.9375f32.to_bits());
+    w.unschedule(Sched::Mind(a));
+    run_properties(&mut w, PropertiesOwner::Actor(a), 1.0);
+    assert!(is_paralyzed(&w, a));
+    assert!(!w.is_scheduled(Sched::Mind(a)));
+
+    // At t = 11.0 s (>= 1.0 s elapsed), it expires and wakes the Mind in 0x38D1B717 (0x4D4C60(0)).
+    w.clock.begin = aa_simulation::FloatBits(11.0f32.to_bits());
+    run_properties(&mut w, PropertiesOwner::Actor(a), 1.0);
+    assert!(!is_paralyzed(&w, a));
+    assert!(w.special_ops.enchantments.is_empty());
+    assert!(w.is_scheduled(Sched::Mind(a)));
 }

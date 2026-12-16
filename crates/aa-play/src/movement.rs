@@ -1200,6 +1200,58 @@ pub fn think_mind_in(world: &mut World, id: ActorId, delay: f32) {
     world.schedule_after(crate::scheduler::THINK, Sched::Mind(id), 0, delay);
 }
 
+/// `0x4FE460` case 1 -> `0x4D4C60(0)` when PARALYZE clears on an actor:
+/// wakes the actor's Mind in `0x38D1B717` (0.0001 s) through `0x52DC10`
+/// (skipped while an active Performer is running; deactivates an active
+/// unscheduled Mover first) or `0x50AD80` for aircraft.
+pub(crate) fn wake_after_paralyze(world: &mut World, st: Option<&crate::combat::CombatState>, id: ActorId) {
+    if !alive(world, id) {
+        return;
+    }
+    if crate::combat::air::is_aircraft(world, id) {
+        think_mind_in(world, id, EPSILON);
+        return;
+    }
+    let has_mind = world.books.minds.arena.mind(aa_mind::MindId(id)).is_ok() || world.actors[id as usize].org.is_some();
+    if !has_mind {
+        return;
+    }
+    let performer_running = match st {
+        Some(s) => s.actor(id).is_some_and(|c| c.performer.running()),
+        None => world.combat.actor(id).is_some_and(|c| c.performer.running()),
+    };
+    if performer_running {
+        return;
+    }
+    if world.movement.actors.get(id as usize).is_some_and(|a| a.mover.active) && !world.is_scheduled(Sched::Mover(id)) {
+        if let Some(a) = world.movement.actors.get_mut(id as usize) {
+            a.mover.active = false;
+            a.mover.turning = false;
+            a.mover.speed = 0.0;
+            a.mover.last_step = 0.0;
+        }
+        crate::character::mover_stopped(world, id);
+    }
+    think_mind_in(world, id, EPSILON);
+}
+
+/// `0x4FE460` case 1 -> `0x4D4C60(0)` when PARALYZE clears on an organization:
+/// wakes the organization Mind in `0x38D1B717` and recurses to its members.
+pub(crate) fn wake_org_after_paralyze(world: &mut World, st: Option<&crate::combat::CombatState>, o: OrgId) {
+    let Some(org) = world.orgs.get(o as usize).filter(|x| x.alive) else {
+        return;
+    };
+    let members = org.members.clone();
+    let owner = Sched::OrgMind(o);
+    if world.is_scheduled(owner) {
+        world.unschedule(owner);
+    }
+    world.schedule_after(crate::scheduler::THINK, owner, 0, EPSILON);
+    for m in members {
+        wake_after_paralyze(world, st, m);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Small helpers.
 
@@ -3433,8 +3485,8 @@ fn step_mover(ms: &mut MovementState, world: &mut World, id: ActorId, rules: &Mo
     let a = id as usize;
     take_over_facing(ms, world, id);
     // 0x577E50 returns when the Mover is not the actor's active component
-    // (it stays registered; a destroyed actor's entries left with it).
-    if !alive(world, id) || !ms.actors[a].mover.active {
+    // or when 0x4D03D0 (Properties +0x1C bit 1, PARALYZE) holds.
+    if !alive(world, id) || !ms.actors[a].mover.active || crate::special_ops::is_paralyzed(world, id) {
         return;
     }
     ms.actors[a].ignore.retain(|&(_, until)| until > now);
@@ -3517,7 +3569,8 @@ fn run_mover_tick(ms: &mut MovementState, world: &mut World, id: ActorId, rules:
         character_stopped: false,
         terrain_speed_limit: terrain,
     };
-    let gate = aa_movement::mover::TickGate { mover_is_active_component: ms.actors[a].mover.active, properties_flags_1c: None };
+    let paralyzed = crate::special_ops::is_paralyzed(world, id);
+    let gate = aa_movement::mover::TickGate { mover_is_active_component: ms.actors[a].mover.active, properties_flags_1c: Some(if paralyzed { 2 } else { 0 }) };
     let delta = f32::from_bits(world.clock.step.0);
     let mut host = MoverHost { ms, world, id, rules, delta };
     let result = aa_movement::mover::tick(&mut state, &mut motion, gate, delta, rules.reached_threshold, PC53, &mut host);

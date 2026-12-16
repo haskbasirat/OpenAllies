@@ -1021,7 +1021,7 @@ impl aa_mind::World for Regiment<'_> {
         }
         // 0x51E3BE -> 0x52BF30 -> 0x52BFF5 -> 0x4DE7A0: clear current command and
         // wake any command group whose members are all now idle.
-        crate::orders::group::finish_group_commands(self.world, Unit::Org(self.o));
+        crate::orders::group::finish_group_commands(self.world, Unit::Org(self.o), a);
         // 0x51E405: +0x310 `rampages` takes the Rampage and no wake of its own.
         let rampages = self.world.data.def(self.world.orgs[self.o as usize].def).rampages;
         let state = self.state(if rampages { rampage::RAMPAGE } else { SLEEP })?;
@@ -1881,7 +1881,8 @@ impl regiment_update::BaseWorld for Update<'_, '_> {
 impl regiment_update::World for Update<'_, '_> {
     type State = u32;
     fn actor_flags(&mut self, o: OrgId) -> aa_mind::Result<u32> {
-        Ok(u32::from(!self.host.world.orgs[o as usize].alive))
+        Ok(u32::from(!self.host.world.orgs[o as usize].alive)
+            | (u32::from(crate::special_ops::org_is_paralyzed(self.host.world, o)) << 6))
     }
     fn member_count_57a730(&mut self, o: OrgId) -> aa_mind::Result<u32> {
         Ok(alive_members(self.host.world, o).count() as u32)

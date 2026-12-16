@@ -559,15 +559,21 @@ impl command::World for Stack<'_, '_> {
         result
     }
     fn actor_flags(&self, actor: u32) -> aa_mind::Result<u32> {
-        Ok(if alive(self.host.world, actor) { 0 } else { 1 | (1 << 6) })
+        Ok(if !alive(self.host.world, actor) {
+            1 | (1 << 6)
+        } else if crate::special_ops::is_paralyzed(self.host.world, actor) {
+            1 << 6
+        } else {
+            0
+        })
     }
     /// `0x44DEA0`: whether this actor belongs to a command group.
     fn has_live_group(&self, _: u32) -> aa_mind::Result<bool> {
         Ok(crate::orders::group::in_group(self.host.world, Unit::Actor(self.host.id)))
     }
     /// `0x4D1900 -> 0x4DE7A0`: wake the actor's command group if all members are idle.
-    fn finish_group_commands(&mut self, _: u32, _: &mut Arena) -> aa_mind::Result<()> {
-        crate::orders::group::finish_group_commands(self.host.world, Unit::Actor(self.host.id));
+    fn finish_group_commands(&mut self, _: u32, a: &mut Arena) -> aa_mind::Result<()> {
+        crate::orders::group::finish_group_commands(self.host.world, Unit::Actor(self.host.id), a);
         Ok(())
     }
 }
@@ -2979,7 +2985,8 @@ impl aa_mind::regiment_update::BaseWorld for Update<'_, '_> {
 impl aa_mind::element_update::World for Update<'_, '_> {
     type State = StateId;
     fn actor_flags8(&mut self, actor: ActorId) -> aa_mind::Result<u32> {
-        Ok(u32::from(!alive(self.host.world, actor)))
+        Ok(u32::from(!alive(self.host.world, actor))
+            | (u32::from(crate::special_ops::is_paralyzed(self.host.world, actor)) << 6))
     }
     fn actor_state_high(&mut self, _: ActorId) -> aa_mind::Result<u32> {
         Ok(0)

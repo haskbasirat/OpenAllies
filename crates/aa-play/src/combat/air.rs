@@ -724,11 +724,14 @@ impl command::World for Host<'_> {
     fn deliver_stop(&mut self, _actor: u32, _arena: &mut Arena) -> Result<bool> {
         Ok(false)
     }
-    /// Actor +8: bit 0 removed, bit 2 a deployed denizen, bit 30 hidden.
+    /// Actor +8: bit 0 removed, bit 2 a deployed denizen, bit 6 paralyzed, bit 30 hidden.
     fn actor_flags(&self, actor: u32) -> Result<u32> {
         let x = self.world.actors.get(actor as usize).ok_or_else(|| fail(format!("actor {actor}")))?;
         let air = self.world.books.actor(actor).and_then(|q| q.aircraft.as_ref());
-        Ok(u32::from(x.removed) | u32::from(air.is_some_and(|q| q.denizen)) << 2 | u32::from(air.is_some_and(|q| q.hidden)) << 30)
+        Ok(u32::from(x.removed)
+            | u32::from(air.is_some_and(|q| q.denizen)) << 2
+            | u32::from(crate::special_ops::is_paralyzed(self.world, actor)) << 6
+            | u32::from(air.is_some_and(|q| q.hidden)) << 30)
     }
     /// 0x44DEA0: aa-play keeps no command groups.
     fn has_live_group(&self, _actor: u32) -> Result<bool> {

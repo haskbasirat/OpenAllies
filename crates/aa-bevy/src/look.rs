@@ -708,7 +708,11 @@ pub fn terrain_material(texture: Option<Handle<Image>>, color: [f32; 4], mask: O
     }
     OriginalMaterial {
         base: StandardMaterial {
-            base_color: Color::srgba(color[0], color[1], color[2], 1.0),
+            base_color: if fixed_function() {
+                Color::linear_rgba(color[0], color[1], color[2], 1.0)
+            } else {
+                Color::srgba(color[0], color[1], color[2], 1.0)
+            },
             base_color_texture: texture,
             alpha_mode: if overlay { AlphaMode::Blend } else { AlphaMode::Opaque },
             // Base opaque tiles never overlap each other so they all share depth_bias = 0.0 (one PSO).

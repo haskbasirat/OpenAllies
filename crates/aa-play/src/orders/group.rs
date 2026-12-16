@@ -1409,10 +1409,72 @@ pub fn in_group(world: &World, unit: Unit) -> bool {
     world.orders.groups.live.values().any(|g| g.entry(unit).is_some())
 }
 
+/// Native `Mind + 0x20` (`current_command != 0`) for `0x4DE7A0`: true while a
+/// player/AI command is still active on the Mind. Autonomous states (`Sleep`,
+/// `Rampage`, `Engage`, `Chasing`, `Reform`, `Rout`, `Exhausted`) never own
+/// `Mind + 0x20`, and `0x52A8D0` clears `Mind + 0x20` and truncates the stack
+/// below `Engage` when a new command is deferred behind it.
+fn has_current_command(world: &World, unit: Unit, arena: &aa_mind::Arena) -> bool {
+    use aa_mind::{MindId, cai_thinks};
+    match unit {
+        Unit::Org(o) => {
+            if world.orgs.get(o as usize).is_none_or(|org| !org.alive) {
+                return false;
+            }
+            if world.combat.org(o).is_some_and(|c| c.task.is_some())
+                || world.orders.orgs.contains_key(&o)
+                || matches!(world.orgs[o as usize].order, Order::Deploy { .. })
+            {
+                return true;
+            }
+            let owner = crate::minds::ORGANIZATION_MIND | o;
+            let minds = &world.books.minds;
+            let Some(mind) = arena.minds.get(&MindId(owner)) else {
+                return !resting(world, unit);
+            };
+            mind.stack.iter().flatten().any(|&sid| {
+                minds.owner(sid).is_some_and(|(_, offset)| {
+                    !matches!(
+                        offset,
+                        cai_thinks::SLEEP_OFFSET // Sleep 0x34
+                            | 0x54               // Rampage
+                            | 0x120              // Chasing
+                            | 0x1b8              // Reform
+                            | 0x1cc              // Engage
+                            | 0x20c              // Rout
+                            | 0x270              // Exhausted
+                    )
+                })
+            })
+        }
+        Unit::Actor(a) => {
+            if world.books.minds.is_hosted(a, crate::minds::HostedKind::Element)
+                && let Some(mind) = arena.minds.get(&MindId(a))
+            {
+                if mind.current_command.is_some() {
+                    return true;
+                }
+                let minds = &world.books.minds;
+                return mind.stack.iter().flatten().any(|&sid| {
+                    minds.owner(sid).is_some_and(|(_, offset)| {
+                        !matches!(
+                            offset,
+                            0x68    // Sleep
+                                | 0x12c // Engage
+                                | 0x178 // Reattach
+                        )
+                    })
+                });
+            }
+            !resting(world, unit)
+        }
+    }
+}
+
 /// 0x4DE7A0, called from 0x52BF30 (`0x52BFF5`) when a Mind clears its current
 /// command and has no queued command: if every living member of its group now
-/// has no current command, reschedule the group `AT_ONCE` (`0x38d1b717`).
-pub(crate) fn finish_group_commands(world: &mut World, unit: Unit) {
+/// has no current command (`Mind + 0x20 == 0`), reschedule the group `AT_ONCE` (`0x38d1b717`).
+pub(crate) fn finish_group_commands(world: &mut World, unit: Unit, arena: &aa_mind::Arena) {
     if !alive(world, unit) {
         return;
     }
@@ -1421,7 +1483,7 @@ pub(crate) fn finish_group_commands(world: &mut World, unit: Unit) {
     };
     let all_done = {
         let g = &world.orders.groups.live[&key];
-        g.members.iter().all(|m| m.unit == unit || !alive(world, m.unit) || resting(world, m.unit))
+        g.members.iter().all(|m| m.unit == unit || !alive(world, m.unit) || !has_current_command(world, m.unit, arena))
     };
     if all_done {
         schedule(world, key, AT_ONCE);
@@ -1661,5 +1723,82 @@ mod tests {
     fn the_center_of_a_tight_group_is_the_mean() {
         let c = robust_center(vec![Vec2::new(0.0, 0.0), Vec2::new(4.0, 0.0)], 18.0);
         assert_eq!(c, Vec2::new(2.0, 0.0));
+    }
+
+    #[test]
+    fn finish_group_commands_checks_live_arena_for_org_and_lone_actor() {
+        use crate::data::{Def, DefClass, GameData};
+        use crate::map::GameMap;
+        use crate::minds::{Hosted, HostedKind, ORGANIZATION_MIND};
+        use crate::scheduler::Owner as Sched;
+        use crate::world::{Order, Organization};
+        use aa_mind::{Arena, Mind, MindId, State, StateId};
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        let defs = vec![
+            Def { id: "reg".into(), class: Some(DefClass::Organization), slots: vec![(1, [0.0, 0.0])], ..Default::default() },
+            Def { id: "truck".into(), class: Some(DefClass::Member), ..Default::default() },
+        ];
+        let data = GameData { by_id: [("reg".into(), 0), ("truck".into(), 1)].into_iter().collect(), defs, ..Default::default() };
+        let mut world = World::empty(Arc::new(data), Arc::new(GameMap::default()), 1);
+        let a1 = world.spawn_actor(1, Some(0), glam::Vec3::new(0.0, 0.0, 0.0), 0.0);
+        let a2 = world.spawn_actor(1, Some(0), glam::Vec3::new(4.0, 0.0, 0.0), 0.0);
+        let a = world.spawn_actor(1, Some(0), glam::Vec3::new(8.0, 0.0, 0.0), 0.0);
+        for (id, member, pos) in [(0u32, a1, Vec2::new(0.0, 0.0)), (1u32, a2, Vec2::new(4.0, 0.0))] {
+            world.orgs.push(Organization {
+                id,
+                def: 0,
+                kingdom: 0,
+                members: vec![member],
+                hq: None,
+                order: Order::Idle,
+                anchor: pos,
+                heading: 0.0,
+                morale: 1.0,
+                experience: 0.0,
+                alive: true,
+            });
+            world.actors[member as usize].org = Some(id);
+        }
+        let (o1, o2) = (0u32, 1u32);
+
+        let mut arena = Arena::default();
+        // Host o2's Regiment Mind in Engage (0x1cc) only -> no current command (0x52A8D0).
+        let o2_owner = ORGANIZATION_MIND | o2;
+        let o2_engage = StateId(10);
+        arena.states.insert(o2_engage, State { parent: MindId(o2_owner), discard_on_suspend: false, status: 2 });
+        let mut o2_mind = Mind::base(o2_owner);
+        o2_mind.stack.push_front(Some(o2_engage));
+        arena.minds.insert(MindId(o2_owner), o2_mind);
+        world.books.minds.owners.insert(o2_engage, (o2_owner, 0x1cc));
+
+        // Host lone actor `a` in Element Deploy (0x48) without current_command set -> still active command!
+        let a_deploy = StateId(20);
+        let a_sleep = StateId(21);
+        arena.states.insert(a_deploy, State { parent: MindId(a), discard_on_suspend: false, status: 2 });
+        arena.states.insert(a_sleep, State { parent: MindId(a), discard_on_suspend: false, status: 2 });
+        let mut a_mind = Mind::base(a);
+        a_mind.stack.push_front(Some(a_deploy));
+        arena.minds.insert(MindId(a), a_mind);
+        world.books.minds.hosted.insert(a, Hosted { kind: HostedKind::Element, states: BTreeMap::new(), words: BTreeMap::new(), bytes: BTreeMap::new() });
+        world.books.minds.owners.insert(a_deploy, (a, 0x48));
+        world.books.minds.owners.insert(a_sleep, (a, 0x68));
+
+        assert!(!has_current_command(&world, Unit::Org(o2), &arena));
+        assert!(has_current_command(&world, Unit::Actor(a), &arena));
+
+        // Put [o1, o2, a] in a group; when o1 finishes while `a` is still in Deploy, group does NOT wake.
+        let key = form(&mut world, 0, &[Unit::Org(o1), Unit::Org(o2), Unit::Actor(a)]).expect("group");
+        world.unschedule(Sched::Group(key));
+        finish_group_commands(&mut world, Unit::Org(o1), &arena);
+        assert!(!world.is_scheduled(Sched::Group(key)));
+
+        // Once `a` returns to Sleep (0x68), o1 finishing wakes the group AT_ONCE even while o2 is in Engage!
+        arena.minds.get_mut(&MindId(a)).unwrap().stack.clear();
+        arena.minds.get_mut(&MindId(a)).unwrap().stack.push_front(Some(a_sleep));
+        assert!(!has_current_command(&world, Unit::Actor(a), &arena));
+        finish_group_commands(&mut world, Unit::Org(o1), &arena);
+        assert!(world.is_scheduled(Sched::Group(key)));
     }
 }

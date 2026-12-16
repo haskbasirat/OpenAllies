@@ -706,9 +706,25 @@ pub mod native {
     /// the command itself.
     pub fn requests(world: &World, tables: &Tables, outbox: &mut Outbox, command: &Command) -> Result<Vec<Request>, String> {
         let mut out = Vec::new();
-        let outbox_form = outbox.form;
+        let selectable = |unit: Unit| -> Unit {
+            // 0x4ECFF0 refuses any actor attached to an organization (Element +0x10 != 0),
+            // so both humans (UI selection) and computers (SAI 0x7AF220) select and order
+            // HQ trucks and unpacked HQ buildings through their owning organization
+            // (0x4D9B60 forwards structure and deploy commands to the organization's leader).
+            match unit {
+                Unit::Actor(a) => world.actor(a).and_then(|a| a.org).map_or(unit, Unit::Org),
+                other => other,
+            }
+        };
         let selected = |out: &mut Vec<Request>, outbox: &mut Outbox, units: &[Unit], wire: Wire| -> Result<(), String> {
-            let slots: Vec<u16> = units.iter().filter_map(|u| slot_of(world, *u)).collect();
+            let mut slots: Vec<u16> = Vec::with_capacity(units.len());
+            for u in units {
+                if let Some(s) = slot_of(world, selectable(*u))
+                    && !slots.contains(&s)
+                {
+                    slots.push(s);
+                }
+            }
             if slots.is_empty() {
                 return Err("none of the units has a thing id".into());
             }
@@ -730,14 +746,7 @@ pub mod native {
             Ok(())
         };
         let actor = |out: &mut Vec<Request>, unit: Unit, wire: Wire| -> Result<(), String> {
-            // The SAI's records are the organizations': a member of one is ordered through
-            // it (a real film's unpack selects the truck's organization, then its recruits
-            // the building's, 0x7AF220 with the record's thing).
-            let unit = match unit {
-                Unit::Actor(a) if outbox_form == OrderForm::Computer => world.actor(a).and_then(|a| a.org).map_or(unit, Unit::Org),
-                other => other,
-            };
-            let slot = slot_of(world, unit).ok_or("the structure has no thing id")?;
+            let slot = slot_of(world, selectable(unit)).ok_or("the structure has no thing id")?;
             let mut f = wire.fields(tables);
             f.push(Field::Thing { check: ThingCheck::B4, slot });
             out.push((TELL_ACTOR_REQUEST, f));
@@ -785,7 +794,14 @@ pub mod native {
             // 0x436C50, 0x436B90, 0x436AD0: the replicated selection follows the
             // person's, by the operations that change it.
             Command::Select { units, .. } => {
-                let slots: Vec<u16> = units.iter().filter_map(|u| slot_of(world, *u)).collect();
+                let mut slots: Vec<u16> = Vec::with_capacity(units.len());
+                for u in units {
+                    if let Some(s) = slot_of(world, selectable(*u))
+                        && !slots.contains(&s)
+                    {
+                        slots.push(s);
+                    }
+                }
                 let thing = |slot: u16| vec![Field::Thing { check: ThingCheck::B0, slot }];
                 if slots.iter().all(|s| outbox.selection.contains(s)) && !slots.is_empty() {
                     for s in outbox.selection.iter().filter(|s| !slots.contains(s)) {
@@ -1162,6 +1178,16 @@ pub mod native {
             return Ok(out);
         };
         let actors = || -> Vec<ActorId> { units.iter().filter_map(|u| if let Unit::Actor(a) = u { Some(*a) } else { None }).collect() };
+        // 0x4D9B60: a lone actor, or an organization forwarding to its leader (+0x7C -> +0x44).
+        let acting = || -> Vec<ActorId> {
+            units
+                .iter()
+                .filter_map(|u| match u {
+                    Unit::Actor(a) => Some(*a),
+                    Unit::Org(_) => crate::ids::target_actor(world, *u),
+                })
+                .collect()
+        };
         let orgs = || -> Vec<OrgId> { units.iter().filter_map(|u| if let Unit::Org(o) = u { Some(*o) } else { None }).collect() };
         let target = || has(WORD).then(|| actor_at_gtid(world, w.word)).flatten();
         let facing = f32::from_bits(w.auxiliary[1]).atan2(f32::from_bits(w.auxiliary[0]));
@@ -1246,12 +1272,12 @@ pub mod native {
                     .collect()
             }
             command::RECRUIT => match def(w.object) {
-                Some(def) => actors().into_iter().map(|building| Command::Recruit { kingdom, building, def }).collect(),
+                Some(def) => acting().into_iter().map(|building| Command::Recruit { kingdom, building, def }).collect(),
                 None => Vec::new(),
             },
             command::STRUCTURE_CANCEL_QUEUED => {
                 let id = f32::from_bits(w.scalar) as i32 as u32;
-                actors()
+                acting()
                     .into_iter()
                     .filter_map(|building| {
                         let index = world.books.actor(building)?.queue.items.iter().position(|i| i.id == id)?;
@@ -1259,9 +1285,9 @@ pub mod native {
                     })
                     .collect()
             }
-            command::UNPACK => actors().into_iter().map(|truck| Command::Deploy { kingdom, truck, at: point(w.position), facing }).collect(),
-            command::PACK => actors().into_iter().map(|building| Command::Pack { kingdom, building }).collect(),
-            command::SELL => actors().into_iter().map(|building| Command::Sell { kingdom, building }).collect(),
+            command::UNPACK => acting().into_iter().map(|truck| Command::Deploy { kingdom, truck, at: point(w.position), facing }).collect(),
+            command::PACK => acting().into_iter().map(|building| Command::Pack { kingdom, building }).collect(),
+            command::SELL => acting().into_iter().map(|building| Command::Sell { kingdom, building }).collect(),
             command::SET_RALLY_POINT => {
                 let mut buildings = actors();
                 for o in orgs() {
@@ -1278,12 +1304,12 @@ pub mod native {
             command::HQ_DETACH => orgs().into_iter().map(|org| Command::Detach { kingdom, org }).collect(),
             command::RESEARCH => {
                 let property = w.extra.and_then(|i| tables.properties.get(i as usize)).cloned().ok_or("SharedProperty slot")?;
-                actors().into_iter().map(|building| Command::Research { kingdom, building, property: property.clone() }).collect()
+                acting().into_iter().map(|building| Command::Research { kingdom, building, property: property.clone() }).collect()
             }
             command::AIR_ATTACK | command::AIR_RECON => {
                 let t = if has(WORD) { target().map(AbilityTarget::Actor) } else { Some(AbilityTarget::Point(point(w.position))) };
                 match t {
-                    Some(target) => actors()
+                    Some(target) => acting()
                         .into_iter()
                         .map(|building| if c == command::AIR_ATTACK { Command::AirAttack { kingdom, building, target } } else { Command::AirRecon { kingdom, building, target } })
                         .collect(),
@@ -1293,5 +1319,90 @@ pub mod native {
             other => return Err(format!("ActorCommand {other} has no battle command")),
         };
         Ok(out)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::data::{Def, DefClass, GameData};
+        use crate::map::GameMap;
+        use crate::world::{Order, Organization};
+        use glam::{Vec2, Vec3};
+        use std::sync::Arc;
+
+        #[test]
+        fn human_order_wire_promotes_org_member_actor_and_round_trips() {
+            let truck_def = Def { id: "hq_truck".into(), class: Some(DefClass::Member), ..Default::default() };
+            let org_def = Def {
+                id: "hq_regiment".into(),
+                class: Some(DefClass::Organization),
+                slots: vec![(0, [0.0, 0.0])],
+                ..Default::default()
+            };
+            let data = GameData {
+                by_id: [("hq_truck".into(), 0), ("hq_regiment".into(), 1)].into_iter().collect(),
+                defs: vec![truck_def, org_def],
+                ..Default::default()
+            };
+            let mut world = World::empty(Arc::new(data), Arc::new(GameMap::default()), 1);
+            let truck = world.spawn_actor(0, Some(0), Vec3::new(10.0, 10.0, 0.0), 0.0);
+            let org = world.orgs.len() as OrgId;
+            world.orgs.push(Organization {
+                id: org,
+                def: 1,
+                kingdom: 0,
+                members: vec![truck],
+                hq: None,
+                order: Order::Idle,
+                anchor: Vec2::new(10.0, 10.0),
+                heading: 0.0,
+                morale: 1.0,
+                experience: 0.0,
+                alive: true,
+            });
+            world.ids.created_org(org);
+            world.actors[truck as usize].org = Some(org);
+            world.actors[truck as usize].slot = Some(0);
+
+            let tables = Tables {
+                objects: vec!["hq_truck".into(), "hq_regiment".into()],
+                ..Tables::default()
+            };
+            let org_slot = world.ids.org(org).expect("org gtid").slot();
+            let truck_slot = world.ids.actor(truck).expect("truck gtid").slot();
+            assert_ne!(org_slot, truck_slot);
+
+            let mut outbox = Outbox::default();
+            outbox.form = OrderForm::Person;
+            // Deploy on an org-attached truck emits TELL_ACTOR_REQUEST naming the org slot (0x4ECFF0), not the member.
+            let reqs = requests(
+                &world,
+                &tables,
+                &mut outbox,
+                &Command::Deploy { kingdom: 0, truck, at: Vec2::new(20.0, 30.0), facing: 0.0 },
+            )
+            .expect("encode human Deploy on org-attached truck");
+            assert_eq!(reqs.len(), 1);
+            assert_eq!(reqs[0].0, TELL_ACTOR_REQUEST);
+            assert!(matches!(reqs[0].1.last(), Some(Field::Thing { slot, .. }) if *slot == org_slot));
+
+            // Round-trip through commands() -> decode_command() (0x4D9B60) restores Command::Deploy { truck }.
+            let mut replay = Replay::default();
+            let decoded = commands(&world, &tables, &mut replay, Some(0), 1, TELL_ACTOR_DECREE, &reqs[0].1).expect("decode");
+            assert!(matches!(decoded.as_slice(), [Command::Deploy { kingdom: 0, truck: t, .. }] if *t == truck));
+
+            // Selection-based orders also promote attached member actors to their owning organization slot.
+            let move_reqs = requests(
+                &world,
+                &tables,
+                &mut outbox,
+                &Command::Move { kingdom: 0, units: vec![Unit::Actor(truck)], to: Vec2::new(40.0, 50.0), attack_move: false },
+            )
+            .expect("encode human Move on org-attached truck");
+            assert_eq!(move_reqs.len(), 2);
+            assert_eq!(move_reqs[0].0, SELECTION_SET_REQUEST);
+            assert!(matches!(move_reqs[0].1.as_slice(), [Field::Thing { slot, .. }] if *slot == org_slot));
+            assert_eq!(move_reqs[1].0, TELL_SELECTED_REQUEST);
+        }
     }
 }

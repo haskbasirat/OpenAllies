@@ -7,7 +7,17 @@
 //!   (`aa_mapworld::MapArchive`), built on the workspace's one chunk file
 //!   writer (`aa_metagame::chunk_file`) and proven on every shipped map
 //!   (`tests/shipped_maps.rs`).
+//! * [`height`]: native `HEIGHT_MAP` and `MOUNTAIN_HEIGHT_MAP` codec, height
+//!   brushes (Raise, Lower, Plateau, Smooth), slope propagation, and water
+//!   level / waterbed depth editing.
+//! * [`actors`]: native `DYNAMIC_THINGS`, `DYNAMIC_THINGS_INDEX`, and `IDMGR`
+//!   placement movement, rotation, ground snapping, deletion, and cloning.
+//! * [`terrain`]: unified scenario [`terrain::Document`] combining terrain
+//!   variations, heights, water, and placements with symmetric undo/redo and
+//!   verified `.RMP` round-tripping.
 #![forbid(unsafe_code)]
 pub use aa_formats::zlib_deflate as deflate;
+pub mod actors;
+pub mod height;
 pub mod map_file;
 pub mod terrain;

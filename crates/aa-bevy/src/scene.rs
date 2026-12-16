@@ -27,7 +27,7 @@ mod ground_shadow;
 mod wind;
 use breakables::clear_doodads;
 
-pub const TITLE: &str = "OpenAllies - Development 41";
+pub const TITLE: &str = "OpenAllies - Development 42";
 /// Team colours mixed into team-masked textures: the direct start's player
 /// colour when the kingdom colour table is missing (display choice), and
 /// the replacement colour of a thing without a kingdom colour: AVar 30
@@ -1074,7 +1074,7 @@ fn prepare_scene(
                 let radius = loaded.shadows.as_ref().and_then(|s| s.ground_radius(&p.thing_id, model_key));
                 ground_shadow::dimensions(model, radius)
             });
-            let cell = (transform.translation.xz() / 64.0).floor().as_ivec2();
+            let cell = (transform.translation.xz() / 128.0).floor().as_ivec2();
             let batch = chunk_builders.entry((cell.x, cell.y, material.id(), false))
                 .or_insert_with(|| DoodadChunkBuilder::new(material, false));
             ground_shadow::append(batch, placed, transform.translation.xz(), size * p.scale.abs(), light, shadow_step, extent, |xz| {
@@ -1100,7 +1100,7 @@ fn prepare_scene(
             .and_then(|spec| wind.register(spec, &transform, ground.cloud_motion));
         for &(mi, ref material, is_blend) in mat_list {
             let src = &model.meshes[mi];
-            let cell_m = if is_blend { 32.0f32 } else { 64.0f32 };
+            let cell_m = if is_blend { 32.0f32 } else { 128.0f32 };
             let cx = (p.position[0] / cell_m).floor() as i32;
             let cz = (p.position[2] / cell_m).floor() as i32;
             let b = chunk_builders.entry((cx, cz, material.id(), casts)).or_insert_with(|| DoodadChunkBuilder::new(material.clone(), casts));

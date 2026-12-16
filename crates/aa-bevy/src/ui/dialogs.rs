@@ -87,9 +87,13 @@ fn gem(ui: &Ui) -> char {
     ui.strings.glyphs.get(&ui.avars.get("KingdomGlyphInfo").unwrap_or("ch_gem").to_ascii_lowercase()).copied().unwrap_or('#')
 }
 
-fn kingdom_row(ui: &Ui, color: [f32; 3], name: &str) -> String {
+/// Format a map-preview kingdom row (`0x50F970`): random-map (RMC) records
+/// have an empty prefix slot (`+0x0C`) and emit `<color=...>G <rc>name` with a
+/// space; scenario `.RMP` records emit the colored glyph directly before `<rc>`.
+fn kingdom_row(ui: &Ui, color: [f32; 3], name: &str, spaced: bool) -> String {
     let g = |v: f32| aa_ui::staging::fmt_g(v as f64);
-    format!("<color={},{},{}>{} <rc>{}", g(color[0]), g(color[1]), g(color[2]), gem(ui), name)
+    let sep = if spaced { " " } else { "" };
+    format!("<color={},{},{}>{}{sep}<rc>{}", g(color[0]), g(color[1]), g(color[2]), gem(ui), name)
 }
 
 /// A world rule's current value (as its ids / number text).
@@ -469,7 +473,7 @@ impl FileDialog {
         lines.extend(rule_lines(ui, data, &map_rules(data, m)));
         lines.push(String::new());
         for k in &playable {
-            lines.push(kingdom_row(ui, data.color(&k.color), &k.name));
+            lines.push(kingdom_row(ui, data.color(&k.color), &k.name, false));
         }
         // the side rows' line end and 0x65EBB0's: a blank line, then the
         // description (0x65E360)
@@ -772,7 +776,7 @@ pub(crate) fn film_preview_text(ui: &Ui, data: &GameData, row: &FilmRow) -> Stri
     lines.push(line(ui, "#staging_map_preview_map_size", &p.size));
     lines.push(String::new());
     for k in &p.kingdoms {
-        lines.push(kingdom_row(ui, data.color(&k.color_id), &k.name));
+        lines.push(kingdom_row(ui, data.color(&k.color_id), &k.name, true));
     }
     lines.join("\n")
 }
@@ -1004,7 +1008,7 @@ impl RandomDialog {
         lines.extend(rule_lines(ui, data, &rules));
         // case 1 runs the side rows straight on (0x65FB20 after 0x65D050)
         for k in rmc.kingdoms.iter().filter(|k| k.playable && !k.independent) {
-            lines.push(kingdom_row(ui, data.color(&k.color), &ui.strings.resolve(&k.name)));
+            lines.push(kingdom_row(ui, data.color(&k.color), &ui.strings.resolve(&k.name), true));
         }
         let desc = ui.strings.resolve(&rmc.description);
         if !desc.is_empty() {
@@ -1160,5 +1164,15 @@ mod tests {
         assert_eq!(preselected(&rows, Some(std::path::Path::new("d"))), Some(3));
         assert_eq!(preselected(&rows, Some(std::path::Path::new("gone"))), Some(1));
         assert_eq!(preselected(&[], None), None);
+    }
+
+    #[test]
+    fn scenario_kingdom_row_omits_space_while_rmc_keeps_it() {
+        let data = aa_ui::fs::DataRoot::new(std::env::temp_dir());
+        let ui = Ui::new(data, aa_ui::layout::Screen { width: 1024, height: 768 });
+        let scenario = kingdom_row(&ui, [1.0, 0.0, 0.0], "Side 1", false);
+        let rmc = kingdom_row(&ui, [1.0, 0.0, 0.0], "Side 1", true);
+        assert!(scenario.ends_with("#<rc>Side 1"), "{scenario}");
+        assert!(rmc.ends_with("# <rc>Side 1"), "{rmc}");
     }
 }

@@ -2190,6 +2190,32 @@ pub fn sync_actors(
             continue;
         };
         let view = &mut *view;
+        let current_team = team_of(world, actor);
+        if current_team != view.look.team {
+            view.look.team = current_team;
+            view.look.skin = None;
+            if view.rig.is_some() {
+                if let Some(rig) = library.rig(&view.look.model, current_team, &mut meshes, &mut materials, &mut images) {
+                    for (part, m) in view.parts.iter().zip(rig.materials.iter()) {
+                        if let Ok(mut mm) = mats_q.get_mut(*part) {
+                            mm.0 = m.clone();
+                        }
+                    }
+                    view.rig = Some(rig);
+                }
+            } else if view.look.aspect.is_some() {
+                // Reload the active building aspect with the new kingdom's
+                // team colour in the aspect block below.
+                view.look.aspect = None;
+                view.look.static_normal = false;
+            } else if let Some(list) = library.static_model(&view.look.model, current_team, &mut meshes, &mut materials, &mut images) {
+                for (part, (_, m)) in view.parts.iter().zip(list.iter()) {
+                    if let Ok(mut mm) = mats_q.get_mut(*part) {
+                        mm.0 = m.clone();
+                    }
+                }
+            }
+        }
         let was_towing = view.look.trailer.is_some();
         if !view.look.setup
             && let Some(tables) = tables.as_deref()

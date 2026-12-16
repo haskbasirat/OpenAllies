@@ -499,11 +499,26 @@ pub fn hq_org(world: &World, building: ActorId) -> Option<OrgId> {
     (org.alive && world.data.def(org.def).max_attachments.is_some()).then_some(o)
 }
 
-/// Organizations attached to the HQ of `building` (its HQ organization's members).
+/// Organizations (and in-flight transports carrying them, `0x574760`/`0x573AF0`)
+/// attached to the HQ of `building` (its HQ organization's members).
 pub fn attachments(world: &World, building: ActorId) -> u32 {
     let Some(o) = hq_org(world, building) else { return 0 };
     let members = &world.orgs[o as usize].members;
-    world.orgs.iter().filter(|r| r.alive && r.hq.is_some_and(|h| h == building || members.contains(&h))).count() as u32
+    let orgs = world.orgs.iter().filter(|r| r.alive && r.hq.is_some_and(|h| h == building || members.contains(&h))).count();
+    let transports = world
+        .actors
+        .iter()
+        .filter(|a| {
+            a.alive
+                && !a.removed
+                && world
+                    .books
+                    .actor(a.id)
+                    .and_then(|b| b.transport.as_ref())
+                    .is_some_and(|t| t.hq.is_some_and(|h| h == building || members.contains(&h)))
+        })
+        .count();
+    (orgs + transports) as u32
 }
 
 fn can_enroll(world: &World, building: ActorId, def: DefId) -> bool {
@@ -807,9 +822,9 @@ pub fn cancel_all(world: &mut World, building: ActorId) {
 /// A recruit at a location reaches the ground with the definition's elements: the
 /// organization (0x58BF1E) and its members (0x57DADC), each falling (0x5770A0), or one
 /// thing (0x58C0CF).
-fn land_recruit(world: &mut World, kingdom: KingdomId, def: DefId, at: Vec2, facing: f32) -> bool {
+fn land_recruit(world: &mut World, kingdom: KingdomId, def: DefId, hq: Option<ActorId>, at: Vec2, facing: f32) -> bool {
     let (org, actor) = if world.data.def(def).class == Some(DefClass::Organization) {
-        let o = spawn_organization(world, def, kingdom, at, facing, None);
+        let o = spawn_organization(world, def, kingdom, at, facing, hq);
         if !world.orgs[o as usize].alive {
             return false;
         }
@@ -846,8 +861,9 @@ fn fulfill(world: &mut World, building: ActorId, item: &QueueItem) -> bool {
         let facing = b.facing;
         let origin = b.pos.truncate();
         let def = item.def;
-        if !crate::transport::recruit(world, kingdom, item, origin, at) {
-            return land_recruit(world, kingdom, def, at, facing);
+        let hq = item.attaches.then_some(building);
+        if !crate::transport::recruit(world, kingdom, item, hq, origin, at) {
+            return land_recruit(world, kingdom, def, hq, at, facing);
         }
         return true;
     }

@@ -136,8 +136,9 @@ struct Metadata {
     transition_sets: BTreeMap<String, String>,
     texels_per_meter: u32,
 }
-/// Terrain cells per spatial chunk (matching water.rs `BATCH_CELLS = 32`).
-const CHUNK_CELLS: u16 = 32;
+/// Terrain cells per spatial chunk (64 cells = 256 m; keeps frustum culling
+/// effective while reducing static terrain chunk entity overhead ~3.5x).
+const CHUNK_CELLS: u16 = 64;
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct BatchKey {

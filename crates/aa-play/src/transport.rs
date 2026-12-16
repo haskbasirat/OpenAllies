@@ -92,6 +92,11 @@ pub struct Transport {
     /// takes.
     #[serde(default)]
     pub summon: Option<(bool, Option<String>)>,
+    /// `+0x5C`: the recruiting HQ actor that owns this transport's attachment slot
+    /// (`0x582190 -> 0x574760`), transferred to the dropped organization on first drop
+    /// (`0x58BCB0 -> 0x573D90 -> 0x574C10`).
+    #[serde(default)]
+    pub hq: Option<ActorId>,
 }
 
 /// A Mover falling: Mover +0x20, +0x56 and +0x58..+0x88.
@@ -124,7 +129,7 @@ fn map_crossing(bounds: MapBounds, from: Vec2, to: Vec2) -> Option<[f32; 2]> {
 
 /// `0x582190`'s plane: `false` for a thing with no transport, which lands where it is
 /// recruited (`crate::production::land_recruit`).
-pub(crate) fn recruit(world: &mut World, kingdom: KingdomId, item: &crate::books::QueueItem, structure: Vec2, point: Vec2) -> bool {
+pub(crate) fn recruit(world: &mut World, kingdom: KingdomId, item: &crate::books::QueueItem, hq: Option<ActorId>, structure: Vec2, point: Vec2) -> bool {
     let cargo = item.def;
     let Some(plane) = world.data.def(cargo).transport_actor.clone().and_then(|t| world.data.find(&t)) else { return false };
     if world.map.width == 0 {
@@ -144,13 +149,15 @@ pub(crate) fn recruit(world: &mut World, kingdom: KingdomId, item: &crate::books
     }
     let actor = fly_in(world, kingdom, plane, cargo, enter, Vec2::from_array(d), point, None);
     // Removal from the queue released its limited reservation. The transport
-    // now carries the full quote, including the chosen layout's elements.
+    // now carries the full quote, including the chosen layout's elements, and
+    // holds the HQ attachment slot until the first drop (`0x582190 -> 0x574760`).
     if let Some(t) = &mut world.books.actor_mut(actor).transport {
         t.payment = Some(aa_production::purchases::TransportPayment {
             no_refund: false,
             cost: item.paid.iter().map(|v| v.to_bits()).collect(),
             upkeep: item.requested_upkeep.iter().map(|v| v.to_bits()).collect(),
         });
+        t.hq = hq;
     }
     true
 }
@@ -203,6 +210,7 @@ fn fly_in(world: &mut World, kingdom: KingdomId, plane: DefId, cargo: DefId, ent
         direction: [0.0, 0.0],
         at: [0.0, 0.0],
         summon,
+        hq: None,
     });
     // The Move command `0x4CA760` -> `0x4D9B60` makes the Mind think in the next update
     // (`0x52C320`): measured, its first step is two updates after the creation.
@@ -358,7 +366,10 @@ pub(crate) fn drop_one(world: &mut World, a: ActorId) {
             let point = Vec2::new(f32::from_bits(t.point[0]), f32::from_bits(t.point[1]));
             let leader = d.slots.iter().map(|s| s.0).find(|&s| holds(s)).unwrap_or(t.cargo);
             let at = crate::production::open_position(world, leader, point, plane.pos.truncate(), Vec2::new(fx, fy), 4.0);
-            let o = crate::production::new_organization(world, t.cargo, kingdom, at, heading, None);
+            // 0x58BCB0 -> 0x573D90 -> 0x574C10: detach the transport from its HQ
+            // and attach the newly created organization in the same slot.
+            let hq = t.hq.take().filter(|&h| world.actors.get(h as usize).is_some_and(|x| x.alive && !x.removed));
+            let o = crate::production::new_organization(world, t.cargo, kingdom, at, heading, hq);
             t.org = Some(o);
             if world.orgs[o as usize].alive {
                 crate::statistics::recruited(world, kingdom, t.cargo, Some(o));
@@ -810,5 +821,80 @@ mod tests {
         }
         // At or below [A32448] (1e-4f) the direction is zero and the point stands.
         assert_eq!(aim_point([0.1, 0.2], [0.1, 0.2], 5.0), ([0.1, 0.2], [0.0, 0.0]));
+    }
+
+    #[test]
+    fn airborne_transport_holds_hq_attachment_and_transfers_on_drop() {
+        use crate::data::{Def, DefClass, GameData};
+        use crate::map::GameMap;
+        use crate::world::{Order, Organization, World};
+        use glam::{Vec2, Vec3};
+        use std::sync::Arc;
+
+        let data = GameData {
+            by_id: [
+                ("hq".into(), 0),
+                ("plane".into(), 1),
+                ("para_reg".into(), 2),
+                ("para".into(), 3),
+                ("hq_org".into(), 4),
+            ]
+            .into_iter()
+            .collect(),
+            defs: vec![
+                Def { id: "hq".into(), class: Some(DefClass::Building), max_attachments: Some(2), ..Default::default() },
+                Def { id: "plane".into(), class: Some(DefClass::Member), speed_max: 20.0, ..Default::default() },
+                Def { id: "para_reg".into(), class: Some(DefClass::Organization), slots: vec![(3, [0.0, 0.0])], ..Default::default() },
+                Def { id: "para".into(), class: Some(DefClass::Member), health: 100.0, ..Default::default() },
+                Def { id: "hq_org".into(), class: Some(DefClass::Organization), max_attachments: Some(2), slots: vec![(0, [0.0, 0.0])], ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let mut world = World::empty(Arc::new(data), Arc::new(GameMap::default()), 1);
+        let hq = world.spawn_actor(0, Some(0), Vec3::new(20.0, 20.0, 0.0), 0.0);
+        world.orgs.push(Organization {
+            id: 0,
+            def: 4,
+            kingdom: 0,
+            members: vec![hq],
+            hq: None,
+            order: Order::Idle,
+            anchor: Vec2::new(20.0, 20.0),
+            heading: 0.0,
+            morale: 1.0,
+            experience: 0.0,
+            alive: true,
+        });
+        world.actors[hq as usize].org = Some(0);
+        world.actors[hq as usize].slot = Some(0);
+        let plane = world.spawn_actor(1, Some(0), Vec3::new(30.0, 30.0, 20.0), 0.0);
+        let pt = [30.0f32.to_bits(), 30.0f32.to_bits()];
+        world.books.actor_mut(plane).transport = Some(super::Transport {
+            payment: None,
+            cargo: 2,
+            organization: true,
+            point: pt,
+            count: 1,
+            dropped: 0,
+            org: None,
+            next: 0,
+            out: pt,
+            facing: [1.0, 0.0, 0.0],
+            speed: 20.0,
+            direction: [1.0, 0.0],
+            at: [30.0, 30.0],
+            summon: None,
+            hq: Some(hq),
+        });
+
+        // In-flight transport reserves an HQ attachment slot (0x573AF0).
+        assert_eq!(crate::production::attachments(&world, hq), 1);
+
+        // Dropping the first paratrooper transfers hq onto the dropped organization (0x58BCB0 -> 0x573D90).
+        super::drop_one(&mut world, plane);
+        assert_eq!(world.books.actor(plane).and_then(|b| b.transport.as_ref()).and_then(|t| t.hq), None);
+        let dropped_org = world.books.actor(plane).and_then(|b| b.transport.as_ref()).and_then(|t| t.org).expect("dropped org");
+        assert_eq!(world.orgs[dropped_org as usize].hq, Some(hq));
+        assert_eq!(crate::production::attachments(&world, hq), 1);
     }
 }

@@ -344,16 +344,28 @@ pub struct Commander {
     pub use_count: Vec<u32>,
 }
 
+/// Where an active [`Enchanted`] instance draws its definition from.
+#[derive(Clone, Debug)]
+pub enum EnchantmentSource {
+    SpecialOp { general: usize, ability: usize, effect: usize },
+    Weapon(Box<Enchantment>),
+}
+
 /// An enchantment instance (`503140`), in its target's `+8` vector order.
 #[derive(Clone, Debug)]
 pub struct Enchanted {
     pub target: OpTarget,
-    pub kingdom: KingdomId,
-    pub general: usize,
-    pub ability: usize,
-    pub effect: usize,
+    pub kingdom: Option<KingdomId>,
+    pub source: EnchantmentSource,
     /// `+4`: GWorld+0xE0 when it was added.
     pub created: f32,
+}
+
+fn enchantment_of<'a>(data: Option<&'a GeneralData>, e: &'a Enchanted) -> Option<&'a Enchantment> {
+    match &e.source {
+        EnchantmentSource::SpecialOp { general, ability, effect } => data?.generals.get(*general)?.abilities.get(*ability)?.effects.get(*effect)?.enchantment.as_ref(),
+        EnchantmentSource::Weapon(en) => Some(en.as_ref()),
+    }
 }
 
 /// An enchantment on a kingdom (a +SELF ability such as Radar Scan: the
@@ -700,14 +712,31 @@ pub fn speed_multiplier(world: &World, actor: ActorId) -> f32 {
     mods(world, actor).map_or(1.0, |m| (1.0 + m.speed).max(clamp))
 }
 
-/// A FLAG modifier of an actor's enchantments (MINIMAP_NO_FOG...).
+/// A FLAG modifier of an actor's enchantments (MINIMAP_NO_FOG, PARALYZE...).
 pub fn has_flag(world: &World, actor: ActorId, flag: &str) -> bool {
     mods(world, actor).is_some_and(|m| m.flags.iter().any(|f| f.eq_ignore_ascii_case(flag)))
 }
 
-/// A FLAG modifier of an organization's enchantments (resupply: SUPPLIED).
+/// A FLAG modifier of an organization's enchantments (resupply: SUPPLIED, PARALYZE...).
 pub fn org_has_flag(world: &World, org: OrgId, flag: &str) -> bool {
     world.special_ops.org_mods.get(org as usize).is_some_and(|m| m.flags.iter().any(|f| f.eq_ignore_ascii_case(flag)))
+}
+
+/// `0x4D03D0` / `GActor +0x08` bit 6 (`0x40`): whether the actor is currently
+/// paralyzed by a `PARALYZE` FlagModifier (`0x4FE460` case 1 -> `0x4D4C60`),
+/// directly or via its organization.
+pub fn is_paralyzed(world: &World, actor: ActorId) -> bool {
+    has_flag(world, actor, "PARALYZE")
+        || world
+            .actors
+            .get(actor as usize)
+            .and_then(|a| a.org)
+            .is_some_and(|o| org_has_flag(world, o, "PARALYZE"))
+}
+
+/// Whether an organization carries a `PARALYZE` FlagModifier (`0x4D4C60`).
+pub fn org_is_paralyzed(world: &World, org: OrgId) -> bool {
+    org_has_flag(world, org, "PARALYZE")
 }
 
 /// RESUPPLY_RATE multiplier of an organization's enchantments.
@@ -734,7 +763,7 @@ pub fn kingdom_has_flag(world: &World, kingdom: KingdomId, flag: &str) -> bool {
 
 /// The enchantments on a target: (property name key, icon, seconds left).
 pub fn enchantments_on(world: &World, target: OpTarget) -> Vec<(String, Option<String>, f32)> {
-    let Some(data) = world.special_ops.data.as_ref() else { return Vec::new() };
+    let data = world.special_ops.data.as_deref();
     let now = native_now(world);
     world
         .special_ops
@@ -742,7 +771,7 @@ pub fn enchantments_on(world: &World, target: OpTarget) -> Vec<(String, Option<S
         .iter()
         .filter(|e| e.target == target)
         .filter_map(|e| {
-            let en = data.generals[e.general].abilities[e.ability].effects[e.effect].enchantment.as_ref()?;
+            let en = enchantment_of(data, e)?;
             Some((en.name.clone(), en.icon.clone(), (en.duration - (now - e.created)).max(0.0)))
         })
         .collect()
@@ -750,13 +779,13 @@ pub fn enchantments_on(world: &World, target: OpTarget) -> Vec<(String, Option<S
 
 /// Active enchantments across the battle: `(target, property_ids_lowercase)` for view VFX.
 pub fn active_enchantment_ids(world: &World) -> Vec<(OpTarget, String)> {
-    let Some(data) = world.special_ops.data.as_ref() else { return Vec::new() };
+    let data = world.special_ops.data.as_deref();
     world
         .special_ops
         .enchantments
         .iter()
         .filter_map(|e| {
-            let en = data.generals.get(e.general)?.abilities.get(e.ability)?.effects.get(e.effect)?.enchantment.as_ref()?;
+            let en = enchantment_of(data, e)?;
             Some((e.target, en.id.to_ascii_lowercase()))
         })
         .collect()
@@ -908,10 +937,12 @@ fn has_property(world: &World, t: OpTarget, property: &str) -> bool {
     {
         return true;
     }
-    let Some(data) = world.special_ops.data.as_ref() else { return false };
-    world.special_ops.enchantments.iter().any(|e| {
-        e.target == t && data.generals[e.general].abilities[e.ability].effects[e.effect].enchantment.as_ref().is_some_and(|x| x.id.eq_ignore_ascii_case(property))
-    })
+    let data = world.special_ops.data.as_deref();
+    world
+        .special_ops
+        .enchantments
+        .iter()
+        .any(|e| e.target == t && enchantment_of(data, e).is_some_and(|x| x.id.eq_ignore_ascii_case(property)))
 }
 
 fn target_mods(world: &World, t: OpTarget) -> Option<&Mods> {
@@ -1407,8 +1438,9 @@ fn body_heal(world: &mut World, t: ActorId, amount: f32, max: f32) {
     let alive = world.actors[t as usize].alive;
     if alive && before < max && amount > 0.0 {
         let after = (before + amount).min(max);
-        world.actors[t as usize].health = after;
-        crate::combat::update_disabled_state(world, t, before, after, max);
+        let mut st = std::mem::take(&mut world.combat);
+        crate::movement::set_actor_health_and_siege(world, &mut st, t, after, None);
+        world.combat = st;
     }
 }
 
@@ -1447,7 +1479,7 @@ fn enchant(world: &mut World, kingdom: KingdomId, gi: usize, index: usize, ei: u
         return;
     }
     let created = native_now(world);
-    world.special_ops.enchantments.push(Enchanted { target, kingdom, general: gi, ability: index, effect: ei, created });
+    world.special_ops.enchantments.push(Enchanted { target, kingdom: Some(kingdom), source: EnchantmentSource::SpecialOp { general: gi, ability: index, effect: ei }, created });
     let immunities: Vec<Option<String>> = en.modifiers.iter().filter_map(|m| if let OpModifier::Immunity { kind } = m { Some(kind.clone()) } else { None }).collect();
     if !immunities.is_empty() {
         let purge: Vec<bool> = world
@@ -1455,8 +1487,8 @@ fn enchant(world: &mut World, kingdom: KingdomId, gi: usize, index: usize, ei: u
             .enchantments
             .iter()
             .map(|e| {
-                e.target == target && !allied(world, Some(e.kingdom), target_owner) && {
-                    let kind = data.generals[e.general].abilities[e.ability].effects[e.effect].enchantment.as_ref().map(|x| x.kind.as_str()).unwrap_or("");
+                e.target == target && !allied(world, e.kingdom, target_owner) && {
+                    let kind = enchantment_of(Some(&data), e).map(|x| x.kind.as_str()).unwrap_or("");
                     immunities.iter().any(|k| k.as_deref().is_none_or(|k| k.eq_ignore_ascii_case(kind)))
                 }
             })
@@ -1469,6 +1501,63 @@ fn enchant(world: &mut World, kingdom: KingdomId, gi: usize, index: usize, ei: u
         });
     }
     refresh_mods(world, target);
+}
+
+/// `4CA130` -> `581280` -> `581700` for an actor weapon's `EnchantmentEffect`
+/// (e.g. anti-tank infantry / tank destroyer `PARALYZE` stun). Called while
+/// `world.combat` is moved out into `st`.
+pub(crate) fn enchant_from_weapon(
+    world: &mut World,
+    st: &mut combat::CombatState,
+    source_kingdom: Option<KingdomId>,
+    target: ActorId,
+    en: &Enchantment,
+) {
+    let t = OpTarget::Actor(target);
+    if has_property(world, t, &en.id) {
+        return;
+    }
+    let def = world.data.def(def_of(world, t));
+    if !en.required_properties.iter().all(|r| def.properties.iter().any(|p| p.eq_ignore_ascii_case(r))) {
+        return;
+    }
+    let target_owner = owner(world, t);
+    if !allied(world, target_owner, source_kingdom) && immune(world, t, &en.kind) {
+        return;
+    }
+    let created = native_now(world);
+    world.special_ops.enchantments.push(Enchanted {
+        target: t,
+        kingdom: source_kingdom,
+        source: EnchantmentSource::Weapon(Box::new(en.clone())),
+        created,
+    });
+    let immunities: Vec<Option<String>> = en
+        .modifiers
+        .iter()
+        .filter_map(|m| if let OpModifier::Immunity { kind } = m { Some(kind.clone()) } else { None })
+        .collect();
+    if !immunities.is_empty() {
+        let data = world.special_ops.data.clone();
+        let purge: Vec<bool> = world
+            .special_ops
+            .enchantments
+            .iter()
+            .map(|e| {
+                e.target == t && !allied(world, e.kingdom, target_owner) && {
+                    let kind = enchantment_of(data.as_deref(), e).map(|x| x.kind.as_str()).unwrap_or("");
+                    immunities.iter().any(|k| k.as_deref().is_none_or(|k| k.eq_ignore_ascii_case(kind)))
+                }
+            })
+            .collect();
+        let mut i = 0;
+        world.special_ops.enchantments.retain(|_| {
+            let keep = !purge[i];
+            i += 1;
+            keep
+        });
+    }
+    refresh_mods_with(world, Some(st), t);
 }
 
 /// `4CCA70` with target_location (every general's summon): the target
@@ -1642,45 +1731,48 @@ fn create_summon(world: &mut World, kingdom: KingdomId, index: usize, s: &Summon
 // Modifiers
 
 fn refresh_mods(world: &mut World, target: OpTarget) {
+    refresh_mods_with(world, None, target);
+}
+
+fn refresh_mods_with(world: &mut World, mut st: Option<&mut combat::CombatState>, target: OpTarget) {
     let data = world.special_ops.data.clone();
     let mut m = Mods { resist: vec![0.0; world.data.damage_types.len()], ..Default::default() };
-    if let Some(data) = data {
-        for e in world.special_ops.enchantments.iter().filter(|e| e.target == target) {
-            let Some(en) = data.generals[e.general].abilities[e.ability].effects[e.effect].enchantment.as_ref() else { continue };
-            for md in &en.modifiers {
-                match md {
-                    OpModifier::Add { attribute, amount } => match *attribute {
-                        AV => m.av += amount,
-                        AV_MELEE => m.av_melee += amount,
-                        AV_RANGED => m.av_ranged += amount,
-                        DV => m.dv += amount,
-                        _ => {}
-                    },
-                    OpModifier::Multiply { attribute, amount } => match *attribute {
-                        SPEED_MAX => m.speed += amount,
-                        HEALTH => m.health += amount,
-                        RECHARGE_TIME => m.recharge += amount,
-                        RESUPPLY_RATE => m.resupply += amount,
-                        _ => {}
-                    },
-                    OpModifier::Resist { damage_type, amount } => {
-                        if let Some(r) = m.resist.get_mut(*damage_type as usize) {
-                            *r += amount;
-                        }
+    for e in world.special_ops.enchantments.iter().filter(|e| e.target == target) {
+        let Some(en) = enchantment_of(data.as_deref(), e) else { continue };
+        for md in &en.modifiers {
+            match md {
+                OpModifier::Add { attribute, amount } => match *attribute {
+                    AV => m.av += amount,
+                    AV_MELEE => m.av_melee += amount,
+                    AV_RANGED => m.av_ranged += amount,
+                    DV => m.dv += amount,
+                    _ => {}
+                },
+                OpModifier::Multiply { attribute, amount } => match *attribute {
+                    SPEED_MAX => m.speed += amount,
+                    HEALTH => m.health += amount,
+                    RECHARGE_TIME => m.recharge += amount,
+                    RESUPPLY_RATE => m.resupply += amount,
+                    _ => {}
+                },
+                OpModifier::Resist { damage_type, amount } => {
+                    if let Some(r) = m.resist.get_mut(*damage_type as usize) {
+                        *r += amount;
                     }
-                    OpModifier::PeriodicDamage { damage_type, amount } => m.periodic_damage.push((*damage_type, *amount)),
-                    OpModifier::PeriodicHeal { amount } => {
-                        m.periodic_heal += amount;
-                        m.periodic_heals.push(*amount);
-                    }
-                    OpModifier::Immunity { kind } => m.immune.push(kind.clone()),
-                    OpModifier::AbilityEffect { ability_type, effect } => m.ability_effects.push((ability_type.clone(), (**effect).clone())),
-                    OpModifier::Flag { flag } => m.flags.push(flag.clone()),
-                    OpModifier::Other => {}
                 }
+                OpModifier::PeriodicDamage { damage_type, amount } => m.periodic_damage.push((*damage_type, *amount)),
+                OpModifier::PeriodicHeal { amount } => {
+                    m.periodic_heal += amount;
+                    m.periodic_heals.push(*amount);
+                }
+                OpModifier::Immunity { kind } => m.immune.push(kind.clone()),
+                OpModifier::AbilityEffect { ability_type, effect } => m.ability_effects.push((ability_type.clone(), (**effect).clone())),
+                OpModifier::Flag { flag } => m.flags.push(flag.clone()),
+                OpModifier::Other => {}
             }
         }
     }
+    let now_paralyzed = m.flags.iter().any(|f| f.eq_ignore_ascii_case("PARALYZE"));
     let list = match target {
         OpTarget::Actor(_) => &mut world.special_ops.mods,
         OpTarget::Org(_) => &mut world.special_ops.org_mods,
@@ -1692,6 +1784,7 @@ fn refresh_mods(world: &mut World, target: OpTarget) {
     if list.len() <= i {
         list.resize_with(i + 1, Mods::default);
     }
+    let was_paralyzed = list[i].flags.iter().any(|f| f.eq_ignore_ascii_case("PARALYZE"));
     if let OpTarget::Actor(a) = target
         && list[i].speed != m.speed
     {
@@ -1702,10 +1795,22 @@ fn refresh_mods(world: &mut World, target: OpTarget) {
         list[i] = m;
     }
     if let OpTarget::Actor(a) = target {
-        let mut st = std::mem::take(&mut world.combat);
-        st.prepare(world);
-        combat::refresh_max_health(world, &mut st, a);
-        world.combat = st;
+        if let Some(combat_st) = st.as_deref_mut() {
+            combat::refresh_max_health(world, combat_st, a);
+        } else {
+            let mut local = std::mem::take(&mut world.combat);
+            local.prepare(world);
+            combat::refresh_max_health(world, &mut local, a);
+            world.combat = local;
+        }
+    }
+    // 0x502C60 -> 0x502A70 -> 0x4FE460 case 1 -> 0x4D4C60(0): clearing PARALYZE
+    // wakes the affected Mind(s) in 0x38D1B717 (0.0001 s).
+    if was_paralyzed && !now_paralyzed {
+        match target {
+            OpTarget::Actor(a) => crate::movement::wake_after_paralyze(world, st.as_deref(), a),
+            OpTarget::Org(o) => crate::movement::wake_org_after_paralyze(world, st.as_deref(), o),
+        }
     }
 }
 
@@ -1943,18 +2048,18 @@ fn expired(now: f32, created: f32, duration: f32) -> bool {
 /// event 2, reason 10, the damage type modifier), `scale` times each amount.
 fn run_properties(world: &mut World, owner: PropertiesOwner, scale: f32) {
     let now = native_now(world);
-    if let Some(data) = world.special_ops.data.clone() {
-        expire_instances(world, &data, owner, now);
-    }
+    let data = world.special_ops.data.clone();
+    expire_instances(world, data.as_deref(), owner, now);
     // Only an actor has a Body (+60).
     let PropertiesOwner::Actor(a) = owner else { return };
     periodic_effects(world, a, scale);
 }
 
 /// `5818D0`'s instance loop for one owner (see [`run_properties`]).
-fn expire_instances(world: &mut World, data: &GeneralData, owner: PropertiesOwner, now: f32) {
+fn expire_instances(world: &mut World, data: Option<&GeneralData>, owner: PropertiesOwner, now: f32) {
     match owner {
         PropertiesOwner::Kingdom(k) => {
+            let Some(data) = data else { return };
             let list: Vec<usize> = (0..world.special_ops.kingdom_enchantments.len()).filter(|&i| world.special_ops.kingdom_enchantments[i].kingdom == k).collect();
             let mut remove = Vec::new();
             let mut i = 0;
@@ -1990,7 +2095,7 @@ fn expire_instances(world: &mut World, data: &GeneralData, owner: PropertiesOwne
     let mut cur = list;
     while i < cur.len() {
         let e = &world.special_ops.enchantments[cur[i]];
-        let duration = data.generals[e.general].abilities[e.ability].effects[e.effect].enchantment.as_ref().map_or(0.0, |en| en.duration);
+        let duration = enchantment_of(data, e).map_or(0.0, |en| en.duration);
         if expired(now, e.created, duration) {
             remove.push(cur.remove(i));
         }

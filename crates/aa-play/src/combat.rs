@@ -4148,6 +4148,17 @@ fn apply_hit(world: &mut World, st: &mut CombatState, shooter: ActorId, w: &Weap
             }
         }
     }
+    // 4CA130 -> 581700: weapon EnchantmentEffects (e.g. AT rifle / tank
+    // destroyer PARALYZE stun) apply to surviving targets matching their filter.
+    if !dead {
+        for effect in w.effects.iter().filter(|e| e.kind == crate::special_ops::ENCHANTMENT) {
+            let Some(en) = effect.enchantment.as_ref() else { continue };
+            if !matches_target(world, st, shooter, target, effect.targets_required, effect.targets_forbidden) {
+                continue;
+            }
+            crate::special_ops::enchant_from_weapon(world, st, kingdom, target, en);
+        }
+    }
 }
 
 /// 5625C0 -> 4F1A90: each damage record leaving a destructible body at

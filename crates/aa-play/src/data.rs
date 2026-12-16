@@ -130,13 +130,15 @@ pub struct Weapon {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WeaponEffect {
     /// `aa_rules::commander::EFFECT_KINDS` index (4 main damage, 5 add damage,
-    /// 1/2 morale loss/gain, 3 heal...).
+    /// 1/2 morale loss/gain, 3 heal, 6 enchantment...).
     pub kind: u32,
     pub kind_name: String,
     pub amount: f32,
     pub damage_type: Option<u32>,
     pub targets_required: u32,
     pub targets_forbidden: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enchantment: Option<crate::special_ops::Enchantment>,
 }
 
 /// One organization formation from the layout (Data/Organizations/Layouts).
@@ -1142,7 +1144,7 @@ pub(crate) mod loader {
     };
 
     pub(crate) const PC: Precision = Precision::Double53;
-    const CACHE_VERSION: &str = "aa-play-gamedata-v53";
+    const CACHE_VERSION: &str = "aa-play-gamedata-v54";
 
     fn f(bits: u32) -> f32 {
         f32::from_bits(bits)
@@ -2423,6 +2425,35 @@ pub(crate) mod loader {
         (def, p)
     }
 
+    fn weapon_enchantment(p: &aa_rules::abilities::EnchantmentProperty) -> crate::special_ops::Enchantment {
+        use crate::special_ops::{Enchantment, OpModifier};
+        use aa_rules::abilities::EnchantmentModifier;
+        let meta = |k: &str| p.metadata.get(k).and_then(text).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"));
+        let modifiers = p
+            .modifiers
+            .iter()
+            .map(|m| match m {
+                EnchantmentModifier::Add { attribute, amount_bits, .. } => OpModifier::Add { attribute: *attribute, amount: f(*amount_bits) },
+                EnchantmentModifier::Multiply { attribute, amount_bits, .. } => OpModifier::Multiply { attribute: *attribute, amount: f(*amount_bits) },
+                EnchantmentModifier::ResistDamage { amount_bits, damage_type_index, .. } => OpModifier::Resist { damage_type: *damage_type_index, amount: f(*amount_bits) },
+                EnchantmentModifier::PeriodicDamage { damage_type_index, amount_bits, .. } => OpModifier::PeriodicDamage { damage_type: *damage_type_index, amount: f(*amount_bits) },
+                EnchantmentModifier::PeriodicHeal { amount_bits, .. } => OpModifier::PeriodicHeal { amount: f(*amount_bits) },
+                EnchantmentModifier::EnchantmentImmunity { enchantment_type, .. } => OpModifier::Immunity { kind: enchantment_type.as_ref().map(|t| t.id.to_ascii_lowercase()) },
+                EnchantmentModifier::Flag(inputs) => OpModifier::Flag { flag: text(&inputs.flag).unwrap_or_default().to_ascii_uppercase() },
+                _ => OpModifier::Other,
+            })
+            .collect();
+        Enchantment {
+            id: p.id.clone(),
+            name: meta("name").unwrap_or_default().to_owned(),
+            icon: meta("icon").map(str::to_owned),
+            duration: f(p.duration_bits),
+            kind: p.enchantment_type.id.to_ascii_lowercase(),
+            required_properties: p.required_properties.iter().map(|r| r.id.to_ascii_lowercase()).collect(),
+            modifiers,
+        }
+    }
+
     fn weapon(a: &LoadedAbility, defender: bool, damage_types: &[String]) -> Weapon {
         let d = &a.authored.definition.fields;
         let af = &a.authored.fields;
@@ -2433,17 +2464,18 @@ pub(crate) mod loader {
             .effects
             .iter()
             .map(|e| {
-                let (amount, damage_type) = match &e.data {
-                    aa_rules::abilities::EffectData::Damage { damage_type, amount_bits } => (f(*amount_bits), Some(damage_type.id.clone())),
-                    aa_rules::abilities::EffectData::Morale { amount_bits } => (f(*amount_bits), None),
-                    aa_rules::abilities::EffectData::Heal { amount_bits, .. } => (f(*amount_bits), None),
-                    _ => (0.0, None),
+                let (amount, damage_type, enchantment) = match &e.data {
+                    aa_rules::abilities::EffectData::Damage { damage_type, amount_bits } => (f(*amount_bits), Some(damage_type.id.clone()), None),
+                    aa_rules::abilities::EffectData::Morale { amount_bits } => (f(*amount_bits), None, None),
+                    aa_rules::abilities::EffectData::Heal { amount_bits, .. } => (f(*amount_bits), None, None),
+                    aa_rules::abilities::EffectData::Enchantment(p) => (0.0, None, Some(weapon_enchantment(p))),
+                    _ => (0.0, None, None),
                 };
-                (e, amount, damage_type)
+                (e, amount, damage_type, enchantment)
             })
             .collect::<Vec<_>>();
         let mut out_effects = Vec::new();
-        for (e, amount, damage_type) in effects {
+        for (e, amount, damage_type, enchantment) in effects {
             if e.kind == 4 && main_type.is_none() {
                 main_type = damage_type.clone();
             }
@@ -2454,6 +2486,7 @@ pub(crate) mod loader {
                 damage_type: damage_type.and_then(|dt| damage_types.iter().position(|d| d.eq_ignore_ascii_case(&dt))).map(|i| i as u32),
                 targets_required: e.targets.required,
                 targets_forbidden: e.targets.forbidden,
+                enchantment,
             });
         }
         Weapon {

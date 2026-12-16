@@ -458,6 +458,10 @@ pub(crate) fn deliver_periodic(world: &mut World, id: ActorId, data: u32) {
         world.unschedule(Owner::Component(id, SLOT));
         return;
     }
+    // 0x57F8A0: 0x4D03D0 (Properties +0x1C bit 1, PARALYZE) suspends periodic updates.
+    if crate::special_ops::is_paralyzed(world, id) {
+        return;
+    }
     if data != 0 && data != TURRETS {
         return;
     }
@@ -512,6 +516,12 @@ pub(crate) fn deliver_deferred(world: &mut World, id: ActorId, event: i32) {
         return;
     }
     let i = id as usize;
+    // 0x57F040: while Performer is the active component (+0xE4) and 0x4D03D0
+    // (PARALYZE) holds, defer the event by 0x38D1B717 (0.0001 s) and return.
+    if world.combat.actors.get(i).is_some_and(|c| c.performer.current) && crate::special_ops::is_paralyzed(world, id) {
+        world.schedule_after(DEFERRED, Owner::Component(id, SLOT), event as u32, f32::from_bits(0x38d1_b717));
+        return;
+    }
     let mut st = std::mem::take(&mut world.combat);
     if st.actors.len() < world.actors.len() || st.orgs.len() < world.orgs.len() || st.rules.is_none() {
         st.prepare(world);

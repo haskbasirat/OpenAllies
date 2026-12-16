@@ -1,30 +1,214 @@
-//! Edit a placed map without rebuilding its game objects or navigation graph.
-//! Only the variation field of an existing, passable land tile changes. Other
-//! TERRAIN bytes (including the v6 flag byte) and other chunks are preserved.
-use crate::map_file::{ChunkSource, write_map};
+//! Edit a scenario map (`.RMP`) across terrain variations, native height
+//! layers (`HEIGHT_MAP`, `MOUNTAIN_HEIGHT_MAP`), water areas/levels/depths,
+//! and placed actors/objects (`DYNAMIC_THINGS`, `DYNAMIC_THINGS_INDEX`,
+//! `IDMGR`) while preserving all uninterpreted chunks and bytes.
+use crate::{
+    actors::{ActorsLayer, PlacedRecord, PlacementState},
+    height::{
+        self, BrushShape, DirtyRect, HeightBrush, HeightLayer, SHARED_WATER_AREA, WaterDepthBrush,
+    },
+    map_file::{ChunkSource, write_map},
+};
 use aa_mapworld::{
-    Chunk, MapArchive,
+    Chunk, IdManagerState, Inventory, MapArchive,
     archive::Encoding,
     header::MapHeader,
     terrain::{TerrainChunk, TerrainGridLayout},
 };
-use std::{fs, io::Write, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs,
+    io::Write,
+    path::Path,
+};
 
 /// Apply a single budget to the whole archive, including maps received over LAN.
 const MAX_DECODED: u64 = 128 << 20;
 
+/// 21-byte TERRAIN auxiliary tail with `topology.enabled = 0` and zero cached
+/// water geometry cells, instructing the engine to run static pathfinding
+/// analysis and regular water quads when passability changed.
+const DISABLED_AUXILIARY_TAIL: [u8; 21] = [0u8; 21];
+
+/// High-level terrain classification for a palette variation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerrainKind {
+    Land,
+    Mountain,
+    Water,
+    ImpassableLand,
+}
+
+/// Terrain definition rules supplied by the caller (e.g. from `aa_play::GameData`).
+#[derive(Clone, Copy, Debug)]
+pub struct VariationInfo {
+    pub kind: TerrainKind,
+    pub land: bool,
+    pub water: bool,
+    pub max_slope: f32,
+    pub max_depth: f32,
+    pub noise: [f32; 2],
+}
+
+impl VariationInfo {
+    pub fn land() -> Self {
+        Self {
+            kind: TerrainKind::Land,
+            land: true,
+            water: false,
+            max_slope: 0.0,
+            max_depth: 0.0,
+            noise: [0.0, 0.0],
+        }
+    }
+
+    pub fn impassable() -> Self {
+        Self {
+            kind: TerrainKind::ImpassableLand,
+            land: false,
+            water: false,
+            max_slope: 0.0,
+            max_depth: 0.0,
+            noise: [0.0, 0.0],
+        }
+    }
+
+    pub fn mountain(max_slope: f32, noise: [f32; 2]) -> Self {
+        Self {
+            kind: TerrainKind::Mountain,
+            land: false,
+            water: false,
+            max_slope,
+            max_depth: 0.0,
+            noise,
+        }
+    }
+
+    pub fn water(land: bool, max_slope: f32, max_depth: f32) -> Self {
+        Self {
+            kind: TerrainKind::Water,
+            land,
+            water: true,
+            max_slope,
+            max_depth,
+            noise: [0.0, 0.0],
+        }
+    }
+
+    pub fn is_editable_land(self) -> bool {
+        self.kind == TerrainKind::Land && self.land && !self.water
+    }
+
+    pub fn is_water(self) -> bool {
+        self.kind == TerrainKind::Water
+    }
+
+    pub fn is_mountain(self) -> bool {
+        self.kind == TerrainKind::Mountain
+    }
+}
+
+/// Summary of one connected water body (`byte_2c` / `sample_flags` area ID).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WaterAreaInfo {
+    pub area_id: u8,
+    pub tile_count: usize,
+    pub vertex_count: usize,
+    /// Mean water surface height (`base - 0.5`) in metres.
+    pub surface_level: f32,
+    /// Mean positive water depth in metres.
+    pub mean_depth: f32,
+    /// Maximum positive water depth in metres.
+    pub max_depth: f32,
+}
+
+/// Unified symmetric edit delta supporting single-step and multi-stamp drag
+/// strokes across terrain, heights, water, and placed actors/objects.
+#[derive(Clone, Debug, Default)]
+pub struct EditDelta {
+    /// `(tile_index, prior_variation)`
+    pub tiles: Vec<(usize, u16)>,
+    /// `(tile_index, prior_water_area_byte)`
+    pub tile_areas: Vec<(usize, u8)>,
+    /// `(vertex_index, prior_base_height_bits)`
+    pub base_heights: Vec<(usize, u32)>,
+    /// `(vertex_index, prior_base_water_flag)`
+    pub base_flags: Vec<(usize, u8)>,
+    /// `(vertex_index, prior_overlay_height_bits)`
+    pub overlay_heights: Vec<(usize, u32)>,
+    /// `(placement_index, prior_placement_state)`
+    pub placements: Vec<(usize, PlacementState)>,
+}
+
+impl EditDelta {
+    pub fn is_empty(&self) -> bool {
+        self.tiles.is_empty()
+            && self.tile_areas.is_empty()
+            && self.base_heights.is_empty()
+            && self.base_flags.is_empty()
+            && self.overlay_heights.is_empty()
+            && self.placements.is_empty()
+    }
+
+    /// Merge another stamp's delta into this stroke, keeping only the earliest
+    /// pre-stroke state for any index touched multiple times during a drag.
+    pub fn merge(&mut self, other: Self) {
+        merge_entries(&mut self.tiles, other.tiles);
+        merge_entries(&mut self.tile_areas, other.tile_areas);
+        merge_entries(&mut self.base_heights, other.base_heights);
+        merge_entries(&mut self.base_flags, other.base_flags);
+        merge_entries(&mut self.overlay_heights, other.overlay_heights);
+        merge_entries(&mut self.placements, other.placements);
+    }
+}
+
+fn merge_entries<V>(dst: &mut Vec<(usize, V)>, src: Vec<(usize, V)>) {
+    if src.is_empty() {
+        return;
+    }
+    if dst.is_empty() {
+        *dst = src;
+        return;
+    }
+    let mut seen: HashMap<usize, ()> = HashMap::with_capacity(dst.len() + src.len());
+    for (k, _) in dst.iter() {
+        seen.insert(*k, ());
+    }
+    for (k, v) in src {
+        if seen.insert(k, ()).is_none() {
+            dst.push((k, v));
+        }
+    }
+}
+
 pub struct Document {
     chunks: Vec<Chunk>,
     terrain: usize,
+    height_map_chunk: Option<usize>,
+    mountain_map_chunk: Option<usize>,
+    dynamic_things_chunk: Option<usize>,
+    dynamic_things_index_chunk: Option<usize>,
+    idmgr_chunk: Option<usize>,
+    world_extents_bits: [u32; 2],
     tile_offset: usize,
+    suffix_offset: usize,
     stride: usize,
+    tile_shift: u32,
     width: usize,
     height: usize,
     names: Vec<String>,
+    variation_info: Vec<VariationInfo>,
     editable: Vec<bool>,
+    water_editable: Vec<bool>,
     cells: Vec<u16>,
     original: Vec<u16>,
     changes: usize,
+    tile_areas: Vec<u8>,
+    original_tile_areas: Vec<u8>,
+    tile_area_changes: usize,
+    base_height: Option<HeightLayer>,
+    overlay_height: Option<HeightLayer>,
+    actors: Option<ActorsLayer>,
 }
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -32,9 +216,24 @@ fn err(e: impl std::fmt::Display) -> String {
 }
 
 impl Document {
-    /// The caller supplies its resolved variation rules. Water, mountains,
-    /// unknown terrain and impassable ground must not replace ordinary land.
+    /// Open a scenario `.RMP` with a land-variation predicate (backward-compatible
+    /// entry point; height, water, and actor layers are also decoded when present).
     pub fn open(bytes: Vec<u8>, is_land: impl Fn(&str) -> bool) -> Result<Self, String> {
+        Self::open_with(bytes, |name| {
+            if is_land(name) {
+                VariationInfo::land()
+            } else {
+                VariationInfo::impassable()
+            }
+        })
+    }
+
+    /// Open a scenario `.RMP` with full terrain variation rules (`Land`,
+    /// `Mountain`, `Water`, slopes, depths, mountain noise).
+    pub fn open_with(
+        bytes: Vec<u8>,
+        info_for: impl Fn(&str) -> VariationInfo,
+    ) -> Result<Self, String> {
         let archive = MapArchive::from_bytes(bytes).map_err(err)?;
         let mut budget = MAX_DECODED;
         let chunks: Vec<_> = archive
@@ -46,20 +245,15 @@ impl Document {
                 Ok::<_, String>(chunk)
             })
             .collect::<Result<_, _>>()?;
-        let index = |name: &str| {
-            chunks
-                .iter()
-                .position(|c| c.directory.name == name)
-                .ok_or_else(|| format!("Missing {name}"))
-        };
-        let header = MapHeader::decode(&chunks[index("MAP_HEADER")?]).map_err(err)?;
-        let terrain = index("TERRAIN")?;
+        let find_chunk = |name: &str| chunks.iter().position(|c| c.directory.name == name);
+        let require_chunk = |name: &str| find_chunk(name).ok_or_else(|| format!("Missing {name}"));
+
+        let header = MapHeader::decode(&chunks[require_chunk("MAP_HEADER")?]).map_err(err)?;
+        let world_extents_bits = header.creator.world_extents_bits;
+        let terrain = require_chunk("TERRAIN")?;
         let t = TerrainChunk::decode(&chunks[terrain]).map_err(err)?;
-        let grid = TerrainGridLayout::from_world_extents(
-            header.creator.world_extents_bits,
-            t.resolution_bits,
-        )
-        .map_err(err)?;
+        let grid = TerrainGridLayout::from_world_extents(world_extents_bits, t.resolution_bits)
+            .map_err(err)?;
         if grid.tile_count().map_err(err)? != t.tiles.len() {
             return Err("Map and terrain dimensions disagree".into());
         }
@@ -68,47 +262,224 @@ impl Document {
             .iter()
             .map(|id| String::from_utf16_lossy(id))
             .collect();
-        let editable = names
+        let variation_info: Vec<_> = names.iter().map(|n| info_for(n)).collect();
+        let max_idx_ok = |i: usize| t.version == 7 || i <= 255;
+        let editable = variation_info
             .iter()
             .enumerate()
-            .map(|(i, name)| (t.version == 7 || i <= 255) && is_land(name))
+            .map(|(i, info)| max_idx_ok(i) && info.is_editable_land())
+            .collect();
+        let water_editable = variation_info
+            .iter()
+            .enumerate()
+            .map(|(i, info)| max_idx_ok(i) && info.is_water())
             .collect();
         let cells: Vec<_> = t.tiles.iter().map(|tile| tile.variation_index()).collect();
-        Ok(Self {
+        let tile_areas: Vec<_> = t.tiles.iter().map(|tile| tile.byte_2c()).collect();
+
+        let height_map_chunk = find_chunk("HEIGHT_MAP");
+        let base_height = match height_map_chunk {
+            Some(idx) => Some(HeightLayer::decode(&chunks[idx].bytes, world_extents_bits)?),
+            None => None,
+        };
+        let mountain_map_chunk = find_chunk("MOUNTAIN_HEIGHT_MAP");
+        let overlay_height = match mountain_map_chunk {
+            Some(idx) => Some(HeightLayer::decode(&chunks[idx].bytes, world_extents_bits)?),
+            None => None,
+        };
+
+        let dynamic_things_chunk = find_chunk("DYNAMIC_THINGS");
+        let dynamic_things_index_chunk = find_chunk("DYNAMIC_THINGS_INDEX");
+        let idmgr_chunk = find_chunk("IDMGR");
+
+        let mut doc = Self {
             chunks,
             terrain,
+            height_map_chunk,
+            mountain_map_chunk,
+            dynamic_things_chunk,
+            dynamic_things_index_chunk,
+            idmgr_chunk,
+            world_extents_bits,
             tile_offset: t.tile_data_offset,
+            suffix_offset: t.suffix_offset,
             stride: t.serialized_stride as usize,
+            tile_shift: t.resolution_bits,
             width: grid.width as usize,
             height: grid.height as usize,
             names,
+            variation_info,
             editable,
+            water_editable,
             original: cells.clone(),
             cells,
             changes: 0,
-        })
+            original_tile_areas: tile_areas.clone(),
+            tile_areas,
+            tile_area_changes: 0,
+            base_height,
+            overlay_height,
+            actors: None,
+        };
+
+        if let (Some(dt), Some(dti), Some(idmgr)) =
+            (dynamic_things_chunk, dynamic_things_index_chunk, idmgr_chunk)
+        {
+            let actors = ActorsLayer::decode(
+                &doc.chunks[dt],
+                &doc.chunks[dti],
+                &doc.chunks[idmgr],
+                |wx, wy| doc.ground_height_at_world(wx, wy),
+            )?;
+            doc.actors = Some(actors);
+        }
+
+        Ok(doc)
     }
 
     pub fn dimensions(&self) -> (usize, usize) {
         (self.width, self.height)
     }
+
+    pub fn tile_size(&self) -> f32 {
+        (1u32 << self.tile_shift) as f32
+    }
+
+    pub fn world_extents(&self) -> [f32; 2] {
+        self.world_extents_bits.map(f32::from_bits)
+    }
+
     pub fn palette(&self) -> &[String] {
         &self.names
     }
+
+    pub fn variation_info(&self, brush: u16) -> VariationInfo {
+        self.variation_info
+            .get(brush as usize)
+            .copied()
+            .unwrap_or_else(VariationInfo::impassable)
+    }
+
     pub fn cells(&self) -> &[u16] {
         &self.cells
     }
+
+    pub fn tile_areas(&self) -> &[u8] {
+        &self.tile_areas
+    }
+
+    pub fn tile_water_area(&self, tx: usize, ty: usize) -> u8 {
+        if tx < self.width && ty < self.height {
+            self.tile_areas[ty * self.width + tx]
+        } else {
+            0
+        }
+    }
+
+    pub fn base_height(&self) -> Option<&HeightLayer> {
+        self.base_height.as_ref()
+    }
+
+    pub fn overlay_height(&self) -> Option<&HeightLayer> {
+        self.overlay_height.as_ref()
+    }
+
+    pub fn actors(&self) -> Option<&ActorsLayer> {
+        self.actors.as_ref()
+    }
+
+    /// Total count of active differences across all layers (0 iff the map is
+    /// restored to its exact original state).
     pub fn changes(&self) -> usize {
         self.changes
+            + self.tile_area_changes
+            + self.base_height.as_ref().map_or(0, HeightLayer::changes)
+            + self.overlay_height.as_ref().map_or(0, HeightLayer::changes)
+            + self.actors.as_ref().map_or(0, ActorsLayer::changes)
     }
+
+    pub fn terrain_changes(&self) -> usize {
+        self.changes
+    }
+
+    pub fn height_changes(&self) -> usize {
+        self.base_height.as_ref().map_or(0, HeightLayer::height_changes)
+            + self.overlay_height.as_ref().map_or(0, HeightLayer::height_changes)
+    }
+
+    pub fn actor_changes(&self) -> usize {
+        self.actors.as_ref().map_or(0, ActorsLayer::changes)
+    }
+
     pub fn editable(&self, brush: u16) -> bool {
         self.editable.get(brush as usize).copied().unwrap_or(false)
     }
 
-    /// Return the previous variation if the operation actually changed a cell.
-    pub fn paint(&mut self, index: usize, brush: u16) -> Option<u16> {
+    pub fn water_editable(&self, brush: u16) -> bool {
+        self.water_editable.get(brush as usize).copied().unwrap_or(false)
+    }
+
+    /// Whether any tile's passability or terrain kind (land/mountain/water)
+    /// currently differs from the opened `.RMP`.
+    pub fn passability_changed(&self) -> bool {
+        self.cells.iter().zip(&self.original).any(|(&cur, &orig)| {
+            if cur == orig {
+                return false;
+            }
+            let a = self.variation_info(cur);
+            let b = self.variation_info(orig);
+            a.kind != b.kind || a.land != b.land || a.water != b.water
+        })
+    }
+
+    /// Deterministic fingerprint of all editable document state, for tracking
+    /// unsaved edits across saves and undo/redo.
+    pub fn state_fingerprint(&self) -> u64 {
+        let mut h = 14695981039346656037u64;
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(1099511628211);
+        };
+        for &c in &self.cells {
+            mix(&mut h, u64::from(c));
+        }
+        for &a in &self.tile_areas {
+            mix(&mut h, u64::from(a));
+        }
+        if let Some(base) = &self.base_height {
+            for &v in base.heights() {
+                mix(&mut h, u64::from(v.to_bits()));
+            }
+            for &f in base.flags() {
+                mix(&mut h, u64::from(f));
+            }
+        }
+        if let Some(ov) = &self.overlay_height {
+            for &v in ov.heights() {
+                mix(&mut h, u64::from(v.to_bits()));
+            }
+        }
+        if let Some(actors) = &self.actors {
+            for r in actors.records() {
+                if r.deleted {
+                    continue;
+                }
+                mix(&mut h, r.ordinal as u64);
+                mix(&mut h, u64::from(r.serialized_id));
+                for w in r.position_bits {
+                    mix(&mut h, u64::from(w));
+                }
+                for w in r.facing_bits {
+                    mix(&mut h, u64::from(w));
+                }
+            }
+        }
+        h
+    }
+
+    fn set_tile_raw(&mut self, index: usize, brush: u16) -> Option<u16> {
         let before = *self.cells.get(index)?;
-        if before == brush || !self.editable(before) || !self.editable(brush) {
+        if before == brush {
             return None;
         }
         if before == self.original[index] {
@@ -120,42 +491,1039 @@ impl Document {
         Some(before)
     }
 
-    /// Preserve all uninterpreted parts of the map and validate the result
-    /// through the archive and terrain readers before offering it to the game.
-    pub fn encode(&self) -> Result<Vec<u8>, String> {
-        let mut terrain = self.chunks[self.terrain].bytes.clone();
-        for (i, &cell) in self.cells.iter().enumerate() {
-            if self.original[i] != cell {
-                let at = self.tile_offset + i * self.stride;
-                let len = if self.stride == 6 { 1 } else { 2 };
-                terrain[at..at + len].copy_from_slice(&cell.to_le_bytes()[..len]);
+    fn set_tile_area(&mut self, index: usize, area: u8) -> Option<u8> {
+        let before = *self.tile_areas.get(index)?;
+        if before == area {
+            return None;
+        }
+        if before == self.original_tile_areas[index] {
+            self.tile_area_changes += 1;
+        } else if area == self.original_tile_areas[index] {
+            self.tile_area_changes -= 1;
+        }
+        self.tile_areas[index] = area;
+        Some(before)
+    }
+
+    /// Paint a passable land variation onto an existing passable land tile.
+    /// Returns the previous variation if the operation actually changed a cell.
+    pub fn paint(&mut self, index: usize, brush: u16) -> Option<u16> {
+        let before = *self.cells.get(index)?;
+        if before == brush || !self.editable(before) || !self.editable(brush) {
+            return None;
+        }
+        self.set_tile_raw(index, brush)
+    }
+
+    /// True if tile `(tx, ty)` or any of its 8 neighbours is mountain or water.
+    fn tile_uses_overlay(&self, tx: usize, ty: usize, original: bool) -> bool {
+        let cells = if original { &self.original } else { &self.cells };
+        let y0 = ty.saturating_sub(1);
+        let y1 = (ty + 1).min(self.height.saturating_sub(1));
+        let x0 = tx.saturating_sub(1);
+        let x1 = (tx + 1).min(self.width.saturating_sub(1));
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let info = self.variation_info(cells[y * self.width + x]);
+                if info.is_mountain() || info.is_water() {
+                    return true;
+                }
             }
         }
+        false
+    }
+
+    fn tile_mountain_noise(&self, tx: usize, ty: usize, original: bool) -> f32 {
+        let cells = if original { &self.original } else { &self.cells };
+        let info = self.variation_info(cells[ty * self.width + tx]);
+        if !info.is_mountain() {
+            return 0.0;
+        }
+        let idx = (ty as i32)
+            .wrapping_mul(self.width as i32)
+            .wrapping_add(tx as i32);
+        let rem = (idx.wrapping_mul(0x1273).wrapping_add(0x18B3) % 0x1B55) % 1000;
+        let [lo, hi] = info.noise;
+        (hi - lo) * rem as f32 * f32::from_bits(0x3A83_126F) + lo
+    }
+
+    /// Native ground height at heightmap corner `(vx, vy)` (matching `0x4F0E50`
+    /// with ground query flags `0x122`).
+    pub fn ground_height_at_corner(&self, vx: usize, vy: usize) -> f32 {
+        let Some(base_layer) = &self.base_height else {
+            return 0.0;
+        };
+        let base = base_layer.get(vx, vy);
+        let Some(overlay_layer) = &self.overlay_height else {
+            return base;
+        };
+        let wx = vx as f32 * base_layer.spacing();
+        let wy = vy as f32 * base_layer.spacing();
+        let tx = ((wx as i32) >> self.tile_shift).clamp(0, self.width as i32 - 1) as usize;
+        let ty = ((wy as i32) >> self.tile_shift).clamp(0, self.height as i32 - 1) as usize;
+        if !self.tile_uses_overlay(tx, ty, false) {
+            return base;
+        }
+        base + overlay_layer.get(vx, vy) + self.tile_mountain_noise(tx, ty, false)
+    }
+
+    /// Native ground height at world coordinates `(wx, wy)` in metres.
+    pub fn ground_height_at_world(&self, wx: f32, wy: f32) -> f32 {
+        self.ground_height_inner(wx, wy, false)
+    }
+
+    fn original_ground_height_at_world(&self, wx: f32, wy: f32) -> f32 {
+        self.ground_height_inner(wx, wy, true)
+    }
+
+    fn ground_height_inner(&self, wx: f32, wy: f32, original: bool) -> f32 {
+        let Some(base_layer) = &self.base_height else {
+            return 0.0;
+        };
+        let base = if original {
+            base_layer.sample_original_world(wx, wy)
+        } else {
+            base_layer.sample_world(wx, wy)
+        };
+        let Some(overlay_layer) = &self.overlay_height else {
+            return base;
+        };
+        let tx = ((wx as i32) >> self.tile_shift).clamp(0, self.width as i32 - 1) as usize;
+        let ty = ((wy as i32) >> self.tile_shift).clamp(0, self.height as i32 - 1) as usize;
+        if !self.tile_uses_overlay(tx, ty, original) {
+            return base;
+        }
+        let ov = if original {
+            overlay_layer.sample_original_world(wx, wy)
+        } else {
+            overlay_layer.sample_world(wx, wy)
+        };
+        base + ov + self.tile_mountain_noise(tx, ty, original)
+    }
+
+    /// Mean ground height at tile `(tx, ty)` centre.
+    pub fn tile_ground_height(&self, tx: usize, ty: usize) -> f32 {
+        let cell = self.tile_size();
+        self.ground_height_at_world((tx as f32 + 0.5) * cell, (ty as f32 + 0.5) * cell)
+    }
+
+    /// Water surface height at tile `(tx, ty)` (`base - 0.5` per `0x736AB0`),
+    /// returning `Some((surface_height, depth))` if the tile or a neighbour is
+    /// water.
+    pub fn tile_water_info(&self, tx: usize, ty: usize) -> Option<(f32, f32)> {
+        if tx >= self.width || ty >= self.height {
+            return None;
+        }
+        let is_water = self.variation_info(self.cells[ty * self.width + tx]).is_water();
+        if !is_water {
+            return None;
+        }
+        let base_layer = self.base_height.as_ref()?;
+        let cell = self.tile_size();
+        let wx = (tx as f32 + 0.5) * cell;
+        let wy = (ty as f32 + 0.5) * cell;
+        let surface = base_layer.sample_world(wx, wy) - 0.5;
+        let ground = self.ground_height_at_world(wx, wy);
+        Some((surface, (surface - ground).max(0.0)))
+    }
+
+    /// Convert a heightmap sample dirty rect into an inclusive tile dirty rect
+    /// (with a 1-tile halo for normal recalculation).
+    fn vertex_dirty_to_tiles(&self, rect: DirtyRect) -> DirtyRect {
+        let max_tx = self.width.saturating_sub(1);
+        let max_ty = self.height.saturating_sub(1);
+        let shift_diff = self
+            .base_height
+            .as_ref()
+            .map_or(0, |b| self.tile_shift.saturating_sub(b.resolution_bits));
+        let x0 = (rect.x0 >> shift_diff).saturating_sub(1).min(max_tx);
+        let y0 = (rect.y0 >> shift_diff).saturating_sub(1).min(max_ty);
+        let x1 = ((rect.x1 >> shift_diff) + 1).min(max_tx);
+        let y1 = ((rect.y1 >> shift_diff) + 1).min(max_ty);
+        DirtyRect { x0, y0, x1, y1 }
+    }
+
+    /// Convert tile centre `(tx, ty)` into fractional heightmap sample coords.
+    fn tile_to_sample(&self, tx: usize, ty: usize) -> Option<(f32, f32)> {
+        let base = self.base_height.as_ref()?;
+        let cell = self.tile_size();
+        let spacing = base.spacing();
+        Some((
+            (tx as f32 + 0.5) * cell / spacing,
+            (ty as f32 + 0.5) * cell / spacing,
+        ))
+    }
+
+    /// Apply one stamp of a terrain height brush centred on tile `(tx, ty)`.
+    pub fn apply_height_brush(
+        &mut self,
+        tx: usize,
+        ty: usize,
+        brush: &HeightBrush,
+    ) -> (EditDelta, Option<DirtyRect>) {
+        let Some((cx, cy)) = self.tile_to_sample(tx, ty) else {
+            return (EditDelta::default(), None);
+        };
+        let scale = self
+            .base_height
+            .as_ref()
+            .map_or(1.0, |b| (self.tile_size() / b.spacing()).max(1.0));
+        let mut scaled = *brush;
+        scaled.radius = ((brush.radius as f32) * scale).round() as usize;
+        let Some(base) = self.base_height.as_mut() else {
+            return (EditDelta::default(), None);
+        };
+        let (base_heights, vdirty) = height::apply_height_brush(base, cx, cy, &scaled);
+        let tile_dirty = vdirty.map(|r| self.vertex_dirty_to_tiles(r));
+        (
+            EditDelta {
+                base_heights,
+                ..Default::default()
+            },
+            tile_dirty,
+        )
+    }
+
+    /// Apply deterministic terrain noise across dry land (`Tools -> Add Noise`).
+    pub fn add_terrain_noise(
+        &mut self,
+        seed: u32,
+        strength: f32,
+    ) -> (EditDelta, Option<DirtyRect>) {
+        let Some(base) = self.base_height.as_mut() else {
+            return (EditDelta::default(), None);
+        };
+        let (base_heights, vdirty) = height::add_terrain_noise(base, seed, strength);
+        let tile_dirty = vdirty.map(|r| self.vertex_dirty_to_tiles(r));
+        (
+            EditDelta {
+                base_heights,
+                ..Default::default()
+            },
+            tile_dirty,
+        )
+    }
+
+    /// List every active water body (`area_id` in `1..=254`) present on the map.
+    pub fn water_areas(&self) -> Vec<WaterAreaInfo> {
+        let mut by_area: BTreeMap<u8, (usize, f64, f64, f32)> = BTreeMap::new();
+        for ty in 0..self.height {
+            for tx in 0..self.width {
+                let idx = ty * self.width + tx;
+                if !self.variation_info(self.cells[idx]).is_water() {
+                    continue;
+                }
+                let area = self.tile_areas[idx];
+                if area == 0 {
+                    continue;
+                }
+                let (surf, depth) = self.tile_water_info(tx, ty).unwrap_or((1.5, 0.0));
+                let entry = by_area.entry(area).or_insert((0, 0.0, 0.0, 0.0));
+                entry.0 += 1;
+                entry.1 += f64::from(surf);
+                entry.2 += f64::from(depth);
+                entry.3 = entry.3.max(depth);
+            }
+        }
+        let mut vert_counts: HashMap<u8, usize> = HashMap::new();
+        if let Some(base) = &self.base_height {
+            for &f in base.flags() {
+                if f != 0 && f != SHARED_WATER_AREA {
+                    *vert_counts.entry(f).or_insert(0) += 1;
+                }
+            }
+        }
+        by_area
+            .into_iter()
+            .map(|(area_id, (tiles, surf_sum, depth_sum, max_depth))| {
+                let n = tiles.max(1) as f64;
+                WaterAreaInfo {
+                    area_id,
+                    tile_count: tiles,
+                    vertex_count: vert_counts.get(&area_id).copied().unwrap_or(0),
+                    surface_level: (surf_sum / n) as f32,
+                    mean_depth: (depth_sum / n) as f32,
+                    max_depth,
+                }
+            })
+            .collect()
+    }
+
+    /// Collect all heightmap vertex indices belonging to `area_id` (from vertex
+    /// flags and corner incidence of tiles tagged with `area_id`).
+    fn water_area_vertices(&self, area_id: u8) -> Vec<usize> {
+        let Some(base) = &self.base_height else {
+            return Vec::new();
+        };
+        let (hw, hh) = base.dimensions();
+        let mut seen = vec![false; hw * hh];
+        let mut out = Vec::new();
+        for (idx, &f) in base.flags().iter().enumerate() {
+            if f == area_id {
+                seen[idx] = true;
+                out.push(idx);
+            }
+        }
+        let scale = self.tile_shift.saturating_sub(base.resolution_bits);
+        let step = 1usize << scale;
+        for ty in 0..self.height {
+            for tx in 0..self.width {
+                if self.tile_areas[ty * self.width + tx] != area_id {
+                    continue;
+                }
+                let vx0 = tx << scale;
+                let vy0 = ty << scale;
+                for dy in 0..=step {
+                    for dx in 0..=step {
+                        if let Some(v) = base.index(vx0 + dx, vy0 + dy)
+                            && !seen[v]
+                        {
+                            seen[v] = true;
+                            out.push(v);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Set the water surface elevation of `area_id` (`1..=254`) to
+    /// `surface_level` metres (stored base = `surface_level + 0.5`), smoothly
+    /// propagating surrounding shoreline banks while protecting other water areas.
+    pub fn set_water_area_level(
+        &mut self,
+        area_id: u8,
+        surface_level: f32,
+        slope_falloff: f32,
+    ) -> (EditDelta, Option<DirtyRect>) {
+        let vertices = self.water_area_vertices(area_id);
+        if vertices.is_empty() {
+            return (EditDelta::default(), None);
+        }
+        let Some(base) = self.base_height.as_mut() else {
+            return (EditDelta::default(), None);
+        };
+        let (base_heights, vdirty) =
+            height::set_water_area_surface(base, area_id, &vertices, surface_level, slope_falloff);
+        let tile_dirty = vdirty.map(|r| self.vertex_dirty_to_tiles(r));
+        (
+            EditDelta {
+                base_heights,
+                ..Default::default()
+            },
+            tile_dirty,
+        )
+    }
+
+    /// Raise or lower the water surface elevation of `area_id` by `delta` metres.
+    pub fn adjust_water_area_level(
+        &mut self,
+        area_id: u8,
+        delta: f32,
+        slope_falloff: f32,
+    ) -> (EditDelta, Option<DirtyRect>) {
+        let Some(info) = self.water_areas().into_iter().find(|a| a.area_id == area_id) else {
+            return (EditDelta::default(), None);
+        };
+        self.set_water_area_level(area_id, info.surface_level + delta, slope_falloff)
+    }
+
+    /// True if heightmap vertex `(vx, vy)` touches any tile whose kind matches `pred`.
+    fn vertex_touches_tile_kind(&self, vx: usize, vy: usize, pred: impl Fn(VariationInfo) -> bool) -> bool {
+        let Some(base) = &self.base_height else {
+            return false;
+        };
+        let shift = base.resolution_bits;
+        let cx = ((vx << shift) >> self.tile_shift) as i32;
+        let cy = ((vy << shift) >> self.tile_shift) as i32;
+        for oy in [-1, 0] {
+            for ox in [-1, 0] {
+                let tx = cx + ox;
+                let ty = cy + oy;
+                if tx >= 0 && ty >= 0 && (tx as usize) < self.width && (ty as usize) < self.height {
+                    let info = self.variation_info(self.cells[ty as usize * self.width + tx as usize]);
+                    if pred(info) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Recompute the exact native `HEIGHT_MAP` vertex water area byte for
+    /// heightmap vertex `(vx, vy)` from its up-to-4 incident tiles.
+    fn compute_vertex_water_flag(&self, vx: usize, vy: usize) -> u8 {
+        let Some(base) = &self.base_height else {
+            return 0;
+        };
+        let shift = base.resolution_bits;
+        let cx = ((vx << shift) >> self.tile_shift) as i32;
+        let cy = ((vy << shift) >> self.tile_shift) as i32;
+        let mut flag = 0u8;
+        for ox in [-1, 0] {
+            for oy in [-1, 0] {
+                let tx = cx + ox;
+                let ty = cy + oy;
+                if tx < 0 || ty < 0 || tx as usize >= self.width || ty as usize >= self.height {
+                    continue;
+                }
+                let area = self.tile_areas[ty as usize * self.width + tx as usize];
+                if area != 0 && flag != area {
+                    if flag != 0 {
+                        return SHARED_WATER_AREA;
+                    }
+                    flag = area;
+                }
+            }
+        }
+        flag
+    }
+
+    /// Apply one stamp of a waterbed depth brush on `MOUNTAIN_HEIGHT_MAP`
+    /// centred on tile `(tx, ty)`.
+    pub fn apply_water_depth_brush(
+        &mut self,
+        tx: usize,
+        ty: usize,
+        brush: &WaterDepthBrush,
+    ) -> (EditDelta, Option<DirtyRect>) {
+        let Some((cx, cy)) = self.tile_to_sample(tx, ty) else {
+            return (EditDelta::default(), None);
+        };
+        let Some(ov_dims) = self.overlay_height.as_ref().map(HeightLayer::dimensions) else {
+            return (EditDelta::default(), None);
+        };
+        let (hw, hh) = ov_dims;
+        let mut is_water_vert = vec![false; hw * hh];
+        for vy in 0..hh {
+            for vx in 0..hw {
+                let idx = vy * hw + vx;
+                let flagged = self
+                    .base_height
+                    .as_ref()
+                    .is_some_and(|b| b.flags()[idx] != 0);
+                if flagged || self.vertex_touches_tile_kind(vx, vy, VariationInfo::is_water) {
+                    is_water_vert[idx] = true;
+                }
+            }
+        }
+        let scale = self
+            .overlay_height
+            .as_ref()
+            .map_or(1.0, |o| (self.tile_size() / o.spacing()).max(1.0));
+        let mut scaled = *brush;
+        scaled.radius = ((brush.radius as f32) * scale).round() as usize;
+        let Some(overlay) = self.overlay_height.as_mut() else {
+            return (EditDelta::default(), None);
+        };
+        let (overlay_heights, vdirty) =
+            height::apply_water_depth_brush(overlay, cx, cy, &scaled, |idx| is_water_vert[idx]);
+        let tile_dirty = vdirty.map(|r| self.vertex_dirty_to_tiles(r));
+        (
+            EditDelta {
+                overlay_heights,
+                ..Default::default()
+            },
+            tile_dirty,
+        )
+    }
+
+    /// Find the lowest unused water area ID in `1..=254`.
+    fn allocate_water_area(&self) -> u8 {
+        let mut used = [false; 255];
+        for &a in &self.tile_areas {
+            if (1..255).contains(&a) {
+                used[a as usize] = true;
+            }
+        }
+        (1..255u8).find(|&i| !used[i as usize]).unwrap_or(1)
+    }
+
+    fn neighbor_water_area(&self, tx: usize, ty: usize) -> Option<u8> {
+        for dy in -1i32..=1 {
+            for dx in -1i32..=1 {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let nx = tx as i32 + dx;
+                let ny = ty as i32 + dy;
+                if nx >= 0 && ny >= 0 && (nx as usize) < self.width && (ny as usize) < self.height {
+                    let a = self.tile_areas[ny as usize * self.width + nx as usize];
+                    if a != 0 && a != SHARED_WATER_AREA {
+                        return Some(a);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Paint water tiles inside a circle or square brush onto land/water tiles
+    /// (excluding the blocked outer 1-tile rim), assigning water area IDs,
+    /// updating `HEIGHT_MAP` vertex flags, and depressing `MOUNTAIN_HEIGHT_MAP`
+    /// to `target_depth`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_water_brush(
+        &mut self,
+        tx: usize,
+        ty: usize,
+        water_brush: u16,
+        shape: BrushShape,
+        radius: usize,
+        target_depth: f32,
+        area_hint: Option<u8>,
+    ) -> (EditDelta, Option<DirtyRect>) {
+        if !self.water_editable(water_brush) || self.width < 3 || self.height < 3 {
+            return (EditDelta::default(), None);
+        }
+        let area_id = area_hint
+            .filter(|&a| a != 0 && a != SHARED_WATER_AREA)
+            .or_else(|| {
+                let cur = self.tile_water_area(tx, ty);
+                (cur != 0 && cur != SHARED_WATER_AREA).then_some(cur)
+            })
+            .or_else(|| self.neighbor_water_area(tx, ty))
+            .unwrap_or_else(|| self.allocate_water_area());
+
+        // Determine target water surface base level (keep existing area's level if present).
+        let area_base = self
+            .water_areas()
+            .into_iter()
+            .find(|a| a.area_id == area_id)
+            .map(|a| a.surface_level + 0.5)
+            .or_else(|| {
+                let (cx, cy) = self.tile_to_sample(tx, ty)?;
+                let b = self.base_height.as_ref()?;
+                Some(b.get(cx.floor() as usize, cy.floor() as usize))
+            });
+
+        let mut delta = EditDelta::default();
+        let mut dirty: Option<DirtyRect> = None;
+        let mut touched_tiles = Vec::new();
+        let r = radius;
+        let y0 = ty.saturating_sub(r).max(1);
+        let y1 = (ty + r).min(self.height - 2);
+        let x0 = tx.saturating_sub(r).max(1);
+        let x1 = (tx + r).min(self.width - 2);
+
+        for j in y0..=y1 {
+            for i in x0..=x1 {
+                let dx = tx.abs_diff(i);
+                let dy = ty.abs_diff(j);
+                let inside = match shape {
+                    BrushShape::Circle => dx * dx + dy * dy <= r * r,
+                    BrushShape::Square => dx.max(dy) <= r,
+                };
+                if !inside {
+                    continue;
+                }
+                let idx = j * self.width + i;
+                let info = self.variation_info(self.cells[idx]);
+                if info.is_mountain() {
+                    continue;
+                }
+                if let Some(old_var) = self.set_tile_raw(idx, water_brush) {
+                    delta.tiles.push((idx, old_var));
+                }
+                if let Some(old_area) = self.set_tile_area(idx, area_id) {
+                    delta.tile_areas.push((idx, old_area));
+                }
+                touched_tiles.push((i, j));
+                match &mut dirty {
+                    Some(d) => d.include(i, j),
+                    None => dirty = Some(DirtyRect::single(i, j)),
+                }
+            }
+        }
+
+        if touched_tiles.is_empty() {
+            return (delta, dirty);
+        }
+
+        let target_overlay = -(target_depth.max(0.25) + 0.5);
+        let scale = self
+            .base_height
+            .as_ref()
+            .map_or(0, |b| self.tile_shift.saturating_sub(b.resolution_bits));
+        let step = 1usize << scale;
+
+        let mut touched_verts = Vec::new();
+        for &(i, j) in &touched_tiles {
+            let vx0 = i << scale;
+            let vy0 = j << scale;
+            for dy in 0..=step {
+                for dx in 0..=step {
+                    touched_verts.push((vx0 + dx, vy0 + dy));
+                }
+            }
+        }
+        touched_verts.sort_unstable();
+        touched_verts.dedup();
+
+        for &(vx, vy) in &touched_verts {
+            let new_flag = self.compute_vertex_water_flag(vx, vy);
+            if let Some(base) = self.base_height.as_mut()
+                && let Some(vidx) = base.index(vx, vy)
+            {
+                if let Some(old_f) = base.set_flag(vidx, new_flag) {
+                    delta.base_flags.push((vidx, old_f));
+                }
+                if let Some(lvl) = area_base
+                    && let Some(old_b) = base.set_clamped(vidx, lvl)
+                {
+                    delta.base_heights.push((vidx, old_b));
+                }
+            }
+            if let Some(ov) = self.overlay_height.as_mut()
+                && let Some(vidx) = ov.index(vx, vy)
+            {
+                let cur = ov.heights()[vidx];
+                let desired = cur.min(target_overlay).clamp(ov.min_height.min(0.0), 0.0);
+                if let Some(old_o) = ov.set_clamped(vidx, desired) {
+                    delta.overlay_heights.push((vidx, old_o));
+                }
+            }
+        }
+        let tile_dirty = dirty.map(|d| DirtyRect {
+            x0: d.x0.saturating_sub(1),
+            y0: d.y0.saturating_sub(1),
+            x1: (d.x1 + 1).min(self.width - 1),
+            y1: (d.y1 + 1).min(self.height - 1),
+        });
+        (delta, tile_dirty)
+    }
+
+    /// Drain water tiles back into `land_brush` inside a circle or square brush,
+    /// clearing tile/vertex water area flags and restoring dry overlay to `0.0`.
+    pub fn drain_water_brush(
+        &mut self,
+        tx: usize,
+        ty: usize,
+        land_brush: u16,
+        shape: BrushShape,
+        radius: usize,
+    ) -> (EditDelta, Option<DirtyRect>) {
+        if !self.editable(land_brush) || self.width < 3 || self.height < 3 {
+            return (EditDelta::default(), None);
+        }
+        let mut delta = EditDelta::default();
+        let mut dirty: Option<DirtyRect> = None;
+        let mut touched_tiles = Vec::new();
+        let r = radius;
+        let y0 = ty.saturating_sub(r).max(1);
+        let y1 = (ty + r).min(self.height - 2);
+        let x0 = tx.saturating_sub(r).max(1);
+        let x1 = (tx + r).min(self.width - 2);
+
+        for j in y0..=y1 {
+            for i in x0..=x1 {
+                let dx = tx.abs_diff(i);
+                let dy = ty.abs_diff(j);
+                let inside = match shape {
+                    BrushShape::Circle => dx * dx + dy * dy <= r * r,
+                    BrushShape::Square => dx.max(dy) <= r,
+                };
+                if !inside {
+                    continue;
+                }
+                let idx = j * self.width + i;
+                if !self.variation_info(self.cells[idx]).is_water() {
+                    continue;
+                }
+                if let Some(old_var) = self.set_tile_raw(idx, land_brush) {
+                    delta.tiles.push((idx, old_var));
+                }
+                if let Some(old_area) = self.set_tile_area(idx, 0) {
+                    delta.tile_areas.push((idx, old_area));
+                }
+                touched_tiles.push((i, j));
+                match &mut dirty {
+                    Some(d) => d.include(i, j),
+                    None => dirty = Some(DirtyRect::single(i, j)),
+                }
+            }
+        }
+
+        if touched_tiles.is_empty() {
+            return (delta, dirty);
+        }
+
+        let scale = self
+            .base_height
+            .as_ref()
+            .map_or(0, |b| self.tile_shift.saturating_sub(b.resolution_bits));
+        let step = 1usize << scale;
+        let mut touched_verts = Vec::new();
+        for &(i, j) in &touched_tiles {
+            let vx0 = i << scale;
+            let vy0 = j << scale;
+            for dy in 0..=step {
+                for dx in 0..=step {
+                    touched_verts.push((vx0 + dx, vy0 + dy));
+                }
+            }
+        }
+        touched_verts.sort_unstable();
+        touched_verts.dedup();
+
+        for &(vx, vy) in &touched_verts {
+            let new_flag = self.compute_vertex_water_flag(vx, vy);
+            if let Some(base) = self.base_height.as_mut()
+                && let Some(vidx) = base.index(vx, vy)
+                && let Some(old_f) = base.set_flag(vidx, new_flag)
+            {
+                delta.base_flags.push((vidx, old_f));
+            }
+            let still_overlay = self.vertex_touches_tile_kind(vx, vy, |info| {
+                info.is_water() || info.is_mountain()
+            });
+            if !still_overlay
+                && let Some(ov) = self.overlay_height.as_mut()
+                && let Some(vidx) = ov.index(vx, vy)
+                && let Some(old_o) = ov.set_clamped(vidx, 0.0)
+            {
+                delta.overlay_heights.push((vidx, old_o));
+            }
+        }
+
+        let tile_dirty = dirty.map(|d| DirtyRect {
+            x0: d.x0.saturating_sub(1),
+            y0: d.y0.saturating_sub(1),
+            x1: (d.x1 + 1).min(self.width - 1),
+            y1: (d.y1 + 1).min(self.height - 1),
+        });
+        (delta, tile_dirty)
+    }
+
+    /// Move a placed actor/start location/object to world `(wx, wy)` (clamped
+    /// inside the playable area, with Z snapped to ground).
+    pub fn move_placement(&mut self, index: usize, wx: f32, wy: f32) -> EditDelta {
+        let [ew, eh] = self.world_extents();
+        let margin = self.tile_size();
+        let wx = wx.clamp(margin, (ew - margin).max(margin));
+        let wy = wy.clamp(margin, (eh - margin).max(margin));
+        let z = self.ground_height_at_world(wx, wy);
+        let placements = self
+            .actors
+            .as_mut()
+            .map(|a| a.move_placement(index, wx, wy, z))
+            .unwrap_or_default();
+        EditDelta {
+            placements,
+            ..Default::default()
+        }
+    }
+
+    /// Rotate a placed actor/object to `yaw` radians.
+    pub fn rotate_placement(&mut self, index: usize, yaw: f32) -> EditDelta {
+        let placements = self
+            .actors
+            .as_mut()
+            .and_then(|a| a.rotate_placement(index, yaw))
+            .into_iter()
+            .collect();
+        EditDelta {
+            placements,
+            ..Default::default()
+        }
+    }
+
+    /// Delete a deletable placed object/doodad.
+    pub fn delete_placement(&mut self, index: usize) -> EditDelta {
+        let placements = self
+            .actors
+            .as_mut()
+            .and_then(|a| a.delete_placement(index))
+            .into_iter()
+            .collect();
+        EditDelta {
+            placements,
+            ..Default::default()
+        }
+    }
+
+    /// Clone a static prop template (`can_clone()`) at world `(wx, wy)`.
+    /// Returns `(new_placement_index, undo_delta)`.
+    pub fn clone_placement(
+        &mut self,
+        template_index: usize,
+        wx: f32,
+        wy: f32,
+        yaw: f32,
+    ) -> Result<(usize, EditDelta), String> {
+        let [ew, eh] = self.world_extents();
+        let margin = self.tile_size();
+        let wx = wx.clamp(margin, (ew - margin).max(margin));
+        let wy = wy.clamp(margin, (eh - margin).max(margin));
+        let z = self.ground_height_at_world(wx, wy);
+        let actors = self
+            .actors
+            .as_mut()
+            .ok_or_else(|| "Scenario has no placement layer".to_owned())?;
+        let (idx, prior) = actors.clone_placement(template_index, wx, wy, z, yaw)?;
+        Ok((
+            idx,
+            EditDelta {
+                placements: vec![(idx, prior)],
+                ..Default::default()
+            },
+        ))
+    }
+
+    /// List active `start_loc` placements `(record_index, position)` in order.
+    pub fn start_locations(&self) -> Vec<(usize, [f32; 3])> {
+        let Some(actors) = &self.actors else {
+            return Vec::new();
+        };
+        actors
+            .records()
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| !r.deleted && r.thing_id.eq_ignore_ascii_case("start_loc"))
+            .map(|(i, r)| (i, r.position()))
+            .collect()
+    }
+
+    /// Active placed records (excluding deleted entries).
+    pub fn active_placements(&self) -> impl Iterator<Item = (usize, &PlacedRecord)> {
+        self.actors
+            .iter()
+            .flat_map(|a| a.records().iter().enumerate())
+            .filter(|(_, r)| !r.deleted)
+    }
+
+    /// Apply `delta` in-place, swapping every stored field with the document's
+    /// previous state. Calling this once undoes a stroke; calling it again
+    /// redoes the exact same stroke. Returns the affected tile bounding box.
+    pub fn apply_delta(&mut self, delta: &mut EditDelta) -> Option<DirtyRect> {
+        let mut tile_dirty: Option<DirtyRect> = None;
+        let mut vert_dirty: Option<DirtyRect> = None;
+        let w = self.width;
+
+        for (idx, var) in &mut delta.tiles {
+            if let Some(prev) = self.set_tile_raw(*idx, *var) {
+                *var = prev;
+                let (tx, ty) = (*idx % w, *idx / w);
+                match &mut tile_dirty {
+                    Some(d) => d.include(tx, ty),
+                    None => tile_dirty = Some(DirtyRect::single(tx, ty)),
+                }
+            }
+        }
+        for (idx, area) in &mut delta.tile_areas {
+            if let Some(prev) = self.set_tile_area(*idx, *area) {
+                *area = prev;
+                let (tx, ty) = (*idx % w, *idx / w);
+                match &mut tile_dirty {
+                    Some(d) => d.include(tx, ty),
+                    None => tile_dirty = Some(DirtyRect::single(tx, ty)),
+                }
+            }
+        }
+        if let Some(base) = self.base_height.as_mut() {
+            let bw = base.width;
+            for (idx, bits) in &mut delta.base_heights {
+                if let Some(prev) = base.set_bits(*idx, *bits) {
+                    *bits = prev;
+                    let (vx, vy) = (*idx % bw, *idx / bw);
+                    match &mut vert_dirty {
+                        Some(d) => d.include(vx, vy),
+                        None => vert_dirty = Some(DirtyRect::single(vx, vy)),
+                    }
+                }
+            }
+            for (idx, flag) in &mut delta.base_flags {
+                if let Some(prev) = base.set_flag(*idx, *flag) {
+                    *flag = prev;
+                    let (vx, vy) = (*idx % bw, *idx / bw);
+                    match &mut vert_dirty {
+                        Some(d) => d.include(vx, vy),
+                        None => vert_dirty = Some(DirtyRect::single(vx, vy)),
+                    }
+                }
+            }
+        }
+        if let Some(ov) = self.overlay_height.as_mut() {
+            let ow = ov.width;
+            for (idx, bits) in &mut delta.overlay_heights {
+                if let Some(prev) = ov.set_bits(*idx, *bits) {
+                    *bits = prev;
+                    let (vx, vy) = (*idx % ow, *idx / ow);
+                    match &mut vert_dirty {
+                        Some(d) => d.include(vx, vy),
+                        None => vert_dirty = Some(DirtyRect::single(vx, vy)),
+                    }
+                }
+            }
+        }
+        if let Some(actors) = self.actors.as_mut() {
+            for (idx, state) in &mut delta.placements {
+                actors.swap_state(*idx, state);
+            }
+        }
+
+        let expanded_tile = tile_dirty.map(|d| DirtyRect {
+            x0: d.x0.saturating_sub(1),
+            y0: d.y0.saturating_sub(1),
+            x1: (d.x1 + 1).min(self.width.saturating_sub(1)),
+            y1: (d.y1 + 1).min(self.height.saturating_sub(1)),
+        });
+        let from_verts = vert_dirty.map(|r| self.vertex_dirty_to_tiles(r));
+        DirtyRect::union(expanded_tile, from_verts)
+    }
+
+    /// Preserve all uninterpreted parts of the map and validate every edited
+    /// chunk through the archive and native readers before returning `.RMP` bytes.
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        let passability_changed = self.passability_changed();
+        let terrain_dirty = self.changes > 0 || self.tile_area_changes > 0 || passability_changed;
+        let terrain_bytes = if terrain_dirty {
+            let mut terrain = if passability_changed {
+                let mut buf = Vec::with_capacity(self.suffix_offset + DISABLED_AUXILIARY_TAIL.len());
+                buf.extend_from_slice(&self.chunks[self.terrain].bytes[..self.suffix_offset]);
+                buf.extend_from_slice(&DISABLED_AUXILIARY_TAIL);
+                buf
+            } else {
+                self.chunks[self.terrain].bytes.clone()
+            };
+            let var_len = if self.stride == 6 { 1 } else { 2 };
+            for i in 0..self.cells.len() {
+                let at = self.tile_offset + i * self.stride;
+                if self.original[i] != self.cells[i] {
+                    terrain[at..at + var_len]
+                        .copy_from_slice(&self.cells[i].to_le_bytes()[..var_len]);
+                }
+                if self.original_tile_areas[i] != self.tile_areas[i] {
+                    // Water area ID (`byte_2c`) sits at offset +4 in both v6 and v7 tile records.
+                    terrain[at + 4] = self.tile_areas[i];
+                }
+            }
+            Some(terrain)
+        } else {
+            None
+        };
+
+        let base_bytes = self
+            .base_height
+            .as_ref()
+            .filter(|h| h.changes() > 0)
+            .map(HeightLayer::encode);
+        let overlay_bytes = self
+            .overlay_height
+            .as_ref()
+            .filter(|h| h.changes() > 0)
+            .map(HeightLayer::encode);
+
+        let heights_changed = self.height_changes() > 0;
+        let actors_dirty =
+            self.actors.as_ref().is_some_and(|a| a.changes() > 0) || heights_changed;
+        let encoded_actors = if actors_dirty {
+            self.actors.as_ref().map(|a| {
+                a.encode(
+                    |wx, wy| self.original_ground_height_at_world(wx, wy),
+                    |wx, wy| self.ground_height_at_world(wx, wy),
+                    heights_changed,
+                )
+            })
+        } else {
+            None
+        };
+
         let sources: Vec<_> = self
             .chunks
             .iter()
             .enumerate()
-            .map(|(i, c)| ChunkSource {
-                name: &c.directory.name,
-                compressed: c.encoding == Encoding::Zlib,
-                payload: if i == self.terrain {
-                    &terrain
+            .map(|(i, c)| {
+                let payload: &[u8] = if i == self.terrain
+                    && let Some(buf) = terrain_bytes.as_deref()
+                {
+                    buf
+                } else if self.height_map_chunk == Some(i)
+                    && let Some(buf) = base_bytes.as_deref()
+                {
+                    buf
+                } else if self.mountain_map_chunk == Some(i)
+                    && let Some(buf) = overlay_bytes.as_deref()
+                {
+                    buf
+                } else if self.dynamic_things_chunk == Some(i)
+                    && let Some((dt, _, _)) = encoded_actors.as_ref()
+                {
+                    dt
+                } else if self.dynamic_things_index_chunk == Some(i)
+                    && let Some((_, dti, _)) = encoded_actors.as_ref()
+                {
+                    dti
+                } else if self.idmgr_chunk == Some(i)
+                    && let Some((_, _, idmgr)) = encoded_actors.as_ref()
+                {
+                    idmgr
                 } else {
                     &c.bytes
-                },
+                };
+                ChunkSource {
+                    name: &c.directory.name,
+                    compressed: c.encoding == Encoding::Zlib,
+                    payload,
+                }
             })
             .collect();
+
         let bytes = write_map("edited.rmp", &sources, 0).map_err(err)?;
         let archive = MapArchive::from_bytes(bytes.clone()).map_err(err)?;
-        let decoded = archive.decode_chunk("TERRAIN", MAX_DECODED).map_err(err)?;
-        let t = TerrainChunk::decode(&decoded).map_err(err)?;
+
+        let decoded_terrain = archive.decode_chunk("TERRAIN", MAX_DECODED).map_err(err)?;
+        let t = TerrainChunk::decode(&decoded_terrain).map_err(err)?;
         if !t
             .tiles
             .iter()
             .map(|tile| tile.variation_index())
             .eq(self.cells.iter().copied())
+            || !t
+                .tiles
+                .iter()
+                .map(|tile| tile.byte_2c())
+                .eq(self.tile_areas.iter().copied())
         {
             return Err("Terrain verification failed".into());
+        }
+        if let Some(base) = &self.base_height {
+            let chunk = archive.decode_chunk("HEIGHT_MAP", MAX_DECODED).map_err(err)?;
+            let decoded = HeightLayer::decode(&chunk.bytes, self.world_extents_bits)?;
+            if decoded.heights().iter().map(|v| v.to_bits()).ne(base.heights().iter().map(|v| v.to_bits()))
+                || decoded.flags() != base.flags()
+            {
+                return Err("Heightmap verification failed".into());
+            }
+        }
+        if let Some(ov) = &self.overlay_height {
+            let chunk = archive
+                .decode_chunk("MOUNTAIN_HEIGHT_MAP", MAX_DECODED)
+                .map_err(err)?;
+            let decoded = HeightLayer::decode(&chunk.bytes, self.world_extents_bits)?;
+            if decoded.heights().iter().map(|v| v.to_bits()).ne(ov.heights().iter().map(|v| v.to_bits()))
+                || decoded.flags() != ov.flags()
+            {
+                return Err("Mountain/water overlay heightmap verification failed".into());
+            }
+        }
+        if encoded_actors.is_some() {
+            let dt = archive.decode_chunk("DYNAMIC_THINGS", MAX_DECODED).map_err(err)?;
+            let dti = archive
+                .decode_chunk("DYNAMIC_THINGS_INDEX", MAX_DECODED)
+                .map_err(err)?;
+            let idmgr_chunk = archive.decode_chunk("IDMGR", MAX_DECODED).map_err(err)?;
+            let inv = Inventory::from_chunks(dt, dti).map_err(err)?;
+            let idmgr = IdManagerState::decode(&idmgr_chunk).map_err(err)?;
+            if inv
+                .placements
+                .iter()
+                .any(|p| !idmgr.generation_matches(p.serialized_id))
+            {
+                return Err("Placement ID manager verification failed".into());
+            }
         }
         Ok(bytes)
     }

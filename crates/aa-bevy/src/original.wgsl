@@ -74,12 +74,6 @@ fn fog_at(world: vec3<f32>) -> f32 {
     return textureSampleLevel(fog_texture, fog_sampler, pixel / vec2<f32>(textureDimensions(fog_texture)), 0.0).r;
 }
 
-fn to_gamma(c: vec3<f32>) -> vec3<f32> {
-    let lo = c * 12.92;
-    let hi = 1.055 * pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - 0.055;
-    return select(hi, lo, c <= vec3<f32>(0.0031308));
-}
-
 fn to_linear(c: vec3<f32>) -> vec3<f32> {
     let lo = c / 12.92;
     let hi = pow((max(c, vec3<f32>(0.0)) + 0.055) / 1.055, vec3<f32>(2.4));
@@ -157,7 +151,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 #else
     pbr_input = pbr_input_from_standard_material(surface, is_front);
 #endif
-    // Texture (sRGB-decoded) times the material colour.
+    // Texture times the material colour (gamma-space under fixed-function
+    // Rgba8Unorm textures, or linear sRGB-decoded under the PBR fallback).
     var base = pbr_input.material.base_color;
 #ifdef VERTEX_UVS_B
     if look.flags.x > 0.5 {
@@ -180,8 +175,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     }
 #endif
     // The grayscale texture stores the multiplier in RGB. White leaves
-    // the ground unchanged. Bevy uses DST_COLOR, ONE_MINUS_SRC_ALPHA.
-    out.color = vec4<f32>(base.rgb, 1.0);
+    // the ground unchanged. Bevy uses DST_COLOR, ONE_MINUS_SRC_ALPHA on
+    // linear framebuffer values, so convert the gamma texel to linear when
+    // fixed-function uploaded it as Rgba8Unorm.
+    let mult = select(base.rgb, to_linear(base.rgb), look.flags.w > 0.5);
+    out.color = vec4<f32>(mult, 1.0);
     return out;
 #else
     if look.flags.w < 0.5 {
@@ -236,20 +234,20 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     if look.ground.z > 0.5 {
         // The water (7377F0): NiVertexColorProperty source 2, lighting 1, the vertex colour
         // is the ambient and the diffuse, clamped by the fixed function, and the texture
-        // MODULATEs that. The attribute holds the colour on the gamma scale.
+        // MODULATEs that. Both the attribute and the Rgba8Unorm texture are on the gamma scale.
         let lit = clamp(in.color.rgb * (sun_ambient + sun_diffuse * lambert), vec3<f32>(0.0), vec3<f32>(1.0));
         let texel = base.rgb / max(in.color.rgb, vec3<f32>(0.0001));
-        colour = to_gamma(texel) * lit * shadow * fog_keep;
+        colour = texel * lit * shadow * fog_keep;
     } else {
         // D3D fixed function: clamp(emissive + ambient * light ambient + diffuse
-        // * light diffuse * N.L), then MODULATE with the texture, all on gamma
-        // values; the shadow quad and the fog layer multiply the result.
+        // * light diffuse * N.L), then MODULATE with the gamma-space texture;
+        // the shadow quad and the fog layer multiply the result.
         let light = clamp(look.emissive.rgb + look.ambient.rgb * sun_ambient + look.diffuse.rgb * sun_diffuse * lambert, vec3<f32>(0.0), vec3<f32>(1.0));
-        colour = to_gamma(base.rgb) * light * shadow * fog_keep;
+        colour = base.rgb * light * shadow * fog_keep;
     }
 #else
     let light = clamp(look.emissive.rgb + look.ambient.rgb * sun_ambient + look.diffuse.rgb * sun_diffuse * lambert, vec3<f32>(0.0), vec3<f32>(1.0));
-    colour = to_gamma(base.rgb) * light * shadow * fog_keep;
+    colour = base.rgb * light * shadow * fog_keep;
 #endif
     // The world-parallel texture effects of the terrain (723E00): branch on uniform
     // material params so models skip 3 wasted texture fetches per pixel.

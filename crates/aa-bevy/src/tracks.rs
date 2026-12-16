@@ -526,11 +526,16 @@ fn texture_image(rel: &str) -> Option<Image> {
     let path = crate::effects::bones::find_file(&reconstruction.join("assets/original/Data"), rel)?;
     let rgba = image::open(Path::new(&path)).ok()?.to_rgba8();
     let (width, height) = rgba.dimensions();
+    let format = if crate::look::fixed_function() {
+        bevy::render::render_resource::TextureFormat::Rgba8Unorm
+    } else {
+        bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb
+    };
     let mut image = Image::new(
         bevy::render::render_resource::Extent3d { width, height, depth_or_array_layers: 1 },
         bevy::render::render_resource::TextureDimension::D2,
         rgba.into_raw(),
-        bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
+        format,
         bevy::asset::RenderAssetUsages::RENDER_WORLD,
     );
     image.sampler = bevy::image::ImageSampler::Descriptor(bevy::image::ImageSamplerDescriptor {

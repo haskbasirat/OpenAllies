@@ -95,12 +95,17 @@ pub struct Front {
     pub page: Page,
     built_for: Option<(i32, i32, Page)>,
     menu_load: Option<std::thread::JoinHandle<Ui>>,
+    /// Background prefetch of LobbyMenu textures started on MultiplayerMenu.
+    lobby_load: Option<(Screen, std::thread::JoinHandle<Ui>)>,
     /// Message box on screen (path, request); re-shown after a rebuild.
     dialog: Option<(String, aa_ui::message_box::MessageBoxRequest)>,
     options: Option<aa_ui::options::Options>,
     credits: Option<aa_ui::credits::Credits>,
     credits_end_posted: bool,
     clock: Instant,
+    /// Virtual UI clock in ms (tracks Bevy `Time<Virtual>` so UI toast fades
+    /// and objective timers advance with replay fast-forward).
+    ui_ms: Option<u64>,
     last_press: Option<(u64, f32, f32)>,
     pub root: PathBuf,
     pub custom: Custom,
@@ -267,11 +272,13 @@ impl Front {
             page: if super::video::intro_enabled() { Page::Intro } else { Page::MainMenu },
             built_for: None,
             menu_load,
+            lobby_load: None,
             dialog: None,
             options: None,
             credits: None,
             credits_end_posted: false,
             clock: Instant::now(),
+            ui_ms: None,
             last_press: None,
             root: root.to_path_buf(),
             custom,
@@ -447,7 +454,7 @@ impl Front {
     }
 
     pub fn now_ms(&self) -> u64 {
-        self.clock.elapsed().as_millis() as u64
+        self.ui_ms.unwrap_or_else(|| self.clock.elapsed().as_millis() as u64)
     }
 
     pub fn show(&mut self, page: Page) {
@@ -616,6 +623,15 @@ impl Front {
         {
             self.ui.accept_menu_loader(&mut loader);
         }
+        if let Some((screen, job)) = self.lobby_load.take() {
+            if job.is_finished() {
+                if let Ok(mut loader) = job.join() {
+                    self.ui.accept_widget_loader(&mut loader);
+                }
+            } else if screen == self.ui.screen {
+                self.lobby_load = Some((screen, job));
+            }
+        }
         if self.page == Page::Credits && self.credits.is_some() {
             self.ui.layout();
             self.built_for = Some((size.0, size.1, self.page));
@@ -684,6 +700,23 @@ impl Front {
         }
         if matches!(self.page, Page::SinglePlayer | Page::Multiplayer | Page::Lobby) {
             self.custom.prepare_staging(&self.ui, &self.artwork);
+        }
+        if self.page == Page::Multiplayer && !self.lobby_load.as_ref().is_some_and(|(s, _)| *s == self.ui.screen) {
+            let mut loader = self.ui.widget_loader();
+            let art = self.artwork.clone();
+            let screen = self.ui.screen;
+            self.lobby_load = std::thread::Builder::new()
+                .name("lobby-widgets".into())
+                .spawn(move || {
+                    crate::net::lobby_menu(&mut loader);
+                    for widget in std::mem::take(&mut loader.root.children) {
+                        loader.prepare_widget_textures(&widget);
+                    }
+                    art.prepared(&mut loader);
+                    loader
+                })
+                .ok()
+                .map(|job| (screen, job));
         }
         if let Some(files) = &self.battle_files {
             if let Some(hud) = &mut self.hud {
@@ -1374,8 +1407,8 @@ pub fn frame(
     mut front: ResMut<Front>,
     mut draw: ResMut<super::render::UiDraw>,
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
-    buttons: Res<ButtonInput<MouseButton>>,
-    keys: Res<ButtonInput<KeyCode>>,
+    (buttons, keys): (Res<ButtonInput<MouseButton>>, Res<ButtonInput<KeyCode>>),
+    time: Res<Time>,
     mut wheel: MessageReader<MouseWheel>,
     mut keyboard: MessageReader<KeyboardInput>,
     script: Option<ResMut<super::script::Script>>,
@@ -1396,6 +1429,7 @@ pub fn frame(
     let _profile = crate::frame_profile::span(crate::frame_profile::FRONT);
     let _slow = SlowFrame(std::time::Instant::now(), front.page);
     let f = front.as_mut();
+    f.ui_ms = Some(time.elapsed().as_millis() as u64);
     f.battle_speed = battle.as_ref().map(|b| b.speed);
     if let Some(b) = battle.as_ref() {
         f.battle_speed_limits = b.speed_limits();
@@ -1523,7 +1557,7 @@ pub fn frame(
         f.ui.mouse_move(x, y);
         if input.left_pressed {
             f.press_on_ui = !over_world;
-            let now = f.now_ms();
+            let now = f.clock.elapsed().as_millis() as u64;
             let double = f
                 .last_press
                 .is_some_and(|(t, px, py)| now.saturating_sub(t) <= DOUBLE_CLICK_MS && (x - px).abs() <= 4.0 && (y - py).abs() <= 4.0);

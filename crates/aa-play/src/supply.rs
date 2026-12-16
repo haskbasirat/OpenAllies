@@ -1452,8 +1452,10 @@ fn regenerate(world: &mut World, o: OrgId, dt: f32) {
             let rate = rate + md.resupply_rate * (crate::special_ops::org_resupply_multiplier(world, o) - 1.0);
             let max = member_max_health(world, m);
             let amount = rate * max * factor * dt;
-            let a = &mut world.actors[m as usize];
-            a.health = (a.health + amount).min(max);
+            let new_health = (world.actors[m as usize].health + amount).min(max);
+            let mut st = std::mem::take(&mut world.combat);
+            crate::movement::set_actor_health_and_siege(world, &mut st, m, new_health, None);
+            world.combat = st;
             return;
         }
         let slot_def = def.slots[slot].0;
@@ -1618,5 +1620,79 @@ mod tests {
         city_port_error(&mut w, c, &e);
         assert_eq!(w.books.minds.notes.len(), 1, "{:?}", w.books.minds.notes);
         assert!(w.books.minds.notes[0].contains("5647A0"), "{:?}", w.books.minds.notes);
+    }
+
+    #[test]
+    fn regenerate_across_stance_threshold_refreshes_speed() {
+        use crate::data::{Modifier, PropertyDef, StanceDef};
+        use crate::world::{Order, Organization};
+        let wounded_prop = PropertyDef {
+            id: "wounded_prop".into(),
+            modifiers: vec![Modifier {
+                kind: "MULTIPLY".into(),
+                attribute: Some("SPEED_MAX".into()),
+                amount: -0.5,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let wounded = StanceDef {
+            ids: "wounded".into(),
+            property: Some("wounded_prop".into()),
+            health: 0.5,
+            states: Vec::new(),
+            aspect: None,
+        };
+        let soldier = Def {
+            id: "soldier".into(),
+            class: Some(DefClass::Member),
+            health: 200.0,
+            speed_max: 2.4,
+            resupply_rate: 0.5,
+            components: body_bit(),
+            stances: vec![wounded],
+            ..Default::default()
+        };
+        let reg = Def {
+            id: "reg".into(),
+            class: Some(DefClass::Organization),
+            supply_used: true,
+            leader_slot: Some(0),
+            slots: vec![(0, [0.0, 0.0])],
+            ..Default::default()
+        };
+        let data = GameData {
+            by_id: [("soldier".into(), 0), ("reg".into(), 1)].into_iter().collect(),
+            defs: vec![soldier, reg],
+            properties: [("wounded_prop".into(), wounded_prop)].into_iter().collect(),
+            ..Default::default()
+        };
+        let mut w = World::empty(Arc::new(data), Arc::new(GameMap::default()), 1);
+        let a = w.spawn_actor(0, Some(0), Vec3::ZERO, 0.0);
+        w.orgs.push(Organization {
+            id: 0,
+            def: 1,
+            kingdom: 0,
+            members: vec![a],
+            hq: None,
+            order: Order::Idle,
+            anchor: Vec2::ZERO,
+            heading: 0.0,
+            morale: 1.0,
+            experience: 0.0,
+            alive: true,
+        });
+        w.books.org_mut(0).out_of_supply = false;
+        w.actors[a as usize].org = Some(0);
+        w.actors[a as usize].slot = Some(0);
+        w.actors[a as usize].health = 90.0;
+        assert_eq!(crate::movement::stance(&w, a).map(|s| s.ids.as_str()), Some("wounded"));
+        assert!((crate::movement::actor_max_speed(&w, a) - 1.2).abs() < 1e-4);
+
+        // Supply regeneration heals past 50% (90 -> 190) via 0x561E50 and leaves wounded stance.
+        regenerate(&mut w, 0, 1.0);
+        assert!(w.actors[a as usize].health > 100.0);
+        assert!(crate::movement::stance(&w, a).is_none());
+        assert!((crate::movement::actor_max_speed(&w, a) - 2.4).abs() < 1e-4);
     }
 }

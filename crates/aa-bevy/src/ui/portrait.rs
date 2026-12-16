@@ -62,9 +62,9 @@ struct PreparedPortrait {
 
 #[derive(Resource, Default)]
 pub struct Portraits {
-    loading: Option<(String, std::thread::JoinHandle<Option<PreparedPortrait>>)>,
-    models: HashMap<String, Option<Arc<PortraitModel>>>,
-    shown: Option<(String, UVec2)>,
+    loading: Option<((String, [u8; 3]), std::thread::JoinHandle<Option<PreparedPortrait>>)>,
+    models: HashMap<(String, [u8; 3]), Option<Arc<PortraitModel>>>,
+    shown: Option<((String, [u8; 3]), UVec2)>,
     entities: Vec<Entity>,
     camera: Option<Entity>,
     render_frames: u8,
@@ -185,9 +185,12 @@ fn character_cameras_keep_their_square_frustum_in_a_widescreen_panel() {
 }
 
 impl PreparedPortrait {
-    fn decode(path: &str, root: &std::path::Path, data: &aa_ui::fs::DataRoot, game: Option<&aa_play::GameData>) -> Option<Self> {
+    fn decode(path: &str, team: [u8; 3], root: &std::path::Path, data: &aa_ui::fs::DataRoot, game: Option<&aa_play::GameData>) -> Option<Self> {
         let store = crate::preload::store(root).ok()?;
-        let model = store.load_model(path).ok()?.prepare_serial().ok()?;
+        let mut model = store.load_model(path).ok()?.prepare_serial().ok()?;
+        if let Ok(fixes) = crate::preload::fixes(root) {
+            let _ = fixes.apply(&store, &mut model);
+        }
         let file = data.read(path).ok().and_then(|bytes| aa_formats::nif::load(&bytes).ok());
         // The truck NIF, for example, has an unrelated camera.
         let is_portrait = path.to_ascii_lowercase().contains("portrait");
@@ -211,7 +214,7 @@ impl PreparedPortrait {
                 max = max.max(p);
             }
             let texture = mesh.material.texture.as_ref().and_then(|url| {
-                let kind = crate::scene::kind(&mesh.material, crate::scene::NEUTRAL_TEAM);
+                let kind = crate::scene::kind(&mesh.material, team);
                 *slots.entry((url.clone(), kind)).or_insert_with(|| {
                     let image = crate::textures::load(&store, url, kind).ok()?;
                     textures.push(image);
@@ -247,32 +250,33 @@ impl PreparedPortrait {
 }
 
 impl Portraits {
-    fn request(&mut self, path: &str, front: &super::front::Front, battle: Option<&crate::session::Battle>) {
+    fn request(&mut self, path: &str, team: [u8; 3], front: &super::front::Front, battle: Option<&crate::session::Battle>) {
         // One outstanding decode bounds memory while rapidly changing units.
         // When it completes only the currently selected portrait is shown.
-        if self.loading.is_some() || self.models.contains_key(path) {
+        let key = (path.to_owned(), team);
+        if self.loading.is_some() || self.models.contains_key(&key) {
             return;
         }
         let root = front.root.clone();
         let data = front.ui.store.root.clone();
         let game = battle.map(|b| b.world.data.clone());
         let model = path.to_owned();
-        match std::thread::Builder::new().name("portrait".into()).spawn(move || PreparedPortrait::decode(&model, &root, &data, game.as_deref())) {
-            Ok(job) => self.loading = Some((path.to_owned(), job)),
+        match std::thread::Builder::new().name("portrait".into()).spawn(move || PreparedPortrait::decode(&model, team, &root, &data, game.as_deref())) {
+            Ok(job) => self.loading = Some((key, job)),
             Err(e) => {
                 warn!("portrait {path}: {e}");
-                self.models.insert(path.to_owned(), None);
+                self.models.insert(key, None);
             }
         }
     }
 
     fn poll(&mut self, meshes: &mut Assets<Mesh>, materials: &mut Assets<OriginalMaterial>, images: &mut Assets<Image>) {
-        let Some((path, job)) = self.loading.take_if(|(_, job)| job.is_finished()) else { return };
+        let Some((key, job)) = self.loading.take_if(|(_, job)| job.is_finished()) else { return };
         let model = job.join().ok().flatten().map(|p| Arc::new(p.upload(meshes, materials, images)));
         if model.is_none() {
-            warn!("portrait model {path} did not load");
+            warn!("portrait model {} did not load", key.0);
         }
-        self.models.insert(path, model);
+        self.models.insert(key, model);
     }
 
     fn clear(&mut self, commands: &mut Commands) {
@@ -346,12 +350,35 @@ fn portrait_target<'a>(
     None
 }
 
+/// Kingdom team colour for the portrait model (0x624270 -> 0x43DA80 passes
+/// the selected actor/organization's kingdom colour to the portrait VObject).
+fn portrait_team(battle: Option<&crate::session::Battle>, visible: bool) -> [u8; 3] {
+    let Some(b) = battle else { return crate::scene::NEUTRAL_TEAM };
+    let w = &b.world;
+    let color_of = |k: aa_play::KingdomId| {
+        w.kingdoms
+            .iter()
+            .find(|x| x.id == k)
+            .filter(|x| !x.independent)
+            .map_or(crate::scene::NEUTRAL_TEAM, |x| x.color)
+    };
+    if !visible {
+        return color_of(b.local);
+    }
+    match b.selection.first().copied() {
+        Some(aa_play::Unit::Actor(id)) => w.actor(id).and_then(|a| a.kingdom).map_or(crate::scene::NEUTRAL_TEAM, color_of),
+        Some(aa_play::Unit::Org(id)) => w.orgs.get(id as usize).map_or(crate::scene::NEUTRAL_TEAM, |o| color_of(o.kingdom)),
+        None => crate::scene::NEUTRAL_TEAM,
+    }
+}
+
 /// The portrait and banner views of this frame's draw list.
 #[allow(clippy::too_many_arguments)]
 pub fn update(
     mut commands: Commands,
     mut p: ResMut<Portraits>,
     battle: Option<Res<crate::session::Battle>>,
+    sun: Option<Res<crate::look::SceneSun>>,
     fx: Option<Res<crate::effects::FxData>>,
     mut initial: Local<Option<Warmup>>,
     mut draw: ResMut<UiDraw>,
@@ -369,6 +396,10 @@ pub fn update(
     // this battle, and never publish a portrait until the HUD asks for it.
     if let Some(b) = battle.as_ref().filter(|b| b.is_added()) {
         p.clear(&mut commands);
+        // Clear cached portraits when entering a new battle because biome
+        // texture variants (e.g. Arctic snow/breath overlays) can change.
+        p.models.clear();
+        p.loading = None;
         let first = b.world.actors.iter().find_map(|a| {
             if !a.alive || a.kingdom != Some(b.local) || a.org.is_some() {
                 return None;
@@ -379,7 +410,8 @@ pub fn update(
         });
         *initial = None;
         if let Some(model) = first {
-            p.request(&model, &front, Some(b));
+            let team = portrait_team(Some(b), false);
+            p.request(&model, team, &front, Some(b));
             *initial = warm_rect(&front.ui).map(|rect| Warmup { model, rect });
         }
     } else if battle.is_none() {
@@ -421,15 +453,17 @@ pub fn update(
         draw.portrait = None;
         return;
     };
+    let team = portrait_team(battle.as_deref(), visible);
+    let model_key = (model.clone(), team);
     let size = UVec2::new(((rect.r - rect.l).round() as u32).max(1), ((rect.b - rect.t).round() as u32).max(1));
-    if p.shown.as_ref().is_none_or(|(path, old_size)| path != model || size != *old_size) {
+    if p.shown.as_ref().is_none_or(|(old_key, old_size)| *old_key != model_key || size != *old_size) {
         p.clear(&mut commands);
-        let Some(m) = p.models.get(model).cloned() else {
-            p.request(model, &front, battle.as_deref());
+        let Some(m) = p.models.get(&model_key).cloned() else {
+            p.request(model, team, &front, battle.as_deref());
             draw.portrait = None;
             return;
         };
-        let key = (model.clone(), size);
+        let key = (model_key.clone(), size);
         let Some(m) = m else {
             draw.portrait = None;
             p.shown = Some(key);
@@ -449,8 +483,9 @@ pub fn update(
             m.camera.unwrap_or_else(|| fit::camera(m.min, m.max, size));
         let look = eye + dir;
         let up = if up.length_squared() > 0.5 { up } else { Vec3::Y };
-        // models face the camera's light: from the front, above
-        let to_light = ((eye - look).normalize_or_zero() + up * 0.6).normalize_or_zero();
+        // 0x5EA010 + 0x888E80 + 0x89B510: ModelVE creates a white
+        // NiDirectionalLight oriented to the world sun's direction.
+        let to_light = sun.as_deref().map_or_else(crate::look::sun_to_light, crate::look::SceneSun::to_light);
         for (_, mat) in &m.parts {
             if let Some(mut mm) = materials.get_mut(mat) {
                 mm.extension.params.sun = to_light.extend(1.0);
@@ -474,6 +509,7 @@ pub fn update(
                 RenderTarget::Image(image.clone().into()),
                 projection,
                 Transform::from_translation(eye).looking_at(look, up),
+                bevy::core_pipeline::tonemapping::Tonemapping::None,
                 Msaa::Off,
                 layer,
             ))
@@ -490,7 +526,7 @@ pub fn update(
     if selected != p.selected {
         p.selected = selected;
         p.player = selected.and_then(|unit| {
-            let model = p.models.get(model)?.as_ref()?.clone();
+            let model = p.models.get(&model_key)?.as_ref()?.clone();
             let cue = if front.ui.uvars.get_bool("UnitAcknowledgement") {
                 fx.as_deref().and_then(|fx| selected_clip(battle.as_deref()?, fx, unit))
             } else { None };

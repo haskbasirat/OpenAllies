@@ -410,6 +410,13 @@ fn replace(world: &mut World, old: ActorId, def: DefId, pos: Vec2, facing: f32) 
             r.hq = Some(new);
         }
     }
+    for b in world.books.actors.iter_mut() {
+        if let Some(t) = b.transport.as_mut()
+            && t.hq == Some(old)
+        {
+            t.hq = Some(new);
+        }
+    }
     let placed = world.books.actor(old).and_then(|b| b.placed);
     world.books.actor_mut(new).placed = placed;
     // 0x4D6130 -> 0x4D5EA0 -> 0x4DFF30: the replaced actor leaves its command group.
