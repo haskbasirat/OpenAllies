@@ -100,23 +100,104 @@ pub fn write_map(path: &str, chunks: &[ChunkSource<'_>], stale_bits: u64) -> aa_
 /// writer, keeping its chunk order, encodings and stale flag bits. For a
 /// shipped map the result is the file itself (tests/shipped_maps.rs).
 pub fn rewrite_map(path: &str, file: &[u8]) -> Result<Vec<u8>, String> {
-    let stale = stale_flag_bits(file).ok_or_else(|| format!("{path}: not a version 2 map file with one flags value"))?;
-    let archive = aa_mapworld::MapArchive::from_bytes(file.to_vec()).map_err(|e| format!("{path}: {e}"))?;
+    replace_chunks(path, file, &[])
+}
+
+/// Replaces named chunk payloads in `file` while preserving every other chunk's
+/// order, compression flag, and the file's stale flag bits. Passing an empty
+/// `replacements` slice reproduces `file` byte-for-byte on every shipped map.
+///
+/// If a replacement names a chunk not yet present in `file` (for example,
+/// adding `TRIGGERS` or `MAPSTRINGS` to a freshly generated map), it is
+/// inserted as a compressed chunk at its canonical native `.RMP` position.
+pub fn replace_chunks(
+    path: &str,
+    file: &[u8],
+    replacements: &[(&str, &[u8])],
+) -> Result<Vec<u8>, String> {
+    let stale = stale_flag_bits(file)
+        .ok_or_else(|| format!("{path}: not a version 2 map file with one flags value"))?;
+    let archive =
+        aa_mapworld::MapArchive::from_bytes(file.to_vec()).map_err(|e| format!("{path}: {e}"))?;
     let decoded = archive
         .directory()
         .iter()
         .map(|row| archive.decode_chunk(&row.name, u64::MAX))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("{path}: {e}"))?;
-    let sources: Vec<ChunkSource<'_>> = decoded
+    let mut sources: Vec<ChunkSource<'_>> = decoded
         .iter()
-        .map(|c| ChunkSource {
-            name: &c.directory.name,
-            compressed: c.encoding == aa_mapworld::archive::Encoding::Zlib,
-            payload: &c.bytes,
+        .map(|c| {
+            let payload = replacements
+                .iter()
+                .rev()
+                .find(|&&(name, _)| name == c.directory.name)
+                .map_or(c.bytes.as_slice(), |&(_, bytes)| bytes);
+            ChunkSource {
+                name: &c.directory.name,
+                compressed: c.encoding == aa_mapworld::archive::Encoding::Zlib,
+                payload,
+            }
         })
         .collect();
+    for &(name, payload) in replacements {
+        if sources.iter().any(|s| s.name == name) {
+            continue;
+        }
+        let insert_at = canonical_insert_index(&sources, name);
+        sources.insert(
+            insert_at,
+            ChunkSource {
+                name,
+                compressed: name != "MAP",
+                payload,
+            },
+        );
+    }
     write_map(path, &sources, stale).map_err(|e| e.to_string())
+}
+
+/// Canonical `.RMP` chunk ordering matching native map save (`0x4F2DB0`).
+const CANONICAL_CHUNK_ORDER: &[&str] = &[
+    "MAP",
+    "MAP_HEADER",
+    "GWORLD",
+    "RULES",
+    "TERRAIN",
+    "HEIGHT_MAP",
+    "MOUNTAIN_HEIGHT_MAP",
+    "IDMGR",
+    "RESTRICTION_GROUPS",
+    "TEAMS",
+    "OBJECTIVES",
+    "KINGDOMS",
+    "METAGAME",
+    "USED_REQUIRED_OBJECTS",
+    "USED_REQUIRED_OBJECTS_INDEX",
+    "STATIC_THINGS",
+    "DYNAMIC_THINGS",
+    "DYNAMIC_THINGS_INDEX",
+    "TRIGGERS",
+    "DENIZEN_GROUPS",
+    "SUN",
+    "UPDATABLES",
+    "MISC_DATA",
+    "MAPSTRINGS",
+];
+
+pub(crate) fn canonical_insert_index(existing: &[ChunkSource<'_>], name: &str) -> usize {
+    let Some(rank) = CANONICAL_CHUNK_ORDER.iter().position(|&n| n == name) else {
+        return existing.len();
+    };
+    existing
+        .iter()
+        .position(|s| {
+            CANONICAL_CHUNK_ORDER
+                .iter()
+                .position(|&n| n == s.name)
+                .is_some_and(|r| r > rank)
+        })
+        .unwrap_or(existing.len())
 }
 
 #[cfg(test)]

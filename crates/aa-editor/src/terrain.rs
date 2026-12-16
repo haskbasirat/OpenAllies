@@ -7,7 +7,13 @@ use crate::{
     height::{
         self, BrushShape, DirtyRect, HeightBrush, HeightLayer, SHARED_WATER_AREA, WaterDepthBrush,
     },
-    map_file::{ChunkSource, write_map},
+    map_file::{ChunkSource, canonical_insert_index, stale_flag_bits, write_map},
+    triggers::{
+        AreaInfo, AreaShape, CameraInfo, ComparisonOp, ConditionMode, ElementSection, KingdomInfo,
+        LocalizationMode, MapStringsLayer, NamedThingInfo, ObjectiveInfo, ParameterValue,
+        TimerInfo, TriggerLayerSnapshot, TriggersChunk, TriggersLayer, TypedParamValue,
+        UpdatablesLayer, UpdatablesSnapshot, decode_kingdoms_info, decode_objectives_chunk,
+    },
 };
 use aa_mapworld::{
     Chunk, IdManagerState, Inventory, MapArchive,
@@ -138,6 +144,10 @@ pub struct EditDelta {
     pub overlay_heights: Vec<(usize, u32)>,
     /// `(placement_index, prior_placement_state)`
     pub placements: Vec<(usize, PlacementState)>,
+    /// Pre-edit trigger + map-string snapshot (swapped symmetrically on undo/redo).
+    pub triggers: Option<TriggerLayerSnapshot>,
+    /// Pre-edit `UPDATABLES` snapshot (swapped symmetrically on area add/delete).
+    pub updatables: Option<UpdatablesSnapshot>,
 }
 
 impl EditDelta {
@@ -148,6 +158,8 @@ impl EditDelta {
             && self.base_flags.is_empty()
             && self.overlay_heights.is_empty()
             && self.placements.is_empty()
+            && self.triggers.is_none()
+            && self.updatables.is_none()
     }
 
     /// Merge another stamp's delta into this stroke, keeping only the earliest
@@ -159,6 +171,12 @@ impl EditDelta {
         merge_entries(&mut self.base_flags, other.base_flags);
         merge_entries(&mut self.overlay_heights, other.overlay_heights);
         merge_entries(&mut self.placements, other.placements);
+        if self.triggers.is_none() {
+            self.triggers = other.triggers;
+        }
+        if self.updatables.is_none() {
+            self.updatables = other.updatables;
+        }
     }
 }
 
@@ -183,12 +201,17 @@ fn merge_entries<V>(dst: &mut Vec<(usize, V)>, src: Vec<(usize, V)>) {
 
 pub struct Document {
     chunks: Vec<Chunk>,
+    stale_flag_bits: u64,
+    world_version: u32,
     terrain: usize,
     height_map_chunk: Option<usize>,
     mountain_map_chunk: Option<usize>,
     dynamic_things_chunk: Option<usize>,
     dynamic_things_index_chunk: Option<usize>,
     idmgr_chunk: Option<usize>,
+    triggers_chunk: Option<usize>,
+    mapstrings_chunk: Option<usize>,
+    updatables_chunk: Option<usize>,
     world_extents_bits: [u32; 2],
     tile_offset: usize,
     suffix_offset: usize,
@@ -209,6 +232,10 @@ pub struct Document {
     base_height: Option<HeightLayer>,
     overlay_height: Option<HeightLayer>,
     actors: Option<ActorsLayer>,
+    triggers: TriggersLayer,
+    updatables: Option<UpdatablesLayer>,
+    objectives: Vec<ObjectiveInfo>,
+    kingdoms: Vec<KingdomInfo>,
 }
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -234,6 +261,7 @@ impl Document {
         bytes: Vec<u8>,
         info_for: impl Fn(&str) -> VariationInfo,
     ) -> Result<Self, String> {
+        let stale_bits = stale_flag_bits(&bytes).unwrap_or(0);
         let archive = MapArchive::from_bytes(bytes).map_err(err)?;
         let mut budget = MAX_DECODED;
         let chunks: Vec<_> = archive
@@ -291,15 +319,46 @@ impl Document {
         let dynamic_things_chunk = find_chunk("DYNAMIC_THINGS");
         let dynamic_things_index_chunk = find_chunk("DYNAMIC_THINGS_INDEX");
         let idmgr_chunk = find_chunk("IDMGR");
+        let triggers_chunk = find_chunk("TRIGGERS");
+        let mapstrings_chunk = find_chunk("MAPSTRINGS");
+        let updatables_chunk = find_chunk("UPDATABLES");
+        let world_version = find_chunk("GWORLD")
+            .and_then(|idx| chunks[idx].bytes.get(..4))
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .unwrap_or(28);
+        let triggers = TriggersLayer::decode(
+            triggers_chunk.map(|i| chunks[i].bytes.as_slice()),
+            mapstrings_chunk.map(|i| chunks[i].bytes.as_slice()),
+            "English",
+        )?;
+        let updatables = match updatables_chunk {
+            Some(idx) => Some(UpdatablesLayer::decode(&chunks[idx].bytes, world_version)?),
+            None => None,
+        };
+        let objectives = find_chunk("OBJECTIVES")
+            .and_then(|idx| {
+                decode_objectives_chunk(&chunks[idx].bytes, Some(triggers.map_strings())).ok()
+            })
+            .unwrap_or_default();
+        let kingdoms = find_chunk("KINGDOMS")
+            .map(|idx| {
+                decode_kingdoms_info(&chunks[idx], world_version, Some(triggers.map_strings()))
+            })
+            .unwrap_or_default();
 
         let mut doc = Self {
             chunks,
+            stale_flag_bits: stale_bits,
+            world_version,
             terrain,
             height_map_chunk,
             mountain_map_chunk,
             dynamic_things_chunk,
             dynamic_things_index_chunk,
             idmgr_chunk,
+            triggers_chunk,
+            mapstrings_chunk,
+            updatables_chunk,
             world_extents_bits,
             tile_offset: t.tile_data_offset,
             suffix_offset: t.suffix_offset,
@@ -320,15 +379,20 @@ impl Document {
             base_height,
             overlay_height,
             actors: None,
+            triggers,
+            updatables,
+            objectives,
+            kingdoms,
         };
 
         if let (Some(dt), Some(dti), Some(idmgr)) =
             (dynamic_things_chunk, dynamic_things_index_chunk, idmgr_chunk)
         {
-            let actors = ActorsLayer::decode(
+            let actors = ActorsLayer::decode_with_version(
                 &doc.chunks[dt],
                 &doc.chunks[dti],
                 &doc.chunks[idmgr],
+                world_version,
                 |wx, wy| doc.ground_height_at_world(wx, wy),
             )?;
             doc.actors = Some(actors);
@@ -388,6 +452,54 @@ impl Document {
         self.actors.as_ref()
     }
 
+    pub fn triggers(&self) -> &TriggersLayer {
+        &self.triggers
+    }
+
+    pub fn world_version(&self) -> u32 {
+        self.world_version
+    }
+
+    /// List all active named Map Areas (`GArea`, class 6).
+    pub fn areas(&self) -> Vec<AreaInfo> {
+        self.actors
+            .as_ref()
+            .map(|a| a.areas(Some(self.triggers.map_strings())))
+            .unwrap_or_default()
+    }
+
+    /// List all active Cameras (`GCamera`, class 7) for trigger pickers.
+    pub fn cameras(&self) -> Vec<CameraInfo> {
+        self.actors
+            .as_ref()
+            .map(|a| a.cameras(Some(self.triggers.map_strings())))
+            .unwrap_or_default()
+    }
+
+    /// Read-only `OBJECTIVES` definitions for trigger `mi_objective` pickers.
+    pub fn objectives(&self) -> &[ObjectiveInfo] {
+        &self.objectives
+    }
+
+    /// Read-only `KINGDOMS` slots for trigger `mi_kingdom_*` pickers.
+    pub fn kingdoms(&self) -> &[KingdomInfo] {
+        &self.kingdoms
+    }
+
+    /// All active named placements (`ThingState::name` non-empty).
+    pub fn named_things(&self) -> Vec<NamedThingInfo> {
+        self.actors
+            .as_ref()
+            .map(ActorsLayer::named_things)
+            .unwrap_or_default()
+    }
+
+    /// Inspect all timer elements (`activation_time`, `game_counter_show`,
+    /// `game_counter_hide`) across the scenario's triggers.
+    pub fn timers(&self) -> Vec<TimerInfo> {
+        self.triggers.timers()
+    }
+
     /// Total count of active differences across all layers (0 iff the map is
     /// restored to its exact original state).
     pub fn changes(&self) -> usize {
@@ -396,6 +508,12 @@ impl Document {
             + self.base_height.as_ref().map_or(0, HeightLayer::changes)
             + self.overlay_height.as_ref().map_or(0, HeightLayer::changes)
             + self.actors.as_ref().map_or(0, ActorsLayer::changes)
+            + self.triggers.changes()
+            + usize::from(
+                self.updatables
+                    .as_ref()
+                    .is_some_and(UpdatablesLayer::is_dirty),
+            )
     }
 
     pub fn terrain_changes(&self) -> usize {
@@ -409,6 +527,10 @@ impl Document {
 
     pub fn actor_changes(&self) -> usize {
         self.actors.as_ref().map_or(0, ActorsLayer::changes)
+    }
+
+    pub fn trigger_changes(&self) -> usize {
+        self.triggers.changes()
     }
 
     pub fn editable(&self, brush: u16) -> bool {
@@ -472,8 +594,20 @@ impl Document {
                 for w in r.facing_bits {
                     mix(&mut h, u64::from(w));
                 }
+                if let Some(ov) = &r.area_override {
+                    for b in ov.thing_id.bytes().chain(ov.thing_name.bytes()) {
+                        mix(&mut h, u64::from(b));
+                    }
+                    for &u in &ov.tail.label_utf16 {
+                        mix(&mut h, u64::from(u));
+                    }
+                    for w in ov.tail.shape_words {
+                        mix(&mut h, u64::from(w));
+                    }
+                }
             }
         }
+        self.triggers.mix_fingerprint(&mut h);
         h
     }
 
@@ -1294,6 +1428,463 @@ impl Document {
             .filter(|(_, r)| !r.deleted)
     }
 
+    // -----------------------------------------------------------------------
+    // Trigger & MapStrings editing (unified with EditDelta Undo/Redo)
+
+    /// Execute an arbitrary transactional edit on the [`TriggersLayer`],
+    /// returning an [`EditDelta`] for unified Undo/Redo (or rolling back on error).
+    pub fn edit_triggers<R>(
+        &mut self,
+        f: impl FnOnce(&mut TriggersLayer) -> Result<R, String>,
+    ) -> Result<(R, EditDelta), String> {
+        let mut before = self.triggers.snapshot();
+        match f(&mut self.triggers) {
+            Ok(res) => {
+                let after = self.triggers.snapshot();
+                let delta = if before == after {
+                    EditDelta::default()
+                } else {
+                    EditDelta {
+                        triggers: Some(before),
+                        ..Default::default()
+                    }
+                };
+                Ok((res, delta))
+            }
+            Err(e) => {
+                self.triggers.swap_snapshot(&mut before);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn add_trigger(&mut self, name: &str, description: &str) -> (usize, EditDelta) {
+        let before = self.triggers.snapshot();
+        let idx = self.triggers.add_trigger(name, description);
+        (
+            idx,
+            EditDelta {
+                triggers: Some(before),
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn delete_trigger(&mut self, index: usize) -> Result<EditDelta, String> {
+        self.edit_triggers(|t| t.delete_trigger(index).map(|_| ()))
+            .map(|(_, d)| d)
+    }
+
+    pub fn duplicate_trigger(&mut self, index: usize) -> Result<(usize, EditDelta), String> {
+        self.edit_triggers(|t| t.duplicate_trigger(index))
+    }
+
+    pub fn reorder_trigger(&mut self, from: usize, to: usize) -> Result<EditDelta, String> {
+        self.edit_triggers(|t| t.reorder_trigger(from, to))
+            .map(|(_, d)| d)
+    }
+
+    pub fn rename_trigger(&mut self, index: usize, name: &str) -> Result<EditDelta, String> {
+        self.edit_triggers(|t| t.rename_trigger(index, name))
+            .map(|(_, d)| d)
+    }
+
+    pub fn set_trigger_description(
+        &mut self,
+        index: usize,
+        desc: &str,
+    ) -> Result<EditDelta, String> {
+        self.edit_triggers(|t| t.set_trigger_description(index, desc))
+            .map(|(_, d)| d)
+    }
+
+    pub fn set_trigger_enabled(
+        &mut self,
+        index: usize,
+        enabled: bool,
+    ) -> Result<EditDelta, String> {
+        self.edit_triggers(|t| t.set_trigger_enabled(index, enabled))
+            .map(|(_, d)| d)
+    }
+
+    pub fn set_trigger_repeat(
+        &mut self,
+        index: usize,
+        repeat: bool,
+    ) -> Result<EditDelta, String> {
+        self.edit_triggers(|t| t.set_trigger_repeat(index, repeat))
+            .map(|(_, d)| d)
+    }
+
+    pub fn set_trigger_condition_mode(
+        &mut self,
+        index: usize,
+        mode: ConditionMode,
+    ) -> Result<EditDelta, String> {
+        self.edit_triggers(|t| t.set_trigger_condition_mode(index, mode))
+            .map(|(_, d)| d)
+    }
+
+    pub fn set_trigger_activation_time(
+        &mut self,
+        index: usize,
+        seconds: f32,
+    ) -> Result<EditDelta, String> {
+        self.edit_triggers(|t| t.set_trigger_activation_time(index, seconds))
+            .map(|(_, d)| d)
+    }
+
+    pub fn set_trigger_run_immediately(&mut self, index: usize) -> Result<EditDelta, String> {
+        self.edit_triggers(|t| t.set_trigger_run_immediately(index))
+            .map(|(_, d)| d)
+    }
+
+    pub fn add_trigger_element(
+        &mut self,
+        trigger_index: usize,
+        section: ElementSection,
+        opcode: u32,
+    ) -> Result<(usize, EditDelta), String> {
+        self.edit_triggers(|t| t.add_element(trigger_index, section, opcode))
+    }
+
+    pub fn replace_trigger_element(
+        &mut self,
+        trigger_index: usize,
+        section: ElementSection,
+        element_index: usize,
+        new_opcode: u32,
+    ) -> Result<EditDelta, String> {
+        self.edit_triggers(|t| t.replace_element(trigger_index, section, element_index, new_opcode))
+            .map(|(_, d)| d)
+    }
+
+    pub fn remove_trigger_element(
+        &mut self,
+        trigger_index: usize,
+        section: ElementSection,
+        element_index: usize,
+    ) -> Result<EditDelta, String> {
+        self.edit_triggers(|t| {
+            t.remove_element(trigger_index, section, element_index)
+                .map(|_| ())
+        })
+        .map(|(_, d)| d)
+    }
+
+    pub fn reorder_trigger_element(
+        &mut self,
+        trigger_index: usize,
+        section: ElementSection,
+        from: usize,
+        to: usize,
+    ) -> Result<EditDelta, String> {
+        self.edit_triggers(|t| t.reorder_element(trigger_index, section, from, to))
+            .map(|(_, d)| d)
+    }
+
+    pub fn invert_trigger_condition(
+        &mut self,
+        trigger_index: usize,
+        condition_index: usize,
+    ) -> Result<(bool, EditDelta), String> {
+        self.edit_triggers(|t| t.invert_condition(trigger_index, condition_index))
+    }
+
+    pub fn set_trigger_parameter(
+        &mut self,
+        trigger_index: usize,
+        section: ElementSection,
+        element_index: usize,
+        param_index: usize,
+        value: &TypedParamValue,
+    ) -> Result<EditDelta, String> {
+        self.edit_triggers(|t| {
+            t.set_parameter(trigger_index, section, element_index, param_index, value)
+        })
+        .map(|(_, d)| d)
+    }
+
+    pub fn set_trigger_parameter_raw(
+        &mut self,
+        trigger_index: usize,
+        section: ElementSection,
+        element_index: usize,
+        param_index: usize,
+        item_name: &str,
+        value: ParameterValue,
+    ) -> Result<EditDelta, String> {
+        self.edit_triggers(|t| {
+            t.set_parameter_raw(
+                trigger_index,
+                section,
+                element_index,
+                param_index,
+                item_name,
+                value,
+            )
+        })
+        .map(|(_, d)| d)
+    }
+
+    pub fn set_trigger_localized_text(
+        &mut self,
+        trigger_index: usize,
+        section: ElementSection,
+        element_index: usize,
+        param_index: usize,
+        text: &str,
+    ) -> Result<(String, EditDelta), String> {
+        self.edit_triggers(|t| {
+            t.set_localized_parameter_text(trigger_index, section, element_index, param_index, text)
+        })
+    }
+
+    pub fn set_trigger_variable(&mut self, name: &str, value: f32) -> Result<EditDelta, String> {
+        self.edit_triggers(|t| t.set_variable(name, value))
+            .map(|(_, d)| d)
+    }
+
+    pub fn rename_trigger_variable(
+        &mut self,
+        old_name: &str,
+        new_name: &str,
+        update_references: bool,
+    ) -> Result<EditDelta, String> {
+        self.edit_triggers(|t| t.rename_variable(old_name, new_name, update_references))
+            .map(|(_, d)| d)
+    }
+
+    pub fn remove_trigger_variable(&mut self, name: &str) -> EditDelta {
+        self.edit_triggers(|t| Ok(t.remove_variable(name)))
+            .map(|(_, d)| d)
+            .unwrap_or_default()
+    }
+
+    pub fn add_timer_condition(
+        &mut self,
+        trigger_index: usize,
+        op: ComparisonOp,
+        seconds: f32,
+    ) -> Result<(usize, EditDelta), String> {
+        self.edit_triggers(|t| t.add_timer_condition(trigger_index, op, seconds))
+    }
+
+    pub fn add_countdown_counter_action(
+        &mut self,
+        trigger_index: usize,
+        seconds: f32,
+    ) -> Result<(usize, EditDelta), String> {
+        self.edit_triggers(|t| t.add_countdown_counter_action(trigger_index, seconds))
+    }
+
+    pub fn set_map_string(&mut self, key: &str, text: &str) -> Result<EditDelta, String> {
+        self.edit_triggers(|t| t.set_map_string(key, text))
+            .map(|(_, d)| d)
+    }
+
+    pub fn remove_map_string(&mut self, key: &str) -> EditDelta {
+        self.edit_triggers(|t| Ok(t.remove_map_string(key)))
+            .map(|(_, d)| d)
+            .unwrap_or_default()
+    }
+
+    // -----------------------------------------------------------------------
+    // Named Map Area (GArea, class 6) editing (unified with EditDelta Undo/Redo)
+
+    /// Add a circular Map Area (`circle_area`) at world `(wx, wy)` with `radius`
+    /// metres. Allocates a fresh GTID in `IDMGR` and registers it in `UPDATABLES`.
+    pub fn add_circle_area(
+        &mut self,
+        label: &str,
+        wx: f32,
+        wy: f32,
+        radius: f32,
+    ) -> Result<(usize, EditDelta), String> {
+        self.add_area_inner(
+            label,
+            wx,
+            wy,
+            -std::f32::consts::FRAC_PI_2,
+            AreaShape::Circle { radius },
+        )
+    }
+
+    /// Add a rectangular Map Area (`box_area`) centered at world `(wx, wy)` with
+    /// `width` × `height` metres and rotation `yaw` radians.
+    pub fn add_box_area(
+        &mut self,
+        label: &str,
+        wx: f32,
+        wy: f32,
+        width: f32,
+        height: f32,
+        yaw: f32,
+    ) -> Result<(usize, EditDelta), String> {
+        self.add_area_inner(label, wx, wy, yaw, AreaShape::Box { width, height })
+    }
+
+    fn add_area_inner(
+        &mut self,
+        label: &str,
+        wx: f32,
+        wy: f32,
+        yaw: f32,
+        shape: AreaShape,
+    ) -> Result<(usize, EditDelta), String> {
+        let _ = shape.to_shape68()?;
+        let [ew, eh] = self.world_extents();
+        let margin = self.tile_size();
+        let wx = wx.clamp(margin, (ew - margin).max(margin));
+        let wy = wy.clamp(margin, (eh - margin).max(margin));
+        let z = self.ground_height_at_world(wx, wy);
+        if self.actors.is_none() {
+            return Err("Scenario has no placement layer".into());
+        }
+        let prev_upd = self.updatables.as_ref().map(UpdatablesLayer::snapshot);
+        let upd_id = self
+            .updatables
+            .as_mut()
+            .and_then(UpdatablesLayer::register_area);
+        let res = self
+            .actors
+            .as_mut()
+            .unwrap()
+            .add_area(label, wx, wy, z, yaw, shape, upd_id);
+        match res {
+            Ok((idx, prior)) => Ok((
+                idx,
+                EditDelta {
+                    placements: vec![(idx, prior)],
+                    updatables: prev_upd.filter(|_| upd_id.is_some()),
+                    ..Default::default()
+                },
+            )),
+            Err(e) => {
+                if let (Some(u), Some(mut snap)) = (self.updatables.as_mut(), prev_upd) {
+                    u.swap_snapshot(&mut snap);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Move a named Map Area (`GArea`, class 6) to world `(wx, wy)`.
+    pub fn move_area(
+        &mut self,
+        placement_index: usize,
+        wx: f32,
+        wy: f32,
+    ) -> Result<EditDelta, String> {
+        let is_area = self
+            .actors
+            .as_ref()
+            .and_then(|a| a.get(placement_index))
+            .is_some_and(PlacedRecord::is_area);
+        if !is_area {
+            return Err(format!("Placement {placement_index} is not a Map Area"));
+        }
+        Ok(self.move_placement(placement_index, wx, wy))
+    }
+
+    /// Resize or change the shape of a named Map Area (`GArea`, class 6).
+    pub fn resize_area(
+        &mut self,
+        placement_index: usize,
+        shape: AreaShape,
+    ) -> Result<EditDelta, String> {
+        let actors = self
+            .actors
+            .as_mut()
+            .ok_or_else(|| "Scenario has no placement layer".to_owned())?;
+        let changed = actors.resize_area(placement_index, shape)?;
+        Ok(EditDelta {
+            placements: changed.into_iter().collect(),
+            ..Default::default()
+        })
+    }
+
+    /// Rotate a named Map Area (`GArea`, class 6) to `yaw` radians.
+    pub fn rotate_area(&mut self, placement_index: usize, yaw: f32) -> Result<EditDelta, String> {
+        let is_area = self
+            .actors
+            .as_ref()
+            .and_then(|a| a.get(placement_index))
+            .is_some_and(PlacedRecord::is_area);
+        if !is_area {
+            return Err(format!("Placement {placement_index} is not a Map Area"));
+        }
+        Ok(self.rotate_placement(placement_index, yaw))
+    }
+
+    /// Rename a named Map Area's display label (`GArea`, class 6).
+    pub fn rename_area(
+        &mut self,
+        placement_index: usize,
+        new_label: &str,
+    ) -> Result<EditDelta, String> {
+        let actors = self
+            .actors
+            .as_mut()
+            .ok_or_else(|| "Scenario has no placement layer".to_owned())?;
+        let changed = actors.rename_area(placement_index, new_label, None)?;
+        Ok(EditDelta {
+            placements: changed.into_iter().collect(),
+            ..Default::default()
+        })
+    }
+
+    /// Delete a named Map Area (`GArea`, class 6). When `force` is `false`,
+    /// refuses deletion if any trigger references this area's GTID (matching
+    /// native `54C200` protection).
+    pub fn delete_area(
+        &mut self,
+        placement_index: usize,
+        force: bool,
+    ) -> Result<EditDelta, String> {
+        let gtid = {
+            let actors = self
+                .actors
+                .as_ref()
+                .ok_or_else(|| "Scenario has no placement layer".to_owned())?;
+            let rec = actors
+                .get(placement_index)
+                .ok_or_else(|| format!("Placement index {placement_index} out of bounds"))?;
+            if !rec.is_area() {
+                return Err(format!("Placement {placement_index} is not a Map Area"));
+            }
+            rec.serialized_id
+        };
+        if !force {
+            let refs = self.triggers.triggers_referencing_area(gtid);
+            if !refs.is_empty() {
+                let names: Vec<String> = refs.into_iter().map(|(_, _, n)| n).collect();
+                return Err(format!(
+                    "Area (GTID {gtid}) is referenced by trigger(s): {}",
+                    names.join(", ")
+                ));
+            }
+        }
+        let actors = self.actors.as_mut().unwrap();
+        let Some((idx, prior, upd_id)) = actors.delete_area(placement_index)? else {
+            return Ok(EditDelta::default());
+        };
+        let mut prev_upd = None;
+        if let (Some(u), Some(uid)) = (self.updatables.as_mut(), upd_id)
+            && uid >= 0
+            && u.supports_area_registration()
+        {
+            let snap = u.snapshot();
+            u.unregister_area(uid);
+            prev_upd = Some(snap);
+        }
+        Ok(EditDelta {
+            placements: vec![(idx, prior)],
+            updatables: prev_upd,
+            ..Default::default()
+        })
+    }
+
     /// Apply `delta` in-place, swapping every stored field with the document's
     /// previous state. Calling this once undoes a stroke; calling it again
     /// redoes the exact same stroke. Returns the affected tile bounding box.
@@ -1363,6 +1954,12 @@ impl Document {
                 actors.swap_state(*idx, state);
             }
         }
+        if let Some(snap) = delta.triggers.as_mut() {
+            self.triggers.swap_snapshot(snap);
+        }
+        if let (Some(u), Some(snap)) = (self.updatables.as_mut(), delta.updatables.as_mut()) {
+            u.swap_snapshot(snap);
+        }
 
         let expanded_tile = tile_dirty.map(|d| DirtyRect {
             x0: d.x0.saturating_sub(1),
@@ -1431,7 +2028,21 @@ impl Document {
             None
         };
 
-        let sources: Vec<_> = self
+        let triggers_bytes = self
+            .triggers
+            .is_triggers_dirty()
+            .then(|| self.triggers.encode_triggers());
+        let mapstrings_bytes = self
+            .triggers
+            .is_mapstrings_dirty()
+            .then(|| self.triggers.encode_mapstrings());
+        let updatables_bytes = self
+            .updatables
+            .as_ref()
+            .filter(|u| u.is_dirty())
+            .map(UpdatablesLayer::encode);
+
+        let mut sources: Vec<_> = self
             .chunks
             .iter()
             .enumerate()
@@ -1460,6 +2071,18 @@ impl Document {
                     && let Some((_, _, idmgr)) = encoded_actors.as_ref()
                 {
                     idmgr
+                } else if self.triggers_chunk == Some(i)
+                    && let Some(buf) = triggers_bytes.as_deref()
+                {
+                    buf
+                } else if self.mapstrings_chunk == Some(i)
+                    && let Some(buf) = mapstrings_bytes.as_deref()
+                {
+                    buf
+                } else if self.updatables_chunk == Some(i)
+                    && let Some(buf) = updatables_bytes.as_deref()
+                {
+                    buf
                 } else {
                     &c.bytes
                 };
@@ -1471,7 +2094,34 @@ impl Document {
             })
             .collect();
 
-        let bytes = write_map("edited.rmp", &sources, 0).map_err(err)?;
+        if self.triggers_chunk.is_none()
+            && let Some(buf) = triggers_bytes.as_deref()
+        {
+            let at = canonical_insert_index(&sources, "TRIGGERS");
+            sources.insert(
+                at,
+                ChunkSource {
+                    name: "TRIGGERS",
+                    compressed: true,
+                    payload: buf,
+                },
+            );
+        }
+        if self.mapstrings_chunk.is_none()
+            && let Some(buf) = mapstrings_bytes.as_deref()
+        {
+            let at = canonical_insert_index(&sources, "MAPSTRINGS");
+            sources.insert(
+                at,
+                ChunkSource {
+                    name: "MAPSTRINGS",
+                    compressed: true,
+                    payload: buf,
+                },
+            );
+        }
+
+        let bytes = write_map("edited.rmp", &sources, self.stale_flag_bits).map_err(err)?;
         let archive = MapArchive::from_bytes(bytes.clone()).map_err(err)?;
 
         let decoded_terrain = archive.decode_chunk("TERRAIN", MAX_DECODED).map_err(err)?;
@@ -1524,6 +2174,24 @@ impl Document {
             {
                 return Err("Placement ID manager verification failed".into());
             }
+        }
+        if triggers_bytes.is_some() {
+            let chunk = archive.decode_chunk("TRIGGERS", MAX_DECODED).map_err(err)?;
+            let decoded = TriggersChunk::decode(&chunk.bytes, LocalizationMode::External)?;
+            if decoded != *self.triggers.chunk() {
+                return Err("Trigger chunk verification failed".into());
+            }
+        }
+        if mapstrings_bytes.is_some() {
+            let chunk = archive.decode_chunk("MAPSTRINGS", MAX_DECODED).map_err(err)?;
+            let decoded = MapStringsLayer::decode(&chunk.bytes, "English")?;
+            if decoded.entries() != self.triggers.map_strings().entries() {
+                return Err("MAPSTRINGS verification failed".into());
+            }
+        }
+        if updatables_bytes.is_some() {
+            let chunk = archive.decode_chunk("UPDATABLES", MAX_DECODED).map_err(err)?;
+            let _ = UpdatablesLayer::decode(&chunk.bytes, self.world_version)?;
         }
         Ok(bytes)
     }
