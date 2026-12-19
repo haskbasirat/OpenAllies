@@ -458,6 +458,7 @@ pub fn update(
     mut flash: ResMut<ViewFlash>,
     time: Res<Time>,
 ) {
+    let _profile = crate::frame_profile::span(crate::frame_profile::OBJECTIVES);
     let Some(mut b) = battle else { return };
     if front.page != super::front::Page::Game || front.hud.is_none() {
         return;
@@ -780,8 +781,12 @@ pub fn update(
         if let Some(progress) = effect_progress(fade, now) {
             bars.push(black(aa_ui::layout::Rect { l: 0.0, t: 0.0, r: width, b: height }, progress, "WEFade"));
         }
-        for (i, q) in bars.into_iter().enumerate() {
-            draw.list.commands.insert(i, q);
+        if !bars.is_empty() {
+            for (i, q) in bars.into_iter().enumerate() {
+                draw.list.commands.insert(i, q);
+            }
+            draw.has_overlays = true;
+            draw.list_gen = draw.list_gen.wrapping_add(1);
         }
         // 0x5F35B0: on or coming in hides the UI (level 0x14); going out or off
         // gives it back (0x5F3620)

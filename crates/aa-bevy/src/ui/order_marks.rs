@@ -159,6 +159,7 @@ pub fn fill_waypoints(
     parts: Query<(&Aabb, &GlobalTransform)>,
     mut marks: ResMut<Waypoints>,
 ) {
+    let _profile = crate::frame_profile::span(crate::frame_profile::WAYPOINTS);
     let Some(b) = battle else {
         if !marks.marks.is_empty() {
             marks.marks.clear();

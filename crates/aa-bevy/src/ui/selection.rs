@@ -362,6 +362,7 @@ pub fn update(
     mut focus_q: Query<(&mut MeshMaterial3d<StandardMaterial>, &mut Visibility), (With<FocusDecal>, Without<Indicator>)>,
     (drawn_ground, terrain): (Option<Res<crate::camera::Ground>>, Option<Res<crate::scene::TerrainQuality>>),
 ) {
+    let _profile = crate::frame_profile::span(crate::frame_profile::SELECTION);
     let Some(b) = battle else { return };
     if b.is_added() {
         art.pool.clear();
@@ -704,6 +705,7 @@ pub fn cursor(
     mut meshes: ResMut<Assets<Mesh>>,
     mut sprite: Query<(&mut Transform, &mut MeshMaterial2d<ColorMaterial>, &mut Visibility), With<CursorSprite>>,
 ) {
+    let _profile = crate::frame_profile::span(crate::frame_profile::CURSOR);
     if !cursors.loaded {
         cursors.load(&front);
     }
@@ -711,7 +713,7 @@ pub fn cursor(
     let started = *cursors.started.get_or_insert_with(std::time::Instant::now);
     let Some(p) = front.pointer.pos.or(window.physical_cursor_position()) else {
         if let Some(e) = cursors.entity {
-            if let Ok((_, _, mut v)) = sprite.get_mut(e) {
+            if let Ok((_, _, mut v)) = sprite.get_mut(e) && *v != Visibility::Hidden {
                 *v = Visibility::Hidden;
             }
         }
@@ -758,7 +760,9 @@ pub fn cursor(
         cursors.last_ready = Some((path, entry, hot));
     }
     let Some((path, entry, hot)) = cursors.last_ready.clone() else { return };
-    opts.visible = false;
+    if opts.visible {
+        opts.visible = false;
+    }
     let mat = cursors
         .materials
         .entry(path)
@@ -771,11 +775,15 @@ pub fn cursor(
     let t = Transform::from_xyz(x.floor() + 0.5 * (size.x % 2.0), y.floor(), 999.0).with_scale(Vec3::new(size.x, size.y, 1.0));
     match cursors.entity.and_then(|e| sprite.get_mut(e).ok()) {
         Some((mut tf, mut m, mut v)) => {
-            *tf = t;
+            if *tf != t {
+                *tf = t;
+            }
             if m.0 != mat {
                 m.0 = mat;
             }
-            *v = Visibility::Visible;
+            if *v != Visibility::Visible {
+                *v = Visibility::Visible;
+            }
         }
         None => {
             let quad = meshes.add(Rectangle::new(1.0, 1.0));

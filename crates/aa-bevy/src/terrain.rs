@@ -67,6 +67,7 @@ pub(crate) fn scroll_clouds(
     scroll: Option<ResMut<CloudScroll>>,
     mut buffers: ResMut<Assets<ShaderBuffer>>,
 ) {
+    let _profile = crate::frame_profile::span(crate::frame_profile::SCENERY);
     let (Some(battle), Some(maps), Some(mut scroll)) = (battle, maps, scroll) else { return };
     if maps.0.cloud.is_none() {
         return;
@@ -143,8 +144,8 @@ struct Metadata {
     texels_per_meter: u32,
 }
 /// Terrain cells per spatial chunk (128 cells = 512 m; cuts static terrain
-/// draw calls and visibility culling overhead ~4x while keeping local
-/// `follow_ground` rebuilds fast).
+/// draw calls and visibility culling overhead ~4x while keeping frustum
+/// culling and local `follow_ground` rebuilds fast).
 const CHUNK_CELLS: u16 = 128;
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]

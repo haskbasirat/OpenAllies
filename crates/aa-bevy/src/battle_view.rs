@@ -1679,6 +1679,7 @@ struct TintedPart {
 /// The tint multiplies the material's colours or blends via `lirp` (`0x717E40`):
 /// each part of a tinted actor gets its own copy for as long as the tint lasts.
 fn apply_tints(mut commands: Commands, tints: Res<ActorTints>, views: Query<&ActorView>, mut parts: Query<(&mut MeshMaterial3d<OriginalMaterial>, Option<&mut TintedPart>)>, mut materials: ResMut<Assets<OriginalMaterial>>, mut any: Local<bool>) {
+    let _profile = crate::frame_profile::span(crate::frame_profile::TINTS);
     if tints.0.is_empty() && !*any {
         return;
     }

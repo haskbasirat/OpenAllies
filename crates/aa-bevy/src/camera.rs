@@ -526,6 +526,7 @@ pub fn update(
     mut requests: ResMut<CameraRequests>,
     mut cameras: Query<(&mut NativeCamera, &mut Transform)>,
 ) {
+    let _profile = crate::frame_profile::span(crate::frame_profile::CAMERA);
     // UVars (Data/UVars.tgi, options-dialog overrides)
     let uv = |name: &str, default: f32| front.as_ref().map(|f| f.ui.uvars.get_f32(name)).filter(|v| v.is_finite() && *v != 0.0).unwrap_or(default);
     let speed = uv("CameraScrollSpeed", 2.0);
@@ -733,7 +734,7 @@ pub fn update(
                     let next = Vec2::new(cam.target.x + sx * d.y + sy * d.x, cam.target.y + sy * d.y - sx * d.x);
                     cam.look_at(next, pad);
                 }
-            } else {
+            } else if cam.scrolling {
                 cam.scrolling = false;
             }
             // zoom: each wheel message over the world (43BC80 -> 7010F0)
@@ -790,10 +791,12 @@ pub fn update(
                 cam.set_zoom_7005f0(ZOOM_MAX);
                 stored = Some(cam.scale_zoom);
             }
-            if cam.zoom != zoom_before && std::env::var_os("AA_UI_CAMLOG").is_some() {
+            static CAMLOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let camlog = *CAMLOG.get_or_init(|| std::env::var_os("AA_UI_CAMLOG").is_some());
+            if cam.zoom != zoom_before && camlog {
                 info!("camera zoom {zoom_before} -> {} (wheel {notches:?}, pgup {}, pgdn {}, scale {})", cam.zoom, keys.pressed(KeyCode::PageUp), keys.pressed(KeyCode::PageDown), cam.scale_zoom);
             }
-        } else {
+        } else if cam.scrolling {
             cam.scrolling = false;
         }
         // 7005F0 -> 40E0A0: the requested zoom becomes UVar CameraScaleZoom
@@ -806,14 +809,23 @@ pub fn update(
         // the target follows the ground (ground-tracking byte +0x33C), but for
         // a scripted move in cutscene mode (0x6FE670)
         if track {
-            cam.target.z = height(cam.target.truncate());
+            let z = height(cam.target.truncate());
+            if cam.target.z != z {
+                cam.target.z = z;
+            }
         }
         let offset = cam.shake_offset();
         let eye = cam.eye() + offset;
-        if std::env::var_os("AA_UI_CAMLOG").is_some() && (time.elapsed_secs() * 2.0).fract() < time.delta_secs() * 2.0 {
+        static CAMLOG_EYE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *CAMLOG_EYE.get_or_init(|| std::env::var_os("AA_UI_CAMLOG").is_some())
+            && (time.elapsed_secs() * 2.0).fract() < time.delta_secs() * 2.0
+        {
             info!("camera target {:?} zoom {} eye {:?}", cam.target, cam.zoom, eye);
         }
-        *transform = Transform::from_translation(to_render(eye)).looking_at(to_render(cam.target + offset), Vec3::Y);
+        let next_tf = Transform::from_translation(to_render(eye)).looking_at(to_render(cam.target + offset), Vec3::Y);
+        if *transform != next_tf {
+            *transform = next_tf;
+        }
     }
 }
 

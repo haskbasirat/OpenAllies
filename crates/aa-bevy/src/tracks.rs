@@ -596,6 +596,7 @@ pub(crate) fn update(
     mut last_fade_rebuild: Local<f32>,
     mut was_empty: Local<bool>,
 ) {
+    let _profile = crate::frame_profile::span(crate::frame_profile::TRACKS);
     let Some(battle) = battle else { return };
     let tracks = &mut *tracks;
     if battle.is_added() {

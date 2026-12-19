@@ -428,6 +428,7 @@ pub fn update(
     mut images: ResMut<Assets<Image>>,
     mut cameras: Query<&mut Camera>,
 ) {
+    let _profile = crate::frame_profile::span(crate::frame_profile::PORTRAIT);
     // Prime the first offscreen 3D view while the battlefield is opening.
     // The local Corps is usually the first selection. Resolve the model from
     // this battle, and never publish a portrait until the HUD asks for it.

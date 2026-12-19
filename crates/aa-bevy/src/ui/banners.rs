@@ -408,10 +408,10 @@ impl BannerArt {
             return m.clone();
         }
         debug!("banners: compose {:?} {:?}", key.color, key.layers);
-        // Initialize transparent pixels to white (255,255,255,0) matching
-        // *BannerBase.png's transparent border texels so bilinear filtering +
-        // alpha test (> 130/255) preserves the native light-grey outer bevel.
-        let mut out = [255u8, 255, 255, 0].repeat(64 * 64);
+        // Transparent texels stay black: filtered samples at the alpha-test
+        // edge darken the frame's outer bevel like the original (white
+        // exterior RGB gave a light halo in S4/S5/S7).
+        let mut out = vec![0u8; 64 * 64 * 4];
         if let Some(pc) = self.layer(data, "Organizations/Banners/Shared/BannerPlayerColor.png") {
             for (i, p) in pc.pixels().enumerate() {
                 if p[3] >= 128 {
@@ -422,9 +422,9 @@ impl BannerArt {
                 }
             }
         }
-        for (idx, l) in key.layers.iter().enumerate() {
+        for l in &key.layers {
             let Some(img) = self.layer(data, l) else { continue };
-            stamp_decal(&mut out, &img, idx == 0);
+            stamp_decal(&mut out, &img);
         }
         let mut img = super::tex::make_image(64, 64, out, super::tex::Variant::default(), false);
         img.sampler = bevy::image::ImageSampler::linear();
@@ -449,13 +449,11 @@ pub fn relation_colors() -> [[f32; 3]; 4] {
 
 /// The badge is the final decal. Transparent texels leave the regiment's
 /// icon and rank beneath it intact (Banner.nif DecalPlane alpha test).
-fn stamp_decal(out: &mut [u8], img: &image::RgbaImage, copy_border_rgb: bool) {
+fn stamp_decal(out: &mut [u8], img: &image::RgbaImage) {
     for (dst, p) in out.chunks_exact_mut(4).zip(img.pixels()) {
         if p[3] > 130 {
             dst[..3].copy_from_slice(&p.0[..3]);
             dst[3] = 255;
-        } else if copy_border_rgb && dst[3] == 0 {
-            dst[..3].copy_from_slice(&p.0[..3]);
         }
     }
 }
@@ -543,7 +541,7 @@ mod badge_tests {
     fn badge_alpha_preserves_the_underlying_regiment_icon() {
         let mut out = [1, 2, 3, 255, 4, 5, 6, 255];
         let layer = image::RgbaImage::from_raw(2, 1, vec![9, 8, 7, 130, 6, 5, 4, 131]).unwrap();
-        stamp_decal(&mut out, &layer, false);
+        stamp_decal(&mut out, &layer);
         assert_eq!(out, [1, 2, 3, 255, 6, 5, 4, 255]);
         assert_eq!(badge_path("GBR\\Badge.png"), "Nations/GBR/Badge.png");
         assert_eq!(badge_path("/Nations/USA/Badge.png"), "Nations/USA/Badge.png");
@@ -626,7 +624,7 @@ mod badge_tests {
             }
             let hq = &parsed.things[&format!("regiment_{short}_hq_infantry")];
             let icon = active.find(hq.icon.as_deref().unwrap()).unwrap();
-            stamp_decal(&mut frame, &super::super::tex::read_art(&icon).unwrap(), false);
+            stamp_decal(&mut frame, &super::super::tex::read_art(&icon).unwrap());
             let mut distinct = std::collections::HashSet::new();
             for (i, name) in badges.iter().enumerate() {
                 let gold = i >= original.len();
@@ -636,7 +634,7 @@ mod badge_tests {
                 let image = super::super::tex::read_art(&path).unwrap();
                 assert_eq!(image.dimensions(), (64, 64), "{name}");
                 let mut out = frame.clone();
-                stamp_decal(&mut out, &image, false);
+                stamp_decal(&mut out, &image);
                 assert_ne!(out, frame, "empty badge {name}");
                 assert!(distinct.insert(out), "duplicate rendered badge {name}");
             }
@@ -661,6 +659,7 @@ pub fn update(
     mut meshes: ResMut<Assets<Mesh>>,
     mut entities: Query<(&mut Mesh3d, &mut Transform, &mut MeshMaterial3d<StandardMaterial>, &mut Visibility), With<BannerEntity>>,
 ) {
+    let _profile = crate::frame_profile::span(crate::frame_profile::BANNERS);
     let Some(b) = battle else { return };
     if !art.loaded {
         art.load(&front, &mut images, &mut materials, &mut meshes);

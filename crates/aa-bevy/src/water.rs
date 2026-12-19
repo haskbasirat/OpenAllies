@@ -393,6 +393,7 @@ fn changed_frame(clock: f32, seconds: f32, count: usize, shown: usize) -> Option
 /// supplies a scroll offset, the shader reads it directly. The enable bit
 /// keeps maps without clouds independent of the previous battle's buffer.
 pub fn flip(battle: Option<Res<crate::session::Battle>>, view: Option<ResMut<WaterView>>, scroll: Option<Res<crate::terrain::CloudScroll>>, mut materials: ResMut<Assets<OriginalMaterial>>) {
+    let _profile = crate::frame_profile::span(crate::frame_profile::SCENERY);
     let (Some(mut view), Some(battle)) = (view, battle) else { return };
     let clock = battle.world.time + crate::session::tick_fraction(&battle) * aa_play::DT;
     let enabled = scroll.is_some_and(|s| s.offset.is_some());

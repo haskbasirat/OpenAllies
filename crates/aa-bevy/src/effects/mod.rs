@@ -251,6 +251,7 @@ impl ActorTint {
 
 /// What the tints leave to the battle view this frame.
 pub fn publish_tints(state: Option<ResMut<FxState>>, mut out: ResMut<crate::battle_view::ActorTints>) {
+    let _profile = crate::frame_profile::span(crate::frame_profile::TINTS);
     let Some(mut state) = state else {
         if !out.0.is_empty() {
             out.0.clear();
@@ -1296,6 +1297,9 @@ pub struct FxState {
     last_scan_key: Option<(u64, usize, usize, usize)>,
     /// Last fog + effect count snapshot for which `fog_hidden` was recomputed.
     last_fog_key: Option<(u64, u64, Option<u32>, usize, usize, usize, usize)>,
+    /// Last snapshot for which `quads_mesh` was rebuilt and uploaded to the GPU.
+    quads_upload_key: Option<(u64, [u32; 3], [u32; 3], bool, usize, usize)>,
+    quads_upload_clock: f32,
 }
 
 fn poll_loading(
@@ -1460,6 +1464,8 @@ fn poll_loading(
         arrow_shown: None,
         last_scan_key: None,
         last_fog_key: None,
+        quads_upload_key: None,
+        quads_upload_clock: f32::NEG_INFINITY,
     });
     if std::env::var_os("AA_BEVY_FX_FRAMES").is_some() {
         info!("effects: battle set up in {:.1} ms", started.elapsed().as_secs_f32() * 1000.0);
@@ -3587,6 +3593,30 @@ impl FxState {
         }
         let view = self.view;
         let is_night = crate::look::is_night();
+        let upload_key = (
+            battle.world.tick,
+            view.eye.to_array().map(f32::to_bits),
+            view.back.to_array().map(f32::to_bits),
+            is_night,
+            self.effects.len(),
+            trailers.len(),
+        );
+        // Rebuild and upload the particle quad mesh at >=65 Hz (every frame at
+        // 60 Hz VSync, and immediately on sim ticks, camera movement, tracers,
+        // extrusions, or battle events) so 300-600 FPS frames do not re-upload
+        // the GPU vertex buffer every 2 ms when only idle ambient quads exist.
+        let quads_due = self.first_frame
+            || !self.tracers.is_empty()
+            || !self.extrusions.is_empty()
+            || !battle.frame_events.is_empty()
+            || self.quads_upload_key != Some(upload_key)
+            || (self.shore_clock - self.quads_upload_clock).abs() >= (1.0 / 65.0);
+        if !quads_due {
+            self.draw_decals(view, spawn, transforms);
+            return self.quads.len();
+        }
+        self.quads_upload_key = Some(upload_key);
+        self.quads_upload_clock = self.shore_clock;
         let viewer = battle.view_kingdom();
         let pos_visible = |p: Vec3| -> bool {
             aa_play::fog::point_view(&battle.world, viewer, Vec2::new(p.x, -p.z)) == aa_play::fog::TileView::Visible

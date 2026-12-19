@@ -267,6 +267,7 @@ pub(super) fn clear_doodads(
     mut meshes: ResMut<Assets<Mesh>>,
     mut transforms: Query<&mut Transform, With<MovingPart>>,
 ) {
+    let _profile = crate::frame_profile::span(crate::frame_profile::SCENERY);
     let (Some(battle), Some(mut batches)) = (battle, chunks) else { return };
     let world = &battle.world;
     let books = &world.books;

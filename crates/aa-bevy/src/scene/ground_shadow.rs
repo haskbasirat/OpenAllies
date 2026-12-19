@@ -2,7 +2,6 @@
 //! belongs to the same placement as its meshes, including on regrowth.
 use super::{DoodadChunkBuilder, DoodadChunks, SceneEntity, build_doodad_chunk_mesh};
 use crate::{camera, preload::ShadowType};
-use crate::ui::render::UiCamera;
 use aa_assets::{AssetStore, PreparedModel};
 use bevy::light::{CascadeShadowConfig, Cascades};
 use bevy::prelude::*;
@@ -68,16 +67,16 @@ pub(super) fn refresh(
 /// Bevy selects cascades by positive view depth. At zoom 2.1 the
 /// target is 327 m away and the level
 /// ground at the top of the viewport is already 370 m away. Hills and
-/// scripted views can use the entire frustum. Two fixed, overlapping slices
-/// keep the entire default zoom 1.0 viewport (135..186 m ground depth) inside
-/// cascade 0 with no mid-screen seam while covering the full frustum up to
-/// `camera::FAR` and cutting shadow culling and draw calls by one third.
+/// scripted views can use the entire frustum. Three fixed, overlapping slices
+/// preserve full near-camera shadow texel density across gameplay zooms (1.0
+/// and 1.5) while retaining Bevy's texel-snapped projection.
 pub(super) fn sun_cascades() -> CascadeShadowConfig {
     // The shader uses a strict < far_bound comparison.
     let far = camera::FAR + camera::NEAR;
+    let step = far / 3.0;
     CascadeShadowConfig {
         minimum_distance: 0.0,
-        bounds: vec![220.0, far],
+        bounds: vec![step, 2.0 * step, far],
         overlap_proportion: 0.1,
     }
 }
@@ -687,6 +686,7 @@ pub(super) fn append(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::render::UiCamera;
     use bevy::ecs::system::RunSystemOnce;
 
     #[test]

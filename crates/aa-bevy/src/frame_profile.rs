@@ -1,5 +1,11 @@
 //! Opt-in wall-clock timings. The clocks are independent of simulation speed,
 //! pauses and Bevy's cap on virtual time. Spans on different workers overlap.
+//!
+//! Besides the per-system spans, marker schedules between the main phases
+//! record the wall time of PreUpdate (with state transitions and the fixed
+//! loop), Update and PostUpdate, so time outside the spans can be attributed.
+use bevy::app::MainScheduleOrder;
+use bevy::ecs::schedule::ScheduleLabel;
 use bevy::prelude::*;
 use std::io::{BufWriter, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -14,8 +20,39 @@ pub const INPUT: usize = 5;
 pub const SIM: usize = 6;
 pub const VIEWS: usize = 7;
 pub const EFFECTS: usize = 8;
+pub const AUDIO: usize = 9;
+pub const SELECTION: usize = 10;
+pub const TRACKS: usize = 11;
+pub const BANNERS: usize = 12;
+pub const OBJECTIVES: usize = 13;
+pub const NAMES: usize = 14;
+pub const PORTRAIT: usize = 15;
+pub const CAMERA: usize = 16;
+pub const FOG: usize = 17;
+pub const ZONE: usize = 18;
+pub const WAYPOINTS: usize = 19;
+pub const GROUND: usize = 20;
+pub const TINTS: usize = 21;
+pub const CURSOR: usize = 22;
+pub const SCENERY: usize = 23;
+const SPANS: usize = 24;
+/// Column names after `update_us`, in `COSTS` order, then the phases.
+const NAMES_CSV: &str = "front_us,hud_us,draw_us,paint_us,map_us,input_us,sim_us,views_us,effects_us,\
+audio_us,selection_us,tracks_us,banners_us,objectives_us,names_us,portrait_us,camera_us,fog_us,zone_us,\
+waypoints_us,ground_us,tints_us,cursor_us,scenery_us,pre_phase_us,update_phase_us,post_phase_us,\
+pu_xform_us,pu_cam_us,pu_vis_us,pu_light_us,pu_tail_us,\
+r_prep_us,r_queue_us,r_prep_res_us,r_batch_us,r_bind_grp_us,r_draw_us,r_total_us";
+
 static ENABLED: AtomicBool = AtomicBool::new(false);
-static COSTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+static COSTS: [AtomicU64; SPANS] = [const { AtomicU64::new(0) }; SPANS];
+static START: AtomicU64 = AtomicU64::new(0);
+/// Microseconds since the epoch at the start of Update, PostUpdate and Last.
+static MARKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// PostUpdate sub-phase timestamps: [after_xform, after_cam, after_vis, after_light].
+static PU_MARKS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Render-thread sub-phase timestamps and durations (us).
+static R_MARKS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static R_DURS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 pub struct Span(usize, Instant);
 
@@ -30,6 +67,13 @@ impl Drop for Span {
     }
 }
 
+#[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
+struct MarkUpdate;
+#[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
+struct MarkPostUpdate;
+#[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
+struct MarkLast;
+
 pub fn install(app: &mut App) {
     let Some(path) = std::env::var_os("AA_FRAME_PROFILE") else { return };
     let Ok(file) = std::fs::File::create(&path) else {
@@ -37,31 +81,161 @@ pub fn install(app: &mut App) {
         return;
     };
     let mut out = BufWriter::with_capacity(64 * 1024, file);
-    let _ = writeln!(out, "frame,page,click,elapsed_us,update_us,front_us,hud_us,draw_us,paint_us,map_us,input_us,sim_us,views_us,effects_us");
+    let _ = writeln!(out, "frame,page,click,elapsed_us,update_us,{NAMES_CSV}");
     ENABLED.store(true, Relaxed);
     let mut last = Instant::now();
-    let first = std::sync::Arc::new(std::sync::OnceLock::new());
+    let first = std::sync::Arc::new(std::sync::OnceLock::<Instant>::new());
     let clock = first.clone();
     app.add_systems(First, move || {
         let epoch = clock.get_or_init(Instant::now);
         START.store(epoch.elapsed().as_micros() as u64, Relaxed);
     });
+    for (i, label) in [MarkUpdate.intern(), MarkPostUpdate.intern(), MarkLast.intern()].into_iter().enumerate() {
+        let clock = first.clone();
+        app.init_schedule(label);
+        app.add_systems(label, move || {
+            if let Some(epoch) = clock.get() {
+                MARKS[i].store(epoch.elapsed().as_micros() as u64, Relaxed);
+            }
+        });
+    }
+    {
+        let mut order = app.world_mut().resource_mut::<MainScheduleOrder>();
+        order.insert_after(RunFixedMainLoop, MarkUpdate);
+        order.insert_after(Update, MarkPostUpdate);
+        order.insert_after(PostUpdate, MarkLast);
+    }
+    // PostUpdate sub-phase marks.
+    {
+        let c0 = first.clone();
+        let c1 = first.clone();
+        let c2 = first.clone();
+        let c3 = first.clone();
+        app.add_systems(
+            PostUpdate,
+            (
+                (move || { if let Some(e) = c0.get() { PU_MARKS[0].store(e.elapsed().as_micros() as u64, Relaxed); } })
+                    .after(bevy::transform::TransformSystems::Propagate)
+                    .before(bevy::camera::CameraUpdateSystems),
+                (move || { if let Some(e) = c1.get() { PU_MARKS[1].store(e.elapsed().as_micros() as u64, Relaxed); } })
+                    .after(bevy::camera::CameraUpdateSystems)
+                    .before(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
+                (move || { if let Some(e) = c2.get() { PU_MARKS[2].store(e.elapsed().as_micros() as u64, Relaxed); } })
+                    .after(bevy::camera::visibility::VisibilitySystems::CheckVisibility)
+                    .before(bevy::light::SimulationLightSystems::CheckLightVisibility),
+                (move || { if let Some(e) = c3.get() { PU_MARKS[3].store(e.elapsed().as_micros() as u64, Relaxed); } })
+                    .after(bevy::light::SimulationLightSystems::CheckLightVisibility)
+                    .after(bevy::camera::visibility::VisibilitySystems::MarkNewlyHiddenEntitiesInvisible),
+            ),
+        );
+    }
+    // RenderApp sub-phase timings on the render thread.
+    if let Some(render_app) = app.get_sub_app_mut(bevy::render::RenderApp) {
+        use bevy::render::{Render, RenderSystems};
+        let c0 = first.clone();
+        let c1 = first.clone();
+        let c2 = first.clone();
+        let c3 = first.clone();
+        let c4 = first.clone();
+        let c5 = first.clone();
+        let c6 = first.clone();
+        let c7 = first.clone();
+        render_app.add_systems(First, move || {
+            if let Some(e) = c0.get() {
+                R_MARKS[0].store(e.elapsed().as_micros() as u64, Relaxed);
+            }
+        });
+        render_app.add_systems(
+            Render,
+            (
+                (move || { if let Some(e) = c1.get() { R_MARKS[1].store(e.elapsed().as_micros() as u64, Relaxed); } })
+                    .after(RenderSystems::PrepareViews)
+                    .before(RenderSystems::Queue),
+                (move || { if let Some(e) = c2.get() { R_MARKS[2].store(e.elapsed().as_micros() as u64, Relaxed); } })
+                    .after(RenderSystems::PhaseSort)
+                    .before(RenderSystems::Prepare),
+                (move || { if let Some(e) = c3.get() { R_MARKS[3].store(e.elapsed().as_micros() as u64, Relaxed); } })
+                    .after(RenderSystems::PrepareResources)
+                    .before(RenderSystems::PrepareResourcesBatchPhases),
+                (move || { if let Some(e) = c4.get() { R_MARKS[4].store(e.elapsed().as_micros() as u64, Relaxed); } })
+                    .after(RenderSystems::PrepareResourcesFlush)
+                    .before(RenderSystems::PrepareBindGroups),
+                (move || { if let Some(e) = c5.get() { R_MARKS[5].store(e.elapsed().as_micros() as u64, Relaxed); } })
+                    .after(RenderSystems::PrepareBindGroups)
+                    .before(RenderSystems::Render),
+                (move || { if let Some(e) = c6.get() { R_MARKS[6].store(e.elapsed().as_micros() as u64, Relaxed); } })
+                    .after(RenderSystems::Render)
+                    .before(RenderSystems::Cleanup),
+                (move || {
+                    if let Some(e) = c7.get() {
+                        let t7 = e.elapsed().as_micros() as u64;
+                        R_MARKS[7].store(t7, Relaxed);
+                        let t0 = R_MARKS[0].load(Relaxed);
+                        let t1 = R_MARKS[1].load(Relaxed);
+                        let t2 = R_MARKS[2].load(Relaxed);
+                        let t3 = R_MARKS[3].load(Relaxed);
+                        let t4 = R_MARKS[4].load(Relaxed);
+                        let t5 = R_MARKS[5].load(Relaxed);
+                        let t6 = R_MARKS[6].load(Relaxed);
+                        R_DURS[0].store(t1.saturating_sub(t0), Relaxed);
+                        R_DURS[1].store(t2.saturating_sub(t1), Relaxed);
+                        R_DURS[2].store(t3.saturating_sub(t2), Relaxed);
+                        R_DURS[3].store(t4.saturating_sub(t3), Relaxed);
+                        R_DURS[4].store(t5.saturating_sub(t4), Relaxed);
+                        R_DURS[5].store(t6.saturating_sub(t5), Relaxed);
+                        R_DURS[6].store(t7.saturating_sub(t0), Relaxed);
+                    }
+                })
+                    .after(RenderSystems::PostCleanup),
+            ),
+        );
+    }
     let mut frame = 0u64;
     app.add_systems(Last, (move |front: Res<crate::ui::front::Front>, quit: Res<crate::ui::Quit>| {
         let now = Instant::now();
         let dt = now.duration_since(last).as_micros();
         last = now;
-        let update = first.get().map_or(0, |epoch| epoch.elapsed().as_micros() as u64 - START.load(Relaxed));
+        let start = START.load(Relaxed);
+        let now_us = first.get().map_or(0, |epoch| epoch.elapsed().as_micros() as u64);
+        let update = now_us.saturating_sub(start);
         frame += 1;
         let click = if front.pointer.left_released { "up" } else if front.pointer.left_pressed { "down" } else { "" };
         let _ = write!(out, "{frame},{:?},{click},{dt},{update}", front.page);
         for c in &COSTS {
             let _ = write!(out, ",{}", c.swap(0, Relaxed));
         }
-        let _ = writeln!(out);
+        let [u, p, l] = [&MARKS[0], &MARKS[1], &MARKS[2]].map(|m| m.load(Relaxed));
+        let [px, pc, pv, pl] = [&PU_MARKS[0], &PU_MARKS[1], &PU_MARKS[2], &PU_MARKS[3]].map(|m| m.load(Relaxed));
+        let [r0, r1, r2, r3, r4, r5, r6] = [
+            R_DURS[0].load(Relaxed),
+            R_DURS[1].load(Relaxed),
+            R_DURS[2].load(Relaxed),
+            R_DURS[3].load(Relaxed),
+            R_DURS[4].load(Relaxed),
+            R_DURS[5].load(Relaxed),
+            R_DURS[6].load(Relaxed),
+        ];
+        let _ = writeln!(
+            out,
+            ",{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            u.saturating_sub(start),
+            p.saturating_sub(u),
+            l.saturating_sub(p),
+            px.saturating_sub(p),
+            pc.saturating_sub(px),
+            pv.saturating_sub(pc),
+            pl.saturating_sub(pv),
+            l.saturating_sub(pl),
+            r0,
+            r1,
+            r2,
+            r3,
+            r4,
+            r5,
+            r6,
+        );
         if quit.requested || frame.is_multiple_of(256) {
             let _ = out.flush();
         }
     }).before(crate::ui::quit));
 }
-static START: AtomicU64 = AtomicU64::new(0);

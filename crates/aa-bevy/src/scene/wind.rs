@@ -49,6 +49,7 @@ pub(super) struct Wind {
     buffer: Handle<ShaderBuffer>,
     motion: f32,
     last: Option<f64>,
+    uploaded: Option<f64>,
 }
 
 impl Wind {
@@ -92,13 +93,18 @@ impl Wind {
             self.last = Some(now);
             return false;
         };
-        if paused || now <= last {
+        if now < last {
             self.last = Some(now);
             return false;
         }
-        // Throttle wind integration and GPU storage buffer upload to ~65 Hz so
-        // high-FPS frames avoid rewriting thousands of tree swivels every 2 ms.
-        if now - last < 1.0 / 65.0 {
+        if paused || now == last {
+            self.last = Some(now);
+            return false;
+        }
+        // Step at up to 120 Hz: every 60 Hz VSync frame (16.67 ms >> 8.33 ms)
+        // advances identically with zero skipped frames or sway-phase drift,
+        // while 400-600 FPS frames skip redundant 4,596-joint spring passes.
+        if now - last < 1.0 / 120.0 {
             return false;
         }
         self.last = Some(now);
@@ -119,10 +125,18 @@ pub(super) fn update(
     wind: Option<ResMut<Wind>>,
     mut buffers: ResMut<Assets<ShaderBuffer>>,
 ) {
+    let _profile = crate::frame_profile::span(crate::frame_profile::SCENERY);
     let (Some(battle), Some(scroll), Some(mut wind)) = (battle, scroll, wind) else { return };
     let now = (battle.world.tick as f64 + f64::from(session::tick_fraction(&battle))) * f64::from(aa_play::DT);
-    if wind.step(now, battle.paused, scroll.speed()) && let Some(mut buffer) = buffers.get_mut(&wind.buffer) {
-        buffer.set_data(&wind.poses);
+    if wind.step(now, battle.paused, scroll.speed()) {
+        // Upload the GPU swivel storage buffer at ~75 Hz (every frame at 60 Hz
+        // VSync, skipping redundant 147 KB uploads on 300-600 FPS frames) while
+        // keeping per-frame spring integration exact.
+        let due = wind.uploaded.is_none_or(|prev| now < prev || now - prev >= 1.0 / 75.0);
+        if due && let Some(mut buffer) = buffers.get_mut(&wind.buffer) {
+            wind.uploaded = Some(now);
+            buffer.set_data(&wind.poses);
+        }
     }
 }
 

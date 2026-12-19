@@ -193,6 +193,8 @@ pub struct Front {
     /// Cached `ui.draw_list()` for the last completed `visual_generation()`.
     cached_ui_gen: Option<u64>,
     cached_ui_list: aa_ui::draw::DrawList,
+    /// Last published `UiDraw::list` key so unchanged frames skip cloning `DrawList`.
+    last_published: Option<(u64, Page, (i32, i32), Option<([u32; 2], [u32; 2])>)>,
     /// Cached `over_world_5c3bc0` query: `(visual_gen, x, y, result)`.
     last_over_world: Option<(u64, i16, i16, bool)>,
     /// Cached `ui.pick` query: `(visual_gen, x_bits, y_bits, path)`.
@@ -336,6 +338,7 @@ impl Front {
             save_film: None,
             cached_ui_gen: None,
             cached_ui_list: aa_ui::draw::DrawList::default(),
+            last_published: None,
             last_over_world: None,
             last_pick: None,
         }
@@ -1554,6 +1557,9 @@ pub fn frame(
     f.pointer = input.clone();
     f.pointer_over_ui = false;
     if let Some(editor) = f.editor.as_mut() {
+        draw.list_gen = draw.list_gen.wrapping_add(1);
+        draw.has_overlays = true;
+        f.last_published = None;
         if !editor.frame(&mut f.ui, &mut draw.list, size, &input, f.left_held, &typed, ctrl) {
             f.editor = None;
             f.last_press = None;
@@ -2051,11 +2057,14 @@ pub fn frame(
         f.cached_ui_list = f.ui.draw_list();
         f.cached_ui_gen = Some(ui_gen);
     }
-    let mut list = f.cached_ui_list.clone();
-    // the drag box (0x5CD850): a flat screen rectangle of vertex colour
-    // (0, 0, 0.5) at 30 % alpha, drawn with the world (under the HUD)
-    if f.page == Page::Game {
-        if let Some((a, b)) = selecting.as_ref().and_then(|s| s.drag) {
+    let drag = (f.page == Page::Game).then(|| selecting.as_ref().and_then(|s| s.drag)).flatten();
+    let drag_key = drag.map(|(a, b)| ([a.x.to_bits(), a.y.to_bits()], [b.x.to_bits(), b.y.to_bits()]));
+    let pub_key = (ui_gen, f.page, size, drag_key);
+    if f.page == Page::Scoring || draw.has_overlays || f.last_published != Some(pub_key) {
+        let mut list = f.cached_ui_list.clone();
+        // the drag box (0x5CD850): a flat screen rectangle of vertex colour
+        // (0, 0, 0.5) at 30 % alpha, drawn with the world (under the HUD)
+        if let Some((a, b)) = drag {
             let (lo, hi) = (a.min(b), a.max(b));
             list.commands.insert(
                 0,
@@ -2076,36 +2085,39 @@ pub fn frame(
                 },
             );
         }
-    }
-    // the score screen's graph lines (GraphVE, ui/scoring.rs)
-    if f.page == Page::Scoring {
-        if let (Some(s), Some(defs)) = (f.scoring.as_ref(), f.scoring_defs.as_ref()) {
-            s.draw(&mut f.ui, defs, &mut list);
+        // the score screen's graph lines (GraphVE, ui/scoring.rs)
+        if f.page == Page::Scoring {
+            if let (Some(s), Some(defs)) = (f.scoring.as_ref(), f.scoring_defs.as_ref()) {
+                s.draw(&mut f.ui, defs, &mut list);
+            }
         }
+        if matches!(f.page, Page::Loading | Page::Scoring) {
+            // the frame clears to black (uncovered areas of 03-launch.png); the
+            // score screen's alpha-blended panel shows no world either
+            list.commands.insert(
+                0,
+                aa_ui::draw::DrawCmd {
+                    widget: String::new(),
+                    ve: String::new(),
+                    kind: aa_ui::draw::DrawKind::Quad(aa_ui::draw::Quad {
+                        texture: None,
+                        rect: aa_ui::layout::Rect { l: 0.0, t: 0.0, r: size.0 as f32, b: size.1 as f32 },
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: [0.0, 0.0, 0.0, 1.0],
+                        blend: aa_ui::draw::Blend::Opaque,
+                        address: Default::default(),
+                        clip: None,
+                        effect: 0,
+                        tint: [0.0; 3],
+                    }),
+                },
+            );
+        }
+        draw.list = list;
+        draw.has_overlays = false;
+        draw.list_gen = draw.list_gen.wrapping_add(1);
+        f.last_published = (f.page != Page::Scoring).then_some(pub_key);
     }
-    if matches!(f.page, Page::Loading | Page::Scoring) {
-        // the frame clears to black (uncovered areas of 03-launch.png); the
-        // score screen's alpha-blended panel shows no world either
-        list.commands.insert(
-            0,
-            aa_ui::draw::DrawCmd {
-                widget: String::new(),
-                ve: String::new(),
-                kind: aa_ui::draw::DrawKind::Quad(aa_ui::draw::Quad {
-                    texture: None,
-                    rect: aa_ui::layout::Rect { l: 0.0, t: 0.0, r: size.0 as f32, b: size.1 as f32 },
-                    uv: [0.0, 0.0, 1.0, 1.0],
-                    color: [0.0, 0.0, 0.0, 1.0],
-                    blend: aa_ui::draw::Blend::Opaque,
-                    address: Default::default(),
-                    clip: None,
-                    effect: 0,
-                    tint: [0.0; 3],
-                }),
-            },
-        );
-    }
-    draw.list = list;
     if f.quit {
         quit.requested = true;
     }

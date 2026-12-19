@@ -676,6 +676,7 @@ fn update(
     cameras: Query<&crate::camera::NativeCamera>,
     front: Res<crate::ui::front::Front>,
 ) {
+    let _profile = crate::frame_profile::span(crate::frame_profile::AUDIO);
     let (Some(battle), Some(data), Some(output)) = (battle, data, output) else {
         queue.play.clear();
         queue.stop.clear();

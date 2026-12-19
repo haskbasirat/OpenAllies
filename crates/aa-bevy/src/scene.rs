@@ -1492,6 +1492,7 @@ fn layer_mesh(draw: &terrain::Draw, surface: Option<&terrain::Surface>) -> Mesh 
 /// terrain blocks) changes them. Only the layers that hold a touched tile are made again.
 #[allow(clippy::too_many_arguments)]
 fn follow_ground(mut commands: Commands, battle: Option<Res<session::Battle>>, loaded: Option<ResMut<Loaded>>, drawn_corners: Option<Res<DrawnCorners>>, mut quality: ResMut<TerrainQuality>, mut meshes: ResMut<Assets<Mesh>>, water_view: Option<ResMut<water::WaterView>>, chunks: Option<ResMut<DoodadChunks>>, footprints: Query<&ground_shadow::Footprint>) {
+    let _profile = crate::frame_profile::span(crate::frame_profile::GROUND);
     let (Some(battle), Some(mut loaded)) = (battle, loaded) else { return };
     let Some(native) = battle.world.map.native_terrain.as_ref() else { return };
     let quality = &mut *quality;

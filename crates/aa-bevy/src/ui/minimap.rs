@@ -790,9 +790,8 @@ impl MinimapArt {
             if let Some(px) = self.icon(data, &icon) {
                 let (w, h, rgba) = (px.w, px.h, px.rgba.clone());
                 for row in 0..h {
-                    let src_row = h - 1 - row;
                     for col in 0..w {
-                        let k = ((src_row * w + col) * 4) as usize;
+                        let k = ((row * w + col) * 4) as usize;
                         let s = &rgba[k..k + 4];
                         if s[3] <= 0x7F {
                             continue;
@@ -941,13 +940,10 @@ fn blit(r: &mut Raster, icon: &IconPixels, at: Vec2, s: f32, c: [u8; 4], p: u8) 
     let white = c[0] == 0xFF && c[1] == 0xFF && c[2] == 0xFF;
     for row in 0..icon.h {
         let y = row - (icon.h >> 1) + cy;
-        // Icon pixels are loaded top-down by `image::open`, whereas `Raster`
-        // row `y` increases northward (inverted later into image row order).
-        let src_row = icon.h - 1 - row;
         for col in 0..icon.w {
             let x = cx - (icon.w >> 1) + col;
             let Some(i) = r.idx(x, y) else { continue };
-            let k = ((src_row * icon.w + col) * 4) as usize;
+            let k = ((row * icon.w + col) * 4) as usize;
             let src = &icon.rgba[k..k + 4];
             if r.prio[i] >= p || src[3] == 0 {
                 continue;

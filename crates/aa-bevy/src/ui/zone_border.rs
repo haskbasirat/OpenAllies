@@ -390,6 +390,7 @@ pub fn update(
     mut visibility: Query<&mut Visibility>,
     ground: Option<Res<crate::camera::Ground>>,
 ) {
+    let _profile = crate::frame_profile::span(crate::frame_profile::ZONE);
     let Some(b) = battle else {
         if let Some(e) = state.entity.take() {
             commands.entity(e).despawn();

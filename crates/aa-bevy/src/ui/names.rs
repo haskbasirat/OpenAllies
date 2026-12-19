@@ -318,6 +318,7 @@ pub fn place(
     windows: bevy::prelude::Query<&bevy::window::Window, bevy::prelude::With<bevy::window::PrimaryWindow>>,
     cameras: bevy::prelude::Query<(&bevy::prelude::Camera, &bevy::prelude::GlobalTransform), bevy::prelude::With<crate::camera::NativeCamera>>,
 ) {
+    let _profile = crate::frame_profile::span(crate::frame_profile::NAMES);
     use bevy::prelude::Vec3;
     let Some(b) = battle else { return };
     let f = front.as_mut();
@@ -377,9 +378,13 @@ pub fn place(
             }),
         });
     }
-    let rest = std::mem::take(&mut draw.list.commands);
-    cmds.extend(rest);
-    draw.list.commands = cmds;
+    if !cmds.is_empty() {
+        let rest = std::mem::take(&mut draw.list.commands);
+        cmds.extend(rest);
+        draw.list.commands = cmds;
+        draw.has_overlays = true;
+        draw.list_gen = draw.list_gen.wrapping_add(1);
+    }
 }
 
 #[cfg(test)]

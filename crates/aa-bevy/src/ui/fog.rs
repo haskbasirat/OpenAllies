@@ -104,6 +104,7 @@ pub fn start(mut battle: Option<ResMut<Battle>>, pending: Option<Res<PendingFog>
 
 /// Write the local kingdom's fog into the fog texture (fading changes).
 pub fn update(battle: Option<Res<Battle>>, mut fd: ResMut<FogDraw>, mut images: ResMut<Assets<Image>>, time: Res<Time>) {
+    let _profile = crate::frame_profile::span(crate::frame_profile::FOG);
     let now = time.elapsed_secs();
     let Some(b) = battle else {
         if fd.built_for.is_some() {
@@ -228,6 +229,7 @@ pub fn hide_unseen(
     added: Query<(), Added<ActorView>>,
     mut last: Local<Option<(u64, u64, Option<u32>, usize)>>,
 ) {
+    let _profile = crate::frame_profile::span(crate::frame_profile::FOG);
     let Some(b) = battle else {
         *last = None;
         return;
