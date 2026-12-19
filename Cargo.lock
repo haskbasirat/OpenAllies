@@ -147,6 +147,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "aa-launcher"
+version = "0.1.0"
+dependencies = [
+ "aa-rules",
+ "aa-setup",
+ "aa-updater",
+ "anyhow",
+ "eframe",
+ "image",
+ "serde",
+ "serde_json",
+ "sha2",
+ "webbrowser",
+ "wgpu",
+]
+
+[[package]]
 name = "aa-mapworld"
 version = "0.1.0"
 dependencies = [

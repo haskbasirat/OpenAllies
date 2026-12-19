@@ -110,7 +110,9 @@ ASSET_NAME = re.compile(
     r"(?:^|/)native-autoexec-source\.txt$|(?:^|/)[^/]*(?:\basm\b|disasm|instructions|pseudo)[^/]*\.txt$",
     re.I,
 )
-ALLOWED_BINARY = re.compile(r"^docs/screenshots/[^/]+\.jpg$")
+ALLOWED_BINARY = re.compile(
+    r"(?:^docs/screenshots/[^/]+\.jpg$|^crates/aa-launcher/assets/fonts/aax-(?:display|text|mono)-[a-z]+\.ttf$)"
+)
 TEXT_ASSET_SUFFIXES = {".tgi", ".txt", ".lst", ".cfg", ".set", ".red"}
 # Our own text that is the same as a line of the original's files by nature: names of rule fields in fixtures.
 ASSET_MIN_LINE = 25

@@ -1,0 +1,25 @@
+[package]
+name = "aa-launcher"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+license.workspace = true
+description = "Cross-platform OpenAllies launcher, first-run guided setup, and signed auto-updater"
+
+[[bin]]
+name = "OpenAllies"
+path = "src/main.rs"
+
+[dependencies]
+aa-rules = { path = "../aa-rules" }
+aa-setup = { path = "../aa-setup" }
+aa-updater = { path = "../aa-updater" }
+anyhow = "1"
+eframe = { version = "=0.33.3", default-features = false, features = ["default_fonts", "wgpu"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+webbrowser = "1"
+wgpu = { version = "27", default-features = false, features = ["std", "dx12", "vulkan", "wgsl"] }
