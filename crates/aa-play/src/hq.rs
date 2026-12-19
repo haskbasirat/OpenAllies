@@ -55,6 +55,7 @@ pub(super) fn transfer(world: &mut World, o: OrgId, to: KingdomId) {
     let org = &mut world.orgs[o as usize];
     org.kingdom = to;
     org.hq = None;
+    crate::combat::refresh_action_mask(world, o);
 }
 
 /// Read the badge from the already validated slot 30 payload. A version-one

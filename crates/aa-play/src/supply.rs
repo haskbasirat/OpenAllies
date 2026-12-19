@@ -636,7 +636,15 @@ fn write_back(world: &mut World, e: Option<&mut Engine>, key: Key, s: &SupplyAct
                 }
             }
         }
-        Key::Org(o) => world.books.org_mut(o).out_of_supply = oos,
+        Key::Org(o) => {
+            let b = world.books.org_mut(o);
+            let changed = b.out_of_supply != oos;
+            b.out_of_supply = oos;
+            if changed {
+                // 0x4D7D18: toggling out_of_supply calls GActor::RebuildActions.
+                crate::combat::refresh_action_mask(world, o);
+            }
+        }
     }
 }
 

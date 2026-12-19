@@ -184,6 +184,7 @@ pub fn command(world: &mut World, command: &Command) -> Result<(), String> {
                 return Err("not attached to an HQ".into());
             }
             world.orgs[*org as usize].hq = None;
+            crate::combat::refresh_action_mask(world, *org);
             Ok(())
         }
         Command::Disband { kingdom, units } => {
@@ -243,10 +244,15 @@ fn sell(world: &mut World, kingdom: KingdomId, building: ActorId) -> Result<(), 
         x.order = Order::Idle;
         x.queue.clear();
     }
+    let mut detached = Vec::new();
     for r in world.orgs.iter_mut() {
         if r.hq == Some(building) {
             r.hq = None;
+            detached.push(r.id);
         }
+    }
+    for o in detached {
+        crate::combat::refresh_action_mask(world, o);
     }
     world.player_orders.rally.remove(&building);
     world.books.notices.push(crate::books::Notice::BuildingSold { kingdom, actor: building, def, at: sold_at });

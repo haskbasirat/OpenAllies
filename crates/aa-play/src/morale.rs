@@ -414,7 +414,9 @@ fn formation_desired_efficiency(world: &World, st: &CombatState, id: OrgId, stat
         RegimentState::Engage | RegimentState::Bombard => def.combat_formation,
         RegimentState::Guard if crate::movement::org_guard_actor_state(world, id) != crate::movement::GuardActorState::Move => def.combat_formation,
         RegimentState::Kill if !st.orgs[i].kill_is_move => def.combat_formation,
-        // 520250: the Move state's command kind 7 reports mind_retreating.
+        // 520250: the Move state's command kind 0 reports mind_attacking (COMBAT),
+        // kind 7 reports mind_retreating (RETREAT).
+        RegimentState::Move if st.orgs[i].move_is_kill => def.combat_formation,
         RegimentState::Move if crate::orders::retreating(world, id) => def.retreat_formation,
         // DESIRED: mind_moving (a move command's Kill state, `51D8F0` kind 5;
         // a Guard state walking), mind_exploring, mind_unpacking, mind_joining...
@@ -1067,6 +1069,8 @@ fn maintenance(world: &mut World, st: &mut CombatState, id: OrgId, dt: f32) {
     std::mem::swap(&mut world.combat, st);
     combat::refresh_org_value(world, id, None);
     std::mem::swap(&mut world.combat, st);
+    // 0x57CB8F: Organization::Update ends with GActor::RebuildActions (0x4D1350).
+    st.orgs[i].action_mask_morale = Some(world.orgs[i].morale);
 }
 
 /// 57CAE4 checks entrenchment after the slot totals, regeneration and

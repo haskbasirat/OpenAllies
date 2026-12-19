@@ -421,7 +421,11 @@ pub(super) fn leave(host: &mut Regiment<'_>, state: StateId, offset: u32, a: &mu
             // mind_attacking for command 0 and mind_moving for command 5.
             // Publish before the next order broadcasts the regiment cap.
             if host.is_top(a, GUARD) {
-                let reported = if host.activating_direct_attack { GuardActorState::Kill } else { GuardActorState::Move };
+                let reported = if host.activating_direct_attack || host.combat_org().is_some_and(|s| s.move_is_kill) {
+                    GuardActorState::Kill
+                } else {
+                    GuardActorState::Move
+                };
                 host.world.books.org_mut(o).guard_actor_state = Some(reported);
                 formation_follow(host, a);
                 update_org_targeted_in(host.ms, host.world, o);
@@ -513,6 +517,9 @@ pub(super) fn resume_order(host: &mut Regiment<'_>, a: &mut Arena) -> aa_mind::R
         }
         let owner = Owner::Org(host.o);
         let offset = crate::orders::group::member_offset(host.world, Unit::Org(host.o), to);
+        if let Some(s) = host.combat_org() {
+            s.move_is_kill = attack_move;
+        }
         prepare_move(host.ms, host.world, owner, to, offset, None, attack_move, None, None);
         let fields = host.order();
         fields.auxiliary = auxiliary;
@@ -1308,7 +1315,10 @@ pub(in crate::movement) fn required_formation(world: &World, o: OrgId, a: &Arena
             GuardActorState::Move => desired,
             GuardActorState::Bombard | GuardActorState::Kill | GuardActorState::Guarding => combat(),
         },
-        // 0x520250: the Move state's command kind 7 reports mind_retreating.
+        // 0x520250: follow_resting reports mind_resting (DESIRED); else command kind 0
+        // (kill) reports mind_attacking (COMBAT), kind 7 reports mind_retreating (RETREAT).
+        Some(MOVE) if world.books.org(o).is_some_and(|b| b.follow_resting) => desired,
+        Some(MOVE) if s.is_some_and(|s| s.move_is_kill) => combat(),
         Some(MOVE) if crate::orders::retreating(world, o) => def.retreat_formation.or(desired),
         _ => desired,
     }
@@ -1598,7 +1608,7 @@ fn activate_kill_command(host: &mut Regiment<'_>, a: &mut Arena, target: TargetR
 /// `0x51D920(2, target)` from the kill command `0x527FB0`, or the move command's
 /// `0x527E30` on a hostile thing (`Mind +0x20`'s kind 5). False when refused
 /// (`0x57A500`), which leaves the handlers' Move at the thing.
-pub(in crate::movement) fn kill_command(ms: &mut MovementState, world: &mut World, rules: MoveRules, o: OrgId, target: ActorId) -> bool {
+pub(in crate::movement) fn kill_command(ms: &mut MovementState, world: &mut World, rules: MoveRules, o: OrgId, target: ActorId, moved: bool) -> bool {
     // A command can come before the first combat pass of a new thing.
     let mut st = std::mem::take(&mut world.combat);
     st.prepare(world);
@@ -1606,7 +1616,6 @@ pub(in crate::movement) fn kill_command(ms: &mut MovementState, world: &mut Worl
     let t = combat::target_ref(world, target);
     let result = with_regiment(ms, world, rules, o, |host, a| -> aa_mind::Result<bool> {
         let g = gtid(t);
-        let moved = crate::orders::take_move_onto(host.world, host.o);
         // 0x522700 reads the Kill beneath Engage. A repeated MoveOnto
         // can name that objective even while the members are fighting
         // an intervening regiment. Preserve their actions in either case.

@@ -637,6 +637,9 @@ fn apply_saved_minds(world: &mut World, things: &SavedThings, kept: &BTreeMap<us
                 st.orgs[i].kill_is_move = base.current_command.as_ref()
                     .and_then(|command| command.definition.as_deref())
                     .is_some_and(|name| utf16(name).eq_ignore_ascii_case("move"));
+                st.orgs[i].move_is_kill = base.current_command.as_ref()
+                    .and_then(|command| command.definition.as_deref())
+                    .is_some_and(|name| utf16(name).eq_ignore_ascii_case("kill"));
                 let walks = saved_walk(base);
                 let top = base.stack.as_ref().and_then(|s| s.first().copied());
                 let mind_key = crate::minds::ORGANIZATION_MIND | o;

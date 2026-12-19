@@ -87,12 +87,14 @@ fn busy_ability_idle(world: &World, a: ActorId) -> Option<f32> {
     world.data.def(actor.def).weapons.get(weapon).map(|w| w.idle_length).filter(|l| *l > 0.0)
 }
 
-/// 0x4CFC10(Character): vf+0x38. The Character's own events leave (vf+0x3C
-/// 0x4DB080); a dead actor refuses (Thing flag 1 with vf+0x44 false).
+/// 0x4CFC10(Character): vf+0x38. The previous active component leaves (vf+0x40),
+/// the Character's own events leave (vf+0x3C 0x4DB080); a dead actor refuses
+/// (Thing flag 1 with vf+0x44 false).
 fn activate(world: &mut World, a: ActorId) -> bool {
     if !world.actors[a as usize].alive {
         return false;
     }
+    crate::combat::performer::left_current(world, a);
     world.unschedule(Owner::Component(a, SLOT));
     world.books.actor_mut(a).character.active = true;
     true
@@ -271,4 +273,50 @@ pub fn landing(world: &World, a: ActorId) -> bool {
 /// Whether `a` plays its Character: `actor+0xE4` is the Character.
 pub fn active(world: &World, a: ActorId) -> bool {
     world.books.actor(a).is_some_and(|b| b.character.active)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::{AnimSet, CharacterDef, Def, GameData};
+    use glam::Vec3;
+    use std::sync::Arc;
+
+    #[test]
+    fn character_activation_leaves_performer_current() {
+        let character = CharacterDef {
+            base: AnimSet { first_idle: 1.0, ..Default::default() },
+            idle_loops: [1, 1],
+            ..Default::default()
+        };
+        let defs = vec![Def { health: 200.0, character: Some(character), ..Default::default() }];
+        let mut world = World::empty(Arc::new(GameData { defs, ..Default::default() }), Arc::default(), 1);
+        let id = world.spawn_actor(0, None, Vec3::ZERO, 0.0);
+        let mut st = std::mem::take(&mut world.combat);
+        st.prepare(&mut world);
+        st.actors[id as usize].performer.current = true;
+        st.actors[id as usize].performer.state = Some(aa_combat::performer::Performer {
+            owner: id,
+            stage: crate::combat::performer::DONE,
+            abilities: Vec::new(),
+            mana: aa_body::F32::ZERO,
+            target_id: 0,
+            target_position: [aa_body::F32::ZERO; 2],
+            active_ability: None,
+            active_index: -1,
+            started_at: aa_body::F32::ZERO,
+            animation_length: aa_body::F32::ZERO,
+            event_kind: 1,
+            animation: Some(1),
+            turret_index: -1,
+        });
+        world.combat = st;
+        assert!(crate::movement::in_non_interruptible_anim(&world, id));
+
+        mover_stopped(&mut world, id);
+
+        assert!(active(&world, id));
+        assert!(!world.combat.actors[id as usize].performer.current);
+        assert!(!crate::movement::in_non_interruptible_anim(&world, id));
+    }
 }

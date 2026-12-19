@@ -767,6 +767,7 @@ impl aa_production::purchases::HqAttach for Attach<'_> {
     /// organization +0x7C -> 0x5783B0: the organization's HQ.
     fn attach_to_organization(&mut self, _organization: u32) -> R<()> {
         self.world.orgs[self.org as usize].hq = Some(self.hq);
+        crate::combat::refresh_action_mask(self.world, self.org);
         self.world.books.notices.push(crate::books::Notice::Attached { org: self.org, hq: self.hq });
         Ok(())
     }

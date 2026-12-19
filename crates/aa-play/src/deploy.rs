@@ -405,10 +405,15 @@ fn replace(world: &mut World, old: ActorId, def: DefId, pos: Vec2, facing: f32) 
         // still current.
         crate::movement::member_replaced(world, o, old, new);
     }
+    let mut reattached = Vec::new();
     for r in world.orgs.iter_mut() {
         if r.hq == Some(old) {
             r.hq = Some(new);
+            reattached.push(r.id);
         }
+    }
+    for o in reattached {
+        crate::combat::refresh_action_mask(world, o);
     }
     for b in world.books.actors.iter_mut() {
         if let Some(t) = b.transport.as_mut()

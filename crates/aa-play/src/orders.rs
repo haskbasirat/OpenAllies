@@ -556,6 +556,7 @@ fn hq_cycle(world: &mut World, kingdom: KingdomId, o: OrgId) -> bool {
     if current.is_some() {
         // 0x57A460 before 0x578990.
         world.orgs[o as usize].hq = None;
+        crate::combat::refresh_action_mask(world, o);
     }
     crate::production::attach(world, kingdom, o, next).is_ok()
 }

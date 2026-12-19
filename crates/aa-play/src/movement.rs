@@ -1598,6 +1598,9 @@ fn apply_command(ms: &mut MovementState, world: &mut World, command: &Command, r
             }
             let group_speed = (owners.len() > 1).then(|| slowest.max(rules.group_speed_minimum));
             for (&owner, &offset) in owners.iter().zip(&offsets) {
+                if let Owner::Org(o) = owner {
+                    crate::combat::set_move_is_kill(world, o, *attack_move);
+                }
                 start(ms, world, owner, *to, offset, None, *attack_move, group_speed, None);
                 set_order(world, ms, owner, Order::Move { to: clamp_extent(world, *to + offset), attack_move: *attack_move });
             }
@@ -1607,9 +1610,13 @@ fn apply_command(ms: &mut MovementState, world: &mut World, command: &Command, r
             let owners = replace_orders(world, *kingdom, units, command, retreat)?;
             let to = pos2(world, *target);
             for &owner in &owners {
+                let moved = match owner {
+                    Owner::Org(o) => crate::orders::take_move_onto(world, o),
+                    Owner::Actor(_) => false,
+                };
                 // (combat, X1) 0x51D920 on the regiment's Mind: the Kill state, in mode 2.
                 if let Owner::Org(o) = owner {
-                    if regiment::fight::kill_command(ms, world, *rules, o, *target) {
+                    if regiment::fight::kill_command(ms, world, *rules, o, *target, moved) {
                         continue;
                     }
                 }
@@ -1627,11 +1634,13 @@ fn apply_command(ms: &mut MovementState, world: &mut World, command: &Command, r
                 if let Owner::Org(o) = owner
                     && !crate::combat::kill_accepts(world, o, *target)
                 {
+                    let attack_move = !moved;
+                    crate::combat::set_move_is_kill(world, o, attack_move);
                     let offset = crate::orders::group::member_offset(world, owner_unit(owner), to);
-                    start(ms, world, owner, to, offset, Some(*target), false, None, None);
+                    start(ms, world, owner, to, offset, Some(*target), attack_move, None, None);
                     ms.order(owner).follow = true;
                     regiment_move_to_actor(ms, world, owner, *target, rules);
-                    set_order(world, ms, owner, Order::Move { to: clamp_extent(world, to + offset), attack_move: false });
+                    set_order(world, ms, owner, Order::Move { to: clamp_extent(world, to + offset), attack_move });
                     continue;
                 }
                 let offset = crate::orders::group::member_offset(world, owner_unit(owner), to);
@@ -1677,6 +1686,9 @@ fn apply_command(ms: &mut MovementState, world: &mut World, command: &Command, r
                 };
                 let tp = follow_org.map_or_else(|| pos2(world, *target), |o| world.orgs[o as usize].anchor);
                 let offset = crate::orders::group::member_offset(world, owner_unit(owner), tp);
+                if let Owner::Org(o) = owner {
+                    crate::combat::set_move_is_kill(world, o, false);
+                }
                 start(ms, world, owner, tp, offset, Some(*target), false, group_speed, None);
                 ms.order(owner).follow = true;
                 ms.order(owner).follow_org = follow_org;
@@ -2857,14 +2869,20 @@ fn sync_orders(ms: &mut MovementState, world: &mut World) {
 fn apply_order(ms: &mut MovementState, world: &mut World, owner: Owner, order: Order) {
     match &order {
         Order::Idle => stop(ms, world, owner),
-        Order::Move { to, attack_move } => start(ms, world, owner, *to, Vec2::ZERO, None, *attack_move, None, None),
+        Order::Move { to, attack_move } => {
+            if let Owner::Org(o) = owner {
+                crate::combat::set_move_is_kill(world, o, *attack_move);
+            }
+            start(ms, world, owner, *to, Vec2::ZERO, None, *attack_move, None, None);
+        }
         Order::Attack { target } => {
             // (combat, X1) An attack written as an order (a guard's Think): the Mind's Kill.
             if let Owner::Org(o) = owner
                 && alive(world, *target)
             {
                 let rules = ms.rules.unwrap_or_else(|| MoveRules::from_data(&world.data));
-                if !regiment::fight::kill_command(ms, world, rules, o, *target) {
+                let moved = crate::orders::take_move_onto(world, o);
+                if !regiment::fight::kill_command(ms, world, rules, o, *target, moved) {
                     stop(ms, world, owner);
                     world.orgs[o as usize].order = Order::Idle;
                     ms.orgs[o as usize].seen = Some(Order::Idle);

@@ -10,10 +10,10 @@
 //!
 //! **What stands in for a native field.** aa-play keeps no Actor +100/+104: [`state_bits`]
 //! derives the states the contributors read from what holds each one. The native mask is
-//! a stored word, rebuilt whenever a state changes (0x4D64F0, 0x529D70); this one is
-//! rebuilt when asked, so a change that does not itself rebuild natively (a morale that
-//! falls while the regiment stays in one state, the bit 7 test at the end of 0x521E10) is
-//! seen here at once and there only at the next rebuild. Thing flag 29 is read as no
+//! a stored word, rebuilt on state/structure/maintenance transitions (`0x4D1350`, `0x529D70`,
+//! `0x57CB8F`); [`OrgCombat::action_mask_morale`] preserves the morale snapshot from the last
+//! rebuild so mid-interval morale changes (such as Slayer `0x578FC0`) do not alter bit 7
+//! before the next rebuild. Thing flag 29 is read as no
 //! MoverComponent (the Comrades trace: set on the corps and refineries, clear on trucks and
 //! soldiers). The inventory attachment of 0x571640 (+14) has no host, so bit 30 stays off
 //! as it does natively for an element holding nothing; flares (+C8) have no host, so bit 36
@@ -81,6 +81,7 @@ fn org_state_bits(world: &World, o: OrgId) -> u64 {
         },
         RegimentState::Kill if world.combat.org(o).is_some_and(|c| c.kill_is_move) => state::MIND_MOVING,
         RegimentState::Sleep | RegimentState::Exhausted => state::MIND_RESTING,
+        RegimentState::Move if world.combat.org(o).is_some_and(|c| c.move_is_kill) => state::MIND_ATTACKING,
         RegimentState::Move if crate::orders::retreating(world, o) => state::MIND_RETREATING,
         RegimentState::Move => state::MIND_MOVING,
         RegimentState::Kill => state::MIND_ATTACKING,
@@ -668,7 +669,8 @@ fn regiment_mind(host: &mut Host, of: Key, o: OrgId) -> Result<()> {
     let world = host.world;
     let org = world.orgs.get(o as usize).ok_or(Error::Missing("organization"))?;
     let (routed, engaged) = super::regiment_order_states(world, o);
-    let status = world.combat.org(o).map_or(2, |c| crate::morale::order_status(world, o, c, org.morale));
+    let morale = world.combat.org(o).and_then(|c| c.action_mask_morale).unwrap_or(org.morale);
+    let status = world.combat.org(o).map_or(2, |c| crate::morale::order_status(world, o, c, morale));
     if routed || status == 0 {
         for index in 0..13 {
             set(host, of, index, false);
@@ -686,7 +688,7 @@ fn regiment_mind(host: &mut Host, of: Key, o: OrgId) -> Result<()> {
     if flags::available(host.masks.get(&of).copied().unwrap_or(0), 7)? && !not_engage && let Some(c) = world.combat.org(o) {
         // [B39AB0]+D8 is MoraleRetreatPenalty; 0x9F32E0 is 1.
         let penalty = world.data.rule_ci("MoraleRetreatPenalty").unwrap_or(0.0);
-        if (org.morale as f64) < penalty as f64 + c.breakpoint as f64 + 1.0 {
+        if (morale as f64) < penalty as f64 + c.breakpoint as f64 + 1.0 {
             set(host, of, 7, false);
         }
     }
@@ -775,4 +777,131 @@ pub fn action_bits(world: &World, unit: Unit) -> u64 {
         return 0;
     }
     Host::new(world).mask(of)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::{Def, DefClass, GameData};
+    use crate::map::GameMap;
+    use crate::world::{Order, Organization};
+    use glam::{Vec2, Vec3};
+    use std::sync::Arc;
+
+    fn component_bits(names: &[&str]) -> u32 {
+        names.iter().fold(0u32, |acc, name| {
+            let bit = aa_rules::native::COMPONENTS
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                .expect("component bit")
+                .1;
+            acc | (1 << bit)
+        })
+    }
+
+    fn regiment_world() -> World {
+        let member = Def {
+            id: "rifleman".into(),
+            class: Some(DefClass::Member),
+            components: component_bits(&["MoverComponent", "ElementComponent"]),
+            health: 200.0,
+            defense: 1.0,
+            targetable: true,
+            ..Default::default()
+        };
+        let regiment = Def {
+            id: "regiment".into(),
+            class: Some(DefClass::Organization),
+            components: component_bits(&["OrganizationComponent"]),
+            slots: vec![(0, [0.0, 0.0])],
+            morale_breakpoint: 20.0,
+            formations: vec![
+                crate::data::Formation { aggressive: false, ..Default::default() },
+                crate::data::Formation { aggressive: true, ..Default::default() },
+            ],
+            default_formation: Some(0),
+            combat_formation: Some(1),
+            ..Default::default()
+        };
+        let mut rules = std::collections::BTreeMap::new();
+        rules.insert("MoraleRetreatPenalty".to_string(), 0.0);
+        let data = GameData {
+            by_id: [("rifleman".to_string(), 0), ("regiment".to_string(), 1)].into_iter().collect(),
+            defs: vec![member, regiment],
+            rules,
+            ..Default::default()
+        };
+        let mut w = World::empty(Arc::new(data), Arc::new(GameMap::default()), 1);
+        let a = w.spawn_actor(0, Some(0), Vec3::ZERO, 0.0);
+        w.actors[a as usize].org = Some(0);
+        w.actors[a as usize].slot = Some(0);
+        w.orgs.push(Organization {
+            id: 0,
+            def: 1,
+            kingdom: 0,
+            members: vec![a],
+            hq: None,
+            order: Order::Idle,
+            anchor: Vec2::ZERO,
+            heading: 0.0,
+            morale: 30.0,
+            experience: 0.0,
+            alive: true,
+        });
+        let mut st = std::mem::take(&mut w.combat);
+        st.prepare(&mut w);
+        st.orgs[0].morale_max = 45.0;
+        st.orgs[0].breakpoint = 20.0;
+        w.combat = st;
+        w
+    }
+
+    #[test]
+    fn move_from_kill_reports_mind_attacking_and_combat_behavior() {
+        let mut w = regiment_world();
+        w.orgs[0].order = Order::Move { to: Vec2::new(10.0, 0.0), attack_move: false };
+
+        let plain_bits = state_bits(&w, Unit::Org(0));
+        assert_ne!(plain_bits & (1 << state::MIND_MOVING), 0);
+        assert_eq!(plain_bits & (1 << state::MIND_ATTACKING), 0);
+        assert!(!crate::combat::behavior(&w, &w.combat, 0).0);
+        assert!(crate::combat::thing_is_fleeing(&w, crate::combat::TargetRef::Org(0)));
+
+        crate::combat::set_move_is_kill(&mut w, 0, true);
+        let kill_bits = state_bits(&w, Unit::Org(0));
+        assert_ne!(kill_bits & (1 << state::MIND_ATTACKING), 0);
+        assert_eq!(kill_bits & (1 << state::MIND_MOVING), 0);
+        assert!(crate::combat::behavior(&w, &w.combat, 0).0);
+        assert!(!crate::combat::thing_is_fleeing(&w, crate::combat::TargetRef::Org(0)));
+    }
+
+    #[test]
+    fn retreat_command_mask_uses_cached_rebuild_morale_snapshot() {
+        let mut w = regiment_world();
+        let mut enemy = w.orgs[0].clone();
+        enemy.id = 1;
+        enemy.kingdom = 1;
+        enemy.members = Vec::new();
+        w.orgs.push(enemy);
+        w.combat.orgs.push(crate::combat::OrgCombat::default());
+        w.combat.orgs[0].engaged_by.push(1);
+        w.combat.orgs[0].engage.push(crate::combat::EngageTarget {
+            target: crate::combat::TargetRef::Org(1),
+            priority: 1,
+        });
+
+        // RebuildActions snapshot below breakpoint + 1.0 (20.0 + 1.0 = 21.0) clears bit 7 (retreat).
+        w.orgs[0].morale = 20.5;
+        crate::combat::refresh_action_mask(&mut w, 0);
+        assert_eq!((action_bits(&w, Unit::Org(0)) >> 7) & 1, 0);
+
+        // Mid-interval morale recovery (e.g. Slayer 0x578FC0) without RebuildActions
+        // leaves the cached retreat bit cleared.
+        w.orgs[0].morale = 22.0;
+        assert_eq!((action_bits(&w, Unit::Org(0)) >> 7) & 1, 0);
+
+        // Once RebuildActions runs, bit 7 reflects the recovered morale.
+        crate::combat::refresh_action_mask(&mut w, 0);
+        assert_eq!((action_bits(&w, Unit::Org(0)) >> 7) & 1, 1);
+    }
 }

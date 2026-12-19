@@ -76,6 +76,7 @@ pub(crate) fn defer_regiment_order(world: &mut World, o: OrgId, s: &mut crate::c
         world.orders.orgs.remove(&o);
         s.saved_order = None;
         s.kill_is_move = false;
+        s.move_is_kill = false;
         s.explicit = pending.hostile_target(world, o);
         s.pending_order = Some(pending);
         think_in(world, o, f32::from_bits(IMMEDIATE_BITS));
@@ -1021,6 +1022,10 @@ impl aa_mind::World for Regiment<'_> {
         }
         // 0x51E3BE -> 0x52BF30 -> 0x52BFF5 -> 0x4DE7A0: clear current command and
         // wake any command group whose members are all now idle.
+        if let Some(s) = self.world.combat.orgs.get_mut(self.o as usize) {
+            s.move_is_kill = false;
+            s.kill_is_move = false;
+        }
         crate::orders::group::finish_group_commands(self.world, Unit::Org(self.o), a);
         // 0x51E405: +0x310 `rampages` takes the Rampage and no wake of its own.
         let rampages = self.world.data.def(self.world.orgs[self.o as usize].def).rampages;
@@ -1053,6 +1058,8 @@ impl aa_mind::World for Regiment<'_> {
         if !pending_engage {
             update_org_targeted_in(self.ms, self.world, self.o);
         }
+        // 0x52D71E -> 0x529D70 -> 0x4D1350: Mind state changes rebuild Actor +0xF0.
+        crate::combat::refresh_action_mask(self.world, self.o);
         Ok(())
     }
 }
@@ -1999,6 +2006,9 @@ pub(super) fn activate_unpack(ms: &mut MovementState, world: &mut World, rules: 
 
 /// `0x51D1C0`, the Stop command: Sleep in mode 2.
 pub(super) fn stop(ms: &mut MovementState, world: &mut World, rules: MoveRules, o: OrgId) {
+    if let Some(s) = world.combat.orgs.get_mut(o as usize) {
+        s.move_is_kill = false;
+    }
     let result = with_regiment(ms, world, rules, o, |host, a| {
         let sleep = host.state(SLEEP)?;
         aa_mind::activate(sleep, 2, a, host)
@@ -2020,6 +2030,8 @@ pub(super) fn leader_changed(minds: &mut crate::minds::Minds, o: OrgId, om: &mut
 /// `0x524B80(member)` from `0x57CBA0`: `0x522890(member, 0)`, then the member at the
 /// head of the arrival list +0x2BC.
 pub(super) fn member_added(ms: &mut MovementState, world: &mut World, rules: MoveRules, o: OrgId, member: ActorId) {
+    // 0x57CCA3: member addition rebuilds the organization's action mask.
+    crate::combat::refresh_action_mask(world, o);
     // 0x57CBA0 installs the primary member before notifying the regiment.
     // For a staged arrival, such as a transport, another member may already
     // occupy the origin. 0x579A00 only updates those two slots. Reassigning

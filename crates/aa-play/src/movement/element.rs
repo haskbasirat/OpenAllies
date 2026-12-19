@@ -1191,6 +1191,7 @@ impl Host<'_> {
     fn deactivate_at(&mut self, site: &'static str) {
         let id = self.id;
         self.leave_mover();
+        crate::combat::performer::left_current(self.world, id);
         crate::movement::flush_deferred_stance_in(self.ms, self.world, id);
         crate::character::mover_stopped_at(self.world, id, site);
     }
@@ -1572,8 +1573,10 @@ impl aa_navigation::TryActionWorld for GoHost<'_, '_> {
         Ok((org.order.active && leader_moving(self.host))
             || org.goal.is_some_and(|goal| goal != self.host.world.orgs[o as usize].anchor))
     }
-    fn stop_action(&mut self, _: &mut MoveState, _: &mut ActorState) -> aa_navigation::Result<()> {
+    fn stop_action(&mut self, state: &mut MoveState, _: &mut ActorState) -> aa_navigation::Result<()> {
+        self.host.am().requested = f32::from_bits(state.requested_speed_bits);
         self.host.stop();
+        state.requested_speed_bits = self.host.am().requested.to_bits();
         Ok(())
     }
     /// `0x5773C0`: the Mover becomes the active component (`0x4CFC10`: its
@@ -1625,8 +1628,10 @@ impl follow::FollowWorld for GoHost<'_, '_> {
     fn leader_is_moving(&mut self, _: &mut MoveState, _: &mut ActorState) -> aa_navigation::Result<bool> {
         Ok(leader_moving(self.host))
     }
-    fn stop_action(&mut self, _: &mut MoveState, _: &mut ActorState) -> aa_navigation::Result<()> {
+    fn stop_action(&mut self, state: &mut MoveState, _: &mut ActorState) -> aa_navigation::Result<()> {
+        self.host.am().requested = f32::from_bits(state.requested_speed_bits);
         self.host.stop();
+        state.requested_speed_bits = self.host.am().requested.to_bits();
         Ok(())
     }
     fn schedule(&mut self, delay: u32, _: &mut MoveState, _: &mut ActorState) -> aa_navigation::Result<()> {
@@ -2292,8 +2297,10 @@ impl element_move::World for Host<'_> {
     fn mover_active(&self, mover: u32) -> aa_mind::Result<bool> {
         Ok(self.ms.actors[mover as usize].mover.active)
     }
-    fn stop_character(&mut self, _: u32, _: &mut Payload, _: &mut Arena) -> aa_mind::Result<()> {
+    fn stop_character(&mut self, _: u32, p: &mut Payload, _: &mut Arena) -> aa_mind::Result<()> {
+        self.am().requested = f32::from_bits(p.plan.movement.requested_speed_bits);
         self.deactivate();
+        p.plan.movement.requested_speed_bits = self.am().requested.to_bits();
         Ok(())
     }
     fn schedule(&mut self, _: MindId, delay: u32, _: &mut Payload, _: &mut Arena) -> aa_mind::Result<()> {

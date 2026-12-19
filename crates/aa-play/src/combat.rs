@@ -883,6 +883,10 @@ pub struct OrgCombat {
     /// `0x51D920`): Mind +0x20's kind 5, so `0x51D8F0` reports mind_moving and the
     /// regiment walks in its desired formation and behaviour.
     pub kill_is_move: bool,
+    /// The Move state came from a `kill` command (`0x527FB0` -> `0x520320` or
+    /// `0x520440`): Mind +0x20's kind 0, so `0x520250` reports mind_attacking
+    /// (COMBAT formation, aggressive behavior) unless `follow_resting`.
+    pub move_is_kill: bool,
     /// The order standing under the regiment Mind's Engage, Chasing or Reform state
     /// (`movement`'s `reflect_order`), restored when the stack comes back to it.
     pub saved_order: Option<Order>,
@@ -957,6 +961,12 @@ pub struct OrgCombat {
     pub entrenched: bool,
     /// Last hostile damage on a member (`+90` record): shooter and time.
     pub last_hit: Option<(ActorId, f32)>,
+    /// Morale snapshot taken at the organization's last `GActor::RebuildActions`
+    /// (`0x4D1350`, called from `0x57CB8F`, `0x52D71E`, `0x57CCA3`, `0x57D081`,
+    /// `0x4D7D18`, `0x578418`). Mid-interval morale gains/losses that do not
+    /// trigger a rebuild (such as Slayer `0x578FC0`) leave the cached command
+    /// mask (`Actor +0xF0`) unchanged until the next rebuild.
+    pub action_mask_morale: Option<f32>,
     // ---- appended by the core owner (HUD orders, `tasks`) ----
     /// The bombard / repair / construct Mind state replacing the engage one.
     pub task: Option<tasks::Task>,
@@ -2621,6 +2631,24 @@ pub(crate) fn kill_accepts_thing(world: &World, org: OrgId, t: TargetRef) -> boo
     (!body || (d.health > 0.0 && !d.invulnerable && d.targetable)) && st.hostile(owner, Some(kingdom)) && any_member_ability(world, st, org, t)
 }
 
+pub(crate) fn set_move_is_kill(world: &mut World, org: OrgId, value: bool) {
+    if world.combat.orgs.len() <= org as usize {
+        let mut st = std::mem::take(&mut world.combat);
+        st.prepare(world);
+        world.combat = st;
+    }
+    if let Some(s) = world.combat.orgs.get_mut(org as usize) {
+        s.move_is_kill = value;
+    }
+}
+
+pub(crate) fn refresh_action_mask(world: &mut World, org: OrgId) {
+    let Some(morale) = world.orgs.get(org as usize).map(|o| o.morale) else { return };
+    if let Some(s) = world.combat.orgs.get_mut(org as usize) {
+        s.action_mask_morale = Some(morale);
+    }
+}
+
 pub(crate) fn kill_accepts(world: &mut World, org: OrgId, target: ActorId) -> bool {
     let mut st = std::mem::take(&mut world.combat);
     st.prepare(world);
@@ -2673,7 +2701,7 @@ pub(crate) fn thing_is_fleeing(world: &World, t: TargetRef) -> bool {
             c.is_some_and(|c| c.routing.is_some())
                 || crate::orders::retreating(world, o)
                 || match crate::morale::reported_state(world, &world.combat, o) {
-                    crate::morale::RegimentState::Move => true,
+                    crate::morale::RegimentState::Move => !c.is_some_and(|c| c.move_is_kill),
                     crate::morale::RegimentState::Kill => c.is_some_and(|c| c.kill_is_move),
                     _ => false,
                 }
@@ -3116,8 +3144,8 @@ pub(crate) fn behavior(world: &World, st: &CombatState, org: OrgId) -> (bool, bo
     match &world.orgs[org as usize].order {
         Order::Idle => (desired, true),
         // 51D8F0: a move command's Kill state is mind_moving, no behavior_required.
-        Order::Attack { .. } | Order::Move { .. } if s.kill_is_move => (desired, false),
-        Order::Move { attack_move, .. } => (*attack_move || desired, false),
+        Order::Attack { .. } if s.kill_is_move => (desired, false),
+        Order::Move { attack_move, .. } => (*attack_move || s.move_is_kill || desired, false),
         Order::Attack { .. } => (true, false),
         Order::Deploy { .. } => (false, false),
     }
@@ -4740,6 +4768,8 @@ fn process_deaths(world: &mut World, st: &mut CombatState) {
                 let line = &world.data.def(world.orgs[oi].def).slot_morale_line;
                 world.orgs[oi].members.iter().filter(|&&m| world.actors.get(m as usize).is_some_and(|a| a.alive && !a.removed && (line.is_empty() || a.slot.is_some_and(|i| line.get(i as usize).copied().unwrap_or(false))))).count() as i32
             };
+            // 0x57D081: RebuildActions after member removal.
+            st.orgs[oi].action_mask_morale = Some(world.orgs[oi].morale);
             if !world.orgs[oi].members.iter().any(|&m| alive(world, m)) {
                 destroy_org(world, st, o, killer);
             }
