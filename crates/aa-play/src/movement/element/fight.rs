@@ -291,6 +291,53 @@ fn resuming_a_pending_move_after_engage_waits_for_the_current_ability() {
     assert!(!in_non_interruptible_anim(&world, id));
 }
 
+#[test]
+fn paralyzed_element_ignores_damage_retarget() {
+    use crate::data::{Def, GameData, Weapon};
+
+    let def = Def {
+        health: 100.0, speed_max: 2.0, targetable: true, operational_range: 25.0,
+        weapons: vec![Weapon { range: 12.0, damage: 20.0, ..Default::default() }],
+        ..Default::default()
+    };
+    let data = GameData { defs: vec![def], ..Default::default() };
+    let mut world = World::empty(std::sync::Arc::new(data), Default::default(), 2);
+    world.books.relations = vec![vec![0, crate::books::ENEMY], vec![crate::books::ENEMY, 0]];
+    let id = world.spawn_actor(0, Some(0), glam::Vec3::ZERO, 0.0);
+    let far = world.spawn_actor(0, Some(1), glam::Vec3::new(20.0, 0.0, 0.0), 0.0);
+    let near = world.spawn_actor(0, Some(1), glam::Vec3::new(2.0, 0.0, 0.0), 0.0);
+    world.actors[id as usize].org = Some(0);
+    world.orgs.push(crate::world::Organization {
+        id: 0, def: 0, kingdom: 0, members: vec![id], hq: None, order: crate::world::Order::Idle,
+        anchor: Vec2::ZERO, heading: 0.0, morale: 45.0, experience: 0.0, alive: true,
+    });
+    let mut st = std::mem::take(&mut world.combat);
+    st.prepare(&mut world);
+    world.combat = st;
+    let mut ms = MovementState::default();
+    ms.ensure(&world);
+    let rules = ms.prepare(&world);
+    assert!(engage_event(&mut ms, &mut world, rules, id, TargetRef::Actor(far)));
+    world.books.minds.set_word(id, KILL_TARGET, thing_gtid(far));
+    world.actors[id as usize].combat.target = Some(far);
+    if let Some(kill) = world.books.minds.state(id, offsets::KILL) {
+        world.books.minds.arena.state_mut(kill).unwrap().status = 2;
+    }
+    world.special_ops.mods.resize_with(id as usize + 1, Default::default);
+    world.special_ops.mods[id as usize].flags.push("PARALYZE".into());
+
+    // 0x536097: paralyzed actors return before evaluating a closer attacker.
+    damaged(&mut ms, &mut world, rules, id, near);
+    assert_eq!(world.books.minds.word(id, KILL_TARGET), thing_gtid(far));
+    assert_eq!(world.actors[id as usize].combat.target, Some(far));
+
+    // Once paralysis clears, the closer attacker wins the damage retarget.
+    world.special_ops.mods[id as usize].flags.clear();
+    damaged(&mut ms, &mut world, rules, id, near);
+    assert_eq!(world.books.minds.word(id, KILL_TARGET), thing_gtid(near));
+    assert_eq!(world.actors[id as usize].combat.target, Some(near));
+}
+
 /// Member Mind +0x194 `0x52DBB0` in the regiment's Engage exit.
 pub(in crate::movement) fn regiment_left_engage(ms: &mut MovementState, world: &mut World, rules: MoveRules, id: ActorId, a: &mut Arena) {
     if a.mind(MindId(id)).is_err() || !alive(world, id) {
@@ -913,6 +960,10 @@ pub(in crate::movement) fn damaged(ms: &mut MovementState, world: &mut World, ru
     // 0x53607F: actor->vt[+0x16C](attacker): enemy relation.
     let (ka, kt) = (world.actors[id as usize].kingdom, world.actors[attacker as usize].kingdom);
     if crate::setup::relation(world, ka, kt) != crate::books::ENEMY {
+        return;
+    }
+    // 0x536097: Actor +0x08 bit 6 (`0x40`, paralyzed / held).
+    if crate::special_ops::is_paralyzed(world, id) {
         return;
     }
     // 0x5360A9: not falling (state 24).

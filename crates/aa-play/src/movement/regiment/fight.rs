@@ -2690,8 +2690,17 @@ impl cai_engage_think::EngageThinkWorld for Regiment<'_> {
         let t = (actor != 0).then(|| thing(actor));
         self.with_arena(|host, a| chase_begin(host, t, a))
     }
-    /// Member Mind +0x6C `0x535E50`: its Bombard is active.
+    /// Member Mind +0x6C `0x535E50`: its Bombard (`+0x10C`) is active (`+0x118 == 2`).
     fn member_mind_virtual_6c(&mut self, member: u32) -> aa_mind::Result<bool> {
+        if self.world.books.minds.is_hosted(member, HostedKind::Element) {
+            return Ok(self
+                .world
+                .books
+                .minds
+                .state(member, aa_mind::uai_thinks::element::BOMBARD)
+                .and_then(|s| self.world.books.minds.arena.states.get(&s))
+                .is_some_and(|s| s.status == 2));
+        }
         Ok(self.world.combat.actor(member).is_some_and(|c| matches!(c.task, Some(combat::tasks::Task::Bombard(_)))))
     }
     /// Member +0x100, for bit 9 `mind_reattaching`.
@@ -2792,4 +2801,32 @@ impl reform_port::ReformThinkWorld for Regiment<'_> {
         think_in(self.world, self.o, f32::from_bits(ONE_BITS));
         Ok(())
     }
+}
+
+#[test]
+fn member_mind_virtual_6c_reads_hosted_bombard_status() {
+    use crate::world::Organization;
+    use aa_mind::cai_engage_think::EngageThinkWorld;
+
+    let def = Def { health: 100.0, speed_max: 2.0, ..Default::default() };
+    let data = GameData { defs: vec![def], ..Default::default() };
+    let mut world = World::empty(std::sync::Arc::new(data), Default::default(), 1);
+    let member = world.spawn_actor(0, Some(0), glam::Vec3::ZERO, 0.0);
+    world.actors[member as usize].org = Some(0);
+    world.orgs.push(Organization {
+        id: 0, def: 0, kingdom: 0, members: vec![member], hq: None, order: Order::Idle,
+        anchor: Vec2::ZERO, heading: 0.0, morale: 45.0, experience: 0.0, alive: true,
+    });
+    let mut ms = MovementState::default();
+    ms.ensure(&world);
+    let rules = ms.prepare(&world);
+    element::ensure_mind(&mut ms, &mut world, member);
+    let bombard = world.books.minds.state(member, aa_mind::uai_thinks::element::BOMBARD).unwrap();
+    world.books.minds.arena.state_mut(bombard).unwrap().status = 2;
+
+    let mut host = Regiment { ms: &mut ms, world: &mut world, rules, o: 0, resetting: false, resuming_from_engage: false, activating_direct_attack: false };
+    // 0x535E50 checks hosted UAIStateBombard (+0x10C) status == 2 even without a combat::tasks::Task::Bombard.
+    assert!(host.member_mind_virtual_6c(member).unwrap());
+    host.world.books.minds.arena.state_mut(bombard).unwrap().status = 0;
+    assert!(!host.member_mind_virtual_6c(member).unwrap());
 }

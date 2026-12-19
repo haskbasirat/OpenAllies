@@ -1390,6 +1390,11 @@ impl Host<'_> {
             self.schedule_mind(IMMEDIATE_BITS);
             return Ok(false);
         }
+        // 0x532562: Bombard ends when its embedded Move reaches the point.
+        if self.is_current(a, offsets::BOMBARD)? {
+            aa_mind::pop(mind, a, &mut Stack { host: self, p })?;
+            return Ok(true);
+        }
         if self.is_current(a, offsets::DEPLOY)? {
             if !self.deploy_arrived(p, a)? {
                 return Ok(true);
@@ -1459,6 +1464,11 @@ impl Host<'_> {
                 self.schedule_mind(ONE_BITS);
             }
             self.lone_order_over();
+            return Ok(true);
+        }
+        // 0x532794: Engage returning to its formation slot re-thinks in 0.6 s.
+        if self.is_current(a, offsets::ENGAGE)? {
+            self.schedule_mind(0x3f19_999a);
             return Ok(true);
         }
         self.schedule_mind(IMMEDIATE_BITS);
@@ -3403,4 +3413,38 @@ impl Update<'_, '_> {
         }
         aa_mind::pop(MindId(self.host.id), self.a, &mut Stack { host: self.host, p: self.p })
     }
+}
+
+#[test]
+fn completed_reschedules_engage_in_point_six_and_pops_bombard() {
+    let def = Def { health: 100.0, speed_max: 2.0, ..Default::default() };
+    let data = GameData { defs: vec![def], ..Default::default() };
+    let mut world = World::empty(std::sync::Arc::new(data), Default::default(), 1);
+    let id = world.spawn_actor(0, Some(0), glam::Vec3::ZERO, 0.0);
+    let mut ms = MovementState::default();
+    ms.ensure(&world);
+    let rules = ms.prepare(&world);
+    ensure_mind(&mut ms, &mut world, id);
+
+    // 0x532794: Engage returning to its formation slot schedules Mind in 0.6 s and returns true.
+    let (ret, ..) = with_mind(&mut ms, &mut world, rules, id, |host, p, a| -> aa_mind::Result<bool> {
+        let engage = host.state(offsets::ENGAGE)?;
+        aa_mind::activate(engage, 2, a, &mut Stack { host, p })?;
+        host.world.unschedule(Sched::Mind(id));
+        host.completed(p, a)
+    });
+    assert_eq!(ret.unwrap(), true);
+    assert!(world.is_scheduled(Sched::Mind(id)));
+    // 0.6 s at 16 Hz lands in deferred bucket 10 (not immediate bucket 0/1).
+    let bucket = world.sched.entries(crate::scheduler::THINK).iter().position(|b| b.contains(&Sched::Mind(id)));
+    assert_eq!(bucket, Some(10));
+
+    // 0x532562: Bombard pops itself when its embedded Move completes.
+    let (ret, ..) = with_mind(&mut ms, &mut world, rules, id, |host, p, a| -> aa_mind::Result<bool> {
+        let bombard = host.state(offsets::BOMBARD)?;
+        aa_mind::activate(bombard, 2, a, &mut Stack { host, p })?;
+        host.completed(p, a)
+    });
+    assert_eq!(ret.unwrap(), true);
+    assert_eq!(world.books.minds.top_offset(id), Some(offsets::SLEEP));
 }

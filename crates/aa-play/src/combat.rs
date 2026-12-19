@@ -3072,7 +3072,16 @@ pub(crate) fn mind_can_target(world: &World, st: &CombatState, org: OrgId, t: Ta
     if has_city(world, a) || world.books.actor(a).is_some_and(|b| b.block_of.is_some_and(|c| alive(world, c))) {
         return false;
     }
-    if st.orgs[org as usize].explicit == Some(t) {
+    // 0x522D05: compares Mind +0xD0 (`KILL_TARGET`) directly, not virtual +0x4C,
+    // so a deferred order replacing the suspended stack keeps the prior Kill target
+    // targetable while Engage finishes.
+    let org_mind = crate::minds::ORGANIZATION_MIND | org;
+    let is_kill_target = if world.books.minds.is_hosted(org_mind, crate::minds::HostedKind::Regiment) {
+        world.books.minds.word(org_mind, 0xd0) == a.wrapping_add(1)
+    } else {
+        st.orgs[org as usize].explicit == Some(t)
+    };
+    if is_kill_target {
         return true;
     }
     !(harmless(world, a) && d.health > 0.0 && !d.destructible && !d.captureable)
@@ -5867,5 +5876,38 @@ mod turret_tests {
         // The second may not reset: its pending aim stays and it does not turn.
         assert!(record.turrets[1].pending);
         assert_eq!(f32::from_bits(record.turrets[1].current_angle.0), rest);
+    }
+
+    #[test]
+    fn mind_can_target_checks_hosted_kill_target_word_d0() {
+        use crate::data::Def;
+
+        let building = Def { health: 200.0, targetable: true, ..Default::default() };
+        let org_def = Def::default();
+        let mut world = World::empty(Arc::new(GameData { defs: vec![building, org_def], ..Default::default() }), Arc::default(), 2);
+        let first = world.spawn_actor(0, Some(1), glam::Vec3::ZERO, 0.0);
+        let second = world.spawn_actor(0, Some(1), glam::Vec3::X, 0.0);
+        world.orgs.push(crate::world::Organization {
+            id: 0, def: 1, kingdom: 0, members: Vec::new(), hq: None, order: crate::world::Order::Idle,
+            anchor: Vec2::ZERO, heading: 0.0, morale: 45.0, experience: 0.0, alive: true,
+        });
+        let org_mind = crate::minds::ORGANIZATION_MIND;
+        struct NoDraws;
+        impl aa_mind::construct::World for NoDraws {
+            fn random_word(&mut self) -> aa_mind::Result<u32> { Ok(0) }
+            fn performer_ability_count(&self, _: u32) -> aa_mind::Result<usize> { Ok(0) }
+            fn set_ability_jitter(&mut self, _: u32, _: usize, _: u32) -> aa_mind::Result<()> { Ok(()) }
+        }
+        let built = aa_mind::construct::construct(aa_mind::construct::Kind::Regiment, org_mind, &mut NoDraws, aa_numeric::Precision::Double53).unwrap();
+        world.books.minds.install(org_mind, crate::minds::HostedKind::Regiment, built).unwrap();
+        world.books.minds.set_word(org_mind, 0xd0, first + 1);
+        let mut st = std::mem::take(&mut world.combat);
+        st.prepare(&mut world);
+        // Simulate a deferred attack order overwriting `st.orgs[0].explicit` while
+        // native Mind +0xD0 (`KILL_TARGET`) still holds `first`.
+        st.orgs[0].explicit = Some(TargetRef::Actor(second));
+
+        assert!(mind_can_target(&world, &st, 0, TargetRef::Actor(first)));
+        assert!(!mind_can_target(&world, &st, 0, TargetRef::Actor(second)));
     }
 }

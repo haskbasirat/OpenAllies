@@ -926,13 +926,6 @@ impl aa_mind::World for Regiment<'_> {
     }
     fn enter(&mut self, state: StateId, a: &mut Arena) -> aa_mind::Result<()> {
         let offset = self.offset_of(state);
-        // A walk interrupted by a new attack (including a Guard's walk)
-        // takes its new formation before the embedded Move broadcasts speed.
-        // Retargeting an existing Kill keeps the usual member and company
-        // speed notifications. The previous order is visible until state_changed.
-        if offset == fight::KILL && self.is_current(a, offset)? && matches!(self.world.orgs[self.o as usize].order, Order::Move { .. }) {
-            fight::formation_follow(self, a);
-        }
         if fight::enter(self, state, offset, a)? {
             return Ok(());
         }
@@ -1452,6 +1445,63 @@ fn routing_members_leave_their_own_engagement_in_slot_order() {
     let requests: Vec<_> = ms.actors.iter().map(|a| a.requested.to_bits()).collect();
     assert_eq!(requests, [0x40355f14, 0x40355f14, 0x40355f14, 0x409eb333, 0x409eb333, 0x40355f15, 0x40539998]);
     assert_eq!(ms.orgs[0].order.speed.to_bits(), 0x405ccccc);
+}
+
+#[test]
+fn move_to_kill_formation_change_scales_moving_member_after_embedded_move_enters() {
+    use crate::data::{Formation, Modifier};
+    use crate::world::Organization;
+
+    let speed = |amount| Modifier {
+        kind: "MULTIPLY".into(), attribute: Some("SPEED_MAX".into()), amount, ..Default::default()
+    };
+    let mut data = GameData::default();
+    data.defs.push(Def { speed_max: 2.0, health: 100.0, targetable: true, ..Default::default() });
+    data.defs.push(Def {
+        layout: Some("tank".into()),
+        default_formation: Some(0),
+        combat_formation: Some(1),
+        formations: vec![
+            Formation { id: "move".into(), positions: vec![[0.0, 0.0]], ..Default::default() },
+            Formation { id: "combat".into(), positions: vec![[0.0, 0.0]], ..Default::default() },
+        ],
+        ..Default::default()
+    });
+    data.formation_modifiers.insert("combat".into(), vec![speed(-0.25)]);
+    let mut world = World::empty(std::sync::Arc::new(data), Default::default(), 2);
+    let member = world.spawn_actor(0, Some(0), glam::Vec3::ZERO, 0.0);
+    let enemy = world.spawn_actor(0, Some(1), glam::Vec3::new(30.0, 0.0, 0.0), 0.0);
+    world.actors[member as usize].org = Some(0);
+    world.actors[member as usize].slot = Some(0);
+    world.orgs.push(Organization {
+        id: 0, def: 1, kingdom: 0, members: vec![member], hq: None,
+        order: Order::Move { to: Vec2::new(20.0, 0.0), attack_move: false },
+        anchor: Vec2::ZERO, heading: 0.0, morale: 45.0, experience: 0.0, alive: true,
+    });
+    world.player_orders.current_formation.insert(0, Some(0));
+    let mut ms = MovementState::default();
+    ms.ensure(&world);
+    let rules = ms.prepare(&world);
+    ensure(&mut ms, &mut world, 0);
+    element::ensure_mind(&mut ms, &mut world, member);
+    // The member is walking under the previous Move order when Kill replaces Move.
+    ms.actors[member as usize].mover.active = true;
+    ms.actors[member as usize].mover.requested = 2.0;
+    ms.orgs[0].order.active = false;
+    ms.orgs[0].order.speed = 2.0;
+    world.books.minds.set_word(ORG, fight::KILL + 0x10, enemy + 1);
+
+    // 0x52A290: KILL::enter activates the embedded MOVE before state_changed switches
+    // to the slower combat formation, so notify_org_cap scales the moving member's speed.
+    with_regiment(&mut ms, &mut world, rules, 0, |host, a| -> aa_mind::Result<()> {
+        let kill = host.state(fight::KILL)?;
+        aa_mind::activate(kill, 2, a, host)?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(world.player_orders.current_formation.get(&0).copied().flatten(), Some(1));
+    assert!(ms.orgs[0].order.active);
+    assert_eq!(ms.actors[member as usize].mover.requested, 1.5);
+    assert_eq!(ms.orgs[0].order.speed, 1.5);
 }
 
 /// `cai_member_command`: `0x522890` over the organization and its zone 4.
