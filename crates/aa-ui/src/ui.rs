@@ -885,16 +885,14 @@ impl Ui {
         if let Some(m) = self.ttf_cache.get(&key) {
             return m.clone();
         }
-        let bytes = if face.to_ascii_lowercase().ends_with(".ttf") {
-            self.store.root.read(face).ok()
+        let m = if face.to_ascii_lowercase().ends_with(".ttf") {
+            self.store.root.read(face).ok().and_then(TtfMetrics::parse).map(Arc::new)
         } else {
-            // GDI face name: the system font file (Windows Fonts folder)
-            let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
-            let stem = face.to_ascii_lowercase().replace(' ', "");
-            let candidates = if bold { vec![format!("{stem}bd.ttf"), format!("{stem}.ttf")] } else { vec![format!("{stem}.ttf")] };
-            candidates.iter().find_map(|c| std::fs::read(std::path::Path::new(&windir).join("Fonts").join(c)).ok())
+            system_font_candidates(face, bold)
+                .into_iter()
+                .find_map(|path| std::fs::read(path).ok().and_then(TtfMetrics::parse))
+                .map(Arc::new)
         };
-        let m = bytes.and_then(TtfMetrics::parse).map(Arc::new);
         self.ttf_cache.insert(key, m.clone());
         m
     }
@@ -1486,6 +1484,326 @@ pub fn widget_rect(w: &Widget) -> Rect {
     w.root.outer.rect
 }
 
+/// Ordered candidate font paths for a system GDI face name on the active platform.
+pub fn system_font_candidates(face: &str, bold: bool) -> Vec<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+        windows_system_font_paths(std::path::Path::new(&windir).join("Fonts"), face, bold)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let dirs = macos_default_font_dirs(std::env::var_os("HOME").map(std::path::PathBuf::from).as_deref());
+        discover_macos_fonts(&dirs, face, bold)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let dirs = linux_default_font_dirs(
+            std::env::var_os("XDG_DATA_HOME").map(std::path::PathBuf::from).as_deref(),
+            std::env::var_os("HOME").map(std::path::PathBuf::from).as_deref(),
+        );
+        discover_linux_fonts(&dirs, face, bold)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (face, bold);
+        Vec::new()
+    }
+}
+
+/// Read the first available system font file for a GDI face name.
+pub fn read_system_font(face: &str, bold: bool) -> Option<Vec<u8>> {
+    system_font_candidates(face, bold)
+        .into_iter()
+        .find_map(|path| std::fs::read(path).ok())
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn windows_font_filenames(face: &str, bold: bool) -> Vec<String> {
+    let stem = face.to_ascii_lowercase().replace(' ', "");
+    if bold {
+        vec![format!("{stem}bd.ttf"), format!("{stem}.ttf")]
+    } else {
+        vec![format!("{stem}.ttf")]
+    }
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn windows_system_font_paths(fonts_dir: std::path::PathBuf, face: &str, bold: bool) -> Vec<std::path::PathBuf> {
+    windows_font_filenames(face, bold)
+        .into_iter()
+        .map(|name| fonts_dir.join(name))
+        .collect()
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn macos_default_font_dirs(home: Option<&std::path::Path>) -> Vec<std::path::PathBuf> {
+    let mut dirs = vec![
+        std::path::PathBuf::from("/System/Library/Fonts"),
+        std::path::PathBuf::from("/System/Library/Fonts/Supplemental"),
+        std::path::PathBuf::from("/Library/Fonts"),
+    ];
+    if let Some(h) = home
+        && !h.as_os_str().is_empty()
+    {
+        dirs.push(h.join("Library").join("Fonts"));
+    }
+    dirs
+}
+
+#[cfg_attr(not(any(all(unix, not(target_os = "macos")), test)), allow(dead_code))]
+fn linux_default_font_dirs(xdg_data_home: Option<&std::path::Path>, home: Option<&std::path::Path>) -> Vec<std::path::PathBuf> {
+    let mut dirs = vec![
+        std::path::PathBuf::from("/usr/share/fonts"),
+        std::path::PathBuf::from("/usr/local/share/fonts"),
+    ];
+    if let Some(xdg) = xdg_data_home
+        && !xdg.as_os_str().is_empty()
+    {
+        dirs.push(xdg.join("fonts"));
+    }
+    if let Some(h) = home
+        && !h.as_os_str().is_empty()
+    {
+        dirs.push(h.join(".local").join("share").join("fonts"));
+    }
+    dirs
+}
+
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+fn font_family_priority(face: &str, macos: bool) -> Vec<String> {
+    let stem = face.to_ascii_lowercase().replace(' ', "");
+    if stem == "arial" {
+        if macos {
+            vec![
+                "arial".to_string(),
+                "helvetica".to_string(),
+                "liberationsans".to_string(),
+                "dejavusans".to_string(),
+            ]
+        } else {
+            vec![
+                "liberationsans".to_string(),
+                "dejavusans".to_string(),
+                "notosans".to_string(),
+                "freesans".to_string(),
+                "ubuntu".to_string(),
+                "arial".to_string(),
+            ]
+        }
+    } else {
+        let mut out = vec![stem.clone()];
+        if stem == "gulimche" {
+            out.push("gulim".to_string());
+        }
+        out
+    }
+}
+
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+fn style_tier_for_suffix(raw_suffix: &str, bold: bool) -> Option<u8> {
+    let lower = raw_suffix.to_ascii_lowercase();
+    let trimmed = lower.trim_matches(|c: char| matches!(c, '-' | '_' | ' '));
+    let tokens: Vec<&str> = trimmed
+        .split(|c: char| matches!(c, '-' | '_' | ' '))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let compact: String = trimmed
+        .chars()
+        .filter(|c| !matches!(c, '-' | '_' | ' '))
+        .collect();
+
+    if compact.is_empty() {
+        return Some(if bold { 1 } else { 0 });
+    }
+
+    // Reject distinct subfamilies or non-Latin script variants (e.g. DejaVuSansMono, NotoSansArabic).
+    const EXCLUDED: [&str; 12] = [
+        "mono", "serif", "arabic", "hebrew", "cjk", "math", "symbol", "symbols", "emoji",
+        "display", "ui", "devanagari",
+    ];
+    if tokens.iter().any(|t| EXCLUDED.contains(t))
+        || EXCLUDED.iter().any(|e| compact.starts_with(e))
+    {
+        return None;
+    }
+
+    let is_bold = tokens.iter().any(|t| matches!(*t, "bold" | "bd" | "b" | "bi" | "bolditalic" | "boldoblique"))
+        || compact.contains("bold")
+        || compact == "bd"
+        || compact == "bi";
+    let is_italic = tokens.iter().any(|t| matches!(*t, "italic" | "oblique" | "i" | "bi" | "ri" | "it" | "bolditalic" | "boldoblique"))
+        || compact.contains("italic")
+        || compact.contains("oblique")
+        || compact == "bi"
+        || compact == "ri";
+    let is_regular = tokens.iter().all(|t| matches!(*t, "regular" | "r" | "roman" | "normal"))
+        || matches!(compact.as_str(), "regular" | "roman" | "normal");
+    let is_condensed = compact.contains("condensed") || compact.contains("narrow");
+
+    // If the remainder is not recognized as any weight/style modifier (e.g. a different family sharing a prefix),
+    // treat it as a distant fallback rather than an exact match.
+    let known_style = is_bold
+        || is_italic
+        || is_regular
+        || is_condensed
+        || tokens.iter().any(|t| {
+            matches!(
+                *t,
+                "light" | "l" | "li" | "medium" | "m" | "mi" | "semibold" | "demibold"
+                    | "extrabold" | "black" | "thin" | "book" | "neue" | "mt"
+            )
+        });
+    if !known_style {
+        return None;
+    }
+
+    if bold {
+        Some(if is_bold && !is_italic && !is_condensed {
+            0
+        } else if is_regular && !is_italic && !is_condensed {
+            1
+        } else if is_bold && !is_italic {
+            2
+        } else if !is_italic {
+            3
+        } else {
+            4
+        })
+    } else {
+        Some(if is_regular && !is_bold && !is_italic && !is_condensed {
+            0
+        } else if !is_bold && !is_italic && !is_condensed {
+            1
+        } else if is_bold && !is_italic && !is_condensed {
+            2
+        } else if !is_italic {
+            3
+        } else {
+            4
+        })
+    }
+}
+
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+fn match_font_file(
+    file_name: &str,
+    families: &[String],
+    bold: bool,
+    allow_ttc: bool,
+) -> Option<(usize, u8, u8)> {
+    let lower = file_name.to_ascii_lowercase();
+    let (stem_raw, ext_rank) = if let Some(s) = lower.strip_suffix(".ttf") {
+        (s, 0u8)
+    } else if allow_ttc && let Some(s) = lower.strip_suffix(".ttc") {
+        (s, 1u8)
+    } else {
+        return None;
+    };
+
+    for (family_idx, family) in families.iter().enumerate() {
+        if family.is_empty() {
+            continue;
+        }
+        let mut norm = String::with_capacity(stem_raw.len());
+        let mut byte_map = Vec::with_capacity(stem_raw.len());
+        for (idx, ch) in stem_raw.char_indices() {
+            if !matches!(ch, ' ' | '-' | '_') {
+                norm.push(ch);
+                byte_map.push(idx + ch.len_utf8());
+            }
+        }
+        if norm.starts_with(family.as_str()) {
+            let fam_chars = family.chars().count();
+            let cut = if family.len() == norm.len() {
+                stem_raw.len()
+            } else {
+                byte_map[fam_chars - 1]
+            };
+            let suffix = &stem_raw[cut..];
+            if let Some(style_tier) = style_tier_for_suffix(suffix, bold) {
+                return Some((family_idx, style_tier, ext_rank));
+            }
+        }
+    }
+    None
+}
+
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+fn collect_font_files(
+    dir: &std::path::Path,
+    depth: usize,
+    max_depth: usize,
+    visited: &mut std::collections::HashSet<std::path::PathBuf>,
+    out: &mut Vec<std::path::PathBuf>,
+) {
+    if depth > max_depth {
+        return;
+    }
+    let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !visited.insert(canon) {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    let mut subdirs = Vec::new();
+    for path in entries {
+        if path.is_dir() {
+            subdirs.push(path);
+        } else if path.is_file() {
+            out.push(path);
+        }
+    }
+    for sub in subdirs {
+        collect_font_files(&sub, depth + 1, max_depth, visited, out);
+    }
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn discover_macos_fonts(dirs: &[std::path::PathBuf], face: &str, bold: bool) -> Vec<std::path::PathBuf> {
+    let families = font_family_priority(face, true);
+    let mut visited = std::collections::HashSet::new();
+    let mut ranked: Vec<((usize, u8, u8, usize, std::path::PathBuf), std::path::PathBuf)> = Vec::new();
+    for (dir_idx, dir) in dirs.iter().enumerate() {
+        let mut files = Vec::new();
+        collect_font_files(dir, 0, 4, &mut visited, &mut files);
+        for path in files {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if let Some((fam, style, ext)) = match_font_file(name, &families, bold, true) {
+                ranked.push(((fam, style, ext, dir_idx, path.clone()), path));
+            }
+        }
+    }
+    ranked.sort_by(|a, b| a.0.cmp(&b.0));
+    ranked.into_iter().map(|(_, p)| p).collect()
+}
+
+#[cfg_attr(not(any(all(unix, not(target_os = "macos")), test)), allow(dead_code))]
+fn discover_linux_fonts(dirs: &[std::path::PathBuf], face: &str, bold: bool) -> Vec<std::path::PathBuf> {
+    let families = font_family_priority(face, false);
+    let mut visited = std::collections::HashSet::new();
+    let mut ranked: Vec<((usize, u8, u8, usize, std::path::PathBuf), std::path::PathBuf)> = Vec::new();
+    for (dir_idx, dir) in dirs.iter().enumerate() {
+        let mut files = Vec::new();
+        collect_font_files(dir, 0, 16, &mut visited, &mut files);
+        for path in files {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if let Some((fam, style, ext)) = match_font_file(name, &families, bold, false) {
+                ranked.push(((fam, style, ext, dir_idx, path.clone()), path));
+            }
+        }
+    }
+    ranked.sort_by(|a, b| a.0.cmp(&b.0));
+    ranked.into_iter().map(|(_, p)| p).collect()
+}
+
 #[cfg(test)]
 mod draw_path_tests {
     use super::*;
@@ -1564,5 +1882,150 @@ mod draw_path_tests {
             ("Root/Next", "Label"),
             ("Root/NATION#1/Listbox", "View"),
         ]);
+    }
+
+    fn temp_font_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("aa-ui-fonts-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn system_font_candidate_mapping_covers_windows_macos_and_linux() {
+        assert_eq!(windows_font_filenames("Arial", false), vec!["arial.ttf"]);
+        assert_eq!(windows_font_filenames("Arial", true), vec!["arialbd.ttf", "arial.ttf"]);
+        assert_eq!(windows_font_filenames("Times New Roman", true), vec!["timesnewromanbd.ttf", "timesnewroman.ttf"]);
+
+        assert_eq!(
+            font_family_priority("Arial", true),
+            vec!["arial", "helvetica", "liberationsans", "dejavusans"]
+        );
+        assert_eq!(
+            font_family_priority("Arial", false),
+            vec!["liberationsans", "dejavusans", "notosans", "freesans", "ubuntu", "arial"]
+        );
+        assert_eq!(font_family_priority("Custom Sans", false), vec!["customsans"]);
+
+        let mac_dirs = macos_default_font_dirs(Some(std::path::Path::new("/Users/tester")));
+        assert_eq!(
+            mac_dirs,
+            vec![
+                std::path::PathBuf::from("/System/Library/Fonts"),
+                std::path::PathBuf::from("/System/Library/Fonts/Supplemental"),
+                std::path::PathBuf::from("/Library/Fonts"),
+                std::path::PathBuf::from("/Users/tester/Library/Fonts"),
+            ]
+        );
+
+        let linux_dirs = linux_default_font_dirs(
+            Some(std::path::Path::new("/home/tester/.xdg-data")),
+            Some(std::path::Path::new("/home/tester")),
+        );
+        assert_eq!(
+            linux_dirs,
+            vec![
+                std::path::PathBuf::from("/usr/share/fonts"),
+                std::path::PathBuf::from("/usr/local/share/fonts"),
+                std::path::PathBuf::from("/home/tester/.xdg-data/fonts"),
+                std::path::PathBuf::from("/home/tester/.local/share/fonts"),
+            ]
+        );
+    }
+
+    #[test]
+    fn macos_font_discovery_prefers_arial_bold_and_falls_back_cleanly() {
+        let root = temp_font_dir("macos");
+        let sys_fonts = root.join("System");
+        let supp_fonts = root.join("Supplemental");
+        let user_fonts = root.join("User");
+        std::fs::create_dir_all(&sys_fonts).unwrap();
+        std::fs::create_dir_all(&supp_fonts).unwrap();
+        std::fs::create_dir_all(&user_fonts).unwrap();
+
+        let helv = sys_fonts.join("Helvetica.ttc");
+        let arial = supp_fonts.join("Arial.ttf");
+        let arial_bold = supp_fonts.join("Arial Bold.ttf");
+        let lib_reg = user_fonts.join("LiberationSans-Regular.ttf");
+        let custom = user_fonts.join("MyFace.ttc");
+        for f in [&helv, &arial, &arial_bold, &lib_reg, &custom] {
+            std::fs::write(f, b"dummy").unwrap();
+        }
+
+        let dirs = vec![sys_fonts.clone(), supp_fonts.clone(), user_fonts.clone()];
+        let reg = discover_macos_fonts(&dirs, "Arial", false);
+        assert_eq!(reg.first(), Some(&arial));
+        assert!(reg.contains(&helv));
+        assert!(reg.contains(&lib_reg));
+
+        let bold = discover_macos_fonts(&dirs, "Arial", true);
+        assert_eq!(bold.first(), Some(&arial_bold));
+        assert_eq!(bold.get(1), Some(&arial));
+
+        // Without Arial, falls back to Helvetica.ttc and LiberationSans.
+        std::fs::remove_file(&arial).unwrap();
+        std::fs::remove_file(&arial_bold).unwrap();
+        let fallback = discover_macos_fonts(&dirs, "Arial", false);
+        assert_eq!(fallback.first(), Some(&helv));
+        assert_eq!(fallback.get(1), Some(&lib_reg));
+
+        // Custom stem matches {stem}*.ttc.
+        let custom_found = discover_macos_fonts(&dirs, "My Face", false);
+        assert_eq!(custom_found, vec![custom]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn linux_font_discovery_searches_recursively_and_respects_family_and_weight_order() {
+        let root = temp_font_dir("linux");
+        let sys = root.join("usr-share-fonts");
+        let local = root.join("local-fonts");
+        let lib_dir = sys.join("truetype").join("liberation");
+        let dejavu_dir = sys.join("truetype").join("dejavu");
+        let noto_dir = sys.join("noto");
+        let ubuntu_dir = local.join("ubuntu");
+        for d in [&lib_dir, &dejavu_dir, &noto_dir, &ubuntu_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let lib_reg = lib_dir.join("LiberationSans-Regular.ttf");
+        let lib_bold = lib_dir.join("LiberationSans-Bold.ttf");
+        let lib_ital = lib_dir.join("LiberationSans-Italic.ttf");
+        let dj_mono = dejavu_dir.join("DejaVuSansMono.ttf");
+        let dj_reg = dejavu_dir.join("DejaVuSans.ttf");
+        let dj_bold = dejavu_dir.join("DejaVuSans-Bold.ttf");
+        let noto_ar = noto_dir.join("NotoSansArabic-Regular.ttf");
+        let noto_reg = noto_dir.join("NotoSans-Regular.ttf");
+        let ubuntu_b = ubuntu_dir.join("Ubuntu-B.ttf");
+        for f in [&lib_reg, &lib_bold, &lib_ital, &dj_mono, &dj_reg, &dj_bold, &noto_ar, &noto_reg, &ubuntu_b] {
+            std::fs::write(f, b"dummy").unwrap();
+        }
+
+        let dirs = vec![sys.clone(), local.clone()];
+        let reg = discover_linux_fonts(&dirs, "Arial", false);
+        assert_eq!(reg.first(), Some(&lib_reg));
+        assert!(!reg.contains(&dj_mono), "must not match Mono variant for Arial");
+        assert!(!reg.contains(&noto_ar), "must not match non-Latin script variant for Arial");
+
+        let bold = discover_linux_fonts(&dirs, "Arial", true);
+        assert_eq!(bold.first(), Some(&lib_bold));
+        assert_eq!(bold.get(1), Some(&lib_reg));
+
+        // Remove Liberation -> DejaVuSans takes priority next.
+        std::fs::remove_dir_all(&lib_dir).unwrap();
+        assert_eq!(discover_linux_fonts(&dirs, "Arial", false).first(), Some(&dj_reg));
+        assert_eq!(discover_linux_fonts(&dirs, "Arial", true).first(), Some(&dj_bold));
+
+        // Remove DejaVu -> NotoSans takes priority, then Ubuntu.
+        std::fs::remove_dir_all(&dejavu_dir).unwrap();
+        assert_eq!(discover_linux_fonts(&dirs, "Arial", false).first(), Some(&noto_reg));
+        std::fs::remove_dir_all(&noto_dir).unwrap();
+        assert_eq!(discover_linux_fonts(&dirs, "Arial", true).first(), Some(&ubuntu_b));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

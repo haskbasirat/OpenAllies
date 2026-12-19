@@ -247,6 +247,13 @@ pub struct StdFile {
     handle: Option<std::fs::File>,
 }
 impl StdFile {
+    #[cfg_attr(all(windows, not(test)), allow(dead_code))]
+    fn unix_path_from_utf16(units: &[u16]) -> Result<std::path::PathBuf> {
+        let s = String::from_utf16(units)
+            .map_err(|_| Error::Protocol("file name is not valid UTF-16".into()))?;
+        Ok(std::path::PathBuf::from(s.replace('\\', "/")))
+    }
+
     pub(crate) fn native_path(path: &[u16]) -> Result<std::path::PathBuf> {
         let end = path.iter().position(|&u| u == 0).unwrap_or(path.len());
         #[cfg(windows)]
@@ -256,9 +263,7 @@ impl StdFile {
         }
         #[cfg(not(windows))]
         {
-            String::from_utf16(&path[..end])
-                .map(Into::into)
-                .map_err(|_| Error::Protocol("file name is not valid UTF-16".into()))
+            Self::unix_path_from_utf16(&path[..end])
         }
     }
 }
@@ -843,4 +848,19 @@ pub fn map_checksum(bytes: &[u8]) -> u32 {
 
 pub(crate) fn update_map_checksum(crc: u32, bytes: &[u8]) -> u32 {
     bytes.iter().fold(crc, |crc, &b| crc.wrapping_mul(7).wrapping_add(u32::from(b)))
+}
+
+#[cfg(test)]
+mod unix_path_tests {
+    use super::StdFile;
+    use std::path::PathBuf;
+
+    #[test]
+    fn unix_path_normalizes_windows_separators() {
+        let units: Vec<u16> = r"Maps\Custom\Berlin.RMP".encode_utf16().collect();
+        assert_eq!(
+            StdFile::unix_path_from_utf16(&units).unwrap(),
+            PathBuf::from("Maps/Custom/Berlin.RMP")
+        );
+    }
 }

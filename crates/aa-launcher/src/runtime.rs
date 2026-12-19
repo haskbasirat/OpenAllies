@@ -577,6 +577,7 @@ fn enumerate_os_ipv4_addresses() -> Vec<(Ipv4Addr, String)> {
     Vec::new()
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn parse_ipconfig_ipv4(text: &str) -> Vec<(Ipv4Addr, String)> {
     let mut results = Vec::new();
     let mut adapter = String::from("Network adapter");

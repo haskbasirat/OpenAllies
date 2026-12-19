@@ -144,7 +144,7 @@ impl V14Sources {
         let mut lookup = BTreeMap::new();
         for row in rows {
             let relative = aa_formats::rwd::normalized_member_path(&row.path)?;
-            let path = root.join(&relative);
+            let path = resolve_case_insensitive_path(&root, &relative);
             reject_reparse(&path)?;
             if !path.canonicalize()?.starts_with(&root) {
                 return Err(SourceError::Integrity(format!(
@@ -495,4 +495,72 @@ fn reject_reparse(path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Resolves `relative` under `root`. On Windows this is a direct join (the
+/// filesystem is already case-insensitive); on Unix it falls back to ASCII
+/// case-insensitive segment matching when the exact spelling is absent.
+pub(crate) fn resolve_case_insensitive_path(root: &Path, relative: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        root.join(relative)
+    }
+    #[cfg(not(windows))]
+    {
+        resolve_case_insensitive_impl(root, relative).unwrap_or_else(|| root.join(relative))
+    }
+}
+
+#[cfg_attr(all(windows, not(test)), allow(dead_code))]
+fn resolve_case_insensitive_impl(root: &Path, relative: &str) -> Option<PathBuf> {
+    let normalized = relative.replace('\\', "/");
+    let exact = root.join(&normalized);
+    if exact.exists() {
+        return Some(exact);
+    }
+    let mut cur = root.to_path_buf();
+    for segment in normalized.split('/').filter(|s| !s.is_empty() && *s != ".") {
+        if segment == ".." {
+            return None;
+        }
+        let direct = cur.join(segment);
+        if direct.exists() {
+            cur = direct;
+            continue;
+        }
+        let entries = fs::read_dir(&cur).ok()?;
+        let mut matches: Vec<std::ffi::OsString> = entries
+            .flatten()
+            .map(|e| e.file_name())
+            .filter(|name| name.to_str().is_some_and(|s| s.eq_ignore_ascii_case(segment)))
+            .collect();
+        matches.sort();
+        let chosen = matches.into_iter().next()?;
+        cur.push(chosen);
+    }
+    Some(cur)
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::resolve_case_insensitive_impl;
+
+    #[test]
+    fn case_insensitive_helper_resolves_slashes_and_case() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("aa-rules-ci-{}-{nanos}", std::process::id()));
+        let data = root.join("Data").join("SubDir");
+        std::fs::create_dir_all(&data).unwrap();
+        let target = data.join("AVars.tgi");
+        std::fs::write(&target, b"ok").unwrap();
+
+        let found = resolve_case_insensitive_impl(&root, r"data\subdir\avars.tgi");
+        assert!(found.as_ref().is_some_and(|p| p.is_file()));
+        assert!(resolve_case_insensitive_impl(&root, "../escape").is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

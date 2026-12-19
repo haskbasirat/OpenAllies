@@ -69,7 +69,7 @@ struct TerrainArt {
 }
 
 fn terrain_art(data: &Path) -> TerrainArt {
-    let terrain_root = data.join("Terrain");
+    let terrain_root = resolve_local_path(data, "Terrain");
     let mut files = Vec::new();
     tgi_files(&terrain_root, &mut files);
     let float = |v: &str| v.trim().parse::<f32>().ok();
@@ -133,7 +133,7 @@ fn terrain_art(data: &Path) -> TerrainArt {
 
 /// `Data/translate.tgi`, node Variation: old IDS to new IDS, lower case.
 fn variation_translations(data: &Path) -> BTreeMap<String, String> {
-    let Ok(bytes) = fs::read(data.join("translate.tgi")) else { return BTreeMap::new() };
+    let Ok(bytes) = fs::read(resolve_local_path(data, "translate.tgi")) else { return BTreeMap::new() };
     let text: String = bytes.iter().map(|&b| b as char).collect();
     let mut out = BTreeMap::new();
     let (mut node, mut old): (String, String) = (String::new(), String::new());
@@ -201,6 +201,43 @@ fn relative_parts(value: &str) -> Result<String> {
         )));
     }
     Ok(value)
+}
+
+#[cfg_attr(all(windows, not(test)), allow(dead_code))]
+fn resolve_case_insensitive_under(base: &Path, relative: &str) -> Option<PathBuf> {
+    let exact = base.join(relative);
+    if exact.exists() {
+        return Some(exact);
+    }
+    let mut cur = base.to_path_buf();
+    for segment in relative.split('/').filter(|s| !s.is_empty()) {
+        let direct = cur.join(segment);
+        if direct.exists() {
+            cur = direct;
+            continue;
+        }
+        let entries = fs::read_dir(&cur).ok()?;
+        let mut matches: Vec<std::ffi::OsString> = entries
+            .flatten()
+            .map(|e| e.file_name())
+            .filter(|name| name.to_str().is_some_and(|s| s.eq_ignore_ascii_case(segment)))
+            .collect();
+        matches.sort();
+        let chosen = matches.into_iter().next()?;
+        cur.push(chosen);
+    }
+    Some(cur)
+}
+
+fn resolve_local_path(base: &Path, relative: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        base.join(relative)
+    }
+    #[cfg(not(windows))]
+    {
+        resolve_case_insensitive_under(base, relative).unwrap_or_else(|| base.join(relative))
+    }
 }
 
 /// Original render models face native -Y at identity (AVars.tgi and 0x8715f0).
@@ -305,7 +342,8 @@ impl AssetStore {
         }
     }
     fn resolve_relative(&self, relative: &str) -> Result<PathBuf> {
-        let path = self.root.join(relative_parts(relative)?);
+        let clean = relative_parts(relative)?;
+        let path = resolve_local_path(&self.root, &clean);
         let actual = fs::canonicalize(&path).map_err(|e| io(&path, e))?;
         if !actual.starts_with(&self.root) {
             return Err(AssetError::Invalid(format!(
@@ -612,5 +650,24 @@ mod placement_tests {
         ] {
             assert_eq!(placement_model_yaw(heading), 0.0);
         }
+    }
+
+    #[test]
+    fn case_insensitive_resolver_finds_mixed_case_segments() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("aa-assets-ci-{}-{nanos}", std::process::id()));
+        let nested = root.join("Terrain").join("Europe");
+        std::fs::create_dir_all(&nested).unwrap();
+        let file = nested.join("Grass01.PNG");
+        std::fs::write(&file, b"ok").unwrap();
+
+        let found = super::resolve_case_insensitive_under(&root, "terrain/europe/grass01.png");
+        assert!(found.as_ref().is_some_and(|p| p.is_file()));
+        assert!(super::resolve_case_insensitive_under(&root, "terrain/europe/missing.png").is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

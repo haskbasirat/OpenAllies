@@ -36,7 +36,8 @@ pub fn data_dir(reconstruction: &Path) -> PathBuf {
 }
 
 pub fn archive(game_root: &Path) -> PathBuf {
-    if historical() { game_root.join("Data.rwd") } else { game_dir(game_root).join("Data.rwd") }
+    let dir = if historical() { game_root.to_path_buf() } else { game_dir(game_root) };
+    crate::sources::resolve_case_insensitive_path(&dir, "Data.rwd")
 }
 
 fn identities(text: &str) -> Result<Vec<FileIdentity>> {
@@ -81,11 +82,11 @@ pub fn validate_install(game_root: &Path) -> Result<()> {
         return Ok(());
     }
     let root = game_dir(game_root);
-    if !root.join("Data.rwd").is_file() {
+    if !crate::sources::resolve_case_insensitive_path(&root, "Data.rwd").is_file() {
         return Err(SourceError::Missing(format!("Expanded 16.1 archive at {}", root.display())));
     }
     for row in manifest(game_root)? {
-        let bytes = std::fs::read(root.join(&row.path))?;
+        let bytes = std::fs::read(crate::sources::resolve_case_insensitive_path(&root, &row.path))?;
         if bytes.len() as u64 != row.size || sha256(&bytes) != row.sha256 {
             return Err(SourceError::Integrity(format!("Expanded 16.1 data mismatch at {}", row.path)));
         }

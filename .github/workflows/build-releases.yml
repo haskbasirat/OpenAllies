@@ -1,0 +1,132 @@
+name: Build Multi-Platform OpenAllies Releases
+
+# Strictly manual trigger: never auto-publishes or creates a GitHub Release.
+# Artifacts are uploaded for local review and manual release publishing only.
+on:
+  workflow_dispatch:
+    inputs:
+      build_number:
+        description: "Development build number (e.g. 43)"
+        required: true
+        default: "43"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.runs_on }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            runs_on: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: ".exe"
+          - platform: windows-arm64
+            runs_on: windows-latest
+            target: aarch64-pc-windows-msvc
+            ext: ".exe"
+          - platform: macos-arm64
+            runs_on: macos-latest
+            target: aarch64-apple-darwin
+            ext: ""
+          - platform: macos-x64
+            runs_on: macos-latest
+            target: x86_64-apple-darwin
+            ext: ""
+          - platform: linux-x64
+            runs_on: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            ext: ""
+          - platform: linux-arm64
+            runs_on: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            ext: ""
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Linux graphics and audio development libraries
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libasound2-dev \
+            libudev-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libwayland-dev \
+            libxkbcommon-dev
+
+      - name: Install Rust toolchain and target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build OpenAllies launcher and AxisAlliesBevy (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+          export RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/openallies --remap-path-prefix=${CARGO_HOME_DIR}=/cargo --remap-path-prefix=${HOME}=/home"
+          cargo build --release --locked --target "${TARGET_TRIPLE}" -p aa-launcher --bin OpenAllies
+          cargo build --release --locked --manifest-path crates/aa-bevy/Cargo.toml --target "${TARGET_TRIPLE}" --bin AxisAlliesBevy
+
+      - name: Build OpenAllies launcher and AxisAlliesBevy (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          $env:RUSTFLAGS = "--remap-path-prefix=$($env:GITHUB_WORKSPACE)=/openallies --remap-path-prefix=$cargoHome=/cargo --remap-path-prefix=$($env:USERPROFILE)=/home"
+          cargo build --release --locked --target $env:TARGET_TRIPLE -p aa-launcher --bin OpenAllies
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked --manifest-path crates/aa-bevy/Cargo.toml --target $env:TARGET_TRIPLE --bin AxisAlliesBevy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package release archive
+        shell: bash
+        env:
+          BUILD_NUMBER: ${{ inputs.build_number }}
+          TARGET_PLATFORM: ${{ matrix.platform }}
+          TARGET_TRIPLE: ${{ matrix.target }}
+          BIN_EXT: ${{ matrix.ext }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="dist/Development-${BUILD_NUMBER}-${TARGET_PLATFORM}"
+          python -B research/package_release.py \
+            --build "${BUILD_NUMBER}" \
+            --platform "${TARGET_PLATFORM}" \
+            --game-bin "crates/aa-bevy/target/${TARGET_TRIPLE}/release/AxisAlliesBevy${BIN_EXT}" \
+            --launcher-bin "target/${TARGET_TRIPLE}/release/OpenAllies${BIN_EXT}" \
+            --out-dir "${OUT_DIR}"
+
+      - name: Upload workflow artifacts (manual review only; no GitHub Release created)
+        uses: actions/upload-artifact@v4
+        with:
+          name: openallies-dev-${{ inputs.build_number }}-${{ matrix.platform }}
+          path: |
+            dist/Development-${{ inputs.build_number }}-${{ matrix.platform }}/*.zip
+            dist/Development-${{ inputs.build_number }}-${{ matrix.platform }}/*.zip.sha256
+            dist/Development-${{ inputs.build_number }}-${{ matrix.platform }}/manifest.json
+          if-no-files-found: error
+          retention-days: 30

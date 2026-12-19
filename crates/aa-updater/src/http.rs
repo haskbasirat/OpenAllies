@@ -359,6 +359,7 @@ fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
 }
 
 fn base_curl_command() -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut cmd = Command::new(CURL_BIN);
     #[cfg(windows)]
     {

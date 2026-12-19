@@ -301,7 +301,237 @@ pub fn query_memory() -> Result<MemorySnapshot> {
     Ok(snapshot)
 }
 
-#[cfg(not(windows))]
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_linux_meminfo(text: &str, sampled_unix_ms: u64) -> Result<MemorySnapshot> {
+    let mut mem_total = None;
+    let mut mem_avail = None;
+    let mut mem_free = None;
+    let mut buffers = 0u64;
+    let mut cached = 0u64;
+    let mut swap_total = 0u64;
+    let mut swap_free = 0u64;
+    let mut commit_limit = None;
+    let mut committed_as = None;
+
+    for line in text.lines() {
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let Some(val) = parts.next().and_then(|v| v.parse::<u64>().ok()) else {
+            continue;
+        };
+        let bytes = match parts.next() {
+            Some("kB") => val.saturating_mul(1024),
+            _ => val,
+        };
+        match key {
+            "MemTotal" => mem_total = Some(bytes),
+            "MemAvailable" => mem_avail = Some(bytes),
+            "MemFree" => mem_free = Some(bytes),
+            "Buffers" => buffers = bytes,
+            "Cached" => cached = bytes,
+            "SwapTotal" => swap_total = bytes,
+            "SwapFree" => swap_free = bytes,
+            "CommitLimit" => commit_limit = Some(bytes),
+            "Committed_AS" => committed_as = Some(bytes),
+            _ => {}
+        }
+    }
+
+    let physical_total_bytes =
+        mem_total.ok_or(ResourceError::Invalid("missing MemTotal in /proc/meminfo"))?;
+    let physical_available_bytes = mem_avail
+        .or_else(|| mem_free.map(|f| f.saturating_add(buffers).saturating_add(cached)))
+        .ok_or(ResourceError::Invalid("missing MemAvailable in /proc/meminfo"))?
+        .min(physical_total_bytes);
+    let system_commit_limit_bytes = commit_limit
+        .filter(|&v| v > 0)
+        .unwrap_or_else(|| physical_total_bytes.saturating_add(swap_total));
+    let system_committed_bytes = committed_as.unwrap_or_else(|| {
+        physical_total_bytes
+            .saturating_sub(physical_available_bytes)
+            .saturating_add(swap_total.saturating_sub(swap_free))
+    });
+    let process_available_commit_bytes = system_commit_limit_bytes
+        .saturating_sub(system_committed_bytes)
+        .max(physical_available_bytes);
+    // Conservative 64-bit user virtual address space (47-bit = 128 TiB) or 32-bit (3 GiB).
+    let process_virtual_total_bytes: u64 = if usize::BITS >= 64 {
+        128u64 << 40
+    } else {
+        3u64 << 30
+    };
+
+    let snapshot = MemorySnapshot {
+        sampled_unix_ms,
+        physical_total_bytes,
+        physical_available_bytes,
+        system_commit_limit_bytes,
+        system_committed_bytes,
+        process_available_commit_bytes,
+        process_virtual_total_bytes,
+        process_virtual_available_bytes: process_virtual_total_bytes,
+        page_size_bytes: 4096,
+    };
+    snapshot.validate()?;
+    Ok(snapshot)
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn parse_macos_memory(
+    memsize_text: &str,
+    vm_stat_text: &str,
+    sampled_unix_ms: u64,
+) -> Result<MemorySnapshot> {
+    let physical_total_bytes = memsize_text
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| ResourceError::Invalid("invalid hw.memsize output"))?;
+    let mut page_size: u64 = 4096;
+    let mut pages_free: u64 = 0;
+    let mut pages_inactive: u64 = 0;
+    let mut pages_speculative: u64 = 0;
+    let mut pages_purgeable: u64 = 0;
+
+    for line in vm_stat_text.lines() {
+        if let Some(idx) = line.find("page size of ") {
+            let rest = &line[idx + "page size of ".len()..];
+            if let Some(num) = rest.split_whitespace().next().and_then(|n| n.parse::<u64>().ok())
+                && num > 0
+            {
+                page_size = num;
+            }
+            continue;
+        }
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        let count = val.trim().trim_end_matches('.').parse::<u64>().unwrap_or(0);
+        match key.trim() {
+            "Pages free" => pages_free = count,
+            "Pages inactive" => pages_inactive = count,
+            "Pages speculative" => pages_speculative = count,
+            "Pages purgeable" => pages_purgeable = count,
+            _ => {}
+        }
+    }
+
+    let available_pages = pages_free
+        .saturating_add(pages_inactive)
+        .saturating_add(pages_speculative)
+        .saturating_add(pages_purgeable);
+    let physical_available_bytes = available_pages
+        .saturating_mul(page_size)
+        .min(physical_total_bytes);
+    let system_committed_bytes = physical_total_bytes.saturating_sub(physical_available_bytes);
+    let process_virtual_total_bytes: u64 = if usize::BITS >= 64 {
+        128u64 << 40
+    } else {
+        3u64 << 30
+    };
+
+    let snapshot = MemorySnapshot {
+        sampled_unix_ms,
+        physical_total_bytes,
+        physical_available_bytes,
+        system_commit_limit_bytes: physical_total_bytes,
+        system_committed_bytes,
+        process_available_commit_bytes: physical_available_bytes,
+        process_virtual_total_bytes,
+        process_virtual_available_bytes: process_virtual_total_bytes,
+        page_size_bytes: page_size,
+    };
+    snapshot.validate()?;
+    Ok(snapshot)
+}
+
+#[cfg(target_os = "linux")]
+pub fn query_memory() -> Result<MemorySnapshot> {
+    let text = std::fs::read_to_string("/proc/meminfo").map_err(|source| ResourceError::Query {
+        api: "/proc/meminfo",
+        source,
+    })?;
+    let sampled_unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| ResourceError::Invalid("system clock precedes Unix epoch"))?
+        .as_millis()
+        .try_into()
+        .map_err(|_| ResourceError::Overflow("sample timestamp"))?;
+    parse_linux_meminfo(&text, sampled_unix_ms)
+}
+
+#[cfg(target_os = "macos")]
+pub fn query_memory() -> Result<MemorySnapshot> {
+    let memsize_out = std::process::Command::new("/usr/sbin/sysctl")
+        .args(["-n", "hw.memsize"])
+        .output()
+        .map_err(|source| ResourceError::Query {
+            api: "sysctl hw.memsize",
+            source,
+        })?;
+    if !memsize_out.status.success() {
+        return Err(ResourceError::Invalid("sysctl hw.memsize returned non-zero status"));
+    }
+    let vm_stat_out = std::process::Command::new("/usr/bin/vm_stat")
+        .output()
+        .map_err(|source| ResourceError::Query {
+            api: "vm_stat",
+            source,
+        })?;
+    if !vm_stat_out.status.success() {
+        return Err(ResourceError::Invalid("vm_stat returned non-zero status"));
+    }
+    let sampled_unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| ResourceError::Invalid("system clock precedes Unix epoch"))?
+        .as_millis()
+        .try_into()
+        .map_err(|_| ResourceError::Overflow("sample timestamp"))?;
+    parse_macos_memory(
+        &String::from_utf8_lossy(&memsize_out.stdout),
+        &String::from_utf8_lossy(&vm_stat_out.stdout),
+        sampled_unix_ms,
+    )
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn query_memory() -> Result<MemorySnapshot> {
     Err(ResourceError::UnsupportedPlatform)
+}
+
+#[cfg(test)]
+mod unix_memory_tests {
+    use super::*;
+
+    #[test]
+    fn parses_linux_meminfo_and_macos_vm_stat() {
+        let meminfo = "\
+MemTotal:       16384000 kB
+MemFree:         2048000 kB
+MemAvailable:    8192000 kB
+SwapTotal:       4096000 kB
+SwapFree:        4096000 kB
+CommitLimit:    12288000 kB
+Committed_AS:    4096000 kB
+";
+        let linux = parse_linux_meminfo(meminfo, 1_700_000_000_000).unwrap();
+        assert_eq!(linux.physical_total_bytes, 16_384_000 * 1024);
+        assert_eq!(linux.physical_available_bytes, 8_192_000 * 1024);
+        assert_eq!(linux.system_commit_limit_bytes, 12_288_000 * 1024);
+        assert_eq!(linux.system_committed_bytes, 4_096_000 * 1024);
+
+        let vm_stat = "\
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                              100000.
+Pages active:                            200000.
+Pages inactive:                          150000.
+Pages speculative:                        10000.
+Pages purgeable:                          40000.
+";
+        let mac = parse_macos_memory("17179869184\n", vm_stat, 1_700_000_000_000).unwrap();
+        assert_eq!(mac.physical_total_bytes, 17_179_869_184);
+        assert_eq!(mac.page_size_bytes, 16384);
+        assert_eq!(mac.physical_available_bytes, 300_000 * 16384);
+    }
 }
