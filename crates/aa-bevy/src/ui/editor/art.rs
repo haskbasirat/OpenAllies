@@ -225,6 +225,18 @@ impl EditorArt {
         }
     }
 
+    /// One `EditorBackgroundPanelGroupVE` box (a layer panel's frame).
+    pub fn panel_box(&self, ui: &Ui, list: &mut DrawList, panel: Rect) {
+        use aa_ui::sprite::{NINE_SLICE_PIECES, nine_slice_rects};
+        let sizes = self.panel.each_ref().map(|tex| tex.as_ref().map(|t| t.size));
+        let rects = nine_slice_rects(panel, sizes);
+        for ((i, uv, tx, ty), r) in NINE_SLICE_PIECES.into_iter().zip(rects) {
+            if let Some(t) = &self.panel[i] {
+                t.draw(ui, list, r, uv, (tx, ty));
+            }
+        }
+    }
+
     pub fn background(&self, ui: &Ui, list: &mut DrawList, header: Rect, panel: Rect) {
         use aa_ui::sprite::{NINE_SLICE_PIECES, directional_pieces, nine_slice_rects};
         let sizes = self.panel.each_ref().map(|tex| tex.as_ref().map(|t| t.size));

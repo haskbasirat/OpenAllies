@@ -12,10 +12,12 @@
 //! - Unified multi-layer Undo / Redo and `.RMP` validation & saving
 mod art;
 mod surface;
+mod triggers_ui;
 
 use self::{
     art::{EditorArt, Rgba},
     surface::{TerrainSurface, ViewMode},
+    triggers_ui::{Px, TextEdit, TriggerArt, TriggerUiState},
 };
 use super::{front::PointerInput, gamedata};
 use aa_editor::{
@@ -58,6 +60,8 @@ enum EditorTab {
     Terrain,
     Water,
     Actors,
+    Triggers,
+    Areas,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,6 +196,17 @@ struct Canvas {
     stroke: EditDelta,
     last_stamp: Option<Instant>,
     saved_fingerprint: Option<u64>,
+    // Triggers & Areas layers
+    trig: TriggerUiState,
+    text_edit: Option<TextEdit>,
+    /// A map click on the Triggers layer while a Select button waits.
+    pick_click: Option<(f32, f32)>,
+    selected_area: Option<usize>,
+    area_first: usize,
+    dragging_area: bool,
+    area_grab: (f32, f32),
+    /// The referenced area a second Delete removes anyway.
+    area_force_delete: Option<usize>,
     // Viewport camera
     zoom: usize,
     origin: (usize, usize),
@@ -306,6 +321,14 @@ impl Canvas {
             stroke: EditDelta::default(),
             last_stamp: None,
             saved_fingerprint: None,
+            trig: TriggerUiState::default(),
+            text_edit: None,
+            pick_click: None,
+            selected_area: None,
+            area_first: 0,
+            dragging_area: false,
+            area_grab: (0., 0.),
+            area_force_delete: None,
             zoom: 1,
             origin: (0, 0),
             hover_tile: None,
@@ -536,7 +559,7 @@ impl Canvas {
                     }
                 }
             },
-            EditorTab::Actors => {}
+            EditorTab::Actors | EditorTab::Triggers | EditorTab::Areas => {}
         }
     }
 
@@ -586,6 +609,7 @@ impl Canvas {
     fn finish_stroke(&mut self) {
         self.painting = None;
         self.dragging_actor = false;
+        self.dragging_area = false;
         self.last_stamp = None;
         if self.stroke.is_empty() {
             return;
@@ -755,10 +779,25 @@ impl Canvas {
                     EditorTab::Actors => {
                         self.selected_actor = None;
                     }
+                    EditorTab::Triggers => {
+                        if self.trig.pick.take().is_some() {
+                            *status = "Selection cancelled.".into();
+                        }
+                    }
+                    EditorTab::Areas => {
+                        self.selected_area = None;
+                    }
                 }
             }
 
-            if self.tab == EditorTab::Actors {
+            if self.tab == EditorTab::Triggers {
+                if mouse.left_pressed && self.trig.pick.is_some() {
+                    self.pick_click = Some((wx, wy));
+                }
+            } else if self.tab == EditorTab::Areas {
+                let near = (10.0 / area.width()) * (view.0 as f32) * cell_size;
+                self.areas_pointer(wx, wy, mouse, held, near.max(cell_size * 2.0), status);
+            } else if self.tab == EditorTab::Actors {
                 match self.actor_mode {
                     ActorMode::SelectMove => {
                         if mouse.left_pressed {
@@ -886,6 +925,11 @@ impl Canvas {
             }
         }
 
+        // Map areas, cameras and the referenced trigger parameter.
+        if matches!(self.tab, EditorTab::Triggers | EditorTab::Areas) {
+            self.draw_overlay(list, area, &world_to_screen);
+        }
+
         // Brush / cursor footprint overlay.
         if let Some((x, y, _, _)) = pointed {
             if self.tab == EditorTab::Actors {
@@ -894,7 +938,13 @@ impl Canvas {
                     let r = Rect::new(cx - 6., cy - 6., cx + 6., cy + 6.);
                     outline(list, r, MINT);
                 }
-            } else if !(self.tab == EditorTab::Water && self.water_mode == WaterMode::Level) {
+            } else if self.tab == EditorTab::Triggers && self.trig.pick.is_some() {
+                let (cx, cy) = (x_at(x) + 0.5 * (x_at(x + 1) - x_at(x)), y_at(y) - 0.5 * (y_at(y) - y_at(y + 1)));
+                rect(list, Rect::new(cx - 7., cy - 1., cx + 7., cy + 1.), GOLD);
+                rect(list, Rect::new(cx - 1., cy - 7., cx + 1., cy + 7.), GOLD);
+            } else if matches!(self.tab, EditorTab::Terrain | EditorTab::Water)
+                && !(self.tab == EditorTab::Water && self.water_mode == WaterMode::Level)
+            {
                 let r = self.radius;
                 for j in y.saturating_sub(r).max(oy)..=(y + r).min(oy + view.1 - 1) {
                     for i in x.saturating_sub(r).max(ox)..=(x + r).min(ox + view.0 - 1) {
@@ -922,7 +972,7 @@ impl Canvas {
                                     if info.is_water() { AQUA } else { FRAME }
                                 }
                             },
-                            EditorTab::Actors => CREAM,
+                            EditorTab::Actors | EditorTab::Triggers | EditorTab::Areas => CREAM,
                         };
                         let (l, t, rr, b) = (x_at(i), y_at(j + 1), x_at(i + 1), y_at(j));
                         if i == ox || !self.covers(x.abs_diff(i - 1), dy) {
@@ -983,6 +1033,7 @@ enum Action {
 pub struct Editor {
     root: PathBuf,
     art: EditorArt,
+    trig_art: TriggerArt,
     maps: Vec<String>,
     current: usize,
     canvas: Option<Canvas>,
@@ -999,6 +1050,7 @@ impl Editor {
         let mut state = Self {
             root: root.to_owned(),
             art: EditorArt::load(ui),
+            trig_art: TriggerArt::load(ui),
             maps: gamedata::list_maps(&ui.store.root),
             current: 0,
             canvas: None,
@@ -1043,7 +1095,7 @@ impl Editor {
         match loaded {
             Ok(canvas) => {
                 self.canvas = Some(canvas);
-                self.status = "Terrain, Height, Water & Actors ready. Left-drag to edit, right-click to sample, scroll to zoom.".into();
+                self.status = "Terrain, Height, Water, Actors, Triggers & Areas ready. Left-drag to edit, right-click to sample, scroll to zoom.".into();
             }
             Err(e) => {
                 self.canvas = None;
@@ -1076,12 +1128,14 @@ impl Editor {
         c.saved_fingerprint = Some(c.doc.state_fingerprint());
         self.status = format!("Saved {}. Choose it in Custom Game / Scenario Map.", self.title);
         bevy::log::info!(
-            "Editor saved {}.RMP ({} total edits: {} terrain, {} height, {} actors)",
+            "Editor saved {}.RMP ({} total edits: {} terrain, {} height, {} actors, {} triggers, {} areas)",
             self.title,
             c.doc.changes(),
             c.doc.terrain_changes(),
             c.doc.height_changes(),
-            c.doc.actor_changes()
+            c.doc.actor_changes(),
+            c.doc.trigger_changes(),
+            c.doc.areas().len()
         );
         let source = self.maps.get(self.current).cloned();
         self.maps = gamedata::list_maps(&ui.store.root);
@@ -1127,6 +1181,8 @@ impl Editor {
                                 EditorTab::Terrain => "Terrain layer: paint land or sculpt heights (Raise, Lower, Plateau, Smooth).".into(),
                                 EditorTab::Water => "Water layer: adjust water surface levels, deepen/shallow waterbeds, or paint/drain water.".into(),
                                 EditorTab::Actors => "Actors layer: select & drag starts/structures, rotate with Q/E, or place props.".into(),
+                                EditorTab::Triggers => "Triggers layer: pick a trigger, add events, conditions and effects, then set their parameters.".into(),
+                                EditorTab::Areas => "Areas layer: create box or circle areas, drag them on the map, Q/E rotate.".into(),
                             };
                         }
                         Action::CycleView => {
@@ -1368,6 +1424,41 @@ impl Editor {
         }
         self.painted_at = None;
         for (key, text) in keys {
+            // A focused trigger / area field takes every key.
+            if let Some(c) = self.canvas.as_mut()
+                && let Some(edit) = c.text_edit.as_mut()
+            {
+                match edit.key(*key, text.as_deref(), ctrl) {
+                    Some(true) => {
+                        let edit = c.text_edit.take().expect("focused field");
+                        match c.commit_text(edit) {
+                            Ok(msg) if !msg.is_empty() => self.status = msg,
+                            Ok(_) => {}
+                            Err(e) => self.status = e,
+                        }
+                    }
+                    Some(false) => c.text_edit = None,
+                    None => {}
+                }
+                continue;
+            }
+            if !self.editing
+                && let Some(c) = self.canvas.as_mut()
+            {
+                if *key == KeyCode::Escape && (c.trig.open.is_some() || c.trig.pick.is_some()) {
+                    c.trig.open = None;
+                    c.trig.pick = None;
+                    continue;
+                }
+                if matches!(c.tab, EditorTab::Triggers | EditorTab::Areas)
+                    && let Some(msg) = c.layer_key(*key, ctrl)
+                {
+                    if !msg.is_empty() {
+                        self.status = msg;
+                    }
+                    continue;
+                }
+            }
             let action = match key {
                 KeyCode::Escape if self.editing => {
                     self.editing = false;
@@ -1455,6 +1546,13 @@ impl Editor {
         }
         if input.left_pressed {
             self.editing = false;
+            // Clicking anywhere commits a focused field (as focus loss does).
+            if let Some(c) = self.canvas.as_mut()
+                && let Some(edit) = c.text_edit.take()
+                && let Err(e) = c.commit_text(edit)
+            {
+                self.status = e;
+            }
         }
         let (w, h) = (size.0 as f32, size.1 as f32);
         let s = (w / 1024.).min(h / 768.);
@@ -1468,9 +1566,13 @@ impl Editor {
         list.skin = None;
         rect(list, Rect::new(0., 0., w, h), INK);
         let mut tooltip = None;
+        let mut layer_tip: Option<String> = None;
+        let active_tab = self.canvas.as_ref().map(|c| c.tab).unwrap_or(EditorTab::Terrain);
+        let right_h = if active_tab == EditorTab::Triggers { 288. } else { 649. };
         self.art
-            .background(ui, list, area(4., 7., 1008., 62.), area(652., 63., 375., 649.));
+            .background(ui, list, area(4., 7., 1008., 62.), area(652., 63., 375., right_h));
         let strings = ui.strings.clone();
+        let px = Px { l, t, s };
 
         let mut clicked = None;
         let mut mode_clicked = None;
@@ -1505,13 +1607,12 @@ impl Editor {
                 }
             };
 
-        // Top bar: Layer Tabs (Terrain | Water | Actors), Map picker, View Mode, Exit.
-        let active_tab = self.canvas.as_ref().map(|c| c.tab).unwrap_or(EditorTab::Terrain);
+        // Top bar: Layer Tabs (Terrain | Water | Actors | Triggers | Areas), Map picker, View Mode, Exit.
         let has_canvas = self.canvas.is_some();
         button(
             ui,
             list,
-            area(14., 18., 78., 31.),
+            area(14., 18., 64., 31.),
             &self.art.terrain_tab_label,
             Action::Tab(EditorTab::Terrain),
             active_tab == EditorTab::Terrain,
@@ -1520,7 +1621,7 @@ impl Editor {
         button(
             ui,
             list,
-            area(96., 18., 72., 31.),
+            area(82., 18., 54., 31.),
             "Water",
             Action::Tab(EditorTab::Water),
             active_tab == EditorTab::Water,
@@ -1529,10 +1630,28 @@ impl Editor {
         button(
             ui,
             list,
-            area(172., 18., 74., 31.),
+            area(140., 18., 58., 31.),
             &self.art.actors_tab_label,
             Action::Tab(EditorTab::Actors),
             active_tab == EditorTab::Actors,
+            has_canvas,
+        );
+        button(
+            ui,
+            list,
+            area(202., 18., 64., 31.),
+            self.trig_art.s("menu_panel_ItemEntry_text_6"),
+            Action::Tab(EditorTab::Triggers),
+            active_tab == EditorTab::Triggers,
+            has_canvas,
+        );
+        button(
+            ui,
+            list,
+            area(270., 18., 52., 31.),
+            self.trig_art.s("menu_panel_ItemEntry_text_8"),
+            Action::Tab(EditorTab::Areas),
+            active_tab == EditorTab::Areas,
             has_canvas,
         );
 
@@ -1540,18 +1659,19 @@ impl Editor {
         button(
             ui,
             list,
-            area(256., 18., 44., 31.),
+            area(330., 18., 40., 31.),
             "Prev",
             Action::Map((self.current + n - 1) % n),
             false,
             n > 1,
         );
         let map_name = self.maps.get(self.current).map(|v| stem(v)).unwrap_or("-");
-        label(ui, list, area(302., 16., 274., 37.), map_name, "medium", CREAM);
+        let map_name = ui.ellipsis_text("medium", map_name, 200. * s).1;
+        label(ui, list, area(372., 16., 204., 37.), &map_name, "medium", CREAM);
         button(
             ui,
             list,
-            area(578., 18., 44., 31.),
+            area(578., 18., 40., 31.),
             "Next",
             Action::Map((self.current + 1) % n),
             false,
@@ -1565,7 +1685,7 @@ impl Editor {
         button(
             ui,
             list,
-            area(632., 18., 130., 31.),
+            area(624., 18., 130., 31.),
             view_label,
             Action::CycleView,
             false,
@@ -1576,10 +1696,14 @@ impl Editor {
         } else {
             strings.get("exit_editor").unwrap_or("Exit Editor")
         };
-        button(ui, list, area(772., 18., 224., 31.), back, Action::Exit, false, true);
+        button(ui, list, area(762., 18., 234., 31.), back, Action::Exit, false, true);
 
         if let Some(c) = &mut self.canvas {
-            let bounds = area(10., 80., 642., 612.);
+            let bounds = if c.tab == EditorTab::Triggers {
+                area(10., 76., 642., 270.)
+            } else {
+                area(10., 80., 642., 612.)
+            };
             if input.left_pressed && input.pos.is_some_and(|p| bounds.contains(p.x, p.y)) {
                 self.confirm = None;
             }
@@ -1625,10 +1749,38 @@ impl Editor {
                     c.doc.changes()
                 )
             };
-            label(ui, list, area(8., 695., 644., 28.), &telemetry, "small", CREAM);
+            if c.tab != EditorTab::Triggers {
+                label(ui, list, area(8., 695., 644., 28.), &telemetry, "small", CREAM);
+            }
 
             // Right panel tab-specific controls (`y = 82..392`, or `82..476` for Actors).
             match c.tab {
+                EditorTab::Triggers => {
+                    triggers_ui::trigger_summary(ui, list, px, c);
+                    triggers_ui::trigger_panel(
+                        ui,
+                        list,
+                        px,
+                        input,
+                        c,
+                        &self.art,
+                        &self.trig_art,
+                        &mut self.status,
+                        &mut layer_tip,
+                    );
+                }
+                EditorTab::Areas => {
+                    triggers_ui::areas_panel(
+                        ui,
+                        list,
+                        px,
+                        input,
+                        c,
+                        &self.trig_art,
+                        &mut self.status,
+                        &mut layer_tip,
+                    );
+                }
                 EditorTab::Terrain => {
                     // Original 5-button PaintModeWidget from layer_terrain.tgi.
                     let mode_group = area(736., 84., 200., 36.);
@@ -2537,7 +2689,7 @@ impl Editor {
 
             // Shared Brush Shape & Brush Size controls on Terrain and Water tabs.
             // Keep BrushShapeWidget at exact `area(770., 397., 190., 41.)`.
-            if c.tab != EditorTab::Actors {
+            if matches!(c.tab, EditorTab::Terrain | EditorTab::Water) {
                 label(
                     ui,
                     list,
@@ -2604,11 +2756,18 @@ impl Editor {
                 );
             }
 
-            // Shared Undo / Redo + Save As footer.
+            // Shared Undo / Redo + Save As footer (compact at the top of the
+            // right column on the Triggers layer, whose panel takes the bottom).
+            let trig = c.tab == EditorTab::Triggers;
+            let (undo_y, undo_h, lbl_y, lbl_h, name_y, name_h, save_y, save_h, hint_y, hint_h) = if trig {
+                (78., 30., 110., 24., 136., 34., 176., 40., 220., 24.)
+            } else {
+                (485., 34., 522., 30., 552., 40., 603., 48., 656., 34.)
+            };
             button(
                 ui,
                 list,
-                area(684., 485., 151., 34.),
+                area(684., undo_y, 151., undo_h),
                 &strings.resolve("#undo"),
                 Action::Undo,
                 false,
@@ -2617,7 +2776,7 @@ impl Editor {
             button(
                 ui,
                 list,
-                area(845., 485., 151., 34.),
+                area(845., undo_y, 151., undo_h),
                 &strings.resolve("#redo"),
                 Action::Redo,
                 false,
@@ -2626,7 +2785,7 @@ impl Editor {
             label(
                 ui,
                 list,
-                area(684., 522., 312., 30.),
+                area(684., lbl_y, 312., lbl_h),
                 &strings.resolve("#save_as"),
                 "medium",
                 GOLD,
@@ -2639,7 +2798,7 @@ impl Editor {
             button(
                 ui,
                 list,
-                area(684., 552., 312., 40.),
+                area(684., name_y, 312., name_h),
                 &name,
                 Action::Rename,
                 self.editing,
@@ -2648,7 +2807,7 @@ impl Editor {
             button(
                 ui,
                 list,
-                area(684., 603., 312., 48.),
+                area(684., save_y, 312., save_h),
                 &format!("{}   /   Enter", strings.resolve("#menu_file_dialog_button_save_text")),
                 Action::Save,
                 true,
@@ -2661,13 +2820,16 @@ impl Editor {
                 EditorTab::Terrain => "Right-click samples target Z  |  V view",
                 EditorTab::Water => "Water areas & riverbeds save to .RMP",
                 EditorTab::Actors => "Placed Z auto-snaps to edited terrain",
+                EditorTab::Triggers => "Triggers & map strings save to .RMP",
+                EditorTab::Areas => "Drag areas on the map  |  Q/E rotate",
             };
-            label(ui, list, area(682., 656., 316., 34.), footer_hint, "small", CREAM);
+            label(ui, list, area(682., hint_y, 316., hint_h), footer_hint, "small", CREAM);
         }
+        let tip = layer_tip.or(tooltip.map(str::to_owned));
         let status = ui
-            .ellipsis_text("small", tooltip.unwrap_or(&self.status), 970. * s)
+            .ellipsis_text("small", tip.as_deref().unwrap_or(&self.status), 970. * s)
             .1;
-        label(ui, list, area(4., 728., 1008., 32.), &status, "small", GOLD);
+        label(ui, list, area(4., 732., 1008., 30.), &status, "small", GOLD);
         if let Some(a) = clicked.or(mode_clicked) {
             return self.action(ui, a);
         }
@@ -2893,5 +3055,129 @@ mod tests {
         assert!(canvas.dirty());
         canvas.history(false);
         assert!(!canvas.dirty());
+    }
+
+    /// Drives the Areas and Triggers layers through the same clicks and keys
+    /// a player uses (1024x768: layout unit x -> window x + 4), then checks
+    /// the saved bytes reload in the editor and in the game's map loader.
+    #[test]
+    #[ignore = "requires AA_GAME_ROOT with the installed editor layouts and scenarios"]
+    fn installed_trigger_and_area_layers_edit_save_and_undo() {
+        use aa_editor::triggers::{ElementSection, TypedParamValue};
+        let root = PathBuf::from(std::env::var_os("AA_GAME_ROOT").unwrap()).join("reconstruction");
+        let mut ui = Ui::new(
+            aa_ui::fs::DataRoot::expanded(&root),
+            aa_ui::layout::Screen { width: 1024, height: 768 },
+        );
+        let mut editor = Editor::open(&ui, &root);
+        let berlin = editor
+            .maps
+            .iter()
+            .position(|p| stem(p).eq_ignore_ascii_case("(2v2)Berlin"))
+            .unwrap();
+        editor.load(&ui, berlin);
+        assert!(editor.canvas.is_some(), "{}", editor.status);
+        // The original layer layout and element catalog are installed.
+        assert_eq!(editor.trig_art.s("layer_triggers_TriggerAddEventPushButton_Client_View_text"), "+ Event");
+        assert_eq!(editor.trig_art.s("ma_area"), "Area");
+        assert_eq!(editor.trig_art.s("ma_localized_string"), "Localized String");
+        assert_eq!(editor.trig_art.element(14).unwrap().format, "%1 is inside %2.");
+        let original = editor.canvas.as_ref().unwrap().doc.encode().unwrap();
+
+        let mut draw = DrawList::default();
+        let mut frame = |editor: &mut Editor, x: f32, y: f32, keys: &[(KeyCode, Option<String>)], ctrl: bool| {
+            for pressed in [true, false] {
+                let pointer = PointerInput {
+                    pos: Some(Vec2::new(x, y)),
+                    left_pressed: pressed && keys.is_empty(),
+                    left_released: !pressed && keys.is_empty(),
+                    ..Default::default()
+                };
+                let k: &[(KeyCode, Option<String>)] = if pressed { keys } else { &[] };
+                assert!(editor.frame(&mut ui, &mut draw, (1024, 768), &pointer, false, k, ctrl));
+            }
+        };
+        let ux = |x: f32| x + 4.;
+
+        // Areas layer: New Box at the view centre.
+        frame(&mut editor, ux(296.), 33., &[], false);
+        assert_eq!(editor.canvas.as_ref().unwrap().tab, EditorTab::Areas);
+        let areas_before = editor.canvas.as_ref().unwrap().doc.areas().len();
+        frame(&mut editor, ux(761.), 301., &[], false);
+        let c = editor.canvas.as_ref().unwrap();
+        assert_eq!(c.doc.areas().len(), areas_before + 1, "{}", editor.status);
+        let area = c.doc.areas().into_iter().find(|a| Some(a.placement_index) == c.selected_area).unwrap();
+        // Rename it through its name box: focus, type, Enter.
+        frame(&mut editor, ux(840.), 370., &[], false);
+        frame(&mut editor, ux(840.), 370., &[(KeyCode::KeyB, Some("BridgeZone".into()))], false);
+        frame(&mut editor, ux(840.), 370., &[(KeyCode::Enter, None)], false);
+        let c = editor.canvas.as_ref().unwrap();
+        assert!(c.doc.areas().iter().any(|a| a.label == "BridgeZone"), "{}", editor.status);
+
+        // Triggers layer: New trigger, + Event (actor enters area), area parameter.
+        frame(&mut editor, ux(234.), 33., &[], false);
+        assert_eq!(editor.canvas.as_ref().unwrap().tab, EditorTab::Triggers);
+        let triggers_before = editor.canvas.as_ref().unwrap().doc.triggers().triggers().len();
+        frame(&mut editor, ux(76.), 649., &[], false);
+        assert_eq!(editor.canvas.as_ref().unwrap().doc.triggers().triggers().len(), triggers_before + 1);
+        frame(&mut editor, ux(298.), 649., &[], false);
+        let c = editor.canvas.as_ref().unwrap();
+        let ti = c.trig.selected.unwrap();
+        assert_eq!(c.trig.element, Some((ElementSection::Events, 0)));
+        // Parameter drop-down -> "2: Area", then the area in the specifics drop-down.
+        frame(&mut editor, ux(899.), 571., &[], false);
+        frame(&mut editor, ux(899.), 543., &[], false);
+        assert_eq!(editor.canvas.as_ref().unwrap().trig.param, 1);
+        frame(&mut editor, ux(640.), 645., &[], false);
+        let rows = editor.canvas.as_ref().unwrap().doc.areas().len().min(7) as f32;
+        let bridge_row = editor
+            .canvas
+            .as_ref()
+            .unwrap()
+            .doc
+            .areas()
+            .iter()
+            .position(|a| a.label == "BridgeZone")
+            .unwrap() as f32;
+        frame(&mut editor, ux(640.), 628. - rows * 22. + bridge_row * 22. + 11., &[], false);
+        let c = editor.canvas.as_ref().unwrap();
+        let p = &c.doc.triggers().trigger_at(ti).unwrap().events[0].parameters[1];
+        assert_eq!(p.as_typed(), Some(TypedParamValue::Area(area.serialized_id)), "{}", editor.status);
+        // Trigger name through its edit box.
+        frame(&mut editor, ux(737.), 404., &[], false);
+        frame(&mut editor, ux(737.), 404., &[(KeyCode::KeyA, Some("Ambush".into()))], false);
+        frame(&mut editor, ux(737.), 404., &[(KeyCode::Enter, None)], false);
+        // + Effect: display banner with localized text typed in its edit box.
+        frame(&mut editor, ux(298.), 688., &[], false);
+        let c = editor.canvas.as_ref().unwrap();
+        assert_eq!(c.trig.element, Some((ElementSection::Actions, 0)));
+        assert_eq!(c.doc.triggers().trigger_at(ti).unwrap().name(), "Ambush");
+        frame(&mut editor, ux(620.), 656., &[], false);
+        frame(&mut editor, ux(620.), 656., &[(KeyCode::KeyH, Some("Hold the bridge!".into()))], false);
+        frame(&mut editor, ux(620.), 656., &[(KeyCode::Enter, None)], false);
+        let c = editor.canvas.as_ref().unwrap();
+        let banner = &c.doc.triggers().trigger_at(ti).unwrap().actions[0];
+        let Some(TypedParamValue::LocalizedKey(key)) = banner.parameters[0].as_typed() else { panic!() };
+        assert_eq!(c.doc.triggers().map_strings().get(&key), Some("Hold the bridge!"));
+        assert!(c.element_sentence(&editor.trig_art, banner).contains("Hold the bridge!"));
+
+        // The saved bytes reload in the editor and in the custom game's loader.
+        let bytes = c.doc.encode().unwrap();
+        let reloaded = aa_editor::terrain::Document::open(bytes.clone(), |_| true).unwrap();
+        assert!(reloaded.areas().iter().any(|a| a.label == "BridgeZone"));
+        assert!(reloaded.triggers().triggers().iter().any(|t| t.name() == "Ambush"));
+        let data = editor.data().unwrap();
+        aa_play::GameMap::load_file("Edited", bytes, &data, None).unwrap();
+
+        // Ctrl+Z all the way back gives the original map.
+        for _ in 0..64 {
+            if editor.canvas.as_ref().unwrap().undo.is_empty() {
+                break;
+            }
+            frame(&mut editor, ux(300.), 200., &[(KeyCode::KeyZ, None)], true);
+        }
+        let c = editor.canvas.as_ref().unwrap();
+        assert_eq!(c.doc.changes(), 0);
+        assert_eq!(c.doc.encode().unwrap(), original);
     }
 }
