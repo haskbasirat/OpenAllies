@@ -213,10 +213,65 @@ impl Battle {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProfilePlatform {
+    Windows,
+    MacOs,
+    Linux,
+}
+
+fn own_profile_with(
+    platform: ProfilePlatform,
+    oa_profile_dir: Option<&std::ffi::OsStr>,
+    appdata: Option<&std::ffi::OsStr>,
+    xdg_data_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<std::path::PathBuf> {
+    if let Some(dir) = oa_profile_dir.filter(|v| !v.is_empty()) {
+        return Some(std::path::PathBuf::from(dir));
+    }
+    match platform {
+        ProfilePlatform::Windows => appdata
+            .filter(|v| !v.is_empty())
+            .map(|a| std::path::PathBuf::from(a).join("AxisAlliesRust")),
+        ProfilePlatform::MacOs => home.filter(|v| !v.is_empty()).map(|h| {
+            std::path::PathBuf::from(h)
+                .join("Library")
+                .join("Application Support")
+                .join("AxisAlliesRust")
+        }),
+        ProfilePlatform::Linux => {
+            if let Some(xdg) = xdg_data_home.filter(|v| !v.is_empty()) {
+                Some(std::path::PathBuf::from(xdg).join("AxisAlliesRust"))
+            } else {
+                home.filter(|v| !v.is_empty()).map(|h| {
+                    std::path::PathBuf::from(h)
+                        .join(".local")
+                        .join("share")
+                        .join("AxisAlliesRust")
+                })
+            }
+        }
+    }
+}
+
 /// The client's own profile folder, as the original's personal folder is its
 /// own (`%USERDATA%`): the settings beside `data/`, its films in `data/Films/`.
 pub fn own_profile() -> Option<std::path::PathBuf> {
-    std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("AxisAlliesRust"))
+    let platform = if cfg!(windows) {
+        ProfilePlatform::Windows
+    } else if cfg!(target_os = "macos") {
+        ProfilePlatform::MacOs
+    } else {
+        ProfilePlatform::Linux
+    };
+    own_profile_with(
+        platform,
+        std::env::var_os("OA_PROFILE_DIR").as_deref(),
+        std::env::var_os("APPDATA").as_deref(),
+        std::env::var_os("XDG_DATA_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
 }
 
 /// Where the converted art of a loose data folder is kept: `<own profile>/art/<key>`,
@@ -382,5 +437,72 @@ mod tests {
         assert_eq!(stepped_speed(0.3, 1.0, -4.0, 4.0), 1.0);
         assert_eq!(stepped_speed(0.2, 1.0, -4.0, 4.0), 0.5);
         assert_eq!(stepped_speed(0.25, -1.0, -4.0, 4.0), 0.0);
+    }
+
+    #[test]
+    fn own_profile_resolves_cross_platform_and_override() {
+        use std::ffi::OsStr;
+        use std::path::PathBuf;
+
+        // OA_PROFILE_DIR wins on every platform.
+        for plat in [ProfilePlatform::Windows, ProfilePlatform::MacOs, ProfilePlatform::Linux] {
+            assert_eq!(
+                own_profile_with(
+                    plat,
+                    Some(OsStr::new("second-player")),
+                    Some(OsStr::new("roaming")),
+                    Some(OsStr::new("/xdg")),
+                    Some(OsStr::new("/home/player")),
+                ),
+                Some(PathBuf::from("second-player"))
+            );
+        }
+
+        // Windows uses APPDATA/AxisAlliesRust.
+        assert_eq!(
+            own_profile_with(
+                ProfilePlatform::Windows,
+                None,
+                Some(OsStr::new("roaming")),
+                None,
+                Some(OsStr::new("/home/player")),
+            ),
+            Some(PathBuf::from("roaming").join("AxisAlliesRust"))
+        );
+
+        // macOS uses $HOME/Library/Application Support/AxisAlliesRust.
+        assert_eq!(
+            own_profile_with(
+                ProfilePlatform::MacOs,
+                Some(OsStr::new("")),
+                None,
+                Some(OsStr::new("/xdg")),
+                Some(OsStr::new("/Users/tester")),
+            ),
+            Some(PathBuf::from("/Users/tester/Library/Application Support/AxisAlliesRust"))
+        );
+
+        // Linux prefers $XDG_DATA_HOME/AxisAlliesRust, falling back to $HOME/.local/share/AxisAlliesRust.
+        assert_eq!(
+            own_profile_with(
+                ProfilePlatform::Linux,
+                None,
+                None,
+                Some(OsStr::new("/xdg/data")),
+                Some(OsStr::new("/home/tester")),
+            ),
+            Some(PathBuf::from("/xdg/data/AxisAlliesRust"))
+        );
+        assert_eq!(
+            own_profile_with(
+                ProfilePlatform::Linux,
+                None,
+                None,
+                Some(OsStr::new("")),
+                Some(OsStr::new("/home/tester")),
+            ),
+            Some(PathBuf::from("/home/tester/.local/share/AxisAlliesRust"))
+        );
+        assert_eq!(own_profile_with(ProfilePlatform::Linux, None, None, None, None), None);
     }
 }

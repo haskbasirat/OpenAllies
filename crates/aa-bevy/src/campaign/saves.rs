@@ -460,7 +460,11 @@ mod tests {
     /// folder and the hidden-desktop test copies' profiles. None: nothing to read.
     fn original_saves(game_root: &Path) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
-        if let Some(home) = std::env::var_os("USERPROFILE") {
+        if let Some(home) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            dirs.push(Path::new(&home).join("Documents/A&A/data/DynamicCampaignSave"));
+        } else if let Some(xdg_docs) = std::env::var_os("XDG_DOCUMENTS_DIR").filter(|v| !v.is_empty()) {
+            dirs.push(Path::new(&xdg_docs).join("A&A/data/DynamicCampaignSave"));
+        } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
             dirs.push(Path::new(&home).join("Documents/A&A/data/DynamicCampaignSave"));
         }
         if let Ok(rd) = std::fs::read_dir(game_root.join("reconstruction/qa-runs")) {

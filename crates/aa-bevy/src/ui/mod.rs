@@ -34,6 +34,7 @@ pub mod portrait;
 pub mod scoring;
 pub mod tex;
 pub mod tooltip;
+pub mod update;
 pub mod video;
 pub mod zone_border;
 
@@ -41,19 +42,12 @@ use bevy::prelude::*;
 use std::path::PathBuf;
 
 pub(crate) fn find_up(rel: &str) -> Option<PathBuf> {
-    let mut starts = vec![];
-    if let Ok(exe) = std::env::current_exe() {
-        starts.push(exe);
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        starts.push(cwd);
-    }
-    starts.iter().flat_map(|s| s.ancestors()).map(|a| a.join(rel)).find(|p| p.exists())
+    crate::scene::resolve_game_path(rel)
 }
 
 /// The reconstruction folder (original Data, converted textures, skins).
 pub fn reconstruction_root() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("AA_RECONSTRUCTION") {
+    if let Some(p) = std::env::var_os("AA_RECONSTRUCTION").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(p));
     }
     find_up("reconstruction/assets/original/Data").and_then(|p| p.parent()?.parent()?.parent().map(PathBuf::from))

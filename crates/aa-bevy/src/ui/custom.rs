@@ -163,9 +163,24 @@ fn csidl_personal() -> Option<String> {
     Some(String::from_utf16_lossy(&buffer[..len]))
 }
 
+#[cfg_attr(windows, allow(dead_code))]
+fn unix_documents_dir(
+    xdg_documents: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<String> {
+    if let Some(docs) = xdg_documents.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(docs).to_string_lossy().into_owned());
+    }
+    home.filter(|v| !v.is_empty())
+        .map(|h| PathBuf::from(h).join("Documents").to_string_lossy().into_owned())
+}
+
 #[cfg(not(windows))]
 fn csidl_personal() -> Option<String> {
-    None
+    unix_documents_dir(
+        std::env::var_os("XDG_DOCUMENTS_DIR").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
 }
 
 /// The film folders the dialog lists (lead's decision 6): the client's own
@@ -1982,5 +1997,19 @@ mod tests {
         assert_eq!(original_personal_folder(Some("D:/Docs/"), "A&A", Path::new("game")), PathBuf::from("D:/Docs/A&A"));
         assert_eq!(original_personal_folder(Some(""), "A&A", Path::new("game")), Path::new("game").join("Profile"));
         assert_eq!(original_personal_folder(None, "A&A", Path::new("game")), Path::new("game").join("Profile"));
+    }
+
+    #[test]
+    fn unix_documents_dir_prefers_xdg_over_home_documents() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            super::unix_documents_dir(Some(OsStr::new("/home/tester/Docs")), Some(OsStr::new("/home/tester"))),
+            Some("/home/tester/Docs".to_string())
+        );
+        assert_eq!(
+            super::unix_documents_dir(Some(OsStr::new("")), Some(OsStr::new("/home/tester"))),
+            Some(PathBuf::from("/home/tester").join("Documents").to_string_lossy().into_owned())
+        );
+        assert_eq!(super::unix_documents_dir(None, None), None);
     }
 }

@@ -210,6 +210,8 @@ pub struct Front {
     pub volume_preview: Option<[f32; 5]>,
     /// Pending window physical resolution change from Options Video page.
     pending_resolution: Option<(i32, i32)>,
+    /// In-game Main Menu update workflow (`CheckForUpdates`).
+    updater: super::update::UpdateController,
 }
 
 /// The background open of a film.
@@ -226,9 +228,7 @@ fn film_sync_mode() -> SyncMode {
 }
 
 /// Commands the front end does not run yet (their screens are not built).
-const NOT_BUILT: &[&str] = &[
-    "CheckForUpdates",
-];
+const NOT_BUILT: &[&str] = &[];
 
 /// Use the same widget tree and image headers as the eventual menu. The
 /// live UI activates its own controls and produces the first draw list.
@@ -256,7 +256,7 @@ impl Front {
             }).ok()
         });
         info!("Expanded game version {} / data {}", ui.avars.get("Version").unwrap_or("missing"), aa_rules::runtime::cache_tag());
-        let settings_path = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("AxisAlliesRust").join("settings.json"));
+        let settings_path = crate::session::own_profile().map(|p| p.join("settings.json"));
         // user variables saved by an earlier options OK (same file as aa-client)
         if let Some(vars) = settings_path.as_ref().and_then(|p| load_uvars(p)) {
             ui.uvars.apply_overrides(&vars);
@@ -297,6 +297,7 @@ impl Front {
             lan_left_game: false,
             volume_preview: None,
             pending_resolution: None,
+            updater: Default::default(),
             hud: None,
             hud_load: None,
             artwork,
@@ -567,6 +568,29 @@ impl Front {
         self.remember_dialog();
     }
 
+    fn apply_update_action(&mut self, action: super::update::UpdateAction) {
+        use super::update::UpdateAction;
+        match action {
+            UpdateAction::None => {}
+            UpdateAction::ShowBox { text, buttons } => self.ask(&text, buttons),
+            UpdateAction::UpdateBoxText(text) => {
+                if self.ui.message_box.is_some() {
+                    self.ui.set_message_box_text(&text);
+                    if let Some((_, req)) = &mut self.dialog {
+                        req.text = text;
+                    }
+                }
+            }
+            UpdateAction::CloseBox => {
+                self.ui.close_message_box();
+                self.dialog = None;
+            }
+            UpdateAction::Quit => {
+                self.quit = true;
+            }
+        }
+    }
+
     /// The mission boxes of the game interface. The local kingdom's result
     /// (GKingdom+0x19C, set once by 0x4E9720: 1 won with its team, 2 lost;
     /// a winner settles every open kingdom outside its team as lost, 0x4F4DA0)
@@ -810,6 +834,14 @@ impl Front {
         if command == "CancelSetup" {
             self.pending_setup = None;
             return;
+        }
+        if super::update::UpdateController::handles(command) {
+            let ok = self.ui.strings.resolve("#button_ok");
+            let cancel = self.ui.strings.resolve("#button_cancel");
+            if let Some(action) = self.updater.command(command, &ok, &cancel) {
+                self.apply_update_action(action);
+                return;
+            }
         }
         // Cold startup may still be parsing staging rules or checking LAN
         // registries. Keep pumping the UI and allow cancelling the request.
@@ -1521,6 +1553,9 @@ pub fn frame(
     if let Some(err) = load_error {
         f.message(&err);
     }
+    if f.page == Page::MainMenu {
+        f.updater.maybe_start_silent_check();
+    }
     // pointer input (window physical pixels), script injection first
     let mut input = PointerInput {
         pos: window.physical_cursor_position(),
@@ -1748,6 +1783,13 @@ pub fn frame(
             }
             UiEvent::Clipboard { text } => clipboard_set(&text),
         }
+    }
+    {
+        let ok = f.ui.strings.resolve("#button_ok");
+        let on_main_menu = f.page == Page::MainMenu;
+        let can_show_silent_box = f.ui.message_box.is_none() && !f.options_open() && f.editor.is_none();
+        let update_action = f.updater.poll(on_main_menu, can_show_silent_box, &ok);
+        f.apply_update_action(update_action);
     }
     if f.battle_files.is_some() {
         game_keys.clear();
@@ -2200,10 +2242,111 @@ mod win_clip {
     }
 }
 
+#[cfg(unix)]
+mod unix_clip {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    fn run_copy(program: &str, args: &[&str], text: &str) -> bool {
+        let Ok(mut child) = Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+        if let Some(mut stdin) = child.stdin.take()
+            && stdin.write_all(text.as_bytes()).is_err()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        }
+        child.wait().is_ok_and(|s| s.success())
+    }
+
+    fn run_paste(program: &str, args: &[&str]) -> Option<String> {
+        let out = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    pub fn set(text: &str) {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = run_copy("pbcopy", &[], text);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let prefer_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+            let tools: &[(&str, &[&str])] = if prefer_wayland {
+                &[
+                    ("wl-copy", &[]),
+                    ("xclip", &["-selection", "clipboard"]),
+                    ("xsel", &["--clipboard", "--input"]),
+                ]
+            } else {
+                &[
+                    ("xclip", &["-selection", "clipboard"]),
+                    ("xsel", &["--clipboard", "--input"]),
+                    ("wl-copy", &[]),
+                ]
+            };
+            for (prog, args) in tools {
+                if run_copy(prog, args, text) {
+                    return;
+                }
+            }
+        }
+    }
+
+    pub fn get() -> Option<String> {
+        #[cfg(target_os = "macos")]
+        {
+            run_paste("pbpaste", &[])
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let prefer_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+            let tools: &[(&str, &[&str])] = if prefer_wayland {
+                &[
+                    ("wl-paste", &["--no-newline"]),
+                    ("xclip", &["-selection", "clipboard", "-o"]),
+                    ("xsel", &["--clipboard", "--output"]),
+                ]
+            } else {
+                &[
+                    ("xclip", &["-selection", "clipboard", "-o"]),
+                    ("xsel", &["--clipboard", "--output"]),
+                    ("wl-paste", &["--no-newline"]),
+                ]
+            };
+            for (prog, args) in tools {
+                if let Some(s) = run_paste(prog, args) {
+                    return Some(s);
+                }
+            }
+            None
+        }
+    }
+}
+
 fn clipboard_set(text: &str) {
     #[cfg(windows)]
     win_clip::set(text);
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    unix_clip::set(text);
+    #[cfg(not(any(windows, unix)))]
     let _ = text;
 }
 
@@ -2212,7 +2355,11 @@ fn clipboard_get() -> Option<String> {
     {
         win_clip::get()
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        unix_clip::get()
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         None
     }

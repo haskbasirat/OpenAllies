@@ -26,6 +26,9 @@ mod water;
 use bevy::prelude::*;
 
 fn main() -> anyhow::Result<()> {
+    if let Some(finish) = ui::update::parse_finish_update_args(std::env::args().skip(1))? {
+        return ui::update::run_finish_update(&finish);
+    }
     let scene = scene::prepare()?;
     let mut app = App::new();
     let mut plugins = DefaultPlugins

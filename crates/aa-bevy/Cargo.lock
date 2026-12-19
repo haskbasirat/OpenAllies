@@ -64,6 +64,7 @@ dependencies = [
  "aa-runtime",
  "aa-simulation",
  "aa-ui",
+ "aa-updater",
  "ab_glyph",
  "anyhow",
  "bevy",
@@ -386,6 +387,18 @@ dependencies = [
  "aa-simulation",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "aa-updater"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "flate2",
+ "serde",
+ "serde_json",
+ "sha2",
  "thiserror 2.0.21",
 ]
 

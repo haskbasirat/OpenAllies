@@ -51,6 +51,8 @@ aa-simulation = { path = "../aa-simulation" }
 # Online play through Epic Online Services (net/eos.rs). Its library is found at
 # run time, so nothing of Epic's but the bindings is needed to build.
 aa-eos = { path = "../aa-eos", optional = true }
+# Signed auto-updater and launcher settings (ui/update.rs, scene.rs, ui/mod.rs).
+aa-updater = { path = "../aa-updater" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus"] }

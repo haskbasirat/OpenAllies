@@ -27,7 +27,7 @@ pub(crate) mod ground_shadow;
 mod wind;
 use breakables::clear_doodads;
 
-pub const TITLE: &str = "OpenAllies - Development 42";
+pub const TITLE: &str = "OpenAllies - Development 43";
 /// Team colours mixed into team-masked textures: the direct start's player
 /// colour when the kingdom colour table is missing (display choice), and
 /// the replacement colour of a thing without a kingdom colour: AVar 30
@@ -46,7 +46,69 @@ struct Args {
     focus: Option<Vec2>,
 }
 
-fn find_up(rel: &str) -> Option<PathBuf> {
+fn non_empty_env_path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key).filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+fn launcher_settings_game_root() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let raw = aa_updater::LauncherSettings::load(&exe_dir).game_root?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    Some(if path.is_relative() { exe_dir.join(path) } else { path })
+}
+
+fn path_under_root(root: &std::path::Path, rel: &str) -> Option<PathBuf> {
+    let direct = root.join(rel);
+    if direct.exists() {
+        return Some(direct);
+    }
+    if rel.starts_with("assets-cache/") {
+        let workspace = root.join("rust-rebuild").join(rel);
+        if workspace.exists() {
+            return Some(workspace);
+        }
+    }
+    None
+}
+
+pub(crate) fn resolve_rel_with(
+    rel: &str,
+    oa_game_root: Option<&std::path::Path>,
+    aa_game_root: Option<&std::path::Path>,
+    search_starts: &[PathBuf],
+    settings_game_root: Option<&std::path::Path>,
+) -> Option<PathBuf> {
+    if let Some(root) = oa_game_root
+        && let Some(found) = path_under_root(root, rel)
+    {
+        return Some(found);
+    }
+    if let Some(root) = aa_game_root
+        && let Some(found) = path_under_root(root, rel)
+    {
+        return Some(found);
+    }
+    if let Some(found) = search_starts
+        .iter()
+        .flat_map(|s| s.ancestors())
+        .map(|a| a.join(rel))
+        .find(|p| p.exists())
+    {
+        return Some(found);
+    }
+    if let Some(root) = settings_game_root
+        && let Some(found) = path_under_root(root, rel)
+    {
+        return Some(found);
+    }
+    None
+}
+
+pub(crate) fn resolve_game_path(rel: &str) -> Option<PathBuf> {
     let mut starts = vec![];
     if let Ok(exe) = std::env::current_exe() {
         starts.push(exe);
@@ -54,7 +116,10 @@ fn find_up(rel: &str) -> Option<PathBuf> {
     if let Ok(cwd) = std::env::current_dir() {
         starts.push(cwd);
     }
-    starts.iter().flat_map(|s| s.ancestors()).map(|a| a.join(rel)).find(|p| p.exists())
+    let oa = non_empty_env_path("OA_GAME_ROOT");
+    let aa = non_empty_env_path("AA_GAME_ROOT");
+    let settings = launcher_settings_game_root();
+    resolve_rel_with(rel, oa.as_deref(), aa.as_deref(), &starts, settings.as_deref())
 }
 
 fn parse_args() -> Result<Args> {
@@ -79,15 +144,15 @@ fn parse_args() -> Result<Args> {
             other => anyhow::bail!("unknown argument {other}"),
         }
     }
-    let assets = match assets {
+    let assets = match assets.or_else(|| non_empty_env_path("AA_RECONSTRUCTION")) {
         Some(a) => a,
-        None => find_up("reconstruction/assets/converted")
+        None => resolve_game_path("reconstruction/assets/converted")
             .and_then(|p| p.parent()?.parent().map(PathBuf::from))
             .context("the reconstruction folder (original converted assets) was not found; pass --assets")?,
     };
-    let rigs = match rigs {
+    let rigs = match rigs.or_else(|| non_empty_env_path("AA_RIGS")) {
         Some(r) => r,
-        None => find_up("assets-cache/animation/RUSInfantry.rig.json")
+        None => resolve_game_path("assets-cache/animation/RUSInfantry.rig.json")
             .and_then(|p| p.parent().map(PathBuf::from))
             .context("assets-cache/animation was not found; pass --rigs")?,
     };
@@ -128,11 +193,49 @@ pub(crate) struct Loaded {
     shadows: Option<Arc<crate::preload::ShadowTypes>>,
 }
 
+fn resolve_ci_segments(base: &std::path::Path, segments: &[&str]) -> Option<PathBuf> {
+    let mut cur = base.to_path_buf();
+    for &seg in segments {
+        let direct = cur.join(seg);
+        if direct.exists() {
+            cur = direct;
+            continue;
+        }
+        let matched = std::fs::read_dir(&cur)
+            .ok()?
+            .flatten()
+            .find(|e| e.file_name().to_str().is_some_and(|n| n.eq_ignore_ascii_case(seg)))?;
+        cur = matched.path();
+    }
+    Some(cur)
+}
+
+fn find_map_rmp(reconstruction: &std::path::Path, id: &str) -> Option<PathBuf> {
+    let maps = resolve_ci_segments(reconstruction, &["assets", "original", "Data", "Maps"])?;
+    if let Some(exact) = ["RMP", "rmp"]
+        .iter()
+        .map(|ext| maps.join(format!("{id}.{ext}")))
+        .find(|p| p.is_file())
+    {
+        return Some(exact);
+    }
+    let target = format!("{id}.rmp");
+    std::fs::read_dir(&maps)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(&target))
+        })
+}
+
 /// The saved Sun of an original map file (`<reconstruction>/assets/original/
 /// Data/Maps/<id>.RMP`, chunk "SUN"), if the file has one.
 fn map_sun(reconstruction: &std::path::Path, id: &str) -> Option<look::SceneSun> {
-    let maps = reconstruction.join("assets/original/Data/Maps");
-    let path = ["RMP", "rmp"].iter().map(|ext| maps.join(format!("{id}.{ext}"))).find(|p| p.exists())?;
+    let path = find_map_rmp(reconstruction, id)?;
     file_sun(&path)
 }
 
@@ -1969,5 +2072,113 @@ mod tests {
         assert!(world.resource::<session::ObjectAnimations>().0.is_empty());
         assert!(world.contains_resource::<crate::input::Selecting>());
         assert!(world.contains_resource::<camera::CameraRequests>());
+    }
+
+    #[test]
+    fn title_is_development_43() {
+        assert_eq!(TITLE, "OpenAllies - Development 43");
+    }
+
+    #[test]
+    fn find_map_rmp_matches_case_insensitively() {
+        let dir = std::env::temp_dir().join(format!("oa-bevy-map-sun-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let maps = dir.join("assets").join("original").join("data").join("maps");
+        std::fs::create_dir_all(&maps).unwrap();
+        let map_file = maps.join("(2v2)berlin.RmP");
+        std::fs::write(&map_file, b"stub").unwrap();
+
+        let found = find_map_rmp(&dir, "(2v2)Berlin").expect("case-insensitive map lookup");
+        assert!(found.is_file());
+        assert!(
+            found
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("(2v2)berlin.rmp"))
+        );
+        assert!(find_map_rmp(&dir, "(2v2)Missing").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn game_root_resolution_follows_priority_and_launcher_settings() {
+        let root = std::env::temp_dir().join(format!("oa-bevy-game-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let oa_root = root.join("oa");
+        let aa_root = root.join("aa");
+        let up_root = root.join("up");
+        let settings_root = root.join("settings");
+        for d in [&oa_root, &aa_root, &up_root, &settings_root] {
+            std::fs::create_dir_all(d.join("reconstruction/assets/converted")).unwrap();
+        }
+        std::fs::create_dir_all(aa_root.join("rust-rebuild/assets-cache/animation")).unwrap();
+        std::fs::write(aa_root.join("rust-rebuild/assets-cache/animation/RUSInfantry.rig.json"), b"{}").unwrap();
+        std::fs::create_dir_all(settings_root.join("assets-cache/video")).unwrap();
+
+        let search_starts = vec![up_root.join("bin/exe")];
+
+        // OA_GAME_ROOT > AA_GAME_ROOT > find_up > launcher-settings.txt game_root.
+        let p1 = resolve_rel_with(
+            "reconstruction/assets/converted",
+            Some(&oa_root),
+            Some(&aa_root),
+            &search_starts,
+            Some(&settings_root),
+        )
+        .unwrap();
+        assert_eq!(p1, oa_root.join("reconstruction/assets/converted"));
+
+        let p2 = resolve_rel_with(
+            "reconstruction/assets/converted",
+            None,
+            Some(&aa_root),
+            &search_starts,
+            Some(&settings_root),
+        )
+        .unwrap();
+        assert_eq!(p2, aa_root.join("reconstruction/assets/converted"));
+
+        let p3 = resolve_rel_with(
+            "reconstruction/assets/converted",
+            None,
+            None,
+            &search_starts,
+            Some(&settings_root),
+        )
+        .unwrap();
+        assert_eq!(p3, up_root.join("reconstruction/assets/converted"));
+
+        let p4 = resolve_rel_with(
+            "reconstruction/assets/converted",
+            None,
+            None,
+            &[],
+            Some(&settings_root),
+        )
+        .unwrap();
+        assert_eq!(p4, settings_root.join("reconstruction/assets/converted"));
+
+        // Workspace rust-rebuild/assets-cache fallback works under AA_GAME_ROOT.
+        let rig = resolve_rel_with(
+            "assets-cache/animation/RUSInfantry.rig.json",
+            None,
+            Some(&aa_root),
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(rig, aa_root.join("rust-rebuild/assets-cache/animation/RUSInfantry.rig.json"));
+
+        // LauncherSettings round-trip resolves assets-cache/video.
+        let mut ls = aa_updater::LauncherSettings::default();
+        ls.game_root = Some(settings_root.to_string_lossy().into_owned());
+        assert!(ls.save(&root));
+        let loaded = aa_updater::LauncherSettings::load(&root);
+        let from_settings = PathBuf::from(loaded.game_root.unwrap());
+        let video = resolve_rel_with("assets-cache/video", None, None, &[], Some(&from_settings)).unwrap();
+        assert_eq!(video, settings_root.join("assets-cache/video"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

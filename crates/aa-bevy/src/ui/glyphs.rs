@@ -87,26 +87,7 @@ impl GlyphAtlas {
         let bytes = if face.gdiplus {
             self.data.read(face.face.trim_start_matches('/')).ok()
         } else {
-            let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
-            let dir = std::path::Path::new(&windir).join("Fonts");
-            let base = face.face.to_ascii_lowercase().replace(' ', "");
-            // GDI face name -> file (the faces the font TGIs name)
-            let stem = match base.as_str() {
-                "arial" => "arial",
-                "gulimche" => "gulim",
-                "mingliu" => "mingliu",
-                "msgothic" => "msgothic",
-                other => other,
-            };
-            let suffix = match (face.bold, face.italic) {
-                (true, true) => "bi",
-                (true, false) => "bd",
-                (false, true) => "i",
-                _ => "",
-            };
-            [format!("{stem}{suffix}.ttf"), format!("{stem}.ttf"), format!("{stem}.ttc"), "arial.ttf".to_string()]
-                .iter()
-                .find_map(|n| std::fs::read(dir.join(n)).ok())
+            read_system_font(&face.face, face.bold, face.italic)
         };
         let font = bytes.and_then(|b| FontArc::try_from_vec(b).ok());
         if font.is_none() {
@@ -194,6 +175,78 @@ impl GlyphAtlas {
     }
 }
 
+/// Loads a system font face across Windows, macOS, and Linux.
+///
+/// Windows keeps the exact `%WINDIR%\Fonts` suffix lookup (`bi`/`bd`/`i`/`.ttc`) with an
+/// `aa_ui::ui::read_system_font` fallback; non-Windows reuses `aa_ui::ui::system_font_candidates`
+/// and `aa_ui::ui::read_system_font` with italic preference when requested.
+fn read_system_font(face: &str, bold: bool, italic: bool) -> Option<Vec<u8>> {
+    #[cfg(windows)]
+    {
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+        let dir = std::path::Path::new(&windir).join("Fonts");
+        let base = face.to_ascii_lowercase().replace(' ', "");
+        let stem = match base.as_str() {
+            "arial" => "arial",
+            "gulimche" => "gulim",
+            "mingliu" => "mingliu",
+            "msgothic" => "msgothic",
+            other => other,
+        };
+        let suffix = match (bold, italic) {
+            (true, true) => "bi",
+            (true, false) => "bd",
+            (false, true) => "i",
+            _ => "",
+        };
+        let found = [format!("{stem}{suffix}.ttf"), format!("{stem}.ttf"), format!("{stem}.ttc"), "arial.ttf".to_string()]
+            .iter()
+            .find_map(|n| std::fs::read(dir.join(n)).ok());
+        found.or_else(|| aa_ui::ui::read_system_font(face, bold))
+    }
+    #[cfg(not(windows))]
+    {
+        if italic {
+            let candidates = aa_ui::ui::system_font_candidates(face, bold);
+            if let Some(bytes) = pick_italic_candidate(&candidates, bold)
+                .into_iter()
+                .find_map(|p| std::fs::read(p).ok())
+            {
+                return Some(bytes);
+            }
+        }
+        aa_ui::ui::read_system_font(face, bold)
+            .or_else(|| (!face.eq_ignore_ascii_case("arial")).then(|| aa_ui::ui::read_system_font("Arial", bold)).flatten())
+    }
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+fn pick_italic_candidate(candidates: &[std::path::PathBuf], bold: bool) -> Vec<&std::path::PathBuf> {
+    let mut ranked: Vec<(u8, usize, &std::path::PathBuf)> = candidates
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, path)| {
+            let lower = path.file_name()?.to_str()?.to_ascii_lowercase();
+            let is_italic = lower.contains("italic")
+                || lower.contains("oblique")
+                || lower.contains("bi.")
+                || lower.ends_with("-i.ttf")
+                || lower.ends_with("i.ttf");
+            if !is_italic {
+                return None;
+            }
+            let is_bold = lower.contains("bold") || lower.contains("bd") || lower.contains("bi.");
+            let tier = match (bold, is_bold) {
+                (true, true) | (false, false) => 0,
+                _ => 1,
+            };
+            Some((tier, idx, path))
+        })
+        .collect();
+    ranked.sort_by_key(|&(tier, idx, _)| (tier, idx));
+    ranked.into_iter().map(|(_, _, p)| p).collect()
+}
+
 /// Rasterise one atlas cell: (width, height, RGBA).
 fn render(font: &FontArc, face: &FontFace, c: u32) -> Option<(u32, u32, Vec<u8>)> {
     let ch = char::from_u32(c)?;
@@ -278,5 +331,24 @@ mod tests {
             assert_eq!(cell.page, first.page);
             assert_eq!(&pixels[at..at + 4], &[byte; 4]);
         }
+    }
+
+    #[test]
+    fn italic_candidate_picker_prefers_matching_weight_italic() {
+        use std::path::PathBuf;
+
+        let list = vec![
+            PathBuf::from("/usr/share/fonts/LiberationSans-Regular.ttf"),
+            PathBuf::from("/usr/share/fonts/LiberationSans-Italic.ttf"),
+            PathBuf::from("/usr/share/fonts/LiberationSans-BoldItalic.ttf"),
+        ];
+        assert_eq!(
+            pick_italic_candidate(&list, false).first().copied(),
+            Some(&list[1])
+        );
+        assert_eq!(
+            pick_italic_candidate(&list, true).first().copied(),
+            Some(&list[2])
+        );
     }
 }
