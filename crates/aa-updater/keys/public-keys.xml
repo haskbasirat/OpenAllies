@@ -1,0 +1,32 @@
+<!-- Update-signing public keys for OpenAllies (RSA 3072, PKCS#1 v1.5, SHA-256).
+     Public parts only; private signing keys are never stored in any repository. -->
+<keys>
+<!-- primary key, public part only -->
+<RSAKeyValue>
+<Modulus>
+w34NozZ2MarRTJjIAY+p7BN6sizG5xhvdB8l+TFzZhOkZIG+ORekhC513vsucVic
+GZtjqnIEa1k/7NQzxgGBr0qTZ07T+NUnSj8Hbu4vup5mXfiJ1TM/FP6wCTv5N4Ic
+TWrFjajKWCPGQ56/InDSnQdsRSGSN7xujmC5adOA/pdJEh6r94Cin6QzSkx0Z36Y
+xY+WhJUjukLhqvDKVDpaTdc4RbsYR8CjruN0nl+81qqzjoDsQUsyPkWqY1Rt1qNV
+8LwqdGRev0ROhoHPjCaHlyPU/iGSVbllDdDw6diaohfnrRZmKhMRWIer8zJQNuIH
+d/Cmc8dSlEulzuIfjuRHPIQdE5e7M/4QZvJNKeu91Ew6s7LZ7P+1kygTJ//w5/Mi
+rNTghl/qq1XQqr45ADsfevFVxEyccQbf53inklCiQGTQUi2nowNMHdj5PGdpdMRg
+XOtJcwYdT3SxTquswZq5jDrWGyt8QiFSiN5y9oZ+a4lVOiBh/+WTFgisUdph9z+R
+</Modulus>
+<Exponent>AQAB</Exponent>
+</RSAKeyValue>
+<!-- backup key, public part only -->
+<RSAKeyValue>
+<Modulus>
+2GNAR/MkWyu9ydHf7gnb9rAd4Bz52/jnXKGCJDkzxmpU/usTOJJSOkgvJFsRyJJ2
+Tt9Sorcclj0/Ek9JeFRBZPWMDoWPBX9DjWeJYMcqct5ZkOborxHbcoAnmuB+bgdn
+QWevepg5VCp6AD9NF8C7PdT3mX505y/8mXDhjGKnKi+OFnBHUZ5c/5O7dXg4x9m9
+YzNE48eiqLyI3oKosqi+H9dg21Blchm+FGN5glBxCuedCXJddGAyX3xkqHdFbYsw
+u2eHKB61BaRpx5tdgJLkartc+1l9pKgnsGCKjgRiLp806sV0BePOAUijU3thuDEn
+Ex7mbclpcOVGuDxpcPfZROSHJPGj3UtFbcitON1bKGDJ+f7z16G4I9QIIr+w0COC
+0Z/0MSHAbRZdOnTl7vP9YGtVfZC1XHEf1uE/ct4SHSseKbe3eyE4xZmQK+eFK9uB
+M9uqFD5196tgDKt6QZKSkW5DBh/blJMwTqilxDdalyFSoz2uIh85/t2wS7/Qrf0F
+</Modulus>
+<Exponent>AQAB</Exponent>
+</RSAKeyValue>
+</keys>

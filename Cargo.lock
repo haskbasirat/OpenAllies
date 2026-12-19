@@ -370,6 +370,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "aa-setup"
+version = "0.1.0"
+dependencies = [
+ "aa-animation",
+ "aa-assets",
+ "aa-formats",
+ "aa-numeric",
+ "aa-rules",
+ "flate2",
+ "image",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "aa-simulation"
 version = "0.1.0"
 dependencies = [
@@ -433,6 +451,18 @@ dependencies = [
  "aa-simulation",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "aa-updater"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "flate2",
+ "serde",
+ "serde_json",
+ "sha2",
  "thiserror 2.0.21",
 ]
 

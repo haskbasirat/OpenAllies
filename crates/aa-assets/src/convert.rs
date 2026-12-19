@@ -216,6 +216,11 @@ impl ArtIndex {
         }
         None
     }
+
+    /// Texture names referenced during conversion that could not be resolved.
+    pub fn missing_textures(&self) -> Vec<String> {
+        self.missing.lock().map(|m| m.iter().cloned().collect()).unwrap_or_default()
+    }
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -324,6 +329,31 @@ pub struct ModelFile {
 }
 
 impl ModelFile {
+    /// Source relative path of the converted NIF.
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    /// Model bounds in render coordinates.
+    pub fn bounds(&self) -> &Bounds {
+        &self.bounds
+    }
+
+    /// Number of converted meshes.
+    pub fn mesh_count(&self) -> usize {
+        self.meshes.len()
+    }
+
+    /// Total vertex count across all converted meshes.
+    pub fn vertex_count(&self) -> usize {
+        self.meshes.iter().map(|m| m.positions.len() / 3).sum()
+    }
+
+    /// Total triangle count across all converted meshes.
+    pub fn triangle_count(&self) -> usize {
+        self.meshes.iter().map(|m| m.indices.len() / 3).sum()
+    }
+
     /// The audited rows of the meshes, in order.
     pub fn corrections(&self) -> Vec<Correction> {
         self.meshes.iter().filter_map(|m| m.correction).collect()
