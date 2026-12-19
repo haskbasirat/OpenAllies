@@ -32,10 +32,12 @@ Development 42 matches all three Expanded 16.1 battle traces, advances long comb
 |:---:|:---:|
 | ![The main menu backdrop](docs/screenshots/main-menu.jpg) | ![The original Custom game setup screen](docs/screenshots/custom-setup.jpg) |
 | The main menu backdrop (the menu and the logos are cropped out) | The original Custom game setup screen |
-| ![The original random map options](docs/screenshots/random-map.jpg) | ![A battle at the Russian Corps HQ](docs/screenshots/battle.jpg) |
-| The random map generator with the original options | Infantry fighting at a Russian Corps HQ: banners, flag, ground patch |
-| ![A selected regiment and the unit panel](docs/screenshots/selection.jpg) | ![Regiment banners on Fall of Berlin](docs/screenshots/banners.jpg) |
-| A selected regiment with the original HUD and unit panel | Floating regiment banners, own and enemy |
+| ![The original random map options](docs/screenshots/random-map.jpg) | ![Active battle outside Agrinion](docs/screenshots/battle.jpg) |
+| The random map generator with the original options | Active combat outside Agrinion with opposing banners and flattened ground pads |
+| ![A selected regiment in Agrinion with 3D portrait and HUD](docs/screenshots/selection.jpg) | ![Corps HQ and entrenched Division HQs](docs/screenshots/banners.jpg) |
+| A selected regiment with 3D portrait, unit panel, and crisp minimap | Corps HQ, bunkers, and entrenched Infantry Division HQs on Southern Europe |
+| ![OpenAllies Scenario Editor](docs/screenshots/editor.jpg) | ![OpenAllies Launcher](docs/screenshots/launcher.jpg) |
+| Scenario Editor with Terrain, Height, Water, Actors, Triggers, and Named Areas | Cross-platform OpenAllies launcher with guided setup and signed auto-updater |
 
 ---
 
