@@ -6,7 +6,7 @@
   <img alt="Language: Rust" src="https://img.shields.io/badge/language-Rust-b7410e?logo=rust&logoColor=white">
   <img alt="Edition 2024" src="https://img.shields.io/badge/edition-2024-6e5523">
   <img alt="Engine: Bevy 0.19" src="https://img.shields.io/badge/engine-Bevy%200.19-232326">
-  <img alt="Platforms: Windows x64 today; Windows ARM64, macOS and Linux planned" src="https://img.shields.io/badge/platforms-Windows%20x64%20%C2%B7%20ARM64%20%C2%B7%20macOS%20%C2%B7%20Linux%20(planned)-2f6f9f">
+  <a href="#download-development-43"><img alt="Download for Windows, macOS and Linux on x64 and ARM64" src="https://img.shields.io/badge/platforms-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-2f6f9f"></a>
   <a href="LICENSE"><img alt="License: MPL-2.0" src="https://img.shields.io/badge/license-MPL--2.0-3b7f2f"></a>
   <img alt="Status: playable test build" src="https://img.shields.io/badge/status-playable%20test%20build-c77d00">
 </p>
@@ -16,15 +16,23 @@
 The goal is a game so close to the original that a player can barely tell the difference. Every system follows the original game's own code (`AA.exe`) and every number comes from the original rules data. Menus, HUD, maps, models, animations and texts are read from the **original game files on your own installed copy**. No art, sound, video, maps or game data from the original are included in this repository.
 
 > [!IMPORTANT]
-> OpenAllies is a **work in progress**. You can play custom battles against the computer, try the campaign missions and the World War II strategic game, watch films recorded by the original game, and record your own. Multiplayer works between copies of OpenAllies over a LAN, a direct address, or online through Epic Online Services. Development 29 adds LAN country selection fixes, single-player custom battle saves, airfield orders and a terrain editor. Most original recordings still diverge during playback. See [Project status](#project-status) and [Matching the original](#matching-the-original).
+> OpenAllies is a **work in progress**. You can play custom battles, campaign missions and the World War II strategic game, record films and watch original recordings. Long recordings can still diverge during playback. See [Project status](#project-status) and [Matching the original](#matching-the-original).
 
-## Windows test build
+## Download Development 43
 
-**[Download Development 42 for Windows x64](https://github.com/haskbasirat/OpenAllies/releases/tag/development-42)** · [Installation instructions](research/development42/README.txt)
+Choose the test build for your operating system and processor. You’ll need your own **Axis & Allies: Expanded 16.1** game files (game version 1.0.5.16).
 
-This update requires a prepared OpenAllies installation with Expanded 16.1 (game 1.0.5.16), converted assets and a local asset cache. Extract the ZIP to `rust-rebuild\release\Development-42` and run `Start.cmd`. Use the same build on both LAN clients. The public download excludes original game files, the Epic Online Services runtime and credentials.
+| System | x64 | ARM64 | Start the launcher |
+|---|---|---|---|
+| **Windows** | [Intel or AMD ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-43/OpenAllies-Development-43-windows-x64.zip) | [Windows on ARM ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-43/OpenAllies-Development-43-windows-arm64.zip) | `Start.cmd` |
+| **macOS** | [Intel Mac ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-43/OpenAllies-Development-43-macos-x64.zip) | [Apple silicon ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-43/OpenAllies-Development-43-macos-arm64.zip) | `Start.command` |
+| **Linux** | [Intel or AMD ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-43/OpenAllies-Development-43-linux-x64.zip) | [Linux ARM64 ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-43/OpenAllies-Development-43-linux-arm64.zip) | `./start.sh` |
 
-Development 42 matches all three Expanded 16.1 battle traces, advances long combat replays, fixes non-sRGB textures, 3D portraits, captured-city colors, menu alignment and frame-rate spikes (265–278 FPS), and adds full height sculpting, water editing and actor/prop tools to the Scenario Editor. Long recordings can still diverge. See the [comparison criteria](docs/parity-plan.md) and [replay and screenshot checks](research/fidelity/README.md).
+1. Extract the **entire ZIP** into a writable folder and run the launcher using the command above.
+2. If prompted, select your Expanded game folder and choose **Start setup**. When ready, choose **Play**.
+3. For LAN or direct address games, use the same build on every computer. The downloads exclude the Epic Online Services runtime. The launcher’s **Friends** panel shows sample players and activity.
+
+Development 43 adds a sliding launcher switch, display settings, signed updates and scenario trigger editing. [Release notes and SHA-256 checksums](https://github.com/haskbasirat/OpenAllies/releases/tag/development-43) · [Platform requirements](docs/releases.md#packages)
 
 ## Screenshots
 
@@ -43,6 +51,7 @@ Development 42 matches all three Expanded 16.1 battle traces, advances long comb
 
 ## Contents
 
+- [Download Development 43](#download-development-43)
 - [Goals](#goals)
 - [How it is built](#how-it-is-built)
 - [Project status](#project-status)
@@ -60,7 +69,7 @@ Development 42 matches all three Expanded 16.1 battle traces, advances long comb
 |---|---|
 | **Faithful** | The same rules, numbers and behaviour as the original: combat, movement, AI, economy, maps and the interface work as `AA.exe` does. |
 | **Original assets** | Art, audio, video, maps and rules data are read from your installed game. |
-| **Every platform** | The finished game is planned for **Windows (x64 and ARM64), macOS (Apple Silicon and Intel) and Linux**. Bevy and the rest of the code are cross-platform; today's test builds are Windows x64 only. |
+| **Desktop platforms** | [Test builds](#download-development-43) for Windows, macOS and Linux on x64 and ARM64. |
 | **64-bit and fast** | No 32-bit address-space ceiling. The exact ports cost more than the earlier approximations: 150 real regiments take about 5 ms a tick and 2,000 moving men 23 to 45 ms, against the game's 62.5 ms tick. |
 | **No engine limits** | Fixed-size engine arrays, pools and caps become growable. Gameplay rules, like configured unit caps, keep their original defaults. |
 | **Byte for byte** | The target is a game that matches the original exactly. Systems move onto exact ports of the original code one by one, staying playable throughout, and recorded games of the original prove how far each has come. |
@@ -109,7 +118,7 @@ Legend: ✅ working, 🚧 in progress, ⏳ not started.
 | Multiplayer | 🚧 | LAN, Join Direct and optional Epic Online Services. Host and guest countries and generals carry through to launch. Includes map transfer, lobby and battle chat, location flares, and connection status. Tested on one PC. No host migration or battle launches with the 2004 client |
 | Saved games | 🚧 | Single-player Custom battles save and resume in OpenAllies .oab format. Load through Custom or the in-game menu. Restoration replays orders and checks the resulting state. Full import and export of the original .RSG battle saves remain unfinished |
 | Editor | 🚧 | Open an existing scenario, paint land, sculpt heights (Raise, Lower, Plateau, Smooth, Add Noise), edit water levels/waterbeds/water bodies, move/rotate/clone/delete start locations and props with live chunked hillshaded preview, unified multi-layer Undo/Redo, and verified `.RMP` save for Custom games. Trigger editing remains unfinished |
-| Windows ARM64, macOS, Linux | ⏳ | Planned for the finished game; today Windows x64 only |
+| Windows, macOS and Linux | 🚧 | Development 43 offers x64 and ARM64 downloads for all three systems. Gameplay testing across platforms is ongoing. |
 
 Each system lists the behaviours still to be compared with the original game; dated progress notes live in [`HANDOFF.txt`](HANDOFF.txt) and [`docs/`](docs/).
 
@@ -243,13 +252,17 @@ A Cargo workspace of focused crates, roughly bottom to top:
 
 **Requirements**
 
-- Today: Windows 10 or 11, x64, with a Vulkan or DirectX 12 graphics driver. Windows on ARM, macOS and Linux are planned for the finished game
+- Windows, macOS or Linux with a compatible graphics driver. See [platform requirements](docs/releases.md#packages).
 - A recent stable [Rust](https://rustup.rs/) toolchain (Rust 2024 edition, `rust-version = "1.88"`)
 - Your own installed copy of **Axis & Allies (2004)**
+- [Generated build tables](docs/releases.md#preparing-a-build) from a prepared development checkout. These are excluded from Git.
 
 ```bash
 git clone https://github.com/haskbasirat/OpenAllies.git
 cd OpenAllies
+# Prepare the local build tables before continuing.
+python -B research/release_inputs.py
+cargo build --release -p aa-launcher --bin OpenAllies
 cargo build --release --manifest-path crates/aa-bevy/Cargo.toml
 ```
 
@@ -258,7 +271,7 @@ Online play through Epic Online Services is an optional feature, `--features eos
 `aa-bevy` is a separate Cargo workspace on purpose: Bevy's shader tooling enables a feature of a shared dependency that breaks the older wgpu client when both are built together. The rest of the workspace builds with `cargo build --release`.
 
 > [!NOTE]
-> The game reads the original data from your installed game and from a local folder prepared from it (the extracted original assets and converted models and textures). None of that data is in this repository, and a single setup tool that prepares it from a game installation is still to come. Until then, running from a fresh clone needs that local preparation first.
+> If you just want to play, [download the launcher and game together](#download-development-43). The launcher guides you through preparing your local game files.
 
 Run the game logic tests (the real-data tests need `AA_GAME_ROOT` pointing at your installed game):
 
