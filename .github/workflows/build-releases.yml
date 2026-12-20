@@ -118,16 +118,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -n "$INPUT_0" ]]; then
-            python -B - <<'PY'
-            import base64
-            import os
-            from pathlib import Path
-            data = "".join(os.environ[f"INPUT_{i}"] for i in range(10))
-            out = Path(os.environ["RUNNER_TEMP"]) / "tables.zip"
-            out.write_bytes(base64.b64decode(data, validate=True))
-            PY
-            python -B research/release_inputs.py --restore "$RUNNER_TEMP/tables.zip" --sha256 "$TABLES_SHA256"
-            rm -f -- "$RUNNER_TEMP/tables.zip"
+            python -B research/release_inputs.py --from-env
           elif [[ -n "$TABLES_URL" && -n "$TABLES_SHA256" ]]; then
             curl --proto '=https' --fail --silent --show-error --max-filesize 8388608 \
               --max-time 90 --output "$RUNNER_TEMP/tables.zip" --url "$TABLES_URL"

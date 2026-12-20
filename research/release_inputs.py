@@ -6,8 +6,11 @@ archive. No networking, credentials, game archives or user profiles here.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
+import os
 from pathlib import Path
+import tempfile
 import zipfile
 
 
@@ -87,9 +90,16 @@ if __name__ == "__main__":
     choice = parser.add_mutually_exclusive_group()
     choice.add_argument("--bundle", type=Path, help="Write a new archive outside the repository")
     choice.add_argument("--restore", type=Path, help="Fill missing build inputs from a trusted bundle")
+    choice.add_argument("--from-env", action="store_true", help="Restore from temporary Actions inputs")
     parser.add_argument("--sha256", help="Trusted digest of the input bundle")
     args = parser.parse_args()
-    if args.restore:
+    if args.from_env:
+        encoded = "".join(os.environ[f"INPUT_{i}"] for i in range(10))
+        with tempfile.TemporaryDirectory() as work:
+            source = Path(work) / "tables.zip"
+            source.write_bytes(base64.b64decode(encoded, validate=True))
+            restore(source, os.environ["TABLES_SHA256"])
+    elif args.restore:
         if not args.sha256:
             parser.error("--restore requires --sha256")
         restore(args.restore, args.sha256)
