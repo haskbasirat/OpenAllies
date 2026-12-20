@@ -39,8 +39,9 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         CliAction::Version => {
+            let name = std::hint::black_box(CURRENT_NAME);
             println!(
-                "OpenAllies {CURRENT_NAME} ({CURRENT_VERSION}, build {CURRENT_BUILD}, {})",
+                "OpenAllies {name} ({CURRENT_VERSION}, build {CURRENT_BUILD}, {})",
                 platform_id()
             );
             ExitCode::SUCCESS

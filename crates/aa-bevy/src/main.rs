@@ -26,6 +26,13 @@ mod water;
 use bevy::prelude::*;
 
 fn main() -> anyhow::Result<()> {
+    // The packager checks this exact string even when cross-compiling.
+    // Keep a contiguous copy instead of optimized, separate inline stores.
+    let title = std::hint::black_box(scene::TITLE);
+    if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
+        println!("{title}");
+        return Ok(());
+    }
     if let Some(finish) = ui::update::parse_finish_update_args(std::env::args().skip(1))? {
         return ui::update::run_finish_update(&finish);
     }
@@ -37,7 +44,7 @@ fn main() -> anyhow::Result<()> {
             // 2560x1440 exit crash)
             exit_condition: bevy::window::ExitCondition::DontExit,
             primary_window: Some(Window {
-                title: scene::TITLE.into(),
+                title: title.into(),
                 // AA_BEVY_WINDOW=2560x1440 opens a window of that many pixels
                 // (for side-by-side checks with the original's screenshots)
                 resolution: match std::env::var("AA_BEVY_WINDOW").ok().and_then(|s| {

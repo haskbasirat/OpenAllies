@@ -46,10 +46,9 @@ def smoke(archive: Path, revision: str) -> None:
         version = subprocess.check_output([entry, "--version"], cwd=out, timeout=30, text=True)
         require(f"Development {build} " in version and spec.id in version, "Wrong launcher version")
         print(version.strip())
-        # The missing path stops the game before it touches any local game files.
-        run = subprocess.run([game, "--assets"], cwd=out, timeout=30, capture_output=True, text=True)
-        require(run.returncode == 1 and "--assets needs a value" in run.stderr,
-                f"Game did not reach argument parsing (status {run.returncode}): {run.stderr[:200]}")
+        title = subprocess.check_output([game, "--version"], cwd=out, timeout=30, text=True)
+        require(title.strip() == f"OpenAllies - Development {build}", "Wrong game version")
+        print(title.strip())
         print("Both executables started. Graphics and gameplay require a separate test.")
 
 
