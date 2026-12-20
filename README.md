@@ -5,7 +5,7 @@
 <p align="center">
   <img alt="Language: Rust" src="https://img.shields.io/badge/language-Rust-b7410e?logo=rust&logoColor=white">
   <img alt="Edition 2024" src="https://img.shields.io/badge/edition-2024-6e5523">
-  <img alt="Engine: Bevy 0.19" src="https://img.shields.io/badge/engine-Bevy%200.19-232326">
+  <img alt="Engine: Bevy 0.20.1" src="https://img.shields.io/badge/engine-Bevy%200.20.1-232326">
   <a href="#download-development-43"><img alt="Download for Windows, macOS and Linux on x64 and ARM64" src="https://img.shields.io/badge/platforms-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-2f6f9f"></a>
   <a href="LICENSE"><img alt="License: MPL-2.0" src="https://img.shields.io/badge/license-MPL--2.0-3b7f2f"></a>
   <img alt="Status: playable test build" src="https://img.shields.io/badge/status-playable%20test%20build-c77d00">
@@ -33,6 +33,24 @@ Choose the test build for your operating system and processor. You’ll need you
 3. For LAN or direct address games, use the same build on every computer. The downloads exclude the Epic Online Services runtime. The launcher’s **Friends** panel shows sample players and activity.
 
 Development 43 adds a sliding launcher switch, display settings, signed updates and scenario trigger editing. [Release notes and SHA-256 checksums](https://github.com/haskbasirat/OpenAllies/releases/tag/development-43) · [Platform requirements](docs/releases.md#packages)
+
+### Development 44 preview
+
+The launcher in this checkout can set up the game from an original **Axis & Allies (2004)** folder containing `Data.rwd`. Keep the music, speech, video and skin archives with it when available. On a Mac or Linux machine you can select a copy of that folder without starting the Windows game. Choose **Start setup**, then **Play**. Setup reads the archive and prepares OpenAllies rules locally. The links above still deliver Development 43.
+
+Select the portrait for your profile. Mission results come from your campaign saves. The game records active battle time on this device from the first match played with this build. Menus, pauses, replays and spectating are excluded. Drag open space along the top of the launcher to move it or double-click there to maximize and restore it.
+
+On a configured Windows build, Epic sign-in, a Friends refresh and an Internet lobby search succeeded. The list was empty. [Epic only returns friends who also authorized OpenAllies](https://dev.epicgames.com/docs/epic-online-services/accounts-and-social/eos-friends-interface?lang=en-US). A second player’s live status and a full Internet match still need testing. While [brand review](https://dev.epicgames.com/docs/epic-online-services/accounts-and-social/eos-epic-account-services/brand-review/brand-review-intro) is pending, Epic account access is limited to the developer organization.
+
+The names, activity and progress in these launcher screenshots are fictional examples. They appear only in the screenshot build. See the [OpenAllies privacy policy](https://playopenallies.com/privacy) for local records, Epic account permissions and ways to remove your data.
+
+| The new launcher | Epic Friends mockup |
+|---|---|
+| [![OpenAllies launcher with integrated window controls](docs/screenshots/development-44/overview.png)](docs/screenshots/development-44/overview.png) | [![Example Epic Friends list with online, away and offline statuses](docs/screenshots/development-44/friends.png)](docs/screenshots/development-44/friends.png) |
+| **Player profile mockup** | **Battle in Development 44** |
+| [![Example playtime and campaign victories](docs/screenshots/development-44/profile.png)](docs/screenshots/development-44/profile.png) | [![Battle in the Bevy 0.20.1 client](docs/screenshots/development-44/battle.png)](docs/screenshots/development-44/battle.png) |
+
+Development 44 also updates campaign turn handling, transport orders, LAN country selection, combat targeting and regiment movement. The renderer now uses Bevy 0.20.1. See the [changes in this build](research/development44/changes.txt).
 
 ## Screenshots
 
@@ -113,7 +131,7 @@ Legend: ✅ working, 🚧 in progress, ⏳ not started.
 | Sound and music | ✅ | Battle sounds with Fog-of-War gating, unit and Corps HQ general voices, building sold/siege/repair/error sounds, menu music, win/loss end music and live Options volume preview |
 | Films: watching | 🚧 | The full film screens: list, viewing any side, speed, end of film, scoring and replay. Most films drift from what really happened partway through: see [Matching the original](#matching-the-original) |
 | Films: recording | ✅ | Battles record films in the original's format, and the original game can open them |
-| Campaign missions | 🚧 | Mission list, saved progress, scripts, scripted cameras, movies, debriefing. Tutorial 1 completed all eight objectives and Battle of the Bulge reached scripted victory in automated playthroughs. All 26 campaign maps ran their opening 30 seconds in simulation with the scripted general abilities loaded. Full mission playthroughs are still being verified |
+| Campaign missions | 🚧 | All 26 maps ran for 60 simulated seconds each with the scripted general abilities loaded. Automated playthroughs completed all eight Tutorial 1 objectives and reached victory in Battle of the Bulge. Full campaign playthroughs are still being verified. |
 | World War II | 🚧 | The strategic map, buying armies with purchase hover tooltips, fighting battles and returning to the map, saves, politics, hotkeys and map cursors. The original's own saved campaigns load too |
 | Multiplayer | 🚧 | LAN, Join Direct and optional Epic Online Services. Host and guest countries and generals carry through to launch. Includes map transfer, lobby and battle chat, location flares, and connection status. Tested on one PC. No host migration or battle launches with the 2004 client |
 | Saved games | 🚧 | Single-player Custom battles save and resume in OpenAllies .oab format. Load through Custom or the in-game menu. Restoration replays orders and checks the resulting state. Full import and export of the original .RSG battle saves remain unfinished |
@@ -235,7 +253,7 @@ A Cargo workspace of focused crates, roughly bottom to top:
 | `aa-rules` | The original TGI rules language and the native data-loading order |
 | `aa-mapworld` | Original map loading |
 | `aa-play` | **The playable battle:** game data, maps, custom setup, economy, recruiting, supply, movement, combat, morale, the computer opponent, the random map generator |
-| `aa-bevy` | **The game application** on Bevy 0.19: menus and HUD, camera, selection and orders, battle drawing, effects. It is its own Cargo workspace (see below) |
+| `aa-bevy` | **The game application** uses Bevy 0.20.1 for menus, the HUD, camera, selection, orders, battle rendering and effects. It has its own Cargo workspace. |
 | `aa-ui` | Port of the original UI engine, driven by the original layout files |
 | `aa-animation` | Original model animation playback |
 | `aa-numeric`, `aa-trig` | Exact x87 arithmetic and the original's trigonometry (for the exact ports) |
@@ -253,7 +271,7 @@ A Cargo workspace of focused crates, roughly bottom to top:
 **Requirements**
 
 - Windows, macOS or Linux with a compatible graphics driver. See [platform requirements](docs/releases.md#packages).
-- A recent stable [Rust](https://rustup.rs/) toolchain (Rust 2024 edition, `rust-version = "1.88"`)
+- [Rust](https://rustup.rs/) 1.97.1 or newer for the Bevy game client (Rust 2024 edition)
 - Your own installed copy of **Axis & Allies (2004)**
 - [Generated build tables](docs/releases.md#preparing-a-build) from a prepared development checkout. These are excluded from Git.
 
@@ -266,9 +284,9 @@ cargo build --release -p aa-launcher --bin OpenAllies
 cargo build --release --manifest-path crates/aa-bevy/Cargo.toml
 ```
 
-Online play through Epic Online Services is an optional feature, `--features eos`. It needs Epic's SDK library beside the program and the product's settings at run time, none of which are in this repository; see [`crates/aa-eos/README.md`](crates/aa-eos/README.md). Without it, LAN and direct address play work as they are.
+Both programs compile with Epic Online Services by default. Internet lobbies and the launcher's Epic Friends sign-in require the matching SDK library and the product's online settings. See [Epic setup](crates/aa-eos/README.md). The repository does not include those files. LAN and direct address play work without them. Use `--no-default-features` for an offline build.
 
-`aa-bevy` is a separate Cargo workspace on purpose: Bevy's shader tooling enables a feature of a shared dependency that breaks the older wgpu client when both are built together. The rest of the workspace builds with `cargo build --release`.
+`aa-bevy` has its own Cargo workspace and lockfile so the game can update its graphics dependencies independently of the launcher and the older wgpu client. The rest of the workspace builds with `cargo build --release`.
 
 > [!NOTE]
 > If you just want to play, [download the launcher and game together](#download-development-43). The launcher guides you through preparing your local game files.

@@ -507,5 +507,11 @@ fn spawn_placed(world: &mut World, def: crate::data::DefId, kingdom: Option<u32>
     let a = crate::production::spawn_single(world, def, kingdom, pos, facing);
     world.books.actor_mut(a).placed = Some(index);
     world.books.actor_mut(a).properties = world.map.placed[index].properties.clone();
+    // Restored map actors skip `creation::created` to preserve RNG parity, so
+    // initialize DenizenComponent books (airfields, carriers) without draws.
+    if world.ids.restore_scope && data.def(def).components & (1 << crate::denizen::SLOT) != 0 {
+        crate::denizen::created(world, a);
+        crate::denizen::refresh_ready(world, a);
+    }
     Ok(())
 }

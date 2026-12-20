@@ -344,6 +344,11 @@ pub struct Campaign {
     /// Why the computer player stopped the campaign (see the module
     /// documentation); [`Self::tick`] refuses to go on after it.
     pub stopped: Option<String>,
+    /// A computer player's `endturn` was rejected with
+    /// `PENDING_BATTLE_BLOCKS_END_TURN` while `battle_resolved` was true
+    /// because retreating armies were still visually `busy`; retry once the
+    /// pending battle clears so `MgaiPlayer::turn_ended` cannot deadlock the turn.
+    deferred_ai_end_turn: Option<KingdomActor>,
     sai_seed: u32,
     fiber: Option<Fiber>,
 }
@@ -390,6 +395,7 @@ impl Campaign {
             won: Vec::new(),
             notes: Vec::new(),
             stopped: None,
+            deferred_ai_end_turn: None,
             sai_seed,
             fiber: None,
         })
@@ -413,6 +419,7 @@ impl Campaign {
             won: Vec::new(),
             notes: Vec::new(),
             stopped: None,
+            deferred_ai_end_turn: None,
             sai_seed,
             fiber: None,
         }
@@ -610,6 +617,21 @@ impl Campaign {
                 ctx.step_orders(id)?;
             }
         }
+        // 2.5. If a computer player's endturn was rejected only because
+        // retreating armies were still busy after a resolved battle, resend it
+        // once the pending battle clears.
+        if let Some(issuer) = self.deferred_ai_end_turn {
+            let still_current = self.state.current.and_then(|k| self.actor(k)) == Some(issuer)
+                && self.local_actor() != Some(issuer);
+            if !still_current || self.state.game_over {
+                self.deferred_ai_end_turn = None;
+            } else if self.pending_battle()?.is_none() {
+                self.deferred_ai_end_turn = None;
+                if let Some(cmd) = Self::command("endturn") {
+                    self.sent.push((issuer, cmd));
+                }
+            }
+        }
         // 3. the interface update's battle block (93694D..936A07)
         if self.battle_needs_answer()? {
             let answer = if self.local.is_some() {
@@ -624,9 +646,25 @@ impl Campaign {
                     self.sent.push((issuer, cmd));
                 }
             }
+            // A reloaded game has no AI fiber waiting for this battle to
+            // finish. Starting a fresh turn here can issue startbattle again.
+            // Let the player's or automatic answer execute before AI play.
+            return Ok(());
         }
-        // 4. one switch to the MGAI fiber (SAI think inside the net node update)
-        if !self.state.game_over {
+        // 4. one switch to the MGAI fiber (SAI think inside the net node update).
+        // If a resolved battle still has retreating armies waiting on `busy`
+        // animations inside the pending territory, let `step_orders` finish
+        // them before resuming the AI; otherwise the AI can read the retreat
+        // target as empty (`move_armies`) or fail `endturn` with code 16 after
+        // setting `turn_ended = true`.
+        let waiting_on_retreat = self.state.battle_resolved
+            && self.pending_battle()?.is_some_and(|t| {
+                self.state.territories[t]
+                    .armies
+                    .iter()
+                    .any(|r| !self.state.army(r.army).waypoints.is_empty())
+            });
+        if !self.state.game_over && !waiting_on_retreat {
             self.switch_fiber(busy)?;
         }
         Ok(())
@@ -666,6 +704,13 @@ impl Campaign {
         }
         self.serials.resize(self.state.armies.len(), 0);
         let kingdom = self.kingdom_of_actor(issuer);
+        if command.data.map(|d| d.index) == Some(6)
+            && self.local_actor() != Some(issuer)
+            && result.code == crate::commands::code::PENDING_BATTLE_BLOCKS_END_TURN
+            && self.state.battle_resolved
+        {
+            self.deferred_ai_end_turn = Some(issuer);
+        }
         self.notes.push(Note::Order { kingdom, command: command.clone(), result, move_key });
         Ok(())
     }

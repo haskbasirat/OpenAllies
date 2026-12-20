@@ -902,6 +902,7 @@ pub fn sync(
         .collect();
     let gone: Vec<u32> = scene.armies.keys().copied().filter(|k| !live.iter().any(|(i, _, _)| i == k)).collect();
     for k in gone {
+        game.moving.remove(&ArmyId(k));
         if let Some(v) = scene.armies.remove(&k) {
             commands.entity(v.entity).despawn();
         }

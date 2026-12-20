@@ -35,7 +35,7 @@ impl Artwork {
         let mut slides = Vec::new();
         let full = Rect::from_min_max(pos2(0., 0.), pos2(1., 1.));
         if let Some(root) = root {
-            let art = root.join("reconstruction/release/Expanded-v16.1/game/launcher-art");
+            let art = aa_rules::runtime::game_dir(root).join("launcher-art");
             let video = root.join("rust-rebuild/assets-cache/video/MainMenu");
             for (name, path) in [
                 ("Air raid", art.join("hero-1.jpg")),
@@ -101,10 +101,8 @@ impl Artwork {
         .collect();
         let bulletin = root
             .and_then(|root| {
-                std::fs::read(
-                    root.join("reconstruction/release/Expanded-v16.1/game/launcher-art/hero-2.jpg"),
-                )
-                .ok()
+                std::fs::read(aa_rules::runtime::game_dir(root).join("launcher-art/hero-2.jpg"))
+                    .ok()
             })
             .and_then(|bytes| load("Campaign map", &bytes));
         Self {

@@ -2,7 +2,7 @@
 //! come back. Nothing here blocks, and nothing here touches the SDK.
 use crate::api::{self, LoadError};
 use crate::config::{Config, ConfigError};
-use crate::{addr, worker};
+use crate::{addr, worker, SocialEvent};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::net::{SocketAddr, SocketAddrV4};
@@ -118,6 +118,9 @@ impl fmt::Display for StartError {
 impl std::error::Error for StartError {}
 
 pub(crate) enum Command {
+    SignInEpic,
+    RefreshFriends,
+    SignOutEpic,
     SignIn { display_name: String },
     CreateLobby(LobbySpec),
     UpdateLobby(LobbySpec),
@@ -132,6 +135,7 @@ pub(crate) enum Command {
 #[derive(Default)]
 pub(crate) struct Shared {
     pub events: Mutex<Vec<Event>>,
+    pub social_events: Mutex<Vec<SocialEvent>>,
     pub incoming: Mutex<VecDeque<(SocketAddrV4, Vec<u8>)>>,
     /// Address -> player, for everyone this node has heard of.
     pub peers: Mutex<HashMap<SocketAddrV4, UserId>>,
@@ -140,6 +144,20 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
+    pub fn social_event(&self, event: SocialEvent) {
+        if let Ok(mut queue) = self.social_events.lock() {
+            // A minimized launcher may sleep through many presence changes.
+            // Retain only the latest consecutive snapshot, and release any
+            // undelivered friends data as soon as the account signs out.
+            if matches!(event, SocialEvent::SignedOut(_)) {
+                queue.retain(|e| !matches!(e, SocialEvent::Friends(_)));
+            } else if matches!(event, SocialEvent::Friends(_))
+                && matches!(queue.last(), Some(SocialEvent::Friends(_))) {
+                queue.pop();
+            }
+            queue.push(event);
+        }
+    }
     pub fn event(&self, e: Event) {
         if let Ok(mut q) = self.events.lock() {
             q.push(e);
@@ -199,6 +217,29 @@ impl Service {
     /// Everything that happened since the last call.
     pub fn poll(&self) -> Vec<Event> {
         self.shared.events.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
+    }
+
+    /// The launcher's account and friends events. Platform startup failures
+    /// are still reported through [`Self::poll`].
+    pub fn poll_social(&self) -> Vec<SocialEvent> {
+        self.shared.social_events.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
+    }
+
+    /// Open Epic's own account portal after the player chooses to sign in.
+    /// Requests Basic Profile, Friends List and Presence. Independent of
+    /// [`Self::sign_in`], which the game uses for anonymous multiplayer.
+    pub fn sign_in_epic(&self) {
+        self.send(Command::SignInEpic);
+    }
+
+    /// Read the current signed-in account's visible, accepted Epic friends.
+    pub fn refresh_friends(&self) {
+        self.send(Command::RefreshFriends);
+    }
+
+    /// End the launcher's Epic account session.
+    pub fn sign_out_epic(&self) {
+        self.send(Command::SignOutEpic);
     }
 
     /// The thread ended: an event said why, or it panicked. Nothing works now.

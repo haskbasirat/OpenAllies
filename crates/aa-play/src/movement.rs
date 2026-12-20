@@ -773,6 +773,7 @@ fn stance_index_at(world: &World, id: ActorId, health: f32, saved_siege: bool) -
         }
         "organization_entrenched" => org.is_some_and(|o| o.entrenched),
         "falling" => crate::transport::is_falling(world, id),
+        "unloading" => crate::transport::is_unloading(world, id),
         "construction" => world.books.actor(id).is_some_and(|b| b.constructing),
         "dead" => dead,
         "structure_packing" => actor.activity == Activity::Packing,
@@ -2912,8 +2913,9 @@ fn apply_order(ms: &mut MovementState, world: &mut World, owner: Owner, order: O
                     ms.orgs[o as usize].seen = Some(order);
                 }
                 (Owner::Actor(a), _) => {
-                    element::begin_unpack(ms, world, rules, a, *at);
-                    ms.actors[a as usize].seen = Some(order);
+                    if element::begin_unpack(ms, world, rules, a, *at) {
+                        ms.actors[a as usize].seen = Some(order);
+                    }
                 }
             }
             return;
@@ -4866,7 +4868,7 @@ pub fn actor_moving(world: &World, id: ActorId) -> bool {
         return true;
     }
     world.actors.get(id as usize).is_some_and(|x| x.alive && !x.removed)
-        && (crate::transport::flying(world, id)
+        && ((crate::transport::flying(world, id) && !crate::transport::is_unloading(world, id))
             || world.books.actor(id).is_some_and(|b| b.flight_mover.as_ref().is_some_and(|m| m.requested > 0.0)))
 }
 /// `0x4CEDE0` on an organization: its Mind's state is active (Mind +0x74 == 2) with

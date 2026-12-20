@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-1000 -453 2000 906" width="2000" height="906" fill="#88e8f2">
+  <title>OpenAllies</title>
+  <!-- The launcher rail's theme::insignia in 1/1000 scale units. -->
+  <path d="M510 -330H1000L905 -180H510Z M510 -110H850L755 40H510Z M510 110H700L605 260H510Z"/>
+  <path d="M-510 -330H-1000L-905 -180H-510Z M-510 -110H-850L-755 40H-510Z M-510 110H-700L-605 260H-510Z"/>
+  <circle r="415" fill="none" stroke="#88e8f2" stroke-width="75"/>
+  <path d="M0 -340L89.931 -123.78L323.359 -105.066L145.512 47.28L199.847 275.066L0 153L-199.847 275.066L-145.512 47.28L-323.359 -105.066L-89.931 -123.78Z"/>
+</svg>

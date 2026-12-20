@@ -41,10 +41,14 @@ pub fn launcher_binary_name() -> &'static str {
 
 /// Expected Epic Online Services SDK shared library filename for a platform identifier.
 pub fn expected_eos_library_for(platform: &str) -> &'static str {
-    if platform.starts_with("windows") {
+    if platform == "windows-arm64" {
+        "EOSSDK-Win64-Shippingarm64.dll"
+    } else if platform.starts_with("windows") {
         "EOSSDK-Win64-Shipping.dll"
     } else if platform.starts_with("macos") {
         "libEOSSDK-Mac-Shipping.dylib"
+    } else if platform == "linux-arm64" {
+        "libEOSSDK-LinuxArm64-Shipping.so"
     } else {
         "libEOSSDK-Linux-Shipping.so"
     }
@@ -106,13 +110,9 @@ pub fn cleanup_stale_self_old(install_dir: &Path) {
 pub fn has_prepared_game_data(dir: &Path) -> bool {
     let recon = dir.join("reconstruction");
     let converted = recon.join("assets").join("converted");
-    // Conversion may finish before the remaining resources are installed.
-    // Avoid offering Play on a stock-only conversion. Full integrity checks
-    // remain on the worker thread used by Verify.
-    let manifest = recon
-        .join(aa_rules::runtime::RELEASE)
-        .join("game-files.sha256");
-    if !converted.is_dir() || !manifest.is_file() || !aa_rules::runtime::archive(dir).is_file() {
+    // Both setup layouts need a prepared source and converted assets. Full
+    // integrity checks remain on the worker thread used by Verify.
+    if !converted.is_dir() || !aa_setup::prepared_source_ready(dir) {
         return false;
     }
     let has_maps = recon
@@ -283,7 +283,8 @@ pub fn build_game_command(
         cmd.arg("--rigs").arg(rigs_dir);
     }
 
-    cmd.env("AA_EXPANDED_VERSION", "16.1");
+    // Keep developer-only historical playback out of normal launches.
+    cmd.env_remove("AA_EXPANDED_VERSION");
     cmd.env("OA_GAME_ROOT", &game_root);
     cmd.env("AA_GAME_ROOT", &game_root);
     cmd.env("AA_RECONSTRUCTION", &reconstruction);
@@ -492,10 +493,13 @@ pub fn inspect_eos_status(install_dir: &Path, game_bin: Option<&Path>) -> EosSta
         search_dirs.push(parent.to_path_buf());
     }
 
-    let lib_present = search_dirs.iter().any(|d| d.join(&lib_name).is_file())
-        || std::env::var_os("EOS_SDK_DIR")
-            .map(PathBuf::from)
-            .is_some_and(|sdk| sdk.join("Bin").join(&lib_name).is_file());
+    #[cfg(feature = "eos")]
+    let sdk_dirs = std::env::var_os("EOS_SDK_DIR")
+        .map(|sdk| aa_eos::sdk_library_dirs(Path::new(&sdk)))
+        .unwrap_or_default();
+    #[cfg(not(feature = "eos"))]
+    let sdk_dirs = Vec::new();
+    let lib_present = search_dirs.iter().chain(&sdk_dirs).any(|d| d.join(&lib_name).is_file());
 
     let mut eos_dirs: Vec<PathBuf> = search_dirs.iter().map(|d| d.join("eos")).collect();
     if let Some(override_dir) = std::env::var_os("AA_EOS_CONFIG_DIR").map(PathBuf::from) {
@@ -1221,6 +1225,26 @@ mod tests {
     }
 
     #[test]
+    fn original_game_needs_setup_before_it_can_be_launched() {
+        let root = scratch_dir("Axis & Allies (2004)");
+        fs::write(root.join("Data.rwd"), b"archive").unwrap();
+        assert!(!has_prepared_game_data(&root));
+
+        let recon = root.join("reconstruction");
+        let prepared = recon.join("openallies");
+        fs::create_dir_all(prepared.join("game")).unwrap();
+        fs::write(prepared.join("game/Data.rwd"), b"archive").unwrap();
+        fs::write(prepared.join("game-files.sha256"), b"manifest").unwrap();
+        assert!(!has_prepared_game_data(&root));
+        fs::create_dir_all(recon.join("assets/converted")).unwrap();
+        fs::create_dir_all(recon.join("assets/original/Data")).unwrap();
+        assert!(has_prepared_game_data(&root));
+        fs::remove_file(prepared.join("game/Data.rwd")).unwrap();
+        assert!(!has_prepared_game_data(&root));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn portable_install_paths_follow_the_game_root_overrides_and_settings() {
         let root = scratch_dir("portable");
         let install = root.join("OpenAllies Launcher");
@@ -1372,6 +1396,20 @@ mod tests {
 
     #[test]
     fn expected_eos_library_matches_each_platform() {
+        #[cfg(feature = "eos")]
+        assert_eq!(expected_eos_library_for(platform_id()), aa_eos::LIBRARY_FILE);
+        assert_eq!(
+            expected_eos_library_for("windows-arm64"),
+            "EOSSDK-Win64-Shippingarm64.dll"
+        );
+        assert_eq!(
+            expected_eos_library_for("linux-arm64"),
+            "libEOSSDK-LinuxArm64-Shipping.so"
+        );
+        assert_eq!(
+            expected_eos_library_for("macos-x64"),
+            "libEOSSDK-Mac-Shipping.dylib"
+        );
         assert_eq!(
             expected_eos_library_for("windows-x64"),
             "EOSSDK-Win64-Shipping.dll"
@@ -1457,10 +1495,7 @@ Wireless LAN adapter Wi-Fi:
                 ))
             })
             .collect();
-        assert_eq!(
-            envs.get("AA_EXPANDED_VERSION").map(String::as_str),
-            Some("16.1")
-        );
+        assert!(!envs.contains_key("AA_EXPANDED_VERSION"));
         assert_eq!(envs.get("AA_GAME_ROOT"), envs.get("OA_GAME_ROOT"));
         assert_eq!(
             envs.get("AA_BEVY_WINDOW").map(String::as_str),

@@ -27,14 +27,14 @@
 // blends SRCALPHA / INVSRCALPHA (0x742630).
 // Direct3D works on gamma-encoded values, so the shader goes back to sRGB
 // first.
-#import bevy_sprite::mesh2d_vertex_output::VertexOutput
-#import bevy_render::color_operations::{linear_to_srgb, srgb_to_linear}
+import bevy_sprite_render::mesh2d::vertex_output::VertexOutput;
+import bevy_render::color_operations::{linear_to_srgb, srgb_to_linear};
 
-@group(#{MATERIAL_BIND_GROUP}) @binding(0) var texture: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(1) var texture_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(0) var texture: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(1) var texture_sampler: sampler;
 // x: 1 for an alpha-blended texture; y: the effect mode (1, 2, 3);
 // z: the tint (modes 2 and 3) as R | G << 8 | B << 16
-@group(#{MATERIAL_BIND_GROUP}) @binding(2) var<uniform> params: vec4<u32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(2) var<uniform> params: vec4<u32>;
 
 const TFACTOR: f32 = 127.0 / 255.0;
 const WEIGHTS: vec3<f32> = vec3<f32>(133.0 / 255.0, 168.0 / 255.0, 142.0 / 255.0);
@@ -48,16 +48,14 @@ fn fragment(mesh: VertexOutput) -> @location(0) vec4<f32> {
             discard;
         }
         var out = vec4<f32>(texel.rgb, 1.0);
-#ifdef SRGB_OUTPUT
+        @if(SRGB_OUTPUT)
         out = vec4<f32>(linear_to_srgb(out.rgb), 1.0);
-#endif
         return out;
     }
     let t = linear_to_srgb(texel.rgb);
     var diffuse = vec4<f32>(1.0);
-#ifdef VERTEX_COLORS
+    @if(VERTEX_COLORS)
     diffuse = vec4<f32>(linear_to_srgb(mesh.color.rgb), mesh.color.a);
-#endif
     let blended = params.x != 0u;
     var c = t;
     if params.y >= 2u {
@@ -76,8 +74,7 @@ fn fragment(mesh: VertexOutput) -> @location(0) vec4<f32> {
         }
         out = vec4<f32>(srgb_to_linear(vec3<f32>(grey)), select(1.0, grey, blended));
     }
-#ifdef SRGB_OUTPUT
+    @if(SRGB_OUTPUT)
     out = vec4<f32>(linear_to_srgb(out.rgb), out.a);
-#endif
     return out;
 }

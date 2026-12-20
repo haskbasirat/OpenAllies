@@ -79,7 +79,8 @@ pub(crate) fn scroll_clouds(
         && let Some(mut buffer) = buffers.get_mut(crate::look::CLOUD_OFFSET.id())
     {
         scroll.offset = Some(offset);
-        buffer.set_data(Vec4::new(offset.x, offset.y, 0.0, 0.0));
+        buffer.clear();
+        buffer.extend_from_slice(&[Vec4::new(offset.x, offset.y, 0.0, 0.0)]);
     }
 }
 

@@ -322,7 +322,7 @@ fn particle_sun_tint(sun: &crate::look::SceneSun) -> [f32; 3] {
 
 /// NiDX9Renderer 0x88EC33 uses camera right × up for the particle normal.
 /// For source 2, lighting 1, saturate the *lit vertex colour* before the
-/// texture MODULATE stage (as in original.wgsl). The light itself can
+/// texture MODULATE stage (as in original.wesl). The light itself can
 /// exceed one in daylight. The authored alpha still controls coverage.
 fn light_particles(quads: &mut [Quad], sun: &crate::look::SceneSun, back: Vec3) {
     let diffuse = back.dot(sun.to_light()).max(0.0);
@@ -353,7 +353,7 @@ fn night_fixture<'a>(f: &Fxc, tables: &'a FxTables) -> Option<&'a VfxDef> {
 
 /// Headlight.nif and Taillight.nif use crossed, full ONE/ONE quads for
 /// each bulb. Their DDS textures are opaque, so force unit coverage when
-/// using the crossing-sheet path in particles.wgsl. The cone, if present,
+/// using the crossing-sheet path in particles.wesl. The cone, if present,
 /// uses half-quads with real alpha. Count both mounted beams in the overlap
 /// estimate, keeping each bulb's flare independent of the opposite bulb.
 fn lamp_overlap(quads: &mut [Quad], mounts: u8) {

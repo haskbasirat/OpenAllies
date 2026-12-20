@@ -31,8 +31,9 @@ A verification failure is shown to the player.
 
 The packages contain two native executables, two scripts, the license,
 instructions and the file manifest. Keep them together in a writable
-folder. Each player supplies their own game files. The second-player
-script opens the game directly with a separate profile.
+folder. During setup each player selects their own Axis & Allies (2004)
+folder containing `Data.rwd`. The second-player script opens the game
+directly with a separate profile.
 
 The updater uses system curl and the system certificate store. Linux
 also needs the graphics and sound libraries used by the game. On Ubuntu
@@ -46,7 +47,7 @@ executables and Apple notarization.
 
 ## Preparing a build
 
-Development 43 uses version `0.43.0`. Increase the build number and version
+Development 44 uses version `0.44.0`. Increase the build number and version
 in `crates/aa-updater/src/lib.rs` for a new release. Update the game title
 in `crates/aa-bevy/src/scene.rs` and the corresponding tests. Put concise
 release notes in `research/development<build>/changes.txt`, one change per
@@ -56,17 +57,16 @@ will ignore an update with the same build and version.
 Both executables use generated tables from a prepared development checkout.
 These files are excluded from Git. To check them locally, run
 `python -B research/release_inputs.py`. The historical baseline filename
-in that list is a compile-time dependency. The launcher still starts
-Expanded 16.1 games.
+in that list is a compile-time dependency.
 
 For a local package, use your compiled binaries and a new output folder.
 This example assumes a clean source commit.
 
 ```sh
-python -B research/package_release.py --build 43 --platform linux-arm64 \
+python -B research/package_release.py --build 44 --platform linux-arm64 \
   --game-bin crates/aa-bevy/target/aarch64-unknown-linux-gnu/release/AxisAlliesBevy \
   --launcher-bin target/aarch64-unknown-linux-gnu/release/OpenAllies \
-  --out-dir target/packages/Development-43-linux-arm64
+  --out-dir target/packages/Development-44-linux-arm64
 ```
 
 The packaging script checks binary headers, architecture, build markers,
@@ -74,11 +74,41 @@ paths, filenames and file digests. Use the path remapping flags from
 `.github/workflows/build-releases.yml` when compiling for distribution.
 The script preserves Unix execute permissions inside the ZIP.
 
+### Local verification of Internet lobbies and Epic Friends
+
+Both executables enable the `eos` feature by default. The release workflow
+requests it explicitly. The packager checks for the game’s lobby and the
+launcher’s Friends SDK calls, even when you supply your own binaries.
+For a local build limited to LAN and direct connections, replace
+`--features eos` with `--no-default-features` in both build commands.
+
+Build with `EOS_SDK_DIR` unset. The game and launcher load the SDK at run
+time, and the build needs neither the SDK nor product credentials. To
+test locally, pass `--eos-dir /private/SDK` or `--eos-dir /private/SDK/Bin`
+to the packaging command above. Use a runtime matching the target OS
+and CPU. The script checks the architecture and copies only the runtime
+and its notice beside both programs after writing the ZIP. Alternatively,
+set `EOS_SDK_DIR` to the SDK root when starting the compiled programs.
+
+Set `AA_EOS_CONFIG_DIR` to the private folder containing
+`openallies-ids.txt` and `client-secret.txt`. A developer checkout can
+use `target/eos/` instead. For a separate installation, place the
+configuration in `eos/` beside both executables. See the
+[online setup instructions](../crates/aa-eos/README.md) for the required
+settings. Check the Internet lobby and Friends sign-in separately.
+A working lobby does not verify Epic account access.
+
+Keep the SDK and settings out of hosted jobs and update archives. The
+updater preserves local online files and rejects archives that overwrite
+them. Use the [separate full-installation procedure](../research/package_online.md)
+only with an approved player client, runtime and end-user terms. The
+repository’s fallback notice is a draft for local testing.
+
 ## Optional hosted builds
 
 The manual **Build Multi-Platform OpenAllies Releases** workflow uses
 read-only repository permissions. It builds the six packages, collects
-them in the **openallies-packages-43** workflow artifact and previews the
+them in the **openallies-packages-44** workflow artifact and previews the
 feed. It never signs a release or publishes one.
 
 Use hosted runners only when those machines are approved to handle your
@@ -119,8 +149,8 @@ the graphical launcher requires a separate session with a display.
 2. Preview the exact platform list, download URLs, sizes and digests.
 
    ```sh
-   python -B research/publish_openallies_update.py --build 43 --version 0.43.0 \
-     --notes research/development43/changes.txt --release-dir target/packages \
+   python -B research/publish_openallies_update.py --build 44 --version 0.44.0 \
+     --notes research/development44/changes.txt --release-dir target/packages \
      --require-all-platforms --dry-run
    ```
 
@@ -132,7 +162,7 @@ the graphical launcher requires a separate session with a display.
    verifies the result against the trusted public keys. Optionally add
    `--site ../playopenallies-site` in the same invocation to stage identical
    bytes in the website's `site/updates` folder. Both actions are local.
-4. Create a draft GitHub release for `development-43`. Attach each platform
+4. Create a draft GitHub release for `development-44`. Attach each platform
    ZIP under its original filename, its checksum, and the two signed feed
    files `openallies.json` and `openallies.json.sig`. Publish the reviewed
    release and mark it **Latest** so the launcher can discover it. If using

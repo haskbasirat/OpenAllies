@@ -4,7 +4,7 @@ use super::*;
 fn action(ui: &mut Ui, label: &str, glyph: Icon, enabled: bool) -> bool {
     button(ui, label, Some(glyph), Style::Main, enabled).clicked()
 }
-fn link(ui: &mut Ui, label: &str, url: &str) {
+pub(super) fn link(ui: &mut Ui, label: &str, url: &str) {
     if url.starts_with("https://")
         && button(ui, label, Some(Icon::UpRight), Style::Text, true)
             .on_hover_text(url)
@@ -46,6 +46,9 @@ fn location(
                 .hint_text("Choose a folder…"),
         );
         changed = response.changed();
+        if changed {
+            crate::picker::unquote_pasted_path(input);
+        }
         if button(ui, "Browse", Some(Icon::Folder), Style::Quiet, enabled).clicked() {
             *picker = Some(Picker::new(field, input));
         }
@@ -148,7 +151,7 @@ impl LauncherApp {
                                 Page::Setup => self.setup(ui),
                                 Page::About => self.about(ui),
                                 Page::Editor => self.editor(ui),
-                                Page::Play | Page::Friends => {}
+                                Page::Play | Page::Friends | Page::Profile => {}
                             }
                             ui.add_space(18.);
                         },
@@ -396,17 +399,18 @@ impl LauncherApp {
         });
         panel(ui, |ui| {
             ui.label(heading("Online multiplayer"));
-            match &self.eos_status.state {
-                EosState::Ready => {
-                    label(
-                        ui,
-                        "Online services are installed. Choose Internet from the Multiplayer menu.",
-                        GREEN,
-                    );
-                }
-                EosState::Incomplete(_) | EosState::NotInThisCopy => {
-                    ui.label(text("Online services aren’t installed in this copy. LAN and direct connections are still available."));
-                }
+            if self.eos_status.state != EosState::Ready {
+                self.online_setup_help(ui);
+            } else {
+                label(
+                    ui,
+                    "Online services are installed. Choose Internet from the Multiplayer menu.",
+                    GREEN,
+                );
+            }
+            #[cfg(feature = "eos")]
+            if button(ui, "Epic Friends", Some(Icon::Group), Style::Text, true).clicked() {
+                self.navigate(Page::Friends);
             }
         });
         panel(ui, |ui| {
@@ -496,15 +500,18 @@ impl LauncherApp {
         });
         panel(ui, |ui| {
             ui.label(heading("Game data"));
-            ui.label(text("Select the folder you prepared during setup. Leave it blank to find your installation automatically."));
-            location(
+            ui.label(text("Choose a prepared OpenAllies folder. Leave it blank to find your installation automatically."));
+            if location(
                 ui,
-                "Game folder",
+                "OpenAllies data folder",
                 &mut self.settings_game_root_input,
                 Field::Data,
                 &mut self.picker,
                 available,
-            );
+            ) || self.picker.is_some()
+            {
+                self.settings_feedback = None;
+            }
             ui.horizontal(|ui| {
                 if button(ui, "Save folder", None, Style::Quiet, available).clicked() {
                     let path = self.settings_game_root_input.trim().to_string();
@@ -521,8 +528,10 @@ impl LauncherApp {
                         self.verify_summary = None;
                         self.settings_feedback = Some(("Game folder updated.".into(), true));
                     } else {
-                        self.settings_feedback =
-                            Some(("This folder needs setup first.".into(), false));
+                        self.settings_feedback = Some((
+                            "Open setup to prepare game data from this folder.".into(),
+                            false,
+                        ));
                     }
                 }
                 if let Some((s, ok)) = &self.settings_feedback
@@ -535,7 +544,7 @@ impl LauncherApp {
             row(
                 ui,
                 "Set up the game",
-                "Prepare game data from your existing installation.",
+                "Use your Axis & Allies (2004) folder containing Data.rwd.",
                 |ui| {
                     if button(
                         ui,
@@ -546,7 +555,7 @@ impl LauncherApp {
                     )
                     .clicked()
                     {
-                        self.navigate(Page::Setup);
+                        self.open_setup_from_files();
                     }
                 },
             );
@@ -563,6 +572,18 @@ impl LauncherApp {
                 )));
             }
         });
+    }
+
+    pub(super) fn open_setup_from_files(&mut self) {
+        // Respect a manually entered folder even when the scanner found a
+        // different installation. Keep the existing Play path until success.
+        let input = self.settings_game_root_input.trim();
+        let source = self.install_dir.join(input);
+        if !self.setup_running && !input.is_empty() && self.game_root.as_ref() != Some(&source) {
+            self.setup_source_input = source.to_string_lossy().into_owned();
+            self.validate_setup_source_input();
+        }
+        self.navigate(Page::Setup);
     }
 
     fn setup(&mut self, ui: &mut Ui) {
@@ -623,8 +644,8 @@ impl LauncherApp {
         panel(ui, |ui| {
             row(
                 ui,
-                "Find your installation",
-                "Choose the folder that contains the game files you already own.",
+                "Find Axis & Allies (2004)",
+                "Choose the folder containing Data.rwd. Setup leaves your original files unchanged.",
                 |ui| {
                     if button(
                         ui,
@@ -640,6 +661,9 @@ impl LauncherApp {
                     .clicked()
                     {
                         self.scan();
+                        if !self.setup_source_input.trim().is_empty() {
+                            self.validate_setup_source_input();
+                        }
                     }
                 },
             );
@@ -663,18 +687,22 @@ impl LauncherApp {
             }
             changed |= location(
                 ui,
-                "Source folder",
+                "Original game folder",
                 &mut self.setup_source_input,
                 Field::Source,
                 &mut self.picker,
                 can_edit,
             );
             match &self.setup_source_validation {
-                Some(Ok(_)) => label(ui, "Compatible installation found", GREEN),
+                Some(Ok(info)) => label(
+                    ui,
+                    &format!("Data.rwd found   ·   {}", format_bytes(info.data_rwd_size)),
+                    GREEN,
+                ),
                 Some(Err(e)) => {
                     label(
                         ui,
-                        "This folder doesn’t have all the required files. Choose a complete game installation.",
+                        "Couldn’t verify this installation. Choose a folder with a valid Data.rwd.",
                         GOLD,
                     );
                     ui.collapsing("Details", |ui| {
@@ -682,7 +710,11 @@ impl LauncherApp {
                     });
                 }
                 None => {
-                    if self.validate_rx.is_some() {
+                    if self.setup_source_input.trim().is_empty() && self.scan_rx.is_none() {
+                        ui.label(caption(
+                            "Browse for your game folder or paste its path here.",
+                        ));
+                    } else if self.validate_rx.is_some() {
                         ui.label(caption("Checking this folder…"));
                     }
                 }
@@ -690,7 +722,7 @@ impl LauncherApp {
             line(ui);
             changed |= location(
                 ui,
-                "Install OpenAllies game data in",
+                "OpenAllies data folder",
                 &mut self.setup_target_input,
                 Field::Target,
                 &mut self.picker,
@@ -768,6 +800,7 @@ impl LauncherApp {
             ui.label(text("OpenAllies is a community project for playing Axis & Allies (2004) on modern computers. You’ll need your own copy of the game."));
             ui.horizontal_wrapped(|ui| {
                 link(ui, "Official website", URL_WEBSITE);
+                link(ui, "Privacy policy", URL_PRIVACY);
                 link(ui, "GitHub repository", URL_GITHUB);
             });
         });

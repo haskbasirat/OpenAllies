@@ -31,12 +31,18 @@ use crate::runtime::{
 };
 use crate::theme::{self, *};
 mod friends;
+#[cfg(all(feature = "release-gallery", feature = "eos"))]
+mod gallery;
 mod home;
 mod library;
+mod mission_log;
+mod profile;
 mod pages;
 mod panels;
 mod preferences;
 mod releases;
+#[cfg(feature = "eos")]
+mod social;
 mod switch;
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
@@ -49,6 +55,7 @@ struct SourceCheck {
 }
 
 const URL_WEBSITE: &str = "https://playopenallies.com/openallies";
+const URL_PRIVACY: &str = "https://playopenallies.com/privacy";
 const URL_GITHUB: &str = "https://github.com/haskbasirat/OpenAllies";
 
 enum UpdateCheckMsg {
@@ -111,6 +118,8 @@ pub struct LauncherApp {
     art: Artwork,
     switch_motion: switch::Motion,
     library: library::Library,
+    profile_view: profile::ProfileView,
+    transition: Option<(Page, Instant)>,
     picker: Option<Picker>,
     check_started: Instant,
     scan_rx: Option<mpsc::Receiver<Vec<DetectedSource>>>,
@@ -132,6 +141,8 @@ pub struct LauncherApp {
 
     // Online state
     eos_status: EosStatus,
+    #[cfg(feature = "eos")]
+    social: social::Session,
     ipv4_addresses: Vec<(String, String)>,
     addresses_rx: Option<mpsc::Receiver<Vec<(String, String)>>>,
     queried_network: bool,
@@ -236,6 +247,8 @@ impl LauncherApp {
             art,
             switch_motion: Default::default(),
             library: library::read(),
+            profile_view: Default::default(),
+            transition: None,
             picker: None,
             check_started: Instant::now(),
             scan_rx: None,
@@ -254,6 +267,8 @@ impl LauncherApp {
             settings_feedback: None,
 
             eos_status,
+            #[cfg(feature = "eos")]
+            social: Default::default(),
             ipv4_addresses: Vec::new(),
             addresses_rx: None,
             queried_network: false,
@@ -302,6 +317,12 @@ impl LauncherApp {
         };
 
         app.refresh_play_status();
+        #[cfg(all(feature = "release-gallery", feature = "eos"))]
+        gallery::preview_friends(
+            &mut app.social,
+            screenshot_mode,
+            std::env::var("OA_RELEASE_GALLERY").ok().as_deref(),
+        );
         if screenshot_mode
             && app.page == Page::Files
             && std::env::var_os("OA_PREVIEW_PICKER").is_some()
@@ -506,6 +527,12 @@ impl LauncherApp {
         self.update_downloading || self.setup_running || self.verify_running
     }
     fn navigate(&mut self, page: Page) {
+        if page != self.page {
+            self.transition = Some((page, Instant::now()));
+            if page == Page::Profile {
+                self.profile_view.refresh();
+            }
+        }
         self.art.expanded = false;
         self.art.choosing = false;
         self.page = page;
@@ -714,6 +741,8 @@ impl LauncherApp {
 
     fn poll_background_tasks(&mut self, ctx: &egui::Context) {
         self.poll_sources(ctx);
+        #[cfg(feature = "eos")]
+        self.social.poll(ctx);
         let interval = if matches!(
             self.update_outcome,
             Some(UpdateOutcome::Failed(_) | UpdateOutcome::NotVerified(_))
@@ -1133,16 +1162,30 @@ impl LauncherApp {
             .show(ctx, |ui| self.header(ui));
         let friends_open = self.page == Page::Friends;
         let split = friends_open && ctx.content_rect().width() >= 1024.;
+        let mut fade = 1.0;
+        if let Some((page, started)) = self.transition {
+            if page == self.page && !self.screenshot_mode && ctx.style().animation_time > 0. {
+                let t = (started.elapsed().as_secs_f32() / 0.19).min(1.);
+                fade = 1. - (1. - t).powi(3);
+            }
+            if fade < 1. { ctx.request_repaint(); } else { self.transition = None; }
+        }
         if split {
             egui::SidePanel::right("friends")
                 .resizable(false)
                 .show_separator_line(false)
                 .exact_width(286.)
                 .frame(base())
-                .show(ctx, |ui| self.friends(ui));
+                .show(ctx, |ui| {
+                    ui.set_opacity(fade);
+                    self.friends(ui)
+                });
         }
         egui::CentralPanel::default().frame(base()).show(ctx, |ui| {
-            if friends_open && !split {
+            if !split { ui.set_opacity(fade); }
+            if self.page == Page::Profile {
+                self.profile_page(ui);
+            } else if friends_open && !split {
                 self.friends(ui);
             } else if matches!(self.page, Page::Play | Page::Friends) {
                 self.home(ui);
@@ -1166,6 +1209,7 @@ impl LauncherApp {
                 }
             }
         }
+        home::window_resize(ctx);
         self.handle_screenshot(ctx);
     }
 }

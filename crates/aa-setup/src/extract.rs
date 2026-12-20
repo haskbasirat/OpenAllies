@@ -65,11 +65,11 @@ pub(crate) fn extract_media(
     cancel: &AtomicBool,
 ) -> Result<Vec<String>> {
     let mut warnings = Vec::new();
-    let Some(manifest) = &info.manifest_path else { return Ok(warnings) };
-    let text = fs::read_to_string(manifest).map_err(|source| SetupError::Io {
-        path: manifest.clone(),
-        source,
-    })?;
+    let text = info.manifest_path.as_ref().map(|manifest| {
+        fs::read_to_string(manifest).map_err(|source| SetupError::Io {
+            path: manifest.clone(), source,
+        })
+    }).transpose()?.unwrap_or_default();
     let game = info.data_rwd.parent().expect("archive has a parent");
     for mount in ["Music", "Speech", "Video", "Skins/GBR", "Skins/GER", "Skins/JPN", "Skins/RUS", "Skins/USA"] {
         if cancel.load(Ordering::Relaxed) {
@@ -90,9 +90,14 @@ pub(crate) fn extract_media(
             let size = fields.next()?.parse::<u64>().ok()?;
             fields.next()?.replace('\\', "/").eq_ignore_ascii_case(&name).then_some((size, digest))
         });
-        let (size, digest) = sha256_file(&archive)?;
-        if !matches.is_some_and(|(n, sha)| n == size && sha.eq_ignore_ascii_case(&digest)) {
-            warnings.push(format!("Skipped {name} because it could not be verified."));
+        if info.manifest_path.is_some() {
+            let (size, digest) = sha256_file(&archive)?;
+            if !matches.is_some_and(|(n, sha)| n == size && sha.eq_ignore_ascii_case(&digest)) {
+                warnings.push(format!("Skipped {name} because it could not be verified."));
+                continue;
+            }
+        } else if RwdArchive::open(&archive).is_err() {
+            warnings.push(format!("Skipped unreadable optional archive {name}."));
             continue;
         }
         if mount == "Video" {

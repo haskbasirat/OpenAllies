@@ -462,13 +462,7 @@ fn lan_random_map_country_choices_survive_ready_and_launch() {
     }
 }
 
-#[test]
-fn guest_can_swap_with_own_ai_and_keep_country_general_and_difficulty() {
-    let mut host = LanNode::host(&config("Host"), &options(), launch(), data()).unwrap();
-    let mut guest = LanNode::join(&config("Guest"), host.local_addr().unwrap(), data()).unwrap();
-    let (mut hs, mut gs) = (Seen::default(), Seen::default());
-    joined(&mut host, &mut guest, &mut hs, &mut gs);
-    let me = guest.local_player().unwrap();
+fn configure_guest_and_ai(guest: &mut LanNode) {
     let ai_fields = [Field::Text(units("kingdom_c")), Field::Text(units("ai_profile")), Field::Text(units("Computer"))];
     assert!(guest.request(descriptor::CREATE_EXPLICIT_AI_REQUEST, &ai_fields).unwrap());
     for (id, kingdom, registry, index) in [
@@ -480,6 +474,16 @@ fn guest_can_swap_with_own_ai_and_keep_country_general_and_difficulty() {
     ] {
         assert!(guest.request(id, &[Field::Text(units(kingdom)), Field::Def { registry, index }]).unwrap());
     }
+}
+
+#[test]
+fn guest_can_swap_with_own_ai_and_keep_country_general_and_difficulty() {
+    let mut host = LanNode::host(&config("Host"), &options(), launch(), data()).unwrap();
+    let mut guest = LanNode::join(&config("Guest"), host.local_addr().unwrap(), data()).unwrap();
+    let (mut hs, mut gs) = (Seen::default(), Seen::default());
+    joined(&mut host, &mut guest, &mut hs, &mut gs);
+    let me = guest.local_player().unwrap();
+    configure_guest_and_ai(&mut guest);
     pump(&mut host, &mut guest, &mut hs, &mut gs, "guest-owned AI", |h, g, _, _| {
         [h, g].iter().all(|n| record(n, "kingdom_c").ai_handicap == Some(2))
     });
@@ -495,6 +499,35 @@ fn guest_can_swap_with_own_ai_and_keep_country_general_and_difficulty() {
         assert_eq!((computer.nation, computer.faction, computer.ai_handicap), (Some(3), Some(3), Some(2)));
         assert_eq!(n.session().players[2].id, ai);
         assert_eq!(n.session().players[2].text_14, units("ai_profile"));
+    }
+}
+
+#[test]
+fn lan_team_change_releases_country_and_general_before_reusing_ai_seat() {
+    let mut host = LanNode::host(&config("Host"), &options(), launch(), data()).unwrap();
+    let mut guest = LanNode::join(&config("Guest"), host.local_addr().unwrap(), data()).unwrap();
+    let (mut hs, mut gs) = (Seen::default(), Seen::default());
+    joined(&mut host, &mut guest, &mut hs, &mut gs);
+    configure_guest_and_ai(&mut guest);
+    pump(&mut host, &mut guest, &mut hs, &mut gs, "AI choices", |h, g, _, _| {
+        [h, g].iter().all(|n| {
+            let ai = record(n, "kingdom_c");
+            (ai.nation, ai.faction, ai.ai_handicap) == (Some(3), Some(3), Some(2))
+        })
+    });
+    assert!(host.request(descriptor::SET_TEAMS_REQUEST, &[Field::Text(units("1v1"))]).unwrap());
+    pump(&mut host, &mut guest, &mut hs, &mut gs, "reseat", |h, g, _, _| {
+        [h, g].iter().all(|n| n.session().players.len() == 2)
+    });
+    let ai = [Field::Text(units("kingdom_c")), Field::Text(Vec::new()), Field::Text(units("Computer"))];
+    assert!(host.request(descriptor::CREATE_EXPLICIT_AI_REQUEST, &ai).unwrap());
+    pump(&mut host, &mut guest, &mut hs, &mut gs, "new random AI", |h, g, _, _| {
+        [h, g].iter().all(|n| n.session().players.len() == 3)
+    });
+    for n in [&host, &guest] {
+        let (human, computer) = (record(n, "kingdom_b"), record(n, "kingdom_c"));
+        assert_eq!((human.nation, human.faction), (Some(1), Some(0)));
+        assert_eq!((computer.nation, computer.faction, computer.ai_handicap), (None, None, None));
     }
 }
 

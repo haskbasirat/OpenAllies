@@ -1,0 +1,8 @@
+Set up OpenAllies from your original Axis & Allies (2004) game folder. Select the folder containing Data.rwd. No separate expansion is needed.
+Open your profile from the launcher portrait to see mission victories, recent matches and active playtime recorded on this device.
+Drag the launcher by its new integrated header. Double-click to maximize or restore the window.
+Epic Friends replaces the sample player list. Internet lobbies and Friends require Epic Online Services and configured access.
+LAN team changes now clear the previous computer player's country and general.
+The campaign AI waits for your decision after loading a pending battle. Retreats and transport orders have also been updated.
+Combat effects restore their original target after an error. Regiments now calculate wandering destinations more accurately.
+The game runs on Bevy 0.20.1. Some long recordings can still go out of sync.

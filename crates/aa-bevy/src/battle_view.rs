@@ -3086,7 +3086,8 @@ mod blend_tests {
         let (yaw, pitch) = (YAW_DEG.to_radians(), PITCH_DEG.to_radians());
         let dir = Vec3::new(yaw.sin() * pitch.cos(), yaw.cos() * pitch.cos(), -pitch.sin());
         let eye = o.position - dir * (HEIGHT * ZOOM_DEFAULT / pitch.sin());
-        let projection = NativeProjection::new().get_clip_from_view() * Mat4::look_at_rh(to_render(eye), to_render(o.position), Vec3::Y);
+        let projection = NativeProjection::new().get_clip_from_view()
+            * glam::camera::rh::view::look_at_mat4(to_render(eye), to_render(o.position), Vec3::Y);
         let screen = |p: Vec3| projection.project_point3(to_render(p)).truncate() * Vec2::new(640.0, 480.0);
         assert!(screen(nose).distance(screen(reference)) < 0.01);
         let old = Placement { rise: None, ..pose }.matrix();

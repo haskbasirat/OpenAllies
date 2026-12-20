@@ -234,19 +234,17 @@ fn summoned_fx(
     context: &mut Context,
     world: &mut impl SummonWorld,
 ) -> Result<()> {
-    let saved = context.target;
-    context.target = Some(summoned);
-    match world.organization_members(summoned)? {
-        Some(members) => {
+    context.with_temporary_target(Some(summoned), |context| {
+        if let Some(members) = world.organization_members(summoned)? {
             for member in members.into_iter().flatten() {
                 context.target = Some(member);
                 world.emit_fx(ability, 4, context)?;
             }
+        } else {
+            world.emit_fx(ability, 4, context)?;
         }
-        None => world.emit_fx(ability, 4, context)?,
-    }
-    context.target = saved;
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Native SummonObject 4CC2C0.

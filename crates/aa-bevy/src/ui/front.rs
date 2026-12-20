@@ -255,7 +255,7 @@ impl Front {
                 loader
             }).ok()
         });
-        info!("Expanded game version {} / data {}", ui.avars.get("Version").unwrap_or("missing"), aa_rules::runtime::cache_tag());
+        info!("OpenAllies rules version {}", ui.avars.get("Version").unwrap_or("missing"));
         let settings_path = crate::session::own_profile().map(|p| p.join("settings.json"));
         // user variables saved by an earlier options OK (same file as aa-client)
         if let Some(vars) = settings_path.as_ref().and_then(|p| load_uvars(p)) {
@@ -629,7 +629,7 @@ impl Front {
             return;
         }
         let Some(k) = w.kingdoms.get(b.local as usize) else { return };
-        let Some(lost) = mission_result_lost(k.defeated, k.team, w.winner) else { return };
+        let Some(lost) = scripted_or_default_lost(aa_play::triggers::mission_result(w, b.local), k.defeated, k.team, w.winner) else { return };
         self.result_shown = true;
         let (text, second) = if lost {
             ("#ui_mission_message_lost", button(&self.ui, "RequestObserve", "#ui_mission_label_observe"))
@@ -793,20 +793,31 @@ impl Front {
         } else {
             status_text
         };
-        let (map_name, map_description, nation) = match &self.resumed_caption {
-            Some((name, nation)) => (name.clone(), String::new(), Some(nation.clone())),
-            None => self.custom.loading_info(),
+        let (map_name, map_description, nation, kind, mission_textures) = if self.campaign.in_mission() {
+            let (name, textures) = self
+                .campaign
+                .missions
+                .loading_info()
+                .unwrap_or_else(|| (self.custom.loading_info().0, None));
+            let name = if name.starts_with('#') { self.ui.strings.resolve(&name) } else { name };
+            (name, String::new(), self.custom.loading_info().2, 0, textures)
+        } else if self.campaign.battle == Some(crate::campaign::BattleOrigin::MetaGame) {
+            let (name, desc, nation) = self.custom.loading_info();
+            (name, desc, nation, 4, None)
+        } else {
+            let (name, desc, nation) = match &self.resumed_caption {
+                Some((name, nation)) => (name.clone(), String::new(), Some(nation.clone())),
+                None => self.custom.loading_info(),
+            };
+            (name, desc, nation, 1, None)
         };
         let map_description = if map_description.starts_with('#') { self.ui.strings.resolve(&map_description) } else { map_description };
         let info = screens::LoadingInfo {
             hide_map_labels: false,
             map_name,
             map_description,
-            // a custom game is session kind 1 (RequestCustom 0x64EF00 ->
-            // 0x7840B0(1): the fallback of 0x651BD0 maps kind 1 to the
-            // staging): the objectives list (kind 0, a campaign) is hidden
-            kind: 1,
-            mission_textures: None,
+            kind,
+            mission_textures,
             local_player: nation.is_some(),
             nation,
             status,
@@ -1256,6 +1267,14 @@ fn load_last_film(path: &Path) -> Option<PathBuf> {
 /// defeated on its own lost whoever wins later (GKingdom+0x19C is set once,
 /// 0x4E9720); a winner's team won and every other open kingdom lost
 /// (0x4F4DA0 settles them with 4E9720(2)).
+fn scripted_or_default_lost(script_result: u32, defeated: bool, team: u32, winner: Option<u32>) -> Option<bool> {
+    match script_result {
+        1 => Some(false),
+        2 => Some(true),
+        _ => mission_result_lost(defeated, team, winner),
+    }
+}
+
 fn mission_result_lost(defeated: bool, team: u32, winner: Option<u32>) -> Option<bool> {
     if defeated {
         return Some(true);
@@ -1975,7 +1994,12 @@ pub fn frame(
             difficulty: l.difficulty,
             sun: None,
         };
+        let is_mission = f.campaign.in_mission();
+        f.clear_message_log();
         start(f, &mut commands, &mut next, launch);
+        if is_mission {
+            commands.insert_resource(crate::session::PendingLocalKingdom(Some(0)));
+        }
         match f.campaign.pending_battle.take() {
             Some(p) => commands.insert_resource(p),
             None => commands.remove_resource::<crate::campaign::battle::PendingBattle>(),
@@ -2025,6 +2049,10 @@ pub fn frame(
     // the same setup and map seed)
     if out.replay && f.custom.film().is_some() {
         f.launch_film();
+    } else if out.replay && f.score_data.as_ref().is_some_and(|d| d.kind == 0) {
+        if let Some(crate::campaign::Action::Launch(l)) = f.campaign.replay_mission(&mut f.ui) {
+            f.campaign_launch = Some(l);
+        }
     } else if out.replay {
         if let Some(launch) = f.last_launch.clone() {
             // the score screen is state 1 too (`KKC_Session::SetNewState(1)`)

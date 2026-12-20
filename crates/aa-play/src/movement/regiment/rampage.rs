@@ -117,6 +117,54 @@ mod tests {
         let also_near = [13.0, 10.0];
         assert_eq!(best_candidate(&[far, behind, near, also_near], from, ahead, &config).unwrap(), near);
     }
+
+    #[test]
+    fn wander_point_keeps_offset_extended_until_binary32_store() {
+        let dmin = 0.5f64;
+        let dmax = 4.0f64;
+        // 1. Kursk2v2_0 T1000 3bb9 (donkey_tan, G@994 cand #43): proves X offset spills to binary32.
+        let p1 = candidate_point(
+            [f32::from_bits(0x4306_814a), f32::from_bits(0x438b_321e)],
+            aa_movement::formation::random_direction(0x9415_46ef),
+            crate::trace::native_unit_f64(0xcbb4_fab5),
+            dmin,
+            dmax,
+        );
+        assert_eq!(p1.map(f32::to_bits), [0x4308_b424, 0x4389_f9b1]);
+
+        // 2. Kursk2v2_0 T1592 3bbf (oxen02, G@1588 cand #18): proves Y offset stays extended PC53.
+        let p2 = candidate_point(
+            [f32::from_bits(0x42c0_48e2), f32::from_bits(0x42f2_f3e0)],
+            aa_movement::formation::random_direction(0x8d74_1138),
+            crate::trace::native_unit_f64(0xb6a7_e590),
+            dmin,
+            dmax,
+        );
+        assert_eq!(p2.map(f32::to_bits), [0x42c3_bc83, 0x42f7_da89]);
+
+        // 3. Kursk2v2_0 T6552 3bbf (oxen02, G@6545 cand #11): proves distance stays extended PC53.
+        let p3 = candidate_point(
+            [f32::from_bits(0x42bf_adc9), f32::from_bits(0x4309_32aa)],
+            aa_movement::formation::random_direction(0x004e_fa2e),
+            crate::trace::native_unit_f64(0xa400_9f9b),
+            dmin,
+            dmax,
+        );
+        assert_eq!(p3.map(f32::to_bits), [0x42be_e84c, 0x430b_e9b1]);
+    }
+}
+
+/// Native `0x525100` pass 0 point: keeps `distance` in x87 PC53; the X offset
+/// spills to binary32 before adding `from[0]`, while the Y offset stays in
+/// PC53 until the final binary32 store.
+fn candidate_point(from: [f32; 2], direction: [f32; 2], u: f64, distance_min: f64, distance_max: f64) -> [f32; 2] {
+    let distance = (distance_max - distance_min) * u + distance_min;
+    let ox = (f64::from(direction[0]) * distance) as f32;
+    let oy = f64::from(direction[1]) * distance;
+    [
+        (f64::from(from[0]) + f64::from(ox)) as f32,
+        (f64::from(from[1]) + oy) as f32,
+    ]
 }
 
 impl RampageThinkWorld for Regiment<'_> {
@@ -213,17 +261,15 @@ impl RampageThinkWorld for Regiment<'_> {
                 return Ok(bits(anchor));
             }
             for _ in 0..config.points_to_try.max(0) {
-                let offset = if pass == 0 {
+                let mut point = if pass == 0 {
                     let direction = aa_movement::formation::random_direction(self.world.native_rng.next_u32());
                     let u = crate::trace::native_unit_f64(self.world.native_rng.next_u32());
-                    let distance = ((distance_max - distance_min) * u + distance_min) as f32;
-                    [direction[0] * distance, direction[1] * distance]
+                    candidate_point(from, direction, u, distance_min, distance_max)
                 } else {
-                    let ux = crate::trace::native_unit_f64(self.world.native_rng.next_u32()) - 0.5;
-                    let uy = crate::trace::native_unit_f64(self.world.native_rng.next_u32()) - 0.5;
-                    [((ux + ux) * f64::from(extent[0])) as f32, ((uy + uy) * f64::from(extent[1])) as f32]
+                    let ux = (crate::trace::native_unit_f64(self.world.native_rng.next_u32()) - 0.5) as f32;
+                    let uy = (crate::trace::native_unit_f64(self.world.native_rng.next_u32()) - 0.5) as f32;
+                    [from[0] + (ux + ux) * extent[0], from[1] + (uy + uy) * extent[1]]
                 };
-                let mut point = [from[0] + offset[0], from[1] + offset[1]];
                 if !(point[0] >= 0.0 && point[0] < extent[0] && point[1] >= 0.0 && point[1] < extent[1]) {
                     continue;
                 }

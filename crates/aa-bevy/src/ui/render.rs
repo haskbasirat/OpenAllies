@@ -18,7 +18,7 @@
 //!
 //! A quad in texture effect mode 1 (a disabled button icon, `0x5E66E0`), 2
 //! (tinted: the widget's +0x101 flag, `0x5E6740`) or 3 (both) is drawn with
-//! `GreyUiMaterial` (`ui_grey.wgsl`, the Direct3D stages of `0x742CC0` /
+//! `GreyUiMaterial` (`ui_grey.wesl`, the Direct3D stages of `0x742CC0` /
 //! `0x742630`).
 use super::glyphs::{GlyphAtlas, PAGE};
 use super::tex::{Key, UiTextures, Variant};
@@ -69,7 +69,7 @@ pub struct UiDraw {
 enum MatKey {
     Plain,
     Image(AssetId<Image>),
-    /// Effect modes 1-3 (`ui_grey.wgsl`): alpha-blended, the mode and the
+    /// Effect modes 1-3 (`ui_grey.wesl`): alpha-blended, the mode and the
     /// tint (8-bit RGB, the vertices' specular colour).
     Grey(AssetId<Image>, bool, u8, [u8; 3]),
 }
@@ -95,7 +95,7 @@ impl Eq for UiMat {}
 pub const GREY_SHADER: Handle<bevy::shader::Shader> = bevy::asset::uuid_handle!("5f0c3b8a-2d71-4e96-8a4b-c71e09d36f52");
 
 /// A UI texture in effect mode 1, 2 or 3 (`0x73EAF0`): the fixed-function
-/// stages of `0x742CC0` / `0x742630` as a shader (`ui_grey.wgsl`).
+/// stages of `0x742CC0` / `0x742630` as a shader (`ui_grey.wesl`).
 #[derive(Asset, TypePath, bevy::render::render_resource::AsBindGroup, Debug, Clone)]
 pub struct GreyUiMaterial {
     #[texture(0)]
@@ -119,7 +119,7 @@ impl bevy::sprite_render::Material2d for GreyUiMaterial {
 /// Register the grey effect material and its shader.
 pub fn add_grey(app: &mut App) {
     app.add_plugins(bevy::sprite_render::Material2dPlugin::<GreyUiMaterial>::default());
-    let shader = bevy::shader::Shader::from_wgsl(include_str!("ui_grey.wgsl"), "aa_bevy/ui/ui_grey.wgsl");
+    let shader = bevy::shader::Shader::from_wesl(include_str!("ui_grey.wesl"), "aa_bevy/ui/ui_grey.wesl");
     let _ = app.world_mut().resource_mut::<Assets<bevy::shader::Shader>>().insert(GREY_SHADER.id(), shader);
 }
 
@@ -410,7 +410,7 @@ impl Builder {
 
 /// The image of a quad. Effect modes 2 and 3 (`0x5E6740`, stage 0
 /// BLENDTEXTUREALPHA) lay the texture over the tint by the whole of its alpha,
-/// with the alpha test off (`ui_grey.wgsl`): not the ALPHATEST variant, whose
+/// with the alpha test off (`ui_grey.wesl`): not the ALPHATEST variant, whose
 /// alpha is 0/255.
 pub(super) fn variant(blend: Blend, address: [Address; 2], effect: u8) -> Variant {
     Variant { alpha_test: blend != Blend::Alpha && effect < 2, wrap_u: address[0] == Address::Wrap, wrap_v: address[1] == Address::Wrap }

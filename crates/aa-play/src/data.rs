@@ -1264,7 +1264,7 @@ pub(crate) mod loader {
     }
 
     pub(crate) fn load(game_root: &std::path::Path) -> anyhow::Result<GameData> {
-        let key = format!("{CACHE_VERSION}:{}", aa_rules::runtime::cache_tag());
+        let key = format!("{CACHE_VERSION}:{}", aa_rules::runtime::install_cache_tag(game_root));
         let path = cache_path(game_root);
         let use_cache = std::env::var("AA_PLAY_NO_CACHE").map_or(true, |v| v.is_empty() || v == "0");
         if use_cache
@@ -1279,7 +1279,7 @@ pub(crate) mod loader {
         let catalog = ActorCatalog::load_v14(&mut sources.files)
             .map_err(|e| anyhow::anyhow!("loading the original rules catalog: {e}"))?;
         let mut data = build(&mut sources, &catalog)?;
-        anyhow::ensure!(aa_rules::runtime::historical() || complete_badges(&data), "Expanded 16.1 HQ badge catalog is incomplete");
+        anyhow::ensure!(aa_rules::runtime::historical() || complete_badges(&data), "OpenAllies HQ badge catalog is incomplete");
         data.source_key = key;
         if use_cache {
             if let Some(dir) = path.parent() {

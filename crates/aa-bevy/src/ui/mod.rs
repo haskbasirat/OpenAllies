@@ -63,7 +63,7 @@ impl Plugin for UiPlugin {
         };
         let video = find_up("assets-cache/video").unwrap_or_else(|| root.join("assets-cache/video"));
         let data = aa_ui::fs::DataRoot::expanded(&root);
-        // disabled icons (texture effect mode 1, ui_grey.wgsl)
+        // disabled icons (texture effect mode 1, ui_grey.wesl)
         render::add_grey(app);
         let renderer = render::UiRenderer::new(&root, video, data);
         // WindowPlugin has already installed the requested physical size.

@@ -1,5 +1,5 @@
 //! The original look for every model and terrain layer: one material type
-//! whose shader (original.wgsl) applies the original fixed-function lighting,
+//! whose shader (original.wesl) applies the original fixed-function lighting,
 //! alpha test and terrain mask. Owner: lead.
 use bevy::asset::uuid_handle;
 use bevy::pbr::{ExtendedMaterial, MaterialExtension, MaterialPlugin};
@@ -162,8 +162,8 @@ impl Plugin for LookPlugin {
             MaterialPlugin::<ShadowOnlyMaterial>::default(),
         ));
         let _ = app.world_mut().resource_mut::<Assets<ShadowOnlyMaterial>>().insert(SHADOW_ONLY_MATERIAL.id(), ShadowOnlyMaterial::default());
-        let _ = app.world_mut().resource_mut::<Assets<Shader>>().insert(LOOK_SHADER.id(), Shader::from_wgsl(include_str!("original.wgsl"), "aa_bevy/original.wgsl"));
-        let _ = app.world_mut().resource_mut::<Assets<Shader>>().insert(WIND_SHADER.id(), Shader::from_wgsl(include_str!("scene/wind.wgsl"), "aa_bevy/scene/wind.wgsl"));
+        let _ = app.world_mut().resource_mut::<Assets<Shader>>().insert(LOOK_SHADER.id(), Shader::from_wesl(include_str!("original.wesl"), "aa_bevy/original.wesl"));
+        let _ = app.world_mut().resource_mut::<Assets<Shader>>().insert(WIND_SHADER.id(), Shader::from_wesl(include_str!("scene/wind.wesl"), "aa_bevy/scene/wind.wesl"));
         // The first battle sets the actual dimensions using the map extent.
         let mut image = Image::new(
             bevy::render::render_resource::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
@@ -174,7 +174,7 @@ impl Plugin for LookPlugin {
         );
         image.sampler = bevy::image::ImageSampler::linear();
         let _ = app.world_mut().resource_mut::<Assets<Image>>().insert(FOG_IMAGE.id(), image);
-        let _ = app.world_mut().resource_mut::<Assets<ShaderBuffer>>().insert(CLOUD_OFFSET.id(), ShaderBuffer::from(Vec4::ZERO));
+        let _ = app.world_mut().resource_mut::<Assets<ShaderBuffer>>().insert(CLOUD_OFFSET.id(), ShaderBuffer::from(vec![Vec4::ZERO]));
     }
 }
 

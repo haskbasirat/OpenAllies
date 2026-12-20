@@ -35,6 +35,7 @@ REFERENCE_GAME = "1.0.5.16"
 ZIP_HOST_UNIX = 3
 MODE_REG_EXEC = (stat.S_IFREG | 0o755) << 16
 MODE_REG_FILE = (stat.S_IFREG | 0o644) << 16
+EOS_NOTICE = "EPIC-ONLINE-SERVICES-NOTICE.txt"
 
 
 @dataclass(frozen=True)
@@ -85,7 +86,7 @@ PLATFORMS: dict[str, PlatformSpec] = {
         label="Windows ARM64",
         os_family="windows",
         exe_ext=".exe",
-        eos_lib="EOSSDK-Win64-Shipping.dll",
+        eos_lib="EOSSDK-Win64-Shippingarm64.dll",
         scripts=("Start.cmd", "Start-Second-Player.cmd"),
     ),
     "macos-arm64": PlatformSpec(
@@ -117,7 +118,7 @@ PLATFORMS: dict[str, PlatformSpec] = {
         label="Linux ARM64",
         os_family="linux",
         exe_ext="",
-        eos_lib="libEOSSDK-Linux-Shipping.so",
+        eos_lib="libEOSSDK-LinuxArm64-Shipping.so",
         scripts=("start.sh", "start-second-player.sh"),
     ),
 }
@@ -209,7 +210,7 @@ def render_scripts(spec: PlatformSpec) -> dict[str, bytes]:
     }
 
 
-def render_fallback_readme(build: int, spec: PlatformSpec) -> bytes:
+def render_fallback_readme(build: int, spec: PlatformSpec, *, online_install: bool = False) -> bytes:
     primary_script, second_script = spec.scripts
     prerequisites = []
     if spec.os_family == "linux":
@@ -218,20 +219,38 @@ def render_fallback_readme(build: int, spec: PlatformSpec) -> bytes:
             "needs libxkbcommon0, libxkbcommon-x11-0 and libxcb-xkb1.",
             "",
         ]
+    if online_install and spec.os_family == "windows":
+        prerequisites = ["Install the Microsoft Visual C++ runtime for your CPU.", ""]
+    online = [
+        "Internet lobbies and Epic Friends need the Epic Online Services runtime",
+        f"and product settings. Place {spec.eos_lib} beside the programs.",
+        "Use eos/ for the settings or set AA_EOS_CONFIG_DIR to their folder.",
+        "LAN and direct connections work without Epic Online Services.",
+        "The ZIP excludes the runtime, credentials and original game assets.",
+    ]
+    if online_install:
+        online = [
+            "This full installation includes the Epic Online Services runtime and",
+            "player configuration. Keep the eos folder beside both programs.",
+            "Read EPIC-ONLINE-SERVICES-NOTICE.txt and EOSSDK-ThirdPartySoftwareNotice.txt.",
+            "Open Epic Friends in the launcher to sign in. Internet lobbies use a",
+            "separate device login. LAN and direct connections work without Epic.",
+            "Your original game assets are still required.",
+        ]
     lines = [
         f"OPENALLIES   /   DEVELOPMENT {build}   /   {spec.label.upper()}",
         "",
         f"Extract the full ZIP into a writable folder. Open {spec.launcher_name}",
         f"or run {primary_script} to start the launcher.",
-        "Choose your Axis & Allies Expanded game folder when prompted. The launcher",
-        "will prepare the game and check for updates for this computer.",
+        "When prompted, select your Axis & Allies (2004) folder containing Data.rwd.",
+        "The launcher will prepare the game and check for updates.",
         "",
         *prerequisites,
         f"To skip the launcher, run {spec.game_name} after setup.",
         "",
         f"Use the same development build for every player in a multiplayer game.",
         f"{second_script} opens a separate profile on this computer.",
-        "This archive excludes the online runtime, account details, and original game assets.",
+        *online,
         "",
         "See manifest.json for the source revision and file checksums.",
     ]
@@ -307,24 +326,32 @@ def verify_binaries(
     require(launcher_bin.is_file(), f"Missing launcher binary: {launcher_bin}")
     if skip_binary_check:
         return
-    game_data = game_bin.read_bytes()
+    verify_binary_data(game_bin.read_bytes(), launcher_bin.read_bytes(), spec, build)
+
+
+def verify_binary_data(game_data: bytes, launcher_data: bytes, spec: PlatformSpec, build: int) -> None:
     check_binary_format(game_data, spec, spec.game_name)
     require(
         f"OpenAllies - Development {build}".encode("ascii") in game_data,
         f"{spec.game_name}: missing expected build title 'OpenAllies - Development {build}'",
     )
+    # These names are used for dynamic lookup and survive symbol stripping.
+    # Check the binaries themselves, including when supplied outside CI.
+    require(b"EOS_Lobby_CreateLobby\0" in game_data,
+            f"{spec.game_name}: missing Internet lobbies, rebuild with --features eos")
     check_no_local_paths(game_data, spec.game_name)
 
-    launcher_data = launcher_bin.read_bytes()
     check_binary_format(launcher_data, spec, spec.launcher_name)
     require(
         f"Development {build}".encode("ascii") in launcher_data,
         f"{spec.launcher_name}: missing expected build marker 'Development {build}'",
     )
+    require(b"EOS_Friends_QueryFriends\0" in launcher_data,
+            f"{spec.launcher_name}: missing Epic Friends, rebuild with --features eos")
     check_no_local_paths(launcher_data, spec.launcher_name)
 
 
-def default_binary(candidates: tuple[Path, ...]) -> Path:
+def first_file(candidates: tuple[Path, ...]) -> Path:
     for path in candidates:
         if path.is_file():
             return path
@@ -362,14 +389,27 @@ def write_deterministic_zip(
             archive.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=6)
 
 
-def copy_optional_eos(eos_dir: Path, out_dir: Path, spec: PlatformSpec) -> None:
+def local_eos_files(eos_dir: Path, spec: PlatformSpec) -> tuple[Path, Path]:
+    """Find the runtime in the extracted archive, SDK, Bin, or a CPU subfolder."""
     require(eos_dir.is_dir(), f"EOS directory not found: {eos_dir}")
-    lib = eos_dir / spec.eos_lib
+    arch = spec.id.rsplit("-", 1)[1]
+    roots = (eos_dir / "Bin", eos_dir / "SDK/Bin", eos_dir)
+    dirs = [path for root in roots for path in (root / arch, root)]
+    names = [spec.eos_lib]
+    if arch == "arm64" and spec.os_family != "macos":
+        # Older local copies sometimes used a generic filename. Only accept
+        # them after the same architecture check as the vendor-named binary.
+        names.append(PLATFORMS[f"{spec.os_family}-x64"].eos_lib)
+    lib = first_file(tuple(path / name for name in names for path in dirs))
     require(lib.is_file(), f"Missing platform EOS library: {lib}")
-    shutil.copyfile(lib, out_dir / lib.name)
-    notice = eos_dir / "EPIC-ONLINE-SERVICES-NOTICE.txt"
-    if notice.is_file():
-        shutil.copyfile(notice, out_dir / notice.name)
+    check_binary_format(lib.read_bytes(), spec, spec.eos_lib)
+    notice = first_file((
+        lib.parent / EOS_NOTICE,
+        eos_dir / EOS_NOTICE,
+        ROOT / "crates/aa-eos/END-USER-NOTICE.txt",
+    ))
+    require(notice.is_file(), "Missing local Epic Online Services notice")
+    return lib, notice
 
 
 def stage(
@@ -385,15 +425,16 @@ def stage(
     skip_binary_check: bool,
     overwrite: bool,
 ) -> None:
-    if out_dir.exists():
-        require(overwrite, f"Output directory already exists: {out_dir} (pass --overwrite to replace)")
-        shutil.rmtree(out_dir)
     if not allow_dirty:
         require(not git("status", "--porcelain"), "Commit reviewed sources before staging (or pass --allow-dirty)")
     verify_binaries(game_bin, launcher_bin, spec, build, skip_binary_check)
+    local_eos = local_eos_files(eos_dir, spec) if eos_dir is not None else None
 
     commit = git("rev-parse", "HEAD")
     date_time = zip_timestamp(commit)
+    if out_dir.exists():
+        require(overwrite, f"Output directory already exists: {out_dir} (pass --overwrite to replace)")
+        shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     shutil.copyfile(launcher_bin, out_dir / spec.launcher_name)
@@ -438,8 +479,10 @@ def stage(
     (out_dir / f"{zip_name}.sha256").write_text(f"{zip_sha}  {zip_name}\n", encoding="ascii", newline="\n")
 
     # Optional local EOS library copied ONLY after sealing the public ZIP. Never bundled into the ZIP.
-    if eos_dir is not None:
-        copy_optional_eos(eos_dir, out_dir, spec)
+    if local_eos is not None:
+        lib, notice = local_eos
+        shutil.copyfile(lib, out_dir / spec.eos_lib)
+        shutil.copyfile(notice, out_dir / EOS_NOTICE)
 
 
 def verify(out_dir: Path, zip_name: str, spec: PlatformSpec, *, build: int | None = None) -> tuple[str, str]:
@@ -492,7 +535,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--game-bin", type=Path, default=None, help="Path to AxisAlliesBevy[.exe]")
     ap.add_argument("--launcher-bin", type=Path, default=None, help="Path to OpenAllies[.exe]")
     ap.add_argument("--readme", type=Path, default=None, help="Override README.txt path")
-    ap.add_argument("--eos-dir", type=Path, default=None, help="Optional local EOS runtime folder (excluded from ZIP)")
+    ap.add_argument("--eos-dir", type=Path, default=None, help="Extracted EOS archive, SDK or Bin folder. Stages only the runtime and notice outside the ZIP")
     ap.add_argument("--out-dir", type=Path, default=None, help="Output staging directory")
     ap.add_argument("--zip-name", default=None, help="Override archive filename")
     ap.add_argument("--verify-only", action="store_true", help="Only verify an already-staged output directory")
@@ -509,15 +552,15 @@ def main(argv: list[str] | None = None) -> int:
     zip_name = args.zip_name or f"OpenAllies-Development-{args.build}-{spec.id}.zip"
 
     if not args.verify_only:
-        game_bin = args.game_bin.resolve() if args.game_bin else default_binary((
+        game_bin = args.game_bin.resolve() if args.game_bin else first_file((
+            ROOT / "crates/aa-bevy/target/release" / spec.game_name,
             ROOT / "target/dev24-try/release" / spec.game_name,
             ROOT / "target/dev30-public/release" / spec.game_name,
-            ROOT / "crates/aa-bevy/target/release" / spec.game_name,
         ))
-        launcher_bin = args.launcher_bin.resolve() if args.launcher_bin else default_binary((
+        launcher_bin = args.launcher_bin.resolve() if args.launcher_bin else first_file((
+            ROOT / "target/release" / spec.launcher_name,
             ROOT / "target/dev24-try/release" / spec.launcher_name,
             ROOT / "target/dev30-public/release" / spec.launcher_name,
-            ROOT / "target/release" / spec.launcher_name,
         ))
         stage(
             build=args.build,

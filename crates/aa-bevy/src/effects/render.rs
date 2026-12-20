@@ -129,7 +129,7 @@ impl Material for FxMaterial {
 
 pub fn add_render(app: &mut App) {
     app.add_plugins(MaterialPlugin::<FxMaterial>::default());
-    let _ = app.world_mut().resource_mut::<Assets<Shader>>().insert(SHADER.id(), Shader::from_wgsl(include_str!("particles.wgsl"), "aa_bevy/effects/particles.wgsl"));
+    let _ = app.world_mut().resource_mut::<Assets<Shader>>().insert(SHADER.id(), Shader::from_wesl(include_str!("particles.wesl"), "aa_bevy/effects/particles.wesl"));
 }
 
 /// Build the texture array from decoded RGBA layers (any size; resampled).

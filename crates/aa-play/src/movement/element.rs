@@ -3051,7 +3051,13 @@ pub(super) fn begin_deploy(ms: &mut MovementState, world: &mut World, rules: Mov
 /// The unpack action delivered to the truck (`0x51E800`, ordinal 0xB ->
 /// KKC_UAIStateUnpack activation): state +10/+14 the order's point, then Enter
 /// `0x52EB90` drives there. The building snaps only when it is made (`0x4F3640`).
-pub(super) fn begin_unpack(ms: &mut MovementState, world: &mut World, rules: MoveRules, id: ActorId, at: Vec2) {
+pub(super) fn begin_unpack(ms: &mut MovementState, world: &mut World, rules: MoveRules, id: ActorId, at: Vec2) -> bool {
+    // A truck walking out of its factory (`DEPLOY` / `UNLOAD`, priority 3)
+    // cannot enter `UNPACK` (priority 2) yet. Defer until `DEPLOY` / `UNLOAD`
+    // pops so `sync_orders` retries instead of silently dropping the order.
+    if matches!(world.books.minds.top_offset(id), Some(offsets::DEPLOY | offsets::UNLOAD)) {
+        return false;
+    }
     ms.actors[id as usize].unpack_at = at;
     let (result, ..) = with_mind(ms, world, rules, id, |host, p, a| {
         let unpack = host.state(offsets::UNPACK)?;
@@ -3060,6 +3066,7 @@ pub(super) fn begin_unpack(ms: &mut MovementState, world: &mut World, rules: Mov
     if let Err(e) = result {
         ms.note(format!("element {id} unpack: {e}"));
     }
+    true
 }
 
 
@@ -3447,4 +3454,27 @@ fn completed_reschedules_engage_in_point_six_and_pops_bombard() {
     });
     assert_eq!(ret.unwrap(), true);
     assert_eq!(world.books.minds.top_offset(id), Some(offsets::SLEEP));
+}
+
+#[test]
+fn begin_unpack_defers_while_deploying() {
+    let def = Def { health: 100.0, speed_max: 2.0, ..Default::default() };
+    let data = GameData { defs: vec![def], ..Default::default() };
+    let mut world = World::empty(std::sync::Arc::new(data), Default::default(), 1);
+    let id = world.spawn_actor(0, Some(0), glam::Vec3::ZERO, 0.0);
+    let mut ms = MovementState::default();
+    ms.ensure(&world);
+    let rules = ms.prepare(&world);
+    ensure_mind(&mut ms, &mut world, id);
+
+    // While walking out of a factory (`DEPLOY`, priority 3), `begin_unpack` must defer.
+    begin_deploy(&mut ms, &mut world, rules, id, Vec2::new(10.0, 0.0), 0);
+    assert_eq!(world.books.minds.top_offset(id), Some(offsets::DEPLOY));
+    assert!(!begin_unpack(&mut ms, &mut world, rules, id, Vec2::new(12.0, 0.0)));
+
+    // Once `DEPLOY` pops back to `SLEEP`, `begin_unpack` accepts and activates `UNPACK`.
+    let _ = with_mind(&mut ms, &mut world, rules, id, |host, p, a| aa_mind::pop(MindId(id), a, &mut Stack { host, p }));
+    assert_eq!(world.books.minds.top_offset(id), Some(offsets::SLEEP));
+    assert!(begin_unpack(&mut ms, &mut world, rules, id, Vec2::new(12.0, 0.0)));
+    assert_eq!(world.books.minds.top_offset(id), Some(offsets::UNPACK));
 }

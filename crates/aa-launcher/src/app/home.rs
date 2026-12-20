@@ -1,6 +1,9 @@
 use super::*;
 use egui::{Painter, Pos2, Stroke, StrokeKind};
 
+mod window_controls;
+pub(super) use window_controls::window_resize;
+
 const RAIL: Color32 = Color32::from_rgb(17, 21, 28);
 pub(super) const CARD: Color32 = Color32::from_rgb(24, 29, 37);
 const GLASS: Color32 = Color32::from_rgba_premultiplied(17, 22, 31, 182);
@@ -14,6 +17,12 @@ pub(super) fn dot(p: &Painter, at: Pos2, r: f32, ink: Color32) {
 fn square(at: Pos2, d: f32) -> Rect {
     Rect::from_center_size(at, Vec2::splat(d))
 }
+fn hover(ui: &Ui, response: &egui::Response) -> f32 {
+    ui.ctx().animate_bool_responsive(
+        response.id.with("hover"),
+        response.hovered() || response.has_focus(),
+    )
+}
 pub(super) fn disc(
     ui: &Ui,
     key: &str,
@@ -25,19 +34,19 @@ pub(super) fn disc(
     fg: Color32,
 ) -> bool {
     let b = interact(ui, key, square(center, size), desc, true).on_hover_text(desc);
-    let hot = b.hovered() || b.has_focus();
+    let t = hover(ui, &b);
     dot(
         ui.painter(),
         center,
         size * 0.5,
-        if hot { SELECTED } else { bg },
+        bg.lerp_to_gamma(SELECTED, t),
     );
     icon(
         ui.painter(),
         glyph,
         center,
         (size * 0.48).clamp(15., 22.),
-        if hot { GOLD } else { fg },
+        fg.lerp_to_gamma(GOLD, t),
     );
     focus(ui, &b, 25);
     b.clicked()
@@ -85,21 +94,22 @@ impl LauncherApp {
             let sel = self.page == page || (self.page == Page::Setup && page == Page::Files);
             let r =
                 interact(ui, page, square(at, 44.), page.label(), true).on_hover_text(page.label());
-            if sel || r.hovered() {
-                dot(p, at, 21., if sel { GOLD } else { SELECTED });
-            }
+            let t = hover(ui, &r);
+            let active = ui.ctx().animate_bool_responsive(r.id.with("selected"), sel);
+            dot(
+                p,
+                at,
+                21.,
+                RAIL.lerp_to_gamma(SELECTED, t).lerp_to_gamma(GOLD, active),
+            );
             icon(
                 p,
                 glyph,
                 at,
                 21.,
-                if sel {
-                    GROUND
-                } else if r.hovered() {
-                    PAPER
-                } else {
-                    PAPER_2
-                },
+                PAPER_2
+                    .lerp_to_gamma(PAPER, t)
+                    .lerp_to_gamma(GROUND, active),
             );
             if page == Page::Updates && self.has_announcement() {
                 dot(p, at + vec2(12., -12.), 4., MELON);
@@ -118,21 +128,19 @@ impl LauncherApp {
     pub(super) fn header(&mut self, ui: &Ui) {
         let a = ui.max_rect();
         let p = ui.painter();
-        let compact = a.width() < 865.;
-        let pad = if compact { 16. } else { 25. };
-        let y = a.center().y;
-        if !compact {
+        let header = window_controls::Header::new(a);
+        if !header.compact {
             p.text(
-                pos2(a.left() + pad, y),
+                pos2(a.left() + 25., a.center().y),
                 Align2::LEFT_CENTER,
                 "OpenAllies",
                 font_display_extrabold(19.),
                 PAPER,
             );
         }
-        self.page_switch(ui, compact);
-        let avatar = pos2(a.right() - pad - 19., y);
-        let bell = avatar - vec2(55., 0.);
+        let track = self.page_switch(ui, header.compact);
+        let avatar = header.avatar;
+        let bell = header.bell;
         if disc(
             ui,
             "notifications",
@@ -148,22 +156,20 @@ impl LauncherApp {
         if self.has_announcement() {
             dot(p, bell + vec2(10., -11.), 4., GOLD);
         }
-        let r = interact(
-            ui,
-            "profile",
-            square(avatar, 40.),
-            "Local player files",
-            true,
-        )
-        .on_hover_text("Open local player files");
+        let r = interact(ui, "profile", square(avatar, 40.), "Profile", true)
+            .on_hover_text("Open profile");
         portrait(ui, &self.art, 0, avatar, 19., "P");
         if r.clicked() {
-            self.reveal(None);
+            self.navigate(Page::Profile);
         }
-        if r.hovered() {
-            p.circle_stroke(avatar, 21., Stroke::new(1.5_f32, GOLD));
+        let ring = ui
+            .ctx()
+            .animate_bool_responsive(r.id.with("ring"), r.hovered() || self.page == Page::Profile);
+        if ring > 0. {
+            p.circle_stroke(avatar, 21., Stroke::new(1.5_f32, GOLD.gamma_multiply(ring)));
         }
         focus(ui, &r, 24);
+        header.show(ui, track);
     }
 
     pub(super) fn reveal(&mut self, index: Option<usize>) {

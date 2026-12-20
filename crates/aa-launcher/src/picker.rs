@@ -8,7 +8,7 @@ use eframe::egui::{
 };
 
 use crate::theme::{
-    self, GOLD, GROUND, Icon, PANEL, PANEL_2, PAPER, PAPER_2, PAPER_3, RED, RULE, Style,
+    self, GOLD, GREEN, GROUND, Icon, PANEL, PANEL_2, PAPER, PAPER_2, PAPER_3, RED, RULE, Style,
 };
 
 const TOOL_SIZE: f32 = 38.;
@@ -21,43 +21,70 @@ pub enum Field {
     Target,
 }
 
+/// Windows Explorer's "Copy as path" includes double quotes around the path.
+pub fn unquote_pasted_path(input: &mut String) {
+    if cfg!(windows)
+        && let Some(path) = input
+            .trim()
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+    {
+        *input = path.to_owned();
+    }
+}
+
 pub struct Picker {
     field: Field,
     current: PathBuf,
     home: PathBuf,
     history: Vec<PathBuf>,
     address: String,
-    folders: Vec<PathBuf>,
-    pending: Option<Receiver<std::io::Result<Vec<PathBuf>>>>,
+    listing: FolderListing,
+    pending: Option<Receiver<std::io::Result<FolderListing>>>,
     error: Option<&'static str>,
     closed: bool,
 }
 
-fn folders_in(path: &Path) -> std::io::Result<Vec<PathBuf>> {
+#[derive(Default)]
+struct FolderListing {
+    folders: Vec<PathBuf>,
+    has_archive: bool,
+}
+
+fn folders_in(path: &Path) -> std::io::Result<FolderListing> {
+    let mut listing = FolderListing::default();
     // On Windows the empty path is a virtual list, never a selection.
     #[cfg(windows)]
     if path.as_os_str().is_empty() {
-        return Ok(('A'..='Z')
+        listing.folders = ('A'..='Z')
             .map(|letter| PathBuf::from(format!("{letter}:\\")))
             .filter(|root| root.is_dir())
-            .collect());
+            .collect();
+        return Ok(listing);
     }
-    let mut dirs = Vec::new();
     for entry in std::fs::read_dir(path)?.flatten() {
         let Ok(kind) = entry.file_type() else {
             continue;
         };
         if kind.is_dir() || (kind.is_symlink() && entry.path().is_dir()) {
-            dirs.push(entry.path());
+            listing.folders.push(entry.path());
+        } else if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case("Data.rwd"))
+            && (kind.is_file() || (kind.is_symlink() && entry.path().is_file()))
+        {
+            // A browsing hint only. Setup checks the archive after selection.
+            listing.has_archive = true;
         }
     }
-    dirs.sort_by_cached_key(|p| {
+    listing.folders.sort_by_cached_key(|p| {
         p.file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .to_lowercase()
     });
-    Ok(dirs)
+    Ok(listing)
 }
 
 impl Picker {
@@ -79,7 +106,7 @@ impl Picker {
             home,
             history: Vec::new(),
             address: String::new(),
-            folders: Vec::new(),
+            listing: FolderListing::default(),
             pending: None,
             error: None,
             closed: false,
@@ -95,7 +122,7 @@ impl Picker {
     fn load(&mut self, path: PathBuf) {
         self.address = path.to_string_lossy().into_owned();
         self.current = path.clone();
-        self.folders.clear();
+        self.listing = FolderListing::default();
         self.error = None;
         // Changing location drops the previous receiver, so late results
         // from another folder can never replace the current listing.
@@ -115,7 +142,7 @@ impl Picker {
                 ctx.request_repaint_after(Duration::from_millis(70));
                 return;
             }
-            Ok(Ok(items)) => self.folders = items,
+            Ok(Ok(listing)) => self.listing = listing,
             Ok(Err(err)) if err.kind() == std::io::ErrorKind::PermissionDenied => {
                 self.error = Some("You don't have permission to open this folder.");
             }
@@ -154,7 +181,7 @@ impl Picker {
                     theme::icon(ui.painter(), Icon::Folder, emblem.center(), 26., GOLD);
                     let heading = match self.field {
                         Field::Data => "Choose game data folder",
-                        Field::Source => "Find your original game",
+                        Field::Source => "Find Axis & Allies (2004)",
                         Field::Target => "Choose installation folder",
                     };
                     ui.label(
@@ -203,6 +230,9 @@ impl Picker {
                     }
                     let enter =
                         edit.response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if edit.response.changed() {
+                        unquote_pasted_path(&mut self.address);
+                    }
                     let address = self.address.trim();
                     if !address.is_empty() {
                         edit.response.on_hover_text(address);
@@ -236,8 +266,18 @@ impl Picker {
                             PathBuf::from("/")
                         });
                     }
-                    if !self.folders.is_empty() {
-                        let count = self.folders.len();
+                    if self.field == Field::Source && !self.current.as_os_str().is_empty() {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if self.listing.has_archive
+                                && self.current.to_str() == Some(self.address.as_str())
+                            {
+                                ui.label(theme::caption("Data.rwd found").color(GREEN));
+                            } else {
+                                ui.label(theme::caption("Look for Data.rwd"));
+                            }
+                        });
+                    } else if !self.listing.folders.is_empty() {
+                        let count = self.listing.folders.len();
                         let unit = if self.current.as_os_str().is_empty() {
                             "drive"
                         } else {
@@ -256,7 +296,8 @@ impl Picker {
                     .inner_margin(8)
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 2.;
-                        if self.folders.is_empty() {
+                        let folders = &self.listing.folders;
+                        if folders.is_empty() {
                             ui.set_min_size(vec2(ui.available_width(), height));
                             ui.vertical_centered(|ui| {
                                 ui.add_space(height * 0.37);
@@ -274,8 +315,8 @@ impl Picker {
                                 .id_salt(&self.current)
                                 .max_height(height)
                                 .auto_shrink([false, false])
-                                .show_rows(ui, ROW_HEIGHT, self.folders.len(), |ui, range| {
-                                    for path in &self.folders[range] {
+                                .show_rows(ui, ROW_HEIGHT, folders.len(), |ui, range| {
+                                    for path in &folders[range] {
                                         if folder_row(ui, path) {
                                             go = Some(path.clone());
                                         }
@@ -429,10 +470,18 @@ fn folder_row(ui: &mut Ui, path: &Path) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn accepts_explorer_copy_as_path_with_spaces() {
+        let mut text = r#""D:\My Games\Axis & Allies (2004)""#.to_owned();
+        unquote_pasted_path(&mut text);
+        assert_eq!(text, r"D:\My Games\Axis & Allies (2004)");
+    }
+
     #[test]
     fn listing_excludes_regular_files_and_sorts_folders() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let dirs = folders_in(root).unwrap();
+        let dirs = folders_in(root).unwrap().folders;
         assert!(dirs.contains(&root.join("assets")));
         assert!(dirs.contains(&root.join("src")));
         assert!(dirs.iter().all(|p| p.is_dir()));
@@ -441,5 +490,20 @@ mod tests {
             .map(|p| p.file_name().unwrap().to_string_lossy().to_lowercase());
         assert!(names.is_sorted());
         assert!(folders_in(&root.join("Cargo.toml")).is_err());
+    }
+
+    #[test]
+    fn source_hint_finds_mixed_case_archive_in_folder_without_subfolders() {
+        let root = std::env::temp_dir().join(format!("oa-source-hint-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let archive = root.join("dAtA.RWD");
+        std::fs::create_dir(&archive).unwrap();
+        assert!(!folders_in(&root).unwrap().has_archive);
+        std::fs::remove_dir(&archive).unwrap();
+        std::fs::write(&archive, b"archive").unwrap();
+        let listing = folders_in(&root).unwrap();
+        assert!(listing.has_archive && listing.folders.is_empty());
+        std::fs::remove_file(archive).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 }

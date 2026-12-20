@@ -25,7 +25,7 @@ use crate::textures::{self, Kind};
 use aa_assets::{AssetStore, TerrainMap};
 use aa_numeric::{Binary, Precision};
 use aa_play::map::NativeTerrain;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context as ContextExt, Result, bail, ensure};
 use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;

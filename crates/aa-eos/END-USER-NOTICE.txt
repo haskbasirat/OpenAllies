@@ -5,9 +5,17 @@ before any release carries it. Delete these three lines when that is done.
 EPIC ONLINE SERVICES: NOTICE TO END USERS OF OPENALLIES
 
 OpenAllies can use software and services of Epic Games, Inc. and its affiliates
-("Epic") for online play: the Epic Online Services software development kit and the
-library EOSSDK-Win64-Shipping.dll, and the online services they connect to
-(together, "Epic's Materials").
+("Epic") for Internet games and Epic Friends. The Epic Online Services software
+development kit, the runtime library for your computer and the online services
+they connect to are called "Epic's Materials" in this notice.
+
+The runtime library depends on your operating system and processor.
+
+  Windows x64              EOSSDK-Win64-Shipping.dll
+  Windows ARM64            EOSSDK-Win64-Shippingarm64.dll
+  macOS x64 and ARM64      libEOSSDK-Mac-Shipping.dylib
+  Linux x64                libEOSSDK-Linux-Shipping.so
+  Linux ARM64              libEOSSDK-LinuxArm64-Shipping.so
 
 This notice forms part of the licence under which you use OpenAllies. OpenAllies is
 made and offered by its own authors. Epic is not a party to that licence, did not
@@ -29,9 +37,24 @@ Some places do not allow some of these exclusions, so some of them may not apply
 you. Nothing here limits a right that the law of your country does not let a licence
 take away.
 
-Online play is optional. To play online, the game creates an anonymous identifier for
-your device and your Windows user with Epic, and sends Epic your nickname, the games
-you host or join, and connection data needed to reach other players. LAN play and
-playing by direct address do not use Epic's Materials.
+Internet games and Epic Friends are optional. LAN and Join Direct do not use
+Epic's Materials to connect players.
+
+When you select Internet in the game, Epic Online Services uses a device ID to
+sign you in without an Epic Games account. The game uses your nickname, product
+user ID and connection information to find games and connect you to other
+players. When you host a public game, other players can see the room name, map,
+available places, game version and whether the room requires a password.
+
+Epic Friends uses a separate, optional Epic Games account sign-in in the
+launcher. If you choose to sign in, Epic handles the sign-in and consent
+process. The launcher requests Basic Profile, Friends List and Presence
+permissions. It uses account IDs, display names and available online status
+to show your name and friends who have also authorised OpenAllies. The list
+can refresh while the Friends panel is closed. Signing out of the launcher
+leaves the game's separate device session unchanged.
+
+Read the OpenAllies privacy policy at https://playopenallies.com/privacy
+for details about the information shared and your choices.
 
 Epic Online Services and Epic Games are trademarks of Epic Games, Inc.

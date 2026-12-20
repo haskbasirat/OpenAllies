@@ -159,6 +159,9 @@ impl SummonWorld for World<'_> {
     fn emit_fx(&mut self, _: &mut Ability, event: u32, context: &mut Context) -> Result<()> {
         self.events.push(json!({"fx": "ability", "event": event,
             "target": label(context.target.unwrap())}));
+        if self.case["fail_fx_on"].as_u64() == context.target.map(u64::from) {
+            return Err(aa_combat::Error::World("summon FX failed".into()));
+        }
         Ok(())
     }
     fn target_attacks(&mut self, target: u32, summoned: u32) -> Result<bool> {
@@ -245,6 +248,44 @@ fn check_descriptor(native: &Value, creator: Creator, descriptor: &Descriptor) {
         assert!(w[11..17].iter().all(|&x| x == 0), "{native}");
         assert_eq!(w[17] & 0xff_ffff, u64::from(a.flag51) << 8);
     }
+}
+
+#[test]
+fn failed_member_fx_restores_target_and_keeps_the_summon() {
+    let case = json!({
+        "kind": "organization", "members": [true, null, true, true],
+        "target_location": true, "campaign": false, "ethereal": true,
+        "create_ok": true, "created_gtid": 123, "fail_fx_on": 52,
+    });
+    let mut world = World {
+        case: &case,
+        events: vec![],
+        flags8: 0,
+        descriptors: vec![],
+    };
+    let effect = SummonEffect {
+        object: OBJECT,
+        dynamic_object: CAMPAIGN,
+        property: None,
+        controllable: true,
+    };
+    let mut ability = Ability::new(7, None, F32::ZERO);
+    let mut context = Context::new(0);
+    context.target = Some(TARGET);
+    let error = apply(
+        &effect,
+        &mut ability,
+        &mut context,
+        &mut world,
+        Precision::Double53,
+    )
+    .unwrap_err();
+    assert!(matches!(error, aa_combat::Error::World(msg) if msg == "summon FX failed"));
+    assert_eq!(context.target, Some(TARGET));
+    assert_eq!(ability.summoned_ids, [123]);
+    assert_eq!(world.events.len(), 3);
+    assert_eq!(world.events[1]["target"], "m0");
+    assert_eq!(world.events[2]["target"], "m2");
 }
 
 #[test]

@@ -5,7 +5,7 @@ use crate::ui::abilities::PendingGenerals;
 use crate::ui::dialogs::{FILM_EDIT, FILM_FD, FILM_LIST, FILM_ROOT, FilmDialog};
 use aa_parity::battle_save::{self, BattleSave};
 use aa_ui::ui::Ui;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context as ContextExt, Result, ensure};
 use bevy::prelude::*;
 use std::path::{Path, PathBuf};
 

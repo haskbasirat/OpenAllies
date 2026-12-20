@@ -11,6 +11,7 @@ pub enum Page {
     Settings,
     Online,
     Friends,
+    Profile,
     Files,
     About,
     Setup,
@@ -25,6 +26,7 @@ impl Page {
             "editor" => Some(Self::Editor),
             "online" | "multiplayer" => Some(Self::Online),
             "friends" => Some(Self::Friends),
+            "profile" => Some(Self::Profile),
             "files" => Some(Self::Files),
             "about" => Some(Self::About),
             "setup" => Some(Self::Setup),
@@ -40,6 +42,7 @@ impl Page {
             Self::Settings => "Settings",
             Self::Online => "Multiplayer",
             Self::Friends => "Friends",
+            Self::Profile => "Player profile",
             Self::Files => "Game files",
             Self::About => "About",
             Self::Setup => "Setup",
@@ -120,12 +123,13 @@ pub fn help_text() -> &'static str {
         "  --apply-update <zip> --target <dir> Apply a verified update archive atomically\n",
         "      [--wait-pid <pid>] [--from <ver>] [--to <ver>] [--restart]\n",
         "  --setup --source <dir> --target <dir> [--quiet]\n",
-        "                                      Prepare game data headlessly from an install\n",
-        "  --screenshot <png_path> [--page play|updates|settings|online|friends|files|about|setup|editor]\n",
+        "                                      Prepare game data without opening the launcher.\n",
+        "                                      Use the Axis & Allies (2004) folder containing Data.rwd as --source.\n",
+        "  --screenshot <png_path> [--page play|updates|settings|online|friends|profile|files|about|setup|editor]\n",
         "      [--width <px>] [--height <px>] [--demo-update]\n",
         "                                      Render a page screenshot and exit\n\n",
         "Options:\n",
-        "  --page <name>                       Start GUI on play, updates, settings, online, files, about, setup or editor\n",
+        "  --page <name>                       Start GUI on play, updates, settings, online, friends, profile, files, about, setup or editor\n",
         "  --install-dir <dir>                 Override detected installation folder\n",
         "  -V, --version                       Print launcher build version\n",
         "  -h, --help                          Show this help message\n",
@@ -195,7 +199,7 @@ where
                 let raw = next_val(&mut i, arg)?;
                 let parsed = Page::parse(&raw).ok_or_else(|| {
                     format!(
-                        "unknown --page {raw:?} (expected play, updates, settings, online, files, about, setup or editor)"
+                        "unknown --page {raw:?} (expected play, updates, settings, online, friends, profile, files, about, setup or editor)"
                     )
                 })?;
                 page = Some(parsed);

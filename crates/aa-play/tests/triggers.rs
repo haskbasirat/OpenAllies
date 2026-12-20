@@ -21,24 +21,51 @@ fn install_mission_ai(world: &mut World, seed: u64) {
     aa_play::ai::set_seed(world, seed as u32);
 }
 
-/// A battle on `map_id` with a player on every start location: the first a
-/// human, the others computers, each with its slot's nation (rus / ger when
-/// the map leaves it open) and team.
+/// The first playable kingdom start location from MAP_HEADER (byte_28 != 0 && byte_10 == 0),
+/// falling back to start 0 for skirmish maps that have no fixed playable kingdom.
+fn playable_start(map_id: &str, map: &GameMap) -> usize {
+    let Ok(bytes) = aa_play::map::read_rmp(&root(), map_id) else { return 0 };
+    let Ok(archive) = aa_mapworld::archive::MapArchive::from_bytes(bytes) else { return 0 };
+    let Ok(chunk) = archive.decode_chunk("MAP_HEADER", 64 << 20) else { return 0 };
+    let Ok(header) = aa_mapworld::header::MapHeader::decode(&chunk) else { return 0 };
+    map.player_slots
+        .iter()
+        .position(|&slot| {
+            header.parameters.kingdoms.iter().any(|k| {
+                k.byte_28 != 0
+                    && k.byte_10 == 0
+                    && String::from_utf16_lossy(&k.id).eq_ignore_ascii_case(&map.slots[slot].id)
+            })
+        })
+        .unwrap_or(0)
+}
+
+/// A battle on `map_id` with a player on every start location: the map's
+/// playable kingdom (or start 0 for skirmish maps) is human, the others
+/// computers, each with its slot's nation (rus / ger when the map leaves it
+/// open) and team.
 fn world(map_id: &str) -> World {
     let data = data();
     let map = Arc::new(GameMap::load_with(&root(), map_id, &data).unwrap_or_else(|e| panic!("{map_id}: {e:#}")));
+    let person = playable_start(map_id, &map);
     let mut players = Vec::new();
     for (start, &slot) in map.player_slots.iter().enumerate() {
         let s = &map.slots[slot];
         let nation = s.nation.clone().filter(|n| data.nation(n).is_some()).unwrap_or_else(|| if s.team == 0 { "rus".into() } else { "ger".into() });
-        players.push(PlayerSetup {
+        let team = if s.team == u32::MAX || s.team_id.is_empty() { map.teams.len() as u32 + start as u32 } else { s.team };
+        let p = PlayerSetup {
             name: s.id.clone(),
             nation,
-            team: s.team,
+            team,
             color: [255, 255, 255],
-            controller: if start == 0 { Controller::Human } else { Controller::Computer(1) },
+            controller: if start == person { Controller::Human } else { Controller::Computer(1) },
             start,
-        });
+        };
+        if start == person {
+            players.insert(0, p);
+        } else {
+            players.push(p);
+        }
     }
     let setup = SkirmishSetup { map_id: map_id.into(), players, starting_resources: None, seed: 1 };
     let mut w = World::new_skirmish(data, map, &setup).unwrap_or_else(|e| panic!("{map_id}: {e:#}"));
@@ -886,6 +913,29 @@ fn transported_creations_fly_in() {
         seen = notices.len();
     }
     eprintln!("{id}: no transported creation within 240 s of an idle game");
+}
+
+#[test]
+#[ignore = "requires the original campaign maps in AA_GAME_ROOT"]
+fn non_slot_zero_missions_resolve_human_and_objectives() {
+    for (id, expected_script_name) in [
+        ("Campaign/allies05_monte_cassino", "kingdom_3"),
+        ("Campaign/axis04_stalingrad", "kingdom_1"),
+        ("Campaign/axis06_kursk", "kingdom_3"),
+    ] {
+        let mut w = world(id);
+        install_mission_ai(&mut w, 1);
+        for _ in 0..16 * 60 {
+            w.step(Vec::new());
+        }
+        let local = w.kingdoms.iter().find(|k| k.controller == Controller::Human).expect("human kingdom").id;
+        assert_eq!(local, 0, "{id}: human reordered to kingdom 0");
+        assert_eq!(aa_play::triggers::kingdom_script_name(&w, local).as_deref(), Some(expected_script_name), "{id}: script name");
+        let objs = aa_play::triggers::objectives(&w, local);
+        assert!(!objs.is_empty(), "{id}: expected scripted objectives for {expected_script_name}");
+        assert!(w.triggers.notes.is_empty(), "{id}: {:?}", w.triggers.notes);
+        eprintln!("{id}: human={local} ({expected_script_name}) objectives={objs:?}");
+    }
 }
 
 /// What a mission starts with (AA_TRIGGER_MAP, default the first tutorial):

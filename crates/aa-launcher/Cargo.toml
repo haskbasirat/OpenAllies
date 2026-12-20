@@ -11,7 +11,13 @@ description = "Cross-platform OpenAllies launcher, first-run guided setup, and s
 name = "OpenAllies"
 path = "src/main.rs"
 
+[features]
+default = ["eos"]
+eos = ["dep:aa-eos"]
+release-gallery = []
+
 [dependencies]
+aa-eos = { path = "../aa-eos", optional = true }
 aa-rules = { path = "../aa-rules" }
 aa-setup = { path = "../aa-setup" }
 aa-updater = { path = "../aa-updater" }
@@ -25,6 +31,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 webbrowser = "1"
+jiff = "0.2"
 wgpu = { version = "27", default-features = false, features = ["std", "dx12", "metal", "vulkan", "wgsl"] }
 
 [target.'cfg(windows)'.build-dependencies]

@@ -26,7 +26,7 @@ aa-orders = { path = "../aa-orders" }
 aa-play = { path = "../aa-play", optional = true }
 aa-rules = { path = "../aa-rules" }
 anyhow = "1"
-glam = { version = "0.32", optional = true }
+glam = { version = "0.33", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

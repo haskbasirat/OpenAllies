@@ -2,7 +2,7 @@
 //! decoded in parallel. Scenery keeps the matching DDS mip chain, with
 //! box-filtering for converted images without matching source levels.
 use aa_assets::AssetStore;
-use anyhow::{Context, Result};
+use anyhow::{Context as ContextExt, Result};
 use bevy::asset::RenderAssetUsages;
 use bevy::image::{Image, ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::prelude::*;

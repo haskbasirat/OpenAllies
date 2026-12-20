@@ -2,18 +2,21 @@
 //!
 //! Works cross-platform (Windows, macOS, Linux) with zero Python dependencies and zero
 //! bundled game files: detects and validates the player's local Axis & Allies installation,
-//! copies and verifies Expanded 16.1 rules files, extracts `Data.rwd`, converts models and
+//! prepares the OpenAllies rules locally, extracts `Data.rwd`, converts models and
 //! textures in parallel, generates `model-materials.json`, `animation/*.rig.json`, and map
 //! indexes, and verifies the finished installation.
 
 #![forbid(unsafe_code)]
 
+mod badges;
 mod detect;
+mod local_rules;
 mod extract;
 mod maps;
 mod materials;
 mod rigs;
 mod shortcuts;
+mod ui_prefs;
 
 pub use detect::{
     EXPANDED_DATA_FILE_COUNT, EXPANDED_DATA_MANIFEST_SHA256, detect_sources, detect_sources_in,
@@ -21,7 +24,7 @@ pub use detect::{
 };
 pub use shortcuts::{SHORTCUT_DIRS_ENV, create_shortcuts, create_shortcuts_in};
 
-use crate::detect::{copy_expanded_release, write_bytes_atomic};
+use crate::detect::write_bytes_atomic;
 use crate::extract::{convert_assets, extract_rwd};
 use crate::maps::generate_maps;
 use crate::materials::generate_model_materials;
@@ -58,6 +61,17 @@ pub enum SetupError {
 }
 
 pub type Result<T> = std::result::Result<T, SetupError>;
+
+/// Cheap discovery only. Full verification runs on a worker.
+pub fn prepared_source_ready(target: &Path) -> bool {
+    let reconstruction = target.join("reconstruction");
+    let local = aa_rules::runtime::prepared_path(target);
+    if local.is_file() {
+        return reconstruction.join(aa_rules::runtime::PREPARED).join("game/Data.rwd").is_file();
+    }
+    let legacy = reconstruction.join(aa_rules::runtime::RELEASE);
+    legacy.join("game-files.sha256").is_file() && detect::source_path(&legacy, "game/Data.rwd").is_file()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SourceKind {
@@ -173,7 +187,9 @@ pub fn prepare_install(
         source,
     })?;
 
-    let (copied, skipped) = copy_expanded_release(&info, target, &progress, cancel)?;
+    // Always derive these files from the base archive, including on repair.
+    // No other installation's loose rules, custom mods or profiles are imported.
+    let (copied, skipped) = local_rules::prepare(&info, target, &progress, cancel)?;
     let mut sources = aa_rules::runtime::open(
         target,
         SourceLimits { max_member_bytes: 64 * 1024 * 1024 },
@@ -316,7 +332,7 @@ fn write_install_report(report: &SetupReport) -> Result<()> {
     text.push_str(&format!("Target: {}\n", report.target.display()));
     text.push_str(&format!("Source kind: {:?}\n", report.source_kind));
     text.push_str(&format!(
-        "Expanded files: {} copied, {} verified\n",
+        "Game files: {} prepared, {} verified\n",
         report.expanded_files_copied, report.expanded_files_skipped
     ));
     text.push_str(&format!(
@@ -345,7 +361,7 @@ fn write_install_report(report: &SetupReport) -> Result<()> {
     ));
     text.push_str(&format!("Maps indexed: {}\n", report.maps_indexed));
     text.push_str(&format!(
-        "Verification: expanded_rules={}, asset_store={}\n",
+        "Verification: game_rules={}, asset_store={}\n",
         report.expanded_verified, report.asset_store_verified
     ));
     if !report.warnings.is_empty() {
@@ -475,7 +491,7 @@ mod tests {
     }
 
     #[test]
-    fn prepare_install_synthetic_assets_are_idempotent_but_stock_alone_is_incomplete() {
+    fn asset_only_archive_without_rules_is_rejected_before_writing() {
         let root = scratch_dir("e2e-synthetic");
         let source = root.join("Source");
         let target = root.join("Target");
@@ -500,7 +516,7 @@ mod tests {
             },
             &cancel,
         );
-        assert!(matches!(result, Err(SetupError::InvalidSource(message)) if message.contains("game-files.sha256")));
+        assert!(matches!(result, Err(SetupError::InvalidSource(message)) if message.contains("SVars_AA.tgi")));
         assert!(!target.exists());
         assert!(!stages.lock().unwrap().contains(&SetupStage::Complete));
 
@@ -538,13 +554,13 @@ mod tests {
     }
 
     #[test]
-    fn setup_checks_the_manifest_even_when_the_game_folder_is_selected() {
+    fn unrelated_manifest_does_not_override_base_archive_selection() {
         let root = scratch_dir("manifest-source");
         let game = root.join("game");
         fs::create_dir_all(game.join("Data")).unwrap();
         fs::write(game.join("Data.rwd"), build_synthetic_rwd(&[("a.txt", b"1")])).unwrap();
         fs::write(root.join("game-files.sha256"), "not a valid list").unwrap();
-        assert!(validate_source(&game).is_err());
+        assert_eq!(validate_source(&game).unwrap().kind, SourceKind::Stock2004);
         assert!(installation_source(&root, &root.join("target")).is_err());
         let _ = fs::remove_dir_all(&root);
     }
@@ -653,15 +669,18 @@ mod tests {
         let release = recon.join(aa_rules::runtime::RELEASE);
         let game = release.join("game");
         let candidates = [root.clone(), recon, release.clone(), game.clone()];
-        for selected in &candidates {
+        for selected in [&candidates[1], &candidates[2]] {
             let info = installation_source(selected, &root).unwrap();
             assert_eq!(info.root, release);
             assert_eq!(info.kind, SourceKind::ExpandedV16_1);
             assert_eq!(info.verified_data_files, EXPANDED_DATA_FILE_COUNT);
         }
         let detected = detect_sources_in(&candidates);
-        assert_eq!(detected.len(), 1);
-        assert_eq!(detected[0].path, release);
+        assert_eq!(installation_source(&game, &root).unwrap().kind, SourceKind::Stock2004);
+        assert!(detected.iter().any(|d| d.path == release));
+        if root.join("Data.rwd").is_file() {
+            assert_eq!(detected[0].path, root);
+        }
         let manifest = fs::read_to_string(release.join("game-files.sha256")).unwrap();
         let (_, archive) = detect::parse_expanded_manifest(&manifest).unwrap();
         let archive = archive.expect("expected Data.rwd in the installed manifest");
@@ -687,7 +706,7 @@ mod tests {
         let info = validate_source(&expanded_src).unwrap();
         assert_eq!(info.kind, SourceKind::ExpandedV16_1);
         assert_eq!(info.verified_data_files, 121);
-        assert_eq!(installation_source(&expanded_src.join("game"), &target).unwrap().root, info.root);
+        assert_eq!(installation_source(&expanded_src.join("game"), &target).unwrap().data_rwd, info.data_rwd);
 
         // 2. Run full prepare_install.
         let cancel = AtomicBool::new(false);
@@ -760,7 +779,7 @@ mod tests {
         // 5. Verify idempotent re-run skips already-prepared files cleanly.
         let rerun = prepare_install(&expanded_src, &target, |_| {}, &cancel).unwrap();
         assert_eq!(rerun.expanded_files_copied, 0);
-        assert_eq!(rerun.expanded_files_skipped, 123);
+        assert_eq!(rerun.expanded_files_skipped, report.expanded_files_copied);
         assert_eq!(rerun.archive_entries_extracted, 0);
         assert_eq!(rerun.archive_entries_skipped, 13428);
         assert_eq!(rerun.models_converted, 0);

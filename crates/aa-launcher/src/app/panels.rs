@@ -39,7 +39,6 @@ impl LauncherApp {
         let small = short || width < 269.;
         let pad = if small { 14. } else { 21. };
         let start = if small { 48. } else { 62. };
-        let height = area.height() - start - pad + 4.;
         let panel = |n: f32| {
             Rect::from_min_size(
                 area.min + vec2(n * (width + gap), 0.),
@@ -88,7 +87,7 @@ impl LauncherApp {
             if small {
                 "Release notes"
             } else {
-                "Sharper maps and replay fixes"
+                "Player profiles and simpler setup"
             },
             font_text_semibold(if small { 13. } else { 16. }),
             if r.hovered() { GOLD } else { PAPER },
@@ -100,45 +99,13 @@ impl LauncherApp {
         if !split {
             let social = panel(1.);
             let sx = social.left() + pad;
-            let more = card(ui, social, "Friends", "View friends preview", pad, small);
-            let sy = social.top() + if small { 24. } else { 32. };
-            label(
-                p,
-                pos2(sx + if small { 65. } else { 77. }, sy),
-                "Preview",
-                11.5,
-                PAPER_3,
-            );
+            let more = card(ui, social, "Friends", "View Epic Friends", pad, small);
             let hit = Rect::from_min_max(
                 pos2(sx, social.top() + start - 6.),
                 pos2(social.right() - pad, social.bottom() - pad + 6.),
             );
-            let entries = interact(ui, "social", hit, "View friends preview", true);
-            let row = height / 3.;
-            let rad = (row * 0.348).clamp(14., 21.);
-            for (i, (name, init, status, _)) in super::friends::EXAMPLES[..3].iter().enumerate() {
-                let y = social.top() + start + (i as f32 + 0.46) * row;
-                let at = pos2(sx + rad, y);
-                portrait(ui, &self.art, i + 1, at, rad, init);
-                let spot = at + vec2(rad * 0.72, rad * 0.72);
-                dot(p, spot, 6., CARD);
-                dot(p, spot, 4., GREEN);
-                let tx = sx + 2. * rad + if small { 10. } else { 14. };
-                p.text(
-                    pos2(tx, y - if small { 8. } else { 10. }),
-                    Align2::LEFT_CENTER,
-                    *name,
-                    font_text_semibold(if small { 13. } else { 15.5 }),
-                    PAPER,
-                );
-                label(
-                    p,
-                    pos2(tx, y + if small { 8. } else { 11. }),
-                    status,
-                    if small { 11. } else { 13. },
-                    if i == 0 { GOLD } else { PAPER_3 },
-                );
-            }
+            let entries = interact(ui, "social", hit, "View Epic Friends", true);
+            self.friends_card(ui, hit, small, entries.hovered());
             focus(ui, &entries, 8);
             if more || entries.clicked() {
                 self.navigate(Page::Friends);

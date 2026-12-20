@@ -3,9 +3,8 @@
 //! The game must start, and say something a person can read, on a machine
 //! without the library, so nothing links against it: linking would stop the
 //! program before `main` with the operating system's own error. The types and
-//! constants come from `eos-sys`; each function here is checked at compile time
-//! against the signature `eos-sys` declares (the `const _` in the macro, which
-//! makes no reference into the library).
+//! constants come from `eos-sys`. For symbols those bindings declare, the
+//! `const _` checks below verify the signatures without linking the library.
 #![allow(non_snake_case)]
 use eos_sys as sys;
 use libloading::Library;
@@ -14,10 +13,14 @@ use std::os::raw::{c_char, c_void};
 use std::path::{Path, PathBuf};
 
 /// The library's file name on this system.
-pub const LIBRARY_FILE: &str = if cfg!(windows) {
+pub const LIBRARY_FILE: &str = if cfg!(all(windows, target_arch = "aarch64")) {
+    "EOSSDK-Win64-Shippingarm64.dll"
+} else if cfg!(windows) {
     "EOSSDK-Win64-Shipping.dll"
 } else if cfg!(target_os = "macos") {
     "libEOSSDK-Mac-Shipping.dylib"
+} else if cfg!(target_arch = "aarch64") {
+    "libEOSSDK-LinuxArm64-Shipping.so"
 } else {
     "libEOSSDK-Linux-Shipping.so"
 };
@@ -50,16 +53,30 @@ impl fmt::Display for LoadError {
 }
 impl std::error::Error for LoadError {}
 
-/// Where the library may be: beside the program, then `EOS_SDK_DIR/Bin` for a
-/// developer's build. Full paths only, so no other folder's file of that name
-/// gets loaded.
+/// Accept the SDK root, the extracted archive containing SDK/, or Bin itself.
+/// Only search a developer-selected path, never an implicit working directory.
+pub fn sdk_library_dirs(sdk: &Path) -> Vec<PathBuf> {
+    if sdk.as_os_str().is_empty() {
+        return Vec::new();
+    }
+    let Ok(sdk) = std::path::absolute(sdk) else {
+        return Vec::new();
+    };
+    let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
+    [sdk.join("Bin"), sdk.join("SDK/Bin"), sdk]
+        .into_iter()
+        .flat_map(|dir| [dir.join(arch), dir])
+        .collect()
+}
+
+/// Prefer a runtime installed beside the program over the developer's SDK.
 fn places() -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
         out.push(dir);
     }
     if let Some(sdk) = std::env::var_os("EOS_SDK_DIR") {
-        out.push(PathBuf::from(sdk).join("Bin"));
+        out.extend(sdk_library_dirs(Path::new(&sdk)));
     }
     out
 }
@@ -71,7 +88,7 @@ macro_rules! api {
             $(pub $name: unsafe extern "C" fn($($arg),*) $(-> $ret)?,)*
             pub log_set_callback: Option<unsafe extern "C" fn(Option<LogCallback>) -> sys::EOS_EResult>,
             pub log_set_level: Option<unsafe extern "C" fn(i32, i32) -> sys::EOS_EResult>,
-            _library: Library,
+            library: Library,
         }
         $(const _: unsafe extern "C" fn($($arg),*) $(-> $ret)? = sys::$name;)*
         impl Api {
@@ -86,7 +103,7 @@ macro_rules! api {
                     )*
                     let log_set_callback = library.get::<unsafe extern "C" fn(Option<LogCallback>) -> sys::EOS_EResult>(b"EOS_Logging_SetCallback\0").ok().map(|s| *s);
                     let log_set_level = library.get::<unsafe extern "C" fn(i32, i32) -> sys::EOS_EResult>(b"EOS_Logging_SetLogLevel\0").ok().map(|s| *s);
-                    Ok(Self { $($name,)* log_set_callback, log_set_level, _library: library })
+                    Ok(Self { $($name,)* log_set_callback, log_set_level, library })
                 }
             }
         }
@@ -163,6 +180,65 @@ api! {
     EOS_P2P_SetRelayControl(sys::EOS_HP2P, *const sys::EOS_P2P_SetRelayControlOptions) -> sys::EOS_EResult;
 }
 
+// Resolve these lazily. A missing social export must not prevent the game
+// from using its existing Connect, Lobby and P2P interfaces.
+macro_rules! social_api {
+    (checked { $($checked:ident ( $($arg:ty),* ) $(-> $ret:ty)? ;)* }
+     extra { $($extra:ident ( $($param:ty),* ) $(-> $out:ty)? ;)* }) => {
+        pub(crate) struct SocialApi {
+            $(pub $checked: unsafe extern "C" fn($($arg),*) $(-> $ret)?,)*
+            $(pub $extra: unsafe extern "C" fn($($param),*) $(-> $out)?,)*
+        }
+        $(const _: unsafe extern "C" fn($($arg),*) $(-> $ret)? = sys::$checked;)*
+        impl Api {
+            pub fn social(&self) -> Result<SocialApi, &'static str> {
+                // SAFETY: the bindings check the first group. The remaining
+                // declarations follow Epic's C API with the bound types. The
+                // worker holds this library until after platform shutdown.
+                unsafe {
+                    Ok(SocialApi {
+                        $($checked: *self.library.get(concat!(stringify!($checked), "\0").as_bytes())
+                            .map_err(|_| stringify!($checked))?,)*
+                        $($extra: *self.library.get(concat!(stringify!($extra), "\0").as_bytes())
+                            .map_err(|_| stringify!($extra))?,)*
+                    })
+                }
+            }
+        }
+    };
+}
+
+social_api! {
+    checked {
+        EOS_Platform_GetAuthInterface(sys::EOS_HPlatform) -> sys::EOS_HAuth;
+        EOS_Platform_GetFriendsInterface(sys::EOS_HPlatform) -> sys::EOS_HFriends;
+        EOS_Platform_GetPresenceInterface(sys::EOS_HPlatform) -> sys::EOS_HPresence;
+        EOS_Platform_GetUserInfoInterface(sys::EOS_HPlatform) -> sys::EOS_HUserInfo;
+        EOS_Auth_Login(sys::EOS_HAuth, *const sys::EOS_Auth_LoginOptions, *mut c_void, sys::EOS_Auth_OnLoginCallback);
+        EOS_Auth_Logout(sys::EOS_HAuth, *const sys::EOS_Auth_LogoutOptions, *mut c_void, sys::EOS_Auth_OnLogoutCallback);
+        EOS_Auth_AddNotifyLoginStatusChanged(sys::EOS_HAuth, *const sys::EOS_Auth_AddNotifyLoginStatusChangedOptions, *mut c_void, sys::EOS_Auth_OnLoginStatusChangedCallback) -> sys::EOS_NotificationId;
+        EOS_Auth_RemoveNotifyLoginStatusChanged(sys::EOS_HAuth, sys::EOS_NotificationId);
+        EOS_UserInfo_Release(*mut sys::EOS_UserInfo);
+        EOS_Presence_Info_Release(*mut sys::EOS_Presence_Info);
+    }
+    // eos-sys 0.1.1 includes the types but omits these functions from
+    // eos_friends.h, eos_userinfo.h and eos_presence.h.
+    extra {
+        EOS_Friends_QueryFriends(sys::EOS_HFriends, *const sys::EOS_Friends_QueryFriendsOptions, *mut c_void, sys::EOS_Friends_OnQueryFriendsCallback);
+        EOS_Friends_GetFriendsCount(sys::EOS_HFriends, *const sys::EOS_Friends_GetFriendsCountOptions) -> i32;
+        EOS_Friends_GetFriendAtIndex(sys::EOS_HFriends, *const sys::EOS_Friends_GetFriendAtIndexOptions) -> sys::EOS_EpicAccountId;
+        EOS_Friends_GetStatus(sys::EOS_HFriends, *const sys::EOS_Friends_GetStatusOptions) -> sys::EOS_EFriendsStatus;
+        EOS_Friends_AddNotifyFriendsUpdate(sys::EOS_HFriends, *const sys::EOS_Friends_AddNotifyFriendsUpdateOptions, *mut c_void, sys::EOS_Friends_OnFriendsUpdateCallback) -> sys::EOS_NotificationId;
+        EOS_Friends_RemoveNotifyFriendsUpdate(sys::EOS_HFriends, sys::EOS_NotificationId);
+        EOS_UserInfo_QueryUserInfo(sys::EOS_HUserInfo, *const sys::EOS_UserInfo_QueryUserInfoOptions, *mut c_void, sys::EOS_UserInfo_OnQueryUserInfoCallback);
+        EOS_UserInfo_CopyUserInfo(sys::EOS_HUserInfo, *const sys::EOS_UserInfo_CopyUserInfoOptions, *mut *mut sys::EOS_UserInfo) -> sys::EOS_EResult;
+        EOS_Presence_QueryPresence(sys::EOS_HPresence, *const sys::EOS_Presence_QueryPresenceOptions, *mut c_void, sys::EOS_Presence_OnQueryPresenceCompleteCallback);
+        EOS_Presence_CopyPresence(sys::EOS_HPresence, *const sys::EOS_Presence_CopyPresenceOptions, *mut *mut sys::EOS_Presence_Info) -> sys::EOS_EResult;
+        EOS_Presence_AddNotifyOnPresenceChanged(sys::EOS_HPresence, *const sys::EOS_Presence_AddNotifyOnPresenceChangedOptions, *mut c_void, sys::EOS_Presence_OnPresenceChangedCallback) -> sys::EOS_NotificationId;
+        EOS_Presence_RemoveNotifyOnPresenceChanged(sys::EOS_HPresence, sys::EOS_NotificationId);
+    }
+}
+
 /// Finds and opens the library.
 pub(crate) fn load() -> Result<Api, LoadError> {
     let places = places();
@@ -179,4 +255,24 @@ pub(crate) fn load() -> Result<Api, LoadError> {
         return Api::resolve(library, path);
     }
     Err(LoadError::Missing { searched })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sdk_directory_accepts_archive_root_sdk_or_bin() {
+        let archive = std::env::temp_dir().join("Epic SDK");
+        let sdk = archive.join("SDK");
+        let bin = sdk.join("Bin");
+        let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
+        for root in [&archive, &sdk, &bin] {
+            let dirs = sdk_library_dirs(root);
+            assert!(dirs.contains(&bin));
+            assert!(dirs.contains(&bin.join(arch)));
+            assert!(dirs.iter().all(|dir| dir.is_absolute() && dir.starts_with(root)));
+        }
+        assert!(sdk_library_dirs(Path::new("")).is_empty());
+    }
 }

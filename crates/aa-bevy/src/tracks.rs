@@ -788,7 +788,7 @@ pub(crate) fn update(
             // Draw after terrain overlays (slots 1..=8) and water, before units & particles.
             material.base.depth_bias = -1.0e8 + 20_000.0;
             material.base.cull_mode = None;
-            // Enable gamma-matched dark-decal alpha compensation in original.wgsl.
+            // Enable gamma-matched dark-decal alpha compensation in original.wesl.
             material.extension.params.ground.w = 1.0;
             let mut mesh = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::RENDER_WORLD);
             write_mesh(&mut mesh, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());

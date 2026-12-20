@@ -6,6 +6,66 @@ use std::path::{Path, PathBuf};
 
 pub const CURRENT: &str = "1.0.5.16";
 pub const RELEASE: &str = "release/Expanded-v16.1";
+/// Local setup owns this directory. Older installations remain readable in place.
+pub const PREPARED: &str = "openallies";
+pub const PREPARED_FORMAT: &str = "OpenAllies/1";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct PreparedFiles {
+    pub format: String,
+    pub version: String,
+    pub archive: FileIdentity,
+    pub files: Vec<FileIdentity>,
+}
+
+pub fn prepared_path(root: &Path) -> PathBuf {
+    root.join("reconstruction").join(PREPARED).join("game-files.sha256")
+}
+
+fn prepared_files(path: &Path) -> Result<PreparedFiles> {
+    let invalid = || SourceError::Integrity("Invalid OpenAllies setup data. Run setup again.".into());
+    if path.metadata()?.len() > 1024 * 1024 { return Err(invalid()); }
+    let files: PreparedFiles = serde_json::from_slice(&std::fs::read(path)?)?;
+    if files.format != PREPARED_FORMAT || files.version != CURRENT
+        || files.archive.path != "Data.rwd" || files.files.len() > 256
+    {
+        return Err(invalid());
+    }
+    let mut found = std::collections::BTreeSet::new();
+    for item in &files.files {
+        if !item.path.starts_with("Data/") || item.path.contains('\\')
+            || aa_formats::rwd::normalized_member_path(&item.path)? != item.path
+            || !found.insert(item.path.to_ascii_lowercase())
+        {
+            return Err(invalid());
+        }
+    }
+    for name in ["AVars.tgi", "AVars_version.tgi", "Game/SVars_AA.tgi",
+        "Game/connection_types.tgi", "Special/Things/thing_start_location.tgi",
+        "Templates/template_rmc_aa.tgi", "Nations/usa.tgi", "Nations/gbr.tgi",
+        "Nations/jpn.tgi", "Nations/ger.tgi", "Nations/rus.tgi"] {
+        if !found.contains(&format!("Data/{name}").to_ascii_lowercase()) { return Err(invalid()); }
+    }
+    if found.iter().filter(|name| name.ends_with("_extra.png")).count() != 92 { return Err(invalid()); }
+    Ok(files)
+}
+
+pub fn install_cache_tag(root: &Path) -> String {
+    if !historical() && let Ok(bytes) = std::fs::read(prepared_path(root)) {
+        return sha256(&bytes);
+    }
+    cache_tag().into()
+}
+
+pub(crate) fn local_archive(path: &Path) -> Result<Option<FileIdentity>> {
+    let Some(base) = path.parent().and_then(Path::parent) else { return Ok(None) };
+    if base.file_name().is_some_and(|s| s == PREPARED)
+        && path == base.join("game/Data.rwd")
+    {
+        return Ok(Some(prepared_files(&base.join("game-files.sha256"))?.archive));
+    }
+    Ok(None)
+}
 pub const EXECUTABLE_SHA256: &str = "702eeab219d02bd05ccfe38542a12949c50209231ab8a586a3164cd1000a7070";
 // Digest of the installed manifest's Data rows, with LF line endings.
 // Launchers, personal settings, profiles and native libraries are not rule inputs.
@@ -22,6 +82,8 @@ pub fn cache_tag() -> &'static str {
 fn game_under(reconstruction: &Path, legacy: bool) -> PathBuf {
     if legacy {
         reconstruction.join("native-game/runtime-expanded-v14")
+    } else if reconstruction.join(PREPARED).join("game-files.sha256").is_file() {
+        reconstruction.join(PREPARED).join("game")
     } else {
         reconstruction.join(RELEASE).join("game")
     }
@@ -66,10 +128,14 @@ fn identities(text: &str) -> Result<Vec<FileIdentity>> {
 }
 
 fn manifest(game_root: &Path) -> Result<Vec<FileIdentity>> {
+    let local = prepared_path(game_root);
+    if local.is_file() {
+        return Ok(prepared_files(&local)?.files);
+    }
     let release = game_root.join("reconstruction").join(RELEASE);
     let path = release.join("game-files.sha256");
     let text = std::fs::read_to_string(&path).map_err(|e| {
-        SourceError::Integrity(format!("Expanded 16.1 installation required at {} ({e})", release.display()))
+        SourceError::Integrity(format!("OpenAllies setup is incomplete. Select the original game folder in the launcher ({e})"))
     })?;
     identities(&text)
 }
@@ -83,7 +149,11 @@ pub fn validate_install(game_root: &Path) -> Result<()> {
     }
     let root = game_dir(game_root);
     if !crate::sources::resolve_case_insensitive_path(&root, "Data.rwd").is_file() {
-        return Err(SourceError::Missing(format!("Expanded 16.1 archive at {}", root.display())));
+        return Err(SourceError::Missing(format!("Data.rwd at {}", root.display())));
+    }
+    if prepared_path(game_root).is_file() {
+        open(game_root, SourceLimits { max_member_bytes: 64 << 20 })?;
+        return Ok(());
     }
     for row in manifest(game_root)? {
         let bytes = std::fs::read(crate::sources::resolve_case_insensitive_path(&root, &row.path))?;

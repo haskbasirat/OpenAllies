@@ -160,8 +160,8 @@ jobs:
           set -euo pipefail
           CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
           export RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/openallies --remap-path-prefix=${CARGO_HOME_DIR}=/cargo --remap-path-prefix=${HOME}=/home"
-          cargo build --release --locked --target "${TARGET_TRIPLE}" -p aa-launcher --bin OpenAllies
-          cargo build --release --locked --manifest-path crates/aa-bevy/Cargo.toml --target "${TARGET_TRIPLE}" --bin AxisAlliesBevy
+          cargo build --release --locked --target "${TARGET_TRIPLE}" -p aa-launcher --bin OpenAllies --features eos
+          cargo build --release --locked --manifest-path crates/aa-bevy/Cargo.toml --target "${TARGET_TRIPLE}" --bin AxisAlliesBevy --features eos
 
       - name: Build OpenAllies launcher and AxisAlliesBevy (Windows)
         if: runner.os == 'Windows'
@@ -172,9 +172,9 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
           $env:RUSTFLAGS = "--remap-path-prefix=$($env:GITHUB_WORKSPACE)=/openallies --remap-path-prefix=$cargoHome=/cargo --remap-path-prefix=$($env:USERPROFILE)=/home"
-          cargo build --release --locked --target $env:TARGET_TRIPLE -p aa-launcher --bin OpenAllies
+          cargo build --release --locked --target $env:TARGET_TRIPLE -p aa-launcher --bin OpenAllies --features eos
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --release --locked --manifest-path crates/aa-bevy/Cargo.toml --target $env:TARGET_TRIPLE --bin AxisAlliesBevy
+          cargo build --release --locked --manifest-path crates/aa-bevy/Cargo.toml --target $env:TARGET_TRIPLE --bin AxisAlliesBevy --features eos
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package release archive

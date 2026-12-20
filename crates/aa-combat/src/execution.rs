@@ -376,10 +376,9 @@ pub fn use_ability<W: World>(
         ability.use_count = ability.use_count.wrapping_add(1);
         for effect in admission::World::effects_for(world, ability.definition, context.source)? {
             if world.effect(effect)?.targets.required & 0x20 != 0 {
-                let old = context.target;
-                context.target = context.source;
-                apply(effect, handle, ability, context, F32::ONE, world, p)?;
-                context.target = old;
+                context.with_temporary_target(context.source, |context| {
+                    apply(effect, handle, ability, context, F32::ONE, world, p)
+                })?;
             }
         }
         if let Some(owner) = context.allegiance {

@@ -98,8 +98,15 @@ fn menu_navigation_and_automatic_update_toggle_are_interactive() {
     assert_eq!(app.page, Page::Play);
     click(&mut app, &ctx, 751., 41.);
     assert_eq!(app.page, Page::Editor);
-    click(&mut app, &ctx, 1061., 41.);
+    click(&mut app, &ctx, 926., 41.);
     assert_eq!(app.page, Page::Updates);
+    click(&mut app, &ctx, 980., 41.);
+    assert_eq!(app.page, Page::Profile);
+    for size in [vec2(720., 510.), vec2(1160., 760.)] {
+        let labels = frame(&mut app, &ctx, size, vec![]);
+        assert!(labels.iter().any(|s| s == "Campaign progress"));
+        assert!(labels.iter().any(|s| s == "Recent sessions"));
+    }
 }
 
 #[test]
@@ -198,10 +205,12 @@ fn background_picker_preserves_home_and_wraps() {
 }
 
 #[test]
-fn friends_design_is_an_explicit_mock_with_no_login() {
+fn friends_page_requires_a_deliberate_sign_in_and_handles_missing_online_files() {
     let (ctx, mut app) = create(false);
     let size = vec2(1160., 760.);
-    frame(&mut app, &ctx, size, vec![]);
+    app.eos_status.state = EosState::NotInThisCopy;
+    let home = frame(&mut app, &ctx, size, vec![]);
+    assert!(home.iter().any(|s| s == "Epic Friends"));
     click(&mut app, &ctx, 560., 575.);
     assert_eq!(app.page, Page::Friends);
     for size in [vec2(720., 510.), size] {
@@ -209,13 +218,126 @@ fn friends_design_is_an_explicit_mock_with_no_login() {
         if size.x > 1024. {
             assert!(labels.iter().any(|s| s == "Play"));
         }
-        for label in ["Sample names and activity", "Playing OpenAllies", "Offline"] {
-            assert!(labels.iter().any(|x| x == label), "{labels:?}");
-        }
+        assert!(labels.iter().any(|s| s == "Epic Friends"));
+        assert!(!labels.iter().any(|s| s == "Sign in with Epic"));
+        assert!(labels.iter().any(|s| s.contains("LAN and direct")));
+        #[cfg(feature = "eos")]
+        assert!(labels.iter().any(|s| s == "Check again"));
+    }
+    #[cfg(feature = "eos")]
+    {
+        app.eos_status.state = EosState::Ready;
+        let labels = frame(&mut app, &ctx, size, vec![]);
+        assert!(labels.iter().any(|s| s == "Sign in with Epic"));
+        assert!(labels.iter().any(|s| s == "Privacy policy"));
+        assert!(matches!(app.social.state, social::State::SignedOut));
+        assert!(app.social.error.is_none());
     }
     click(&mut app, &ctx, 1114., 117.);
     assert_eq!(app.page, Page::Play);
     assert!(!app.queried_network);
+}
+
+#[cfg(feature = "eos")]
+#[test]
+fn friends_list_and_home_use_the_same_session_and_clear_on_logout() {
+    use aa_eos::{EpicFriend, Presence, SocialEvent};
+    let (ctx, mut app) = create(false);
+    let size = vec2(1160., 760.);
+    app.eos_status.state = EosState::Ready;
+    app.social.state = social::State::SigningIn;
+    app.social.event(SocialEvent::SignedIn {
+        display_name: "Local account".into(),
+    });
+    let friends = vec![
+        EpicFriend {
+            display_name: "Available".into(),
+            presence: Presence::Online,
+        },
+        EpicFriend {
+            display_name: "On break".into(),
+            presence: Presence::Away,
+        },
+        EpicFriend {
+            display_name: "Disconnected".into(),
+            presence: Presence::Offline,
+        },
+        EpicFriend {
+            display_name: "Private".into(),
+            presence: Presence::Unknown,
+        },
+    ];
+    app.social.event(SocialEvent::Friends(friends.clone()));
+    let home = frame(&mut app, &ctx, size, vec![]);
+    for label in ["Available", "On break", "Disconnected"] {
+        assert!(home.iter().any(|s| s == label), "{home:?}");
+    }
+    assert!(!home.iter().any(|s| s == "Private"));
+    app.navigate(Page::Friends);
+    let list = frame(&mut app, &ctx, size, vec![]);
+    for label in [
+        "Local account",
+        "Refresh",
+        "Sign out",
+        "Online  ·  2",
+        "Offline  ·  1",
+        "Status unavailable",
+        "Private",
+    ] {
+        assert!(list.iter().any(|s| s == label), "{list:?}");
+    }
+    app.social
+        .event(SocialEvent::SignedOut("Session expired".into()));
+    app.social.event(SocialEvent::Friends(friends));
+    let signed_out = frame(&mut app, &ctx, size, vec![]);
+    assert!(signed_out.iter().any(|s| s == "Session expired"));
+    assert!(
+        !signed_out
+            .iter()
+            .any(|s| s == "Private" || s == "Local account")
+    );
+    app.navigate(Page::Play);
+    assert!(
+        !frame(&mut app, &ctx, size, vec![])
+            .iter()
+            .any(|s| s == "Available")
+    );
+}
+
+#[cfg(feature = "eos")]
+#[test]
+fn friends_distinguish_failed_sign_in_failed_refresh_and_empty_list() {
+    use aa_eos::SocialEvent;
+    let (ctx, mut app) = create(false);
+    let size = vec2(720., 510.);
+    app.navigate(Page::Friends);
+    app.eos_status.state = EosState::Ready;
+    app.social.state = social::State::SigningIn;
+    app.social
+        .event(SocialEvent::SignInFailed("Access denied".into()));
+    let denied = frame(&mut app, &ctx, size, vec![]);
+    assert!(denied.iter().any(|s| s == "Access denied"));
+    assert!(denied.iter().any(|s| s == "Sign in with Epic"));
+    app.social.state = social::State::SigningIn;
+    app.social
+        .event(SocialEvent::SignedOut("Login expired".into()));
+    assert!(matches!(app.social.state, social::State::SignedOut));
+    app.social.state = social::State::SigningIn;
+    app.social.event(SocialEvent::SignedIn {
+        display_name: "Account".into(),
+    });
+    let pending = frame(&mut app, &ctx, size, vec![]);
+    assert!(pending.iter().any(|s| s == "Refreshing friends…"));
+    app.social
+        .event(SocialEvent::FriendsFailed("Connection lost".into()));
+    let failed = frame(&mut app, &ctx, size, vec![]);
+    assert!(failed.iter().any(|s| s == "Connection lost"));
+    assert!(!failed.iter().any(|s| s == "No friends to show yet."));
+    app.social.event(SocialEvent::Friends(Vec::new()));
+    let empty = frame(&mut app, &ctx, size, vec![]);
+    assert!(empty.iter().any(|s| s == "No friends to show yet."));
+    assert!(empty.iter().any(|s| s.contains("also allowed OpenAllies")));
+    assert!(!empty.iter().any(|s| s == "Connection lost"));
 }
 
 #[test]
@@ -381,4 +503,87 @@ fn window_menu_keyboard_choice_persists_and_outside_click_cancels() {
     click(&mut app, &ctx, 350., 185.);
     assert!(!egui::Popup::is_any_open(&ctx));
     assert_eq!(app.settings.window_size.as_deref(), Some("1280x720"));
+}
+
+#[test]
+fn setup_keeps_the_folder_chosen_in_game_files_without_replacing_play_data() {
+    let (ctx, mut app) = create(false);
+    app.scanned_sources = true;
+    app.setup_source_input = "Detected game".into();
+    app.settings_game_root_input = "Other games/Axis & Allies".into();
+    let expected = app.install_dir.join(&app.settings_game_root_input);
+    let active = app.game_root.clone();
+    let target = app.setup_target_input.clone();
+    app.open_setup_from_files();
+    assert_eq!(app.page, Page::Setup);
+    assert_eq!(PathBuf::from(&app.setup_source_input), expected);
+    assert!(app.validate_after.is_some());
+    assert_eq!(app.game_root, active);
+    assert_eq!(app.setup_target_input, target);
+    let labels = frame(&mut app, &ctx, vec2(1160., 760.), vec![]);
+    assert!(labels.iter().any(|s| s.contains("Data.rwd")), "{labels:?}");
+    assert!(!labels.iter().any(|s| s.contains("Expanded")));
+}
+
+#[test]
+fn title_bar_gestures_and_native_controls_work_in_both_layouts() {
+    use egui::{ResizeDirection, ViewportCommand as Cmd, ViewportId};
+    for (size, blank, minimize, step) in [
+        (vec2(720., 510.), pos2(450., 32.), 619., 36.),
+        (vec2(1160., 760.), pos2(330., 41.), 1047., 40.),
+    ] {
+        let (ctx, mut app) = create(false);
+        let mut send = |events: Vec<Event>, maximized: bool| {
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&ViewportId::ROOT)
+                .unwrap()
+                .maximized = Some(maximized);
+            let output = ctx.run(input, |ctx| app.render(ctx));
+            output.viewport_output[&ViewportId::ROOT].commands.clone()
+        };
+        send(vec![Event::PointerMoved(blank)], false);
+        for click in 1..=2 {
+            send(vec![primary(blank, true)], false);
+            let commands = send(vec![primary(blank, false)], false);
+            assert_eq!(commands.contains(&Cmd::Maximized(true)), click == 2);
+        }
+        send(vec![primary(blank, true)], false);
+        let end = blank + vec2(16., 0.);
+        let drag = send(vec![Event::PointerMoved(end)], false);
+        assert!(drag.contains(&Cmd::StartDrag), "{size:?} {drag:?}");
+        send(vec![primary(end, false)], false);
+        // The open strip directly above the selector also moves the window.
+        // When maximized, even the very top edge can start the drag.
+        for (y, maximized) in [(8., false), (1., true)] {
+            let start = pos2(size.x * 0.46, y);
+            let end = start + vec2(28., 22.);
+            send(vec![Event::PointerMoved(start)], maximized);
+            send(vec![primary(start, true)], maximized);
+            let commands = send(vec![Event::PointerMoved(end)], maximized);
+            assert!(commands.contains(&Cmd::StartDrag), "{size:?} y={y} {commands:?}");
+            send(vec![primary(end, false)], maximized);
+        }
+        for (index, maximized, expected) in [
+            (0, false, Cmd::Minimized(true)),
+            (1, false, Cmd::Maximized(true)),
+            (1, true, Cmd::Maximized(false)),
+            (2, false, Cmd::Close),
+        ] {
+            let pos = pos2(minimize + index as f32 * step, blank.y);
+            send(vec![Event::PointerMoved(pos)], maximized);
+            send(vec![primary(pos, true)], maximized);
+            let commands = send(vec![primary(pos, false)], maximized);
+            assert!(commands.contains(&expected), "{size:?} {commands:?}");
+        }
+        let edge = size.to_pos2() - vec2(1., 1.);
+        send(vec![Event::PointerMoved(edge)], false);
+        let resize = send(vec![primary(edge, true)], false);
+        assert!(resize.contains(&Cmd::BeginResize(ResizeDirection::SouthEast)));
+    }
 }

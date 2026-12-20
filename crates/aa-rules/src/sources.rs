@@ -135,7 +135,8 @@ impl V14Sources {
             .find(|f| f.path == "Data.rwd")
             .ok_or_else(|| SourceError::Integrity("archive identity absent".into()))?;
         let mut file = checked_open(archive_path.as_ref())?;
-        verify_file(&mut file, original)?;
+        let local = crate::runtime::local_archive(archive_path.as_ref())?;
+        verify_file(&mut file, local.as_ref().unwrap_or(original))?;
         file.seek(SeekFrom::Start(0))?;
         let archive = RwdArchive::new(file)?;
         reject_reparse(runtime_root.as_ref())?;
@@ -219,7 +220,8 @@ impl V14Sources {
             .find(|f| f.path == "Data.rwd")
             .ok_or_else(|| SourceError::Integrity("archive identity absent".into()))?;
         let mut file = checked_open(archive_path.as_ref())?;
-        verify_file(&mut file, original)?;
+        let local = crate::runtime::local_archive(archive_path.as_ref())?;
+        verify_file(&mut file, local.as_ref().unwrap_or(original))?;
         file.seek(SeekFrom::Start(0))?;
         let archive = RwdArchive::new(file)?;
         let mut loose = BTreeMap::new();

@@ -500,7 +500,13 @@ impl Chooser {
         // 0x644190: +18 = -1, a cinematic through 0x644100 (+18 = the mission: its
         // end does not go on to the next one), a playable mission through 0x6440A0
         if let Some(c) = self.campaigns.get_mut(self.campaign) {
-            c.state.last = if c.missions.get(mission).is_some_and(|m| m.map.is_none()) { mission as i32 } else { -1 };
+            c.state.last = if c.missions.get(mission).is_some_and(|m| m.map.is_none())
+                && c.state.states.get(mission) == Some(&2)
+            {
+                mission as i32
+            } else {
+                -1
+            };
         }
         self.start(ui, mission)
     }
@@ -571,8 +577,9 @@ impl Chooser {
     }
 
     /// The end of a mission (`0x60A140` + `0x651BD0`): a win completes it
-    /// (`0x46FE30`). What the debriefing shows, `None` for the final mission won,
-    /// which goes back to the chooser.
+    /// (`0x46FE30`) and shows its debriefing; a final mission followed by a
+    /// victory cinematic enables `PlayNext` so the cinematic plays and finishes
+    /// the campaign (`active = 0`).
     pub fn mission_ended(&mut self, ui: &Ui, result: super::debriefing::MissionResult) -> Option<super::debriefing::Shown> {
         let (campaign, mission) = self.playing.take().unwrap_or((self.campaign, self.mission));
         let c = self.campaigns.get_mut(campaign)?;
@@ -582,15 +589,24 @@ impl Chooser {
             save_state(ui, c);
         }
         let m = c.missions.get(mission)?;
-        if result.won && c.finals.get(mission).copied().unwrap_or(false) {
-            return None;
-        }
         Some(super::debriefing::Shown {
             campaign_name: c.name.clone(),
             text: if result.won { m.debriefing_success.clone() } else { m.debriefing_failure.clone() },
             play_next: c.state.states.get(mission) == Some(&2) && mission + 1 < c.missions.len(),
             result,
         })
+    }
+
+    /// Display name and optional `(loading_left, loading_right)` textures for
+    /// the currently launching or active campaign mission.
+    pub fn loading_info(&self) -> Option<(String, Option<(String, String)>)> {
+        let (ci, mi) = self.playing.unwrap_or((self.campaign, self.mission));
+        let m = self.campaigns.get(ci)?.missions.get(mi)?;
+        let textures = match (&m.loading_left, &m.loading_right) {
+            (Some(l), Some(r)) if !l.is_empty() && !r.is_empty() => Some((l.clone(), r.clone())),
+            _ => None,
+        };
+        Some((m.name.clone(), textures))
     }
 }
 
@@ -714,5 +730,111 @@ mod tests {
         s.complete_current();
         assert_eq!(s.states, [2, 1, 1, 2]);
         assert_eq!(s.active, 0);
+    }
+
+    #[test]
+    fn campaign_progression_cinematics_debrief_retry_and_final_completion() {
+        let mut ui = Ui::new(
+            aa_ui::fs::DataRoot::workspace_default(),
+            aa_ui::layout::Screen { width: 1024, height: 768 },
+        );
+        let make_mission = |name: &str, map: Option<&str>, cine: Option<&str>| Mission {
+            map: map.map(str::to_string),
+            name: name.to_string(),
+            kind: if map.is_some() { "PLAYABLE".into() } else { "CINEMATIC".into() },
+            cinematic: cine.map(str::to_string),
+            loading_left: map.map(|_| "left.dds".into()),
+            loading_right: map.map(|_| "right.dds".into()),
+            debriefing_success: format!("{name}_win"),
+            debriefing_failure: format!("{name}_lose"),
+        };
+        let mut chooser = Chooser {
+            campaigns: vec![ScriptedCampaign {
+                ids: "campaign_aa_allies".into(),
+                name: "#campaign_allies_name".into(),
+                dependent: None,
+                complete_texture: String::new(),
+                incomplete_texture: String::new(),
+                missions: vec![
+                    make_mission("Intro", None, Some("AlliesIntro.bik")),
+                    make_mission("M1", Some("Campaign/allies01_el_alamein"), None),
+                    make_mission("Mid", None, Some("AlliesDDay.bik")),
+                    make_mission("Final", Some("Campaign/allies12_okinawa"), None),
+                    make_mission("Victory", None, Some("AlliesVictory.bik")),
+                ],
+                state: CampaignState::new(5, 1),
+                finals: vec![false, false, false, true, false],
+            }],
+            levels: vec![("easy".into(), "#easy".into()), ("medium".into(), "#medium".into())],
+            ..Default::default()
+        };
+
+        let finish_if_cinematic = |c: &mut Chooser, ui: &mut Ui, mut out: Out| -> Out {
+            while matches!(out, Out::Cinematic(_)) {
+                out = c.cinematic_ended(ui);
+            }
+            out
+        };
+
+        // First-time intro cinematic (state 0): last must be -1 so it auto-advances to M1.
+        chooser.mission = 0;
+        let out = chooser.play(&mut ui);
+        let out = finish_if_cinematic(&mut chooser, &mut ui, out);
+        assert_eq!(chooser.campaigns[0].state.last, -1);
+        assert_eq!(chooser.campaigns[0].state.states, [2, 0, 1, 1, 1]);
+        assert!(matches!(out, Out::Play { ref map, .. } if map == "Campaign/allies01_el_alamein"));
+
+        // Explicit replay of already-completed intro cinematic (state 2): last == 0 returns to chooser.
+        chooser.mission = 0;
+        let out = chooser.play(&mut ui);
+        let out = finish_if_cinematic(&mut chooser, &mut ui, out);
+        assert_eq!(chooser.campaigns[0].state.last, 0);
+        assert_eq!(out, Out::None);
+
+        // Loss on M1 -> debriefing failure, play_next false, replay relaunches M1.
+        chooser.playing = Some((0, 1));
+        assert_eq!(
+            chooser.loading_info(),
+            Some(("M1".into(), Some(("left.dds".into(), "right.dds".into()))))
+        );
+        let shown = chooser
+            .mission_ended(&ui, super::super::debriefing::MissionResult { won: false, film: false, objectives: vec![] })
+            .expect("debriefing shown on loss");
+        assert_eq!(shown.text, "M1_lose");
+        assert!(!shown.play_next);
+        assert_eq!(chooser.campaigns[0].state.states[1], 0);
+        assert!(matches!(chooser.replay(&mut ui), Out::Play { ref map, .. } if map == "Campaign/allies01_el_alamein"));
+
+        // Win on M1 -> debriefing success, play_next true -> advances through Mid cinematic to Final.
+        let shown = chooser
+            .mission_ended(&ui, super::super::debriefing::MissionResult { won: true, film: false, objectives: vec![] })
+            .expect("debriefing shown on win");
+        assert_eq!(shown.text, "M1_win");
+        assert!(shown.play_next);
+        assert_eq!(chooser.campaigns[0].state.states[1], 2);
+        let out = chooser.play_next(&mut ui);
+        let out = finish_if_cinematic(&mut chooser, &mut ui, out);
+        assert!(matches!(out, Out::Play { ref map, .. } if map == "Campaign/allies12_okinawa"));
+        assert_eq!(chooser.campaigns[0].state.states[2], 2);
+
+        // Win on Final (is_final_mission = true) -> STILL shows debriefing with play_next true.
+        let shown = chooser
+            .mission_ended(&ui, super::super::debriefing::MissionResult { won: true, film: false, objectives: vec![] })
+            .expect("debriefing shown on final win");
+        assert_eq!(shown.text, "Final_win");
+        assert!(shown.play_next);
+        // PlayNext finishes Victory cinematic and marks campaign complete (active == 0).
+        let out = chooser.play_next(&mut ui);
+        let out = finish_if_cinematic(&mut chooser, &mut ui, out);
+        assert_eq!(out, Out::None);
+        assert_eq!(chooser.campaigns[0].state.states, [2, 2, 2, 2, 2]);
+        assert_eq!(chooser.campaigns[0].state.active, 0);
+
+        // Round-trip .rcs persistence matches active == 0 & completed states.
+        let bytes = chooser.campaigns[0].state.write("campaign_aa_allies");
+        let reloaded = CampaignState::read(&bytes, "campaign_aa_allies", 5).expect("reload .rcs");
+        assert_eq!(reloaded.active, 0);
+        assert_eq!(reloaded.states, [2, 2, 2, 2, 2]);
+        assert_eq!(reloaded.difficulty, 1);
     }
 }

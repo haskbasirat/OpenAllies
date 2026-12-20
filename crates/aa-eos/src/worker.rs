@@ -6,6 +6,8 @@
 //! more than copy what they were given into [`DONE`]; the loop acts on it after
 //! the tick. A callback must not panic (it would cross the C boundary), so the
 //! ones here have no failing path.
+mod social;
+
 use crate::api::{self, Api};
 use crate::config::{self, Config};
 use crate::frame::{Framer, Reassembler, MAX_PACKET};
@@ -38,6 +40,7 @@ const SHUTDOWN_PATIENCE: Duration = Duration::from_millis(1500);
 /// What the callbacks hand over. Pointer values travel as `usize` so that this
 /// stays plain data; only the worker makes them pointers again.
 enum Done {
+    Social(social::Completion),
     DeviceId { result: i32 },
     DeviceIdDeleted,
     Login { result: i32, user: Option<String>, continuance: usize },
@@ -244,6 +247,8 @@ const KEY_PASSWORD: &CStr = c"PASSWORD";
 const KEY_VERSION: &CStr = c"VERSION";
 
 struct Worker {
+    // Drop notifications while the platform and library are still valid.
+    social: Option<social::Social>,
     api: Api,
     shared: Arc<Shared>,
     platform: sys::EOS_HPlatform,
@@ -349,6 +354,7 @@ impl Worker {
             *to = from as c_char;
         }
         let mut w = Self {
+            social: None,
             api,
             shared,
             platform,
@@ -444,16 +450,30 @@ impl Worker {
         for d in finished {
             self.finished(d);
         }
+        if let Some(social) = &mut self.social {
+            social.tick();
+        }
         self.receive();
         let lines = LOGS.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default();
-        for line in lines {
-            self.shared.event(Event::SdkLog(line));
+        if self.social.is_none() {
+            for line in lines {
+                self.shared.event(Event::SdkLog(line));
+            }
         }
     }
 
     /// `true` when the game is ending.
     fn command(&mut self, c: Command) -> bool {
         match c {
+            Command::SignInEpic => self.sign_in_epic(),
+            Command::SignOutEpic => match &mut self.social {
+                Some(social) => social.logout(),
+                None => self.shared.social_event(crate::SocialEvent::SignedOut("Signed out of Epic.".into())),
+            },
+            Command::RefreshFriends => match &mut self.social {
+                Some(social) => social.refresh(),
+                None => self.shared.social_event(crate::SocialEvent::FriendsFailed("Sign in to Epic to see friends.".into())),
+            },
             Command::SignIn { display_name } => self.sign_in(&display_name),
             Command::CreateLobby(spec) => self.create_lobby(spec),
             Command::UpdateLobby(spec) => self.update_lobby(&spec),
@@ -468,6 +488,11 @@ impl Worker {
 
     fn finished(&mut self, d: Done) {
         match d {
+            Done::Social(event) => {
+                if let Some(social) = &mut self.social {
+                    social.complete(event);
+                }
+            }
             Done::DeviceId { result } => {
                 // One already there is what a second run finds.
                 if result == sys::EOS_EResult_EOS_Success || result == sys::EOS_EResult_EOS_DuplicateNotAllowed {
@@ -1002,6 +1027,7 @@ impl Worker {
 
     /// Leaves what can be left, in the little time a closing game has.
     fn shutdown(&mut self) {
+        self.social = None;
         self.leave_lobby();
         let start = Instant::now();
         while start.elapsed() < SHUTDOWN_PATIENCE {

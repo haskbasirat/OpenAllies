@@ -7,15 +7,18 @@
 //! The SDK's library is found at run time ([`api`]), so a machine without it gets
 //! an error it can show, and a build needs nothing of Epic's beyond the bindings.
 //!
-//! One platform per process and one sign-in per platform, as the SDK allows:
+//! The launcher uses Epic Account Services for friends. Those events and the
+//! game's device ID sign-in are separate. Keep one platform for the process:
 //! after `EOS_Shutdown` it cannot start again in that process.
 pub mod addr;
 mod api;
 pub mod config;
 pub mod frame;
 mod service;
+mod social;
 mod worker;
 
-pub use api::{LoadError, LIBRARY_FILE};
+pub use api::{LoadError, LIBRARY_FILE, sdk_library_dirs};
 pub use config::{Config, ConfigError};
 pub use service::{Event, Failure, Link, LobbyInfo, LobbySpec, Service, StartError, UserId, CLOSED_BY_PEER};
+pub use social::{EpicFriend, Presence, SocialEvent};

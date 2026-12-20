@@ -26,7 +26,7 @@ fn env_path(key: &str) -> Option<PathBuf> {
 }
 
 // Match aa-bevy's session::own_profile, including second-player overrides.
-fn profile() -> Option<PathBuf> {
+pub(super) fn profile() -> Option<PathBuf> {
     if let Some(dir) = env_path("OA_PROFILE_DIR") {
         return Some(dir);
     }

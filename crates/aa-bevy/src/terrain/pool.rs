@@ -118,7 +118,7 @@ impl GroundPool {
         words[..3].copy_from_slice(&[dims.x, dims.y, block as u32]);
         info!("experimental terrain pool: {capacity} rendered blocks, {block} m, {}x{} map blocks", dims.x, dims.y);
         Some(Self {
-            buffer: buffers.add(ShaderBuffer::from(&words)),
+            buffer: buffers.add(ShaderBuffer::from(words.clone())),
             dims,
             size,
             last: None,
@@ -140,7 +140,8 @@ impl GroundPool {
         visible_blocks(view, self.dims, self.size, map, &mut self.candidates);
         let copied = self.occupancy.visit(&self.candidates, &mut self.words[3..]);
         if let Some(mut buffer) = buffers.get_mut(&self.buffer) {
-            buffer.set_data(&self.words);
+            buffer.clear();
+            buffer.extend_from_slice(&self.words);
         }
         if self.trace {
             info!("terrain pool: {} visible, {} rendered, {copied} new copies", self.candidates.len(), self.occupancy.rendered.len());

@@ -216,6 +216,8 @@ fn run_gui(opts: GuiLaunchOptions, update_problem: Option<String>) -> ExitCode {
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("OpenAllies")
+            .with_decorations(false)
+            .with_resizable(true)
             .with_inner_size([win_w, win_h])
             .with_icon(theme::window_icon())
             .with_min_inner_size([720.0, 510.0]),

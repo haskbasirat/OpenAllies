@@ -372,6 +372,22 @@ impl aa_combat::World for HitWorld {
 use aa_combat::{ability::Ability, admission as a, execution as e, performer::Context};
 use aa_numeric::Binary;
 impl HitWorld {
+    fn from_input(input: &Value) -> Self {
+        let case: HitInput = serde_json::from_value(input["weapon_case"].clone()).unwrap();
+        Self {
+            body: case.body_input.body.clone(),
+            environment: case.body_input.environment.clone(),
+            body_world: World {
+                input: case.body_input.clone(),
+                events: vec![],
+            },
+            requests: vec![],
+            case,
+            execution: input.clone(),
+            actions: vec![],
+            query: 0,
+        }
+    }
     fn flag(&self, k: &str) -> bool {
         self.execution[k].as_bool().unwrap()
     }
@@ -622,6 +638,9 @@ impl e::World for HitWorld {
         _: Precision,
     ) -> aa_combat::Result<()> {
         self.event_action("other", json!({"effect":effect,"context":c,"scale":s}));
+        if self.execution["fail_other"] == true {
+            return Err(aa_combat::Error::World("effect failure".into()));
+        }
         Ok(())
     }
 }
@@ -635,21 +654,8 @@ fn native_execution_area_order_and_real_weapon_body_chain_match() {
     assert_eq!(cases.len(), 108);
     for row in cases {
         let input = &row["input"];
-        let hit: HitInput = serde_json::from_value(input["weapon_case"].clone()).unwrap();
-        let pc = hit.body_input.precision;
-        let mut world = HitWorld {
-            body: hit.body_input.body.clone(),
-            environment: hit.body_input.environment.clone(),
-            body_world: World {
-                input: hit.body_input.clone(),
-                events: vec![],
-            },
-            requests: vec![],
-            case: hit,
-            execution: input.clone(),
-            actions: vec![],
-            query: 0,
-        };
+        let mut world = HitWorld::from_input(input);
+        let pc = world.case.body_input.precision;
         let mut ability: Ability = serde_json::from_value(input["ability"].clone()).unwrap();
         let mut context: Context = serde_json::from_value(input["context"].clone()).unwrap();
         let time: F32 = serde_json::from_value(input["time"].clone()).unwrap();
@@ -665,6 +671,34 @@ fn native_execution_area_order_and_real_weapon_body_chain_match() {
 }
 
 #[test]
+fn failed_self_effect_restores_target_before_returning() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../research/phase7-ability/native-execution-fixtures.json"
+    ))
+    .unwrap();
+    let input = &fixture["cases"][0]["input"];
+    let mut world = HitWorld::from_input(input);
+    world.execution["effects"][0]["targets"]["required"] = json!(0x20);
+    world.execution["effects"][0]["damage"] = Value::Null;
+    world.execution["fail_other"] = json!(true);
+    let pc = world.case.body_input.precision;
+    let mut ability: Ability = serde_json::from_value(input["ability"].clone()).unwrap();
+    let mut context: Context = serde_json::from_value(input["context"].clone()).unwrap();
+    let original = context.target;
+    let uses = ability.use_count;
+    assert_ne!(original, context.source);
+
+    let error =
+        e::use_ability(1, &mut ability, &mut context, F32::ONE, &mut world, pc).unwrap_err();
+    assert!(matches!(error, aa_combat::Error::World(msg) if msg == "effect failure"));
+    assert_eq!(world.actions[1]["context"]["target"], json!(context.source));
+    assert_eq!(context.target, original);
+    assert_eq!(ability.use_count, uses + 1);
+    assert_eq!(world.actions.len(), 2);
+    assert!(world.requests.is_empty());
+}
+
+#[test]
 fn query_failure_closes_iterator_without_rolling_back_prior_payment() {
     let fixture: Value = serde_json::from_str(include_str!(
         "../../../research/phase7-ability/native-execution-fixtures.json"
@@ -675,21 +709,8 @@ fn query_failure_closes_iterator_without_rolling_back_prior_payment() {
         input["definition"]["area"] = json!(10f32.to_bits());
         input["fail_next"] = json!(true);
         input["fail_cleanup"] = json!(cleanup);
-        let hit: HitInput = serde_json::from_value(input["weapon_case"].clone()).unwrap();
-        let pc = hit.body_input.precision;
-        let mut world = HitWorld {
-            body: hit.body_input.body.clone(),
-            environment: hit.body_input.environment.clone(),
-            body_world: World {
-                input: hit.body_input.clone(),
-                events: vec![],
-            },
-            requests: vec![],
-            case: hit,
-            execution: input.clone(),
-            actions: vec![],
-            query: 0,
-        };
+        let mut world = HitWorld::from_input(&input);
+        let pc = world.case.body_input.precision;
         let mut ability: Ability = serde_json::from_value(input["ability"].clone()).unwrap();
         let mut context: Context = serde_json::from_value(input["context"].clone()).unwrap();
         let initial_count = ability.use_count;

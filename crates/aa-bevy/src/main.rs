@@ -1,5 +1,7 @@
 //! Axis & Allies on Bevy: app wiring. Owner: UI (menus, HUD, camera, input).
 //! The battle scene (lead) is added as `scene::ScenePlugin`.
+mod activity;
+mod window_icon;
 mod audio;
 mod battle_view;
 mod camera;
@@ -80,6 +82,7 @@ fn main() -> anyhow::Result<()> {
         .disable::<bevy::scene::ScenePlugin>()
         .disable::<bevy::input_focus::InputFocusPlugin>()
         .disable::<bevy::input_focus::InputDispatchPlugin>()
+        .disable::<bevy::input_focus::pointer_focus::PointerFocusPlugin>()
         .disable::<bevy::picking::input::PointerInputPlugin>()
         .disable::<bevy::picking::InteractionPlugin>()
         .disable::<bevy::ui_widgets::popover::PopoverPlugin>()
@@ -87,15 +90,19 @@ fn main() -> anyhow::Result<()> {
         .disable::<bevy::ui_widgets::CheckboxPlugin>()
         .disable::<bevy::ui_widgets::ListBoxPlugin>()
         .disable::<bevy::ui_widgets::MenuPlugin>()
+        .disable::<bevy::ui_widgets::DialogPlugin>()
+        .disable::<bevy::ui_widgets::ModalDialogPlugin>()
         .disable::<bevy::ui_widgets::RadioGroupPlugin>()
         .disable::<bevy::ui_widgets::ScrollAreaPlugin>()
         .disable::<bevy::ui_widgets::ScrollbarPlugin>()
         .disable::<bevy::ui_widgets::SliderPlugin>()
-        .disable::<bevy::ui_widgets::EditableTextInputPlugin>();
+        .disable::<bevy::ui_widgets::TabPlugin>()
+        .disable::<bevy::ui_widgets::TextInputPlugin>();
     if std::env::var_os("AA_BEVY_DEBUG").is_none() {
         plugins = plugins.disable::<bevy::ui::UiPlugin>().disable::<bevy::ui_render::UiRenderPlugin>();
     }
     app.add_plugins(plugins)
+        .add_systems(Startup, window_icon::install)
         .add_plugins(CpuBatchingPlugin)
         .insert_resource(bevy::picking::PickingSettings {
             is_enabled: false,
@@ -105,6 +112,7 @@ fn main() -> anyhow::Result<()> {
             ..default()
         })
     .add_plugins(scene)
+    .add_plugins(activity::ActivityPlugin)
     .add_plugins(ui::UiPlugin)
     // The original front end first; AA_BEVY_START=loading starts straight
     // in the loader (display tests).

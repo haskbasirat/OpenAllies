@@ -4,10 +4,10 @@
 // as the wgpu client's particles.wgsl. The texture and vertex colours are
 // the original's gamma-space values; the result goes to Bevy's sRGB target
 // as linear colour.
-#import bevy_pbr::forward_io::VertexOutput
+import bevy_pbr::render::forward_io::VertexOutput;
 
-@group(#{MATERIAL_BIND_GROUP}) @binding(0) var atlas: texture_2d_array<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(1) var atlas_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(0) var atlas: texture_2d_array<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(1) var atlas_sampler: sampler;
 
 fn to_linear(c: vec3<f32>) -> vec3<f32> {
     let lo = c / 12.92;
@@ -17,23 +17,22 @@ fn to_linear(c: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
-#ifdef VERTEX_UVS_B
+    @if(VERTEX_UVS_B)
     let layer = i32(in.uv_b.x + 0.5);
-    let blend = in.uv_b.y;
-#else
+    @else
     let layer = 0;
+    @if(VERTEX_UVS_B)
+    let blend = in.uv_b.y;
+    @else
     let blend = 0.0;
-#endif
-#ifdef VERTEX_COLORS
+    @if(VERTEX_COLORS)
     let color = in.color;
-#else
+    @else
     let color = vec4<f32>(1.0);
-#endif
-#ifdef VERTEX_UVS_A
+    @if(VERTEX_UVS_A)
     let tex = textureSample(atlas, atlas_sampler, in.uv, layer);
-#else
+    @else
     let tex = vec4<f32>(1.0);
-#endif
     let rgb = to_linear(clamp(tex.rgb * color.rgb, vec3<f32>(0.0), vec3<f32>(1.0)));
     let a = clamp(tex.a * color.a, 0.0, 1.0);
     var out: vec4<f32>;

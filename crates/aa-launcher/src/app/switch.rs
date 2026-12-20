@@ -47,7 +47,7 @@ fn selected(page: Page) -> Option<usize> {
 }
 
 impl LauncherApp {
-    pub(super) fn page_switch(&mut self, ui: &Ui, compact: bool) {
+    pub(super) fn page_switch(&mut self, ui: &Ui, compact: bool) -> Rect {
         let a = ui.max_rect();
         let center = pos2(
             if compact {
@@ -205,5 +205,6 @@ impl LauncherApp {
             egui::CursorIcon::PointingHand
         });
         self.switch_motion = motion;
+        track
     }
 }

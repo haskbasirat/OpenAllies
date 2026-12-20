@@ -1980,12 +1980,20 @@ impl aa_triggers::elements::Services for Host<'_> {
                     match x.org.and_then(|g| self.world.orgs.get(g as usize)) {
                         Some(o) => {
                             set(MIND_MOVING, matches!(o.order, Order::Move { .. } | Order::Deploy { .. }));
-                            set(MIND_ATTACKING, matches!(o.order, Order::Attack { .. }));
+                            set(
+                                MIND_ATTACKING,
+                                matches!(o.order, Order::Attack { .. })
+                                    || self.world.combat.org(o.id).is_some_and(|c| matches!(c.task, Some(crate::combat::tasks::Task::Bombard(_)))),
+                            );
                             set(HQ_ATTACHED, o.hq.is_some());
                         }
                         None => {
                             set(MIND_MOVING, matches!(x.order, Order::Move { .. } | Order::Deploy { .. }));
-                            set(MIND_ATTACKING, matches!(x.order, Order::Attack { .. }));
+                            set(
+                                MIND_ATTACKING,
+                                matches!(x.order, Order::Attack { .. })
+                                    || self.world.combat.actor(a as ActorId).is_some_and(|c| matches!(c.task, Some(crate::combat::tasks::Task::Bombard(_)))),
+                            );
                         }
                     }
                     if let Some(c) = x.org.and_then(|g| self.world.combat.org(g)) {
@@ -2007,7 +2015,11 @@ impl aa_triggers::elements::Services for Host<'_> {
                 if let Some(o) = self.world.orgs.get(g as usize) {
                     set(DEAD, !o.alive);
                     set(MIND_MOVING, matches!(o.order, Order::Move { .. } | Order::Deploy { .. }));
-                    set(MIND_ATTACKING, matches!(o.order, Order::Attack { .. }));
+                    set(
+                        MIND_ATTACKING,
+                        matches!(o.order, Order::Attack { .. })
+                            || self.world.combat.org(g as OrgId).is_some_and(|c| matches!(c.task, Some(crate::combat::tasks::Task::Bombard(_)))),
+                    );
                     set(HQ_ATTACHED, o.hq.is_some());
                 }
                 set(MIND_RETREATING, crate::orders::retreating(self.world, g as OrgId));
@@ -2459,6 +2471,20 @@ impl aa_triggers::actions::Effects for Host<'_> {
                 let Unit::Actor(building) = unit else { return Ok(false) };
                 Command::Pack { kingdom, building }
             }
+            ("recruit_location", Some(at), _) => {
+                if command.flags & 2 != 0
+                    && let Some((tag::DATA, def)) = command.data.map(split)
+                {
+                    Command::Order {
+                        kingdom,
+                        units,
+                        order: crate::orders::ActorOrder::RecruitAt { def: def as u32, at, parameters: None },
+                    }
+                } else {
+                    // 0x583A70 rejects recruit_location without an ActorData (e.g. opcode 103 in axis12_hawaii).
+                    return Ok(false);
+                }
+            }
             _ => {
                 self.env.notes.push(format!("actor command '{name}' (flags {:#x}) has no aa-play counterpart", command.flags));
                 return Ok(false);
@@ -2629,6 +2655,9 @@ impl aa_triggers::actions::Effects for Host<'_> {
     /// (crate::special_ops::trigger_use); the notice tells the client where.
     fn ability_use(&mut self, request: &AbilityRequest) -> Result<()> {
         let ids = self.env.pending_ability.clone().unwrap_or_default();
+        if ids.is_empty() {
+            return Ok(());
+        }
         if let Some(k) = self.kingdom_of(request.kingdom) {
             let at = request.at.map(f);
             if !crate::special_ops::trigger_use(self.world, k, &ids, Vec2::new(at[0], at[1])) {

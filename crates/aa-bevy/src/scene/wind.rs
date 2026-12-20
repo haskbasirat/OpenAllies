@@ -44,7 +44,7 @@ impl Joint {
 pub(super) struct Wind {
     rng: aa_simulation::NativeRng,
     joints: Vec<Joint>,
-    // Two vec4s per joint, matching the Swivel layout in wind.wgsl.
+    // Two vec4s per joint, matching the Swivel layout in wind.wesl.
     poses: Vec<Vec4>,
     buffer: Handle<ShaderBuffer>,
     motion: f32,
@@ -79,7 +79,7 @@ impl Wind {
         if self.joints.is_empty() {
             return;
         }
-        self.buffer = buffers.add(ShaderBuffer::from(&self.poses));
+        self.buffer = buffers.add(ShaderBuffer::from(self.poses.clone()));
         for (chunk, _) in chunks {
             if !chunk.swivels.is_empty() && let Some(mut material) = materials.get_mut(&chunk.material) {
                 material.extension.swivels = self.buffer.clone();
@@ -135,7 +135,8 @@ pub(super) fn update(
         let due = wind.uploaded.is_none_or(|prev| now < prev || now - prev >= 1.0 / 75.0);
         if due && let Some(mut buffer) = buffers.get_mut(&wind.buffer) {
             wind.uploaded = Some(now);
-            buffer.set_data(&wind.poses);
+            buffer.clear();
+            buffer.extend_from_slice(&wind.poses);
         }
     }
 }

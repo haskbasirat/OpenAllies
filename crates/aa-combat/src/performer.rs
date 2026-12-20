@@ -30,6 +30,18 @@ impl Context {
             word2c: 0,
         }
     }
+
+    /// Restore the caller's target even if the effect fails. Other changes persist.
+    pub(crate) fn with_temporary_target(
+        &mut self,
+        target: Option<u32>,
+        effect: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        let saved = std::mem::replace(&mut self.target, target);
+        let result = effect(self);
+        self.target = saved;
+        result
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Performer {

@@ -363,7 +363,7 @@ fn heal_slot(world: &mut World, a: ActorId, kingdom: Option<KingdomId>, i: usize
 
 /// 0x5696B0: +0x3C = the groups with at least their minimum size ready,
 /// plus every Organization behaviour.
-fn refresh_ready(world: &mut World, a: ActorId) {
+pub(crate) fn refresh_ready(world: &mut World, a: ActorId) {
     let Some(dd) = denizen_def(world, a).cloned() else { return };
     let mut ready = 0;
     for g in &dd.groups {

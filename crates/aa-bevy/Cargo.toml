@@ -2,12 +2,11 @@
 name = "aa-bevy"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.97.1"
 publish = false
 license = "MPL-2.0"
 
-# Presentation experiment: draws the original map, models and animation rigs
-# with Bevy so the engine can be judged. No gameplay runs in this binary.
+# The desktop game client, including the renderer and gameplay UI.
 [[bin]]
 name = "AxisAlliesBevy"
 path = "src/main.rs"
@@ -25,7 +24,9 @@ aa-editor = { path = "../aa-editor" }
 aa-formats = { path = "../aa-formats" }
 ab_glyph = "0.2"
 anyhow = "1"
-bevy = "=0.19.1"
+bevy = "=0.20.1"
+# Winit's Icon type is not re-exported by bevy_winit.
+winit = { version = "0.30", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga"] }
 # Stream menu movies from the player's installation on every desktop target.
 mercs2_bink = "=0.1.2"
@@ -59,14 +60,21 @@ aa-updater = { path = "../aa-updater" }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus"] }
 
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
+
 [features]
-# The Internet button. Without it LAN and a direct address work as ever, and
-# a release needs no Epic file beside the program.
+# Build Internet lobbies by default. The SDK and credentials are loaded only
+# on demand. Use --no-default-features for an explicit LAN/direct-only build.
+default = ["eos"]
 eos = ["dep:aa-eos"]
 
-# A separate workspace on purpose: Bevy's naga_oil enables codespan-reporting's
-# termcolor feature, which breaks the wgpu-27 naga the client builds when both
-# are compiled in one workspace. Keeping Bevy apart leaves the client unchanged.
+[dev-dependencies]
+# The projection test uses glam's right-handed camera helpers directly.
+glam = "0.33"
+
+# Keep the game's Bevy and wgpu versions independent of the launcher and
+# the older wgpu client in the parent workspace.
 [workspace]
 resolver = "3"
 

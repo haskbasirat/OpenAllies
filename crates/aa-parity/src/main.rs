@@ -95,6 +95,10 @@ fn args() -> Result<Args> {
 
 fn main() -> Result<()> {
     #[cfg(feature = "play")]
+    if std::env::args().nth(1).as_deref() == Some("batch") {
+        return aa_parity::batch::run_cli(std::env::args().skip(2));
+    }
+    #[cfg(feature = "play")]
     if std::env::args().nth(1).as_deref() == Some("trace") {
         return diagnostics::run(std::env::args().skip(2));
     }

@@ -388,6 +388,21 @@ impl CampaignUi {
         }
     }
 
+    /// Replay the current scripted mission from the scoring screen (`DebriefingReplay`).
+    pub fn replay_mission(&mut self, ui: &mut Ui) -> Option<Action> {
+        let out = self.missions.replay(ui);
+        self.screen = Screen::Missions;
+        match out {
+            missions::Out::Play { map, difficulty } => self.mission_launch(ui, &map, &difficulty),
+            missions::Out::Cinematic(name) => {
+                self.movie = Some(name);
+                self.screen = Screen::Cinematic;
+                Some(Action::Rebuild)
+            }
+            _ => Some(Action::Rebuild),
+        }
+    }
+
     /// A mission's battle (PlayMap 643CA0).
     fn mission_launch(&mut self, ui: &mut Ui, map: &str, difficulty: &str) -> Option<Action> {
         let game_root = self.root.parent().map(Path::to_path_buf).unwrap_or_else(|| self.root.clone());

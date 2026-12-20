@@ -293,6 +293,30 @@ fn an_interrupted_battle_can_be_retried_or_resolved_after_reloading() {
 }
 
 #[test]
+fn reloaded_computer_attack_waits_for_the_players_answer() {
+    let c = campaign_awaiting_battle();
+    assert!(!c.local_turn());
+    let mut loaded = Campaign::from_state(c.data.clone(), c.state.clone(), c.local, 5, Options::default());
+    for _ in 0..32 {
+        loaded.tick(&never_busy).unwrap();
+        assert!(loaded.battle_needs_answer().unwrap());
+        assert!(loaded.sent.is_empty(), "unexpected orders while the battle dialog is open: {:?}", loaded.sent);
+    }
+    assert_eq!(loaded.state, c.state);
+    loaded.send_local(Campaign::command("quickbattle").unwrap()).unwrap();
+    loaded.tick(&never_busy).unwrap();
+    assert_eq!(loaded.state.results.len(), c.state.results.len() + 1);
+    for _ in 0..256 {
+        if loaded.state.current != c.state.current {
+            return;
+        }
+        assert!(!loaded.battle_needs_answer().unwrap());
+        loaded.tick(&never_busy).unwrap();
+    }
+    panic!("the computer did not finish its turn after the battle");
+}
+
+#[test]
 fn computer_campaigns_reach_the_end_of_the_war() {
     for ci in 0..5 {
         let (c, t) = headless(ci, 1234, 100);

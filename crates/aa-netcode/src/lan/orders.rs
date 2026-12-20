@@ -1786,6 +1786,16 @@ impl Orders<'_, '_, '_, '_> {
             // The map dialog resends its format even for rules-only edits.
             return Ok(());
         }
+        // A format change reuses the same map records. Release the old
+        // seats before reseating so a new occupant cannot inherit a removed
+        // AI's country or general. Fixed scenario choices survive release.
+        let mut host = self.session_host(st, ordering);
+        let mut fx = RequestMessages::default();
+        for slot in 0..host.session.players.len() {
+            if !host.session.players[slot].kingdom.is_empty() {
+                requests::set_player_kingdom_777f00(&mut host, slot, &[], false, &mut fx)?;
+            }
+        }
         st.session.info_text = format;
         self.reseat(st)
     }
