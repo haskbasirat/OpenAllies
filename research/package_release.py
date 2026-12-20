@@ -149,19 +149,19 @@ def render_windows_launcher(second_player: bool) -> bytes:
         "@echo off",
         "setlocal",
         'cd /d "%~dp0"',
-        'set "AA_EXPANDED_VERSION=16.1"',
     ]
     if second_player:
         lines.extend([
+            'set "AA_EXPANDED_VERSION=16.1"',
             'set "OA_PROFILE_DIR=%~dp0second-player"',
             'set "APPDATA=%~dp0second-player"',
             'if not exist "%APPDATA%" mkdir "%APPDATA%"',
             'set "AA_EOS_NEW_DEVICE_ID=1"',
+            '"%~dp0AxisAlliesBevy.exe" %*',
         ])
-    lines.extend([
-        '"%~dp0AxisAlliesBevy.exe" %*',
-        "if errorlevel 1 pause",
-    ])
+    else:
+        lines.append('start "" "%~dp0OpenAllies.exe" %*')
+    lines.append("if errorlevel 1 pause")
     return ("\r\n".join(lines) + "\r\n").encode("ascii")
 
 
@@ -171,10 +171,11 @@ def render_unix_launcher(second_player: bool, macos_command: bool) -> bytes:
         "set -euo pipefail",
         'DIR="$(cd "$(dirname "$0")" && pwd)"',
         'cd "$DIR"',
-        'export AA_EXPANDED_VERSION="16.1"',
     ]
+    program = "AxisAlliesBevy" if second_player else "OpenAllies"
     if second_player:
         lines.extend([
+            'export AA_EXPANDED_VERSION="16.1"',
             'export OA_PROFILE_DIR="$DIR/second-player"',
             'export APPDATA="$DIR/second-player"',
             'mkdir -p "$OA_PROFILE_DIR"',
@@ -182,7 +183,7 @@ def render_unix_launcher(second_player: bool, macos_command: bool) -> bytes:
         ])
     if macos_command:
         lines.extend([
-            '"$DIR/AxisAlliesBevy" "$@" || {',
+            f'"$DIR/{program}" "$@" || {{',
             '  rc=$?',
             '  echo "OpenAllies exited with code $rc. Press Enter to close."',
             '  read -r _',
@@ -190,7 +191,7 @@ def render_unix_launcher(second_player: bool, macos_command: bool) -> bytes:
             "}",
         ])
     else:
-        lines.append('exec "$DIR/AxisAlliesBevy" "$@"')
+        lines.append(f'exec "$DIR/{program}" "$@"')
     return ("\n".join(lines) + "\n").encode("ascii")
 
 
@@ -210,11 +211,23 @@ def render_scripts(spec: PlatformSpec) -> dict[str, bytes]:
 
 def render_fallback_readme(build: int, spec: PlatformSpec) -> bytes:
     primary_script, second_script = spec.scripts
+    prerequisites = []
+    if spec.os_family == "linux":
+        prerequisites = [
+            "Install curl and a Vulkan driver for your GPU. On Ubuntu, X11 also",
+            "needs libxkbcommon0, libxkbcommon-x11-0 and libxcb-xkb1.",
+            "",
+        ]
     lines = [
         f"OPENALLIES   /   DEVELOPMENT {build}   /   {spec.label.upper()}",
         "",
-        f"Run {spec.launcher_name} for the OpenAllies launcher (first-run setup, updates, and",
-        f"multiplayer tools) or {primary_script} to launch {spec.game_name} directly.",
+        f"Extract the full ZIP into a writable folder. Open {spec.launcher_name}",
+        f"or run {primary_script} to start the launcher.",
+        "Choose your Axis & Allies Expanded game folder when prompted. The launcher",
+        "will prepare the game and check for updates for this computer.",
+        "",
+        *prerequisites,
+        f"To skip the launcher, run {spec.game_name} after setup.",
         "",
         f"Use the same development build for every player in a multiplayer game.",
         f"{second_script} opens a separate profile on this computer.",
@@ -244,11 +257,26 @@ def check_binary_format(data: bytes, spec: PlatformSpec, label: str) -> None:
     elif spec.id in ("macos-arm64", "macos-x64"):
         require(len(data) >= 8, f"{label}: truncated Mach-O binary")
         magic = data[:4]
-        if magic in (b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"):
-            return
+        expected = 0x0100000C if spec.id == "macos-arm64" else 0x01000007
+        # A universal Mach-O must actually contain the advertised architecture.
+        fat_layouts = {
+            b"\xca\xfe\xba\xbe": (">", "IIIII"), b"\xbe\xba\xfe\xca": ("<", "IIIII"),
+            b"\xca\xfe\xba\xbf": (">", "IIQQII"), b"\xbf\xba\xfe\xca": ("<", "IIQQII"),
+        }
+        if magic in fat_layouts:
+            endian, layout = fat_layouts[magic]
+            count = struct.unpack_from(endian + "I", data, 4)[0]
+            entry = struct.Struct(endian + layout)
+            require(0 < count <= 64 and 8 + count * entry.size <= len(data), f"{label}: invalid Mach-O architecture list")
+            for i in range(count):
+                cpu, _, offset, size, *_ = entry.unpack_from(data, 8 + i * entry.size)
+                if cpu == expected:
+                    require(size >= 8 and offset + size <= len(data), f"{label}: truncated Mach-O slice")
+                    require(data[offset:offset + 8] == struct.pack("<II", 0xFEEDFACF, expected), f"{label}: wrong Mach-O slice")
+                    return
+            raise SystemExit(f"package_release: {label} has no {spec.id} slice")
         require(magic == b"\xcf\xfa\xed\xfe", f"{label}: expected 64-bit little-endian Mach-O")
         cputype = struct.unpack_from("<I", data, 4)[0]
-        expected = 0x0100000C if spec.id == "macos-arm64" else 0x01000007
         require(cputype == expected, f"{label}: unexpected Mach-O cputype {cputype:#x} (expected {expected:#x})")
 
 
@@ -372,8 +400,11 @@ def stage(
     shutil.copyfile(game_bin, out_dir / spec.game_name)
     shutil.copyfile(ROOT / "LICENSE", out_dir / "LICENSE")
 
+    # Prior per-build instructions target the Windows x64 package only.
     readme_src = readme_override or (ROOT / f"research/development{build}/README.txt")
-    if readme_src.is_file():
+    if readme_override is not None:
+        require(readme_src.is_file(), f"Missing README override: {readme_src}")
+    if readme_override is not None or (spec.id == "windows-x64" and readme_src.is_file()):
         shutil.copyfile(readme_src, out_dir / "README.txt")
     else:
         (out_dir / "README.txt").write_bytes(render_fallback_readme(build, spec))
@@ -411,10 +442,13 @@ def stage(
         copy_optional_eos(eos_dir, out_dir, spec)
 
 
-def verify(out_dir: Path, zip_name: str, spec: PlatformSpec) -> tuple[str, str]:
+def verify(out_dir: Path, zip_name: str, spec: PlatformSpec, *, build: int | None = None) -> tuple[str, str]:
     manifest_path = out_dir / "manifest.json"
     require(manifest_path.is_file(), f"Missing manifest.json in {out_dir}")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if build is not None:
+        require(manifest.get("build_number") == build and manifest.get("build") == f"Development {build}",
+                f"Expected Development {build} in {manifest_path}")
     require(manifest.get("platform") == spec.id, f"Manifest platform mismatch: {manifest.get('platform')!r}")
     expected_payload = set(spec.payload_files)
     require(set(manifest["files"]) == expected_payload, f"Unexpected manifest file list: {sorted(manifest['files'])}")
@@ -499,7 +533,7 @@ def main(argv: list[str] | None = None) -> int:
             overwrite=args.overwrite,
         )
 
-    commit, archive_sha = verify(out_dir, zip_name, spec)
+    commit, archive_sha = verify(out_dir, zip_name, spec, build=args.build)
     print(f"{commit}  {archive_sha}  {zip_name}")
     return 0
 

@@ -18,8 +18,8 @@ What it does:
      `~/.playopenallies-update-key/primary.xml` (or `backup.xml` with `--use-backup-key`,
      or `--signing-key` for isolated local tests) and verifies the signature against
      `crates/aa-updater/keys/public-keys.xml` (in pure Python and, on Windows, in .NET).
-  4. In non-dry-run mode, atomically writes `<site>/site/updates/openallies.json` and
-     `<site>/site/updates/openallies.json.sig`. Never builds, uploads, or deploys anything.
+  4. Stages openallies.json and openallies.json.sig for release attachments
+     (--output-dir), the website (--site), or both. Never uploads or deploys.
 
 In `--dry-run` mode:
   - Never writes to `--site`.
@@ -43,6 +43,11 @@ import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 
+if __package__:
+    from .package_release import PLATFORMS
+else:
+    from package_release import PLATFORMS
+
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PUBLIC_KEYS = ROOT / "crates" / "aa-updater" / "keys" / "public-keys.xml"
@@ -52,14 +57,7 @@ ALLOWED_PRODUCTION_PREFIXES = (
     "https://playopenallies.com/",
     "https://github.com/haskbasirat/OpenAllies/releases/download/",
 )
-SUPPORTED_PLATFORMS = (
-    "windows-x64",
-    "windows-arm64",
-    "macos-arm64",
-    "macos-x64",
-    "linux-x64",
-    "linux-arm64",
-)
+SUPPORTED_PLATFORMS = tuple(PLATFORMS)
 MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024  # 1 GiB (matches aa-updater MAX_ARCHIVE_BYTES)
 SHA256_DIGEST_INFO = bytes.fromhex("3031300d060960864801650304020105000420")
 PRIVATE_KEY_TAGS = {"d", "p", "q", "dp", "dq", "inverseq"}
@@ -276,34 +274,38 @@ def sign_and_verify(
 # ------------------------------------------------------------------------------ archive discovery
 
 
-def detect_archive_platform(zip_path: Path, expected_build: int) -> str | None:
-    """Infer platform id from internal manifest.json or filename suffix, checking integrity."""
-    platform_id: str | None = None
+def detect_archive_platform(zip_path: Path, expected_build: int) -> str:
+    """Check the shipped manifest, not just an archive filename."""
+    if not 0 < zip_path.stat().st_size <= MAX_ARCHIVE_BYTES:
+        fail(f"{zip_path.name}: unexpected size")
     with zipfile.ZipFile(zip_path, "r") as zf:
-        if "manifest.json" in zf.namelist():
-            manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
-            if manifest.get("build_number") is not None and manifest["build_number"] != expected_build:
-                fail(f"{zip_path.name}: manifest build_number {manifest['build_number']} != {expected_build}")
-            raw_plat = str(manifest.get("platform", "")).strip()
-            if raw_plat in SUPPORTED_PLATFORMS:
-                platform_id = raw_plat
-            elif raw_plat.lower() == "windows x64":
-                platform_id = "windows-x64"
-            files_map = manifest.get("files", {})
-            if isinstance(files_map, dict):
-                for fname, expected_sha in files_map.items():
-                    if fname not in zf.namelist():
-                        fail(f"{zip_path.name}: manifest entry {fname!r} missing from archive")
-                    actual_sha = hashlib.sha256(zf.read(fname)).hexdigest()
-                    if actual_sha != expected_sha:
-                        fail(f"{zip_path.name}: manifest checksum mismatch for {fname!r}")
-
-    if platform_id is None:
-        lower = zip_path.name.lower()
-        for plat in SUPPORTED_PLATFORMS:
-            if lower.endswith(f"-{plat}.zip"):
-                platform_id = plat
-                break
+        if zf.namelist().count("manifest.json") != 1 or zf.getinfo("manifest.json").file_size > 1 << 20:
+            fail(f"{zip_path.name}: expected one release manifest")
+        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+        if (manifest.get("build") != f"Development {expected_build}"
+                or manifest.get("build_number", expected_build) != expected_build):
+            fail(f"{zip_path.name}: manifest does not identify Development {expected_build}")
+        platform_id = str(manifest.get("platform", "")).strip()
+        if platform_id.lower() == "windows x64":
+            platform_id = "windows-x64"  # earlier local Windows packages
+        if platform_id not in PLATFORMS:
+            fail(f"{zip_path.name}: unsupported manifest platform {platform_id!r}")
+        spec = PLATFORMS[platform_id]
+        if sorted(zf.namelist()) != sorted((*spec.payload_files, "manifest.json")):
+            fail(f"{zip_path.name}: package contents do not match {platform_id}")
+        files_map = manifest.get("files")
+        if not isinstance(files_map, dict) or set(files_map) != set(spec.payload_files):
+            fail(f"{zip_path.name}: incomplete manifest")
+        for fname, expected_sha in files_map.items():
+            item = zf.getinfo(fname)
+            if item.file_size > MAX_ARCHIVE_BYTES:
+                fail(f"{zip_path.name}: entry too large: {fname}")
+            if spec.os_family != "windows" and spec.is_executable(fname) and not (item.external_attr >> 16 & 0o100):
+                fail(f"{zip_path.name}: {fname} is not executable")
+            with zf.open(item) as stream:
+                actual_sha = hashlib.file_digest(stream, "sha256").hexdigest()
+            if actual_sha != expected_sha:
+                fail(f"{zip_path.name}: manifest checksum mismatch for {fname!r}")
     return platform_id
 
 
@@ -325,7 +327,7 @@ def discover_archives(
         if not p.is_file():
             fail(f"archive not found: {p}")
         detected = detect_archive_platform(p, build)
-        if detected is not None and detected != plat:
+        if detected != plat:
             fail(f"{p.name}: manifest reports platform {detected!r}, not {plat!r}")
         if plat in found:
             fail(f"duplicate archive specified for platform {plat}")
@@ -335,7 +337,7 @@ def discover_archives(
     if not dirs_to_scan and not found:
         release_root = ROOT / "release"
         if release_root.is_dir():
-            for candidate in sorted(release_root.glob(f"Development-{build}*")):
+            for candidate in [release_root / f"Development-{build}", *sorted(release_root.glob(f"Development-{build}-*"))]:
                 if candidate.is_dir():
                     dirs_to_scan.append(candidate)
 
@@ -344,14 +346,14 @@ def discover_archives(
             fail(f"release directory not found: {folder}")
         for zpath in sorted(folder.rglob("*.zip")):
             plat = detect_archive_platform(zpath, build)
-            if plat is None:
-                continue
             if plat in found and found[plat] != zpath.resolve():
                 fail(f"duplicate archive for {plat}: {found[plat]} and {zpath}")
             found[plat] = zpath.resolve()
 
     if not found:
         fail("no platform ZIP archives found; pass --release-dir or --archive <platform>=<path>")
+    if len({path.name.lower() for path in found.values()}) != len(found):
+        fail("each platform needs a unique release attachment filename")
     return dict(sorted(found.items()))
 
 
@@ -431,6 +433,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--notes", type=Path, default=None, help="UTF-8 text file, one release note per line")
     ap.add_argument("--note", action="append", default=[], help="Inline release note line (repeatable)")
     ap.add_argument("--site", type=Path, default=None, help="Path to playopenallies-site folder")
+    ap.add_argument("--output-dir", type=Path, help="Stage signed openallies.json and openallies.json.sig locally for GitHub")
+    ap.add_argument("--require-all-platforms", action="store_true", help="Require packages for all six supported targets")
     ap.add_argument(
         "--release-dir",
         type=Path,
@@ -449,7 +453,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Base HTTPS download URL (default: https://github.com/haskbasirat/OpenAllies/releases/download/development-<build>)",
     )
-    ap.add_argument("--notes-url", default=None, help="Release notes URL (default: https://playopenallies.com/releases#dev<build>)")
+    ap.add_argument("--notes-url", default=None, help="Release notes URL (default: https://playopenallies.com/openallies#download)")
     ap.add_argument("--released", default=None, help="Release date YYYY-MM-DD (default: today UTC)")
     ap.add_argument("--channel", default="stable", help="Update channel (default: stable)")
     ap.add_argument("--name", default=None, help="Display release name (default: Development <build>)")
@@ -479,10 +483,13 @@ def main(argv: list[str] | None = None) -> int:
 
     notes = load_notes(a.notes, a.note)
     release_url_base = a.release_url_base or f"https://github.com/haskbasirat/OpenAllies/releases/download/development-{a.build}"
-    notes_url = a.notes_url or f"{SITE_URL}/releases#dev{a.build}"
+    notes_url = a.notes_url or f"{SITE_URL}/openallies#download"
     display_name = a.name or f"Development {a.build}"
 
     archives = discover_archives(a.build, a.release_dir, a.archive)
+    missing = sorted(set(SUPPORTED_PLATFORMS) - set(archives))
+    if missing and a.require_all_platforms:
+        fail("missing release archives: " + ", ".join(missing))
     now = datetime.datetime.now(datetime.timezone.utc)
     feed_bytes = build_feed(
         build=a.build,
@@ -499,20 +506,21 @@ def main(argv: list[str] | None = None) -> int:
         allow_loopback=a.allow_loopback_url,
     )
 
-    feed_path: Path | None = None
-    sig_path: Path | None = None
+    destinations = []
+    if a.output_dir is not None:
+        destinations.append(a.output_dir.resolve())
     old_feed = ""
     if a.site is not None:
         site = a.site.resolve()
         updates_dir = site / "site" / "updates"
         if not updates_dir.is_dir():
             fail(f"{site} does not contain site/updates")
+        destinations.append(updates_dir)
         feed_path = updates_dir / "openallies.json"
-        sig_path = updates_dir / "openallies.json.sig"
         if feed_path.is_file():
             old_feed = feed_path.read_text(encoding="utf-8")
-    elif not a.dry_run:
-        fail("--site is required unless --dry-run is set")
+    if not destinations and not a.dry_run:
+        fail("pass --output-dir or --site unless --dry-run is set")
 
     print(f"OpenAllies Schema 2 feed: {display_name} ({version}, build {a.build}, released {released})")
     for plat, path in archives.items():
@@ -520,7 +528,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if a.dry_run:
         print("\n--- dry run: site is NOT modified. Generated openallies.json:\n" + feed_bytes.decode("utf-8"))
-        if feed_path is not None and old_feed:
+        if old_feed:
             diff = "".join(difflib.unified_diff(
                 old_feed.splitlines(True),
                 feed_bytes.decode("utf-8").splitlines(True),
@@ -556,18 +564,20 @@ def main(argv: list[str] | None = None) -> int:
     sig_text, verified = sign_and_verify(feed_bytes, key_path, a.public_keys.resolve(), expected_label)
     print(f"signature: verified by {verified} in {a.public_keys}")
 
-    assert feed_path is not None and sig_path is not None
-    for path, data in ((feed_path, feed_bytes), (sig_path, (sig_text + "\n").encode("ascii"))):
-        tmp = path.with_name(path.name + ".publish-tmp")
-        tmp.write_bytes(data)
-        os.replace(tmp, path)
-        print(f"wrote: {path}")
+    for folder in dict.fromkeys(destinations):
+        folder.mkdir(parents=True, exist_ok=True)
+        for filename, data in (("openallies.json", feed_bytes), ("openallies.json.sig", (sig_text + "\n").encode("ascii"))):
+            path = folder / filename
+            tmp = path.with_name(path.name + ".publish-tmp")
+            tmp.write_bytes(data)
+            os.replace(tmp, path)
+            print(f"wrote: {path}")
 
     print(
         "\nNext manual steps (this tool never uploads or deploys):\n"
         f"  1. Upload each platform ZIP to the GitHub Release matching {release_url_base}\n"
-        "  2. Review the updated site/updates/openallies.json and openallies.json.sig\n"
-        "  3. Build and deploy the website manually when ready."
+        "  2. Attach openallies.json and openallies.json.sig to that release and mark it Latest.\n"
+        "  3. If using the website, publish the same pair under /updates/."
     )
     return 0
 

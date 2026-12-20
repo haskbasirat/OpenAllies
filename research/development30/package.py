@@ -62,6 +62,9 @@ def resolve_binary(explicit, candidates, label):
 
 def launcher(second):
     lines = ["@echo off", "setlocal", 'cd /d "%~dp0"']
+    if BUILD >= 43 and not second:
+        lines.extend(['start "" "%~dp0OpenAllies.exe" %*', "if errorlevel 1 pause"])
+        return ("\r\n".join(lines) + "\r\n").encode("ascii")
     if BUILD >= 38:
         lines.append('set "AA_EXPANDED_VERSION=16.1"')
     if second:
@@ -118,6 +121,8 @@ def stage(local_eos):
     }
     if BUILD >= 38:
         manifest.update(reference_release="Expanded 16.1", reference_game="1.0.5.16")
+    if BUILD >= 43:
+        manifest.update(build_number=BUILD, platform="windows-x64", platform_label="Windows x64")
     (OUT / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     with zipfile.ZipFile(OUT / ZIP, "x", allowZip64=False) as archive:
         for name in (*FILES, "manifest.json"):

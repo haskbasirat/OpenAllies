@@ -1,6 +1,5 @@
-//! Finite x87 leaves used by original52FD90 waypoint turn offsets.
-//! The tangent input is bounded by the original signed-angle result. There is
-//! no range reduction, host libm approximation, or extreme-vector fallback.
+//! Finite waypoint turn offsets. On CPUs without x87, the portable
+//! implementation keeps the same input bounds and intermediate stores.
 use crate::{Error, signed_angle};
 use aa_numeric::{Binary, Precision};
 
@@ -34,8 +33,7 @@ pub fn near_waypoint(
     finite(from.into_iter().chain(to))?;
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = precision;
-        Err(Error::UnsupportedPlatform)
+        crate::portable::near_waypoint(from, to, precision)
     }
     #[cfg(target_arch = "x86_64")]
     {
@@ -78,8 +76,7 @@ pub fn waypoint_turn_offset(
     let angle = signed_angle(from, to, precision, precision_exception_pending)?;
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = angle;
-        Err(Error::UnsupportedPlatform)
+        crate::portable::offset(radius_bits, angle, precision)
     }
     #[cfg(target_arch = "x86_64")]
     {
@@ -111,7 +108,7 @@ pub fn waypoint_turn_offset(
     }
 }
 
-/// Exact finite FSIN/FCOS results, including their64-bit significands. Used by
+/// Finite FSIN/FCOS results (native 64-bit significands on x86-64). Used by
 ///532B50 before native asymmetric binary32 stores. Values outside the native
 ///small-angle domain are rejected instead of relying on approximate reduction.
 pub fn small_sin_cos(angle: u32, precision: Precision) -> Result<(Binary, Binary), Error> {
@@ -122,7 +119,7 @@ pub fn small_sin_cos(angle: u32, precision: Precision) -> Result<(Binary, Binary
     #[cfg(not(target_arch = "x86_64"))]
     {
         let _ = precision;
-        Err(Error::UnsupportedPlatform)
+        crate::portable::sin_cos(angle)
     }
     #[cfg(target_arch = "x86_64")]
     {
@@ -153,7 +150,10 @@ pub fn small_tangent_extended(angle: &Binary, precision: Precision) -> Result<Bi
         return Err(Error::NonFiniteResult);
     }
     #[cfg(not(target_arch="x86_64"))]
-    { let _=precision;Err(Error::UnsupportedPlatform) }
+    {
+        let _ = precision;
+        crate::portable::tangent(angle)
+    }
     #[cfg(target_arch="x86_64")]
     {
         let encoded=angle.to_x87_extended_bits().ok_or(Error::NonFiniteResult)?.to_le_bytes();
@@ -242,8 +242,8 @@ pub fn recovery_angle(
     finite([radius, squared])?;
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = (precision, pending);
-        Err(Error::UnsupportedPlatform)
+        let _ = pending;
+        crate::portable::recovery(radius, squared, precision)
     }
     #[cfg(target_arch = "x86_64")]
     {

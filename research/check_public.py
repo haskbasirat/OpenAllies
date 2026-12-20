@@ -220,7 +220,11 @@ class Scanner:
         if ASSET_NAME.search(path):
             hit("asset", 0, "file name")
         if b"\0" in raw[:8000]:
-            if not ALLOWED_BINARY.match(path):
+            # Only the reviewed OpenAllies star icon belongs in the Windows resources.
+            launcher_mark = path == "crates/aa-launcher/assets/launcher.ico" and hashlib.sha256(raw).hexdigest() == (
+                "00a6e8193688f6648a9496142fcbd9bb221483ca7299a6559e0e4a0cfd08adaf"
+            )
+            if not launcher_mark and not ALLOWED_BINARY.match(path):
                 hit("asset", 0, "binary file")
             return found
         if path.endswith(("Cargo.lock", ".jpg")):

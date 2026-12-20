@@ -2,6 +2,8 @@
 //! These operations do not supply navigation, collision or movement policy.
 
 mod angle;
+#[cfg(any(test, not(target_arch = "x86_64")))]
+mod portable;
 pub use angle::{signed_angle, signed_angle_extended};
 pub mod turning;
 pub mod fast_normalize;
@@ -14,8 +16,6 @@ pub enum Error {
     Numeric(#[from] aa_numeric::Error),
     #[error("nonfinite input is outside the supported domain")]
     NonFiniteInput,
-    #[error("original x87 angle instructions require x86_64")]
-    UnsupportedPlatform,
     #[error("angle computation produced a nonfinite result")]
     NonFiniteResult,
     #[error("original lookup would read outside its table at index {0}")]

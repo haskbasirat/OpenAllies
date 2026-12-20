@@ -149,6 +149,7 @@ pub struct UiRenderer {
     pub glyphs: GlyphAtlas,
     videos: HashMap<String, VideoPlayer>,
     video_root: PathBuf,
+    movie_mounts: aa_ui::fs::DataRoot,
     seed: usize,
     last: Option<(u64, Vec<Option<AssetId<Image>>>, [u32; 2], Option<([(f32, f32); 3], bool)>, [Option<AssetId<Image>>; 2])>,
     last_video_scan: Option<(u64, bool)>,
@@ -172,6 +173,7 @@ impl UiRenderer {
             glyphs: GlyphAtlas::new(data),
             videos: HashMap::new(),
             video_root,
+            movie_mounts: aa_ui::fs::DataRoot::new(reconstruction.join("assets/original")),
             seed,
             last: None,
             last_video_scan: None,
@@ -185,13 +187,13 @@ impl UiRenderer {
         }
     }
 
-    /// The baked frame folder of a cinematic resource list.
+    /// The menu backdrop and globe have independent clocks and decoders.
     fn video(&mut self, resources: &[String]) -> &mut VideoPlayer {
         let globe = resources.iter().any(|s| s.to_ascii_lowercase().contains("aaglobe"));
         let folder = if globe { "MainMenuGlobe" } else { "MainMenu" };
         let root = self.video_root.join(folder);
         let seed = self.seed;
-        self.videos.entry(folder.to_string()).or_insert_with(|| VideoPlayer::new(&root, seed))
+        self.videos.entry(folder.to_string()).or_insert_with(|| VideoPlayer::menu(&root, &self.movie_mounts, globe, seed))
     }
 }
 
@@ -536,7 +538,7 @@ pub fn paint(
                 video_i += 1;
                 match frame {
                     Some(h) => b.quad(Some(h), v.rect, [0.0, 0.0, 1.0, 1.0], [1.0; 4], None),
-                    // no baked frames (yet): the frame stays black
+                    // First frame still loading or the source media is missing.
                     None => b.quad(None, v.rect, [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 0.0, 1.0], None),
                 }
             }

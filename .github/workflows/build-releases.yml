@@ -6,18 +6,60 @@ on:
   workflow_dispatch:
     inputs:
       build_number:
-        description: "Development build number (e.g. 43)"
-        required: true
-        default: "43"
+        description: "Expected build (optional, defaults to the launcher's build)"
+        required: false
         type: string
 
 permissions:
   contents: read
 
 jobs:
+  prepare:
+    name: Validate release inputs
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.version.outputs.build }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check build identity and release notes
+        id: version
+        shell: bash
+        env:
+          EXPECTED_BUILD: ${{ inputs.build_number }}
+        run: |
+          set -euo pipefail
+          python -B - <<'PY' >> "$GITHUB_OUTPUT"
+          from pathlib import Path
+          import os, re
+          source = Path("crates/aa-updater/src/lib.rs").read_text(encoding="utf-8")
+          build = re.search(r'pub const CURRENT_BUILD: u32 = (\d+);', source)[1]
+          version = re.search(r'pub const CURRENT_VERSION: &str = "([0-9A-Za-z.\-]+)";', source)[1]
+          if os.environ.get("EXPECTED_BUILD", "") not in ("", build):
+              raise SystemExit(f"Expected build differs from launcher build {build}.")
+          if not Path(f"research/development{build}/changes.txt").is_file():
+              raise SystemExit("Missing release notes. See docs/releases.md.")
+          print(f"build={build}")
+          print(f"version={version}")
+          PY
+      - name: Test release tools on synthetic packages
+        run: python -B research/test_release_packaging.py
+
   build:
+    needs: prepare
     name: Build ${{ matrix.platform }}
     runs-on: ${{ matrix.runs_on }}
+    env:
+      BUILD_NUMBER: ${{ needs.prepare.outputs.build }}
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+      CARGO_BUILD_JOBS: "3"
     strategy:
       fail-fast: false
       matrix:
@@ -50,11 +92,49 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Restore approved private build tables
+        shell: bash
+        env:
+          TABLES_URL: ${{ secrets.OA_BUILD_INPUTS_URL }}
+          TABLES_SHA256: ${{ secrets.OA_BUILD_INPUTS_SHA256 }}
+          INPUT_0: ${{ secrets.OA_BUILD_TABLE_0 }}
+          INPUT_1: ${{ secrets.OA_BUILD_TABLE_1 }}
+          INPUT_2: ${{ secrets.OA_BUILD_TABLE_2 }}
+          INPUT_3: ${{ secrets.OA_BUILD_TABLE_3 }}
+          INPUT_4: ${{ secrets.OA_BUILD_TABLE_4 }}
+          INPUT_5: ${{ secrets.OA_BUILD_TABLE_5 }}
+          INPUT_6: ${{ secrets.OA_BUILD_TABLE_6 }}
+          INPUT_7: ${{ secrets.OA_BUILD_TABLE_7 }}
+          INPUT_8: ${{ secrets.OA_BUILD_TABLE_8 }}
+          INPUT_9: ${{ secrets.OA_BUILD_TABLE_9 }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$INPUT_0" ]]; then
+            python -B - <<'PY'
+            import base64
+            import os
+            from pathlib import Path
+            data = "".join(os.environ[f"INPUT_{i}"] for i in range(10))
+            out = Path(os.environ["RUNNER_TEMP"]) / "tables.zip"
+            out.write_bytes(base64.b64decode(data, validate=True))
+            PY
+            python -B research/release_inputs.py --restore "$RUNNER_TEMP/tables.zip" --sha256 "$TABLES_SHA256"
+            rm -f -- "$RUNNER_TEMP/tables.zip"
+          elif [[ -n "$TABLES_URL" && -n "$TABLES_SHA256" ]]; then
+            curl --proto '=https' --fail --silent --show-error --max-filesize 8388608 \
+              --max-time 90 --output "$RUNNER_TEMP/tables.zip" --url "$TABLES_URL"
+            python -B research/release_inputs.py --restore "$RUNNER_TEMP/tables.zip" --sha256 "$TABLES_SHA256"
+          else
+            python -B research/release_inputs.py
+          fi
 
       - name: Install Linux graphics and audio development libraries
         if: runner.os == 'Linux'
@@ -70,6 +150,8 @@ jobs:
             libxi-dev \
             libxrandr-dev \
             libwayland-dev \
+            libxcb-xkb1 \
+            libxkbcommon-x11-0 \
             libxkbcommon-dev
 
       - name: Install Rust toolchain and target
@@ -106,7 +188,6 @@ jobs:
       - name: Package release archive
         shell: bash
         env:
-          BUILD_NUMBER: ${{ inputs.build_number }}
           TARGET_PLATFORM: ${{ matrix.platform }}
           TARGET_TRIPLE: ${{ matrix.target }}
           BIN_EXT: ${{ matrix.ext }}
@@ -123,10 +204,45 @@ jobs:
       - name: Upload workflow artifacts (manual review only; no GitHub Release created)
         uses: actions/upload-artifact@v4
         with:
-          name: openallies-dev-${{ inputs.build_number }}-${{ matrix.platform }}
+          name: openallies-dev-${{ needs.prepare.outputs.build }}-${{ matrix.platform }}
           path: |
-            dist/Development-${{ inputs.build_number }}-${{ matrix.platform }}/*.zip
-            dist/Development-${{ inputs.build_number }}-${{ matrix.platform }}/*.zip.sha256
-            dist/Development-${{ inputs.build_number }}-${{ matrix.platform }}/manifest.json
+            dist/Development-${{ needs.prepare.outputs.build }}-${{ matrix.platform }}/*.zip
+            dist/Development-${{ needs.prepare.outputs.build }}-${{ matrix.platform }}/*.zip.sha256
           if-no-files-found: error
           retention-days: 30
+
+  verify:
+    name: Check all six update downloads
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Collect archives and checksums
+        uses: actions/download-artifact@v4
+        with:
+          pattern: openallies-dev-${{ needs.prepare.outputs.build }}-*
+          merge-multiple: true
+          path: dist
+      - name: Preview signed-feed contents without signing or publishing
+        env:
+          BUILD_NUMBER: ${{ needs.prepare.outputs.build }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          python -B research/publish_openallies_update.py \
+            --build "$BUILD_NUMBER" --version "$VERSION" --release-dir dist \
+            --require-all-platforms --notes "research/development$BUILD_NUMBER/changes.txt" --dry-run
+      - name: Upload combined packages for owner review
+        uses: actions/upload-artifact@v4
+        with:
+          name: openallies-packages-${{ needs.prepare.outputs.build }}
+          path: |
+            dist/*.zip
+            dist/*.zip.sha256
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0

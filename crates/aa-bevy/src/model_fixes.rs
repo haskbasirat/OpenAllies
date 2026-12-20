@@ -71,7 +71,7 @@ mod tests {
         let selected=fixes.load_selected_model(&fixture.store,"Test/fixture.nif",&digest).unwrap();
         assert!(fixes.load_selected_model(&fixture.store,"Test/fixture.nif",&"00".repeat(32)).is_err());
         assert!(fixes.load_selected_model(&fixture.store,"Test/unknown.nif",&digest).is_err());
-        let converted=fixture.root.join("assets/converted/models/Test/fixture.json");
+        let converted=fixture.store.root().join("assets/converted/models/Test/fixture.json");
         let mut changed=fs::read(&converted).unwrap();changed.push(b' ');fs::write(&converted,changed).unwrap();
         //Already validated bytes remain the exact in-memory payload. Applying
         //the paired correction must not reread a changed converted file.
@@ -102,7 +102,12 @@ mod tests {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir(&root).unwrap();
-            let mut directories = vec![root.clone()];
+            // Setup can put both directories in a game folder separate from the executable.
+            let reconstruction = root.join("reconstruction");
+            let cache = root.join("assets-cache");
+            fs::create_dir(&reconstruction).unwrap();
+            fs::create_dir(&cache).unwrap();
+            let mut directories = vec![root.clone(), reconstruction.clone(), cache.clone()];
             for relative in [
                 "game",
                 "game/data",
@@ -115,7 +120,7 @@ mod tests {
                 "assets/converted/models",
                 "assets/converted/models/Test",
             ] {
-                let directory = root.join(relative);
+                let directory = reconstruction.join(relative);
                 fs::create_dir(&directory).unwrap();
                 directories.push(directory);
             }
@@ -156,7 +161,7 @@ mod tests {
                 ),
                 ("assets/original/Data/Test/fixture.nif", original.to_vec()),
             ] {
-                let path = root.join(relative);
+                let path = reconstruction.join(relative);
                 fs::write(&path, bytes).unwrap();
                 files.push(path);
             }
@@ -172,10 +177,10 @@ mod tests {
                         "team_color_mask":false,"tag_evidence":[evidence("Sg","helper")]}
                 ]
             }}});
-            let path = root.join("model-materials.json");
+            let path = cache.join("model-materials.json");
             fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
             files.push(path.clone());
-            let store = AssetStore::open(&root).unwrap();
+            let store = AssetStore::open(&reconstruction).unwrap();
             Self {
                 root,
                 files,
@@ -210,6 +215,24 @@ mod tests {
                 let _ = fs::remove_dir(path);
             }
         }
+    }
+
+    #[test]
+    fn separate_game_folder_supplies_the_audit_for_its_own_models() {
+        let fixture = Fixture::new();
+        let path = ModelFixes::discover_path(&fixture.store).unwrap();
+        assert_eq!(path, fixture.path.canonicalize().unwrap());
+        assert_eq!(ModelFixes::metadata_bytes(&fixture.store).unwrap(), fs::metadata(&path).unwrap().len());
+        ModelFixes::discover(&fixture.store).unwrap();
+    }
+
+    #[test]
+    fn separate_game_folder_does_not_bypass_manifest_validation() {
+        let mut fixture = Fixture::new();
+        fixture.document["manifest_sha256"] = json!("00".repeat(32));
+        fixture.write_document();
+        let error = ModelFixes::discover(&fixture.store).err().unwrap();
+        assert!(error.to_string().contains("Converted model catalog hash mismatch"));
     }
 
     #[test]
@@ -521,8 +544,7 @@ mod tests {
                     .to_owned()
             });
         let store = AssetStore::open(game.join("reconstruction")).unwrap();
-        let sidecar = game.join("rust-rebuild").join(SIDECAR);
-        let fixes = ModelFixes::load_path(&store, sidecar).unwrap();
+        let fixes = ModelFixes::discover(&store).unwrap();
         // Exact original assets behind the reported building texture/helper
         // issues. In particular, Sg01 is a name, not sufficient shadow evidence.
         for (source, skipped, changed) in [
@@ -808,11 +830,16 @@ fn prepared_geometry(mesh: &PreparedMesh) -> [u8; 32] {
 impl ModelFixes {
     fn discover_path(store: &AssetStore) -> Result<PathBuf> {
         let mut candidates = Vec::new();
-        if let Some(directory) = std::env::current_exe()?.parent() {
-            candidates.extend(directory.ancestors().map(|ancestor| ancestor.join(SIDECAR)));
-        }
+        // The audit belongs to this reconstruction's converted model catalog.
+        // An existing cache near the executable can belong to another install.
         if let Some(game) = store.root().parent() {
+            candidates.push(game.join(SIDECAR));
             candidates.push(game.join("rust-rebuild").join(SIDECAR));
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(directory) = exe.parent()
+        {
+            candidates.extend(directory.ancestors().map(|ancestor| ancestor.join(SIDECAR)));
         }
         for candidate in candidates {
             if candidate.try_exists()? {
@@ -827,7 +854,8 @@ impl ModelFixes {
             }
         }
         bail!(
-            "Required audited model-materials.json is missing. Install this build's assets-cache beside the executable or in rust-rebuild/assets-cache; rendering without these corrections is disabled."
+            "Missing {SIDECAR} for {}. Run setup again in the selected game folder to rebuild the model materials.",
+            store.root().display()
         )
     }
 

@@ -4,7 +4,7 @@
 //!
 //! Emulator limits (verified in research/phase8-tick/README.txt): Unicorn
 //! 2.1.4 computes FPATAN through binary64 and never raises the x87 precision
-//! flag from arithmetic. The Rust variant executes the real instructions, so
+//! flag from arithmetic. Test both the x87 and portable implementations, so
 //! every row must agree within one binary64 ulp and store the identical
 //! binary32; bit-identical 80-bit rows are counted, not required.
 use aa_numeric::Precision;
@@ -83,7 +83,6 @@ fn f80(hex: &str) -> u128 {
 }
 
 #[test]
-#[cfg(target_arch = "x86_64")]
 fn unstored_angle_matches_native_unicorn_cases() {
     let report: Value = serde_json::from_str(include_str!(
         "../../../research/phase8-tick/native-angle-extended.json"
@@ -120,7 +119,6 @@ fn unstored_angle_matches_native_unicorn_cases() {
 }
 
 #[test]
-#[cfg(target_arch = "x86_64")]
 fn unstored_angle_matches_calls_captured_in_rout_score() {
     let report: Value = serde_json::from_str(include_str!(
         "../../../research/phase8-ai/native-rout-score.json"

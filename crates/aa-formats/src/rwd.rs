@@ -242,7 +242,9 @@ impl<R: Read + Seek> RwdArchive<R> {
             return Err(ArchiveError::Invalid("truncated footer count"));
         }
         reader.seek(SeekFrom::Start(footer.offset))?;
-        let mut footer_reader = (&mut reader).take(footer.size);
+        // The directory contains many two-byte name fields. Coalesce those
+        // reads on network and mounted game folders, keeping the footer limit.
+        let mut footer_reader = io::BufReader::with_capacity(64 * 1024, &mut reader).take(footer.size);
         let file_count = u32::from_le_bytes(read_array::<4>(&mut footer_reader)?);
         // Every entry needs a length word and24 metadata bytes, even before
         // its name. Do not reserve the claimed count before reading records.

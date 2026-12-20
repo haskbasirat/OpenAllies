@@ -105,21 +105,9 @@ pub struct FxStats {
 #[derive(Resource, Clone)]
 pub struct FxData(pub Arc<FxTables>);
 
-fn find_up(rel: &str) -> Option<PathBuf> {
-    let mut starts = vec![];
-    if let Ok(exe) = std::env::current_exe() {
-        starts.push(exe);
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        starts.push(cwd);
-    }
-    starts.iter().flat_map(|s| s.ancestors()).map(|a| a.join(rel)).find(|p| p.exists())
-}
-
-/// The reconstruction folder (extracted original files).
-pub fn reconstruction_root() -> Option<PathBuf> {
-    find_up("reconstruction/assets/converted").and_then(|p| p.parent()?.parent().map(PathBuf::from))
-}
+// Sound, effects and menus must all follow the game folder selected in the
+// launcher, even when the executable is in a completely different directory.
+pub use crate::ui::reconstruction_root;
 
 struct Loaded {
     tables: Arc<FxTables>,
@@ -650,7 +638,9 @@ fn load(ids: &[String], folder: Option<&Path>) -> anyhow::Result<Loaded> {
     }
     let white = layers.len() as u16;
     layers.push(image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 255, 255, 255])));
-    let rig_dir = find_up("assets-cache/animation/RUSInfantry.rig.json").and_then(|p| p.parent().map(Path::to_path_buf));
+    let rig_dir = std::env::var_os("AA_RIGS").filter(|v| !v.is_empty()).map(PathBuf::from)
+        .or_else(|| crate::scene::resolve_game_path("assets-cache/animation/RUSInfantry.rig.json")
+            .and_then(|p| p.parent().map(Path::to_path_buf)));
     let mut bones = bones::Bones::new(rig_dir.as_deref(), reconstruction.join("assets/original/Data"));
     bones.preload_rigs();
     Ok(Loaded { tables, nif, layers, layer_index, white, reconstruction, bones, notes, seconds: start.elapsed().as_secs_f32() })

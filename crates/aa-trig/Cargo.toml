@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 aa-numeric = { path = "../aa-numeric" }
+libm = "0.2"
 thiserror.workspace = true
 
 [dev-dependencies]

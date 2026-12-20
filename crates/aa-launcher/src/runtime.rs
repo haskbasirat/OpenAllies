@@ -12,22 +12,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aa_setup::SetupStage;
-use aa_updater::{
-    ENV_UPDATE_FEED, LauncherSettings, check_game_not_running, platform_id, sha256_file_hex,
-};
+use aa_updater::{ENV_UPDATE_FEED, LauncherSettings, platform_id, sha256_file_hex};
 use anyhow::{Context, Result};
 
 /// Environment variable to suppress automatic background startup update checks in tests.
 pub const ENV_NO_AUTO_UPDATE_CHECK: &str = "OA_NO_AUTO_UPDATE_CHECK";
 
 /// Resolution presets displayed on the Settings page.
-pub const WINDOW_PRESETS: &[&str] = &[
-    "Default",
-    "1280x720",
-    "1600x900",
-    "1920x1080",
-    "2560x1440",
-];
+pub const WINDOW_PRESETS: &[&str] = &["Default", "1280x720", "1600x900", "1920x1080", "2560x1440"];
 
 /// Expected game binary filename on this platform.
 pub fn game_binary_name() -> &'static str {
@@ -67,18 +59,41 @@ pub fn default_install_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+fn local_directory(path: &Path) -> bool {
+    // A junction (Windows) can redirect cleanup just like a symbolic link.
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    meta.is_dir()
+}
+
 /// Best-effort cleanup of stale Windows self-replace backups left in `update-temp/old`.
 pub fn cleanup_stale_self_old(install_dir: &Path) {
     let update_temp = install_dir.join("update-temp");
-    if !update_temp.is_dir() {
+    let old_dir = update_temp.join("old");
+    if !local_directory(&update_temp)
+        || !local_directory(&old_dir)
+        || !matches!(update_temp.join("new").try_exists(), Ok(false))
+    {
         return;
     }
-    let old_dir = update_temp.join("old");
     if let Ok(entries) = fs::read_dir(&old_dir) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let lower = name.to_string_lossy().to_ascii_lowercase();
-            if lower.starts_with("openallies.exe.old") {
+            let backup = lower == "openallies.exe.old"
+                || lower
+                    .strip_prefix("openallies.exe.old.")
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            if backup && entry.file_type().is_ok_and(|kind| kind.is_file()) {
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -91,7 +106,13 @@ pub fn cleanup_stale_self_old(install_dir: &Path) {
 pub fn has_prepared_game_data(dir: &Path) -> bool {
     let recon = dir.join("reconstruction");
     let converted = recon.join("assets").join("converted");
-    if !converted.is_dir() {
+    // Conversion may finish before the remaining resources are installed.
+    // Avoid offering Play on a stock-only conversion. Full integrity checks
+    // remain on the worker thread used by Verify.
+    let manifest = recon
+        .join(aa_rules::runtime::RELEASE)
+        .join("game-files.sha256");
+    if !converted.is_dir() || !manifest.is_file() || !aa_rules::runtime::archive(dir).is_file() {
         return false;
     }
     let has_maps = recon
@@ -101,7 +122,10 @@ pub fn has_prepared_game_data(dir: &Path) -> bool {
         .join("index.json")
         .is_file();
     let has_original = recon.join("assets").join("original").join("Data").is_dir();
-    let has_materials = dir.join("assets-cache").join("model-materials.json").is_file()
+    let has_materials = dir
+        .join("assets-cache")
+        .join("model-materials.json")
+        .is_file()
         || dir
             .join("rust-rebuild")
             .join("assets-cache")
@@ -110,43 +134,45 @@ pub fn has_prepared_game_data(dir: &Path) -> bool {
     has_maps || has_original || has_materials
 }
 
-/// Resolves the prepared game data root from environment, settings, install folder, or parent workspace.
+/// Resolve overrides before auto-detection. The game resolves a relative
+/// launcher-settings.txt path from its installation, independent of the
+/// terminal, desktop shortcut or file manager which opened the launcher.
 pub fn resolve_game_root(install_dir: &Path, settings: &LauncherSettings) -> Option<PathBuf> {
-    if let Some(env_root) = std::env::var_os("AA_GAME_ROOT").map(PathBuf::from)
-        && has_prepared_game_data(&env_root)
-    {
-        return Some(env_root);
-    }
+    let env = ["OA_GAME_ROOT", "AA_GAME_ROOT"].map(|name| {
+        std::env::var_os(name)
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+    });
+    let cwd = std::env::current_dir().ok();
+    let install = std::path::absolute(install_dir).ok()?;
+    resolve_root_with(
+        &install,
+        settings.game_root.as_deref(),
+        env.iter().flatten().map(PathBuf::as_path),
+        cwd.as_deref(),
+    )
+}
 
-    if let Some(configured) = settings.game_root.as_deref().map(str::trim)
-        && !configured.is_empty()
-    {
-        let candidate = PathBuf::from(configured);
-        if has_prepared_game_data(&candidate) {
-            return Some(candidate);
-        }
-    }
-
-    if has_prepared_game_data(install_dir) {
-        return Some(install_dir.to_path_buf());
-    }
-
-    // Walk up ancestors of install_dir and current_dir to support running directly from a workspace build.
-    let mut starts = vec![install_dir.to_path_buf()];
-    if let Ok(cwd) = std::env::current_dir()
-        && cwd != install_dir
-    {
-        starts.push(cwd);
-    }
-    for start in starts {
-        for ancestor in start.ancestors().skip(1) {
-            if has_prepared_game_data(ancestor) {
-                return Some(ancestor.to_path_buf());
-            }
-        }
-    }
-
-    None
+fn resolve_root_with<'a>(
+    install: &Path,
+    configured: Option<&str>,
+    env_roots: impl Iterator<Item = &'a Path>,
+    cwd: Option<&Path>,
+) -> Option<PathBuf> {
+    let configured = configured
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| install.join(s));
+    env_roots
+        .map(|p| cwd.map_or_else(|| p.to_owned(), |dir| dir.join(p)))
+        .chain(configured)
+        .chain(install.ancestors().map(Path::to_owned))
+        .chain(
+            cwd.into_iter()
+                .flat_map(Path::ancestors)
+                .map(Path::to_owned),
+        )
+        .find(|root| has_prepared_game_data(root))
 }
 
 /// Resolves the prepared animation rigs directory for `game_root` / `install_dir`.
@@ -187,11 +213,24 @@ pub fn find_game_binary(install_dir: &Path) -> Option<PathBuf> {
     for ancestor in install_dir.ancestors() {
         if ancestor.join("Cargo.toml").is_file() && ancestor.join("crates").join("aa-bevy").is_dir()
         {
+            // aa-bevy is a separate Cargo workspace. Match the launcher's
+            // target triple and build profile before trying a host build.
+            if let Ok(profile) = install_dir.strip_prefix(ancestor.join("target")) {
+                let candidate = ancestor
+                    .join("crates/aa-bevy/target")
+                    .join(profile)
+                    .join(bin);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
             for rel in [
                 "target/dev30-public/release",
                 "target/dev30-public/debug",
                 "target/release",
                 "target/debug",
+                "crates/aa-bevy/target/release",
+                "crates/aa-bevy/target/debug",
             ] {
                 let candidate = ancestor.join(rel).join(bin);
                 if candidate.is_file() {
@@ -212,25 +251,41 @@ pub fn build_game_command(
     settings: &LauncherSettings,
     second_player: bool,
 ) -> Result<Command> {
+    // Spawning below changes the child's working directory. Anchor every
+    // path first, including the executable, for a relative --install-dir.
+    let game_bin = anchored(game_bin)?;
+    let install_dir = anchored(install_dir)?;
+    let game_root = anchored(game_root)?;
     let reconstruction = game_root.join("reconstruction");
-    let rigs = resolve_rigs_dir(game_root, install_dir);
+    let rigs = resolve_rigs_dir(&game_root, &install_dir);
 
-    let mut cmd = Command::new(game_bin);
+    let mut cmd = Command::new(&game_bin);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     if let Some(parent) = game_bin.parent()
         && parent.is_dir()
     {
         cmd.current_dir(parent);
     }
 
-    if reconstruction.is_dir() {
+    // The game also accepts these paths as native OS strings via its
+    // environment. Avoid feeding non-UTF-8 filenames to its text CLI.
+    if reconstruction.is_dir() && reconstruction.to_str().is_some() {
         cmd.arg("--assets").arg(&reconstruction);
     }
-    if let Some(ref rigs_dir) = rigs {
+    if let Some(ref rigs_dir) = rigs
+        && rigs_dir.to_str().is_some()
+    {
         cmd.arg("--rigs").arg(rigs_dir);
     }
 
     cmd.env("AA_EXPANDED_VERSION", "16.1");
-    cmd.env("AA_GAME_ROOT", game_root);
+    cmd.env("OA_GAME_ROOT", &game_root);
+    cmd.env("AA_GAME_ROOT", &game_root);
     cmd.env("AA_RECONSTRUCTION", &reconstruction);
     if let Some(ref rigs_dir) = rigs {
         cmd.env("AA_RIGS", rigs_dir);
@@ -272,6 +327,14 @@ pub fn build_game_command(
     Ok(cmd)
 }
 
+fn anchored(path: &Path) -> std::io::Result<PathBuf> {
+    if path.is_absolute() {
+        Ok(path.to_owned())
+    } else {
+        std::path::absolute(path)
+    }
+}
+
 /// Launches the game process and returns the tracked `Child` handle.
 pub fn launch_game(
     install_dir: &Path,
@@ -291,13 +354,24 @@ pub fn launch_game(
         .with_context(|| format!("failed to start {}", game_bin.display()))
 }
 
-/// Checks whether the game is currently running either via tracked children or binary lock probe.
+/// The updater requires write access to install files, but playing a game
+/// from a read-only location is valid. Only a sharing violation (Windows)
+/// or a busy executable (Unix) is evidence of another running process.
 pub fn poll_game_running(tracked: &mut Vec<Child>, install_dir: &Path) -> bool {
     tracked.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
     if !tracked.is_empty() {
         return true;
     }
-    check_game_not_running(install_dir).is_err()
+    fs::OpenOptions::new()
+        .write(true)
+        .open(install_dir.join(game_binary_name()))
+        .is_err_and(|e| {
+            if cfg!(windows) {
+                matches!(e.raw_os_error(), Some(32 | 33))
+            } else {
+                e.kind() == std::io::ErrorKind::ExecutableFileBusy
+            }
+        })
 }
 
 /// Spawns a detached helper invocation of this launcher executable to apply `zip_path`
@@ -312,9 +386,9 @@ pub fn spawn_self_apply_update(
     let self_exe = std::env::current_exe().context("cannot resolve current executable path")?;
     let mut cmd = Command::new(&self_exe);
     cmd.arg("--apply-update")
-        .arg(zip_path)
+        .arg(anchored(zip_path)?)
         .arg("--target")
-        .arg(install_dir)
+        .arg(anchored(install_dir)?)
         .arg("--wait-pid")
         .arg(std::process::id().to_string())
         .arg("--from")
@@ -343,12 +417,10 @@ pub fn spawn_self_apply_update(
 
 /// Starts the updated launcher binary inside `target_dir` detached from the applier process.
 pub fn spawn_restarted_launcher(target_dir: &Path) -> Result<()> {
+    let target_dir = anchored(target_dir)?;
     let exe = target_dir.join(launcher_binary_name());
     if !exe.is_file() {
-        anyhow::bail!(
-            "restarted launcher binary not found at {}",
-            exe.display()
-        );
+        anyhow::bail!("restarted launcher binary not found at {}", exe.display());
     }
     let mut cmd = Command::new(&exe);
     cmd.current_dir(target_dir)
@@ -759,6 +831,21 @@ fn read_manifest_entries(manifest_path: &Path) -> Result<Vec<ManifestEntry>, Str
             }
         }
     }
+    if entries.is_empty() {
+        return Err("The installation file list is empty.".into());
+    }
+    for entry in &mut entries {
+        // Normalize older Windows manifests on Unix. Treat the name as
+        // relative to this installation on every platform.
+        entry.path = entry.path.replace('\\', "/");
+        if entry
+            .path
+            .split('/')
+            .any(|s| matches!(s, "" | "." | "..") || s.contains(':'))
+        {
+            return Err("The installation file list contains an invalid path.".into());
+        }
+    }
     entries.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(entries)
 }
@@ -794,7 +881,7 @@ pub fn verify_install_files(
     };
 
     let manifest_len = manifest_items.as_ref().map_or(0, Vec::len);
-    let total_steps = manifest_len + 4;
+    let total_steps = manifest_len + if game_root.is_some() { 4 } else { 0 };
     let mut step = 0usize;
 
     if let Some(entries) = manifest_items {
@@ -890,22 +977,22 @@ pub fn verify_install_files(
         on_progress(VerifyProgress {
             current: step,
             total: total_steps,
-            item: "Expanded v16.1 rules and Data.rwd".to_string(),
+            item: "Game content".to_string(),
         });
         let rules_ok = match aa_rules::runtime::validate_install(root) {
             Ok(()) => {
                 rows.push(FileCheckRow {
-                    path: "Expanded v16.1 rules (121 Data files + Data.rwd)".to_string(),
+                    path: "Game content".to_string(),
                     status: CheckStatus::Ok,
                     detail: "SHA-256 verified".to_string(),
                 });
                 true
             }
-            Err(err) => {
+            Err(_) => {
                 rows.push(FileCheckRow {
-                    path: "Expanded v16.1 rules".to_string(),
+                    path: "Game content".to_string(),
                     status: CheckStatus::Failed,
-                    detail: err.to_string(),
+                    detail: "Game files are missing or damaged. Run Setup again.".to_string(),
                 });
                 false
             }
@@ -915,12 +1002,12 @@ pub fn verify_install_files(
         on_progress(VerifyProgress {
             current: step,
             total: total_steps,
-            item: "Converted models and textures".to_string(),
+            item: "Models and textures".to_string(),
         });
         let converted = root.join("reconstruction").join("assets").join("converted");
         let converted_ok = converted.join("models").is_dir() && converted.join("textures").is_dir();
         rows.push(FileCheckRow {
-            path: "reconstruction/assets/converted".to_string(),
+            path: "Models and textures".to_string(),
             status: if converted_ok {
                 CheckStatus::Ok
             } else {
@@ -929,7 +1016,7 @@ pub fn verify_install_files(
             detail: if converted_ok {
                 "Models and textures present".to_string()
             } else {
-                "Missing converted assets — run Setup".to_string()
+                "Missing files. Run Setup again.".to_string()
             },
         });
 
@@ -937,20 +1024,20 @@ pub fn verify_install_files(
         on_progress(VerifyProgress {
             current: step,
             total: total_steps,
-            item: "Animation rigs".to_string(),
+            item: "Animations".to_string(),
         });
         let rigs_ok = resolve_rigs_dir(root, install_dir).is_some();
         rows.push(FileCheckRow {
-            path: "assets-cache/animation".to_string(),
+            path: "Animations".to_string(),
             status: if rigs_ok {
                 CheckStatus::Ok
             } else {
                 CheckStatus::Warning
             },
             detail: if rigs_ok {
-                "Animation rigs present".to_string()
+                "Animation files found".to_string()
             } else {
-                "Rigs folder not found — run Setup".to_string()
+                "Missing animation files. Run Setup again.".to_string()
             },
         });
 
@@ -958,7 +1045,7 @@ pub fn verify_install_files(
         on_progress(VerifyProgress {
             current: step,
             total: total_steps,
-            item: "Map index".to_string(),
+            item: "Map catalog".to_string(),
         });
         let maps_index = root
             .join("reconstruction")
@@ -968,7 +1055,7 @@ pub fn verify_install_files(
             .join("index.json");
         let maps_ok = maps_index.is_file();
         rows.push(FileCheckRow {
-            path: "reconstruction/game/data/maps/index.json".to_string(),
+            path: "Map catalog".to_string(),
             status: if maps_ok {
                 CheckStatus::Ok
             } else {
@@ -977,7 +1064,7 @@ pub fn verify_install_files(
             detail: if maps_ok {
                 "Map catalog present".to_string()
             } else {
-                "Map index missing — run Setup".to_string()
+                "Map catalog missing. Run Setup again.".to_string()
             },
         });
 
@@ -1001,17 +1088,20 @@ pub fn verify_install_files(
 
     let headline = if failed_count == 0 && warn_count == 0 {
         if manifest_found {
-            format!(
-                "All {} manifest files and game data checks passed.",
-                manifest_checked
-            )
+            "All installation files and game data passed verification.".to_string()
         } else {
-            "Game data checks passed (no manifest.json in this folder).".to_string()
+            "Game data passed verification. No installation file list was found.".to_string()
         }
     } else if failed_count == 0 {
-        format!("Checks completed with {warn_count} warning(s).")
+        let noun = if warn_count == 1 {
+            "warning"
+        } else {
+            "warnings"
+        };
+        format!("Verification finished with {warn_count} {noun}.")
     } else {
-        format!("{failed_count} check(s) failed.")
+        let noun = if failed_count == 1 { "check" } else { "checks" };
+        format!("{failed_count} {noun} failed.")
     };
 
     VerifySummary {
@@ -1045,15 +1135,15 @@ pub fn latest_update_report(install_dir: &Path) -> Option<PathBuf> {
 /// Human-readable label for an `aa_setup::SetupStage`.
 pub fn format_stage_label(stage: SetupStage) -> &'static str {
     match stage {
-        SetupStage::ValidatingSource => "Validating source installation",
-        SetupStage::CopyingExpanded => "Copying Expanded v16.1 files",
-        SetupStage::ExtractingArchive => "Extracting Data.rwd archive",
-        SetupStage::ConvertingModels => "Converting 3D models",
-        SetupStage::ConvertingTextures => "Converting textures",
-        SetupStage::GeneratingMaterials => "Auditing model materials",
-        SetupStage::GeneratingRigs => "Generating animation rigs",
-        SetupStage::GeneratingMaps => "Indexing scenario maps",
-        SetupStage::VerifyingInstall => "Verifying finished installation",
+        SetupStage::ValidatingSource => "Checking your game folder",
+        SetupStage::CopyingExpanded => "Copying game files",
+        SetupStage::ExtractingArchive => "Unpacking game content",
+        SetupStage::ConvertingModels => "Preparing 3D models",
+        SetupStage::ConvertingTextures => "Preparing textures",
+        SetupStage::GeneratingMaterials => "Preparing materials",
+        SetupStage::GeneratingRigs => "Preparing animations",
+        SetupStage::GeneratingMaps => "Building the map catalog",
+        SetupStage::VerifyingInstall => "Verifying game files",
         SetupStage::Complete => "Setup complete",
     }
 }
@@ -1113,11 +1203,171 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/dev24-try/aa-launcher-tests")
+        let dir = std::env::temp_dir()
+            .join("aa-launcher-tests")
             .join(format!("{label}-{}-{nanos}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn prepared_root(root: &Path) {
+        let recon = root.join("reconstruction");
+        let release = recon.join(aa_rules::runtime::RELEASE);
+        fs::create_dir_all(release.join("game")).unwrap();
+        fs::write(release.join("game-files.sha256"), b"manifest").unwrap();
+        fs::write(release.join("game/data.RWD"), b"archive").unwrap();
+        fs::create_dir_all(recon.join("assets/converted")).unwrap();
+        fs::create_dir_all(recon.join("assets/original/Data")).unwrap();
+    }
+
+    #[test]
+    fn portable_install_paths_follow_the_game_root_overrides_and_settings() {
+        let root = scratch_dir("portable");
+        let install = root.join("OpenAllies Launcher");
+        let data = install.join("My content");
+        let cwd = root.join("elsewhere");
+        prepared_root(&data);
+        prepared_root(&cwd);
+        prepared_root(&install);
+        let resolve = |paths: &[&Path], setting: Option<&str>| {
+            resolve_root_with(&install, setting, paths.iter().copied(), Some(&cwd))
+        };
+        assert_eq!(resolve(&[], Some("My content")).as_ref(), Some(&data));
+        assert_eq!(resolve(&[], None).as_ref(), Some(&install));
+        assert_eq!(resolve(&[&cwd, &data], None).as_ref(), Some(&cwd));
+        assert_eq!(resolve(&[&root, &data], None).as_ref(), Some(&data));
+        let release = install
+            .join("reconstruction")
+            .join(aa_rules::runtime::RELEASE);
+        fs::remove_file(release.join("game/data.RWD")).unwrap();
+        assert!(!has_prepared_game_data(&install));
+        assert_eq!(resolve(&[], None).as_ref(), Some(&cwd));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn finds_matching_cargo_build_across_all_desktop_targets() {
+        let root = scratch_dir("desktop-targets");
+        fs::write(root.join("Cargo.toml"), b"").unwrap();
+        for triple in [
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+            "x86_64-apple-darwin",
+            "aarch64-apple-darwin",
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+        ] {
+            let target = Path::new("target").join(triple).join("release");
+            let launcher = root.join(&target);
+            let game = root.join("crates/aa-bevy").join(&target);
+            fs::create_dir_all(&launcher).unwrap();
+            fs::create_dir_all(&game).unwrap();
+            let compiled = game.join(game_binary_name());
+            fs::write(&compiled, b"game").unwrap();
+            assert_eq!(find_game_binary(&launcher), Some(compiled));
+            let packaged = launcher.join(game_binary_name());
+            fs::write(&packaged, b"game").unwrap();
+            assert_eq!(find_game_binary(&launcher), Some(packaged));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn relative_install_paths_remain_valid_after_the_game_changes_directory() {
+        let install = Path::new("OpenAllies portable");
+        let game = install.join(game_binary_name());
+        let cmd = build_game_command(&game, install, install, &LauncherSettings::default(), false)
+            .unwrap();
+        assert_eq!(
+            cmd.get_program(),
+            std::path::absolute(&game).unwrap().as_os_str()
+        );
+        for key in ["OA_GAME_ROOT", "AA_GAME_ROOT"] {
+            assert_eq!(
+                cmd.get_envs().find(|(name, _)| *name == key).unwrap().1,
+                Some(std::path::absolute(install).unwrap().as_os_str())
+            );
+        }
+    }
+
+    #[test]
+    fn a_read_only_copy_is_not_already_running() {
+        let install = scratch_dir("read-only");
+        let game = install.join(game_binary_name());
+        fs::write(&game, b"game").unwrap();
+        let original = fs::metadata(&game).unwrap().permissions();
+        let mut read_only = original.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&game, read_only).unwrap();
+        assert!(!poll_game_running(&mut Vec::new(), &install));
+        fs::set_permissions(&game, original).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _lock = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&game)
+                .unwrap();
+            assert!(poll_game_running(&mut Vec::new(), &install));
+        }
+        fs::remove_dir_all(install).unwrap();
+    }
+
+    #[test]
+    fn stale_cleanup_leaves_unrelated_files_intact() {
+        let root = scratch_dir("cleanup");
+        let old = root.join("update-temp/old");
+        fs::create_dir_all(&old).unwrap();
+        for name in [
+            "OpenAllies.exe.old",
+            "OpenAllies.exe.old.42",
+            "OpenAllies.exe.old.keep",
+        ] {
+            fs::write(old.join(name), b"test").unwrap();
+        }
+        let staging = root.join("update-temp/new");
+        fs::create_dir(&staging).unwrap();
+        cleanup_stale_self_old(&root);
+        assert!(old.join("OpenAllies.exe.old").is_file());
+        fs::remove_dir(staging).unwrap();
+        cleanup_stale_self_old(&root);
+        assert!(!old.join("OpenAllies.exe.old").exists());
+        assert!(!old.join("OpenAllies.exe.old.42").exists());
+        assert!(old.join("OpenAllies.exe.old.keep").is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_cleanup_cannot_redirect_to_another_installation() {
+        use std::os::unix::fs::symlink;
+        let root = scratch_dir("cleanup-link");
+        let remote = root.join("other/old");
+        fs::create_dir_all(&remote).unwrap();
+        let keep = remote.join("OpenAllies.exe.old");
+        fs::write(&keep, b"test").unwrap();
+        symlink(root.join("other"), root.join("update-temp")).unwrap();
+        cleanup_stale_self_old(&root);
+        assert!(keep.is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn verify_reads_windows_paths_on_any_host_and_rejects_parent_paths() {
+        let root = scratch_dir("manifest-paths");
+        let target = root.join("manifest.json");
+        fs::write(&target, r#"{"files":{"bin\\data":"abc"}}"#).unwrap();
+        assert_eq!(read_manifest_entries(&target).unwrap()[0].path, "bin/data");
+        for invalid in [
+            r#"{"files":{"../file":"abc"}}"#,
+            concat!(r#"{"files":{"C:"#, r#"/other":"abc"}}"#),
+            r#"{"files":{}}"#,
+        ] {
+            fs::write(&target, invalid).unwrap();
+            assert!(read_manifest_entries(&target).is_err());
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1200,12 +1450,27 @@ Wireless LAN adapter Wi-Fi:
         let cmd = build_game_command(&bin, &install, &game, &settings, true).unwrap();
         let envs: std::collections::HashMap<_, _> = cmd
             .get_envs()
-            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().into_owned(),
+                    v?.to_string_lossy().into_owned(),
+                ))
+            })
             .collect();
-        assert_eq!(envs.get("AA_EXPANDED_VERSION").map(String::as_str), Some("16.1"));
-        assert_eq!(envs.get("AA_BEVY_WINDOW").map(String::as_str), Some("1920x1080"));
+        assert_eq!(
+            envs.get("AA_EXPANDED_VERSION").map(String::as_str),
+            Some("16.1")
+        );
+        assert_eq!(envs.get("AA_GAME_ROOT"), envs.get("OA_GAME_ROOT"));
+        assert_eq!(
+            envs.get("AA_BEVY_WINDOW").map(String::as_str),
+            Some("1920x1080")
+        );
         assert_eq!(envs.get("AA_BEVY_VSYNC").map(String::as_str), Some("1"));
-        assert_eq!(envs.get("AA_EOS_NEW_DEVICE_ID").map(String::as_str), Some("1"));
+        assert_eq!(
+            envs.get("AA_EOS_NEW_DEVICE_ID").map(String::as_str),
+            Some("1")
+        );
         assert_eq!(
             envs.get("OA_PROFILE_DIR"),
             Some(&install.join("second-player").to_string_lossy().into_owned())

@@ -37,6 +37,8 @@ pub enum FeedError {
     UnsupportedSchema(u32),
     #[error("unexpected feed product {0:?} (expected {PRODUCT_ID:?})")]
     WrongProduct(String),
+    #[error("invalid release metadata: {0}")]
+    InvalidRelease(&'static str),
     #[error("disallowed or invalid URL {url:?}: {reason}")]
     DisallowedUrl { url: String, reason: &'static str },
     #[error("invalid asset {platform:?}: {reason}")]
@@ -211,6 +213,15 @@ impl FeedConfig {
         format!("{}.sig", self.feed_url)
     }
 
+    /// The GitHub Latest alias is reserved for the signed metadata pair.
+    /// Downloads must still use an allowed, version-specific release URL.
+    pub(crate) fn validate_feed_url(&self) -> Result<(), FeedError> {
+        if !self.is_test_mode() && self.feed_url == crate::GITHUB_FEED {
+            return Ok(());
+        }
+        self.validate_url(&self.feed_url, true)
+    }
+
     /// Whether loopback HTTP test mode is active.
     pub fn is_test_mode(&self) -> bool {
         self.test_override.is_some()
@@ -365,6 +376,14 @@ pub fn parse_and_validate_feed(
     }
     if feed.product != PRODUCT_ID {
         return Err(FeedError::WrongProduct(feed.product));
+    }
+    if feed.latest.build == 0 || feed.latest.name.trim().is_empty() {
+        return Err(FeedError::InvalidRelease(
+            "missing build number or release name",
+        ));
+    }
+    if parse_semver(&feed.latest.version).is_none() {
+        return Err(FeedError::InvalidRelease("missing or invalid version"));
     }
 
     if let Some(notes_url) = feed.latest.notes_url.as_deref() {

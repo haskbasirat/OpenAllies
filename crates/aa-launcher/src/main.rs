@@ -1,9 +1,11 @@
 //! Cross-platform OpenAllies launcher, first-run guided setup, and signed auto-updater.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
 mod cli;
+mod picker;
 mod runtime;
 mod theme;
 
@@ -46,7 +48,7 @@ fn main() -> ExitCode {
         CliAction::CheckUpdate => run_check_update(),
         CliAction::ApplyUpdate(opts) => run_apply_update(&opts),
         CliAction::Setup(opts) => run_headless_setup(&opts),
-        CliAction::Gui(opts) => run_gui(opts),
+        CliAction::Gui(opts) => run_gui(opts, None),
     }
 }
 
@@ -117,8 +119,15 @@ fn run_apply_update(args: &ApplyUpdateArgs) -> ExitCode {
             );
             println!("Report: {}", report.report_path.display());
 
-            // Clean up staged downloaded zip if it lived under update-temp/download.
-            let _ = std::fs::remove_file(&args.zip_path);
+            // Leave manually supplied archives intact. A successful automatic
+            // install only owns the specific package it staged.
+            let downloads = args.target_dir.join("update-temp/download");
+            if args.zip_path.parent() == Some(downloads.as_path())
+                && !downloads.is_symlink()
+                && !args.target_dir.join("update-temp").is_symlink()
+            {
+                let _ = std::fs::remove_file(&args.zip_path);
+            }
 
             if args.restart
                 && let Err(err) = spawn_restarted_launcher(&args.target_dir)
@@ -129,6 +138,16 @@ fn run_apply_update(args: &ApplyUpdateArgs) -> ExitCode {
         }
         Err(err) => {
             eprintln!("Update apply failed: {err}");
+            if args.restart {
+                let _ = run_gui(
+                    GuiLaunchOptions {
+                        initial_page: Some(cli::Page::Updates),
+                        install_dir: Some(args.target_dir.clone()),
+                        ..Default::default()
+                    },
+                    Some(format!("Couldn’t finish installing the update. {err}")),
+                );
+            }
             ExitCode::from(1)
         }
     }
@@ -187,17 +206,18 @@ fn run_headless_setup(args: &HeadlessSetupArgs) -> ExitCode {
     }
 }
 
-fn run_gui(opts: GuiLaunchOptions) -> ExitCode {
+fn run_gui(opts: GuiLaunchOptions, update_problem: Option<String>) -> ExitCode {
     let (win_w, win_h) = match &opts.screenshot {
         Some(sc) => (sc.width, sc.height),
-        None => (1120.0, 760.0),
+        None => (1160.0, 760.0),
     };
 
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("OpenAllies")
             .with_inner_size([win_w, win_h])
-            .with_min_inner_size([860.0, 560.0]),
+            .with_icon(theme::window_icon())
+            .with_min_inner_size([720.0, 510.0]),
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
@@ -205,7 +225,7 @@ fn run_gui(opts: GuiLaunchOptions) -> ExitCode {
     match eframe::run_native(
         "OpenAllies",
         native_options,
-        Box::new(move |cc| Ok(Box::new(app::LauncherApp::new(cc, opts)))),
+        Box::new(move |cc| Ok(Box::new(app::LauncherApp::new(cc, opts, update_problem)))),
     ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {

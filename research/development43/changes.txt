@@ -1,0 +1,6 @@
+Click or drag between launcher tabs and choose your game window size in Settings.
+The Friends panel previews the layout with sample players.
+Choose a game folder on first launch and install signed updates for your computer.
+Edit scenario triggers and named areas with undo and redo.
+See sharper minimap details, improved shadows and more accurate terrain around buildings.
+Replay battles with improved combat and movement timing.

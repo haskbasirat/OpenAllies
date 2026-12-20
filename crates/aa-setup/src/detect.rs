@@ -16,6 +16,32 @@ pub const EXPANDED_DATA_MANIFEST_SHA256: &str =
 
 pub const EXPANDED_DATA_FILE_COUNT: usize = 121;
 
+const RELEASE_FOLDER: &str = "Expanded-v16.1";
+
+/// The release is usually unpacked on Windows first. Match its names on
+/// case-sensitive volumes, then use the canonical spelling in the new copy.
+pub(crate) fn source_path(root: &Path, name: &str) -> PathBuf {
+    let exact = root.join(name);
+    if cfg!(windows) || exact.exists() {
+        return exact;
+    }
+    let mut current = root.to_owned();
+    for segment in name.split('/') {
+        let direct = current.join(segment);
+        if direct.exists() {
+            current = direct;
+            continue;
+        }
+        let Some(entry) = fs::read_dir(&current).ok().and_then(|files| {
+            files.flatten().find(|e| e.file_name().to_str().is_some_and(|s| s.eq_ignore_ascii_case(segment)))
+        }) else {
+            return exact;
+        };
+        current = entry.path();
+    }
+    current
+}
+
 /// One row from `game-files.sha256`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ManifestEntry {
@@ -114,6 +140,12 @@ pub(crate) fn parse_expanded_manifest(text: &str) -> Result<(Vec<ManifestEntry>,
 pub fn detect_sources() -> Vec<DetectedSource> {
     let mut candidates = Vec::new();
 
+    for key in ["OA_GAME_ROOT", "AA_GAME_ROOT"] {
+        if let Some(path) = std::env::var_os(key).filter(|p| !p.is_empty()) {
+            candidates.push(PathBuf::from(path));
+        }
+    }
+
     if let Ok(cwd) = std::env::current_dir() {
         push_ancestor_candidates(&cwd, &mut candidates);
     }
@@ -149,66 +181,77 @@ pub fn detect_sources() -> Vec<DetectedSource> {
                 "Games/Expanded-v16.1",
                 "Desktop/Axis & Allies Expanded",
                 "Desktop/Expanded-v16.1",
+                "Downloads/Expanded-v16.1",
+                "OpenAllies",
+                ".local/share/OpenAllies",
+                ".steam/steam/steamapps/common/Axis & Allies",
+                ".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Axis & Allies",
                 ".wine/drive_c/Program Files (x86)/Atari/Axis & Allies",
                 ".wine/drive_c/Program Files/Atari/Axis & Allies",
                 ".local/share/Steam/steamapps/common/Axis & Allies",
+                "Library/Application Support/OpenAllies",
                 "Library/Application Support/Steam/steamapps/common/Axis & Allies",
             ] {
                 candidates.push(home.join(sub));
             }
         }
     }
+    if let Some(prefix) = std::env::var_os("WINEPREFIX").map(PathBuf::from) {
+        for programs in ["Program Files (x86)", "Program Files"] {
+            candidates.push(prefix.join("drive_c").join(programs).join("Atari/Axis & Allies"));
+        }
+    }
+    if let Some(data) = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from) {
+        candidates.push(data.join("OpenAllies"));
+        candidates.push(data.join("Steam/steamapps/common/Axis & Allies"));
+    }
 
     detect_sources_in(&candidates)
 }
 
 fn push_ancestor_candidates(start: &Path, out: &mut Vec<PathBuf>) {
-    for ancestor in start.ancestors().take(5) {
-        out.push(ancestor.join("reconstruction").join("release").join("Expanded-v16.1"));
-        out.push(ancestor.join("release").join("Expanded-v16.1"));
-        out.push(ancestor.join("Expanded-v16.1"));
-        out.push(ancestor.to_path_buf());
+    out.extend(start.ancestors().take(5).map(Path::to_path_buf));
+}
+
+fn release_in(dir: &Path) -> Option<PathBuf> {
+    // A player can select the extracted game itself or its parent.
+    if dir.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.eq_ignore_ascii_case("game"))
+        && let Some(parent) = dir.parent()
+        && source_path(parent, "game-files.sha256").is_file()
+    {
+        return Some(parent.to_owned());
     }
+    if source_path(dir, "game-files.sha256").is_file() {
+        return Some(dir.to_owned());
+    }
+    [
+        dir.join("reconstruction").join(aa_rules::runtime::RELEASE),
+        dir.join(aa_rules::runtime::RELEASE),
+        dir.join(RELEASE_FOLDER),
+    ].into_iter().find(|release| release.join("game-files.sha256").is_file())
 }
 
 /// Inspect the provided candidate directories (and direct `reconstruction/release/Expanded-v16.1`
 /// subpaths), returning deduplicated valid sources ordered with Expanded 16.1 first.
 pub fn detect_sources_in(candidates: &[PathBuf]) -> Vec<DetectedSource> {
-    let mut expanded_candidates = Vec::new();
-    for dir in candidates {
-        expanded_candidates.push(dir.clone());
-        let nested = dir.join("reconstruction").join("release").join("Expanded-v16.1");
-        if nested.is_dir() {
-            expanded_candidates.push(nested);
-        }
-        let sibling = dir.join("Expanded-v16.1");
-        if sibling.is_dir() {
-            expanded_candidates.push(sibling);
-        }
-    }
-
     let mut seen = BTreeSet::new();
     let mut found = Vec::new();
-    for candidate in expanded_candidates {
+    for candidate in candidates {
         if !candidate.is_dir() {
             continue;
         }
-        let Ok(info) = validate_source(&candidate) else {
-            continue;
-        };
-        let canonical = fs::canonicalize(&info.root).unwrap_or_else(|_| info.root.clone());
-        if !seen.insert(canonical.clone()) {
+        // Multiple shortcuts, environment variables and parent directories
+        // can all identify the same release. Verify its files just once.
+        let root = release_in(candidate).unwrap_or_else(|| candidate.clone());
+        if !seen.insert(fs::canonicalize(&root).unwrap_or_else(|_| root.clone())) {
             continue;
         }
+        let Ok(info) = validate_source(&root) else {
+            continue;
+        };
         let label = match info.kind {
-            SourceKind::ExpandedV16_1 => format!(
-                "Axis & Allies: Expanded v16.1 ({})",
-                info.root.display()
-            ),
-            SourceKind::Stock2004 => format!(
-                "Axis & Allies (2004) Stock ({})",
-                info.root.display()
-            ),
+            SourceKind::ExpandedV16_1 => format!("Axis & Allies Expanded ({})", info.root.display()),
+            SourceKind::Stock2004 => format!("Axis & Allies (2004) ({})", info.root.display()),
         };
         found.push(DetectedSource {
             path: info.root,
@@ -227,52 +270,62 @@ pub fn detect_sources_in(candidates: &[PathBuf]) -> Vec<DetectedSource> {
 /// Read-only inspection distinguishing an Expanded 16.1 installation (validating all 121
 /// Data hashes against the canonical manifest) from a Stock Axis & Allies (2004) folder.
 pub fn validate_source(dir: &Path) -> Result<SourceInfo> {
-    if !dir.is_dir() {
+    if dir.as_os_str().is_empty() || !dir.is_dir() {
         return Err(SetupError::InvalidSource(format!(
-            "Source directory does not exist: {}",
+            "Choose an existing game folder. Could not find {}",
             dir.display()
         )));
     }
 
-    // 1. Check direct Expanded 16.1 layout (`game/Data.rwd` + `game/Data/` + `game-files.sha256`).
-    let direct_manifest = dir.join("game-files.sha256");
-    if direct_manifest.is_file() && dir.join("game").join("Data.rwd").is_file() {
-        return validate_expanded_root(dir);
+    if let Some(release) = release_in(dir) {
+        return validate_expanded_root(&release);
     }
 
-    // 2. Check game root containing `reconstruction/release/Expanded-v16.1/`.
-    let nested_expanded = dir.join("reconstruction").join("release").join("Expanded-v16.1");
-    if nested_expanded.join("game-files.sha256").is_file()
-        && nested_expanded.join("game").join("Data.rwd").is_file()
-    {
-        return validate_expanded_root(&nested_expanded);
-    }
-
-    // 3. Check Stock Axis & Allies (2004) layout (`Data.rwd` + `Data/`).
-    let stock_rwd = dir.join("Data.rwd");
-    let stock_data = dir.join("Data");
+    // Stock Axis & Allies (2004) layout (`Data.rwd` + `Data/`).
+    let stock_rwd = source_path(dir, "Data.rwd");
+    let stock_data = source_path(dir, "Data");
     if stock_rwd.is_file() && stock_data.is_dir() {
         return validate_stock_root(dir, stock_rwd, stock_data);
     }
 
-    // 4. Also handle `game/Data.rwd` + `game/Data/` without a manifest as stock.
-    let game_rwd = dir.join("game").join("Data.rwd");
-    let game_data = dir.join("game").join("Data");
+    // Also handle `game/Data.rwd` + `game/Data/` without a manifest as stock.
+    let game_rwd = source_path(dir, "game/Data.rwd");
+    let game_data = source_path(dir, "game/Data");
     if game_rwd.is_file() && game_data.is_dir() {
         return validate_stock_root(dir, game_rwd, game_data);
     }
 
-    Err(SetupError::InvalidSource(format!(
-        "No valid Axis & Allies installation found in {} (expected Data.rwd and Data folder, or an Expanded 16.1 folder with game-files.sha256)",
-        dir.display()
-    )))
+    Err(SetupError::InvalidSource(
+        "Choose the Axis & Allies Expanded folder containing game-files.sha256 and the game folder.".into()
+    ))
+}
+
+/// Resolve an installable source without changing the selected folders.
+/// A stock archive alone lacks the verified loose files required at startup.
+/// Reuse a complete adjacent installation or a verified target during repair.
+pub fn installation_source(source: &Path, target: &Path) -> Result<SourceInfo> {
+    let info = validate_source(source)?;
+    if info.kind == SourceKind::ExpandedV16_1 {
+        return Ok(info);
+    }
+    let sibling = source.parent().map(|dir| dir.join(RELEASE_FOLDER));
+    let installed = (!target.as_os_str().is_empty())
+        .then(|| target.join("reconstruction").join(aa_rules::runtime::RELEASE));
+    for candidate in sibling.into_iter().chain(installed) {
+        if candidate.join("game-files.sha256").is_file() {
+            return validate_expanded_root(&candidate);
+        }
+    }
+    Err(SetupError::InvalidSource(
+        "Found the original game. Choose your Axis & Allies Expanded folder containing game-files.sha256 to finish setup.".into()
+    ))
 }
 
 fn validate_expanded_root(release_dir: &Path) -> Result<SourceInfo> {
-    let manifest_path = release_dir.join("game-files.sha256");
-    let game_dir = release_dir.join("game");
-    let data_rwd = game_dir.join("Data.rwd");
-    let data_dir = game_dir.join("Data");
+    let manifest_path = source_path(release_dir, "game-files.sha256");
+    let game_dir = source_path(release_dir, "game");
+    let data_rwd = source_path(&game_dir, "Data.rwd");
+    let data_dir = source_path(&game_dir, "Data");
 
     if !data_rwd.is_file() {
         return Err(SetupError::InvalidSource(format!(
@@ -310,7 +363,7 @@ fn validate_expanded_root(release_dir: &Path) -> Result<SourceInfo> {
 
     // Verify every one of the 121 Data files (size + SHA-256).
     for row in &data_rows {
-        let path = game_dir.join(&row.rel_path);
+        let path = source_path(&game_dir, &row.rel_path);
         let bytes = fs::read(&path).map_err(|_| {
             SetupError::InvalidSource(format!("Missing Expanded 16.1 file: {}", row.rel_path))
         })?;
@@ -374,6 +427,17 @@ pub(crate) fn copy_expanded_release(
     })?;
     let (data_rows, rwd_row) = parse_expanded_manifest(&manifest_text)?;
 
+    // Keep automatic discovery fast. Only read the large archive in full
+    // when setup starts, before replacing any previously working files.
+    if let Some(expected) = &rwd_row {
+        let (size, digest) = sha256_file(&info.data_rwd)?;
+        if size != expected.size || digest != expected.sha256 {
+            return Err(SetupError::InvalidSource(
+                "Data.rwd does not match the game files. Choose a complete, unmodified installation.".into(),
+            ));
+        }
+    }
+
     struct CopyItem {
         src: PathBuf,
         dst: PathBuf,
@@ -395,27 +459,14 @@ pub(crate) fn copy_expanded_release(
         expected: rwd_row.map(|r| (r.size, r.sha256)),
     });
 
-    let mut planned_rel = BTreeSet::new();
+    // Only the manifest's verified rules files belong in the installation.
+    // Other local overrides or profile contents must stay in their source.
     for row in &data_rows {
-        planned_rel.insert(row.rel_path.to_ascii_lowercase());
         plan.push(CopyItem {
-            src: info.root.join("game").join(&row.rel_path),
+            src: source_path(&info.root, &format!("game/{}", row.rel_path)),
             dst: dest_game.join(&row.rel_path),
             expected: Some((row.size, row.sha256.clone())),
         });
-    }
-    // Also copy any additional files present under `game/Data/**`.
-    let mut extra_files = Vec::new();
-    collect_files(&info.data_dir, &info.data_dir, &mut extra_files)?;
-    for rel in extra_files {
-        let key = format!("data/{}", rel.to_ascii_lowercase());
-        if planned_rel.insert(key) {
-            plan.push(CopyItem {
-                src: info.data_dir.join(&rel),
-                dst: dest_game.join("Data").join(&rel),
-                expected: None,
-            });
-        }
     }
 
     let total = plan.len();
@@ -432,7 +483,7 @@ pub(crate) fn copy_expanded_release(
             current: index,
             total,
             message: format!(
-                "Preparing Expanded 16.1 files ({}/{})",
+                "Preparing game files ({}/{})",
                 index + 1,
                 total
             ),
@@ -470,7 +521,7 @@ pub(crate) fn copy_expanded_release(
         stage: SetupStage::CopyingExpanded,
         current: total,
         total,
-        message: format!("Expanded 16.1 files ready ({copied} copied, {skipped} verified)"),
+        message: format!("Game files ready ({copied} copied, {skipped} verified)"),
     });
     Ok((copied, skipped))
 }

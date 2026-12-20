@@ -5,7 +5,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -14,6 +14,7 @@ use thiserror::Error;
 
 use crate::CURRENT_VERSION;
 use crate::feed::is_valid_sha256_hex;
+use crate::zip_extract::ensure_update_dir;
 
 /// Maximum feed JSON payload size (256 KiB).
 pub const MAX_FEED_BYTES: u64 = 256 * 1024;
@@ -83,23 +84,14 @@ pub fn fetch_bytes(
     timeout_secs: u64,
     allow_http: bool,
 ) -> Result<Vec<u8>, HttpError> {
-    let proto = if allow_http { "=http" } else { "=https" };
-    let mut cmd = base_curl_command();
+    let mut cmd = transfer_command(allow_http);
     cmd.args([
-        "--silent",
-        "--show-error",
-        "--fail",
-        "--location",
-        "--proto",
-        proto,
-        "--proto-redir",
-        proto,
+        "--header",
+        "Cache-Control: no-cache",
         "--max-time",
         &timeout_secs.to_string(),
         "--max-filesize",
         &max_bytes.to_string(),
-        "-A",
-        &user_agent(),
         "--",
         url,
     ])
@@ -154,9 +146,9 @@ pub fn fetch_bytes(
     Ok(buf)
 }
 
-/// Streams a download to `dest` via system `curl -o`, invoking `on_progress` as written bytes grow,
+/// Streams a download beside `dest`, invoking `on_progress` as written bytes grow,
 /// supporting cancellation via `cancel`, and strictly verifying exact `expected_size` and
-/// `expected_sha256` before accepting the file. Deletes `dest` on any failure or mismatch.
+/// `expected_sha256` before publishing the file. Never truncate an existing file.
 pub fn download_verified_file(
     url: &str,
     dest: &Path,
@@ -183,33 +175,115 @@ pub fn download_verified_file(
     if let Some(parent) = dest.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent)?;
+        prepare_download_directory(parent)?;
     }
-    let _ = fs::remove_file(dest);
 
-    let proto = if allow_http { "=http" } else { "=https" };
-    let mut cmd = base_curl_command();
+    // A previous attempt may have downloaded the same release before a
+    // running game prevented installation. Verify it again before reusing it.
+    match fs::symlink_metadata(dest) {
+        Ok(meta) => {
+            if !meta.is_file()
+                || meta.len() != expected_size
+                || sha256_file_hex_cancellable(dest, cancel)? != expected_sha256
+            {
+                return Err(HttpError::Io(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("another file already exists at {}", dest.display()),
+                )));
+            }
+            on_progress(DownloadProgress {
+                downloaded_bytes: expected_size,
+                total_bytes: Some(expected_size),
+            });
+            return Ok(());
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(HttpError::Io(err)),
+    }
+
+    // A power loss must not leave a truncated file under the release name.
+    // Reserve the file ourselves so curl never follows a pre-existing link.
+    static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+    let (temp, output) = loop {
+        let seq = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+        let temp = dest.with_file_name(format!(".openallies-{}-{seq}.part", std::process::id()));
+        match File::create_new(&temp) {
+            Ok(file) => break (temp, file),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(HttpError::Io(err)),
+        }
+    };
+    let result = (|| {
+        transfer_file(
+            url,
+            &temp,
+            output,
+            expected_size,
+            allow_http,
+            cancel,
+            &mut on_progress,
+        )?;
+        let actual_sha256 = sha256_file_hex_cancellable(&temp, cancel)?;
+        if actual_sha256 != expected_sha256 {
+            return Err(HttpError::HashMismatch {
+                expected: expected_sha256.to_string(),
+                actual: actual_sha256,
+            });
+        }
+        if is_cancelled(cancel) {
+            return Err(HttpError::Cancelled);
+        }
+        fs::rename(&temp, dest)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+        return result;
+    }
+    on_progress(DownloadProgress {
+        downloaded_bytes: expected_size,
+        total_bytes: Some(expected_size),
+    });
+    Ok(())
+}
+
+fn prepare_download_directory(dir: &Path) -> std::io::Result<()> {
+    if dir.ends_with("update-temp/download") {
+        // Both the launcher and the library stage here. Check each component
+        // independently so a junction cannot redirect a later file operation.
+        ensure_update_dir(dir.parent().expect("download directory has a parent"))?;
+        ensure_update_dir(dir)
+    } else if dir.ends_with("OpenAllies-update") {
+        ensure_update_dir(dir)
+    } else {
+        fs::create_dir_all(dir)
+    }
+}
+
+fn transfer_file(
+    url: &str,
+    temp: &Path,
+    output: File,
+    expected_size: u64,
+    allow_http: bool,
+    cancel: Option<&AtomicBool>,
+    on_progress: &mut impl FnMut(DownloadProgress),
+) -> Result<(), HttpError> {
+    let mut cmd = transfer_command(allow_http);
     cmd.args([
-        "--silent",
-        "--show-error",
-        "--fail",
-        "--location",
-        "--proto",
-        proto,
-        "--proto-redir",
-        proto,
         "--connect-timeout",
         &FEED_TIMEOUT_SECS.to_string(),
+        "--speed-limit",
+        "1",
+        "--speed-time",
+        "60",
         "--max-filesize",
-        &MAX_ARCHIVE_BYTES.to_string(),
-        "-A",
-        &user_agent(),
-        "-o",
+        &expected_size.to_string(),
+        "--",
+        url,
     ])
-    .arg(dest)
-    .args(["--", url])
     .stdin(Stdio::null())
-    .stdout(Stdio::null())
+    .stdout(Stdio::from(output))
     .stderr(Stdio::piped());
 
     let mut child = cmd.spawn().map_err(HttpError::SpawnFailed)?;
@@ -221,11 +295,10 @@ pub fn download_verified_file(
             let _ = child.kill();
             let _ = child.wait();
             let _ = stderr_handle.join();
-            let _ = fs::remove_file(dest);
             return Err(HttpError::Cancelled);
         }
 
-        let written = fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+        let written = fs::metadata(temp).map(|m| m.len()).unwrap_or(0);
         if written != last_reported {
             last_reported = written;
             on_progress(DownloadProgress {
@@ -234,13 +307,12 @@ pub fn download_verified_file(
             });
         }
 
-        if written > MAX_ARCHIVE_BYTES {
+        if written > expected_size {
             let _ = child.kill();
             let _ = child.wait();
             let _ = stderr_handle.join();
-            let _ = fs::remove_file(dest);
             return Err(HttpError::SizeLimitExceeded {
-                limit: MAX_ARCHIVE_BYTES,
+                limit: expected_size,
             });
         }
 
@@ -252,53 +324,20 @@ pub fn download_verified_file(
 
     let stderr = stderr_handle.join().unwrap_or_default();
     if !status.success() {
-        let _ = fs::remove_file(dest);
         return Err(HttpError::CurlFailed {
             code: status.code(),
             stderr: stderr.trim().to_string(),
         });
     }
 
-    let actual_size = match fs::metadata(dest) {
-        Ok(m) => m.len(),
-        Err(e) => {
-            let _ = fs::remove_file(dest);
-            return Err(HttpError::Io(e));
-        }
-    };
-    if actual_size > MAX_ARCHIVE_BYTES {
-        let _ = fs::remove_file(dest);
-        return Err(HttpError::SizeLimitExceeded {
-            limit: MAX_ARCHIVE_BYTES,
-        });
-    }
+    let actual_size = fs::metadata(temp)?.len();
     if actual_size != expected_size {
-        let _ = fs::remove_file(dest);
         return Err(HttpError::SizeMismatch {
             expected: expected_size,
             actual: actual_size,
         });
     }
 
-    let actual_sha256 = match sha256_file_hex_cancellable(dest, cancel) {
-        Ok(hash) => hash,
-        Err(err) => {
-            let _ = fs::remove_file(dest);
-            return Err(err);
-        }
-    };
-    if actual_sha256 != expected_sha256 {
-        let _ = fs::remove_file(dest);
-        return Err(HttpError::HashMismatch {
-            expected: expected_sha256.to_string(),
-            actual: actual_sha256,
-        });
-    }
-
-    on_progress(DownloadProgress {
-        downloaded_bytes: expected_size,
-        total_bytes: Some(expected_size),
-    });
     Ok(())
 }
 
@@ -359,13 +398,35 @@ fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
 }
 
 fn base_curl_command() -> Command {
-    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut cmd = Command::new(CURL_BIN);
+    // Must be first: ignore per-user .curlrc options, including custom
+    // output files and extra transfers that could corrupt a signed payload.
+    cmd.arg("--disable");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+fn transfer_command(allow_http: bool) -> Command {
+    let mut cmd = base_curl_command();
+    cmd.args([
+        "--globoff",
+        "--silent",
+        "--show-error",
+        "--fail",
+        "-A",
+        &user_agent(),
+    ]);
+    if allow_http {
+        // The loopback fixture never follows redirects or uses a proxy.
+        cmd.args(["--proto", "=http", "--noproxy", "*"]);
+    } else {
+        // Release downloads redirect to GitHub's HTTPS asset service.
+        cmd.args(["--location", "--proto", "=https", "--proto-redir", "=https"]);
     }
     cmd
 }
@@ -379,4 +440,56 @@ fn spawn_stderr_reader(stderr: Option<std::process::ChildStderr>) -> thread::Joi
         let _ = err.take(4096).read_to_end(&mut buf);
         String::from_utf8_lossy(&buf).into_owned()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rechecks_cache_and_preserves_unrelated_files() {
+        let root =
+            std::env::temp_dir().join(format!("openallies-cache-test-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let downloads = root.join("update-temp/download");
+        prepare_download_directory(&downloads).unwrap();
+        let package = downloads.join("release.zip");
+        fs::write(&package, b"abc").unwrap();
+        let reuse = |expected: &[u8]| {
+            download_verified_file(
+                "unused",
+                &package,
+                3,
+                &sha256_bytes_hex(expected),
+                true,
+                None,
+                |_| {},
+            )
+        };
+        reuse(b"abc").unwrap();
+        assert!(matches!(reuse(b"xyz"), Err(HttpError::Io(_))));
+        assert_eq!(fs::read(&package).unwrap(), b"abc");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlinks_in_either_staging_component() {
+        use std::os::unix::fs::symlink;
+        let root =
+            std::env::temp_dir().join(format!("openallies-link-test-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let outside = root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        let stage = root.join("update-temp");
+        let downloads = stage.join("download");
+        symlink(&outside, &stage).unwrap();
+        assert!(prepare_download_directory(&downloads).is_err());
+        assert!(!outside.join("download").exists());
+        fs::remove_file(&stage).unwrap();
+        fs::create_dir(&stage).unwrap();
+        symlink(&outside, &downloads).unwrap();
+        assert!(prepare_download_directory(&downloads).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

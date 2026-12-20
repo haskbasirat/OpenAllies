@@ -156,6 +156,7 @@ dependencies = [
  "anyhow",
  "eframe",
  "egui-winit",
+ "embed-resource",
  "image",
  "serde",
  "serde_json",
@@ -442,6 +443,7 @@ name = "aa-trig"
 version = "0.1.0"
 dependencies = [
  "aa-numeric",
+ "libm",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

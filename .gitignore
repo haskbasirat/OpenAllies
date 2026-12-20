@@ -4,6 +4,9 @@ target/
 *.pdb
 
 # --- Local-only folders ----------------------------------------------------
+# Retired fallback art from the early launcher mockups.
+/crates/aa-launcher/assets/features.png
+/crates/aa-launcher/assets/normandy.png
 # Packaged releases and backups bundle files from the original game.
 /release/
 /backups/

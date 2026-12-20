@@ -2,12 +2,15 @@
 
 use std::path::PathBuf;
 
-/// Top-level launcher pages (5 main navigation pages plus the guided Setup view).
+/// Top-level launcher pages (shared by the launcher and its screenshot runner).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Page {
     Play,
+    Updates,
+    Editor,
     Settings,
     Online,
+    Friends,
     Files,
     About,
     Setup,
@@ -18,7 +21,10 @@ impl Page {
         match raw.trim().to_ascii_lowercase().as_str() {
             "play" | "home" => Some(Self::Play),
             "settings" | "graphics" => Some(Self::Settings),
-            "online" => Some(Self::Online),
+            "updates" => Some(Self::Updates),
+            "editor" => Some(Self::Editor),
+            "online" | "multiplayer" => Some(Self::Online),
+            "friends" => Some(Self::Friends),
             "files" => Some(Self::Files),
             "about" => Some(Self::About),
             "setup" => Some(Self::Setup),
@@ -28,10 +34,13 @@ impl Page {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Play => "Play",
+            Self::Play => "Home",
+            Self::Updates => "Updates",
+            Self::Editor => "Scenario editor",
             Self::Settings => "Settings",
-            Self::Online => "Online",
-            Self::Files => "Files",
+            Self::Online => "Multiplayer",
+            Self::Friends => "Friends",
+            Self::Files => "Game files",
             Self::About => "About",
             Self::Setup => "Setup",
         }
@@ -112,11 +121,11 @@ pub fn help_text() -> &'static str {
         "      [--wait-pid <pid>] [--from <ver>] [--to <ver>] [--restart]\n",
         "  --setup --source <dir> --target <dir> [--quiet]\n",
         "                                      Prepare game data headlessly from an install\n",
-        "  --screenshot <png_path> [--page play|settings|online|files|about|setup]\n",
+        "  --screenshot <png_path> [--page play|updates|settings|online|friends|files|about|setup|editor]\n",
         "      [--width <px>] [--height <px>] [--demo-update]\n",
         "                                      Render a page screenshot and exit\n\n",
         "Options:\n",
-        "  --page <name>                       Start GUI on play, settings, online, files, about, or setup\n",
+        "  --page <name>                       Start GUI on play, updates, settings, online, files, about, setup or editor\n",
         "  --install-dir <dir>                 Override detected installation folder\n",
         "  -V, --version                       Print launcher build version\n",
         "  -h, --help                          Show this help message\n",
@@ -186,7 +195,7 @@ where
                 let raw = next_val(&mut i, arg)?;
                 let parsed = Page::parse(&raw).ok_or_else(|| {
                     format!(
-                        "unknown --page {raw:?} (expected play, settings, online, files, about, or setup)"
+                        "unknown --page {raw:?} (expected play, updates, settings, online, files, about, setup or editor)"
                     )
                 })?;
                 page = Some(parsed);
@@ -230,8 +239,8 @@ where
     }
 
     if let Some(zip_path) = apply_zip {
-        let target_dir = target_dir
-            .ok_or_else(|| "--apply-update requires --target <dir>".to_string())?;
+        let target_dir =
+            target_dir.ok_or_else(|| "--apply-update requires --target <dir>".to_string())?;
         return Ok(CliAction::ApplyUpdate(ApplyUpdateArgs {
             zip_path,
             target_dir,
@@ -243,10 +252,8 @@ where
     }
 
     if setup_mode {
-        let source_dir =
-            source_dir.ok_or_else(|| "--setup requires --source <dir>".to_string())?;
-        let target_dir =
-            target_dir.ok_or_else(|| "--setup requires --target <dir>".to_string())?;
+        let source_dir = source_dir.ok_or_else(|| "--setup requires --source <dir>".to_string())?;
+        let target_dir = target_dir.ok_or_else(|| "--setup requires --target <dir>".to_string())?;
         return Ok(CliAction::Setup(HeadlessSetupArgs {
             source_dir,
             target_dir,
@@ -276,7 +283,10 @@ mod tests {
 
     #[test]
     fn parses_default_gui_and_pages() {
-        assert_eq!(parse_args(Vec::<String>::new()).unwrap(), CliAction::Gui(GuiLaunchOptions::default()));
+        assert_eq!(
+            parse_args(Vec::<String>::new()).unwrap(),
+            CliAction::Gui(GuiLaunchOptions::default())
+        );
         assert_eq!(
             parse_args(["--page", "online"]).unwrap(),
             CliAction::Gui(GuiLaunchOptions {
@@ -289,7 +299,10 @@ mod tests {
 
     #[test]
     fn parses_check_update_and_update_now() {
-        assert_eq!(parse_args(["--check-update"]).unwrap(), CliAction::CheckUpdate);
+        assert_eq!(
+            parse_args(["--check-update"]).unwrap(),
+            CliAction::CheckUpdate
+        );
         assert_eq!(
             parse_args(["--update-now", "--wait-pid", "4242"]).unwrap(),
             CliAction::Gui(GuiLaunchOptions {
@@ -369,7 +382,17 @@ mod tests {
 
     #[test]
     fn rejects_conflicting_modes() {
-        assert!(parse_args(["--check-update", "--setup", "--source", "a", "--target", "b"]).is_err());
+        assert!(
+            parse_args([
+                "--check-update",
+                "--setup",
+                "--source",
+                "a",
+                "--target",
+                "b"
+            ])
+            .is_err()
+        );
         assert!(parse_args(["--help"]).unwrap() == CliAction::Help);
         assert!(parse_args(["--version"]).unwrap() == CliAction::Version);
     }

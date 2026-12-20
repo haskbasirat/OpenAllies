@@ -37,7 +37,7 @@ Development 42 matches all three Expanded 16.1 battle traces, advances long comb
 | ![A selected regiment in Agrinion with 3D portrait and HUD](docs/screenshots/selection.jpg) | ![Corps HQ and entrenched Division HQs](docs/screenshots/banners.jpg) |
 | A selected regiment with 3D portrait, unit panel, and crisp minimap | Corps HQ, bunkers, and entrenched Infantry Division HQs on Southern Europe |
 | ![OpenAllies Scenario Editor](docs/screenshots/editor.jpg) | ![OpenAllies Launcher](docs/screenshots/launcher.jpg) |
-| Scenario Editor with Terrain, Height, Water, Actors, Triggers, and Named Areas | Cross-platform OpenAllies launcher with guided setup and signed auto-updater |
+| Scenario Editor with Terrain, Height, Water, Actors, Triggers, and Named Areas | [OpenAllies launcher](docs/releases.md) with guided setup, release notices and signed updates |
 
 ---
 

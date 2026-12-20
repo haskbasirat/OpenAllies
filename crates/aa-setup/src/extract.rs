@@ -1,7 +1,7 @@
 //! Pure-Rust `Data.rwd` extraction and parallel NIF model / DDS & TGA texture conversion.
 
-use crate::detect::{collect_files, write_bytes_atomic};
-use crate::{Result, SetupError, SetupProgress, SetupStage};
+use crate::detect::{collect_files, sha256_file, source_path, write_bytes_atomic};
+use crate::{Result, SetupError, SetupProgress, SetupStage, SourceInfo};
 use aa_assets::convert::{ArtIndex, Bounds as ConvertBounds, Rgba, convert_model, decode_texture};
 use aa_formats::RwdArchive;
 use image::ImageEncoder;
@@ -10,7 +10,7 @@ use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::BufWriter;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -55,6 +55,60 @@ pub(crate) fn file_stem(rel: &str) -> &str {
     }
 }
 
+/// Install optional depots only if they match the selected release manifest.
+/// Data.rwd contains the globe and single-frame menu stills. The animated
+/// backgrounds live at the same relative paths inside Video.rwd.
+pub(crate) fn extract_media(
+    info: &SourceInfo,
+    original: &Path,
+    progress: &(impl Fn(SetupProgress) + Sync),
+    cancel: &AtomicBool,
+) -> Result<Vec<String>> {
+    let mut warnings = Vec::new();
+    let Some(manifest) = &info.manifest_path else { return Ok(warnings) };
+    let text = fs::read_to_string(manifest).map_err(|source| SetupError::Io {
+        path: manifest.clone(),
+        source,
+    })?;
+    let game = info.data_rwd.parent().expect("archive has a parent");
+    for mount in ["Music", "Speech", "Video", "Skins/GBR", "Skins/GER", "Skins/JPN", "Skins/RUS", "Skins/USA"] {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(SetupError::Cancelled);
+        }
+        let name = format!("{mount}.rwd");
+        let destination = original.join(mount);
+        let archive = source_path(game, &name);
+        if !archive.is_file() {
+            if !destination.is_dir() {
+                warnings.push(format!("Optional game archive {name} is missing."));
+            }
+            continue;
+        }
+        let matches = text.trim_start_matches('\u{feff}').lines().find_map(|line| {
+            let mut fields = line.splitn(3, "  ");
+            let digest = fields.next()?;
+            let size = fields.next()?.parse::<u64>().ok()?;
+            fields.next()?.replace('\\', "/").eq_ignore_ascii_case(&name).then_some((size, digest))
+        });
+        let (size, digest) = sha256_file(&archive)?;
+        if !matches.is_some_and(|(n, sha)| n == size && sha.eq_ignore_ascii_case(&digest)) {
+            warnings.push(format!("Skipped {name} because it could not be verified."));
+            continue;
+        }
+        if mount == "Video" {
+            // Keep the two mounts separate. Don't unpack unrelated cutscenes.
+            extract_members(&archive, &destination, progress, cancel, |path, size| {
+                size <= 8 * 1024 * 1024 && ["USA", "JPN", "GER", "RUS", "GBR"].iter().any(|nation| {
+                    path.eq_ignore_ascii_case(&format!("Video/MainMenu/{nation}IntroMovie.bik"))
+                })
+            })?;
+        } else {
+            extract_rwd(&archive, &destination, progress, cancel)?;
+        }
+    }
+    Ok(warnings)
+}
+
 /// Extract all entries from `rwd_path` into `original_data_dir`, skipping files already on disk
 /// with matching byte size.
 pub(crate) fn extract_rwd(
@@ -63,21 +117,33 @@ pub(crate) fn extract_rwd(
     progress: &(impl Fn(SetupProgress) + Sync),
     cancel: &AtomicBool,
 ) -> Result<ExtractStats> {
+    extract_members(rwd_path, original_data_dir, progress, cancel, |_, _| true)
+}
+
+fn extract_members(
+    rwd_path: &Path,
+    original_data_dir: &Path,
+    progress: &(impl Fn(SetupProgress) + Sync),
+    cancel: &AtomicBool,
+    include: impl Fn(&str, u64) -> bool,
+) -> Result<ExtractStats> {
     fs::create_dir_all(original_data_dir).map_err(|source| SetupError::Io {
         path: original_data_dir.to_path_buf(),
         source,
     })?;
 
+    let label = rwd_path.file_stem().unwrap_or_default().to_string_lossy();
     let mut archive = RwdArchive::open(rwd_path)?;
-    let total = archive.entries().len();
 
     // Collect entry paths and sizes upfront so we can pre-create parent folders cleanly.
     let plan: Vec<(usize, String, u64)> = archive
         .entries()
         .iter()
         .enumerate()
+        .filter(|(_, entry)| include(entry.path(), entry.size()))
         .map(|(idx, entry)| (idx, entry.path().to_owned(), entry.size()))
         .collect();
+    let total = plan.len();
 
     let mut created_dirs = BTreeSet::new();
     let mut stats = ExtractStats::default();
@@ -91,7 +157,7 @@ pub(crate) fn extract_rwd(
                 stage: SetupStage::ExtractingArchive,
                 current: step,
                 total,
-                message: format!("Extracting Data.rwd ({}/{})", step + 1, total),
+                message: format!("Unpacking {label} ({}/{})", step + 1, total),
             });
         }
 
@@ -127,6 +193,7 @@ pub(crate) fn extract_rwd(
         })?;
         let mut writer = BufWriter::with_capacity(64 * 1024, file);
         archive.copy_entry(*entry_idx, &mut writer)?;
+        writer.flush().map_err(|source| SetupError::Io { path: target, source })?;
         stats.extracted += 1;
     }
 
@@ -135,7 +202,7 @@ pub(crate) fn extract_rwd(
         current: total,
         total,
         message: format!(
-            "Extracted Data.rwd ({} extracted, {} already up to date)",
+            "{label} ready ({} extracted, {} already up to date)",
             stats.extracted, stats.skipped
         ),
     });

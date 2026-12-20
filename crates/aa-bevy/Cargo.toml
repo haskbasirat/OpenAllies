@@ -27,6 +27,8 @@ ab_glyph = "0.2"
 anyhow = "1"
 bevy = "=0.19.1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga"] }
+# Stream menu movies from the player's installation on every desktop target.
+mercs2_bink = "=0.1.2"
 rayon = "1.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

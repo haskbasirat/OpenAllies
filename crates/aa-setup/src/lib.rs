@@ -17,7 +17,7 @@ mod shortcuts;
 
 pub use detect::{
     EXPANDED_DATA_FILE_COUNT, EXPANDED_DATA_MANIFEST_SHA256, detect_sources, detect_sources_in,
-    validate_source,
+    installation_source, validate_source,
 };
 pub use shortcuts::{SHORTCUT_DIRS_ENV, create_shortcuts, create_shortcuts_in};
 
@@ -156,12 +156,12 @@ pub fn prepare_install(
         total: 1,
         message: "Validating source installation".to_owned(),
     });
-    let info = validate_source(source)?;
+    let info = installation_source(source, target)?;
     progress(SetupProgress {
         stage: SetupStage::ValidatingSource,
         current: 1,
         total: 1,
-        message: format!("Validated {:?} source at {}", info.kind, info.root.display()),
+        message: "Game files found".to_owned(),
     });
 
     if cancel.load(Ordering::Relaxed) {
@@ -173,26 +173,36 @@ pub fn prepare_install(
         source,
     })?;
 
-    let mut warnings = Vec::new();
-    let (expanded_files_copied, expanded_files_skipped, active_rwd) = match info.kind {
-        SourceKind::ExpandedV16_1 => {
-            let (copied, skipped) = copy_expanded_release(&info, target, &progress, cancel)?;
-            let copied_rwd = target
-                .join("reconstruction")
-                .join(aa_rules::runtime::RELEASE)
-                .join("game")
-                .join("Data.rwd");
-            (copied, skipped, copied_rwd)
-        }
-        SourceKind::Stock2004 => {
-            warnings.push(
-                "Prepared from Stock Axis & Allies (2004); Expanded v16.1 rules files are not installed yet."
-                    .to_owned(),
-            );
-            (0, 0, info.data_rwd.clone())
-        }
-    };
+    let (copied, skipped) = copy_expanded_release(&info, target, &progress, cancel)?;
+    let mut sources = aa_rules::runtime::open(
+        target,
+        SourceLimits { max_member_bytes: 64 * 1024 * 1024 },
+    )?;
+    let catalog = ActorCatalog::load_v14(&mut sources)?;
+    let mut report = prepare_assets(&info, target, Some(&catalog), &progress, cancel)?;
+    aa_rules::runtime::validate_install(target)?;
+    report.expanded_files_copied = copied;
+    report.expanded_files_skipped = skipped;
+    report.expanded_verified = true;
+    write_install_report(&report)?;
+    progress(SetupProgress {
+        stage: SetupStage::Complete,
+        current: 1,
+        total: 1,
+        message: "Installation ready".to_owned(),
+    });
+    Ok(report)
+}
 
+// Asset conversion alone cannot establish a playable installation. Only
+// prepare_install can report completion after validating the runtime data.
+fn prepare_assets(
+    info: &SourceInfo,
+    target: &Path,
+    catalog: Option<&ActorCatalog>,
+    progress: &(impl Fn(SetupProgress) + Sync),
+    cancel: &AtomicBool,
+) -> Result<SetupReport> {
     let reconstruction = target.join("reconstruction");
     let original_data = reconstruction.join("assets").join("original").join("Data");
     let converted_dir = reconstruction.join("assets").join("converted");
@@ -202,10 +212,11 @@ pub fn prepare_install(
     let game_data_dir = reconstruction.join("game").join("data");
 
     // 1. Extract Data.rwd -> reconstruction/assets/original/Data/
-    let extract_stats = extract_rwd(&active_rwd, &original_data, &progress, cancel)?;
+    let extract_stats = extract_rwd(&info.data_rwd, &original_data, progress, cancel)?;
+    let warnings = extract::extract_media(info, &reconstruction.join("assets/original"), progress, cancel)?;
 
     // 2. Convert NIF models & DDS/TGA textures in parallel
-    let convert_stats = convert_assets(&original_data, &converted_dir, &progress, cancel)?;
+    let convert_stats = convert_assets(&original_data, &converted_dir, progress, cancel)?;
 
     // 3. Generate assets-cache/model-materials.json
     let materials_path = assets_cache.join("model-materials.json");
@@ -213,51 +224,31 @@ pub fn prepare_install(
         &original_data,
         &converted_models,
         &materials_path,
-        &progress,
+        progress,
         cancel,
     )?;
 
-    // 4. Open Expanded 16.1 ActorCatalog when available (for gameplay rigs + map placement types)
-    let catalog: Option<ActorCatalog> = if info.kind == SourceKind::ExpandedV16_1 {
-        match aa_rules::runtime::open(
-            target,
-            SourceLimits {
-                max_member_bytes: 64 * 1024 * 1024,
-            },
-        )
-            .and_then(|mut sources| ActorCatalog::load_v14(&mut sources))
-        {
-            Ok(cat) => Some(cat),
-            Err(err) => {
-                warnings.push(format!("Actor catalog load skipped: {err}"));
-                None
-            }
-        }
-    } else {
-        None
-    };
-
-    // 5. Generate assets-cache/animation/*.rig.json
+    // 4. Generate assets-cache/animation/*.rig.json
     let rig_stats = generate_rigs(
         &original_data,
         &converted_models,
         &animation_dir,
         &materials_doc,
-        catalog.as_ref(),
-        &progress,
+        catalog,
+        progress,
         cancel,
     )?;
 
-    // 6. Generate reconstruction/game/data/maps/index.json + maps & map-actors
+    // 5. Generate reconstruction/game/data/maps/index.json + maps & map-actors
     let maps_indexed = generate_maps(
         &original_data,
         &game_data_dir,
-        catalog.as_ref(),
-        &progress,
+        catalog,
+        progress,
         cancel,
     )?;
 
-    // 7. Verify finished installation
+    // 6. Verify generated assets
     if cancel.load(Ordering::Relaxed) {
         return Err(SetupError::Cancelled);
     }
@@ -268,12 +259,6 @@ pub fn prepare_install(
         message: "Verifying installation".to_owned(),
     });
 
-    let expanded_verified = if info.kind == SourceKind::ExpandedV16_1 {
-        aa_rules::runtime::validate_install(target)?;
-        true
-    } else {
-        false
-    };
     progress(SetupProgress {
         stage: SetupStage::VerifyingInstall,
         current: 1,
@@ -296,8 +281,8 @@ pub fn prepare_install(
         source: info.root.clone(),
         target: target.to_path_buf(),
         source_kind: info.kind,
-        expanded_files_copied,
-        expanded_files_skipped,
+        expanded_files_copied: 0,
+        expanded_files_skipped: 0,
         archive_entries_extracted: extract_stats.extracted,
         archive_entries_skipped: extract_stats.skipped,
         models_converted: convert_stats.models_converted,
@@ -314,20 +299,11 @@ pub fn prepare_install(
         rigs_generated: rig_stats.rigs_generated,
         game_rigs_generated: rig_stats.game_rigs_generated,
         maps_indexed,
-        expanded_verified,
+        expanded_verified: false,
         asset_store_verified,
         report_path: report_path.clone(),
         warnings,
     };
-
-    write_install_report(&report)?;
-
-    progress(SetupProgress {
-        stage: SetupStage::Complete,
-        current: 1,
-        total: 1,
-        message: "Installation ready".to_owned(),
-    });
 
     Ok(report)
 }
@@ -499,7 +475,7 @@ mod tests {
     }
 
     #[test]
-    fn prepare_install_synthetic_end_to_end_and_idempotent() {
+    fn prepare_install_synthetic_assets_are_idempotent_but_stock_alone_is_incomplete() {
         let root = scratch_dir("e2e-synthetic");
         let source = root.join("Source");
         let target = root.join("Target");
@@ -516,16 +492,20 @@ mod tests {
 
         let stages = Mutex::new(Vec::new());
         let cancel = AtomicBool::new(false);
-        let report = prepare_install(
+        let result = prepare_install(
             &source,
             &target,
             |p| {
                 stages.lock().unwrap().push(p.stage);
             },
             &cancel,
-        )
-        .unwrap();
+        );
+        assert!(matches!(result, Err(SetupError::InvalidSource(message)) if message.contains("game-files.sha256")));
+        assert!(!target.exists());
+        assert!(!stages.lock().unwrap().contains(&SetupStage::Complete));
 
+        let info = validate_source(&source).unwrap();
+        let report = prepare_assets(&info, &target, None, &|_| {}, &cancel).unwrap();
         assert_eq!(report.source_kind, SourceKind::Stock2004);
         assert_eq!(report.archive_entries_extracted, 3);
         assert_eq!(report.archive_entries_skipped, 0);
@@ -533,7 +513,7 @@ mod tests {
         assert_eq!(report.textures_failed, 0);
         assert!(report.asset_store_verified);
         assert!(!report.expanded_verified);
-        assert!(report.report_path.is_file());
+        assert!(!report.report_path.exists());
         assert!(target.join("reconstruction/assets/converted/textures/Art/sample.png").is_file());
         assert!(target.join("reconstruction/assets/converted/textures/Art/brick.png").is_file());
         assert!(target.join("assets-cache/model-materials.json").is_file());
@@ -545,7 +525,7 @@ mod tests {
         assert_eq!(store.maps().len(), 0);
 
         // Re-running should skip already-extracted entries and already-converted textures.
-        let second = prepare_install(&source, &target, |_| {}, &cancel).unwrap();
+        let second = prepare_assets(&info, &target, None, &|_| {}, &cancel).unwrap();
         assert_eq!(second.archive_entries_extracted, 0);
         assert_eq!(second.archive_entries_skipped, 3);
         assert_eq!(second.textures_converted, 0);
@@ -554,6 +534,80 @@ mod tests {
         // Verify source was untouched.
         assert_eq!(fs::read(source.join("Data.rwd")).unwrap(), rwd);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn setup_checks_the_manifest_even_when_the_game_folder_is_selected() {
+        let root = scratch_dir("manifest-source");
+        let game = root.join("game");
+        fs::create_dir_all(game.join("Data")).unwrap();
+        fs::write(game.join("Data.rwd"), build_synthetic_rwd(&[("a.txt", b"1")])).unwrap();
+        fs::write(root.join("game-files.sha256"), "not a valid list").unwrap();
+        assert!(validate_source(&game).is_err());
+        assert!(installation_source(&root, &root.join("target")).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn media_uses_only_verified_local_archives_and_canonical_mounts() {
+        let root = scratch_dir("media");
+        let game = root.join("game");
+        let target = root.join("assets/original");
+        fs::create_dir_all(game.join("data")).unwrap();
+        fs::create_dir_all(game.join("skins")).unwrap();
+        let rwd = build_synthetic_rwd(&[("Audio\\fixture.txt", b"ok")]);
+        for name in ["data.RWD", "Music.rwd", "speech.rwd", "skins/ger.rwd", "Profile.rwd"] {
+            fs::write(game.join(name), &rwd).unwrap();
+        }
+        let mut info = validate_source(&game).unwrap();
+        let manifest = root.join("game-files.sha256");
+        let digest = detect::sha256_bytes(&rwd);
+        let size = rwd.len();
+        fs::write(&manifest, format!(
+            "{digest}  {size}  Music.rwd\nBAD  {size}  Speech.rwd\n{digest}  {size}  skins\\GER.rwd\n{digest}  {size}  Profile.rwd\n"
+        )).unwrap();
+        info.manifest_path = Some(manifest);
+        let warnings = extract::extract_media(&info, &target, &|_| {}, &AtomicBool::new(false)).unwrap();
+        assert!(warnings.iter().any(|w| w.contains("Speech.rwd")));
+        assert_eq!(fs::read(target.join("Music/Audio/fixture.txt")).unwrap(), b"ok");
+        assert_eq!(fs::read(target.join("Skins/GER/Audio/fixture.txt")).unwrap(), b"ok");
+        assert!(!target.join("Speech").exists());
+        assert!(!target.join("Profile").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn setup_mounts_verified_menu_movies_without_overwriting_the_stills() {
+        let root = scratch_dir("menu-video");
+        let game = root.join("game");
+        let target = root.join("assets/original");
+        let movie = "Video/MainMenu/USAIntroMovie.bik";
+        fs::create_dir_all(game.join("Data")).unwrap();
+        fs::create_dir_all(target.join("Data/Video/MainMenu")).unwrap();
+        fs::write(target.join("Data").join(movie), b"still").unwrap();
+        fs::write(game.join("Data.rwd"), build_synthetic_rwd(&[(movie, b"still")])).unwrap();
+        let rwd = build_synthetic_rwd(&[
+            (movie, b"loop"),
+            ("Video/MainMenu/Other.bik", b"ignore"),
+            ("Video/Campaign/USAIntroMovie.bik", b"ignore"),
+        ]);
+        fs::write(game.join("video.RWD"), &rwd).unwrap();
+        let mut info = validate_source(&game).unwrap();
+        let manifest = root.join("game-files.sha256");
+        info.manifest_path = Some(manifest.clone());
+        let extract = || extract::extract_media(&info, &target, &|_| {}, &AtomicBool::new(false)).unwrap();
+        fs::write(&manifest, format!("BAD  {}  Video.rwd\n", rwd.len())).unwrap();
+        assert!(extract().iter().any(|warning| warning.contains("Video.rwd")));
+        assert!(!target.join("Video").exists());
+        fs::write(&manifest, format!("{}  {}  Video.rwd\n", detect::sha256_bytes(&rwd), rwd.len())).unwrap();
+        for _ in 0..2 {
+            assert!(!extract().iter().any(|warning| warning.contains("Video.rwd")));
+            assert_eq!(fs::read(target.join("Video").join(movie)).unwrap(), b"loop");
+            assert_eq!(fs::read(target.join("Data").join(movie)).unwrap(), b"still");
+            assert!(!target.join("Video/Video/MainMenu/Other.bik").exists());
+            assert!(!target.join("Video/Video/Campaign").exists());
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -592,7 +646,32 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "runs full setup against real Expanded 16.1 install into target/setup-qa-verify"]
+    #[ignore = "read-only source selection and repair preflight, set AA_GAME_ROOT"]
+    fn installed_source_preflight() {
+        let root = PathBuf::from(std::env::var_os("AA_GAME_ROOT").expect("set AA_GAME_ROOT"));
+        let recon = root.join("reconstruction");
+        let release = recon.join(aa_rules::runtime::RELEASE);
+        let game = release.join("game");
+        let candidates = [root.clone(), recon, release.clone(), game.clone()];
+        for selected in &candidates {
+            let info = installation_source(selected, &root).unwrap();
+            assert_eq!(info.root, release);
+            assert_eq!(info.kind, SourceKind::ExpandedV16_1);
+            assert_eq!(info.verified_data_files, EXPANDED_DATA_FILE_COUNT);
+        }
+        let detected = detect_sources_in(&candidates);
+        assert_eq!(detected.len(), 1);
+        assert_eq!(detected[0].path, release);
+        let manifest = fs::read_to_string(release.join("game-files.sha256")).unwrap();
+        let (_, archive) = detect::parse_expanded_manifest(&manifest).unwrap();
+        let archive = archive.expect("expected Data.rwd in the installed manifest");
+        let (size, digest) = detect::sha256_file(&game.join("Data.rwd")).unwrap();
+        assert_eq!((size, digest), (archive.size, archive.sha256));
+        aa_rules::runtime::validate_install(&root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "runs full setup against real Expanded 16.1 install in a new scratch folder"]
     fn real_expanded_v16_1_full_setup_qa() {
         let game_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let expanded_src = game_root.join("reconstruction/release/Expanded-v16.1");
@@ -602,14 +681,13 @@ mod tests {
             expanded_src.display()
         );
 
-        let target = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/setup-qa-verify");
-        let _ = fs::remove_dir_all(&target);
-        fs::create_dir_all(&target).unwrap();
+        let target = scratch_dir("full-setup");
 
         // 1. Validate source read-only.
         let info = validate_source(&expanded_src).unwrap();
         assert_eq!(info.kind, SourceKind::ExpandedV16_1);
         assert_eq!(info.verified_data_files, 121);
+        assert_eq!(installation_source(&expanded_src.join("game"), &target).unwrap().root, info.root);
 
         // 2. Run full prepare_install.
         let cancel = AtomicBool::new(false);
@@ -634,6 +712,9 @@ mod tests {
         assert_eq!(report.game_rigs_generated, 58);
         assert!(report.maps_indexed >= 70, "expected >=70 indexed maps");
         assert!(report.report_path.is_file());
+        for mount in ["Music", "Speech", "Skins/GBR", "Skins/GER", "Skins/JPN", "Skins/RUS", "Skins/USA"] {
+            assert!(target.join("reconstruction/assets/original").join(mount).is_dir());
+        }
 
         // 3. Independently verify aa_rules::runtime::validate_install and AssetStore::open
         //    plus load a real map from the freshly generated map catalog!

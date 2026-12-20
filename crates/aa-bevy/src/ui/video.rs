@@ -2,12 +2,11 @@
 //! nation parade movies behind the main menu (menu_background.tgi
 //! IntroCinematic) and the globe (MiniMenuBackground, AAGlobeBig).
 //!
-//! The original plays Bink files; the frames come from the JPEG sequences
-//! baked by research/bake_menu_video.py and research/phase8-ui/bake_globe.py
-//! into assets-cache/video/<folder>/<movie>/NNNN.jpg (same source and
-//! player rules as aa-client `menu_video.rs`: a random first movie, then the
-//! next one in authored order, each looping at its own frame rate). Frames
-//! are decoded on a worker thread and written into one image per player.
+//! Use the prepared JPEG sequences when available, otherwise stream the
+//! installed Bink files. Both formats share the same playback clock, worker
+//! thread and single reusable image per player.
+mod bink;
+
 use super::tex::{Variant, make_image};
 use bevy::prelude::*;
 use serde::Deserialize;
@@ -27,6 +26,8 @@ struct Movie {
     /// The baked sound track (research/bake_intro_video.py), if any.
     #[serde(default)]
     audio: Option<String>,
+    #[serde(skip)]
+    bink: Option<PathBuf>,
 }
 
 type Frame = (u32, u32, Vec<u8>);
@@ -56,10 +57,12 @@ fn read_index(dir: &Path) -> Vec<Movie> {
 }
 
 impl VideoPlayer {
-    /// `dir` holds index.json and one folder per movie; an absent folder
-    /// gives an empty player (drawn black).
-    pub fn new(dir: &Path, seed: usize) -> Self {
-        let movies = read_index(dir);
+    pub fn menu(dir: &Path, mounts: &aa_ui::fs::DataRoot, globe: bool, seed: usize) -> Self {
+        let mut movies = read_index(dir);
+        movies.retain(|movie| dir.join(&movie.name).join("0000.jpg").is_file());
+        if movies.is_empty() {
+            movies = bink::playlist(mounts, globe);
+        }
         let current = if movies.is_empty() { 0 } else { seed % movies.len() };
         Self { dir: dir.to_path_buf(), movies, current, started: -1.0, image: None, shown: None, pending: None, req: None, rx: None, once: false, finished: false }
     }
@@ -86,18 +89,20 @@ impl VideoPlayer {
         let (req_tx, req_rx) = mpsc::channel::<((usize, usize), PathBuf)>();
         let (img_tx, img_rx) = mpsc::channel();
         std::thread::spawn(move || {
-            while let Ok(mut job) = req_rx.recv() {
-                while let Ok(newer) = req_rx.try_recv() {
-                    job = newer;
-                }
-                let frame = std::fs::read(&job.1)
-                    .ok()
-                    .and_then(|b| image::load_from_memory_with_format(&b, image::ImageFormat::Jpeg).ok())
-                    .map(|img| {
-                        let rgba = img.to_rgba8();
-                        (rgba.width(), rgba.height(), rgba.into_raw())
-                    });
-                if img_tx.send((job.0, frame)).is_err() {
+            let mut stream = bink::Stream::default();
+            while let Ok((at, path)) = req_rx.recv() {
+                let frame = if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("bik")) {
+                    stream.frame(&path, at.1)
+                } else {
+                    std::fs::read(path)
+                        .ok()
+                        .and_then(|b| image::load_from_memory_with_format(&b, image::ImageFormat::Jpeg).ok())
+                        .map(|img| {
+                            let rgba = img.to_rgba8();
+                            (rgba.width(), rgba.height(), rgba.into_raw())
+                        })
+                };
+                if img_tx.send((at, frame)).is_err() {
                     break;
                 }
             }
@@ -155,7 +160,7 @@ impl VideoPlayer {
         if self.shown != Some(want) && self.pending.is_none() {
             if let Some(req) = &self.req {
                 let m = &self.movies[want.0];
-                let path = self.dir.join(&m.name).join(format!("{:04}.jpg", want.1));
+                let path = m.bink.clone().unwrap_or_else(|| self.dir.join(&m.name).join(format!("{:04}.jpg", want.1)));
                 if req.send((want, path)).is_ok() {
                     self.pending = Some(want);
                 }

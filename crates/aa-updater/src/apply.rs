@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -12,8 +12,8 @@ use thiserror::Error;
 
 use crate::feed::is_valid_sha256_hex;
 use crate::zip_extract::{
-    ExtractedEntry, ZipError, ZipLimits, extract_zip_file, inspect_zip_file, join_relative_path,
-    validate_entry_path,
+    ExtractedEntry, ZipError, ZipLimits, ensure_update_dir, extract_zip_reader, inspect_zip_reader,
+    is_plain_dir, join_relative_path, validate_entry_path,
 };
 
 /// Options controlling [`apply_update_archive`].
@@ -136,6 +136,7 @@ mod unix_proc {
 
     unsafe extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
+        fn getppid() -> i32;
     }
 
     // ESRCH is 3 on both Linux and macOS.
@@ -145,8 +146,16 @@ mod unix_proc {
         let Ok(pid_i32) = i32::try_from(pid) else {
             return true;
         };
+        // The launcher spawns its own updater. Once the helper is reparented,
+        // that launcher has exited even if its parent hasn't reaped it yet.
+        // SAFETY: getppid takes no arguments and returns the caller's parent PID.
+        let waiting_for_parent = unsafe { getppid() } == pid_i32;
         let deadline = Instant::now() + timeout;
         loop {
+            // SAFETY: as above.
+            if waiting_for_parent && unsafe { getppid() } != pid_i32 {
+                return true;
+            }
             // SAFETY: kill(pid, 0) checks process existence without delivering a signal.
             let rc = unsafe { kill(pid_i32, 0) };
             if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(ESRCH) {
@@ -166,7 +175,10 @@ mod unix_proc {
 pub fn check_game_not_running(install_dir: &Path) -> Result<(), ApplyError> {
     for bin_name in ["AxisAlliesBevy.exe", "AxisAlliesBevy"] {
         let candidate = install_dir.join(bin_name);
-        if candidate.is_file() && OpenOptions::new().write(true).open(&candidate).is_err() {
+        if let Ok(meta) = candidate.metadata()
+            && meta.is_file()
+            && (meta.permissions().readonly() || OpenOptions::new().write(true).open(&candidate).is_err())
+        {
             return Err(ApplyError::GameRunning);
         }
     }
@@ -191,6 +203,10 @@ pub fn is_protected_path(rel_path: &str) -> bool {
         "saves"
             | "save"
             | "savegames"
+            | "profile"
+            | "profiles"
+            | "second-player"
+            | "verification"
             | "reconstruction"
             | "assets-cache"
             | "eos"
@@ -268,8 +284,9 @@ pub fn apply_update_archive(
 
     check_game_not_running(install_dir)?;
 
-    // Pre-inspect central directory before creating staging directories or writing files.
-    let meta_entries = inspect_zip_file(archive_path, &options.zip_limits)?;
+    // Hold the same file open from inspection through extraction.
+    let mut archive = fs::File::open(archive_path)?;
+    let meta_entries = inspect_zip_reader(&mut archive, &options.zip_limits)?;
     for entry in &meta_entries {
         if is_protected_path(&entry.relative_path) {
             return Err(ApplyError::ProtectedPath(entry.relative_path.clone()));
@@ -280,20 +297,21 @@ pub fn apply_update_archive(
     let new_dir = update_temp.join("new");
     let old_dir = update_temp.join("old");
 
-    clean_dir_best_effort(&new_dir);
-    clean_dir_best_effort(&old_dir);
-    fs::create_dir_all(&new_dir)?;
-    fs::create_dir_all(&old_dir)?;
-
-    let mut extracted = match extract_zip_file(archive_path, &new_dir, &options.zip_limits) {
-        Ok(entries) => entries,
-        Err(err) => {
-            clean_dir_best_effort(&new_dir);
-            clean_dir_best_effort(&old_dir);
-            let _ = fs::remove_dir(&update_temp);
-            return Err(ApplyError::Zip(err));
-        }
+    // Never clear another installer's working tree or an interrupted backup.
+    ensure_update_dir(&update_temp)?;
+    fs::create_dir(&new_dir)?;
+    let mut stage = UpdateStage {
+        root: &update_temp,
+        new: &new_dir,
+        old: None,
     };
+    fs::create_dir(&old_dir)?;
+    stage.old = Some(&old_dir);
+    let mut extracted = extract_zip_reader(&mut archive, &new_dir, &options.zip_limits)?;
+    drop(archive);
+    if extracted.iter().all(|entry| entry.relative_path == "manifest.json") {
+        return Err(ApplyError::ManifestFailed("empty update archive".into()));
+    }
 
     // Deterministic ordering for predictable swap & reporting.
     extracted.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
@@ -301,9 +319,6 @@ pub fn apply_update_archive(
     // Double-check protected paths on extracted list.
     for entry in &extracted {
         if is_protected_path(&entry.relative_path) {
-            clean_dir_best_effort(&new_dir);
-            clean_dir_best_effort(&old_dir);
-            let _ = fs::remove_dir(&update_temp);
             return Err(ApplyError::ProtectedPath(entry.relative_path.clone()));
         }
     }
@@ -311,16 +326,22 @@ pub fn apply_update_archive(
     // Verify internal manifest.json SHA-256 entries if present.
     let manifest_path = new_dir.join("manifest.json");
     let manifest_verified = if manifest_path.is_file() {
-        if let Err(err) = verify_internal_manifest(&manifest_path, &extracted) {
-            clean_dir_best_effort(&new_dir);
-            clean_dir_best_effort(&old_dir);
-            let _ = fs::remove_dir(&update_temp);
-            return Err(err);
-        }
+        verify_internal_manifest(&manifest_path, &extracted)?;
         true
     } else {
         false
     };
+
+    // Make the Unix programs runnable before publishing any of the files.
+    // A permissions failure must leave the old installation intact.
+    #[cfg(unix)]
+    for entry in &extracted {
+        use std::os::unix::fs::PermissionsExt;
+        if should_be_executable(&entry.relative_path, entry.unix_executable) {
+            let path = join_relative_path(&new_dir, &entry.relative_path);
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+        }
+    }
 
     // Perform transactional swap with full rollback journal.
     let mut journal: Vec<SwapOp> = Vec::new();
@@ -328,7 +349,7 @@ pub fn apply_update_archive(
     let mut added_files: Vec<String> = Vec::new();
     let mut self_replaced = false;
 
-    let swap_result: Result<(), String> = (|| {
+    let swap_result: Result<PathBuf, String> = (|| {
         for entry in &extracted {
             let src = join_relative_path(&new_dir, &entry.relative_path);
             let dest = join_relative_path(install_dir, &entry.relative_path);
@@ -376,41 +397,42 @@ pub fn apply_update_archive(
                 journal.push(SwapOp::CreatedFile { dest: dest.clone() });
                 added_files.push(entry.relative_path.clone());
             }
-
-            #[cfg(unix)]
-            if should_be_executable(&entry.relative_path, entry.unix_executable) {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&dest, fs::Permissions::from_mode(0o755)).map_err(|e| {
-                    format!(
-                        "failed setting executable permissions on {}: {e}",
-                        entry.relative_path
-                    )
-                })?;
-            }
         }
-        Ok(())
+        write_update_report(
+            install_dir,
+            options,
+            &extracted,
+            &updated_files,
+            &added_files,
+            manifest_verified,
+            self_replaced,
+        )
+        .map_err(|err| format!("failed writing update report: {err}"))
     })();
 
-    if let Err(reason) = swap_result {
-        rollback(&journal);
-        clean_dir_best_effort(&new_dir);
-        clean_dir_best_effort(&old_dir);
-        let _ = fs::remove_dir(&update_temp);
-        return Err(ApplyError::SwapFailed(reason));
+    let report_path = match swap_result {
+        Ok(path) => path,
+        Err(reason) => {
+            if let Err(error) = rollback(&journal) {
+                stage.old = None;
+                return Err(io::Error::other(format!(
+                    "{reason}. Rollback failed ({error}). Backups retained at {}",
+                    old_dir.display()
+                ))
+                .into());
+            }
+            return Err(ApplyError::SwapFailed(reason));
+        }
+    };
+
+    // Leave manual ZIPs, other downloads and unrelated scratch files alone.
+    let download = update_temp.join("download");
+    if archive_path.parent() == Some(download.as_path())
+        && fs::symlink_metadata(&download).is_ok_and(|meta| is_plain_dir(&meta))
+    {
+        let _ = fs::remove_file(archive_path);
+        let _ = fs::remove_dir(&download);
     }
-
-    let report_path = write_update_report(
-        install_dir,
-        options,
-        &extracted,
-        &updated_files,
-        &added_files,
-        manifest_verified,
-        self_replaced,
-    )?;
-
-    // Remove update-temp cleanly (tolerating locked Windows OpenAllies.exe.old when self-replaced).
-    cleanup_update_temp(&update_temp, self_replaced);
 
     Ok(ApplyReport {
         report_path,
@@ -439,9 +461,9 @@ fn ensure_parent_dirs_recorded(
         cur.push(seg);
         match fs::symlink_metadata(&cur) {
             Ok(meta) => {
-                if !meta.is_dir() {
+                if !is_plain_dir(&meta) {
                     return Err(format!(
-                        "parent path component {:?} exists as a file, not a directory",
+                        "parent path component {:?} is not a regular directory",
                         cur
                     ));
                 }
@@ -522,23 +544,18 @@ fn pick_self_replace_backup_path(old_dir: &Path) -> PathBuf {
     base
 }
 
-fn rollback(journal: &[SwapOp]) {
+fn rollback(journal: &[SwapOp]) -> io::Result<()> {
+    let mut result = Ok(());
     for op in journal.iter().rev() {
-        match op {
-            SwapOp::CreatedFile { dest } => {
-                let _ = fs::remove_file(dest);
-            }
-            SwapOp::BackedUp { dest, backup } => {
-                if dest.exists() {
-                    let _ = fs::remove_file(dest);
-                }
-                let _ = fs::rename(backup, dest);
-            }
-            SwapOp::CreatedDir { dir } => {
-                let _ = fs::remove_dir(dir);
-            }
-        }
+        // Keep trying the rest of the journal even if one file is locked.
+        // rename can replace a regular file on all supported hosts.
+        result = result.and(match op {
+            SwapOp::CreatedFile { dest } => fs::remove_file(dest),
+            SwapOp::BackedUp { dest, backup } => fs::rename(backup, dest),
+            SwapOp::CreatedDir { dir } => fs::remove_dir(dir),
+        });
     }
+    result
 }
 
 struct ManifestRecord {
@@ -556,9 +573,13 @@ fn verify_internal_manifest(
     let value: serde_json::Value = serde_json::from_str(&raw)
         .map_err(|e| ApplyError::ManifestFailed(format!("invalid JSON: {e}")))?;
 
+    if value.get("files").is_some() || value.get("entries").is_some() {
+        verify_package_platform(&value, crate::platform_id())?;
+    }
     let records = parse_manifest_records(&value)?;
-    let by_path: HashMap<&str, &ExtractedEntry> = extracted
+    let mut by_path: HashMap<&str, &ExtractedEntry> = extracted
         .iter()
+        .filter(|entry| entry.relative_path != "manifest.json")
         .map(|e| (e.relative_path.as_str(), e))
         .collect();
 
@@ -582,9 +603,9 @@ fn verify_internal_manifest(
             )));
         }
 
-        let Some(actual) = by_path.get(norm.as_str()) else {
+        let Some(actual) = by_path.remove(norm.as_str()) else {
             return Err(ApplyError::ManifestFailed(format!(
-                "manifest file {:?} missing from archive",
+                "manifest file {:?} missing from archive or listed twice",
                 norm
             )));
         };
@@ -604,6 +625,28 @@ fn verify_internal_manifest(
         }
     }
 
+    if let Some(path) = by_path.keys().next() {
+        return Err(ApplyError::ManifestFailed(format!(
+            "archive file {path:?} missing from manifest"
+        )));
+    }
+    Ok(())
+}
+
+fn verify_package_platform(value: &serde_json::Value, expected: &str) -> Result<(), ApplyError> {
+    // Older packages may have no platform field, or a label such as
+    // "Windows x64". Current release archives contain the feed platform ID.
+    let Some(platform) = value.get("platform") else {
+        return Ok(());
+    };
+    let platform = platform
+        .as_str()
+        .ok_or_else(|| ApplyError::ManifestFailed("invalid platform".into()))?;
+    if !platform.replace(' ', "-").eq_ignore_ascii_case(expected) {
+        return Err(ApplyError::ManifestFailed(format!(
+            "this update is for {platform}. This launcher requires {expected}"
+        )));
+    }
     Ok(())
 }
 
@@ -720,7 +763,7 @@ fn write_update_report(
     self_replaced: bool,
 ) -> Result<PathBuf, io::Error> {
     let ver_dir = install_dir.join("verification");
-    fs::create_dir_all(&ver_dir)?;
+    ensure_update_dir(&ver_dir)?;
 
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -780,35 +823,31 @@ fn write_update_report(
         }
     }
 
-    fs::write(&report_path, body)?;
+    let mut report = fs::File::create_new(&report_path)?;
+    if let Err(error) = report.write_all(body.as_bytes()) {
+        drop(report);
+        let _ = fs::remove_file(&report_path);
+        return Err(error);
+    }
     Ok(report_path)
 }
 
-fn cleanup_update_temp(update_temp: &Path, allow_locked_self_old: bool) {
-    if fs::remove_dir_all(update_temp).is_ok() {
-        return;
-    }
-    if !allow_locked_self_old {
-        return;
-    }
-    // Best-effort recursive removal of everything except a still-running OpenAllies.exe.old.
-    clean_dir_best_effort(update_temp);
+struct UpdateStage<'a> {
+    root: &'a Path,
+    new: &'a Path,
+    old: Option<&'a Path>,
 }
 
-fn clean_dir_best_effort(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            clean_dir_best_effort(&path);
-            let _ = fs::remove_dir(&path);
-        } else {
-            let _ = fs::remove_file(&path);
+impl Drop for UpdateStage<'_> {
+    fn drop(&mut self) {
+        // Windows may defer removing a running copy of OpenAllies.exe.old
+        // until launcher startup. Only remove trees created by this update.
+        if let Some(old) = self.old {
+            let _ = fs::remove_dir_all(old);
         }
+        let _ = fs::remove_dir_all(self.new);
+        let _ = fs::remove_dir(self.root);
     }
-    let _ = fs::remove_dir(dir);
 }
 
 /// Converts seconds since Unix epoch into UTC `(year, month, day, hour, minute, second)`.
@@ -848,6 +887,122 @@ mod tests {
         dir
     }
 
+    fn payload<'a>(name: &'a str, data: &'a [u8]) -> ZipEntrySpec<'a> {
+        ZipEntrySpec {
+            name,
+            data,
+            deflate: true,
+            unix_mode: None,
+            override_crc: None,
+        }
+    }
+
+    #[test]
+    fn release_platform_must_match_os_and_architecture() {
+        let platforms = [
+            "windows-x64", "windows-arm64", "macos-x64", "macos-arm64", "linux-x64", "linux-arm64",
+        ];
+        for platform in platforms {
+            let manifest = serde_json::json!({"platform": platform});
+            for host in platforms {
+                assert_eq!(verify_package_platform(&manifest, host).is_ok(), host == platform);
+            }
+        }
+        let legacy = serde_json::json!({"platform": "Windows x64"});
+        assert!(verify_package_platform(&legacy, "windows-x64").is_ok());
+        assert!(verify_package_platform(&legacy, "windows-arm64").is_err());
+    }
+
+    #[test]
+    fn mismatched_release_or_unlisted_file_cannot_replace_launcher() {
+        let install = fresh_dir("platform-check");
+        let launcher = if cfg!(windows) { "OpenAllies.exe" } else { "OpenAllies" };
+        let original = install.join(launcher);
+        let archive = install.join("release.zip");
+        fs::write(&original, b"original").unwrap();
+        let host = crate::platform_id();
+        let other = if host == "linux-arm64" { "linux-x64" } else { "linux-arm64" };
+        for platform in [other, host] {
+            let manifest = serde_json::json!({
+                "platform": platform,
+                "files": { (launcher): sha256_bytes_hex(b"replacement") }
+            }).to_string();
+            let mut entries = vec![
+                payload(launcher, b"replacement"),
+                payload("manifest.json", manifest.as_bytes()),
+            ];
+            if platform == host {
+                entries.push(payload("extra.txt", b"unlisted"));
+            }
+            fs::write(&archive, build_zip(&entries)).unwrap();
+            let err = apply_update_archive(&archive, &install, &ApplyOptions::default()).unwrap_err();
+            assert!(matches!(err, ApplyError::ManifestFailed(_)));
+            assert_eq!(fs::read(&original).unwrap(), b"original");
+            assert!(archive.is_file());
+            assert!(!install.join("update-temp").exists());
+        }
+        let _ = fs::remove_dir_all(install);
+    }
+
+    #[test]
+    fn successful_apply_removes_only_its_own_download_and_scratch_files() {
+        let install = fresh_dir("shared-downloads");
+        let stage = install.join("update-temp");
+        let downloads = stage.join("download");
+        fs::create_dir_all(&downloads).unwrap();
+        let archive = downloads.join("new.zip");
+        let other = downloads.join("other.zip");
+        fs::write(&other, b"still downloading").unwrap();
+        fs::write(&archive, build_zip(&[payload("README.txt", b"updated")])).unwrap();
+        apply_update_archive(&archive, &install, &ApplyOptions::default()).unwrap();
+        assert!(!archive.exists());
+        assert!(!stage.join("new").exists());
+        assert!(!stage.join("old").exists());
+        assert_eq!(fs::read(other).unwrap(), b"still downloading");
+        let _ = fs::remove_dir_all(install);
+    }
+
+    #[test]
+    fn failed_report_rolls_back_and_existing_backup_is_preserved() {
+        let install = fresh_dir("report-failed");
+        let original = install.join("README.txt");
+        fs::write(&original, b"original").unwrap();
+        fs::write(install.join("verification"), b"file").unwrap();
+        let archive = install.join("release.zip");
+        fs::write(&archive, build_zip(&[payload("README.txt", b"updated")])).unwrap();
+        let err = apply_update_archive(&archive, &install, &ApplyOptions::default()).unwrap_err();
+        assert!(matches!(err, ApplyError::SwapFailed(_)));
+        assert_eq!(fs::read(&original).unwrap(), b"original");
+        assert!(!install.join("update-temp").exists());
+        let old = install.join("update-temp/old");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("README.txt"), b"prior backup").unwrap();
+        assert!(apply_update_archive(&archive, &install, &ApplyOptions::default()).is_err());
+        assert_eq!(fs::read(old.join("README.txt")).unwrap(), b"prior backup");
+        assert_eq!(fs::read(&original).unwrap(), b"original");
+        let _ = fs::remove_dir_all(install);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_updates_keep_launcher_game_and_both_script_styles_executable() {
+        use std::os::unix::fs::PermissionsExt;
+        let install = fresh_dir("unix-launchers");
+        let executables = ["OpenAllies", "AxisAlliesBevy", "start.sh", "Start.command"];
+        let mut entries: Vec<_> = executables.iter().map(|name| payload(name, b"new")).collect();
+        entries.push(payload("LICENSE", b"plain text"));
+        fs::write(install.join("OpenAllies"), b"old").unwrap();
+        let archive = install.join("release.zip");
+        fs::write(&archive, build_zip(&entries)).unwrap();
+        apply_update_archive(&archive, &install, &ApplyOptions::default()).unwrap();
+        let mode = |name| fs::metadata(install.join(name)).unwrap().permissions().mode();
+        for name in executables {
+            assert_eq!(mode(name) & 0o777, 0o755);
+        }
+        assert_eq!(mode("LICENSE") & 0o111, 0);
+        let _ = fs::remove_dir_all(install);
+    }
+
     #[test]
     fn utc_timestamp_conversion_handles_epoch_and_leap_day() {
         assert_eq!(utc_timestamp_parts(0), (1970, 1, 1, 0, 0, 0));
@@ -862,6 +1017,9 @@ mod tests {
         for protected in [
             "saves/slot1.sav",
             "Saves/auto.json",
+            "second-player/data/Films/LastFilm_1.RFM",
+            "Profile/data/Save/12.RSG",
+            "verification/update-report.txt",
             "launcher-settings.txt",
             "Launcher-Settings.txt",
             "reconstruction/data.bin",
@@ -918,8 +1076,10 @@ mod tests {
             .expect("spawn short-lived child");
 
         let pid = child.id();
+        // A zombie PID remains valid on Unix until its owner reaps it.
+        let reaper = std::thread::spawn(move || child.wait().unwrap());
         assert!(wait_for_pid(pid, Duration::from_secs(5)));
-        let _ = child.wait();
+        assert!(reaper.join().unwrap().success());
     }
 
     #[cfg(windows)]

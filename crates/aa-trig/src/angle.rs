@@ -1,5 +1,5 @@
 //! Finite x87 compatibility for original445400 ->96D780 ->97792B.
-//! Inputs/results are bits; no host asin/sin/cos approximation is used.
+//! Native x87 on x86-64. Other architectures use the portable arithmetic path.
 //! The selected PC and incoming sticky precision flag are explicit inputs.
 //! Caller x87/SSE state is saved/restored, including existing exception flags.
 
@@ -75,8 +75,12 @@ fn run(
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = (precision, precision_exception_pending, wide);
-        Err(Error::UnsupportedPlatform)
+        let value = crate::portable::angle(from, to, precision, precision_exception_pending)?;
+        if wide {
+            Ok((0, value.to_x87_extended_bits()))
+        } else {
+            Ok((value.store_f32()?, 0))
+        }
     }
     #[cfg(target_arch = "x86_64")]
     {

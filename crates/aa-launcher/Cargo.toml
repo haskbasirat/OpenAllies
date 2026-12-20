@@ -20,9 +20,12 @@ eframe = { version = "=0.33.3", default-features = false, features = ["default_f
 # Enable Wayland + X11 windowing directly via egui-winit (already in Cargo.lock) so Linux
 # builds work offline with wgpu without pulling unused OpenGL/glutin GLX bindings.
 egui-winit = { version = "=0.33.3", default-features = false, features = ["wayland", "x11"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "ico"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 webbrowser = "1"
 wgpu = { version = "27", default-features = false, features = ["std", "dx12", "metal", "vulkan", "wgsl"] }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"

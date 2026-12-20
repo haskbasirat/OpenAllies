@@ -54,6 +54,11 @@ pub const PRODUCT_ID: &str = "openallies";
 /// Production HTTPS update feed URL (signature is `<PRODUCTION_FEED>.sig`).
 pub const PRODUCTION_FEED: &str = "https://playopenallies.com/updates/openallies.json";
 
+/// Signed release attachments. GitHub resolves `latest` to the publisher's
+/// selected release. No token, API response or tag is used to authorize an update.
+pub const GITHUB_FEED: &str =
+    "https://github.com/haskbasirat/OpenAllies/releases/latest/download/openallies.json";
+
 /// Returns the compile-time platform identifier matching feed download keys.
 pub fn platform_id() -> &'static str {
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -106,10 +111,56 @@ pub enum UpdaterError {
     Apply(#[from] ApplyError),
 }
 
-/// Convenience helper combining feed + `.sig` fetch, RSA-3072 PKCS#1 v1.5 SHA-256 verification,
-/// Schema 2 policy validation, and build/version comparison.
+/// Consult both signed production feeds so a release can be discovered
+/// before a website deployment, even when the website still serves a valid
+/// older build. Tests and explicitly configured sources remain isolated.
 pub fn check_for_updates(config: &FeedConfig) -> UpdateOutcome {
-    if let Err(err) = config.validate_url(&config.feed_url, true) {
+    check_sources(config, check_one_source)
+}
+
+fn check_sources(
+    config: &FeedConfig,
+    check: impl Fn(&FeedConfig) -> UpdateOutcome + Sync,
+) -> UpdateOutcome {
+    if config.is_test_mode() || config.feed_url != PRODUCTION_FEED {
+        return check(config);
+    }
+    let github = FeedConfig {
+        feed_url: GITHUB_FEED.to_owned(),
+        ..config.clone()
+    };
+    std::thread::scope(|scope| {
+        let secondary = scope.spawn(|| check(&github));
+        let primary = check(config);
+        match secondary.join() {
+            Ok(outcome) => prefer_update(primary, outcome),
+            Err(_) => primary,
+        }
+    })
+}
+
+/// Keep the newest installable package for this specific OS and CPU.
+/// Prefer the website in a tie. Never pair metadata from one source with
+/// the signature or the archive details of the other.
+fn prefer_update(primary: UpdateOutcome, secondary: UpdateOutcome) -> UpdateOutcome {
+    use UpdateOutcome::*;
+    let prefer_secondary = match (&primary, &secondary) {
+        (Available(a), Available(b)) | (NoAssetForPlatform(a), NoAssetForPlatform(b)) => {
+            is_newer(b.build, &b.version, a.build, &a.version)
+        }
+        (Available(_), _) => false,
+        (_, Available(_)) => true,
+        (NoAssetForPlatform(_), _) => false,
+        (_, NoAssetForPlatform(_)) => true,
+        (NoUpdate, _) => false,
+        (_, NoUpdate) | (Failed(_), NotVerified(_)) => true,
+        _ => false,
+    };
+    if prefer_secondary { secondary } else { primary }
+}
+
+fn check_one_source(config: &FeedConfig) -> UpdateOutcome {
+    if let Err(err) = config.validate_feed_url() {
         return UpdateOutcome::NotVerified(err.to_string());
     }
     if let Err(err) = config.load_public_keys() {
@@ -190,11 +241,7 @@ pub fn download_and_apply(
     let download_dir = install_dir.join("update-temp").join("download");
     let archive_path = download_dir.join(&asset.name);
 
-    if let Err(err) = download_update(config, asset, &archive_path, cancel, on_progress) {
-        let _ = fs::remove_dir_all(&download_dir);
-        let _ = fs::remove_dir(install_dir.join("update-temp"));
-        return Err(err);
-    }
+    download_update(config, asset, &archive_path, cancel, on_progress)?;
 
     let mut effective_options = options.clone();
     if effective_options.from_version.is_none() {
@@ -216,6 +263,112 @@ pub fn download_and_apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PLATFORMS: [&str; 6] = [
+        "windows-x64",
+        "windows-arm64",
+        "macos-x64",
+        "macos-arm64",
+        "linux-x64",
+        "linux-arm64",
+    ];
+
+    fn release(config: &FeedConfig, build: u32) -> UpdateOutcome {
+        let downloads = PLATFORMS
+            .iter()
+            .map(|&platform| {
+                let name = format!("OpenAllies-{build}-{platform}.zip");
+                let asset = DownloadAsset {
+                    url: format!(
+                        "https://github.com/haskbasirat/OpenAllies/releases/download/development-{build}/{name}"
+                    ),
+                    name,
+                    size: 101,
+                    sha256: "ab".repeat(32),
+                };
+                (platform, asset)
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let feed = serde_json::json!({
+            "schema": FEED_SCHEMA, "product": PRODUCT_ID, "channel": "stable", "updated": "2026-12-01",
+            "latest": {
+                "build": build, "version": format!("0.{build}.0"), "name": format!("Development {build}"),
+                "released": "2026-12-01", "downloads": downloads
+            }
+        });
+        evaluate_verified_feed(&serde_json::to_vec(&feed).unwrap(), config)
+    }
+
+    #[test]
+    fn newer_signed_source_selects_only_the_native_package() {
+        for platform in PLATFORMS {
+            let config = FeedConfig::production()
+                .with_platform(platform)
+                .with_current(43, "0.43.0");
+            for (site, github) in [(43, 45), (44, 45), (45, 44)] {
+                let result = check_sources(&config, |source| {
+                    source.validate_feed_url().unwrap();
+                    let build = match source.feed_url.as_str() {
+                        PRODUCTION_FEED => site,
+                        GITHUB_FEED => github,
+                        unexpected => panic!("unexpected feed {unexpected}"),
+                    };
+                    assert_eq!(source.platform, platform);
+                    assert_eq!(source.sig_url(), format!("{}.sig", source.feed_url));
+                    release(source, build)
+                });
+                let UpdateOutcome::Available(info) = result else {
+                    panic!("missing release for {platform}");
+                };
+                assert_eq!(info.build, 45);
+                assert_eq!(
+                    info.asset.unwrap().name,
+                    format!("OpenAllies-45-{platform}.zip")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn loopback_checks_cannot_query_either_public_service() {
+        let config =
+            FeedConfig::for_loopback_test("http://127.0.0.1:9123/test.json", "test.xml").unwrap();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        check_sources(&config, |source| {
+            assert_eq!(source, &config);
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            UpdateOutcome::Failed("test".into())
+        });
+        assert_eq!(calls.into_inner(), 1);
+        let mut rejected = config;
+        rejected.feed_url = GITHUB_FEED.into();
+        assert!(rejected.validate_feed_url().is_err());
+        assert!(
+            FeedConfig::production()
+                .validate_url(GITHUB_FEED, true)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn missing_hosts_or_architectures_and_bad_signatures_never_invent_an_update() {
+        use UpdateOutcome::*;
+        let config = FeedConfig::production().with_current(43, "0.43.0");
+        let available = release(&config, 44);
+        let unsupported = release(&config.clone().with_platform("unknown"), 45);
+        assert!(matches!(&unsupported, NoAssetForPlatform(info) if info.asset.is_none()));
+        let invalid = verify_and_evaluate_feed(b"{}", b"not a signature", &config);
+        assert!(matches!(&invalid, NotVerified(_)));
+        let offline = Failed("offline".into());
+        assert_eq!(prefer_update(offline.clone(), offline.clone()), offline);
+        assert_eq!(prefer_update(offline.clone(), invalid.clone()), invalid);
+        assert_eq!(prefer_update(offline.clone(), NoUpdate), NoUpdate);
+        assert_eq!(prefer_update(NoUpdate, unsupported.clone()), unsupported);
+        for other in [offline, invalid, unsupported] {
+            assert_eq!(prefer_update(other.clone(), available.clone()), available);
+            assert_eq!(prefer_update(available.clone(), other), available);
+        }
+    }
 
     #[test]
     fn constants_and_platform_id_are_valid() {

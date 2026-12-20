@@ -174,6 +174,12 @@ pub fn validate_entry_path(raw_name: &str) -> Result<(String, bool), ZipError> {
                 reason: "parent or current directory traversal segment",
             });
         }
+        if seg.ends_with(['.', ' ']) {
+            return Err(ZipError::UnsafePath {
+                path: raw_name.to_string(),
+                reason: "trailing spaces and dots alias other Windows paths",
+            });
+        }
     }
 
     Ok((trimmed.to_string(), is_dir))
@@ -201,7 +207,38 @@ pub fn inspect_zip_file(
     inspect_zip_reader(&mut file, limits)
 }
 
-/// Extracts all files from a ZIP reader into `dest_dir`, verifying paths, CRCs, sizes, and limits.
+/// Check every directory below the chosen install root, including junctions
+/// on Windows. Callers create components in order, starting at that root.
+pub(crate) fn is_plain_dir(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    meta.is_dir()
+}
+
+pub(crate) fn ensure_update_dir(path: &Path) -> io::Result<()> {
+    match fs::create_dir(path) {
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            if is_plain_dir(&fs::symlink_metadata(path)?) {
+                Ok(())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Expected a regular update directory at {}", path.display()),
+                ))
+            }
+        }
+        result => result,
+    }
+}
+
+/// Extracts files into a fresh destination, verifying paths, CRCs, sizes, and limits.
+/// Existing files are never truncated or removed.
 pub fn extract_zip_reader<R: Read + Seek>(
     reader: &mut R,
     dest_dir: &Path,
@@ -209,12 +246,22 @@ pub fn extract_zip_reader<R: Read + Seek>(
 ) -> Result<Vec<ExtractedEntry>, ZipError> {
     let parsed = parse_central_directory(reader, limits)?;
     fs::create_dir_all(dest_dir)?;
+    if !is_plain_dir(&fs::symlink_metadata(dest_dir)?) {
+        return Err(ZipError::SymlinkRejected(dest_dir.display().to_string()));
+    }
 
     let mut extracted = Vec::new();
     let mut total_written: u64 = 0;
 
     for entry in &parsed.entries {
-        let out_path = join_relative_path(dest_dir, &entry.relative_path);
+        let mut out_path = dest_dir.to_path_buf();
+        let mut parts = entry.relative_path.split('/').peekable();
+        while let Some(part) = parts.next() {
+            out_path.push(part);
+            if entry.is_dir || parts.peek().is_some() {
+                ensure_update_dir(&out_path)?;
+            }
+        }
         if entry.is_dir {
             if entry.uncompressed_size != 0 {
                 return Err(ZipError::InvalidArchive(format!(
@@ -222,12 +269,7 @@ pub fn extract_zip_reader<R: Read + Seek>(
                     entry.relative_path
                 )));
             }
-            fs::create_dir_all(&out_path)?;
             continue;
-        }
-
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent)?;
         }
 
         let remaining_budget = limits
@@ -235,7 +277,10 @@ pub fn extract_zip_reader<R: Read + Seek>(
             .saturating_sub(total_written);
         let max_for_entry = limits.max_file_bytes.min(remaining_budget);
 
-        let result = extract_single_entry(reader, parsed.cd_offset, entry, &out_path, max_for_entry);
+        // On case-insensitive volumes two distinct names may still refer
+        // to the same file. Only remove files created by this extraction.
+        let output = File::create_new(&out_path)?;
+        let result = extract_single_entry(reader, parsed.cd_offset, entry, output, max_for_entry);
         match result {
             Ok(info) => {
                 total_written = total_written.saturating_add(info.size);
@@ -529,7 +574,7 @@ fn extract_single_entry<R: Read + Seek>(
     reader: &mut R,
     cd_offset: u64,
     entry: &ZipEntryMeta,
-    out_path: &Path,
+    mut out_file: File,
     max_for_entry: u64,
 ) -> Result<ExtractedEntry, ZipError> {
     if entry.uncompressed_size > max_for_entry {
@@ -606,7 +651,6 @@ fn extract_single_entry<R: Read + Seek>(
         reader.seek(SeekFrom::Start(data_start))?;
     }
 
-    let mut out_file = File::create(out_path)?;
     let mut crc = Crc32Hasher::new();
     let mut sha = Sha256::new();
     let mut written: u64 = 0;
@@ -902,6 +946,8 @@ mod tests {
             "./dot.txt",
             "a//b.txt",
             "sub/file:stream",
+            "launcher-settings.txt.",
+            "update-temp /file.txt",
         ];
 
         for bad in bad_names {
@@ -955,6 +1001,43 @@ mod tests {
                 "expected DuplicateEntry for {dup:?}, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn extraction_never_removes_a_preexisting_file_on_failure() {
+        let dest = fresh_temp_dir("existing-file");
+        fs::write(dest.join("notes.txt"), b"keep").unwrap();
+        let zip = build_zip(&[ZipEntrySpec {
+            name: "notes.txt",
+            data: b"replace",
+            deflate: false,
+            unix_mode: None,
+            override_crc: Some(1),
+        }]);
+        let result = extract_zip_reader(&mut Cursor::new(zip), &dest, &ZipLimits::default());
+        assert!(matches!(result, Err(ZipError::Io(_))));
+        assert_eq!(fs::read(dest.join("notes.txt")).unwrap(), b"keep");
+        let _ = fs::remove_dir_all(dest);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extraction_refuses_linked_parent_directories() {
+        let dest = fresh_temp_dir("linked-parent");
+        let elsewhere = fresh_temp_dir("outside");
+        std::os::unix::fs::symlink(&elsewhere, dest.join("nested")).unwrap();
+        let zip = build_zip(&[ZipEntrySpec {
+            name: "nested/file",
+            data: b"payload",
+            deflate: false,
+            unix_mode: None,
+            override_crc: None,
+        }]);
+        let result = extract_zip_reader(&mut Cursor::new(zip), &dest, &ZipLimits::default());
+        assert!(result.is_err());
+        assert!(!elsewhere.join("file").exists());
+        let _ = fs::remove_dir_all(dest);
+        let _ = fs::remove_dir_all(elsewhere);
     }
 
     #[test]

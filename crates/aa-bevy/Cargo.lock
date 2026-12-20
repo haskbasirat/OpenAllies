@@ -69,6 +69,7 @@ dependencies = [
  "anyhow",
  "bevy",
  "image",
+ "mercs2_bink",
  "rayon",
  "rodio",
  "serde",
@@ -363,6 +364,7 @@ name = "aa-trig"
 version = "0.1.0"
 dependencies = [
  "aa-numeric",
+ "libm",
  "thiserror 2.0.21",
 ]
 
@@ -3933,6 +3935,12 @@ checksum = "d1219ed1b7f229ee7104d281dd01d6802fe28bb6e95d292942c4daacdeb798c0"
 dependencies = [
  "libc",
 ]
+
+[[package]]
+name = "mercs2_bink"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf9229ca3661f2facf84021b7f5b07bea67c465c95f4e00cea4cc987246c0487"
 
 [[package]]
 name = "miniz_oxide"
