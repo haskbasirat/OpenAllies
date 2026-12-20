@@ -1,0 +1,75 @@
+name: Check native OpenAllies startup
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_run:
+        description: Successful build-releases.yml run on main
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  identify:
+    runs-on: ubuntu-latest
+    outputs:
+      revision: ${{ steps.source.outputs.revision }}
+      build: ${{ steps.source.outputs.build }}
+    steps:
+      - name: Only accept packages from the manual release workflow on main
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.build_run }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN" =~ ^[0-9]+$ ]]
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN")
+          jq -e --arg repo "$GITHUB_REPOSITORY" '
+            .event == "workflow_dispatch" and .head_branch == "main"
+            and .head_repository.full_name == $repo and .conclusion == "success"
+            and .path == ".github/workflows/build-releases.yml"' <<< "$run"
+          revision=$(jq -r .head_sha <<< "$run")
+          artifact=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/artifacts" \
+            --jq '.artifacts[] | select(.expired == false) | .name' | grep '^openallies-packages-[0-9]*$')
+          [[ "$artifact" =~ ^openallies-packages-[0-9]+$ ]]
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          echo "build=${artifact##*-}" >> "$GITHUB_OUTPUT"
+
+  check:
+    needs: identify
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: windows-x64, host: windows-latest }
+          - { platform: windows-arm64, host: windows-11-arm }
+          - { platform: macos-arm64, host: macos-latest }
+          - { platform: macos-x64, host: macos-15-intel }
+          - { platform: linux-x64, host: ubuntu-24.04 }
+          - { platform: linux-arm64, host: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@v4
+        with:
+          name: openallies-dev-${{ needs.identify.outputs.build }}-${{ matrix.platform }}
+          path: packages
+          run-id: ${{ inputs.build_run }}
+          github-token: ${{ github.token }}
+      - name: Install Linux runtime libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2t64 libudev1 libxkbcommon0 libxkbcommon-x11-0 libxcb-xkb1 libwayland-client0
+      - name: Verify package and start both programs
+        run: python -B research/smoke_release.py packages/OpenAllies-Development-${{ needs.identify.outputs.build }}-${{ matrix.platform }}.zip --revision ${{ needs.identify.outputs.revision }}

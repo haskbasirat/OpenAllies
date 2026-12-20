@@ -104,6 +104,13 @@ order into chunks of at most 28,000 characters, with no line breaks.
 Keep OA_BUILD_INPUTS_SHA256 set to the digest of the original ZIP.
 Remove the temporary secrets when all the runners have restored the inputs.
 
+After a successful build on main, run **Check native OpenAllies startup**
+with the numeric run ID of the package build. Each job downloads its own
+archive on a matching CPU and OS, checks the revision, checksums and file
+modes, starts the launcher with `--version` and verifies that the game
+can parse arguments without any player data. Testing a battle or opening
+the graphical launcher requires a separate session with a display.
+
 ## Publishing an update
 
 1. Extract the combined workflow artifact or collect locally built ZIPs
