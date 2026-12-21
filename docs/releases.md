@@ -74,35 +74,13 @@ paths, filenames and file digests. Use the path remapping flags from
 `.github/workflows/build-releases.yml` when compiling for distribution.
 The script preserves Unix execute permissions inside the ZIP.
 
-### Local verification of Internet lobbies and Epic Friends
+### Internet play with device IDs
 
-Both executables enable the `eos` feature by default. The release workflow
-requests it explicitly. The packager checks for the game’s lobby and the
-launcher’s Friends SDK calls, even when you supply your own binaries.
-For a local build limited to LAN and direct connections, replace
-`--features eos` with `--no-default-features` in both build commands.
+The launcher and game compile with the eos feature by default. Internet mode in the game connects through a device ID after the player accepts the online terms. LAN and direct connections work independently.
 
-Build with `EOS_SDK_DIR` unset. The game and launcher load the SDK at run
-time, and the build needs neither the SDK nor product credentials. To
-test locally, pass `--eos-dir /private/SDK` or `--eos-dir /private/SDK/Bin`
-to the packaging command above. Use a runtime matching the target OS
-and CPU. The script checks the architecture and copies only the runtime
-and its notice beside both programs after writing the ZIP. Alternatively,
-set `EOS_SDK_DIR` to the SDK root when starting the compiled programs.
+The ordinary CI artifacts contain the executables and launcher scripts. For Internet play, use the [local packaging procedure](../research/package_online.md) to prepare the final ZIP for each platform. Use the **same final file** for a new installation and the signed update. Each download includes the appropriate native runtime, player settings, terms and notices. Existing user configuration remains untouched. Keep the two sets of archives in separate folders.
 
-Set `AA_EOS_CONFIG_DIR` to the private folder containing
-`openallies-ids.txt` and `client-secret.txt`. A developer checkout can
-use `target/eos/` instead. For a separate installation, place the
-configuration in `eos/` beside both executables. See the
-[online setup instructions](../crates/aa-eos/README.md) for the required
-settings. Check the Internet lobby and Friends sign-in separately.
-A working lobby does not verify Epic account access.
-
-Keep the SDK and settings out of hosted jobs and update archives. The
-updater preserves local online files and rejects archives that overwrite
-them. Use the [separate full-installation procedure](../research/package_online.md)
-only with an approved player client, runtime and end-user terms. The
-repository’s fallback notice is a draft for local testing.
+Run the [device login, lobby and peer checks](../crates/aa-eos/README.md) using isolated OS profiles. Test both a new installation and an upgrade. Never include a developer account, trusted-server credential, access token or signing key in any package.
 
 ## Optional hosted builds
 

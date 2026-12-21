@@ -40,13 +40,13 @@ The launcher in this checkout can set up the game from an original **Axis & Alli
 
 Select the portrait for your profile. Mission results come from your campaign saves. The game records active battle time on this device from the first match played with this build. Menus, pauses, replays and spectating are excluded. Drag open space along the top of the launcher to move it or double-click there to maximize and restore it.
 
-On a configured Windows build, Epic sign-in, a Friends refresh and an Internet lobby search succeeded. The list was empty. [Epic only returns friends who also authorized OpenAllies](https://dev.epicgames.com/docs/epic-online-services/accounts-and-social/eos-friends-interface?lang=en-US). A second player’s live status and a full Internet match still need testing. While [brand review](https://dev.epicgames.com/docs/epic-online-services/accounts-and-social/eos-epic-account-services/brand-review/brand-review-intro) is pending, Epic account access is limited to the developer organization.
+Development 44 uses a device ID for **Multiplayer → Internet**. The full download includes online support without an Epic account or a separate launcher. The first time you connect, read the online terms. You can still choose LAN or Join Direct. A test on one PC verified that Windows and Linux clients could join the same lobby and exchange 100 packets.
 
-The names, activity and progress in these launcher screenshots are fictional examples. They appear only in the screenshot build. See the [OpenAllies privacy policy](https://playopenallies.com/privacy) for local records, Epic account permissions and ways to remove your data.
+The profile screenshot uses sample activity and the network address is an example. [OpenAllies privacy policy](https://playopenallies.com/privacy)
 
-| The new launcher | Epic Friends mockup |
+| The new launcher | Multiplayer |
 |---|---|
-| [![OpenAllies launcher with integrated window controls](docs/screenshots/development-44/overview.png)](docs/screenshots/development-44/overview.png) | [![Example Epic Friends list with online, away and offline statuses](docs/screenshots/development-44/friends.png)](docs/screenshots/development-44/friends.png) |
+| [![OpenAllies launcher with integrated window controls](docs/screenshots/development-44/overview.png)](docs/screenshots/development-44/overview.png) | [![Automatic device ID and local multiplayer](docs/screenshots/development-44/online.png)](docs/screenshots/development-44/online.png) |
 | **Player profile mockup** | **Battle in Development 44** |
 | [![Example playtime and campaign victories](docs/screenshots/development-44/profile.png)](docs/screenshots/development-44/profile.png) | [![Battle in the Bevy 0.20.1 client](docs/screenshots/development-44/battle.png)](docs/screenshots/development-44/battle.png) |
 
@@ -284,7 +284,7 @@ cargo build --release -p aa-launcher --bin OpenAllies
 cargo build --release --manifest-path crates/aa-bevy/Cargo.toml
 ```
 
-Both programs compile with Epic Online Services by default. Internet lobbies and the launcher's Epic Friends sign-in require the matching SDK library and the product's online settings. See [Epic setup](crates/aa-eos/README.md). The repository does not include those files. LAN and direct address play work without them. Use `--no-default-features` for an offline build.
+Both programs compile with Epic Online Services by default. Source builds need the matching SDK library and product settings for Internet lobbies. See [Epic setup](crates/aa-eos/README.md). The repository does not include those files. LAN and direct address play work without them. Use `--no-default-features` for an offline build.
 
 `aa-bevy` has its own Cargo workspace and lockfile so the game can update its graphics dependencies independently of the launcher and the older wgpu client. The rest of the workspace builds with `cargo build --release`.
 

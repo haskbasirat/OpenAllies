@@ -57,14 +57,18 @@ impl Session {
             match started {
                 Ok(service) => self.service = Some(service),
                 Err(error) => {
-                    self.error = Some(match error {
-                        StartError::Config(_) => "This copy is missing valid Epic online settings.",
-                        StartError::Library(_) => "The launcher couldn't load Epic Online Services. Check the installed runtime and its version.",
-                        StartError::AlreadyStarted => {
-                            self.state = State::Stopped;
-                            "Restart the launcher to reconnect to Epic."
+                    self.error = Some(
+                        match error {
+                            StartError::Config(_) | StartError::Library(_) => {
+                                "Epic sign-in is unavailable in this copy."
+                            }
+                            StartError::AlreadyStarted => {
+                                self.state = State::Stopped;
+                                "Restart the launcher to reconnect to Epic."
+                            }
                         }
-                    }.into());
+                        .into(),
+                    );
                     return;
                 }
             }

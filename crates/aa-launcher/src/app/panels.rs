@@ -33,9 +33,9 @@ impl LauncherApp {
     pub(super) fn panels(&mut self, ui: &Ui, area: Rect, gap: f32) {
         let p = ui.painter();
         let short = area.height() < 214.;
-        let split = self.page == Page::Friends;
-        let width =
-            (area.width() - if split { gap } else { 2. * gap }) / if split { 2. } else { 3. };
+        let show_friends = self.friends_available() && self.page != Page::Friends;
+        let columns = if show_friends { 3. } else { 2. };
+        let width = (area.width() - (columns - 1.) * gap) / columns;
         let small = short || width < 269.;
         let pad = if small { 14. } else { 21. };
         let start = if small { 48. } else { 62. };
@@ -96,7 +96,7 @@ impl LauncherApp {
         if news_link || r.clicked() {
             self.navigate(Page::Updates);
         }
-        if !split {
+        if show_friends {
             let social = panel(1.);
             let sx = social.left() + pad;
             let more = card(ui, social, "Friends", "View Epic Friends", pad, small);
@@ -111,7 +111,7 @@ impl LauncherApp {
                 self.navigate(Page::Friends);
             }
         }
-        let local = panel(if split { 1. } else { 2. });
+        let local = panel(columns - 1.);
         if card(
             ui,
             local,

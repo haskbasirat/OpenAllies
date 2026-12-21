@@ -191,13 +191,16 @@ impl LauncherApp {
         portrait(ui, &self.art, 0, c, radius, "P");
         p.circle_stroke(c, radius + 4., Stroke::new(2.0_f32, GOLD));
         let left = c.x + radius + pad;
-        let mut name = record.player.as_deref().unwrap_or("Player");
+        let name = record.player.as_deref().unwrap_or("Player");
         #[cfg(feature = "eos")]
-        if record.player.is_none()
+        let name = if record.player.is_none()
+            && self.friends_available()
             && let social::State::SignedIn(account) = &self.social.state
         {
-            name = &account.display_name;
-        }
+            account.display_name.as_str()
+        } else {
+            name
+        };
         let time_x = banner.right() - if small { 300. } else { 411. };
         let last_x = banner.right() - if small { 177. } else { 228. };
         let display = if small { 21. } else { 31. };

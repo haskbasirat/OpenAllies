@@ -45,8 +45,10 @@ import zipfile
 
 if __package__:
     from .package_release import PLATFORMS
+    from . import package_online
 else:
     from package_release import PLATFORMS
+    import package_online
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -291,11 +293,23 @@ def detect_archive_platform(zip_path: Path, expected_build: int) -> str:
         if platform_id not in PLATFORMS:
             fail(f"{zip_path.name}: unsupported manifest platform {platform_id!r}")
         spec = PLATFORMS[platform_id]
-        if sorted(zf.namelist()) != sorted((*spec.payload_files, "manifest.json")):
+        distribution = manifest.get("distribution")
+        if distribution not in (None, package_online.DISTRIBUTION):
+            fail(f"{zip_path.name}: unsupported package distribution")
+        online = distribution == package_online.DISTRIBUTION
+        payload = package_online.payload_names(spec) if online else set(spec.payload_files)
+        if sorted(zf.namelist()) != sorted((*payload, "manifest.json")):
             fail(f"{zip_path.name}: package contents do not match {platform_id}")
         files_map = manifest.get("files")
-        if not isinstance(files_map, dict) or set(files_map) != set(spec.payload_files):
+        if not isinstance(files_map, dict) or set(files_map) != payload:
             fail(f"{zip_path.name}: incomplete manifest")
+        if online:
+            resource = zf.getinfo(package_online.RESOURCE)
+            if resource.file_size > 129 << 20:
+                fail(f"{zip_path.name}: online payload too large")
+            package_online.verify_resource(zf.read(resource), spec)
+            if files_map[package_online.THIRD_PARTY] != package_online.SDK_HASHES[package_online.THIRD_PARTY]:
+                fail(f"{zip_path.name}: incorrect third-party notice")
         for fname, expected_sha in files_map.items():
             item = zf.getinfo(fname)
             if item.file_size > MAX_ARCHIVE_BYTES:

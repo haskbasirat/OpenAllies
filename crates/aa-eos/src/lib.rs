@@ -12,6 +12,7 @@
 //! after `EOS_Shutdown` it cannot start again in that process.
 pub mod addr;
 mod api;
+mod bundle;
 pub mod config;
 pub mod frame;
 mod service;
@@ -20,5 +21,6 @@ mod worker;
 
 pub use api::{LoadError, LIBRARY_FILE, sdk_library_dirs};
 pub use config::{Config, ConfigError};
+pub use bundle::{RESOURCE, bundle_present, probe_bundle};
 pub use service::{Event, Failure, Link, LobbyInfo, LobbySpec, Service, StartError, UserId, CLOSED_BY_PEER};
 pub use social::{EpicFriend, Presence, SocialEvent};

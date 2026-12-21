@@ -1,35 +1,34 @@
-# Local online installer for Development 44 and later
+# One download for Internet games and updates
 
-Use `package_online.py` only for a **separate, approved full installation**.
-It has no network, sign or publish step. Ordinary builds and signed updates
-continue to use `package_release.py`. The updater protects the installed EOS
-runtime and configuration and rejects an installer containing those files.
-Keep the full installers out of the release feed and CI artifacts.
+For Development 44 and later, run `package_online.py` locally on each
+ordinary CI package. Use the resulting ZIP unchanged for both new players
+and signed updates. The tool leaves the CI package untouched. The two ZIPs
+have the same filename, so keep the outputs in a separate directory.
+Signing and publishing are separate steps.
 
 ## Release owner checks
 
-The player credential is recoverable by anyone who receives the ZIP.
-Supply a dedicated player client only. Check its actual policy in the Epic
-Developer Portal, require a user, and allow only the game services in use.
-Verify the production deployment, the linked Epic Account Services application,
-the requested Basic Profile, Friends List and Presence permissions, and
-brand approval for public sign-in. Never use trusted-server, developer,
-build-tool, signing or personal account credentials.
+**Anyone who receives the ZIP can recover every player setting.** Use only
+a dedicated, untrusted public player client. Check its policy in the Epic
+Developer Portal. Require a user and restrict permissions to the services
+needed for device login, lobbies and peer connections. Verify the intended
+live deployment. Never use trusted-server, developer, build-tool, signing
+or personal account credentials. Players use a device ID for Internet
+games. This package does not require an Epic Games account.
 
 Use `--approve-player-client` only after checking that these specific player
 settings are approved for distribution. Use `--approve-runtime-distribution`
-only after checking the accepted SDK terms, approval for the target binaries
-and notices, and how players will accept the end-user terms. The flags record
-operator confirmation for this run. The tool cannot verify portal policy,
-legal approval, or live login. If either approval is missing, keep the
-ordinary ZIP and do not claim clean-install online access.
+only after checking the accepted SDK terms, distribution rights for all
+target binaries, the notices and how players will accept the end-user terms.
+The flags confirm the operator's review for this run. The tool cannot
+verify portal policy, legal approval or live login.
 
 ## Inputs
 
 Use an ordinary ZIP from a trusted build and its adjacent `.zip.sha256`.
 The checksum verifies file integrity only. The tool checks
-the platform, build, file list, permissions, hashes and both applications'
-online SDK entry points without running them.
+the platform, build, file list, permissions, hashes, scripts, lobby entry
+point and `OpenAllies.online` support in both applications without running them.
 
 Prepare the following private files outside the source checkout.
 
@@ -46,17 +45,28 @@ player/
   openallies-ids.txt
   client-secret.txt
 approved/EPIC-ONLINE-SERVICES-NOTICE.txt
+windows-x64/Microsoft.VC143.CRT/
+  msvcp140.dll
+  vcruntime140.dll
+  vcruntime140_1.dll
+windows-arm64/Microsoft.VC143.CRT/
+  msvcp140.dll
+  vcruntime140.dll
 ```
 
 - Supply the extracted Epic SDK 1.19.2.1, CL58105819. Only the selected
   platform's library and the matching third-party notice are read. Both
   must match the pinned SHA-256 values. The Mac library contains both CPU
-  architectures. Windows machines need the Microsoft Visual C++ runtime
-  for their CPU. The optional voice component is unused.
+  architectures. The optional voice component is unused.
+- For Windows targets, assemble and verify on Windows. Pass `--crt-root`
+  pointing directly at the licensed desktop Visual Studio redistributable
+  directory for the target CPU, or a flat folder staged by `windows_crt.py`.
+  The tool checks architecture, runtime versions and Microsoft signatures.
+  The selected DLLs ship beside the programs. Omit this option on Linux and Mac.
 - In `player/openallies-ids.txt` use one ASCII `KEY=value` line for each
   of `EOS_PRODUCT_ID`, `EOS_SANDBOX_ID`, `EOS_DEPLOYMENT_ID` and `EOS_CLIENT_ID`.
   Blank lines and full-line `#` comments are omitted from the output.
-  Use one 16–64 character token in `player/client-secret.txt`. The folder
+  Use one 16–64 character player-client token in `player/client-secret.txt`. The folder
   must contain exactly those two regular files. No settings are discovered
   automatically or taken from environment variables.
 - Provide a reviewed UTF-8 end-user notice for OpenAllies and Epic Online
@@ -70,21 +80,36 @@ ordinary packages. Use a filesystem supporting hard links, such as NTFS.
 The following example uses placeholder paths and requires both prior approvals.
 
 ```sh
-python -B research/package_online.py --build 44 --platform windows-x64 \
-  --base-zip /private/base/OpenAllies-Development-44-windows-x64.zip \
+python -B research/package_online.py --build 44 --platform linux-x64 \
+  --base-zip /private/base/OpenAllies-Development-44-linux-x64.zip \
   --sdk-root /private/sdk-archive --player-config /private/player \
   --notice /private/approved/EPIC-ONLINE-SERVICES-NOTICE.txt \
-  --out-dir /private/full-installers \
+  --out-dir /private/online-packages \
   --approve-player-client --approve-runtime-distribution
 ```
 
-Repeat with the corresponding base ZIP for each target. The resulting
-`OpenAllies-Online-Development-44-<platform>.zip` and checksum are never
-overwritten. The installer contains the original executables, license and
-scripts, updated instructions and manifest, the platform library, both
-notices and the two approved player files under `eos/`.
+Repeat with the corresponding base ZIP for each target. For example, on
+Windows x64 use `--platform windows-x64`, the matching Windows base ZIP
+and `--crt-root C:\private\windows-x64\Microsoft.VC143.CRT`.
+The tool refuses to overwrite an existing output ZIP or checksum.
 
-Add `--verify-only` to the same command to recheck an existing installer
-against all inputs. Before release, test both the Internet lobby and Epic
-Friends on a clean target with no developer settings. Local unit tests use
-synthetic inputs only. Run `python -B research/test_release_packaging.py`.
+## Contents and verification
+
+The output `OpenAllies-Development-44-<platform>.zip` carries the original
+executables, license and scripts, updated instructions, both notices and
+`OpenAllies.online`. Windows packages also include the selected runtime
+DLLs. The manifest records `distribution` as `online-device` and includes
+the SHA-256 of every payload file.
+
+`OpenAllies.online` is a ZIP with exactly two uncompressed entries. The
+first, `player.json`, contains the four IDs and `EOS_CLIENT_SECRET` as
+strings. The second is the unmodified SDK library under its platform
+filename. The resource keeps these inputs together for updates. It does
+not encrypt them. The package leaves any existing local `eos/` files alone.
+
+Add `--verify-only` to the same command to recheck the ZIP against all
+inputs. Before release, test an update and a clean install without developer
+settings. Check device login, lobby search and a match with another player.
+Use only the verified output directory when preparing the signed update feed.
+Local packaging tests use synthetic inputs and mock Windows DLL selection.
+Run `python -B research/test_release_packaging.py`.

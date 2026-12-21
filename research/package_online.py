@@ -1,11 +1,12 @@
-"""Build or verify a separate full installation locally. Never signs or publishes.
+"""Prepare one device-login ZIP for new installs and signed updates. Never publishes.
 
-See research/package_online.md. This installer contains recoverable player-client
-settings. It must never be used as a signed update or as a build-input bundle.
+See research/package_online.md. All player settings in the ZIP are recoverable.
+Use only a dedicated, untrusted client approved for distribution.
 """
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 from pathlib import Path
@@ -15,14 +16,18 @@ import tempfile
 import zipfile
 
 if __package__:
+    from . import windows_crt
     from . import package_release as base
 else:
     import package_release as base
+    import windows_crt
 
 
 # Runtime file fingerprints from Epic's EOS-SDK-58105819-Release-v1.19.2.1.zip.
 # A version change needs new pins for the binaries AND matching third-party terms.
-THIRD_PARTY = "EOSSDK-ThirdPartySoftwareNotice.txt"
+RESOURCE = "OpenAllies.online"
+THIRD_PARTY = "ThirdPartySoftwareNotice.txt"
+DISTRIBUTION = "online-device"
 SDK_HASHES = {
     "EOSSDK-Win64-Shipping.dll": "ab25af350c48856633d671a16e8469277f9acee39186d69fe5b2a26100d738e8",
     "EOSSDK-Win64-Shippingarm64.dll": "ef4fd2d301ee9eccbdc756ee8e74002abb7f15aebc409f4f6b04f1745856335d",
@@ -47,7 +52,25 @@ def read_input(path: Path, maximum: int) -> bytes:
     return path.read_bytes()
 
 
-def player_settings(folder: Path) -> dict[str, bytes]:
+def payload_names(spec: base.PlatformSpec) -> set[str]:
+    names = {*spec.payload_files, RESOURCE, base.EOS_NOTICE, THIRD_PARTY}
+    if spec.os_family == "windows":
+        names.update(windows_crt.names_for(spec))
+    return names
+
+
+def config_bytes(values: dict[str, str]) -> bytes:
+    keys = (*IDS, "EOS_CLIENT_SECRET")
+    require(isinstance(values, dict) and set(values) == set(keys)
+            and all(isinstance(v, str) for v in values.values()), "Incomplete player settings.")
+    require(all(re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", values[k]) for k in IDS),
+            "Invalid player ID field.")
+    require(re.fullmatch(r"[A-Za-z0-9_+./=-]{16,64}", values["EOS_CLIENT_SECRET"]),
+            "Invalid player-client credential.")
+    return json.dumps({k: values[k] for k in keys}, separators=(",", ":")).encode("ascii")
+
+
+def player_settings(folder: Path) -> dict[str, str]:
     # Never consult the environment, a developer installation, or target/eos.
     require(not folder.is_symlink() and not folder.resolve().is_relative_to(base.ROOT)
             and {p.name for p in folder.iterdir()} == CONFIG_NAMES,
@@ -58,17 +81,44 @@ def player_settings(folder: Path) -> dict[str, bytes]:
             continue
         key, _, value = line.partition(b"=")
         field = key.strip().decode("ascii")
-        require(field in IDS and field not in values and re.fullmatch(rb"[A-Za-z0-9_.-]{1,64}", value.strip()),
+        require(field in IDS and field not in values,
                 "Invalid, unexpected or duplicate player ID field.")
-        values[field] = value.strip()
-    require(set(values) == set(IDS), "Incomplete player IDs.")
+        values[field] = value.strip().decode("ascii")
     secret = read_input(folder / "client-secret.txt", 128).removesuffix(b"\n").removesuffix(b"\r")
-    require(re.fullmatch(rb"[A-Za-z0-9_+./=-]{16,64}", secret), "Invalid player-client credential.")
-    # Strip any local comments and write only the four fields the runtime reads.
-    return {
-        "eos/openallies-ids.txt": b"".join(k.encode() + b"=" + values[k] + b"\n" for k in IDS),
-        "eos/client-secret.txt": secret + b"\n",
-    }
+    values["EOS_CLIENT_SECRET"] = secret.decode("ascii")
+    return values
+
+
+def make_resource(library: bytes, settings: dict[str, str], spec: base.PlatformSpec) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", allowZip64=False) as archive:
+        for name, data in (("player.json", config_bytes(settings)), (spec.eos_lib, library)):
+            info = zipfile.ZipInfo(name)  # deterministic timestamp, no descriptors on BytesIO
+            info.create_system = base.ZIP_HOST_UNIX
+            info.external_attr = base.MODE_REG_FILE
+            archive.writestr(info, data, compress_type=zipfile.ZIP_STORED)
+    return buffer.getvalue()
+
+
+def verify_resource(data: bytes, spec: base.PlatformSpec) -> None:
+    """Validate the public player resource without extracting or printing its contents."""
+    try:
+        require(0 < len(data) <= (128 << 20) + 65536, "Invalid online resource size.")
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            require(archive.namelist() == ["player.json", spec.eos_lib] and not archive.comment
+                    and all(i.compress_type == zipfile.ZIP_STORED and i.file_size == i.compress_size
+                            and not (i.comment or i.extra or i.flag_bits)
+                            for i in archive.infolist())
+                    and archive.getinfo("player.json").file_size <= 4096
+                    and archive.getinfo(spec.eos_lib).file_size <= 128 << 20,
+                    "Unexpected online resource layout.")
+            player = archive.read("player.json")
+            require(player == config_bytes(json.loads(player)), "Unexpected player settings format.")
+            library = archive.read(spec.eos_lib)
+            require(base.digest_bytes(library) == SDK_HASHES[spec.eos_lib], "Unexpected SDK runtime.")
+            base.check_binary_format(library, spec, spec.eos_lib)
+    except Exception:
+        raise SystemExit("package_online: Invalid online resource.") from None
 
 
 def runtime_files(root: Path, notice: Path, spec: base.PlatformSpec) -> dict[str, bytes]:
@@ -127,14 +177,23 @@ def assemble(args: argparse.Namespace, spec: base.PlatformSpec) -> tuple[dict[st
     require(all(files[name] == data for name, data in base.render_scripts(spec).items()),
             "Unexpected launch scripts in base package.")
     base.verify_binary_data(files[spec.game_name], files[spec.launcher_name], spec, args.build)
-    files.update(runtime_files(args.sdk_root, args.notice, spec))
+    runtime = runtime_files(args.sdk_root, args.notice, spec)
+    library = runtime.pop(spec.eos_lib)
+    files.update(runtime)
+    if spec.os_family == "windows":
+        crt = windows_crt.files_for(spec, args.crt_root, files[spec.game_name], files[spec.launcher_name])
+        require(set(crt) == set(windows_crt.names_for(spec)), "Unexpected Windows runtime file list.")
+        files.update(crt)
     files["README.txt"] = base.render_fallback_readme(args.build, spec, online_install=True)
     settings = player_settings(args.player_config)
-    credential = settings["eos/client-secret.txt"].strip()
+    resource = make_resource(library, settings, spec)
+    verify_resource(resource, spec)
+    credential = settings["EOS_CLIENT_SECRET"].encode("ascii")
     require(all(credential not in data for data in files.values()),
             "The player credential also appears outside the approved configuration.")
-    files.update(settings)
-    manifest["distribution"] = "online-full-install"
+    files[RESOURCE] = resource
+    require(set(files) == payload_names(spec), "Unexpected device-login package contents.")
+    manifest["distribution"] = DISTRIBUTION
     manifest["files"] = {name: base.digest_bytes(data) for name, data in sorted(files.items())}
     files["manifest.json"] = (json.dumps(manifest, indent=2) + "\n").encode()
     return files, timestamp
@@ -154,7 +213,7 @@ def create(path: Path, files: dict[str, bytes], timestamp: tuple, spec: base.Pla
         sidecar.write_bytes(checksum(staged))
         check_archive(staged, spec, set(files), files)
         # Same filesystem, exclusive creation. Never replace the base, another
-        # installer or a pre-existing checksum. No loose copies of player settings.
+        # package or a pre-existing checksum. No loose copies of player settings.
         staged.chmod(stat.S_IRUSR | stat.S_IWUSR)
         os.link(staged, path)
         try:
@@ -176,19 +235,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--platform", choices=sorted(base.PLATFORMS), required=True)
     for arg in ("base-zip", "sdk-root", "player-config", "notice", "out-dir"):
         parser.add_argument("--" + arg, type=Path, required=True)
+    parser.add_argument("--crt-root", type=Path, help="Windows only. Folder of app-local Visual C++ runtime DLLs.")
     parser.add_argument("--approve-player-client", action="store_true", required=True,
-                        help="Confirm this dedicated user-required client is approved for distribution.")
+                        help="Confirm the untrusted, user-required device client is approved for distribution.")
     parser.add_argument("--approve-runtime-distribution", action="store_true", required=True,
                         help="Confirm the runtime, end-user terms and notices are approved for this build.")
-    parser.add_argument("--verify-only", action="store_true", help="Compare an existing installer to all inputs.")
+    parser.add_argument("--verify-only", action="store_true", help="Compare an existing package to all inputs.")
     args = parser.parse_args(argv)
     spec = base.PLATFORMS[args.platform]
     try:
+        require(spec.os_family != "windows" or args.crt_root is not None,
+                "Windows packages require --crt-root.")
         directory = args.out_dir.resolve()
         require(args.build >= 44 and not directory.is_relative_to(base.ROOT)
                 and directory != args.base_zip.resolve().parent and directory != args.player_config.resolve(),
                 "Use Development 44 or later and a separate private output directory outside the checkout.")
-        path = directory / f"OpenAllies-Online-Development-{args.build}-{spec.id}.zip"
+        path = directory / f"OpenAllies-Development-{args.build}-{spec.id}.zip"
         if not args.verify_only:
             require(not path.exists() and not path.with_suffix(".zip.sha256").exists(),
                     "Installer or checksum already exists.")
@@ -201,7 +263,7 @@ def main(argv: list[str] | None = None) -> int:
         # I/O, archive and parser errors may contain private names, values or
         # local paths. Never forward them to a console or CI log.
         raise SystemExit("package_online: Invalid input or file operation failed. See package_online.md.") from None
-    print(f"Verified full installation for {spec.id}, Development {args.build}. Keep separate from updates.")
+    print(f"Verified device-login package for {spec.id}, Development {args.build}.")
     return 0
 
 

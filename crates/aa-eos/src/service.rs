@@ -186,14 +186,28 @@ impl Service {
     /// Loads the SDK's library and starts its thread. Failures of the platform
     /// itself come as [`Event::StartFailed`].
     pub fn start(config: Config) -> Result<Self, StartError> {
-        let api = api::load().map_err(StartError::Library)?;
+        // Keep SDK verification and first-run extraction off the game's UI thread.
+        let loaded = if crate::bundle_present() { None } else { Some(api::load().map_err(StartError::Library)?) };
         if STARTED.swap(true, Ordering::SeqCst) {
             return Err(StartError::AlreadyStarted);
         }
         let (tx, rx) = mpsc::channel();
         let shared = Arc::new(Shared::default());
         let for_worker = shared.clone();
-        let thread = std::thread::Builder::new().name("eos".into()).spawn(move || worker::run(api, config, rx, for_worker));
+        let thread = std::thread::Builder::new().name("eos".into()).spawn(move || {
+            let api = match loaded {
+                Some(api) => api,
+                None => match api::load_for_player(config.cache_dir.as_deref()) {
+                    Ok(api) => api,
+                    Err(e) => {
+                        for_worker.event(Event::StartFailed(e.to_string()));
+                        for_worker.finished.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                },
+            };
+            worker::run(api, config, rx, for_worker)
+        });
         match thread {
             Ok(thread) => Ok(Self { tx, shared, thread: Some(thread) }),
             Err(e) => {

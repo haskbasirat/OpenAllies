@@ -19,15 +19,16 @@ else:
     import release_inputs
 
 
-def stub(spec, build=43):
+def stub(spec, build=43, *, dll=False):
     arm = spec.id.endswith("arm64")
     if spec.os_family == "windows":
-        data = b"MZ" + bytes(58) + struct.pack("<I4sH", 64, b"PE\0\0", 0xAA64 if arm else 0x8664)
+        data = b"MZ" + bytes(58) + struct.pack("<I4sH16xHHBB", 64, b"PE\0\0", 0xAA64 if arm else 0x8664,
+                                              0x2000 if dll else 0, 0x20B, 14, 44)
     elif spec.os_family == "linux":
         data = b"\x7fELF\x02\x01" + bytes(12) + struct.pack("<H", 0xB7 if arm else 0x3E)
     else:
         data = struct.pack("<II", 0xFEEDFACF, 0x0100000C if arm else 0x01000007)
-    return data + f"OpenAllies - Development {build}".encode() + b"\0EOS_Lobby_CreateLobby\0EOS_Friends_QueryFriends\0"
+    return data + f"OpenAllies - Development {build}".encode() + b"\0EOS_Lobby_CreateLobby\0OpenAllies.online\0"
 
 
 class ReleasePackages(unittest.TestCase):
@@ -52,7 +53,8 @@ class ReleasePackages(unittest.TestCase):
         game, launcher = self.root / spec.game_name, self.root / spec.launcher_name
         for path, symbol, reason in (
             (game, b"EOS_Lobby_CreateLobby", "missing Internet lobbies"),
-            (launcher, b"EOS_Friends_QueryFriends", "missing Epic Friends"),
+            (game, b"OpenAllies.online", "missing OpenAllies.online support"),
+            (launcher, b"OpenAllies.online", "missing OpenAllies.online support"),
         ):
             game.write_bytes(stub(spec))
             launcher.write_bytes(stub(spec))
@@ -130,6 +132,7 @@ class ReleasePackages(unittest.TestCase):
                 self.assertNotIn(spec.game_name, archive.read(primary).decode())
                 self.assertIn(spec.game_name, archive.read(second).decode())
                 self.assertIn("OA_PROFILE_DIR", archive.read(second).decode())
+                self.assertNotIn(b"AA_EOS_NEW_DEVICE_ID", archive.read(second))
                 readme = archive.read("README.txt").decode()
                 self.assertIn(primary, readme)
                 self.assertIn(second, readme)
@@ -242,6 +245,7 @@ class OnlineInstallers(unittest.TestCase):
         self.enterContext(patch.dict(package_online.SDK_HASHES, {
             package_online.THIRD_PARTY: package.digest_file(self.license),
         }))
+        self.crt = self.enterContext(patch.object(package_online.windows_crt, "files_for"))
 
     def prepare(self, spec):
         folder = self.root / "ordinary" / spec.id
@@ -251,13 +255,30 @@ class OnlineInstallers(unittest.TestCase):
         with patch.object(package, "git", side_effect=["a" * 40, "1700000000"]):
             package.stage(44, spec, binary, binary, folder, self.base.name, None, None, True, False, False)
         self.runtime = self.bin / spec.eos_lib
-        self.runtime.write_bytes(stub(spec) + b"synthetic runtime")
+        if spec.os_family == "macos":
+            # As in the SDK, both Mac targets share one universal library hash.
+            arm = stub(package.PLATFORMS["macos-arm64"])
+            intel = stub(package.PLATFORMS["macos-x64"])
+            runtime = (struct.pack(">II", 0xCAFEBABE, 2)
+                       + struct.pack(">5I", 0x0100000C, 0, 48, len(arm), 0)
+                       + struct.pack(">5I", 0x01000007, 0, 48 + len(arm), len(intel), 0)
+                       + arm + intel)
+        else:
+            runtime = stub(spec, dll=True)
+        self.runtime.write_bytes(runtime + b"synthetic runtime")
         package_online.SDK_HASHES[spec.eos_lib] = package.digest_file(self.runtime)
-        self.installer = self.out / f"OpenAllies-Online-Development-44-{spec.id}.zip"
+        self.installer = self.out / self.base.name
+        self.crt.reset_mock()
+        self.crt_data = {}
+        if spec.os_family == "windows":
+            self.crt_data = {name: stub(spec, dll=True) + name.encode()
+                             for name in package_online.windows_crt.names_for(spec)}
+        self.crt.return_value = self.crt_data
         self.args = [
             "--build", "44", "--platform", spec.id, "--base-zip", str(self.base),
             "--sdk-root", str(self.sdk), "--player-config", str(self.config),
             "--notice", str(self.notice), "--out-dir", str(self.out),
+            *(["--crt-root", str(self.root / "crt")] if spec.os_family == "windows" else []),
             "--approve-player-client", "--approve-runtime-distribution",
         ]
 
@@ -269,7 +290,7 @@ class OnlineInstallers(unittest.TestCase):
         for private in ("fixture-value", "fictional-client-value", "private-player-client", str(self.root)):
             self.assertNotIn(private, diagnostic)
 
-    def test_all_targets_keep_full_install_separate_from_public_updates(self):
+    def test_each_target_uses_one_device_zip_for_installs_and_updates(self):
         for spec in package.PLATFORMS.values():
             self.prepare(spec)
             before = self.base.read_bytes()
@@ -279,21 +300,74 @@ class OnlineInstallers(unittest.TestCase):
             self.assertNotIn("fictional-client-value", output.getvalue())
             self.assertEqual(before, self.base.read_bytes())
             self.assertEqual(publish.detect_archive_platform(self.base, 44), spec.id)
-            with self.assertRaisesRegex(SystemExit, "package contents"):
-                publish.detect_archive_platform(self.installer, 44)
+            self.assertEqual(publish.detect_archive_platform(self.installer, 44), spec.id)
+            if spec.os_family == "windows":
+                self.crt.assert_called_with(spec, self.root / "crt", stub(spec, 44), stub(spec, 44))
+            else:
+                self.crt.assert_not_called()
             with zipfile.ZipFile(self.installer) as archive:
-                expected = {*spec.payload_files, spec.eos_lib, package.EOS_NOTICE, package_online.THIRD_PARTY,
-                            "eos/openallies-ids.txt", "eos/client-secret.txt"}
+                expected = {*spec.payload_files, "OpenAllies.online", "EPIC-ONLINE-SERVICES-NOTICE.txt",
+                            "ThirdPartySoftwareNotice.txt", *self.crt_data}
                 self.assertEqual(set(archive.namelist()), expected | {"manifest.json"})
-                self.assertEqual(archive.read(spec.eos_lib), self.runtime.read_bytes())
+                for name, data in self.crt_data.items():
+                    self.assertEqual(archive.read(name), data)
                 self.assertEqual(archive.read(package.EOS_NOTICE), self.notice.read_bytes())
                 self.assertEqual(archive.read(package_online.THIRD_PARTY), self.license.read_bytes())
-                self.assertNotIn(b"private developer notes", archive.read("eos/openallies-ids.txt"))
-                self.assertEqual(archive.read("eos/client-secret.txt"), self.credential.read_bytes())
-                self.assertNotIn(b"ZIP excludes the runtime", archive.read("README.txt"))
+                with zipfile.ZipFile(io.BytesIO(archive.read("OpenAllies.online"))) as inner:
+                    self.assertEqual(inner.namelist(), ["player.json", spec.eos_lib])
+                    self.assertTrue(all(i.compress_type == zipfile.ZIP_STORED for i in inner.infolist()))
+                    self.assertEqual(inner.read(spec.eos_lib), self.runtime.read_bytes())
+                    player = dict.fromkeys(package_online.IDS, "fixture-value")
+                    player["EOS_CLIENT_SECRET"] = "fictional-client-value"
+                    self.assertEqual(inner.read("player.json"), json.dumps(player, separators=(",", ":")).encode())
+                self.assertIn(b"OpenAllies.online", archive.read("README.txt"))
+                self.assertNotIn(b"Epic Friends", archive.read("README.txt"))
+                self.assertNotIn(b"Install the Microsoft", archive.read("README.txt"))
                 manifest = json.loads(archive.read("manifest.json"))
+                self.assertEqual(manifest["distribution"], "online-device")
                 self.assertEqual(manifest["files"], {n: package.digest_bytes(archive.read(n)) for n in expected})
         self.assertEqual(len(list(self.out.iterdir())), 2 * len(package.PLATFORMS))
+        preview = self.root / "online-preview.json"
+        with patch.object(publish, "sign_and_verify") as signing, redirect_stdout(io.StringIO()):
+            publish.main(["--build", "44", "--version", "0.44.0", "--release-dir", str(self.out),
+                          "--note", "Device login", "--require-all-platforms", "--dry-run",
+                          "--out-json", str(preview)])
+            signing.assert_not_called()
+        downloads = json.loads(preview.read_bytes())["latest"]["downloads"]
+        self.assertEqual(set(downloads), set(package.PLATFORMS))
+        for platform, record in downloads.items():
+            self.assertEqual(record["name"], f"OpenAllies-Development-44-{platform}.zip")
+            self.assertEqual(record["sha256"], package.digest_file(self.out / record["name"]))
+
+    def test_windows_requires_flat_crt_inputs_and_exact_output_files(self):
+        self.prepare(package.PLATFORMS["windows-x64"])
+        self.rejected(self.args[:-4] + self.args[-2:], "require --crt-root")
+        self.crt.assert_not_called()
+        self.crt.return_value = {"unexpected.dll": b"unapproved"}
+        self.rejected(self.args, "Unexpected Windows runtime file list")
+        self.assertFalse(self.out.exists())
+
+    def test_device_resource_rejects_invalid_shapes_and_tampering(self):
+        spec = package.PLATFORMS["linux-x64"]
+        self.prepare(spec)
+        library = self.runtime.read_bytes()
+        player = package_online.config_bytes(package_online.player_settings(self.config))
+        for config, runtime, method, extra in (
+            (b"{", library, zipfile.ZIP_STORED, False),
+            (b'{"unexpected":"fixture-value"}', library, zipfile.ZIP_STORED, False),
+            (player, library, zipfile.ZIP_DEFLATED, False),
+            (player, library + b"tamper", zipfile.ZIP_STORED, False),
+            (player, library, zipfile.ZIP_STORED, True),
+        ):
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, "w", compression=method) as resource:
+                resource.writestr("player.json", config)
+                resource.writestr(spec.eos_lib, runtime)
+                if extra:
+                    resource.writestr("unexpected", b"extra")
+            with self.assertRaises(SystemExit) as error:
+                package_online.verify_resource(buffer.getvalue(), spec)
+            self.assertNotIn("fixture-value", str(error.exception))
 
     def test_requires_both_approvals_and_never_echoes_invalid_configuration(self):
         self.prepare(package.PLATFORMS["windows-x64"])

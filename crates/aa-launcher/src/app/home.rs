@@ -74,6 +74,7 @@ impl LauncherApp {
             self.navigate(Page::Play);
         }
         focus(ui, &brand, 12);
+        let show_friends = self.friends_available();
         for (i, (page, glyph)) in [
             (Page::Play, Icon::Home),
             (Page::Friends, Icon::Group),
@@ -83,12 +84,13 @@ impl LauncherApp {
             (Page::Settings, Icon::Gear),
         ]
         .into_iter()
+        .filter(|(page, _)| *page != Page::Friends || show_friends)
         .enumerate()
         {
-            let cy = if i < 4 {
-                top + dy * (i as f32 + 1.4)
-            } else {
-                a.bottom() - top - dy * (5 - i) as f32
+            let cy = match page {
+                Page::Settings => a.bottom() - top,
+                Page::About => a.bottom() - top - dy,
+                _ => top + dy * (i as f32 + 1.4),
             };
             let at = pos2(cx, cy);
             let sel = self.page == page || (self.page == Page::Setup && page == Page::Files);

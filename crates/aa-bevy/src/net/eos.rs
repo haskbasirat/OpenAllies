@@ -14,8 +14,9 @@ use aa_eos::{Config, Event, Failure, Link, LobbyInfo, LobbySpec, Service, UserId
 use aa_netcode::udp::Transport;
 use aa_ui::ui::Ui;
 use aa_ui::widget::{Widget, WidgetClass as C};
-use bevy::log::{info, warn};
+use std::fs;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// A session's datagrams over EOS P2P.
@@ -66,6 +67,9 @@ const UPDATE_EVERY: Duration = Duration::from_secs(3);
 /// The front end's side of online play.
 #[derive(Default)]
 pub struct Online {
+    /// Digest that was shown to this player. Only the affirmative button
+    /// can consume this, and the installed notice must still match it.
+    pending_notice: Option<String>,
     service: Option<Service>,
     me: Option<UserId>,
     /// The lobby page is the Internet lobby.
@@ -88,6 +92,62 @@ pub struct Online {
 fn cant_connect(ui: &mut Ui, why: &str) {
     let head = ui.strings.resolve("#ui_lobby_cant_connect");
     box_ok(ui, format!("{head}\n{why}"));
+}
+
+const NOTICE: &str = "EPIC-ONLINE-SERVICES-NOTICE.txt";
+const ACCEPTANCE: &str = "eos-device-notice.sha256";
+const INVALID_NOTICE: &str = "The Epic online notice is missing or invalid. Repair the installation. LAN and Join Direct are still available.";
+const PROFILE_ERROR: &str = "Could not save the online terms in your profile. Check that the profile folder is writable.";
+
+/// Validate the bundled notice before the SDK starts, including on direct
+/// launches. Hash the original bytes, including line endings and any BOM.
+fn notice_digest(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 1 << 20 {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    let body = std::str::from_utf8(&bytes).ok()?.trim_start_matches('\u{feff}').to_ascii_lowercase();
+    if !body.trim_start().starts_with("epic online services: notice to end users of openallies")
+        || !body.contains("warrant")
+        || !(body.contains("liabil") || body.contains("liable"))
+        || !body.contains("device id")
+        || !body.contains("playopenallies.com/privacy")
+        || ["draft", "not yet reviewed", "private key", "\0"].iter().any(|word| body.contains(*word))
+        || body.lines().any(|line| line.split_once('=').is_some_and(|(key, _)| key.contains("eos_")))
+    {
+        return None;
+    }
+    Some(aa_updater::sha256_bytes_hex(&bytes))
+}
+
+/// Return the digest that still needs a decision, or None if already accepted.
+fn check_notice(install: &Path, profile: &Path, accepted: Option<&str>) -> Result<Option<String>, &'static str> {
+    let digest = notice_digest(&install.join(NOTICE)).ok_or(INVALID_NOTICE)?;
+    let marker = profile.join(ACCEPTANCE);
+    if marker.is_symlink() {
+        return Err(PROFILE_ERROR);
+    }
+    if fs::read(&marker).is_ok_and(|bytes| bytes == digest.as_bytes()) {
+        return Ok(None);
+    }
+    if accepted != Some(digest.as_str()) {
+        return Ok(Some(digest));
+    }
+    fs::create_dir_all(profile).and_then(|_| fs::write(marker, digest.as_bytes())).map_err(|_| PROFILE_ERROR)?;
+    Ok(None)
+}
+
+fn ask_terms(ui: &mut Ui) {
+    let text = ui.strings.get("ui_lobby_epic_terms").unwrap_or(
+        "Internet play uses Epic Online Services with a device ID and your nickname.\nReview EPIC-ONLINE-SERVICES-NOTICE.txt in the game folder and playopenallies.com/privacy.\nAccept the online terms and connect?"
+    ).to_string();
+    let yes = ui.strings.get("button_yes").unwrap_or("Yes").to_string();
+    let no = ui.strings.get("button_no").unwrap_or("No").to_string();
+    ui.show_message_box(aa_ui::message_box::SHARED, aa_ui::message_box::MessageBoxRequest {
+        text,
+        buttons: vec![(yes, "OnlineAcceptTerms".into()), (no, "OnlineDeclineTerms".into())],
+    });
 }
 
 /// The box of a wait, with the button that gives up on it.
@@ -179,8 +239,14 @@ impl Lan {
 
     /// A command of the Internet button or lobby; `None` when it is not one.
     pub(super) fn online_command(&mut self, ui: &mut Ui, cmd: &str) -> Option<Action> {
+        let pending = self.online.pending_notice.take();
         match cmd {
-            "RequestLobbyInternet" => return Some(self.online_enter(ui)),
+            "RequestLobbyInternet" => return Some(self.online_enter(ui, None)),
+            "OnlineAcceptTerms" => return Some(match pending {
+                Some(digest) => self.online_enter(ui, Some(&digest)),
+                None => Action::None,
+            }),
+            "OnlineDeclineTerms" => return Some(Action::None),
             "RequestLobbyLAN" => self.online.internet = false,
             "OnlineCancel" => {
                 self.online_cancel();
@@ -208,7 +274,26 @@ impl Lan {
     }
 
     /// Internet: the SDK's library and the sign-in, then the lobby.
-    fn online_enter(&mut self, ui: &mut Ui) -> Action {
+    fn online_enter(&mut self, ui: &mut Ui, accepted: Option<&str>) -> Action {
+        if aa_eos::bundle_present() || accepted.is_some() {
+            let notice = std::env::current_exe().map_err(|_| INVALID_NOTICE).and_then(|exe| {
+                let install = exe.parent().ok_or(INVALID_NOTICE)?;
+                let profile = crate::session::own_profile().ok_or(PROFILE_ERROR)?;
+                check_notice(install, &profile, accepted)
+            });
+            match notice {
+                Ok(None) => {}
+                Ok(Some(digest)) => {
+                    self.online.pending_notice = Some(digest);
+                    ask_terms(ui);
+                    return Action::None;
+                }
+                Err(why) => {
+                    cant_connect(ui, why);
+                    return Action::None;
+                }
+            }
+        }
         if self.online.me.is_some() {
             self.online.internet = true;
             return Action::Lobby;
@@ -223,7 +308,6 @@ impl Lan {
             match started {
                 Ok(s) => self.online.service = Some(s),
                 Err(why) => {
-                    warn!("eos: {why}");
                     cant_connect(ui, &why);
                     return Action::None;
                 }
@@ -415,15 +499,15 @@ impl Lan {
 
     fn online_event(&mut self, ui: &mut Ui, event: Event, actions: &mut Vec<Action>) {
         match event {
-            Event::SdkLog(line) => warn!("eos: {line}"),
+            // SDK diagnostics can carry account, device or connection data.
+            // Show actionable results to the player without logging them.
+            Event::SdkLog(_) => {}
             Event::StartFailed(why) => {
-                warn!("eos: {why}");
                 self.online.wait = Wait::None;
                 ui.close_message_box();
                 cant_connect(ui, &why);
             }
             Event::SignedIn { user } => {
-                info!("eos: signed in");
                 self.online.me = Some(user);
                 if matches!(self.online.wait, Wait::SigningIn { .. }) {
                     self.online.wait = Wait::None;
@@ -433,7 +517,6 @@ impl Lan {
                 }
             }
             Event::SignInFailed(f) => {
-                warn!("eos: {f}");
                 if matches!(self.online.wait, Wait::SigningIn { .. }) {
                     self.online.wait = Wait::None;
                     ui.close_message_box();
@@ -441,7 +524,6 @@ impl Lan {
                 }
             }
             Event::SignedOut { why } => {
-                warn!("eos: signed out: {why}");
                 self.online.me = None;
                 let line = format!("Signed out of Epic Online Services: {why}");
                 if self.active() {
@@ -450,8 +532,7 @@ impl Lan {
                     box_ok(ui, format!("{line}\nLeave the lobby and press Internet again."));
                 }
             }
-            Event::LobbyCreated { id } => {
-                info!("eos: lobby {id} created");
+            Event::LobbyCreated { .. } => {
                 self.online.in_lobby = true;
                 self.online.owner = true;
                 self.online.shown = None;
@@ -466,33 +547,29 @@ impl Lan {
                 match self.host_with(ui, transport, &name, &password, max_players, observers) {
                     Ok(a) => actions.push(a),
                     Err(why) => {
-                        warn!("eos: hosting: {why}");
                         cant_connect(ui, &why);
                     }
                 }
             }
             Event::LobbyCreateFailed(f) => {
-                warn!("eos: {f}");
                 if matches!(self.online.wait, Wait::Creating { .. }) {
                     self.online.wait = Wait::None;
                     ui.close_message_box();
                     cant_connect(ui, &explained(&f));
                 }
             }
-            Event::LobbyUpdateFailed(f) => warn!("eos: {f}"),
+            Event::LobbyUpdateFailed(_) => {}
             Event::LobbiesFound(lobbies) => {
                 if self.online.internet {
                     self.online_rows(ui, lobbies);
                 }
             }
             Event::LobbySearchFailed(f) => {
-                warn!("eos: {f}");
                 if std::mem::take(&mut self.online.asked_list) {
                     cant_connect(ui, &explained(&f));
                 }
             }
-            Event::LobbyJoined { id, owner } => {
-                info!("eos: joined lobby {id}");
+            Event::LobbyJoined { owner, .. } => {
                 self.online.in_lobby = true;
                 self.online.owner = false;
                 self.online.host = Some(owner.clone());
@@ -508,7 +585,6 @@ impl Lan {
                 actions.push(self.join_with(ui, maker, host, lobby.name));
             }
             Event::LobbyJoinFailed(f) => {
-                warn!("eos: {f}");
                 if matches!(self.online.wait, Wait::Joining { .. }) {
                     self.online.wait = Wait::None;
                     ui.close_message_box();
@@ -518,10 +594,8 @@ impl Lan {
             }
             Event::LobbyLeft => {
                 self.online.leaving = false;
-                info!("eos: left the lobby");
             }
             Event::PeerClosed { user, why } => {
-                warn!("eos: the connection to {} ended: {why}", user.0);
                 if self.online.host.as_ref() != Some(&user) {
                     return;
                 }
@@ -550,5 +624,66 @@ impl Lan {
         let (ok, cancel) = (ui.strings.resolve("#button_ok"), ui.strings.resolve("#button_cancel"));
         let name = self.local_name.clone();
         ui.show_prompt_box(aa_ui::message_box::SHARED, aa_ui::message_box::MessageBoxRequest { text, buttons: vec![(ok, "LobbySetLANNickname \"%s\"".to_string()), (cancel, String::new())] }, &name);
+    }
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+
+    const SAMPLE: &str = "EPIC ONLINE SERVICES: NOTICE TO END USERS OF OPENALLIES\r\nWarranty and liability. Device ID. https://playopenallies.com/privacy\r\n";
+
+    #[test]
+    fn only_the_current_valid_notice_can_be_accepted() {
+        let root = std::env::temp_dir().join(format!("oa-notice-{}-{}", std::process::id(), super::super::player_serial()));
+        fs::create_dir(&root).unwrap();
+        let notice = root.join(NOTICE);
+        let profile = root.join("profile");
+        let marker = profile.join(ACCEPTANCE);
+        assert_eq!(check_notice(&root, &profile, None), Err(INVALID_NOTICE));
+        for invalid in ["", "DRAFT", "private key", "NOT YET REVIEWED", "EOS_PRODUCT_ID=x", "\0"] {
+            let text = if invalid.is_empty() { String::new() } else { format!("{SAMPLE}{invalid}") };
+            fs::write(&notice, text).unwrap();
+            assert_eq!(check_notice(&root, &profile, None), Err(INVALID_NOTICE));
+        }
+        fs::write(&notice, [0xff, 0xfe]).unwrap();
+        assert_eq!(check_notice(&root, &profile, None), Err(INVALID_NOTICE));
+        fs::write(&notice, SAMPLE).unwrap();
+        let digest = aa_updater::sha256_bytes_hex(SAMPLE.as_bytes());
+        assert_eq!(check_notice(&root, &profile, None), Ok(Some(digest.clone())));
+        assert!(!marker.exists());
+        assert_eq!(check_notice(&root, &profile, Some(&digest)), Ok(None));
+        assert_eq!(fs::read_to_string(&marker).unwrap(), digest);
+        assert_eq!(check_notice(&root, &profile, None), Ok(None));
+        // Updating the file while the dialog is open invalidates that answer.
+        fs::write(&notice, SAMPLE.replace("\r\n", "\n")).unwrap();
+        let updated = check_notice(&root, &profile, Some(&digest)).unwrap().unwrap();
+        assert_ne!(updated, digest);
+        assert_eq!(fs::read_to_string(&marker).unwrap(), digest);
+        fs::remove_file(&notice).unwrap();
+        assert_eq!(check_notice(&root, &profile, Some(&updated)), Err(INVALID_NOTICE));
+        fs::remove_file(marker).unwrap();
+        fs::remove_dir(profile).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn declining_terms_disarms_accept_and_leaves_lan_and_direct_available() {
+        use aa_ui::{fs::DataRoot, layout::Screen};
+        let root = std::env::temp_dir().join("oa-notice-empty-ui");
+        let mut ui = Ui::new(DataRoot::new(root.clone()), Screen { width: 1280, height: 720 });
+        let mut lan = Lan::new(root);
+        lan.online.pending_notice = Some("pending".into());
+        ask_terms(&mut ui);
+        assert_eq!(ui.message_box_command(0).as_deref(), Some("OnlineAcceptTerms"));
+        assert_eq!(ui.message_box_command(1).as_deref(), Some("OnlineDeclineTerms"));
+        ui.close_message_box();
+        assert!(matches!(lan.online_command(&mut ui, "OnlineDeclineTerms"), Some(Action::None)));
+        assert!(lan.online.pending_notice.is_none());
+        assert!(matches!(lan.online_command(&mut ui, "OnlineAcceptTerms"), Some(Action::None)));
+        assert!(lan.online_command(&mut ui, "RequestLobbyLAN").is_none());
+        assert!(lan.online_command(&mut ui, "LobbyJoinDirect").is_none());
+        assert!(lan.online.service.is_none());
+        assert!(!lan.online_busy());
     }
 }

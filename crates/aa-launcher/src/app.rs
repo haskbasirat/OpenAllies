@@ -143,6 +143,8 @@ pub struct LauncherApp {
     eos_status: EosStatus,
     #[cfg(feature = "eos")]
     social: social::Session,
+    #[cfg(all(feature = "release-gallery", feature = "eos"))]
+    preview_friends: bool,
     ipv4_addresses: Vec<(String, String)>,
     addresses_rx: Option<mpsc::Receiver<Vec<(String, String)>>>,
     queried_network: bool,
@@ -269,6 +271,8 @@ impl LauncherApp {
             eos_status,
             #[cfg(feature = "eos")]
             social: Default::default(),
+            #[cfg(all(feature = "release-gallery", feature = "eos"))]
+            preview_friends: false,
             ipv4_addresses: Vec::new(),
             addresses_rx: None,
             queried_network: false,
@@ -318,11 +322,14 @@ impl LauncherApp {
 
         app.refresh_play_status();
         #[cfg(all(feature = "release-gallery", feature = "eos"))]
-        gallery::preview_friends(
-            &mut app.social,
-            screenshot_mode,
-            std::env::var("OA_RELEASE_GALLERY").ok().as_deref(),
-        );
+        {
+            app.preview_friends = gallery::preview_friends(
+                &mut app.social,
+                screenshot_mode,
+                std::env::var("OA_RELEASE_GALLERY").ok().as_deref(),
+            );
+        }
+        app.page = app.available_page(app.page);
         if screenshot_mode
             && app.page == Page::Files
             && std::env::var_os("OA_PREVIEW_PICKER").is_some()
@@ -406,6 +413,7 @@ impl LauncherApp {
         self.game_root = resolve_game_root(&self.install_dir, &self.settings);
         self.game_bin = find_game_binary(&self.install_dir);
         self.eos_status = inspect_eos_status(&self.install_dir, self.game_bin.as_deref());
+        self.page = self.available_page(self.page);
         if let Some(ref root) = self.game_root {
             self.settings_game_root_input = root.to_string_lossy().into_owned();
         }
@@ -526,7 +534,26 @@ impl LauncherApp {
     fn busy(&self) -> bool {
         self.update_downloading || self.setup_running || self.verify_running
     }
+
+    fn friends_available(&self) -> bool {
+        #[cfg(all(feature = "release-gallery", feature = "eos"))]
+        if self.screenshot_mode && self.preview_friends {
+            return true;
+        }
+        cfg!(feature = "eos") && self.eos_status.friends_available()
+    }
+
+    // Legacy page arguments may refer to account features unavailable in this build.
+    fn available_page(&self, page: Page) -> Page {
+        if page == Page::Friends && !self.friends_available() {
+            Page::Online
+        } else {
+            page
+        }
+    }
+
     fn navigate(&mut self, page: Page) {
+        let page = self.available_page(page);
         if page != self.page {
             self.transition = Some((page, Instant::now()));
             if page == Page::Profile {

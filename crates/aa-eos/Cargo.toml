@@ -12,6 +12,11 @@ description = "Epic Online Services for OpenAllies multiplayer and launcher frie
 # also provide compile-time signature checks in src/api.rs.
 eos-sys = "=0.1.1"
 libloading = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+zip = { version = "8.6", default-features = false }
 
 # An independent workspace for SDK tests. The main workspace resolves this
 # crate through aa-launcher, and aa-bevy has a separate workspace.

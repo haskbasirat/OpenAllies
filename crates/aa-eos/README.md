@@ -1,7 +1,7 @@
 # aa-eos
 
 The game uses Epic Online Services for Internet lobbies and P2P networking.
-The launcher uses Epic Account Services for the signed-in player's friends.
+Development 44 uses device login. No Epic account or Friends setup is required.
 Both enable the `eos` feature by default. Build with `--no-default-features` to
 omit it. LAN and direct connections still work in the game.
 
@@ -11,7 +11,11 @@ Leave `EOS_SDK_DIR` unset during Cargo builds. On Windows, setting it at build
 time makes `eos-sys` require an import library under `Lib/`. For development
 with a runtime-only SDK folder, set it when starting the compiled program.
 
-## What is needed at run time, and is never in this repository
+## Player downloads
+
+The full installation includes the managed OpenAllies.online game resource. The runtime reads its player configuration in memory and verifies the native library against the pinned vendor release before caching it. The device ID remains in OS storage. A normal start never deletes that identity. See the [packaging guide](../../research/package_online.md).
+
+## Development without a player package
 
 - Place `EOSSDK-Win64-Shipping.dll` beside both executables on Windows.
   Developers can use `EOS_SDK_DIR/Bin` at run time. A missing library disables
@@ -25,7 +29,7 @@ else `target/eos/` of any folder above the program or the current directory.
 
 A release that carries the DLL must carry `END-USER-NOTICE.txt` too.
 
-## Epic Friends in the launcher
+## Optional Friends development code (hidden in 44)
 
 Link the configured client to an Epic Account Services application with
 Basic Profile, Friends List and Presence permissions. The launcher calls
@@ -80,15 +84,26 @@ with `--no-run` and then run that executable with `--ignored` and
 An empty list is a successful search. It never hosts or joins a game.
 It does not test Epic Account Services or connectivity between two players.
 
-    cargo run --release --example pair -- library
-    cargo run --release --example pair -- host Alice
-    AA_EOS_NEW_DEVICE_ID=1 cargo run --release --example pair -- join Bob
+For a two-player network test, use two independent OS profiles on the same
+test deployment. Windows and native Linux under WSL can each run their own
+build. Two Windows processes under the same user share a device ID, even
+with separate `APPDATA` or cache folders. Leave `AA_EOS_NEW_DEVICE_ID` unset.
+The test refuses to run if it is present. A first login can register a new
+anonymous player on that deployment.
 
-`host` makes a lobby and answers every datagram; `join` finds it, joins it and sends
-datagrams of many sizes, up to the largest.
+Build the example on each platform. Run `pair library` first to check local
+SDK loading without a login. Generate a fresh 32-digit hexadecimal tag for
+each run (for example, `[guid]::NewGuid().ToString('N')` in PowerShell).
+Replace `<tag>` with the same value on both machines.
 
-Epic keeps the device ID per product and Windows user, in the Windows Credential
-Manager (`eos-sdk:<product>:1`). Separate `APPDATA` folders do not separate players.
-Two players on one machine therefore need `AA_EOS_NEW_DEVICE_ID=1` on the second:
-`EOS_Connect_DeleteDeviceId` replaces that product's anonymous player for this Windows
-user, and the first keeps playing with the sign-in it has.
+    cargo build --release --example pair
+    target/release/examples/pair library
+    target/release/examples/pair host <tag>
+    target/release/examples/pair join <tag>
+
+Run the host and wait for `lobby created` before starting the guest on the
+other profile. The lobby advertises the first half of the tag publicly.
+The guest matches that test lobby and sends the full tag directly to the
+host. Both peers check 100 datagrams, from 1 to 65,535 bytes, then leave
+the lobby. Both processes should exit successfully. No display names,
+addresses or lobby listings are printed.

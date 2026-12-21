@@ -9,6 +9,11 @@ on:
         description: "Expected build (optional, defaults to the launcher's build)"
         required: false
         type: string
+      stage_windows_crt:
+        description: "I confirm Microsoft redistribution rights. Stage separate Windows builds with app-local CRT."
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -48,7 +53,9 @@ jobs:
           print(f"version={version}")
           PY
       - name: Test release tools on synthetic packages
-        run: python -B research/test_release_packaging.py
+        run: |
+          python -B research/test_release_packaging.py
+          python -B research/test_windows_crt.py
 
   build:
     needs: prepare
@@ -202,6 +209,32 @@ jobs:
             dist/Development-${{ needs.prepare.outputs.build }}-${{ matrix.platform }}/*.zip.sha256
           if-no-files-found: error
           retention-days: 30
+
+      # Keep these inputs out of the ordinary ZIP, the updater and its artifact glob.
+      # The release owner assembles the full online installation locally.
+      - name: Stage app-local Windows runtimes with their applications
+        if: runner.os == 'Windows' && inputs.stage_windows_crt
+        shell: pwsh
+        env:
+          TARGET_PLATFORM: ${{ matrix.platform }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = "dist/Development-$env:BUILD_NUMBER-$env:TARGET_PLATFORM"
+          $out = "dist/windows-app-$env:TARGET_PLATFORM"
+          python -B research/windows_crt.py --platform $env:TARGET_PLATFORM --game-bin "$base/AxisAlliesBevy.exe" --launcher-bin "$base/OpenAllies.exe" --out-dir $out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($name in 'OpenAllies.exe', 'AxisAlliesBevy.exe', 'LICENSE', 'README.txt') {
+            Copy-Item -LiteralPath (Join-Path $base $name) -Destination $out
+          }
+
+      - name: Upload separate Windows application inputs for approved full installs
+        if: runner.os == 'Windows' && inputs.stage_windows_crt
+        uses: actions/upload-artifact@v4
+        with:
+          name: openallies-app-local-${{ needs.prepare.outputs.build }}-${{ matrix.platform }}
+          path: dist/windows-app-${{ matrix.platform }}/*
+          if-no-files-found: error
+          retention-days: 7
 
   verify:
     name: Check all six update downloads

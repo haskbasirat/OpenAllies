@@ -125,11 +125,11 @@ pub fn help_text() -> &'static str {
         "  --setup --source <dir> --target <dir> [--quiet]\n",
         "                                      Prepare game data without opening the launcher.\n",
         "                                      Use the Axis & Allies (2004) folder containing Data.rwd as --source.\n",
-        "  --screenshot <png_path> [--page play|updates|settings|online|friends|profile|files|about|setup|editor]\n",
+        "  --screenshot <png_path> [--page play|updates|settings|online|profile|files|about|setup|editor]\n",
         "      [--width <px>] [--height <px>] [--demo-update]\n",
         "                                      Render a page screenshot and exit\n\n",
         "Options:\n",
-        "  --page <name>                       Start GUI on play, updates, settings, online, friends, profile, files, about, setup or editor\n",
+        "  --page <name>                       Start GUI on play, updates, settings, online, profile, files, about, setup or editor\n",
         "  --install-dir <dir>                 Override detected installation folder\n",
         "  -V, --version                       Print launcher build version\n",
         "  -h, --help                          Show this help message\n",
@@ -199,7 +199,7 @@ where
                 let raw = next_val(&mut i, arg)?;
                 let parsed = Page::parse(&raw).ok_or_else(|| {
                     format!(
-                        "unknown --page {raw:?} (expected play, updates, settings, online, friends, profile, files, about, setup or editor)"
+                        "unknown --page {raw:?} (expected play, updates, settings, online, profile, files, about, setup or editor)"
                     )
                 })?;
                 page = Some(parsed);

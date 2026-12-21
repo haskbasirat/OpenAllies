@@ -339,17 +339,42 @@ impl LauncherApp {
     }
 
     fn multiplayer(&mut self, ui: &mut Ui) {
+        let internet = cfg!(feature = "eos") && self.eos_status.state == EosState::Ready;
         panel(ui, |ui| {
             row(
                 ui,
-                "Play on a local network",
-                "Open the game and select Multiplayer, then LAN. One player hosts and the others join.",
+                if internet {
+                    "Internet play"
+                } else {
+                    "Local multiplayer"
+                },
+                if internet {
+                    "In the game, choose Multiplayer, then Internet. OpenAllies uses a device ID automatically. No account is needed."
+                } else {
+                    "This copy supports LAN and direct connections. Use the full download for Internet play."
+                },
                 |ui| {
-                    if action(ui, "Play", Icon::Play, !self.game_running && !self.busy()) {
+                    if action(
+                        ui,
+                        "Start game",
+                        Icon::Play,
+                        !self.game_running && !self.busy(),
+                    ) {
                         self.trigger_play(false);
                     }
                 },
             );
+            if self.friends_available()
+                && button(ui, "Epic Friends", Some(Icon::Group), Style::Text, true).clicked()
+            {
+                self.navigate(Page::Friends);
+            }
+        });
+        panel(ui, |ui| {
+            ui.label(heading("Play on a local network"));
+            ui.label(text(
+                "In the game, choose Multiplayer, then LAN. One player hosts and the others join.",
+            ));
             line(ui);
             row(
                 ui,
@@ -395,22 +420,6 @@ impl LauncherApp {
                         self.copied_notice = Some((ip.clone(), Instant::now()));
                     }
                 });
-            }
-        });
-        panel(ui, |ui| {
-            ui.label(heading("Online multiplayer"));
-            if self.eos_status.state != EosState::Ready {
-                self.online_setup_help(ui);
-            } else {
-                label(
-                    ui,
-                    "Online services are installed. Choose Internet from the Multiplayer menu.",
-                    GREEN,
-                );
-            }
-            #[cfg(feature = "eos")]
-            if button(ui, "Epic Friends", Some(Icon::Group), Style::Text, true).clicked() {
-                self.navigate(Page::Friends);
             }
         });
         panel(ui, |ui| {

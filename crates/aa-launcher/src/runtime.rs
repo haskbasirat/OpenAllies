@@ -322,7 +322,6 @@ pub fn build_game_command(
         })?;
         cmd.env("OA_PROFILE_DIR", &profile_dir);
         cmd.env("APPDATA", &profile_dir);
-        cmd.env("AA_EOS_NEW_DEVICE_ID", "1");
     }
 
     Ok(cmd)
@@ -478,13 +477,39 @@ pub struct EosStatus {
     pub lib_present: bool,
     pub ids_present: bool,
     pub secret_present: bool,
+    pub friends_enabled: bool,
     pub state: EosState,
+}
+
+impl EosStatus {
+    pub fn friends_available(&self) -> bool {
+        self.friends_enabled && self.state == EosState::Ready
+    }
 }
 
 /// Checks whether the platform EOS SDK library and config files exist beside the game.
 pub fn inspect_eos_status(install_dir: &Path, game_bin: Option<&Path>) -> EosStatus {
     let platform = platform_id().to_string();
     let lib_name = expected_eos_library_for(&platform).to_string();
+
+    // The same managed resource travels in the initial download and signed updates.
+    // Never combine partial files from a developer tree with a damaged download.
+    #[cfg(feature = "eos")]
+    if let Some(ready) = aa_eos::probe_bundle(install_dir) {
+        return EosStatus {
+            platform,
+            lib_name,
+            lib_present: ready,
+            ids_present: ready,
+            secret_present: ready,
+            friends_enabled: false,
+            state: if ready {
+                EosState::Ready
+            } else {
+                EosState::Incomplete(vec![aa_eos::RESOURCE.to_string()])
+            },
+        };
+    }
 
     let mut search_dirs = vec![install_dir.to_path_buf()];
     if let Some(parent) = game_bin.and_then(Path::parent)
@@ -547,6 +572,7 @@ pub fn inspect_eos_status(install_dir: &Path, game_bin: Option<&Path>) -> EosSta
         lib_present,
         ids_present,
         secret_present,
+        friends_enabled: false,
         state,
     }
 }
@@ -1502,10 +1528,7 @@ Wireless LAN adapter Wi-Fi:
             Some("1920x1080")
         );
         assert_eq!(envs.get("AA_BEVY_VSYNC").map(String::as_str), Some("1"));
-        assert_eq!(
-            envs.get("AA_EOS_NEW_DEVICE_ID").map(String::as_str),
-            Some("1")
-        );
+        assert!(!envs.contains_key("AA_EOS_NEW_DEVICE_ID"));
         assert_eq!(
             envs.get("OA_PROFILE_DIR"),
             Some(&install.join("second-player").to_string_lossy().into_owned())

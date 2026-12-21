@@ -5,11 +5,15 @@ use crate::cli::ScreenshotArgs;
 use egui::{Event, Modifiers, PointerButton, Pos2, RawInput};
 
 fn create(demo: bool) -> (egui::Context, LauncherApp) {
+    create_on_page(demo, Page::Play)
+}
+
+fn create_on_page(demo: bool, page: Page) -> (egui::Context, LauncherApp) {
     let ctx = egui::Context::default();
     let mut app = LauncherApp::create(
         &ctx,
         GuiLaunchOptions {
-            initial_page: Some(Page::Play),
+            initial_page: Some(page),
             install_dir: Some(std::env::temp_dir().join("oa-launcher-inert-snapshot")),
             screenshot: Some(ScreenshotArgs {
                 output_path: PathBuf::new(),
@@ -92,7 +96,7 @@ fn menu_navigation_and_automatic_update_toggle_are_interactive() {
     let before = app.settings.check_updates;
     click(&mut app, &ctx, 1038., 497.);
     assert_ne!(app.settings.check_updates, before);
-    click(&mut app, &ctx, 38., 292.);
+    click(&mut app, &ctx, 38., 235.);
     assert_eq!(app.page, Page::Files);
     click(&mut app, &ctx, 38., 121.);
     assert_eq!(app.page, Page::Play);
@@ -205,10 +209,94 @@ fn background_picker_preserves_home_and_wraps() {
 }
 
 #[test]
-fn friends_page_requires_a_deliberate_sign_in_and_handles_missing_online_files() {
+fn unavailable_account_pages_fall_back_to_multiplayer_without_setup_prompts() {
+    let crate::cli::CliAction::Gui(opts) = crate::cli::parse_args(["--page", "friends"]).unwrap()
+    else {
+        panic!("expected a GUI page");
+    };
+    let (ctx, mut app) = create_on_page(false, opts.initial_page.unwrap());
+    assert_eq!(app.page, Page::Online);
+    assert!(
+        !crate::cli::help_text()
+            .to_ascii_lowercase()
+            .contains("friends")
+    );
+    app.eos_status.state = EosState::NotInThisCopy;
+    for size in [vec2(720., 510.), vec2(1160., 760.)] {
+        app.navigate(Page::Play);
+        let home = frame(&mut app, &ctx, size, vec![]);
+        assert!(home.iter().any(|s| s == "What's new"));
+        assert!(
+            home.iter()
+                .any(|s| s == "Local library" || s == "Local files")
+        );
+        assert!(!home.iter().any(|s| s.contains("Friends")));
+        app.navigate(Page::Friends);
+        assert_eq!(app.page, Page::Online);
+        let labels = frame(&mut app, &ctx, size, vec![]);
+        assert!(labels.iter().any(|s| s == "This copy supports LAN and direct connections. Use the full download for Internet play."));
+        assert!(!labels.iter().any(|s| s.contains("Friends")
+            || s.contains("Epic")
+            || s.contains("SDK")
+            || s.contains("eos/")));
+    }
+}
+
+#[cfg(feature = "eos")]
+#[test]
+fn internet_play_does_not_enable_account_features() {
+    let (ctx, mut app) = create(false);
+    app.eos_status.state = EosState::Ready;
+    assert!(!app.friends_available());
+    let size = vec2(1160., 760.);
+    let home = frame(&mut app, &ctx, size, vec![]);
+    assert!(!home.iter().any(|s| s.contains("Friends")));
+    // Updates moves up one slot and its home card now fills half the row.
+    click(&mut app, &ctx, 38., 178.);
+    assert_eq!(app.page, Page::Updates);
+    app.navigate(Page::Play);
+    click(&mut app, &ctx, 560., 575.);
+    assert_eq!(app.page, Page::Updates);
+    app.navigate(Page::Friends);
+    assert_eq!(app.page, Page::Online);
+    let labels = frame(&mut app, &ctx, size, vec![]);
+    assert!(
+        labels
+            .iter()
+            .any(|s| s.contains("device ID") && s.contains("No account"))
+    );
+    assert!(
+        !labels
+            .iter()
+            .any(|s| s.contains("Friends") || s.contains("Sign in"))
+    );
+    assert!(matches!(app.social.state, social::State::SignedOut));
+}
+
+#[cfg(feature = "eos")]
+fn enable_friends(app: &mut LauncherApp) {
+    app.eos_status.state = EosState::Ready;
+    app.eos_status.friends_enabled = true;
+    assert!(app.friends_available());
+}
+
+#[cfg(all(feature = "eos", feature = "release-gallery"))]
+#[test]
+fn offline_gallery_cannot_enable_friends_in_a_normal_window() {
+    let (_, mut app) = create(false);
+    app.eos_status.state = EosState::NotInThisCopy;
+    app.preview_friends = gallery::preview_friends(&mut app.social, true, Some("1"));
+    assert_eq!(app.available_page(Page::Friends), Page::Friends);
+    app.screenshot_mode = false;
+    assert_eq!(app.available_page(Page::Friends), Page::Online);
+}
+
+#[cfg(feature = "eos")]
+#[test]
+fn permitted_friends_page_requires_a_deliberate_sign_in() {
     let (ctx, mut app) = create(false);
     let size = vec2(1160., 760.);
-    app.eos_status.state = EosState::NotInThisCopy;
+    enable_friends(&mut app);
     let home = frame(&mut app, &ctx, size, vec![]);
     assert!(home.iter().any(|s| s == "Epic Friends"));
     click(&mut app, &ctx, 560., 575.);
@@ -219,15 +307,6 @@ fn friends_page_requires_a_deliberate_sign_in_and_handles_missing_online_files()
             assert!(labels.iter().any(|s| s == "Play"));
         }
         assert!(labels.iter().any(|s| s == "Epic Friends"));
-        assert!(!labels.iter().any(|s| s == "Sign in with Epic"));
-        assert!(labels.iter().any(|s| s.contains("LAN and direct")));
-        #[cfg(feature = "eos")]
-        assert!(labels.iter().any(|s| s == "Check again"));
-    }
-    #[cfg(feature = "eos")]
-    {
-        app.eos_status.state = EosState::Ready;
-        let labels = frame(&mut app, &ctx, size, vec![]);
         assert!(labels.iter().any(|s| s == "Sign in with Epic"));
         assert!(labels.iter().any(|s| s == "Privacy policy"));
         assert!(matches!(app.social.state, social::State::SignedOut));
@@ -244,7 +323,7 @@ fn friends_list_and_home_use_the_same_session_and_clear_on_logout() {
     use aa_eos::{EpicFriend, Presence, SocialEvent};
     let (ctx, mut app) = create(false);
     let size = vec2(1160., 760.);
-    app.eos_status.state = EosState::Ready;
+    enable_friends(&mut app);
     app.social.state = social::State::SigningIn;
     app.social.event(SocialEvent::SignedIn {
         display_name: "Local account".into(),
@@ -310,8 +389,8 @@ fn friends_distinguish_failed_sign_in_failed_refresh_and_empty_list() {
     use aa_eos::SocialEvent;
     let (ctx, mut app) = create(false);
     let size = vec2(720., 510.);
+    enable_friends(&mut app);
     app.navigate(Page::Friends);
-    app.eos_status.state = EosState::Ready;
     app.social.state = social::State::SigningIn;
     app.social
         .event(SocialEvent::SignInFailed("Access denied".into()));
@@ -348,7 +427,6 @@ fn overview_cards_are_navigable_and_announcements_open_for_review() {
     for caption in [
         "Overview",
         "What's new",
-        "Friends",
         "Local library",
         "Ready to play",
         "Play",
@@ -566,7 +644,10 @@ fn title_bar_gestures_and_native_controls_work_in_both_layouts() {
             send(vec![Event::PointerMoved(start)], maximized);
             send(vec![primary(start, true)], maximized);
             let commands = send(vec![Event::PointerMoved(end)], maximized);
-            assert!(commands.contains(&Cmd::StartDrag), "{size:?} y={y} {commands:?}");
+            assert!(
+                commands.contains(&Cmd::StartDrag),
+                "{size:?} y={y} {commands:?}"
+            );
             send(vec![primary(end, false)], maximized);
         }
         for (index, maximized, expected) in [

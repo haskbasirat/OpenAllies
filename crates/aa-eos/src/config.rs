@@ -62,6 +62,7 @@ pub struct Config {
 /// Why online play has no settings.
 #[derive(Debug)]
 pub enum ConfigError {
+    InvalidBundle,
     NoIds { searched: Vec<PathBuf> },
     MissingId { file: PathBuf, key: &'static str },
     NoSecret { dir: PathBuf },
@@ -70,6 +71,7 @@ pub enum ConfigError {
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            ConfigError::InvalidBundle => f.write_str("Online game files are damaged or incompatible. Extract the full download again."),
             // the first places are the ones a person would use; a message box
             // has no room for every folder above the program
             ConfigError::NoIds { searched } => {
@@ -119,6 +121,9 @@ fn value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
 impl Config {
     /// The settings of this machine. `name` and `version` are shown to Epic.
     pub fn load(name: &str, version: &str, cache_dir: Option<PathBuf>) -> Result<Self, ConfigError> {
+        if let Some(path) = crate::bundle::path() {
+            return crate::bundle::config(&path, name, version, cache_dir);
+        }
         let exe = std::env::current_exe().ok();
         let exe_dir = exe.as_deref().and_then(Path::parent);
         let cwd = std::env::current_dir().ok();

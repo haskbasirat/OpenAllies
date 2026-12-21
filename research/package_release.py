@@ -157,7 +157,6 @@ def render_windows_launcher(second_player: bool) -> bytes:
             'set "OA_PROFILE_DIR=%~dp0second-player"',
             'set "APPDATA=%~dp0second-player"',
             'if not exist "%APPDATA%" mkdir "%APPDATA%"',
-            'set "AA_EOS_NEW_DEVICE_ID=1"',
             '"%~dp0AxisAlliesBevy.exe" %*',
         ])
     else:
@@ -180,7 +179,6 @@ def render_unix_launcher(second_player: bool, macos_command: bool) -> bytes:
             'export OA_PROFILE_DIR="$DIR/second-player"',
             'export APPDATA="$DIR/second-player"',
             'mkdir -p "$OA_PROFILE_DIR"',
-            'export AA_EOS_NEW_DEVICE_ID="1"',
         ])
     if macos_command:
         lines.extend([
@@ -219,10 +217,8 @@ def render_fallback_readme(build: int, spec: PlatformSpec, *, online_install: bo
             "needs libxkbcommon0, libxkbcommon-x11-0 and libxcb-xkb1.",
             "",
         ]
-    if online_install and spec.os_family == "windows":
-        prerequisites = ["Install the Microsoft Visual C++ runtime for your CPU.", ""]
     online = [
-        "Internet lobbies and Epic Friends need the Epic Online Services runtime",
+        "Internet lobbies need the Epic Online Services runtime",
         f"and product settings. Place {spec.eos_lib} beside the programs.",
         "Use eos/ for the settings or set AA_EOS_CONFIG_DIR to their folder.",
         "LAN and direct connections work without Epic Online Services.",
@@ -230,12 +226,13 @@ def render_fallback_readme(build: int, spec: PlatformSpec, *, online_install: bo
     ]
     if online_install:
         online = [
-            "This full installation includes the Epic Online Services runtime and",
-            "player configuration. Keep the eos folder beside both programs.",
-            "Read EPIC-ONLINE-SERVICES-NOTICE.txt and EOSSDK-ThirdPartySoftwareNotice.txt.",
-            "Open Epic Friends in the launcher to sign in. Internet lobbies use a",
-            "separate device login. LAN and direct connections work without Epic.",
-            "Your original game assets are still required.",
+            "Keep OpenAllies.online beside both programs. It contains the online",
+            "runtime and player settings. No separate Epic installation is needed.",
+            "Choose Multiplayer > Internet to use Epic Online Services with a",
+            "device ID. No Epic Games account is needed. LAN and Join Direct",
+            "work without Epic Online Services.",
+            "Read EPIC-ONLINE-SERVICES-NOTICE.txt and ThirdPartySoftwareNotice.txt.",
+            "See https://playopenallies.com/privacy for details about shared data.",
         ]
     lines = [
         f"OPENALLIES   /   DEVELOPMENT {build}   /   {spec.label.upper()}",
@@ -335,7 +332,6 @@ def verify_binary_data(game_data: bytes, launcher_data: bytes, spec: PlatformSpe
         f"OpenAllies - Development {build}".encode("ascii") in game_data,
         f"{spec.game_name}: missing expected build title 'OpenAllies - Development {build}'",
     )
-    # These names are used for dynamic lookup and survive symbol stripping.
     # Check the binaries themselves, including when supplied outside CI.
     require(b"EOS_Lobby_CreateLobby\0" in game_data,
             f"{spec.game_name}: missing Internet lobbies, rebuild with --features eos")
@@ -346,8 +342,9 @@ def verify_binary_data(game_data: bytes, launcher_data: bytes, spec: PlatformSpe
         f"Development {build}".encode("ascii") in launcher_data,
         f"{spec.launcher_name}: missing expected build marker 'Development {build}'",
     )
-    require(b"EOS_Friends_QueryFriends\0" in launcher_data,
-            f"{spec.launcher_name}: missing Epic Friends, rebuild with --features eos")
+    for name, data in ((spec.game_name, game_data), (spec.launcher_name, launcher_data)):
+        require(b"OpenAllies.online" in data,
+                f"{name}: missing OpenAllies.online support, rebuild with --features eos")
     check_no_local_paths(launcher_data, spec.launcher_name)
 
 

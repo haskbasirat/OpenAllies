@@ -3,9 +3,13 @@
 use super::social::{Session, State};
 use aa_eos::{EpicFriend, Presence, SocialEvent};
 
-pub(super) fn preview_friends(session: &mut Session, screenshot_mode: bool, opt_in: Option<&str>) {
+pub(super) fn preview_friends(
+    session: &mut Session,
+    screenshot_mode: bool,
+    opt_in: Option<&str>,
+) -> bool {
     if !screenshot_mode || opt_in != Some("1") {
-        return;
+        return false;
     }
 
     session.state = State::SigningIn;
@@ -29,6 +33,7 @@ pub(super) fn preview_friends(session: &mut Session, screenshot_mode: bool, opt_
     })
     .collect();
     session.event(SocialEvent::Friends(friends));
+    true
 }
 
 #[test]
@@ -40,10 +45,10 @@ fn gallery_friends_require_both_screenshot_mode_and_explicit_opt_in() {
         (true, Some("0")),
         (true, Some("yes")),
     ] {
-        preview_friends(&mut session, capture, flag);
+        assert!(!preview_friends(&mut session, capture, flag));
         assert!(matches!(session.state, State::SignedOut));
     }
-    preview_friends(&mut session, true, Some("1"));
+    assert!(preview_friends(&mut session, true, Some("1")));
     let State::SignedIn(account) = session.state else {
         panic!("the opted-in capture needs a signed-in account");
     };

@@ -1,237 +1,392 @@
-//! Two machines' worth of online play without the game: `pair host <name>` signs
-//! in, makes a lobby and answers every datagram; `pair join <name>` signs in,
-//! finds that lobby, joins, sends datagrams of many sizes and checks the answers.
-//!
-//! The two need different device IDs. Epic's device ID belongs to the Windows
-//! user unless the SDK's folders say otherwise, so give each its own folders:
-//! `APPDATA`, `LOCALAPPDATA`, and `pair <role> <name> <cache folder>`.
-//!
-//! Prints what happens, never the secret. Exit status 0 when all of it worked.
-use aa_eos::{Config, Event, LobbySpec, Service, UserId};
+//! Two independent OS profiles run `pair host <tag>` and `pair join <tag>`.
+//! Use a fresh 32-digit hexadecimal tag per run. The first half identifies
+//! the test lobby and the full tag must match in the initial P2P message.
+//! This avoids cross-talk between test runs. Use a dedicated test deployment.
+use aa_eos::{Config, Event, Link, LobbyInfo, LobbySpec, Service, UserId};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let role = args.get(1).map(String::as_str).unwrap_or("");
-    let name = args.get(2).cloned().unwrap_or_else(|| "Pair".into());
-    let cache = args.get(3).map(std::path::PathBuf::from);
-    let code = match role {
-        "library" => match Service::check_library() {
-            Ok(()) => {
-                println!("the library loaded and has every function");
-                0
-            }
-            Err(e) => {
-                println!("{e}");
-                1
-            }
-        },
-        "host" | "join" => run(role, &name, cache),
+const COUNT: usize = 100;
+const SIZES: [usize; 10] = [1, 64, 300, 1153, 1169, 1170, 1171, 4096, 20_000, 65_535];
+const USAGE: &str = "pair library | pair (host|join) <32 hex digits> [cache folder]";
+type Check<T> = Result<T, &'static str>;
+
+fn main() -> ExitCode {
+    // Reject even "0" so this test never depends on how a particular build
+    // interprets the device reset option.
+    if std::env::var_os("AA_EOS_NEW_DEVICE_ID").is_some() {
+        eprintln!("Unset AA_EOS_NEW_DEVICE_ID before running pair.");
+        return ExitCode::from(2);
+    }
+    let mut args = std::env::args_os().skip(1);
+    let role = args.next().unwrap_or_default();
+    let tag = args.next();
+    let cache = args.next().map(PathBuf::from);
+    let result = match (role.to_str(), tag.as_deref().and_then(|s| s.to_str())) {
+        (Some("library"), None) if tag.is_none() => Service::check_library()
+            .map(|()| println!("the library loaded and has every function"))
+            .map_err(|_| "could not load the SDK and its required functions"),
+        (Some(role @ ("host" | "join")), Some(tag)) if valid_tag(tag) && args.next().is_none() => {
+            run(role, &tag.to_ascii_lowercase(), cache)
+        }
         _ => {
-            eprintln!("pair library | host <name> [cache folder] | join <name> [cache folder]");
-            2
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
         }
     };
-    std::process::exit(code);
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
-fn run(role: &str, name: &str, cache: Option<std::path::PathBuf>) -> i32 {
-    let config = match Config::load("OpenAllies", "Pair Test", cache) {
-        Ok(c) => c,
-        Err(e) => {
-            println!("settings: {e}");
-            return 1;
-        }
-    };
-    let service = match Service::start(config) {
-        Ok(s) => s,
-        Err(e) => {
-            println!("start: {e}");
-            return 1;
-        }
-    };
-    println!("started; signing in as {name}");
-    service.sign_in(name);
-    let me = match wait(&service, Duration::from_secs(60), |e| match e {
-        Event::SignedIn { user } => Some(Ok(user.clone())),
-        Event::SignInFailed(f) => Some(Err(f.to_string())),
-        Event::StartFailed(f) => Some(Err(f.clone())),
+fn valid_tag(tag: &str) -> bool {
+    tag.len() == 32 && tag.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn run(role: &str, tag: &str, cache: Option<PathBuf>) -> Check<()> {
+    let config =
+        Config::load("OpenAllies", "Pair Test", cache).map_err(|_| "configuration unavailable")?;
+    let service = Service::start(config).map_err(|_| "failed to start service")?;
+    let hosting = role == "host";
+    service.sign_in(if hosting { "TestHost" } else { "TestGuest" });
+    let me = wait(&service, 60, |event| match event {
+        Event::SignedIn { user } => Some(user),
         _ => None,
-    }) {
-        Some(Ok(u)) => u,
-        Some(Err(e)) => {
-            println!("sign-in: {e}");
-            return 1;
-        }
-        None => {
-            println!("sign-in: no answer in 60 s");
-            return 1;
-        }
+    })?;
+    println!("signed in");
+    let spec = LobbySpec {
+        name: "OpenAllies network test".into(),
+        map: "P2P test".into(),
+        players: 1,
+        max_players: 2,
+        version: format!("pair-{}", &tag[..16]),
+        ..LobbySpec::default()
     };
-    println!("signed in, address {}", me.address());
-    if role == "host" { host(&service, &me, name) } else { join(&service, &me) }
+    let result = if hosting {
+        host(&service, &me, spec, tag)
+    } else {
+        join(&service, &me, &spec, tag)
+    };
+    // Leave even on a timeout or a bad response. Keep the original failure.
+    service.leave_lobby();
+    let left = wait(&service, 10, |e| {
+        matches!(e, Event::LobbyLeft).then_some(())
+    });
+    result.and(left)?;
+    println!("left lobby");
+    Ok(())
 }
 
-fn wait<T>(service: &Service, within: Duration, mut pick: impl FnMut(&Event) -> Option<T>) -> Option<T> {
+// Never print SDK messages, player IDs, addresses, or search results.
+fn poll<T>(service: &Service, mut pick: impl FnMut(Event) -> Option<T>) -> Check<Option<T>> {
+    for event in service.poll() {
+        match event {
+            Event::StartFailed(_) => return Err("platform startup failed"),
+            Event::SignedOut { .. } => return Err("signed out unexpectedly"),
+            Event::SignInFailed(f)
+            | Event::LobbyCreateFailed(f)
+            | Event::LobbyUpdateFailed(f)
+            | Event::LobbySearchFailed(f)
+            | Event::LobbyJoinFailed(f) => {
+                eprintln!("SDK result code {}", f.code);
+                return Err(f.doing);
+            }
+            Event::SdkLog(line) if line.starts_with("leaving the lobby:") => {
+                return Err("failed to leave lobby");
+            }
+            _ => {
+                if let Some(value) = pick(event) {
+                    return Ok(Some(value));
+                }
+            }
+        }
+    }
+    if service.finished() {
+        return Err("service stopped");
+    }
+    Ok(None)
+}
+
+fn wait<T>(service: &Service, seconds: u64, mut pick: impl FnMut(Event) -> Option<T>) -> Check<T> {
     let start = Instant::now();
-    while start.elapsed() < within {
-        for e in service.poll() {
-            if let Event::SdkLog(line) = &e {
-                println!("sdk: {line}");
-            }
-            if let Some(x) = pick(&e) {
-                return Some(x);
-            }
+    while start.elapsed() < Duration::from_secs(seconds) {
+        if let Some(value) = poll(service, &mut pick)? {
+            return Ok(value);
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    None
+    Err("timed out waiting for service")
 }
 
-fn host(service: &Service, me: &UserId, name: &str) -> i32 {
-    service.create_lobby(LobbySpec { name: format!("{name}'s Game"), map: "Berlin".into(), players: 1, max_players: 8, password: false, observers: false, version: "pair".into() });
-    let made = wait(service, Duration::from_secs(60), |e| match e {
-        Event::LobbyCreated { id } => Some(Ok(id.clone())),
-        Event::LobbyCreateFailed(f) => Some(Err(f.to_string())),
-        _ => None,
-    });
-    match made {
-        Some(Ok(_)) => println!("lobby created"),
-        Some(Err(e)) => {
-            println!("lobby: {e}");
-            return 1;
-        }
-        None => {
-            println!("lobby: no answer in 60 s");
-            return 1;
+fn sample(index: usize) -> Vec<u8> {
+    (0..SIZES[index % SIZES.len()])
+        .map(|n| (n * 7 + index) as u8)
+        .collect()
+}
+
+// Both ends check the entire sequence. A retry of the last packet is valid
+// after a lost reply but can never increase the count.
+struct Echo {
+    peer: Option<SocketAddr>,
+    last: Vec<u8>,
+    next: Vec<u8>,
+    received: usize,
+}
+
+impl Echo {
+    fn new(tag: &str) -> Self {
+        Self {
+            peer: None,
+            last: Vec::new(),
+            next: tag.as_bytes().to_vec(),
+            received: 0,
         }
     }
-    service.update_lobby(LobbySpec { name: format!("{name}'s Game"), map: "Berlin".into(), players: 1, max_players: 8, password: false, observers: false, version: "pair".into() });
+
+    fn accept(&mut self, from: SocketAddr, packet: &[u8]) -> bool {
+        if packet.is_empty() || self.peer.is_some_and(|peer| peer != from) {
+            return false;
+        }
+        if packet == self.last {
+            return true;
+        }
+        if packet != self.next {
+            return false;
+        }
+        self.peer = Some(from);
+        self.last = std::mem::take(&mut self.next);
+        self.next = match self.received {
+            COUNT => b"done".to_vec(),
+            n if n < COUNT => sample(n),
+            _ => Vec::new(),
+        };
+        self.received += 1;
+        true
+    }
+
+    fn complete(&self) -> bool {
+        self.received == COUNT + 2 // opening tag, COUNT samples, then done
+    }
+}
+
+fn host(service: &Service, me: &UserId, spec: LobbySpec, tag: &str) -> Check<()> {
+    service.create_lobby(spec);
+    wait(service, 60, |e| {
+        matches!(e, Event::LobbyCreated { .. }).then_some(())
+    })?;
+    println!("lobby created");
     let mut link = service.link(me);
     let mut buffer = vec![0u8; 65_535];
+    let mut echo = Echo::new(tag);
+    let mut finished = None;
     let start = Instant::now();
-    let mut answered = 0u32;
-    let mut last = Instant::now();
     while start.elapsed() < Duration::from_secs(240) {
+        poll(service, |_| None::<()>)?;
         while let Some((n, from)) = link.recv_from(&mut buffer) {
-            answered += 1;
-            last = Instant::now();
-            let done = n == 4 && &buffer[..4] == b"done";
-            link.send_to(&buffer[..n], from);
-            if done {
-                println!("answered {answered} datagrams; the other side is done");
-                std::thread::sleep(Duration::from_secs(2));
-                service.leave_lobby();
-                let left = wait(service, Duration::from_secs(10), |e| matches!(e, Event::LobbyLeft).then_some(()));
-                println!("left: {}", left.is_some());
-                return 0;
+            if from == link.local_addr() || !echo.accept(from, &buffer[..n]) {
+                continue;
+            }
+            if !link.send_to(&buffer[..n], from) {
+                return Err("failed to queue reply");
+            }
+            if echo.complete() {
+                finished.get_or_insert_with(Instant::now);
             }
         }
-        for e in service.poll() {
-            match e {
-                Event::SdkLog(line) => println!("sdk: {line}"),
-                other => println!("event: {other:?}"),
-            }
-        }
-        if answered > 0 && last.elapsed() > Duration::from_secs(60) {
-            println!("the other side stopped after {answered} datagrams");
-            return 1;
+        // Keep answering retries while the guest receives the last reply.
+        if finished.is_some_and(|t| t.elapsed() >= Duration::from_secs(3)) {
+            println!("verified and echoed all {COUNT} datagrams");
+            return Ok(());
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    println!("nobody came in 240 s ({answered} datagrams)");
-    1
+    Err("host timed out before completing the exchange")
 }
 
-fn join(service: &Service, me: &UserId) -> i32 {
+fn select_lobby(list: Vec<LobbyInfo>, spec: &LobbySpec, me: &UserId) -> Check<Option<LobbyInfo>> {
+    let mut matches = list.into_iter().filter(|l| {
+        l.version == spec.version
+            && l.name == spec.name
+            && l.map == spec.map
+            && l.max_players == 2
+            && !l.password
+            && l.owner != *me
+    });
+    let first = matches.next();
+    if matches.next().is_some() {
+        return Err("ambiguous test lobby, use a fresh tag");
+    }
+    Ok(first)
+}
+
+fn join(service: &Service, me: &UserId, spec: &LobbySpec, tag: &str) -> Check<()> {
     let start = Instant::now();
     let lobby = loop {
         if start.elapsed() > Duration::from_secs(120) {
-            println!("no lobby found in 120 s");
-            return 1;
+            return Err("test lobby not found");
         }
         service.find_lobbies();
-        let list = wait(service, Duration::from_secs(30), |e| match e {
-            Event::LobbiesFound(l) => Some(Ok(l.clone())),
-            Event::LobbySearchFailed(f) => Some(Err(f.to_string())),
+        let list = wait(service, 30, |event| match event {
+            Event::LobbiesFound(list) => Some(list),
             _ => None,
-        });
-        match list {
-            Some(Ok(l)) => {
-                println!("found {} lobbies", l.len());
-                if let Some(x) = l.into_iter().find(|x| x.version == "pair") {
-                    break x;
-                }
-            }
-            Some(Err(e)) => {
-                println!("search: {e}");
-                return 1;
-            }
-            None => println!("search: no answer in 30 s"),
+        })?;
+        if let Some(lobby) = select_lobby(list, spec, me)? {
+            break lobby;
         }
         std::thread::sleep(Duration::from_secs(3));
     };
-    println!("found: {:?} on map {:?}, {}/{} players", lobby.name, lobby.map, lobby.players, lobby.max_players);
     service.join_lobby(&lobby);
-    let joined = wait(service, Duration::from_secs(60), |e| match e {
-        Event::LobbyJoined { owner, .. } => Some(Ok(owner.clone())),
-        Event::LobbyJoinFailed(f) => Some(Err(f.to_string())),
+    let (id, owner) = wait(service, 60, |e| match e {
+        Event::LobbyJoined { id, owner } => Some((id, owner)),
         _ => None,
-    });
-    let owner = match joined {
-        Some(Ok(o)) => o,
-        Some(Err(e)) => {
-            println!("join: {e}");
-            return 1;
-        }
-        None => {
-            println!("join: no answer in 60 s");
-            return 1;
-        }
-    };
+    })?;
+    if id != lobby.id || owner != lobby.owner {
+        return Err("unexpected lobby or host");
+    }
     let mut link = service.link(me);
     let host = link.add_peer(&owner);
-    println!("joined; the host's address is {host}");
+    if host == link.local_addr() {
+        return Err("two independent players required");
+    }
+    println!("joined test lobby");
     let mut buffer = vec![0u8; 65_535];
-    // sizes the session sends, one past the packet size, and the UDP maximum
-    let sizes = [1usize, 64, 300, 1153, 1169, 1170, 1171, 4096, 20_000, 65_535];
-    for (i, &size) in sizes.iter().cycle().take(100).enumerate() {
-        let data: Vec<u8> = (0..size).map(|b| (b as u32 * 7 + i as u32) as u8).collect();
-        let begun = Instant::now();
-        let mut back = false;
-        // a datagram may be lost: try again, as the session's channels would
-        'tries: for _ in 0..10 {
-            link.send_to(&data, host);
-            let sent = Instant::now();
-            while sent.elapsed() < Duration::from_millis(1500) {
-                if let Some((n, from)) = link.recv_from(&mut buffer)
-                    && from == host
-                    && buffer[..n] == data[..]
-                {
-                    back = true;
-                    break 'tries;
-                }
-                for e in service.poll() {
-                    println!("event: {e:?}");
-                }
-                std::thread::sleep(Duration::from_millis(1));
+    roundtrip(service, &mut link, host, tag.as_bytes(), &mut buffer)?;
+    for index in 0..COUNT {
+        let data = sample(index);
+        let then = Instant::now();
+        if let Err(message) = roundtrip(service, &mut link, host, &data, &mut buffer) {
+            eprintln!(
+                "failed at datagram {} of {COUNT} ({} bytes)",
+                index + 1,
+                data.len()
+            );
+            return Err(message);
+        }
+        if index < SIZES.len() {
+            println!(
+                "{} bytes returned in {} ms",
+                data.len(),
+                then.elapsed().as_millis()
+            );
+        }
+    }
+    roundtrip(service, &mut link, host, b"done", &mut buffer)?;
+    println!("all {COUNT} datagrams came back");
+    Ok(())
+}
+
+fn roundtrip(
+    service: &Service,
+    link: &mut Link,
+    host: SocketAddr,
+    data: &[u8],
+    buffer: &mut [u8],
+) -> Check<()> {
+    for _ in 0..10 {
+        if !link.send_to(data, host) {
+            return Err("failed to queue datagram");
+        }
+        let sent = Instant::now();
+        while sent.elapsed() < Duration::from_millis(1500) {
+            if let Some((n, from)) = link.recv_from(buffer)
+                && from == host
+                && &buffer[..n] == data
+            {
+                return Ok(());
             }
-        }
-        if !back {
-            println!("datagram {i} of {size} bytes never came back");
-            return 1;
-        }
-        if i < sizes.len() {
-            println!("datagram {i}: {size} bytes came back in {} ms", begun.elapsed().as_millis());
+            poll(service, |_| None::<()>)?;
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
-    println!("all 100 datagrams came back");
-    for _ in 0..20 {
-        link.send_to(b"done", host);
-        std::thread::sleep(Duration::from_millis(50));
+    Err("no matching reply")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TAG: &str = "123456789abcdef0123456789abcdef0";
+
+    #[test]
+    fn require_explicit_test_tag() {
+        assert!(valid_tag(TAG));
+        for invalid in [
+            "",
+            "pair",
+            "Bob",
+            &TAG[..31],
+            "123456789abcdef0123456789abcdef!",
+        ] {
+            assert!(!valid_tag(invalid));
+        }
     }
-    service.leave_lobby();
-    let left = wait(service, Duration::from_secs(10), |e| matches!(e, Event::LobbyLeft).then_some(()));
-    println!("left: {}", left.is_some());
-    0
+
+    #[test]
+    fn rejects_unrelated_or_ambiguous_lobbies() {
+        let me = UserId("guest".into());
+        let spec = LobbySpec {
+            name: "example".into(),
+            map: "test".into(),
+            version: format!("pair-{}", &TAG[..16]),
+            ..LobbySpec::default()
+        };
+        let lobby = LobbyInfo {
+            id: "test".into(),
+            owner: UserId("host".into()),
+            name: spec.name.clone(),
+            map: spec.map.clone(),
+            version: spec.version.clone(),
+            password: false,
+            players: 1,
+            max_players: 2,
+        };
+        let mut other = lobby.clone();
+        other.version = "pair".into();
+        assert!(
+            select_lobby(vec![other.clone()], &spec, &me)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            select_lobby(vec![other, lobby.clone()], &spec, &me)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            select_lobby(vec![lobby.clone()], &spec, &lobby.owner)
+                .unwrap()
+                .is_none()
+        );
+        assert!(select_lobby(vec![lobby.clone(), lobby], &spec, &me).is_err());
+    }
+
+    #[test]
+    fn only_one_peer_can_complete_the_full_sequence() {
+        let mut echo = Echo::new(TAG);
+        let guest = SocketAddr::from(([127, 0, 0, 1], 1));
+        let other = SocketAddr::from(([127, 0, 0, 1], 2));
+        assert!(!echo.accept(other, &TAG.as_bytes()[..16]));
+        assert!(!echo.accept(guest, b"done"));
+        assert!(echo.accept(guest, TAG.as_bytes()));
+        assert!(!echo.accept(other, TAG.as_bytes()));
+        assert!(!echo.accept(other, &sample(0)));
+        assert!(!echo.accept(guest, &sample(1)));
+        for i in 0..COUNT {
+            assert!(!echo.accept(guest, b"done"));
+            let data = sample(i);
+            assert!(echo.accept(guest, &data));
+            assert!(echo.accept(guest, &data));
+            assert!(!echo.complete());
+        }
+        assert!(!echo.accept(other, b"done"));
+        assert!(echo.accept(guest, b"done"));
+        assert!(echo.accept(guest, b"done"));
+        assert!(echo.complete());
+    }
 }

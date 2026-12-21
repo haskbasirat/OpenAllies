@@ -42,7 +42,6 @@ const SHUTDOWN_PATIENCE: Duration = Duration::from_millis(1500);
 enum Done {
     Social(social::Completion),
     DeviceId { result: i32 },
-    DeviceIdDeleted,
     Login { result: i32, user: Option<String>, continuance: usize },
     CreateUser { result: i32, user: Option<String> },
     AuthExpiring,
@@ -111,13 +110,6 @@ unsafe extern "C" fn on_device_id(info: *const sys::EOS_Connect_CreateDeviceIdCa
     let result = unsafe { (*info).ResultCode };
     if !retrying(result) {
         done(Done::DeviceId { result });
-    }
-}
-unsafe extern "C" fn on_device_id_deleted(info: *const sys::EOS_Connect_DeleteDeviceIdCallbackInfo) {
-    // SAFETY: as in `on_device_id`.
-    let result = unsafe { (*info).ResultCode };
-    if !retrying(result) {
-        done(Done::DeviceIdDeleted);
     }
 }
 unsafe extern "C" fn on_login(info: *const sys::EOS_Connect_LoginCallbackInfo) {
@@ -502,7 +494,6 @@ impl Worker {
                 }
             }
             // whatever came of it, the new one is what counts
-            Done::DeviceIdDeleted => self.create_device_id(),
             Done::Login { result, user, continuance } => {
                 if result == sys::EOS_EResult_EOS_Success {
                     self.signed_in_as(user);
@@ -601,22 +592,12 @@ impl Worker {
             end -= 1;
         }
         self.display_name = c(&name[..end]);
-        // For testing two players on one machine. Epic keeps a device ID per
-        // Windows user and product (Credential Manager, `eos-sdk:<product>:1`),
-        // not in any folder a test can move, so the second client asks for a new
-        // one; the first stays signed in with what it has. This replaces the
-        // product's anonymous player for this Windows user.
-        if std::env::var_os("AA_EOS_NEW_DEVICE_ID").is_some() {
-            let options = sys::EOS_Connect_DeleteDeviceIdOptions { ApiVersion: sys::EOS_CONNECT_DELETEDEVICEID_API_LATEST as i32 };
-            // SAFETY: valid handle and options.
-            unsafe { (self.api.EOS_Connect_DeleteDeviceId)(self.connect, &options, ptr::null_mut(), Some(on_device_id_deleted)) };
-            return;
-        }
+        // An existing device belongs to the player and must survive restarts.
         self.create_device_id();
     }
 
     fn create_device_id(&mut self) {
-        let model = c"PC Windows";
+        let model = if cfg!(target_os = "macos") { c"PC macOS" } else if cfg!(target_os = "linux") { c"PC Linux" } else { c"PC Windows" };
         let options = sys::EOS_Connect_CreateDeviceIdOptions { ApiVersion: sys::EOS_CONNECT_CREATEDEVICEID_API_LATEST as i32, DeviceModel: model.as_ptr() };
         // SAFETY: valid handle and options.
         unsafe { (self.api.EOS_Connect_CreateDeviceId)(self.connect, &options, ptr::null_mut(), Some(on_device_id)) };

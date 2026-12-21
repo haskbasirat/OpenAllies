@@ -63,26 +63,8 @@ impl LauncherApp {
                     ui.spacing_mut().item_spacing.y = 11.;
                     #[cfg(feature = "eos")]
                     self.friends_content(ui);
-                    #[cfg(not(feature = "eos"))]
-                    ui.label(text("This launcher was built without Epic Friends. You can still use LAN and direct connections."));
                 });
         });
-    }
-
-    pub(super) fn online_setup_help(&mut self, ui: &mut Ui) {
-        if !self.eos_status.lib_present {
-            ui.label(text(format!(
-                "Epic Online Services needs {} beside the launcher and game.",
-                self.eos_status.lib_name
-            )));
-        }
-        if !self.eos_status.ids_present || !self.eos_status.secret_present {
-            ui.label(text("OpenAllies online settings are missing. Restore the eos folder from an installation configured for online play."));
-        }
-        ui.label(caption("LAN and direct connections are still available."));
-        if button(ui, "Check again", Some(Icon::Refresh), Style::Quiet, true).clicked() {
-            self.eos_status = inspect_eos_status(&self.install_dir, self.game_bin.as_deref());
-        }
     }
 
     #[cfg(feature = "eos")]
@@ -92,11 +74,6 @@ impl LauncherApp {
         }
         match &self.social.state {
             State::SignedOut => {
-                if self.eos_status.state != EosState::Ready {
-                    ui.label(heading("Online setup required"));
-                    self.online_setup_help(ui);
-                    return;
-                }
                 ui.label(heading("See who’s online"));
                 ui.label(text("Sign in through Epic in your browser to share your display name, friends list and online status with OpenAllies."));
                 if button(
@@ -209,7 +186,6 @@ impl LauncherApp {
             _ if self.social.error.is_some() => "View connection details",
             State::SignedIn(account) if account.pending.is_some() => "Refreshing friends…",
             State::SignedIn(_) => "No friends to show yet",
-            _ if self.eos_status.state != EosState::Ready => "View setup details",
             _ => "Sign in to see who’s online",
         };
         #[cfg(not(feature = "eos"))]

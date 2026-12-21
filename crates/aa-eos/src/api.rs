@@ -140,7 +140,6 @@ api! {
     EOS_ProductUserId_FromString(*const c_char) -> sys::EOS_ProductUserId;
 
     EOS_Connect_CreateDeviceId(sys::EOS_HConnect, *const sys::EOS_Connect_CreateDeviceIdOptions, *mut c_void, sys::EOS_Connect_OnCreateDeviceIdCallback);
-    EOS_Connect_DeleteDeviceId(sys::EOS_HConnect, *const sys::EOS_Connect_DeleteDeviceIdOptions, *mut c_void, sys::EOS_Connect_OnDeleteDeviceIdCallback);
     EOS_Connect_Login(sys::EOS_HConnect, *const sys::EOS_Connect_LoginOptions, *mut c_void, sys::EOS_Connect_OnLoginCallback);
     EOS_Connect_CreateUser(sys::EOS_HConnect, *const sys::EOS_Connect_CreateUserOptions, *mut c_void, sys::EOS_Connect_OnCreateUserCallback);
     EOS_Connect_AddNotifyAuthExpiration(sys::EOS_HConnect, *const sys::EOS_Connect_AddNotifyAuthExpirationOptions, *mut c_void, sys::EOS_Connect_OnAuthExpirationCallback) -> sys::EOS_NotificationId;
@@ -241,6 +240,21 @@ social_api! {
 
 /// Finds and opens the library.
 pub(crate) fn load() -> Result<Api, LoadError> {
+    load_for_player(None)
+}
+
+pub(crate) fn load_for_player(cache: Option<&Path>) -> Result<Api, LoadError> {
+    if let Some(bundle) = crate::bundle::path() {
+        let path = crate::bundle::runtime_path(&bundle, cache).map_err(|_| LoadError::Unloadable {
+            path: PathBuf::from(crate::RESOURCE),
+            why: "Repair the installation and check available disk space.".to_string(),
+        })?;
+        // SAFETY: the runtime was verified against a platform-specific SDK release digest.
+        let library = unsafe { Library::new(&path) }.map_err(|e| LoadError::Unloadable {
+            path: PathBuf::from(LIBRARY_FILE), why: e.to_string(),
+        })?;
+        return Api::resolve(library, path);
+    }
     let places = places();
     let mut searched = Vec::new();
     for dir in places {
