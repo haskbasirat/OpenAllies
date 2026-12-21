@@ -6,7 +6,7 @@
   <img alt="Language: Rust" src="https://img.shields.io/badge/language-Rust-b7410e?logo=rust&logoColor=white">
   <img alt="Edition 2024" src="https://img.shields.io/badge/edition-2024-6e5523">
   <img alt="Engine: Bevy 0.20.1" src="https://img.shields.io/badge/engine-Bevy%200.20.1-232326">
-  <a href="#download-development-43"><img alt="Download for Windows, macOS and Linux on x64 and ARM64" src="https://img.shields.io/badge/platforms-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-2f6f9f"></a>
+  <a href="#download-development-44"><img alt="Download for Windows, macOS and Linux on x64 and ARM64" src="https://img.shields.io/badge/platforms-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-2f6f9f"></a>
   <a href="LICENSE"><img alt="License: MPL-2.0" src="https://img.shields.io/badge/license-MPL--2.0-3b7f2f"></a>
   <img alt="Status: playable test build" src="https://img.shields.io/badge/status-playable%20test%20build-c77d00">
 </p>
@@ -18,31 +18,33 @@ The goal is a game so close to the original that a player can barely tell the di
 > [!IMPORTANT]
 > OpenAllies is a **work in progress**. You can play custom battles, campaign missions and the World War II strategic game, record films and watch original recordings. Long recordings can still diverge during playback. See [Project status](#project-status) and [Matching the original](#matching-the-original).
 
-## Download Development 43
+## Download Development 44
 
-Choose the test build for your operating system and processor. You’ll need your own **Axis & Allies: Expanded 16.1** game files (game version 1.0.5.16).
+Choose your operating system and processor below. You need your own **Axis & Allies (2004)** game files. The original game folder is enough.
 
 | System | x64 | ARM64 | Start the launcher |
 |---|---|---|---|
-| **Windows** | [Intel or AMD ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-43/OpenAllies-Development-43-windows-x64.zip) | [Windows on ARM ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-43/OpenAllies-Development-43-windows-arm64.zip) | `Start.cmd` |
-| **macOS** | [Intel Mac ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-43/OpenAllies-Development-43-macos-x64.zip) | [Apple silicon ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-43/OpenAllies-Development-43-macos-arm64.zip) | `Start.command` |
-| **Linux** | [Intel or AMD ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-43/OpenAllies-Development-43-linux-x64.zip) | [Linux ARM64 ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-43/OpenAllies-Development-43-linux-arm64.zip) | `./start.sh` |
+| **Windows** | [Intel or AMD ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-44/OpenAllies-Development-44-windows-x64.zip) | [Windows on ARM ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-44/OpenAllies-Development-44-windows-arm64.zip) | `Start.cmd` |
+| **macOS** | [Intel Mac ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-44/OpenAllies-Development-44-macos-x64.zip) | [Apple silicon ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-44/OpenAllies-Development-44-macos-arm64.zip) | `Start.command` |
+| **Linux** | [Intel or AMD ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-44/OpenAllies-Development-44-linux-x64.zip) | [Linux ARM64 ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-44/OpenAllies-Development-44-linux-arm64.zip) | `./start.sh` |
 
-1. Extract the **entire ZIP** into a writable folder and run the launcher using the command above.
-2. If prompted, select your Expanded game folder and choose **Start setup**. When ready, choose **Play**.
-3. For LAN or direct address games, use the same build on every computer. The downloads exclude the Epic Online Services runtime. The launcher’s **Friends** panel shows sample players and activity.
+1. Extract the **entire ZIP** into a writable folder. Open the launcher using the script above or run `OpenAllies.exe` on Windows.
+2. Select the original game folder containing `Data.rwd`. Keep the music, speech, video and skin archives with it. On macOS or Linux, you can copy the folder over without running the Windows game.
+3. Choose **Start setup** and then **Play**. If you have Development 43, use **Updates** in the launcher to install the new version.
 
-Development 43 adds a sliding launcher switch, display settings, signed updates and scenario trigger editing. [Release notes and SHA-256 checksums](https://github.com/haskbasirat/OpenAllies/releases/tag/development-43) · [Platform requirements](docs/releases.md#packages)
+[Release notes and SHA-256 checksums](https://github.com/haskbasirat/OpenAllies/releases/tag/development-44) · [Platform requirements](docs/releases.md#packages) · [Privacy](https://playopenallies.com/privacy)
 
-### Development 44 preview
+### Play together
 
-The launcher in this checkout can set up the game from an original **Axis & Allies (2004)** folder containing `Data.rwd`. Keep the music, speech, video and skin archives with it when available. On a Mac or Linux machine you can select a copy of that folder without starting the Windows game. Choose **Start setup**, then **Play**. Setup reads the archive and prepares OpenAllies rules locally. The links above still deliver Development 43.
+Use Development 44 on every computer. Select **Multiplayer → Internet**, read the online terms and choose **Yes** to continue. Epic Online Services signs you in automatically with a device ID. One player creates a game. The others select it in the list and choose **Join**. The ZIP includes the online components. You don’t need an Epic account or the Epic Games Launcher. **LAN** and **Join Direct** work even if you decline the online terms.
+
+We removed the sample Friends panel. We verified hosting and joining in both directions between Windows x64 and Linux x64 under WSL on one computer. Both tests returned all 100 packets. In the locked-room test, the guest corrected a mistyped password, joined the battle and matched the host for 353 simulation ticks. A full match between separate Internet connections remains unverified.
+
+### What’s new in Development 44
 
 Select the portrait for your profile. Mission results come from your campaign saves. The game records active battle time on this device from the first match played with this build. Menus, pauses, replays and spectating are excluded. Drag open space along the top of the launcher to move it or double-click there to maximize and restore it.
 
-Development 44 uses a device ID for **Multiplayer → Internet**. The full download includes online support without an Epic account or a separate launcher. The first time you connect, read the online terms. You can still choose LAN or Join Direct. A test on one PC verified that Windows and Linux clients could join the same lobby and exchange 100 packets.
-
-The profile screenshot uses sample activity and the network address is an example. [OpenAllies privacy policy](https://playopenallies.com/privacy)
+The profile screenshot uses sample activity and the network address is an example.
 
 | The new launcher | Multiplayer |
 |---|---|
@@ -69,7 +71,7 @@ Development 44 also updates campaign turn handling, transport orders, LAN countr
 
 ## Contents
 
-- [Download Development 43](#download-development-43)
+- [Download Development 44](#download-development-44)
 - [Goals](#goals)
 - [How it is built](#how-it-is-built)
 - [Project status](#project-status)
@@ -87,7 +89,7 @@ Development 44 also updates campaign turn handling, transport orders, LAN countr
 |---|---|
 | **Faithful** | The same rules, numbers and behaviour as the original: combat, movement, AI, economy, maps and the interface work as `AA.exe` does. |
 | **Original assets** | Art, audio, video, maps and rules data are read from your installed game. |
-| **Desktop platforms** | [Test builds](#download-development-43) for Windows, macOS and Linux on x64 and ARM64. |
+| **Desktop platforms** | [Test builds](#download-development-44) for Windows, macOS and Linux on x64 and ARM64. |
 | **64-bit and fast** | No 32-bit address-space ceiling. The exact ports cost more than the earlier approximations: 150 real regiments take about 5 ms a tick and 2,000 moving men 23 to 45 ms, against the game's 62.5 ms tick. |
 | **No engine limits** | Fixed-size engine arrays, pools and caps become growable. Gameplay rules, like configured unit caps, keep their original defaults. |
 | **Byte for byte** | The target is a game that matches the original exactly. Systems move onto exact ports of the original code one by one, staying playable throughout, and recorded games of the original prove how far each has come. |
@@ -105,10 +107,9 @@ The rules for the exact ports are in [`docs/NATIVE-PORT-RULES.md`](docs/NATIVE-P
 
 ## Project status
 
-The current local reference is **Expanded 16.1** (game **1.0.5.16**).
+We use **Expanded 16.1** (game **1.0.5.16**) for comparison tests. Players can use an original 2004 game folder.
 See the [comparison plan and rating criteria](docs/parity-plan.md) and
-[local capture instructions](research/fidelity/README.md). Published builds
-and the older recording tables below describe earlier versions. Expanded
+[local capture instructions](research/fidelity/README.md). Older recording tables below describe earlier versions. Expanded
 14 recordings are historical regression cases.
 
 Legend: ✅ working, 🚧 in progress, ⏳ not started.
@@ -133,10 +134,10 @@ Legend: ✅ working, 🚧 in progress, ⏳ not started.
 | Films: recording | ✅ | Battles record films in the original's format, and the original game can open them |
 | Campaign missions | 🚧 | All 26 maps ran for 60 simulated seconds each with the scripted general abilities loaded. Automated playthroughs completed all eight Tutorial 1 objectives and reached victory in Battle of the Bulge. Full campaign playthroughs are still being verified. |
 | World War II | 🚧 | The strategic map, buying armies with purchase hover tooltips, fighting battles and returning to the map, saves, politics, hotkeys and map cursors. The original's own saved campaigns load too |
-| Multiplayer | 🚧 | LAN, Join Direct and optional Epic Online Services. Host and guest countries and generals carry through to launch. Includes map transfer, lobby and battle chat, location flares, and connection status. Tested on one PC. No host migration or battle launches with the 2004 client |
+| Multiplayer | 🚧 | LAN, Join Direct and Internet lobbies with automatic device sign-in. Host and guest countries and generals carry through to launch. Includes map transfer, lobby and battle chat, location flares, and connection status. Tested on one PC. No host migration or battle launches with the 2004 client |
 | Saved games | 🚧 | Single-player Custom battles save and resume in OpenAllies .oab format. Load through Custom or the in-game menu. Restoration replays orders and checks the resulting state. Full import and export of the original .RSG battle saves remain unfinished |
 | Editor | 🚧 | Open an existing scenario, paint land, sculpt heights (Raise, Lower, Plateau, Smooth, Add Noise), edit water levels/waterbeds/water bodies, move/rotate/clone/delete start locations and props with live chunked hillshaded preview, unified multi-layer Undo/Redo, and verified `.RMP` save for Custom games. Trigger editing remains unfinished |
-| Windows, macOS and Linux | 🚧 | Development 43 offers x64 and ARM64 downloads for all three systems. Gameplay testing across platforms is ongoing. |
+| Windows, macOS and Linux | 🚧 | Development 44 offers x64 and ARM64 downloads for all three systems. Gameplay testing across platforms is ongoing. |
 
 Each system lists the behaviours still to be compared with the original game; dated progress notes live in [`HANDOFF.txt`](HANDOFF.txt) and [`docs/`](docs/).
 
@@ -289,7 +290,7 @@ Both programs compile with Epic Online Services by default. Source builds need t
 `aa-bevy` has its own Cargo workspace and lockfile so the game can update its graphics dependencies independently of the launcher and the older wgpu client. The rest of the workspace builds with `cargo build --release`.
 
 > [!NOTE]
-> If you just want to play, [download the launcher and game together](#download-development-43). The launcher guides you through preparing your local game files.
+> If you just want to play, [download the launcher and game together](#download-development-44). The launcher guides you through preparing your local game files.
 
 Run the game logic tests (the real-data tests need `AA_GAME_ROOT` pointing at your installed game):
 
