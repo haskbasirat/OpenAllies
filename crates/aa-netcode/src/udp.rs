@@ -119,6 +119,17 @@ impl Incoming {
     pub fn body(&self) -> Result<Cursor<'_>> {
         Ok(Cursor::for_packet(&self.data, Some(self.body))?)
     }
+
+    /// Reconstruct sequencing for a new handshake at a reused address. The
+    /// previous attempt's acknowledgements and high-water mark do not apply.
+    pub(crate) fn fresh_sequence(&self, node: &UdpNode, now: f32) -> Result<Option<Sequencing>> {
+        let mut seq = Sequencing::default();
+        let mut reader = Cursor::for_packet(&self.data, None)?;
+        match seq.receive(&mut reader, node.own_session, now, node.precision)? {
+            Received::Accepted { first: true, .. } => Ok(Some(seq)),
+            _ => Ok(None),
+        }
+    }
 }
 
 /// What happened to a received datagram that was not accepted.

@@ -525,6 +525,10 @@ impl Lan {
             }
             Event::SignedOut { why } => {
                 self.online.me = None;
+                if self.online.in_lobby && self.asking_password {
+                    self.cancel_join();
+                    ui.close_message_box();
+                }
                 let line = format!("Signed out of Epic Online Services: {why}");
                 if self.active() {
                     super::send_message(ui, &line);
@@ -581,8 +585,13 @@ impl Lan {
                 ui.close_message_box();
                 let link = service.link(me);
                 let host = link.add_peer(&owner);
-                let maker: TransportMaker = Box::new(move || Ok(Box::new(EosTransport(link.clone())) as Box<dyn Transport>));
-                actions.push(self.join_with(ui, maker, host, lobby.name));
+                let maker: TransportMaker = Box::new(move || {
+                    // EOS reuses this virtual address across attempts. A reply
+                    // queued for a previous join must not reach the new node.
+                    link.discard_pending_from(host);
+                    Ok(Box::new(EosTransport(link.clone())) as Box<dyn Transport>)
+                });
+                actions.push(self.join_with(ui, maker, host, lobby.name, lobby.password));
             }
             Event::LobbyJoinFailed(f) => {
                 if matches!(self.online.wait, Wait::Joining { .. }) {
@@ -632,6 +641,32 @@ mod notice_tests {
     use super::*;
 
     const SAMPLE: &str = "EPIC ONLINE SERVICES: NOTICE TO END USERS OF OPENALLIES\r\nWarranty and liability. Device ID. https://playopenallies.com/privacy\r\n";
+
+    #[test]
+    fn advertised_password_prompts_before_the_first_connection_and_can_cancel() {
+        use aa_ui::{fs::DataRoot, layout::Screen};
+        let root = std::env::temp_dir().join("oa-join-empty-ui");
+        let mut ui = Ui::new(DataRoot::new(root.clone()), Screen { width: 1280, height: 720 });
+        let mut lan = Lan::new(root);
+        lan.online.internet = true;
+        lan.online.in_lobby = true;
+        let host = SocketAddr::from(([10, 0, 0, 2], 7290));
+        let maker: TransportMaker = Box::new(|| panic!("connection opened before the password was supplied"));
+        assert!(matches!(lan.join_with(&mut ui, maker, host, "Room".into(), true), Action::None));
+        assert!(!lan.active() && lan.online_busy() && lan.asking_password);
+        assert!(lan.joining.as_ref().is_some_and(|j| j.addr == host && j.maker.is_some() && !j.tried_password));
+        let field = format!("Root/{}/MessageBoxEditbox", ui.modal.as_deref().unwrap());
+        ui.editbox_set_text(&field, "012345");
+        assert_eq!(ui.message_box_command(0).as_deref(), Some("ServerPassword \"012345\""));
+        ui.close_message_box();
+        lan.retry_with_password(&mut ui, String::new());
+        assert!(lan.asking_password && !lan.active());
+        assert_eq!(ui.message_box_command(1).as_deref(), Some("LobbyCancelJoin"));
+        ui.close_message_box();
+        lan.cancel_join();
+        assert!(!lan.asking_password && lan.joining.is_none() && !lan.active());
+        assert!(lan.online.internet);
+    }
 
     #[test]
     fn only_the_current_valid_notice_can_be_accepted() {

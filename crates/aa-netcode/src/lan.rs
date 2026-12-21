@@ -1163,6 +1163,27 @@ impl LanNode {
             let st = &mut self.st;
             let admin = &mut self.admin;
             let Conn { admin: conn, file, .. } = &mut st.conns[index];
+            // A new UDP join normally uses a different source port. EOS keeps
+            // the same address even after a password prompt creates a new node.
+            // Only reopen a never-admitted password refusal, never a kick,
+            // a ban, or a live player. Repeated packets from the refused node
+            // must still receive its original disconnect decree.
+            let retry = if st.role == Role::Host && conn.disconnecting && conn.disconnect_reason == 1
+                && !conn.accepted && !conn.connected && conn.base.player.is_none()
+            {
+                let refused = conn.net.peer_session;
+                st.udp.conns[inc.conn].seq.peer_session = refused;
+                if inc.packet_type != packets::TYPE_CONNECT {
+                    return Ok(());
+                }
+                let Some(seq) = inc.fresh_sequence(&st.udp, now)? else { return Ok(()) };
+                if seq.peer_session <= refused {
+                    return Ok(());
+                }
+                Some(seq)
+            } else {
+                None
+            };
             let mut view = NodeHistories {
                 requests: &mut admin.requests,
                 backup_requests: &mut st.spare.backup_requests,
@@ -1173,7 +1194,9 @@ impl LanNode {
             for &(s, ok) in &inc.acks {
                 conn.packet_result(&view, s, ok, file)?;
             }
-            conn.net = st.udp.conns[inc.conn].seq.clone();
+            if retry.is_none() {
+                conn.net = st.udp.conns[inc.conn].seq.clone();
+            }
             let mut r = inc.body()?;
             let mut events = Vec::new();
             match (st.role, inc.packet_type) {
@@ -1181,7 +1204,14 @@ impl LanNode {
                     let mut hc = st.host_connect.clone().ok_or_else(|| Error::Protocol("host without connect state".into()))?;
                     hc.session_mode = st.session.state as i32;
                     hc.launch_countdown = st.session.launch_countdown;
-                    let verdict = read_and_validate_connect(conn, &mut r, &hc, addr, now.to_bits(), &mut |_| false)?;
+                    // Validate the entire retry before replacing either state.
+                    let mut fresh = retry.as_ref().map(|_| AdminConn::new()).transpose()?;
+                    let verdict = read_and_validate_connect(fresh.as_mut().unwrap_or(conn), &mut r, &hc, addr, now.to_bits(), &mut |_| false)?;
+                    if let (Some(mut fresh), Some(seq)) = (fresh, retry) {
+                        fresh.net = seq.clone();
+                        st.udp.conns[inc.conn].seq = seq;
+                        *conn = fresh;
+                    }
                     match verdict {
                         ConnectVerdict::Accepted { request, .. } => {
                             // 0x74C9C0 with the local player (0x76AC60).

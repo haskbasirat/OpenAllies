@@ -309,6 +309,68 @@ fn joined(host: &mut LanNode, client: &mut LanNode, hs: &mut Seen, cs: &mut Seen
     pump(host, client, hs, cs, "join", |h, c, _, cs| cs.joined && h.session().players.len() == 2 && c.session().players.len() == 2);
 }
 
+// Reusing the socket retains the endpoint and receive queue, just like EOS Link.
+fn join_from(socket: &std::net::UdpSocket, host: &LanNode, cfg: &LanConfig) -> LanNode {
+    use aa_netcode::udp::UdpTransport;
+    let transport = UdpTransport::new(socket.try_clone().unwrap()).unwrap();
+    LanNode::join_on(Box::new(transport), cfg, host.local_addr().unwrap(), data()).unwrap()
+}
+
+#[test]
+fn password_retries_on_one_peer_address_revalidate_each_attempt() {
+    let mut opts = options();
+    opts.password = units("123456");
+    let mut host = LanNode::host(&config("Host"), &opts, launch(), data()).unwrap();
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut cfg = config("Client");
+    let mut hs = Seen::default();
+    for password in ["", "123455", "123454"] {
+        cfg.password = units(password);
+        let mut client = join_from(&socket, &host, &cfg);
+        let mut cs = Seen::default();
+        pump(&mut host, &mut client, &mut hs, &mut cs, "password rejection", |_, _, _, cs| {
+            cs.disconnected.is_some() || cs.joined
+        });
+        assert_eq!(cs.disconnected, Some(Some(1)));
+        assert_eq!(host.session().players.len(), 1);
+        // Node session IDs advance at 10 Hz. Queue the host's repeated refusal.
+        std::thread::sleep(Duration::from_millis(120));
+        host.frame(&mut aa_netcode::lan::NoWorld).unwrap();
+    }
+    cfg.password = opts.password;
+    let mut client = join_from(&socket, &host, &cfg);
+    let mut cs = Seen::default();
+    pump(&mut host, &mut client, &mut hs, &mut cs, "corrected password", |_, _, _, cs| {
+        cs.disconnected.is_some() || cs.joined
+    });
+    assert_eq!(cs.disconnected, None);
+    joined(&mut host, &mut client, &mut hs, &mut cs);
+}
+
+#[test]
+fn password_retry_still_checks_content_and_cannot_reopen_a_nonpassword_refusal() {
+    let mut opts = options();
+    opts.password = units("123456");
+    let mut host = LanNode::host(&config("Host"), &opts, launch(), data()).unwrap();
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut hs = Seen::default();
+    for (password, corrupt, expected) in [("", true, 1), ("123456", true, 7), ("123456", false, 7)] {
+        let mut cfg = config("Client");
+        cfg.password = units(password);
+        if corrupt {
+            cfg.data_checksum ^= 1;
+        }
+        let mut client = join_from(&socket, &host, &cfg);
+        let mut cs = Seen::default();
+        pump(&mut host, &mut client, &mut hs, &mut cs, "connection refusal", |_, _, _, cs| {
+            cs.disconnected.is_some() || cs.joined
+        });
+        assert_eq!(cs.disconnected, Some(Some(expected)));
+        assert_eq!(host.session().players.len(), 1);
+        std::thread::sleep(Duration::from_millis(120));
+    }
+}
+
 fn kingdoms(node: &LanNode) -> Vec<Vec<u16>> {
     node.session().players.iter().map(|p| p.kingdom.clone()).collect()
 }

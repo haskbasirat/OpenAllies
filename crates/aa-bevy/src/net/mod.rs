@@ -165,8 +165,15 @@ struct Joining {
     /// UVar JoinTimeout.
     seconds: i32,
     shown: i32,
-    /// The password of this attempt.
-    password: String,
+    /// Used only to distinguish the first prompt from a failed retry.
+    tried_password: bool,
+}
+
+impl Joining {
+    fn new(ui: &mut Ui, addr: SocketAddr, label: String, maker: Option<TransportMaker>, tried_password: bool) -> Self {
+        let seconds = ui.store.node("UVars.tgi:Vars").ok().and_then(|n| n.int("JoinTimeout").ok()).unwrap_or(60);
+        Self { label, addr, maker, started: std::time::Instant::now(), seconds, shown: seconds, tried_password }
+    }
 }
 
 /// The front end's side of a LAN session.
@@ -194,7 +201,7 @@ pub struct Lan {
     /// Active server browser sort column (0=password, 1=name, 2=players, 3=ping, 4=map) and direction.
     pub(super) sort_col: usize,
     pub(super) sort_asc: bool,
-    /// A password box waits for a session that refused (`Joining` stays).
+    /// A password box is open. Keep the destination and pause the join timer.
     asking_password: bool,
     /// The Internet button's side (`eos.rs`).
     online: eos::Online,
@@ -412,9 +419,9 @@ impl Lan {
             }
             // 0x414C84: the password box's answer
             c if c.starts_with("ServerPassword ") => {
-                let password = c["ServerPassword ".len()..].trim().trim_matches('"').to_string();
-                self.asking_password = false;
-                return Some(self.retry_with_password(ui, password));
+                let value = c["ServerPassword ".len()..].trim();
+                let password = value.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(value);
+                return Some(self.retry_with_password(ui, password.to_string()));
             }
             // 0x6471B0: CreateGameDialog
             "LobbyHost" => {
@@ -640,9 +647,8 @@ impl Lan {
                 self.browser = None;
                 self.dirty = true;
                 self.source = None;
-                let seconds = ui.store.node("UVars.tgi:Vars").ok().and_then(|n| n.int("JoinTimeout").ok()).unwrap_or(60);
-                let joining = Joining { label, addr, maker, started: std::time::Instant::now(), seconds, shown: seconds, password };
-                let text = joining_text(ui, &joining.label, seconds);
+                let joining = Joining::new(ui, addr, label, maker, !password.is_empty());
+                let text = joining_text(ui, &joining.label, joining.seconds);
                 let cancel = ui.strings.resolve("#button_cancel");
                 ui.show_message_box(aa_ui::message_box::SHARED, aa_ui::message_box::MessageBoxRequest { text, buttons: vec![(cancel, "LobbyCancelJoin".into())] });
                 self.joining = Some(joining);
@@ -657,10 +663,24 @@ impl Lan {
     }
 
     /// A join on another path, with `label` in the box; the address is the host's
-    /// on that path. `maker` makes the path, again for a second attempt when the
-    /// game asked for a password.
-    pub fn join_with(&mut self, ui: &mut Ui, maker: TransportMaker, addr: SocketAddr, label: String) -> Action {
+    /// on that path. When the browser already advertised a password, wait
+    /// for it before sending anything to the host at this fixed address.
+    pub fn join_with(&mut self, ui: &mut Ui, maker: TransportMaker, addr: SocketAddr, label: String, password_required: bool) -> Action {
+        if password_required {
+            self.joining = Some(Joining::new(ui, addr, label, Some(maker), false));
+            self.prompt_password(ui);
+            return Action::None;
+        }
         self.start_join(ui, addr, label, Some(maker), String::new())
+    }
+
+    fn prompt_password(&mut self, ui: &mut Ui) {
+        let tried = self.joining.as_ref().is_some_and(|j| j.tried_password);
+        let key = if tried { "#networking_disconnect_prompt_incorrect_password" } else { "#networking_disconnect_prompt_password" };
+        let text = ui.strings.resolve(key);
+        let (ok, cancel) = (ui.strings.resolve("#button_ok"), ui.strings.resolve("#button_cancel"));
+        self.asking_password = true;
+        ui.show_prompt_box(aa_ui::message_box::SHARED, aa_ui::message_box::MessageBoxRequest { text, buttons: vec![(ok, "ServerPassword \"%s\"".into()), (cancel, "LobbyCancelJoin".into())] }, "");
     }
 
     /// 0x75D460: the node leaves, the box is gone by then.
@@ -677,6 +697,14 @@ impl Lan {
     }
 
     fn retry_with_password(&mut self, ui: &mut Ui, password: String) -> Action {
+        if !self.asking_password {
+            return Action::None;
+        }
+        if password.is_empty() {
+            self.prompt_password(ui);
+            return Action::None;
+        }
+        self.asking_password = false;
         let Some(j) = self.joining.take() else { return Action::None };
         self.start_join(ui, j.addr, j.label, j.maker, password)
     }
@@ -1200,22 +1228,17 @@ impl Lan {
                         send_message(ui, &line);
                     }
                 }
-                LanEvent::ConnectRefused { reason, info } => warn!("lan: refused {} (reason {reason})", text(&info.name)),
+                LanEvent::ConnectRefused { reason, .. } => warn!("lan: connection refused (reason {reason})"),
                 LanEvent::BadDatagram { address, error } => warn!("lan: a datagram from {address:?} refused: {error}"),
                 LanEvent::Paused { paused, .. } => info!("lan: paused {paused}"),
                 LanEvent::Disconnected { reason } => {
                     info!("lan: disconnected, reason {reason:?}");
                     // 0x414C2A: a game with a password asks for it, and again when it was wrong
                     if reason == Some(1) && self.joining.is_some() {
-                        let tried = self.joining.as_ref().is_some_and(|j| !j.password.is_empty());
-                        let key = if tried { "#networking_disconnect_prompt_incorrect_password" } else { "#networking_disconnect_prompt_password" };
-                        let text = ui.strings.resolve(key);
-                        let (ok, cancel) = (ui.strings.resolve("#button_ok"), ui.strings.resolve("#button_cancel"));
                         if let Ok(mut n) = self.node.lock() {
                             *n = None;
                         }
-                        self.asking_password = true;
-                        ui.show_prompt_box(aa_ui::message_box::SHARED, aa_ui::message_box::MessageBoxRequest { text, buttons: vec![(ok, "ServerPassword \"%s\"".into()), (cancel, "LobbyCancelJoin".into())] }, "");
+                        self.prompt_password(ui);
                         continue;
                     }
                     self.joining = None;

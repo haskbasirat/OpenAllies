@@ -2,6 +2,7 @@ Set up OpenAllies from your original Axis & Allies (2004) game folder. Select th
 Open your profile from the launcher portrait to see mission victories, recent matches and active playtime recorded on this device.
 Drag the launcher by its new integrated header. Double-click to maximize or restore the window.
 Choose Multiplayer, then Internet to play using an automatic device ID. The full download includes online support. No Epic account or separate launcher is needed.
+Password-protected Internet games ask for the password before connecting. You can correct a mistyped password and try again.
 LAN team changes now clear the previous computer player's country and general.
 The campaign AI waits for your decision after loading a pending battle. Retreats and transport orders have also been updated.
 Combat effects restore their original target after an error. Regiments now calculate wandering destinations more accurately.

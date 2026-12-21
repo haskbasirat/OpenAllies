@@ -327,6 +327,16 @@ impl Link {
         SocketAddr::V4(self.shared.peer(user))
     }
 
+    /// A new join attempt reuses the same Epic peer address. Drop replies
+    /// queued for the previous attempt before sending the new handshake.
+    pub fn discard_pending_from(&self, peer: SocketAddr) {
+        if let SocketAddr::V4(peer) = peer
+            && let Ok(mut incoming) = self.shared.incoming.lock()
+        {
+            incoming.retain(|(from, _)| *from != peer);
+        }
+    }
+
     /// One datagram; `false` when the address is nobody's yet (dropped). A
     /// datagram of any length up to 65,535 bytes goes.
     pub fn send_to(&mut self, bytes: &[u8], to: SocketAddr) -> bool {
@@ -389,6 +399,25 @@ mod tests {
             }
             _ => panic!("no send"),
         }
+    }
+
+    #[test]
+    fn retry_drops_only_old_replies_from_the_host() {
+        let (mut link, _rx, _) = link();
+        let host = UserId("0002bbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()).address();
+        let other = UserId("0002cccccccccccccccccccccccccccc".into()).address();
+        let previous = link.clone();
+        previous.shared.incoming.lock().unwrap().extend([
+            (host, vec![1]), (other, vec![2]), (host, vec![3]),
+        ]);
+        link.discard_pending_from(host.into());
+        previous.shared.incoming.lock().unwrap().push_back((host, vec![4]));
+        let mut buffer = [0; 1];
+        assert_eq!(link.recv_from(&mut buffer), Some((1, other.into())));
+        assert_eq!(buffer, [2]);
+        assert_eq!(link.recv_from(&mut buffer), Some((1, host.into())));
+        assert_eq!(buffer, [4]);
+        assert_eq!(link.recv_from(&mut buffer), None);
     }
 
     #[test]
