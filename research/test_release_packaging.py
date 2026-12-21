@@ -38,13 +38,13 @@ class ReleasePackages(unittest.TestCase):
         self.root = Path(temp.name)
         self.dist = self.root / "packages"
 
-    def stage(self, spec, eos_dir=None):
+    def stage(self, spec, eos_dir=None, *, build=43):
         folder = self.dist / spec.id
-        zip_name = f"OpenAllies-Development-43-{spec.id}.zip"
+        zip_name = f"OpenAllies-Development-{build}-{spec.id}.zip"
         binary = self.root / "stub"
-        binary.write_bytes(stub(spec))
+        binary.write_bytes(stub(spec, build))
         with patch.object(package, "git", side_effect=["a" * 40, "1700000000"]):
-            package.stage(43, spec, binary, binary, folder, zip_name, None, eos_dir, True, False, False)
+            package.stage(build, spec, binary, binary, folder, zip_name, None, eos_dir, True, False, False)
         package.verify(folder, zip_name, spec)
         return folder / zip_name
 
@@ -169,6 +169,27 @@ class ReleasePackages(unittest.TestCase):
             self.assertEqual((output / "openallies.json").read_bytes(), signing.call_args.args[0])
         for filename in ["openallies.json", "openallies.json.sig"]:
             self.assertEqual((updates / filename).read_bytes(), (output / filename).read_bytes())
+
+    def test_ci_archives_are_only_for_unsigned_previews_from_development_44(self):
+        for spec in package.PLATFORMS.values():
+            self.stage(spec, build=44)
+        args = ["--build", "44", "--version", "0.44.0", "--note", "Test", "--require-all-platforms",
+                "--release-dir", str(self.dist)]
+        output = self.root / "signed"
+        with patch.object(publish, "sign_and_verify", return_value=("fixture", ["test"])) as signing, \
+                redirect_stdout(io.StringIO()) as preview:
+            self.assertEqual(publish.main(args + ["--dry-run"]), 0)
+            self.assertIn("Unsigned preview", preview.getvalue())
+            for flags in (["--output-dir", str(output)], ["--dry-run", "--signing-key", "fixture.xml"]):
+                with self.assertRaisesRegex(SystemExit, "online-device"):
+                    publish.main(args + flags)
+            self.dist = self.root / "next-build"
+            arm = self.stage(package.PLATFORMS["linux-arm64"], build=45)
+            with self.assertRaisesRegex(SystemExit, "online-device"):
+                publish.main(["--build", "45", "--version", "0.45.0", "--note", "Test",
+                              "--archive", f"linux-arm64={arm}", "--output-dir", str(output)])
+            signing.assert_not_called()
+        self.assertFalse(output.exists())
 
     def test_reject_wrong_target_and_missing_archives(self):
         spec = package.PLATFORMS["linux-arm64"]
@@ -346,6 +367,22 @@ class OnlineInstallers(unittest.TestCase):
         self.crt.return_value = {"unexpected.dll": b"unapproved"}
         self.rejected(self.args, "Unexpected Windows runtime file list")
         self.assertFalse(self.out.exists())
+
+    def test_publisher_accepts_final_packages_and_rejects_mixed_previews(self):
+        self.prepare(package.PLATFORMS["linux-x64"])
+        args = ["--build", "44", "--version", "0.44.0", "--note", "Test", "--release-dir", str(self.out)]
+        with patch.object(publish, "sign_and_verify", return_value=("fixture", ["test"])) as signing, \
+                redirect_stdout(io.StringIO()):
+            package_online.main(self.args)
+            publish.main(args + ["--output-dir", str(self.root / "feed")])
+            signing.assert_called_once()
+            feed = json.loads(signing.call_args.args[0])
+            self.assertEqual(feed["schema"], 2)
+            self.assertEqual(feed["latest"]["downloads"]["linux-x64"]["sha256"], package.digest_file(self.installer))
+            self.prepare(package.PLATFORMS["linux-arm64"])
+            with self.assertRaisesRegex(SystemExit, "mix"):
+                publish.main(args + ["--archive", f"linux-arm64={self.base}", "--dry-run"])
+            signing.assert_called_once()
 
     def test_device_resource_rejects_invalid_shapes_and_tampering(self):
         spec = package.PLATFORMS["linux-x64"]

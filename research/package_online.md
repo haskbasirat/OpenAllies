@@ -69,9 +69,10 @@ windows-arm64/Microsoft.VC143.CRT/
   Use one 16–64 character player-client token in `player/client-secret.txt`. The folder
   must contain exactly those two regular files. No settings are discovered
   automatically or taken from environment variables.
-- Provide a reviewed UTF-8 end-user notice for OpenAllies and Epic Online
-  Services addressing warranties and liability. The repository draft is
-  rejected. The SDK's third-party terms are included separately.
+- Review the [OpenAllies end-user notice](../crates/aa-eos/END-USER-NOTICE.txt)
+  for the release. Pass the approved UTF-8 notice with `--notice`. The
+  packager rejects text marked as a draft or awaiting review and includes
+  the SDK's third-party terms separately.
 
 ## Run locally
 

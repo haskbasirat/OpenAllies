@@ -23,6 +23,8 @@ What it does:
 
 In `--dry-run` mode:
   - Never writes to `--site`.
+  - From Development 44, ordinary CI archives are for unsigned previews only.
+    Signing requires a complete online-device payload in every selected archive.
   - Never reads `~/.playopenallies-update-key/`. Only signs if an explicit `--signing-key`
     is passed (for isolated local verification with a throwaway key).
 """
@@ -276,8 +278,8 @@ def sign_and_verify(
 # ------------------------------------------------------------------------------ archive discovery
 
 
-def detect_archive_platform(zip_path: Path, expected_build: int) -> str:
-    """Check the shipped manifest, not just an archive filename."""
+def _validate_archive(zip_path: Path, expected_build: int) -> tuple[str, bool]:
+    """Return the platform and online status from the verified package contents."""
     if not 0 < zip_path.stat().st_size <= MAX_ARCHIVE_BYTES:
         fail(f"{zip_path.name}: unexpected size")
     with zipfile.ZipFile(zip_path, "r") as zf:
@@ -320,15 +322,35 @@ def detect_archive_platform(zip_path: Path, expected_build: int) -> str:
                 actual_sha = hashlib.file_digest(stream, "sha256").hexdigest()
             if actual_sha != expected_sha:
                 fail(f"{zip_path.name}: manifest checksum mismatch for {fname!r}")
-    return platform_id
+    return platform_id, online
+
+
+def detect_archive_platform(zip_path: Path, expected_build: int) -> str:
+    return _validate_archive(zip_path, expected_build)[0]
 
 
 def discover_archives(
     build: int,
     release_dirs: list[Path],
     explicit_archives: list[str],
+    *,
+    unsigned_preview: bool = False,
 ) -> dict[str, Path]:
     found: dict[str, Path] = {}
+    online_flags: set[bool] = set()
+
+    def inspect(path: Path) -> str:
+        # CI and final ZIPs share filenames. Apply the same rule to every
+        # input, including explicit mappings and automatically discovered ZIPs.
+        platform, online = _validate_archive(path, build)
+        if build >= 44:
+            online_flags.add(online)
+            if len(online_flags) > 1:
+                fail("cannot mix ordinary CI packages and online-device packages in one feed")
+            if not online and not unsigned_preview:
+                fail(f"{path.name}: signing requires online-device packages from Development 44 onward. "
+                     "Use the output of package_online.py.")
+        return platform
 
     for item in explicit_archives:
         if "=" not in item:
@@ -340,7 +362,7 @@ def discover_archives(
         p = Path(raw_path).resolve()
         if not p.is_file():
             fail(f"archive not found: {p}")
-        detected = detect_archive_platform(p, build)
+        detected = inspect(p)
         if detected != plat:
             fail(f"{p.name}: manifest reports platform {detected!r}, not {plat!r}")
         if plat in found:
@@ -359,7 +381,7 @@ def discover_archives(
         if not folder.is_dir():
             fail(f"release directory not found: {folder}")
         for zpath in sorted(folder.rglob("*.zip")):
-            plat = detect_archive_platform(zpath, build)
+            plat = inspect(zpath)
             if plat in found and found[plat] != zpath.resolve():
                 fail(f"duplicate archive for {plat}: {found[plat]} and {zpath}")
             found[plat] = zpath.resolve()
@@ -500,7 +522,8 @@ def main(argv: list[str] | None = None) -> int:
     notes_url = a.notes_url or f"{SITE_URL}/openallies#download"
     display_name = a.name or f"Development {a.build}"
 
-    archives = discover_archives(a.build, a.release_dir, a.archive)
+    archives = discover_archives(a.build, a.release_dir, a.archive,
+                                 unsigned_preview=a.dry_run and a.signing_key is None)
     missing = sorted(set(SUPPORTED_PLATFORMS) - set(archives))
     if missing and a.require_all_platforms:
         fail("missing release archives: " + ", ".join(missing))
@@ -563,6 +586,8 @@ def main(argv: list[str] | None = None) -> int:
                 a.out_sig.parent.mkdir(parents=True, exist_ok=True)
                 a.out_sig.write_text(sig_text + "\n", encoding="ascii", newline="\n")
                 print(f"dry-run wrote scratch sig:  {a.out_sig}")
+        elif a.build >= 44:
+            print("--- Unsigned preview. Signing requires online-device packages for every selected platform.")
         else:
             which = "backup" if a.use_backup_key else "primary"
             print(f"--- dry run: would sign with {which} key and verify against {a.public_keys}.")

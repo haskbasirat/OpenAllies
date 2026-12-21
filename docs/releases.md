@@ -121,20 +121,27 @@ the graphical launcher requires a separate session with a display.
 
 ## Publishing an update
 
-1. Extract the combined workflow artifact or collect locally built ZIPs
-   from the same commit into a folder such as `target/packages`. Keep the
-   platform ZIPs intact. Check their filenames and play the release candidate.
+1. Collect the ordinary ZIPs and checksums from one commit. For Development
+   44 and later, [assemble and verify the final packages](../research/package_online.md)
+   in a separate folder such as `/private/online-packages`. Test those ZIPs
+   and use that folder for both preview and signing. The final ZIPs have
+   the same filenames as the ordinary CI packages.
 2. Preview the exact platform list, download URLs, sizes and digests.
 
    ```sh
    python -B research/publish_openallies_update.py --build 44 --version 0.44.0 \
-     --notes research/development44/changes.txt --release-dir target/packages \
+     --notes research/development44/changes.txt --release-dir /private/online-packages \
      --require-all-platforms --dry-run
    ```
 
    For a limited release, omit `--require-all-platforms` and supply only
    the platforms you intend to distribute. A missing platform has no
    installable update.
+
+   From Development 44 onward, signing requires a verified `online-device`
+   package for every included platform. CI can still preview a set of
+   ordinary packages with `--dry-run` and no `--signing-key`. The publisher
+   rejects a mix of ordinary and final packages even in a preview.
 3. On the release owner's machine, repeat the command replacing
    `--dry-run` with `--output-dir target/signed-feed`. The existing signer
    verifies the result against the trusted public keys. Optionally add
@@ -150,6 +157,13 @@ the graphical launcher requires a separate session with a display.
    `OpenAllies --check-update`. Confirm that the offered download matches
    that system's platform and that the new launcher reports the intended
    version after installation.
+6. For a six-platform release, run **Check public OpenAllies release** on
+   `main`. Supply the build number, the full source commit from the package
+   manifests and the SHA-256 of the locally signed `openallies.json`.
+   Each native runner checks its public ZIP and checksum against that feed,
+   starts both executables with `--version` and loads the Epic runtime to
+   check its device, lobby and peer functions. It does not sign in or play
+   a match. Test multiplayer separately with two device profiles.
 
 Run `python -B research/test_release_packaging.py` for a local synthetic
 test. This exercises packaging, metadata and staging without private files,
