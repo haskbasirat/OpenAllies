@@ -245,6 +245,14 @@ struct Strategy {
     hold_radius: f32,
     /// If true, never issue Move/Attack orders to already-entrenched regiments.
     hold_entrenched: bool,
+    /// If true, prioritize airborne HQs and airdrop paratroopers (skip ground-only `_ground` paratroopers & ground HQs).
+    airborne_only: bool,
+    /// If true, use the classic fast-push macro (no brigade delay, no HQ expansion wait, no recruiter re-sorting).
+    classic_fast_macro: bool,
+    /// If true, keep natural recruiter order instead of tier-sorting armor->mech->airborne->infantry.
+    natural_recruit_order: bool,
+    /// If true, drop paratroopers from all idle Airborne HQs on the same tick instead of one HQ per cycle.
+    sync_para_drops: bool,
 }
 
 impl Default for Strategy {
@@ -263,6 +271,10 @@ impl Default for Strategy {
             rally_min_regs: 0,
             hold_radius: 35.0,
             hold_entrenched: false,
+            airborne_only: false,
+            classic_fast_macro: false,
+            natural_recruit_order: false,
+            sync_para_drops: false,
         }
     }
 }
@@ -297,8 +309,30 @@ fn find_land_spot(w: &World, near: Vec2) -> Option<Vec2> {
 }
 
 fn find_deploy_spot(w: &World, truck: ActorId, building_def: u32, anchor: Vec2) -> Option<Vec2> {
-    let facing = Vec2::new(0.0, -1.0);
-    // Try anchor first, then expanding rings like a player moving the placement preview.
+    let facings = [
+        (Vec2::new(0.0, -1.0), -std::f32::consts::FRAC_PI_2),
+        (Vec2::new(1.0, 0.0), 0.0),
+        (Vec2::new(0.0, 1.0), std::f32::consts::FRAC_PI_2),
+        (Vec2::new(-1.0, 0.0), std::f32::consts::PI),
+    ];
+    let is_water = |p: Vec2| {
+        let flags = w.map.cell_flags(p);
+        ((flags & aa_play::map::TERRAIN_TYPE_MASK) >> aa_play::map::TERRAIN_TYPE_SHIFT) != 0
+            || (flags & aa_play::map::NOT_LAND_PASSABLE) != 0
+    };
+    let same_land = |from: Vec2, to: Vec2| {
+        let dist = from.distance(to);
+        let steps = (dist / 4.0).ceil() as usize;
+        for s in 1..steps {
+            let t = s as f32 / steps as f32;
+            if is_water(from.lerp(to, t)) {
+                return false;
+            }
+        }
+        true
+    };
+    let truck_pos = w.actor(truck).map(|a| a.pos.truncate()).unwrap_or(anchor);
+    // Try anchor first, then expanding rings on the SAME landmass (never jump across water).
     let mut rings = vec![anchor];
     for r in [8.0f32, 14.0, 20.0, 28.0, 36.0, 48.0, 64.0] {
         let steps = if r <= 20.0 { 12 } else { 16 };
@@ -315,9 +349,21 @@ fn find_deploy_spot(w: &World, truck: ActorId, building_def: u32, anchor: Vec2) 
         {
             continue;
         }
+        if !same_land(truck_pos, cand) {
+            continue;
+        }
         let (snapped, _) = aa_play::deploy::placement(w, building_def, cand, -std::f32::consts::FRAC_PI_2);
-        if aa_play::deploy::spot_clear_facing(w, building_def, snapped, facing, Some(truck)).is_ok() {
+        if aa_play::deploy::spot_clear_facing(w, building_def, snapped, facings[0].0, Some(truck)).is_ok() {
             return Some(snapped);
+        }
+    }
+    for cand in [anchor] {
+        if !same_land(truck_pos, cand) { continue; }
+        for &(fvec, fang) in &facings[1..] {
+            let (snapped, _) = aa_play::deploy::placement(w, building_def, cand, fang);
+            if aa_play::deploy::spot_clear_facing(w, building_def, snapped, fvec, Some(truck)).is_ok() {
+                return Some(snapped);
+            }
         }
     }
     None
@@ -394,28 +440,31 @@ fn have_depot_truck_or_queued(w: &World, k: KingdomId, needle: &str) -> bool {
     })
 }
 
-fn choose_depot_recruit(w: &World, k: KingdomId, building: ActorId) -> Option<u32> {
+fn choose_depot_recruit(w: &World, k: KingdomId, building: ActorId, classic: bool) -> Option<u32> {
     let bdef = w.data.def(w.actors.get(building as usize)?.def);
     let kd = &w.kingdoms[k as usize];
-    let want_ammo = kd.income[1] < 8.0 && !have_depot_truck_or_queued(w, k, "truck_ammo");
-    let want_oil = kd.income[2] < 8.0 && !have_depot_truck_or_queued(w, k, "truck_oil");
-    let any_oos = w.orgs.iter().any(|o| {
-        o.alive
-            && o.kingdom == k
-            && is_combat_regiment(w, o)
-            && w.books.org(o.id).is_some_and(|b| b.out_of_supply)
-    });
-    let supply_depots = w
-        .actors
-        .iter()
-        .filter(|a| {
-            a.alive
-                && !a.removed
-                && a.kingdom == Some(k)
-                && w.data.def(a.def).id.to_ascii_lowercase().contains("depot_supply")
-        })
-        .count();
-    let want_supply = any_oos && supply_depots < 3 && !have_depot_truck_or_queued(w, k, "truck_supply");
+    let money = kd.stockpile[0];
+    let (want_ammo, want_oil, want_supply) = if classic {
+        let wa = kd.income[1] < 8.0 && !have_depot_truck_or_queued(w, k, "truck_ammo");
+        let wo = kd.income[2] < 8.0 && !have_depot_truck_or_queued(w, k, "truck_oil");
+        let any_oos = w.orgs.iter().any(|o| {
+            o.alive && o.kingdom == k && is_combat_regiment(w, o) && w.books.org(o.id).is_some_and(|b| b.out_of_supply)
+        });
+        let supply_depots = w.actors.iter().filter(|a| {
+            a.alive && !a.removed && a.kingdom == Some(k) && w.data.def(a.def).id.to_ascii_lowercase().contains("depot_supply")
+        }).count();
+        (wa, wo, any_oos && supply_depots < 3 && !have_depot_truck_or_queued(w, k, "truck_supply"))
+    } else {
+        let wa = kd.income[1] < 12.0 && money >= 120.0 && !have_depot_truck_or_queued(w, k, "truck_ammo");
+        let wo = kd.income[2] < 12.0 && money >= 120.0 && !have_depot_truck_or_queued(w, k, "truck_oil");
+        let any_oos = w.orgs.iter().any(|o| {
+            o.alive && o.kingdom == k && is_combat_regiment(w, o) && w.books.org(o.id).is_some_and(|b| b.out_of_supply)
+        });
+        let supply_depots = w.actors.iter().filter(|a| {
+            a.alive && !a.removed && a.kingdom == Some(k) && w.data.def(a.def).id.to_ascii_lowercase().contains("depot_supply")
+        }).count();
+        (wa, wo, any_oos && supply_depots < 1 && money >= 260.0 && !have_depot_truck_or_queued(w, k, "truck_supply"))
+    };
     let target = if want_ammo {
         "truck_ammo"
     } else if want_oil {
@@ -436,7 +485,7 @@ fn is_hq_truck(w: &World, actor: &aa_play::world::Actor) -> bool {
     d.unpacks_to.is_some_and(|u| {
         let uid = w.data.def(u).id.to_ascii_lowercase();
         uid.contains("corps") || uid.contains("hq_")
-    })
+    }) || d.id.to_ascii_lowercase().contains("truck_hq")
 }
 
 fn is_combat_regiment(w: &World, o: &aa_play::world::Organization) -> bool {
@@ -468,24 +517,58 @@ fn is_drop_unit(w: &World, def: u32) -> bool {
     id.contains("paratrooper") || id.contains("amphib")
 }
 
-fn choose_hq_recruit(w: &World, k: KingdomId, building: ActorId) -> Option<u32> {
+fn choose_hq_recruit(w: &World, k: KingdomId, building: ActorId, want_corps_amphib: bool, airborne_only: bool) -> Option<u32> {
     let bdef = w.data.def(w.actors.get(building as usize)?.def);
     let is_building = bdef.category.eq_ignore_ascii_case("BUILDING");
+    // Don't queue another HQ while an HQ truck is already alive/queued/in-flight.
+    let have_hq_pending = w.actors.iter().any(|a| {
+        if !a.alive || a.removed || a.kingdom != Some(k) {
+            return false;
+        }
+        if is_hq_truck(w, a) {
+            return true;
+        }
+        w.books.actor(a.id).is_some_and(|b| {
+            b.queue.items.iter().any(|it| {
+                let nid = w.data.def(it.def).id.to_ascii_lowercase();
+                nid.contains("_hq_") || nid.contains("truck_corps_amphib")
+            }) || b.transport.as_ref().is_some_and(|t| {
+                let nid = w.data.def(t.cargo).id.to_ascii_lowercase();
+                nid.contains("_hq_") || nid.contains("truck_corps_amphib")
+            })
+        })
+    });
+    if have_hq_pending {
+        return None;
+    }
+    let mut best: Option<(i32, u32)> = None;
     for &rd in &bdef.recruits {
         if !affordable_recruit(w, k, building, rd) {
             continue;
         }
         let id = w.data.def(rd).id.to_ascii_lowercase();
-        let is_hq = id.contains("truck_armor")
-            || id.contains("truck_mech")
-            || id.contains("truck_infantry")
-            || id.contains("truck_artillery")
-            || id.contains("truck_corps");
-        if is_hq && (!is_building || !id.contains("amphib")) {
-            return Some(rd);
+        let score = if id.contains("truck_corps_amphib") && !id.contains("dynamic") && !is_building {
+            if want_corps_amphib { 120 } else { continue }
+        } else if airborne_only && id.contains("_hq_airborne") {
+            110
+        } else if airborne_only && id.contains("_hq_") {
+            continue
+        } else if id.contains("_hq_armor") {
+            100
+        } else if id.contains("_hq_mechanized") {
+            90
+        } else if id.contains("_hq_infantry") {
+            80
+        } else if id.contains("_hq_airborne") {
+            75
+        } else {
+            continue;
+        };
+        if best.is_none_or(|(s, _)| score > s) {
+            best = Some((score, rd));
         }
     }
-    None
+    best.map(|(_, d)| d)
 }
 
 fn affordable_recruit(w: &World, k: KingdomId, building: ActorId, def: u32) -> bool {
@@ -501,8 +584,58 @@ fn affordable_recruit(w: &World, k: KingdomId, building: ActorId, def: u32) -> b
     }
 }
 
-fn choose_combat_recruit(w: &World, k: KingdomId, building: ActorId) -> Option<u32> {
+fn choose_combat_recruit(w: &World, k: KingdomId, building: ActorId, have_regs: bool, airborne_only: bool, classic: bool) -> Option<u32> {
     let d = w.data.def(w.actors.get(building as usize)?.def);
+    if classic {
+        let mut best: Option<(i32, u32)> = None;
+        for &rd in &d.recruits {
+            if !affordable_recruit(w, k, building, rd) {
+                continue;
+            }
+            let id = w.data.def(rd).id.to_ascii_lowercase();
+            let score = if id.contains("truck") || id.contains("bunker") || id.contains("hq_") {
+                continue;
+            } else if id.contains("tank") || id.contains("armor") || id.contains("panzer") {
+                95
+            } else if id.contains("mechanized") || id.contains("mech") {
+                85
+            } else if id.contains("artillery") || id.contains("mortar") || id.contains("assault") {
+                75
+            } else if id.contains("anti_tank") || id.contains("at_") {
+                65
+            } else if id.contains("infantry") || id.contains("marine") || id.contains("para") {
+                60
+            } else if id.contains("recon") || id.contains("scout") {
+                40
+            } else {
+                continue;
+            };
+            if best.is_none_or(|(s, _)| score > s) {
+                best = Some((score, rd));
+            }
+        }
+        return best.map(|(_, d)| d);
+    }
+    // Check whether this recruiter has any non-recon combat unit so we save up
+    // for real infantry/armor/artillery instead of spamming scouts at $40.
+    let has_non_recon = d.recruits.iter().any(|&rd| {
+        let id = w.data.def(rd).id.to_ascii_lowercase();
+        !id.contains("truck")
+            && !id.contains("bunker")
+            && !id.contains("_hq_")
+            && !id.contains("recon")
+            && !id.contains("scout")
+            && (id.contains("tank")
+                || id.contains("armor")
+                || id.contains("panzer")
+                || id.contains("mech")
+                || id.contains("artillery")
+                || id.contains("mortar")
+                || id.contains("anti_tank")
+                || id.contains("infantry")
+                || id.contains("marine")
+                || id.contains("para"))
+    });
     let mut best: Option<(i32, u32)> = None;
     for &rd in &d.recruits {
         if !affordable_recruit(w, k, building, rd) {
@@ -510,18 +643,31 @@ fn choose_combat_recruit(w: &World, k: KingdomId, building: ActorId) -> Option<u
         }
         let rd_def = w.data.def(rd);
         let id = rd_def.id.to_ascii_lowercase();
-        let score = if id.contains("truck") || id.contains("bunker") || id.contains("hq_") {
+        if airborne_only && id.contains("paratrooper") && id.contains("_ground") {
             continue;
-        } else if id.contains("tank") || id.contains("armor") || id.contains("panzer") {
+        }
+        let score = if id.contains("truck") || id.contains("bunker") || id.contains("_hq_") || id.contains("hq_") {
+            continue;
+        } else if (id.contains("recon") || id.contains("scout")) && (has_non_recon || have_regs) {
+            continue;
+        } else if id.contains("tank_heavy") || id.contains("tank_medium") || id.contains("panzer") {
+            100
+        } else if id.contains("tank") || id.contains("armor") {
             95
+        } else if id.contains("paratrooper_heavy") && !id.contains("_ground") {
+            92
         } else if id.contains("mechanized") || id.contains("mech") {
-            85
+            88
+        } else if id.contains("paratrooper") && !id.contains("_ground") {
+            84
         } else if id.contains("artillery") || id.contains("mortar") || id.contains("assault") {
-            75
+            78
+        } else if id.contains("marine") || id.contains("infantry_amphib") {
+            74
         } else if id.contains("anti_tank") || id.contains("at_") {
-            65
-        } else if id.contains("infantry") || id.contains("marine") || id.contains("para") {
-            60
+            66
+        } else if id.contains("infantry") || id.contains("para") {
+            62
         } else if id.contains("recon") || id.contains("scout") {
             40
         } else {
@@ -560,8 +706,43 @@ fn run_mission(map_id: &str, strat: Strategy) -> (World, KingdomId, MissionRepor
     let mut cutscenes = 0usize;
     let mut selected_once: BTreeSet<String> = BTreeSet::new();
 
+    let watch_hex_env = std::env::var("AA_WATCH_HEX").ok();
     for tick in 0..16 * strat.max_seconds {
         w.step(std::mem::take(&mut pending));
+        if let Some(ref watch_hex) = watch_hex_env {
+            for ev in &w.events {
+                if let aa_play::world::Event::Died { actor } = ev {
+                    let gtid = w.ids.actor(*actor).map(|g| format!("{:#x}", g.raw())).unwrap_or_default();
+                    if gtid.eq_ignore_ascii_case(watch_hex) {
+                        let ac = &w.actors[*actor as usize];
+                        let cc = w.combat.actor(*actor);
+                        let lh = cc.and_then(|c| c.last_hit);
+                        let ld = cc.and_then(|c| c.last_damage);
+                        let org_lh = ac.org.and_then(|o| w.combat.org(o)).and_then(|c| c.last_hit);
+                        let shooter_info = lh.map(|(sid, at)| {
+                            let sa = w.actor(sid);
+                            let sgtid = w.ids.actor(sid).map(|g| g.raw()).unwrap_or(0);
+                            format!("sid={sid} gtid={sgtid:#x} at={at:.3} dt={:.3} alive={:?} rem={:?} org={:?} def={:?}",
+                                w.time - at,
+                                sa.map(|x| x.alive),
+                                sa.map(|x| x.removed),
+                                sa.and_then(|x| x.org),
+                                sa.map(|x| w.data.def(x.def).id.clone()))
+                        });
+                        let org_shooter_info = org_lh.map(|(sid, at)| {
+                            let sa = w.actor(sid);
+                            let sgtid = w.ids.actor(sid).map(|g| g.raw()).unwrap_or(0);
+                            format!("sid={sid} gtid={sgtid:#x} at={at:.3} dt={:.3} alive={:?} rem={:?}",
+                                w.time - at, sa.map(|x| x.alive), sa.map(|x| x.removed))
+                        });
+                        eprintln!(
+                            "  WATCH_DIED T={:.3} tick={tick} {watch_hex}: act#{actor} {} org={:?} alive={} rem={} hp={:.2} last_hit={lh:?} last_damage={ld:?} shooter=[{shooter_info:?}] org_last_hit={org_shooter_info:?}",
+                            w.time, w.data.def(ac.def).id, ac.org, ac.alive, ac.removed, ac.health
+                        );
+                    }
+                }
+            }
+        }
         for ev in &w.events {
             if std::env::var_os("AA_DBG").is_some() {
                 match ev {
@@ -586,6 +767,23 @@ fn run_mission(map_id: &str, strat: Strategy) -> (World, KingdomId, MissionRepor
         }
         if tick % 16 != 0 {
             continue;
+        }
+        if let Ok(watch_hex) = std::env::var("AA_WATCH_HEX") {
+            let now_st = match script_thing(&w, &watch_hex) {
+                Some(ScriptThing::Thing(Thing::Actor(id))) => w.actor(id).map(|a| format!("act#{id} {} alive={} rem={} hp={:.0} owner={:?} pos=({:.0},{:.0})", w.data.def(a.def).id, a.alive, a.removed, a.health, a.kingdom, a.pos.x, a.pos.y)).unwrap_or_else(|| "missing_actor".into()),
+                Some(ScriptThing::Thing(Thing::Org(id))) => format!("org#{id}"),
+                Some(ScriptThing::Area(p)) => format!("area({p:?})"),
+                Some(_) => "other".into(),
+                None => "NONE".into(),
+            };
+            let prev = last_order.get("__watch__").copied().unwrap_or(-1.0);
+            if now_st != "NONE" && (w.time - prev >= 120.0 || now_st.contains("alive=false") || now_st.contains("rem=true") || now_st.contains("hp=0")) {
+                last_order.insert("__watch__".into(), w.time);
+                eprintln!("  WATCH T={:.0} {watch_hex}: {now_st}", w.time);
+            } else if now_st == "NONE" && !selected_once.contains("__watch_none__") {
+                selected_once.insert("__watch_none__".into());
+                eprintln!("  WATCH T={:.0} {watch_hex}: NONE (disappeared!)", w.time);
+            }
         }
         if std::env::var_os("AA_DBG").is_some() && tick % (16 * 30) == 0 {
             for a in &w.actors {
@@ -1009,48 +1207,105 @@ fn run_mission(map_id: &str, strat: Strategy) -> (World, KingdomId, MissionRepor
 
         // If a trigger asks to capture a city and the player owns an Airborne HQ
         // that can drop paratroopers, deploy paratroopers onto it legally via RecruitAt.
-        if let Some((_, _, cap_pos, _)) = trigger_goals.iter().find(|g| g.0.starts_with("cap:")) {
+        let has_ships_early = w.actors.iter().any(|a| a.alive && !a.removed && a.kingdom == Some(k) && is_ship(&w, a));
+        let mut early_committed = 0.0f32;
+        let cap_drop_pos = if strat.sync_para_drops || strat.airborne_only {
+            strat
+                .priority_targets
+                .iter()
+                .find_map(|pt| {
+                    actor_of_param(&w, pt)
+                        .and_then(|id| w.actor(id))
+                        .filter(|a| a.alive && !a.removed && !same_team(&w, a.kingdom, k))
+                        .map(|a| a.pos.truncate())
+                })
+                .or_else(|| trigger_goals.iter().find(|g| g.0.starts_with("cap:")).map(|g| g.2))
+        } else {
+            trigger_goals.iter().find(|g| g.0.starts_with("cap:")).map(|g| g.2)
+        };
+        if let Some(cap_pos) = cap_drop_pos {
             if w.time - last_recruit_t >= 4.0 {
                 for &b in &buildings {
                     let para_def = w.data.def(w.actors[b as usize].def).recruits.iter().copied().find(|&rd| {
-                        w.data.def(rd).id.to_ascii_lowercase().contains("paratrooper")
+                        let id = w.data.def(rd).id.to_ascii_lowercase();
+                        id.contains("paratrooper")
                             && affordable_recruit(&w, k, b, rd)
+                            && naval_cash_safe(&w, k, early_committed + recruit_money_cost(&w, b, rd), has_ships_early, false)
                     });
                     if let Some(def) = para_def
                         && last_order.get(&format!("para:{b}")).is_none_or(|&t| w.time - t > 20.0)
                     {
                         last_order.insert(format!("para:{b}"), w.time);
                         last_recruit_t = w.time;
+                        early_committed += recruit_money_cost(&w, b, def);
                         pending.push(Command::Order {
                             kingdom: k,
                             units: vec![Unit::Actor(b)],
                             order: aa_play::orders::ActorOrder::RecruitAt {
                                 def,
-                                at: *cap_pos,
+                                at: cap_pos,
                                 parameters: None,
                             },
                         });
-                        break;
+                        if !strat.sync_para_drops {
+                            break;
+                        }
                     }
                 }
             }
         }
 
-        let has_ships = w.actors.iter().any(|a| a.alive && !a.removed && a.kingdom == Some(k) && is_ship(&w, a));
+        let has_ships = has_ships_early;
         let land_buildings = buildings
             .iter()
             .filter(|&&id| !is_ship(&w, &w.actors[id as usize]))
             .count();
 
+        let mut committed_cash = early_committed;
         if strat.macro_play && w.time - last_recruit_t >= 2.0 {
+            let mut ranked_recruiters = recruiters.clone();
+            if !strat.classic_fast_macro && !strat.natural_recruit_order {
+                ranked_recruiters.sort_by_key(|&id| {
+                    let lid = w.data.def(w.actors[id as usize].def).id.to_ascii_lowercase();
+                    if strat.airborne_only && lid.contains("_hq_airborne") { 0u32 }
+                    else if lid.contains("_hq_armor") { 1 }
+                    else if lid.contains("_hq_mechanized") { 2 }
+                    else if lid.contains("_hq_airborne") { 3 }
+                    else if lid.contains("battleship") { 4 }
+                    else if lid.contains("carrier") { 5 }
+                    else if lid.contains("_hq_infantry") { 6 }
+                    else { 7 }
+                });
+            }
+            let combat_hqs = buildings
+                .iter()
+                .filter(|&&id| {
+                    let lid = w.data.def(w.actors[id as usize].def).id.to_ascii_lowercase();
+                    lid.contains("_hq_")
+                })
+                .count();
             let live_regs = w
                 .orgs
                 .iter()
                 .filter(|o| o.kingdom == k && is_combat_regiment(&w, o))
                 .count();
-            let live_hqs = land_buildings;
+            let live_hqs = combat_hqs;
             let mut recruited_any = false;
             let emergency_landing = land_buildings == 0 && live_regs == 0;
+            let cash_ok = |w: &World, spend: f32, committed: f32, emergency: bool| -> bool {
+                if strat.classic_fast_macro {
+                    return naval_cash_safe(w, k, spend, has_ships, emergency);
+                }
+                let avail = w.kingdoms[k as usize].stockpile[0] - committed;
+                if avail < spend {
+                    return false;
+                }
+                if !has_ships || w.kingdoms[k as usize].income[0] >= 0.0 {
+                    return true;
+                }
+                let floor = if emergency { 80.0 } else { 180.0 };
+                avail - spend >= floor
+            };
             let drop_anchor = strat
                 .priority_targets
                 .iter()
@@ -1060,24 +1315,94 @@ fn run_mission(map_id: &str, strat: Strategy) -> (World, KingdomId, MissionRepor
                         .filter(|a| a.alive && !a.removed && !same_team(&w, a.kingdom, k))
                         .map(|a| a.pos.truncate())
                 })
-                .or_else(|| trigger_goals.iter().find(|g| !g.3).map(|g| g.2));
-            // Keep ammo/oil/supply positive before over-recruiting.
-            if live_hqs >= 1 {
+                .or_else(|| trigger_goals.iter().find(|g| !g.3).map(|g| g.2))
+                .or_else(|| {
+                    w.actors
+                        .iter()
+                        .filter(|a| {
+                            a.alive
+                                && !a.removed
+                                && a.kingdom.is_some()
+                                && !same_team(&w, a.kingdom, k)
+                                && w.kingdoms.get(a.kingdom.unwrap() as usize).is_some_and(|kd| !kd.independent)
+                                && w.data.def(a.def).category.eq_ignore_ascii_case("BUILDING")
+                                && !is_ship(&w, a)
+                        })
+                        .map(|a| a.pos.truncate())
+                        .next()
+                });
+            // Keep ammo/oil/supply positive before over-recruiting (skip while negative naval cashflow).
+            if if strat.classic_fast_macro { land_buildings >= 1 } else { land_buildings >= 1 && (!has_ships || w.kingdoms[k as usize].income[0] >= 0.0) } {
                 for &b in &buildings {
-                    if let Some(def) = choose_depot_recruit(&w, k, b)
-                        && naval_cash_safe(&w, k, recruit_money_cost(&w, b, def), has_ships, false)
+                    if let Some(def) = choose_depot_recruit(&w, k, b, strat.classic_fast_macro)
+                        && let cost = recruit_money_cost(&w, b, def)
+                        && cash_ok(&w, cost, committed_cash, false)
                     {
                         pending.push(Command::Recruit { kingdom: k, building: b, def });
+                        committed_cash += cost;
                         recruited_any = true;
                         break;
                     }
                 }
             }
-            // Expand up to 4 HQs first so we can field & supply a full army.
-            if live_hqs < 4 && (live_regs >= 3 || live_hqs == 0) {
-                for &b in &recruiters {
-                    if let Some(def) = choose_hq_recruit(&w, k, b)
-                        && naval_cash_safe(&w, k, recruit_money_cost(&w, b, def), has_ships, emergency_landing)
+            // Build motor & artillery brigades (once each) to unlock armor HQs, heavy paratroopers, AT & artillery.
+            if !strat.classic_fast_macro && !recruited_any && live_hqs >= 1 && land_buildings >= 1 && w.kingdoms[k as usize].stockpile[0] - committed_cash >= 180.0 {
+                let brigades: &[&str] = if strat.airborne_only {
+                    &["truck_artillery"]
+                } else {
+                    &["truck_motor", "truck_artillery"]
+                };
+                for &brigade_needle in brigades {
+                    let bld_needle = if brigade_needle == "truck_motor" { "brigade_motor" } else { "brigade_artillery" };
+                    let have_it = w.actors.iter().any(|a| {
+                        if !a.alive || a.removed || a.kingdom != Some(k) { return false; }
+                        let aid = w.data.def(a.def).id.to_ascii_lowercase();
+                        aid.contains(brigade_needle) || aid.contains(bld_needle) || w.books.actor(a.id).is_some_and(|b| {
+                            b.queue.items.iter().any(|it| w.data.def(it.def).id.to_ascii_lowercase().contains(brigade_needle))
+                        })
+                    });
+                    if have_it { continue; }
+                    if let Some((b, def)) = buildings.iter().copied().find_map(|b| {
+                        let d = w.data.def(w.actors[b as usize].def).recruits.iter().copied().find(|&rd| {
+                            w.data.def(rd).id.to_ascii_lowercase().contains(brigade_needle) && affordable_recruit(&w, k, b, rd)
+                        })?;
+                        Some((b, d))
+                    }) && let cost = recruit_money_cost(&w, b, def)
+                        && cash_ok(&w, cost, committed_cash, false) {
+                        pending.push(Command::Recruit { kingdom: k, building: b, def });
+                        committed_cash += cost;
+                        recruited_any = true;
+                        break;
+                    }
+                }
+            }
+            // Expand up to 4 combat HQs (or land an amphibious Corps HQ immediately when offshore with no Corps).
+            let has_corps = w.actors.iter().any(|a| {
+                a.alive
+                    && !a.removed
+                    && a.kingdom == Some(k)
+                    && w.data.def(a.def).id.to_ascii_lowercase().contains("corps")
+            });
+            let want_corps_amphib = !has_corps && has_ships;
+            let corps_in_flight = w.actors.iter().any(|a| {
+                a.alive
+                    && !a.removed
+                    && a.kingdom == Some(k)
+                    && w.books.actor(a.id).is_some_and(|b| {
+                        b.queue.items.iter().any(|it| {
+                            w.data.def(it.def).id.to_ascii_lowercase().contains("corps_amphib")
+                        }) || b.transport.as_ref().is_some_and(|t| {
+                            w.data.def(t.cargo).id.to_ascii_lowercase().contains("corps_amphib")
+                        })
+                    })
+            });
+            let hold_for_corps_landing = has_ships && w.kingdoms[k as usize].income[0] < 0.0 && corps_in_flight;
+            let want_airborne_hq = strat.airborne_only && !buildings.iter().any(|&id| w.data.def(w.actors[id as usize].def).id.to_ascii_lowercase().contains("_hq_airborne"));
+            if !strat.classic_fast_macro && !recruited_any && !hold_for_corps_landing && (want_corps_amphib || want_airborne_hq || live_hqs == 0 || (live_hqs < 4 && live_regs >= 2)) {
+                for &b in &ranked_recruiters {
+                    if let Some(def) = choose_hq_recruit(&w, k, b, want_corps_amphib, strat.airborne_only)
+                        && let cost = recruit_money_cost(&w, b, def)
+                        && cash_ok(&w, cost, committed_cash, emergency_landing || want_corps_amphib)
                     {
                         if is_drop_unit(&w, def) {
                             let raw = drop_anchor.unwrap_or_else(|| w.actors[b as usize].pos.truncate());
@@ -1090,15 +1415,21 @@ fn run_mission(map_id: &str, strat: Strategy) -> (World, KingdomId, MissionRepor
                         } else {
                             pending.push(Command::Recruit { kingdom: k, building: b, def });
                         }
+                        committed_cash += cost;
                         recruited_any = true;
                         break;
                     }
                 }
             }
-            if live_regs < strat.max_regiments {
-                for &b in &recruiters {
-                    if let Some(def) = choose_combat_recruit(&w, k, b)
-                        && naval_cash_safe(&w, k, recruit_money_cost(&w, b, def), has_ships, land_buildings == 0 && live_regs < 2)
+            if live_regs < strat.max_regiments && !hold_for_corps_landing {
+                for &b in &ranked_recruiters {
+                    let lid = w.data.def(w.actors[b as usize].def).id.to_ascii_lowercase();
+                    if strat.airborne_only && lid.contains("_hq_") && !lid.contains("_hq_airborne") {
+                        continue;
+                    }
+                    if let Some(def) = choose_combat_recruit(&w, k, b, live_regs > 0 && !strat.classic_fast_macro, strat.airborne_only, strat.classic_fast_macro)
+                        && let cost = recruit_money_cost(&w, b, def)
+                        && cash_ok(&w, cost, committed_cash, land_buildings == 0 && live_regs < 2)
                     {
                         if is_drop_unit(&w, def) {
                             let raw = drop_anchor.unwrap_or_else(|| w.actors[b as usize].pos.truncate());
@@ -1111,6 +1442,7 @@ fn run_mission(map_id: &str, strat: Strategy) -> (World, KingdomId, MissionRepor
                         } else {
                             pending.push(Command::Recruit { kingdom: k, building: b, def });
                         }
+                        committed_cash += cost;
                         recruited_any = true;
                     }
                 }
@@ -1249,11 +1581,11 @@ fn run_mission(map_id: &str, strat: Strategy) -> (World, KingdomId, MissionRepor
                     let sum = live_convoy.iter().copied().fold(Vec2::ZERO, |acc, v| acc + v);
                     let centroid = sum / live_convoy.len() as f32;
                     let dir = (dest - centroid).normalize_or_zero();
-                    centroid + dir * 35.0
+                    centroid + dir * 20.0
                 } else {
                     dest
                 };
-                // Clear any enemy within 115m of the convoy anchor first!
+                // Clear any enemy within 95m of ANY live convoy truck (or anchor) first!
                 let threat = w
                     .orgs
                     .iter()
@@ -1261,8 +1593,13 @@ fn run_mission(map_id: &str, strat: Strategy) -> (World, KingdomId, MissionRepor
                     .filter_map(|o| {
                         let m = *o.members.first()?;
                         let a = w.actor(m)?;
-                        let dist = a.pos.truncate().distance(anchor);
-                        (dist < 115.0).then_some((dist, a.id, a.pos.truncate()))
+                        let pos = a.pos.truncate();
+                        let dist = if live_convoy.is_empty() {
+                            pos.distance(anchor)
+                        } else {
+                            live_convoy.iter().map(|c| pos.distance(*c)).fold(f32::MAX, f32::min)
+                        };
+                        (dist < 95.0).then_some((dist, a.id, pos))
                     })
                     .min_by(|a, b| a.0.total_cmp(&b.0));
                 active_goal = match threat {
@@ -1304,8 +1641,45 @@ fn run_mission(map_id: &str, strat: Strategy) -> (World, KingdomId, MissionRepor
             for &pt in strat.priority_targets {
                 if let Some(a) = actor_of_param(&w, pt).and_then(|id| w.actor(id)) {
                     if a.alive && !a.removed && !same_team(&w, a.kingdom, k) {
-                        let city = w.data.def(a.def).city;
-                        active_goal = Some((format!("prio:{pt}"), (!city).then_some(a.id), a.pos.truncate()));
+                        let def = w.data.def(a.def);
+                        let city = def.city;
+                        let pos = a.pos.truncate();
+                        let mut target_id = (!city).then_some(a.id);
+                        let mut goal_name = format!("prio:{pt}");
+                        let mut goal_pos = pos;
+                        // If targeting a city (or airfield with city zone), clear any hostile defender inside its capture zone
+                        // so allied forces lift the siege instead of idling beside the city center.
+                        if city && def.city_zone_radius > 0.0 {
+                            let zr = def.city_zone_radius + 4.0;
+                            let defender = w
+                                .orgs
+                                .iter()
+                                .filter(|o| o.alive && !same_team(&w, Some(o.kingdom), k) && o.anchor.distance(pos) <= zr)
+                                .filter_map(|o| {
+                                    let m = *o.members.first()?;
+                                    let ma = w.actor(m).filter(|x| x.alive && !x.removed)?;
+                                    Some((ma.pos.truncate().distance(pos), ma.id, ma.pos.truncate()))
+                                })
+                                .chain(w.actors.iter().filter(|x| {
+                                    x.alive
+                                        && !x.removed
+                                        && x.org.is_none()
+                                        && x.id != a.id
+                                        && x.kingdom.is_some()
+                                        && !same_team(&w, x.kingdom, k)
+                                        && !w.data.def(x.def).city
+                                        && w.data.def(x.def).health > 0.0
+                                        && w.data.def(x.def).destructible
+                                        && x.pos.truncate().distance(pos) <= zr
+                                }).map(|x| (x.pos.truncate().distance(pos), x.id, x.pos.truncate())))
+                                .min_by(|a, b| a.0.total_cmp(&b.0));
+                            if let Some((_, did, dpos)) = defender {
+                                goal_name = format!("siege:{pt}:{did}");
+                                target_id = Some(did);
+                                goal_pos = dpos;
+                            }
+                        }
+                        active_goal = Some((goal_name, target_id, goal_pos));
                         break;
                     }
                 } else if let Some(ScriptThing::Area(at)) = script_thing(&w, pt) {
@@ -1321,8 +1695,13 @@ fn run_mission(map_id: &str, strat: Strategy) -> (World, KingdomId, MissionRepor
             }
         }
 
-        // Airfields / Carriers: send recon or air attack (guarding fleet cash reserve!)
-        let air_safe = naval_cash_safe(&w, k, 50.0, has_ships, false);
+        // Airfields / Carriers: send recon or air attack (never drain cash while fleet income is negative!)
+        let air_safe = if strat.classic_fast_macro {
+            naval_cash_safe(&w, k, 50.0, has_ships, false)
+        } else {
+            (!has_ships || w.kingdoms[k as usize].income[0] >= 0.0)
+                && naval_cash_safe(&w, k, committed_cash + 50.0, has_ships, false)
+        };
         if air_safe && let Some(plane_goal) = trigger_goals.iter().find(|g| g.3) {
             for &air in &own_air {
                 if last_air.get(&air).is_none_or(|&t| w.time - t > 20.0) {
@@ -1370,15 +1749,79 @@ fn run_mission(map_id: &str, strat: Strategy) -> (World, KingdomId, MissionRepor
             }
         }
 
-        // Ground combat units: advance/attack the active goal (wait to rally if requested)
+        // Ground combat units: advance/attack the active goal (wait to rally if requested).
+        // Multi-front split: when defending critical objectives (`defend_actors`) while also
+        // having offensive `priority_targets` and >= 10 regiments, keep up to 4 closest
+        // regiments near `defend_actors[0]` to intercept threats and send the rest forward.
         if !own_regs.is_empty() && (strat.defend_only || strat.rally_min_regs == 0 || own_regs.len() >= strat.rally_min_regs) {
-            if let Some((name, target, pos)) = active_goal {
+            let mut off_goal = active_goal.clone();
+            if let Some((ref name, Some(def_tid), def_pos)) = active_goal
+                && !strat.defend_only
+                && !strat.defend_actors.is_empty()
+                && !strat.priority_targets.is_empty()
+                && name.starts_with("def:")
+                && own_regs.len() >= 16
+                && let Some(def_anchor) = actor_of_param(&w, strat.defend_actors[0]).and_then(|id| w.actor(id)).map(|a| a.pos.truncate())
+            {
+                let mut by_dist = own_regs.clone();
+                by_dist.sort_by(|a, b| {
+                    let pa = match a { Unit::Org(o) => w.orgs[*o as usize].anchor, Unit::Actor(x) => w.actors[*x as usize].pos.truncate() };
+                    let pb = match b { Unit::Org(o) => w.orgs[*o as usize].anchor, Unit::Actor(x) => w.actors[*x as usize].pos.truncate() };
+                    pa.distance(def_anchor).total_cmp(&pb.distance(def_anchor))
+                });
+                let keep = (by_dist.len() / 2).max(6).min(by_dist.len());
+                let defenders: Vec<Unit> = by_dist.drain(..keep).collect();
+                let key = format!("defsplit:{name}");
+                if last_order.get(&key).is_none_or(|&t| w.time - t > 14.0) {
+                    last_order.insert(key, w.time);
+                    pending.push(Command::Attack { kingdom: k, units: defenders, target: def_tid });
+                }
+                // Pick the first live priority target for the main army!
+                off_goal = strat.priority_targets.iter().find_map(|pt| {
+                    let a = actor_of_param(&w, pt).and_then(|id| w.actor(id))?;
+                    if a.alive && !a.removed && !same_team(&w, a.kingdom, k) {
+                        let city = w.data.def(a.def).city;
+                        Some((format!("prio:{pt}"), (!city).then_some(a.id), a.pos.truncate()))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((oname, otgt, opos)) = off_goal {
+                    let key = format!("move:{oname}");
+                    if last_order.get(&key).is_none_or(|&t| w.time - t > 18.0) {
+                        last_order.insert(key, w.time);
+                        pending.push(match otgt {
+                            Some(t) => Command::Attack { kingdom: k, units: by_dist, target: t },
+                            None => Command::Move { kingdom: k, units: by_dist, to: opos, attack_move: true },
+                        });
+                    }
+                } else {
+                    let _ = def_pos;
+                }
+                off_goal = None;
+            }
+            if let Some((name, target, pos)) = off_goal {
                 let key = format!("move:{name}");
                 if last_order.get(&key).is_none_or(|&t| w.time - t > 18.0) {
                     last_order.insert(key, w.time);
+                    let mut units_to_send = own_regs.clone();
+                    if !strat.defend_only
+                        && !strat.defend_actors.is_empty()
+                        && !name.starts_with("def:")
+                        && own_regs.len() >= 10
+                        && let Some(def_pos) = actor_of_param(&w, strat.defend_actors[0]).and_then(|id| w.actor(id)).map(|a| a.pos.truncate())
+                    {
+                        units_to_send.sort_by(|a, b| {
+                            let pa = match a { Unit::Org(o) => w.orgs[*o as usize].anchor, Unit::Actor(x) => w.actors[*x as usize].pos.truncate() };
+                            let pb = match b { Unit::Org(o) => w.orgs[*o as usize].anchor, Unit::Actor(x) => w.actors[*x as usize].pos.truncate() };
+                            pb.distance(def_pos).total_cmp(&pa.distance(def_pos))
+                        });
+                        let keep = 4.min(units_to_send.len() / 3);
+                        units_to_send.truncate(units_to_send.len() - keep);
+                    }
                     pending.push(match target {
-                        Some(t) => Command::Attack { kingdom: k, units: own_regs, target: t },
-                        None => Command::Move { kingdom: k, units: own_regs, to: pos, attack_move: true },
+                        Some(t) => Command::Attack { kingdom: k, units: units_to_send, target: t },
+                        None => Command::Move { kingdom: k, units: units_to_send, to: pos, attack_move: true },
                     });
                 }
             } else if !strat.defend_only {
@@ -1427,6 +1870,115 @@ fn run_mission(map_id: &str, strat: Strategy) -> (World, KingdomId, MissionRepor
         .into_iter()
         .map(|o| (o.key, o.primary, o.state, o.text))
         .collect();
+    if std::env::var_os("AA_DIAG").is_some() && result != 1 {
+        let kd = &w.kingdoms[k as usize];
+        eprintln!(
+            "  DIAG {}: human={script_name} stock={:?} income={:?}",
+            map_id, kd.stockpile, kd.income
+        );
+        let own_orgs: Vec<_> = w
+            .orgs
+            .iter()
+            .filter(|o| o.alive && o.kingdom == k)
+            .map(|o| format!("{}@({:.0},{:.0})", w.data.def(o.def).id, o.anchor.x, o.anchor.y))
+            .collect();
+        eprintln!("  DIAG own_orgs ({}): {:?}", own_orgs.len(), own_orgs.iter().take(12).collect::<Vec<_>>());
+        let own_bld: Vec<_> = w
+            .actors
+            .iter()
+            .filter(|a| a.alive && !a.removed && a.kingdom == Some(k) && (w.data.def(a.def).category.eq_ignore_ascii_case("BUILDING") || is_ship(&w, a)))
+            .map(|a| format!("{}@({:.0},{:.0})", w.data.def(a.def).id, a.pos.x, a.pos.y))
+            .collect();
+        eprintln!("  DIAG own_bld/ships ({}): {:?}", own_bld.len(), own_bld);
+        for a in &w.actors {
+            if a.alive && !a.removed {
+                if let Some(tr) = w.books.actor(a.id).and_then(|b| b.transport.as_ref()) {
+                    eprintln!(
+                        "  DIAG active_transport a={} ({}) k={:?} cargo={} pos=({:.0},{:.0},{:.0}) dropped={}/{} water={:?}",
+                        a.id, w.data.def(a.def).id, a.kingdom, w.data.def(tr.cargo).id,
+                        a.pos.x, a.pos.y, a.pos.z, tr.dropped, tr.count, tr.water
+                    );
+                }
+            }
+        }
+        let mut seen_kd = BTreeSet::new();
+        for at in armed(&w) {
+            for ev in &at.waits {
+                let p = |i: usize| ev.parameters.get(i).map(String::as_str).unwrap_or("");
+                if ev.name == "kingdom_default_lose" && seen_kd.insert(p(0).to_string()) {
+                    let ek = w.kingdoms.iter().find(|x| triggers::kingdom_script_name(&w, x.id).is_some_and(|n| n.eq_ignore_ascii_case(p(0)))).map(|x| x.id);
+                    if let Some(ek) = ek {
+                        let orgs: Vec<_> = w.orgs.iter().filter(|o| o.alive && o.kingdom == ek).map(|o| {
+                            let fl = w.map.cell_flags(o.anchor);
+                            format!("org#{}:{}@({:.0},{:.0},m={},fl={:#x})", o.id, w.data.def(o.def).id, o.anchor.x, o.anchor.y, o.members.len(), fl)
+                        }).collect();
+                        let acts: Vec<_> = w.actors.iter().filter(|a| {
+                            if !a.alive || a.removed || a.org.is_some() || a.kingdom != Some(ek) { return false; }
+                            let d = w.data.def(a.def);
+                            let counts = |def: u32| {
+                                let dd = w.data.def(def);
+                                dd.has_component("OrganizationComponent") || dd.has_component("RecruitComponent")
+                            };
+                            counts(a.def) || d.unpacks_to.or(d.packs_to).is_some_and(counts)
+                        }).map(|a| {
+                            let fl = w.map.cell_flags(a.pos.truncate());
+                            format!("act#{}:{}@({:.0},{:.0},hp={:.0},fl={:#x})", a.id, w.data.def(a.def).id, a.pos.x, a.pos.y, a.health, fl)
+                        }).collect();
+                        let counted = aa_play::victory::counted(&w);
+                        eprintln!("  DIAG default_lose({} -> k={ek}, counted={}): orgs={orgs:?} acts={acts:?}", p(0), counted.get(ek as usize).copied().unwrap_or(0));
+                    }
+                }
+                if matches!(ev.name.as_str(), "actor_captured_by_kingdom" | "actor_owned_by_kingdom" | "actor_is_dead" | "actor_destroys_actor") {
+                    let which = if ev.name == "actor_destroys_actor" { 1 } else { 0 };
+                    let hex = p(which);
+                    if let Some(id) = actor_of_param(&w, hex) {
+                        if let Some(ac) = w.actor(id) {
+                            let owner = ac.kingdom.and_then(|ok| triggers::kingdom_script_name(&w, ok));
+                            let fl = w.map.cell_flags(ac.pos.truncate());
+                            eprintln!("  DIAG target {}({}): act#{id} {} owner={owner:?} alive={} rem={} hp={:.0} pos=({:.0},{:.0}) fl={:#x}", ev.name, hex, w.data.def(ac.def).id, ac.alive, ac.removed, ac.health, ac.pos.x, ac.pos.y, fl);
+                            if std::env::var_os("AA_DIAG_DEEP").is_some() && w.data.def(ac.def).city {
+                                let pos = ac.pos.truncate();
+                                let cands = w.books.actor(id).map(|b| b.city_candidates.clone()).unwrap_or_default();
+                                let siege = w.books.actor(id).is_some_and(|b| b.city_siege);
+                                let zone = w.data.def(ac.def).city_zone_radius;
+                                eprintln!("    CITY_INFO zone={zone} siege={siege} cands={cands:?}");
+                                for o in w.orgs.iter().filter(|o| o.alive && o.anchor.distance(pos) < zone + 20.0) {
+                                    let oname = triggers::kingdom_script_name(&w, o.kingdom);
+                                    let m0 = o.members.first().and_then(|&mid| w.actor(mid)).map(|ma| {
+                                        format!("m0=#{}:{} hp={:.0} destr={} rem={} ord={:?}", ma.id, w.data.def(ma.def).id, ma.health, w.data.def(ma.def).destructible, ma.removed, ma.order)
+                                    }).unwrap_or_default();
+                                    eprintln!("    NEAR_ORG org#{} {} owner={oname:?} dist={:.1} pos=({:.0},{:.0}) m={} {m0}", o.id, w.data.def(o.def).id, o.anchor.distance(pos), o.anchor.x, o.anchor.y, o.members.len());
+                                }
+                                for a2 in w.actors.iter().filter(|a2| a2.alive && !a2.removed && a2.org.is_none() && a2.pos.truncate().distance(pos) < zone + 15.0) {
+                                    let oname = a2.kingdom.and_then(|ok| triggers::kingdom_script_name(&w, ok));
+                                    eprintln!("    NEAR_ACT act#{} {} owner={oname:?} dist={:.1} hp={:.0} pos=({:.0},{:.0})", a2.id, w.data.def(a2.def).id, a2.pos.truncate().distance(pos), a2.health, a2.pos.x, a2.pos.y);
+                                }
+                            }
+                        }
+                    } else {
+                        eprintln!("  DIAG target {}({}): unresolved", ev.name, hex);
+                    }
+                }
+            }
+        }
+        if std::env::var_os("AA_DIAG_DEEP").is_some() {
+            for a in w.actors.iter().filter(|a| a.alive && !a.removed && a.kingdom == Some(k) && !w.data.def(a.def).recruits.is_empty()) {
+                let d = w.data.def(a.def);
+                let rec: Vec<_> = d.recruits.iter().map(|&rd| {
+                    let r = aa_play::production::recruitability(&w, a.id, rd);
+                    let cost = aa_play::production::recruit_cost(&w, a.id, rd);
+                    let req = aa_play::production::recruit_requirements(&w, a.id, rd);
+                    format!("{}(r={r},c={:?},p={:?},s={:?})", w.data.def(rd).id, cost.first().copied().unwrap_or(0.0), req.properties, req.structures)
+                }).collect();
+                eprintln!("  DIAG RECRUITER act#{} {} busy={} recs={rec:?}", a.id, d.id, aa_play::production::busy(&w, a.id));
+            }
+            for f in &fired {
+                if !f.contains("Intro") {
+                    eprintln!("  DIAG FIRED {f}");
+                }
+            }
+        }
+    }
     let report = MissionReport {
         map_id: map_id.to_string(),
         script_name,
@@ -1529,7 +2081,10 @@ fn batch1_tutorial02() {
 #[test]
 #[ignore]
 fn batch2_allies01_el_alamein() {
-    assert_victory("Campaign/allies01_el_alamein", Strategy::default());
+    assert_victory(
+        "Campaign/allies01_el_alamein",
+        Strategy { max_seconds: 3000, rally_min_regs: 4, ..Default::default() },
+    );
 }
 
 #[test]
@@ -1551,8 +2106,8 @@ fn batch2_allies04_kursk() {
         "Campaign/allies04_kursk",
         Strategy {
             defend_actors: &["0x2d5d"],
-            hold_radius: 45.0,
-            rally_min_regs: 10,
+            hold_radius: 95.0,
+            rally_min_regs: 0,
             priority_targets: &["0x1861", "0x1869"],
             ..Default::default()
         },
@@ -1564,7 +2119,7 @@ fn batch2_allies04_kursk() {
 fn batch2_allies05_monte_cassino() {
     assert_victory(
         "Campaign/allies05_monte_cassino",
-        Strategy { priority_targets: &["0x21cb", "0x21c3"], rally_min_regs: 8, ..Default::default() },
+        Strategy { priority_targets: &["0x21cb", "0x21c3"], rally_min_regs: 4, ..Default::default() },
     );
 }
 
@@ -1573,7 +2128,7 @@ fn batch2_allies05_monte_cassino() {
 fn batch2_allies06_normandy() {
     assert_victory(
         "Campaign/allies06_normandy",
-        Strategy { priority_targets: &["0x9388", "0x938f", "0x9396"], ..Default::default() },
+        Strategy { priority_targets: &["0x9388", "0x938f", "0x9396"], rally_min_regs: 0, ..Default::default() },
     );
 }
 
@@ -1623,7 +2178,7 @@ fn batch3_allies10_berlin() {
 fn batch3_allies11_iwo_jima() {
     assert_victory(
         "Campaign/allies11_iwo_jima",
-        Strategy { priority_targets: &["0x3a4", "0x3a3", "0x3a2"], rally_min_regs: 4, ..Default::default() },
+        Strategy { priority_targets: &["0x3a4", "0x3a3", "0x3a2"], rally_min_regs: 0, ..Default::default() },
     );
 }
 
@@ -1632,7 +2187,7 @@ fn batch3_allies11_iwo_jima() {
 fn batch3_allies12_okinawa() {
     assert_victory(
         "Campaign/allies12_okinawa",
-        Strategy { priority_targets: &["0xee8", "0xec0", "0xed7"], rally_min_regs: 3, ..Default::default() },
+        Strategy { priority_targets: &["0xee8", "0xec0", "0xed7"], rally_min_regs: 0, ..Default::default() },
     );
 }
 
@@ -1645,7 +2200,13 @@ fn batch3_allies12_okinawa() {
 fn batch4_axis01_crete() {
     assert_victory(
         "Campaign/axis01_crete",
-        Strategy { priority_targets: &["0x28d3", "0x28d5", "0x2594"], ..Default::default() },
+        Strategy {
+            priority_targets: &["0x28d3", "0x28d5", "0x2594"],
+            airborne_only: true,
+            natural_recruit_order: true,
+            sync_para_drops: true,
+            ..Default::default()
+        },
     );
 }
 
@@ -1669,14 +2230,14 @@ fn batch4_axis03_suez_canal() {
 fn batch4_axis04_stalingrad() {
     assert_victory(
         "Campaign/axis04_stalingrad",
-        Strategy { priority_targets: &["0x7cd", "0x7ee"], ..Default::default() },
+        Strategy { max_seconds: 3600, priority_targets: &["0x7cd", "0x7ee"], ..Default::default() },
     );
 }
 
 #[test]
 #[ignore]
 fn batch4_axis05_australia() {
-    assert_victory("Campaign/axis05_australia", Strategy::default());
+    assert_victory("Campaign/axis05_australia", Strategy { airborne_only: true, ..Default::default() });
 }
 
 #[test]
@@ -1686,6 +2247,7 @@ fn batch4_axis06_kursk() {
         "Campaign/axis06_kursk",
         Strategy {
             priority_targets: &["0x3ba7", "0x3bb1", "0x3bad", "0x2e82", "0x2e80", "0x3ba5"],
+            classic_fast_macro: true,
             ..Default::default()
         },
     );
@@ -1713,14 +2275,17 @@ fn batch5_axis07_normandy() {
 fn batch5_axis08_sealion() {
     assert_victory(
         "Campaign/axis08_sealion",
-        Strategy { priority_targets: &["0x2c6f", "0x2c6e", "0x2508", "0x25eb"], ..Default::default() },
+        Strategy { priority_targets: &["0x2508", "0x25eb"], airborne_only: true, rally_min_regs: 0, ..Default::default() },
     );
 }
 
 #[test]
 #[ignore]
 fn batch5_axis09_burma() {
-    assert_victory("Campaign/axis09_burma", Strategy::default());
+    assert_victory(
+        "Campaign/axis09_burma",
+        Strategy { classic_fast_macro: true, ..Default::default() },
+    );
 }
 
 #[test]
@@ -1737,7 +2302,7 @@ fn batch5_axis10_moscow() {
 fn batch5_axis11_midway() {
     assert_victory(
         "Campaign/axis11_midway",
-        Strategy { priority_targets: &["0x911", "0x913"], rally_min_regs: 2, ..Default::default() },
+        Strategy { max_seconds: 3000, priority_targets: &["0x911", "0x913"], airborne_only: true, rally_min_regs: 0, ..Default::default() },
     );
 }
 
@@ -1748,7 +2313,7 @@ fn batch5_axis12_hawaii() {
         "Campaign/axis12_hawaii",
         Strategy {
             priority_targets: &["0x37a4", "0x379d", "0x3796", "0x6f6", "0x6f7", "0x6f8"],
-            rally_min_regs: 3,
+            rally_min_regs: 0,
             ..Default::default()
         },
     );

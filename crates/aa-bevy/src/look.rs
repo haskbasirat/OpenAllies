@@ -9,9 +9,13 @@ use bevy::render::storage::ShaderBuffer;
 use bevy::shader::{Shader, ShaderRef};
 
 const LOOK_SHADER: Handle<Shader> = uuid_handle!("3b8e1f64-0a2c-4d7e-9b51-6c0f2e9d4a77");
+const TERRAIN_SHADER: Handle<Shader> = uuid_handle!("4a91d2f0-7c1e-4b33-9f28-d5a01e7b6c42");
 const WIND_SHADER: Handle<Shader> = uuid_handle!("78bd70b5-bd3c-4a55-a31c-2de7033631cc");
 pub(crate) const WIND_INDEX: bevy::mesh::MeshVertexAttribute = bevy::mesh::MeshVertexAttribute::new(
     "SwivelIndex", 1974250073, bevy::render::render_resource::VertexFormat::Uint32,
+);
+pub(crate) const TERRAIN_LAYER: bevy::mesh::MeshVertexAttribute = bevy::mesh::MeshVertexAttribute::new(
+    "TerrainLayer", 1974250074, bevy::render::render_resource::VertexFormat::Uint32,
 );
 /// The terrain and unit fog texture every original material samples
 /// (written by `ui::fog`), 0 = visible, 255 = black.
@@ -154,15 +158,109 @@ impl MaterialExtension for OriginalLook {
     }
 }
 
+#[derive(ShaderType, Debug, Clone)]
+pub struct TerrainParams {
+    pub ambient: Vec4,
+    pub diffuse: Vec4,
+    pub shadow: Vec4,
+    pub ground: Vec4,
+    pub cloud: Vec4,
+    pub flags: Vec4,
+}
+
+/// Lean fixed-function terrain material backed by a `Texture2DArray` diffuse atlas.
+#[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+pub struct TerrainMaterial {
+    #[uniform(0)]
+    pub params: TerrainParams,
+    #[texture(1, dimension = "2d_array")]
+    #[sampler(2)]
+    pub diffuse: Handle<Image>,
+    #[texture(3)]
+    #[sampler(4)]
+    pub mask: Option<Handle<Image>>,
+    #[texture(5)]
+    #[sampler(6)]
+    pub fog: Option<Handle<Image>>,
+    #[texture(7)]
+    #[sampler(8)]
+    pub detail: Option<Handle<Image>>,
+    #[texture(9)]
+    #[sampler(10)]
+    pub macro_map: Option<Handle<Image>>,
+    #[texture(11)]
+    #[sampler(12)]
+    pub cloud: Option<Handle<Image>>,
+    #[storage(13, read_only)]
+    pub cloud_offset: Handle<ShaderBuffer>,
+    #[storage(14, read_only)]
+    pub pool: Handle<ShaderBuffer>,
+    #[texture(15, dimension = "2d_array")]
+    #[sampler(16)]
+    pub diffuse_b: Handle<Image>,
+    pub overlay: bool,
+    pub depth_bias: f32,
+}
+
+impl bevy::pbr::Material for TerrainMaterial {
+    fn vertex_shader() -> ShaderRef {
+        ShaderRef::Handle(TERRAIN_SHADER)
+    }
+
+    fn fragment_shader() -> ShaderRef {
+        ShaderRef::Handle(TERRAIN_SHADER)
+    }
+
+    fn alpha_mode(&self) -> AlphaMode {
+        if self.overlay { AlphaMode::Blend } else { AlphaMode::Opaque }
+    }
+
+    fn depth_bias(&self) -> f32 {
+        self.depth_bias
+    }
+
+    fn enable_prepass() -> bool {
+        false
+    }
+
+    fn enable_shadows() -> bool {
+        false
+    }
+
+    fn specialize(
+        _pipeline: &bevy::pbr::MaterialPipeline,
+        descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor,
+        layout: &bevy::mesh::MeshVertexBufferLayoutRef,
+        _key: bevy::pbr::MaterialPipelineKey<Self>,
+    ) -> Result<(), bevy::render::render_resource::SpecializedMeshPipelineError> {
+        let buffers = vec![layout.0.get_layout(&[
+            Mesh::ATTRIBUTE_POSITION.at_shader_location(0),
+            Mesh::ATTRIBUTE_NORMAL.at_shader_location(1),
+            Mesh::ATTRIBUTE_UV_0.at_shader_location(2),
+            Mesh::ATTRIBUTE_UV_1.at_shader_location(3),
+            TERRAIN_LAYER.at_shader_location(4),
+        ])?];
+        descriptor.vertex.buffers = buffers;
+        if let Some(ds) = descriptor.depth_stencil.as_mut()
+            && ds.bias.constant <= -10_000_000
+        {
+            ds.bias.constant = (ds.bias.constant + 100_000_000) / 1000;
+        }
+        Ok(())
+    }
+}
+
 pub struct LookPlugin;
 impl Plugin for LookPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins((
             MaterialPlugin::<OriginalMaterial>::default(),
+            MaterialPlugin::<TerrainMaterial>::default(),
             MaterialPlugin::<ShadowOnlyMaterial>::default(),
         ));
         let _ = app.world_mut().resource_mut::<Assets<ShadowOnlyMaterial>>().insert(SHADOW_ONLY_MATERIAL.id(), ShadowOnlyMaterial::default());
         let _ = app.world_mut().resource_mut::<Assets<Shader>>().insert(LOOK_SHADER.id(), Shader::from_wesl(include_str!("original.wesl"), "aa_bevy/original.wesl"));
+        let _ = app.world_mut().resource_mut::<Assets<Shader>>().insert(TERRAIN_SHADER.id(), Shader::from_wesl(include_str!("terrain.wesl"), "aa_bevy/terrain.wesl"));
         let _ = app.world_mut().resource_mut::<Assets<Shader>>().insert(WIND_SHADER.id(), Shader::from_wesl(include_str!("scene/wind.wesl"), "aa_bevy/scene/wind.wesl"));
         // The first battle sets the actual dimensions using the map extent.
         let mut image = Image::new(
@@ -174,7 +272,10 @@ impl Plugin for LookPlugin {
         );
         image.sampler = bevy::image::ImageSampler::linear();
         let _ = app.world_mut().resource_mut::<Assets<Image>>().insert(FOG_IMAGE.id(), image);
-        let _ = app.world_mut().resource_mut::<Assets<ShaderBuffer>>().insert(CLOUD_OFFSET.id(), ShaderBuffer::from(vec![Vec4::ZERO]));
+        let _ = app.world_mut().resource_mut::<Assets<ShaderBuffer>>().insert(
+            CLOUD_OFFSET.id(),
+            crate::graphics_modern::ModernSceneGpu::initial_shader_buffer(),
+        );
     }
 }
 
@@ -513,6 +614,36 @@ fn alpha_test(m: &aa_assets::Material) -> (f32, f32) {
     if m.alpha_test > 0.0 { (7.0, m.alpha_test) } else { (0.0, 0.0) }
 }
 
+/// Canonical deduplication key for shared static scenery materials.
+pub fn scenery_material_key(m: &aa_assets::Material, texture: Option<AssetId<Image>>) -> (Option<AssetId<Image>>, u8, bool, [u32; 3], [u32; 3], [u32; 3], u32, u32, u32) {
+    let blend = !m.team_color_mask && m.native_render_state.map_or(m.alpha_blend || m.opacity < 1.0, |s| s.alpha_flags & 1 != 0);
+    let alpha = alpha_test(m);
+    let additive = m.native_render_state.is_some_and(|s| (s.alpha_flags >> 1) & 15 == 0 && (s.alpha_flags >> 5) & 15 == 0);
+    let mode_tag = if m.team_color_mask {
+        0
+    } else if blend && additive {
+        1
+    } else if blend {
+        2
+    } else if alpha.0 > 0.0 {
+        3
+    } else {
+        0
+    };
+    let (ambient, diffuse) = material_colours(m);
+    (
+        texture,
+        mode_tag,
+        m.double_sided,
+        ambient.map(f32::to_bits),
+        diffuse.map(f32::to_bits),
+        m.emissive.map(f32::to_bits),
+        m.opacity.to_bits(),
+        alpha.0.to_bits(),
+        alpha.1.to_bits(),
+    )
+}
+
 /// An original model mesh material (after the audited model fixes).
 pub fn model_material(m: &aa_assets::Material, texture: Option<Handle<Image>>) -> OriginalMaterial {
     let blend = !m.team_color_mask && m.native_render_state.map_or(m.alpha_blend || m.opacity < 1.0, |s| s.alpha_flags & 1 != 0);
@@ -793,6 +924,38 @@ pub fn texture_shadow(texture: Handle<Image>) -> OriginalMaterial {
             params: params([0.; 3], [0.; 3], [1.; 3], (0., 0.)),
             mask: None, fog: None, detail: None, macro_map: None, cloud: None, cloud_offset: CLOUD_OFFSET, swivels: CLOUD_OFFSET,
         },
+    }
+}
+
+/// One lean terrain layer batch backed by up to two `Texture2DArray` diffuse images.
+pub fn terrain_array_material(diffuse: Handle<Image>, diffuse_b: Handle<Image>, mask: Option<Handle<Image>>, order: usize, ground: &GroundMaps) -> TerrainMaterial {
+    let overlay = mask.is_some();
+    let v = vars();
+    let shadow = v.stencil_shadow_color;
+    TerrainMaterial {
+        params: TerrainParams {
+            ambient: Vec4::new(v.terrain_ambient, v.terrain_ambient, v.terrain_ambient, 1.0),
+            diffuse: Vec4::new(v.terrain_diffuse, v.terrain_diffuse, v.terrain_diffuse, 1.0),
+            shadow: Vec4::new(shadow[0], shadow[1], shadow[2], 1.0),
+            ground: ground_params(ground),
+            cloud: if ground.cloud.is_some() {
+                Vec4::new(ground.cloud_per_metre.x, ground.cloud_per_metre.y, 0.0, 0.0)
+            } else {
+                Vec4::ZERO
+            },
+            flags: Vec4::new(if overlay { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0),
+        },
+        diffuse,
+        diffuse_b,
+        mask,
+        fog: Some(FOG_IMAGE),
+        detail: ground.detail.clone(),
+        macro_map: ground.macro_map.clone(),
+        cloud: ground.cloud.clone(),
+        cloud_offset: CLOUD_OFFSET,
+        pool: CLOUD_OFFSET,
+        overlay,
+        depth_bias: if overlay { -1.0e8 + order as f32 * 1000.0 } else { 0.0 },
     }
 }
 

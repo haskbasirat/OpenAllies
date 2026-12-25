@@ -548,6 +548,8 @@ impl TgiFrontend {
                 // no camera, game speed or hotkey configuration outside a
                 // running world yet
                 Effect::CameraZoom(_) | Effect::GameSpeed(_) | Effect::HotkeyConfiguration(_) => {}
+                // the operating system owns this client's window
+                Effect::Resolution(..) => {}
             }
         }
     }

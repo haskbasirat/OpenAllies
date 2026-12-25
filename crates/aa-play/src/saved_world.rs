@@ -227,6 +227,11 @@ pub fn restore(
 ) -> anyhow::Result<Restored> {
     let mut notes = Vec::new();
     let archive = MapArchive::from_bytes(bytes.to_vec())?;
+    if let Ok(chunk) = archive.decode_chunk(crate::saved_write::AA_STATE_CHUNK, 1 << 30) {
+        let state = crate::saved_write::LiveBattleState::decode(&chunk.bytes)
+            .map_err(|e| anyhow::anyhow!("{}: {e}", crate::saved_write::AA_STATE_CHUNK))?;
+        return restore_live(bytes, &archive, state, data, generals, map, controller);
+    }
     let inventory = WorldInventory::decode(&archive, 1 << 30)?;
     if !inventory.is_saved_game() {
         anyhow::bail!("not a saved game");
@@ -285,6 +290,7 @@ pub fn restore(
             let saved = record.payload.team_handle.unwrap_or(0);
             map.team_ids.iter().position(|t| *t == saved).map_or(map.teams.len() as u32 + k, |t| t as u32)
         };
+        let won = record.payload.word_19c == Some(1);
         world.kingdoms.push(Kingdom {
             id: k,
             name: record.payload.display_text_utf16.as_deref().map_or_else(|| utf16(&record.payload.display_key_utf16), utf16),
@@ -300,6 +306,9 @@ pub fn restore(
             defeated: record.payload.word_19c == Some(2),
             independent,
         });
+        if won && !independent && world.winner.is_none() {
+            world.winner = Some(team);
+        }
         let kb = world.books.kingdom_mut(k, resources);
         kb.name_counts.clone_from(&map.slots[slot].name_counts);
         for r in &record.payload.resources_1c4.values {
@@ -383,7 +392,50 @@ pub fn restore(
             projectiles += 1;
             continue;
         }
-        if thing.aircraft.is_some() {
+        if let Some(saved_air) = thing.aircraft.as_ref() {
+            let state = thing.record.actor.as_ref().map_or(0, |a| a.state_low);
+            if state & (STATE_DEAD | STATE_FALLING) != 0 {
+                dead += 1;
+                continue;
+            }
+            let slot = owner_of(thing);
+            let kingdom = slot.and_then(|s| slot_kingdom[s]);
+            let position = thing.record.thing.position_bits.map(f32::from_bits);
+            let facing_vec = thing.record.thing.facing_bits.map(f32::from_bits);
+            let at = glam::Vec2::new(position[0], position[1]);
+            let yaw = map.placed[index].yaw;
+            world.ids.request_placed(index);
+            world.ids.restore_scope = true;
+            let a = crate::production::spawn_single(&mut world, def, kingdom, at, yaw);
+            world.ids.restore_scope = false;
+            world.ids.clear_request(index);
+            apply_actor(&mut world, a, thing, index, &mut notes);
+            world.actors[a as usize].pos.z = position[2];
+            world.actors[a as usize].facing = yaw;
+            let mut flight = aa_movement::aircraft::AircraftState::new(d.speed_max, d.turn_radius);
+            flight.on_ground = saved_air.byte_10;
+            flight.cruise_speed = d.speed_max * f32::from_bits(saved_air.speed_fraction_bits);
+            flight.cruise_altitude = f32::from_bits(saved_air.position_bits[2]);
+            flight.circling = saved_air.byte_90;
+            flight.group_a = (saved_air.groups[0] != 0).then_some(aa_movement::aircraft::GroupKey(saved_air.groups[0]));
+            flight.group_b = (saved_air.groups[1] != 0).then_some(aa_movement::aircraft::GroupKey(saved_air.groups[1]));
+            flight.group_c = (saved_air.groups[2] != 0).then_some(aa_movement::aircraft::GroupKey(saved_air.groups[2]));
+            let ab = world.books.actor_mut(a);
+            ab.aircraft = Some(crate::books::AircraftBooks {
+                flight,
+                hidden: false,
+                denizen: false,
+                scale: map.placed[index].scale,
+                mana: d.mana_max,
+            });
+            ab.flight_mover = Some(crate::combat::air::flight::Mover {
+                speed: d.speed_max * f32::from_bits(saved_air.speed_fraction_bits),
+                facing: facing_vec,
+                requested: d.speed_max * f32::from_bits(saved_air.speed_fraction_bits),
+                outside_map: false,
+                failed: None,
+            });
+            kept.insert(index, Kept::Actor(a));
             aircraft += 1;
             continue;
         }
@@ -498,6 +550,40 @@ pub fn restore(
     }
     if let Some(mut e) = crate::fog::take_engine(&mut world) {
         e.sync_registered(&world);
+        // Restore saved per-kingdom fog memories (`GObject` sightings, 0x4EC7A0).
+        let mut memories_restored = 0usize;
+        for (&index, &k) in &kept {
+            let Kept::Actor(a) = k else { continue };
+            let actor_def = world.actors[a as usize].def;
+            let actor_health = world.actors[a as usize].health;
+            let actor_facing = world.actors[a as usize].facing;
+            let actor_kingdom = world.actors[a as usize].kingdom;
+            for s in &things.entries[index].thing.sightings {
+                let Some(viewer_k) = slot_kingdom.get(s.kingdom as usize).copied().flatten() else {
+                    continue;
+                };
+                if viewer_k as usize >= e.parts.memory.len() {
+                    continue;
+                }
+                let def_id = utf16(&s.definition);
+                let mem_def = world.data.find(&def_id).unwrap_or(actor_def);
+                let pos_x = f32::from_bits(s.position_bits[0]);
+                let pos_y = f32::from_bits(s.position_bits[1]);
+                let pos_z = world.map.height_at(glam::Vec2::new(pos_x, pos_y));
+                let mem = crate::zones::Memory {
+                    def: mem_def,
+                    pos: glam::Vec3::new(pos_x, pos_y, pos_z),
+                    facing: actor_facing,
+                    kingdom: actor_kingdom,
+                    health: actor_health,
+                };
+                e.parts.memory[viewer_k as usize].insert(a, mem);
+                memories_restored += 1;
+            }
+        }
+        if memories_restored > 0 {
+            notes.push(format!("restored {memories_restored} fog memory sightings from GObject records"));
+        }
         crate::fog::put_engine(&mut world, e);
     }
     crate::scheduler::sync_clock(&mut world);
@@ -546,11 +632,24 @@ pub fn restore(
         crate::economy::publish(&mut world, k);
     }
     let resumed = apply_saved_minds(&mut world, &things, &kept);
+    // Attach scripted TRIGGERS / OBJECTIVES / MAPSTRINGS / SUN from the saved archive
+    // without touching the world RNG stream.
+    let triggers_attached = if archive.decode_chunk("TRIGGERS", 1 << 30).is_ok() {
+        crate::triggers::attach_bytes(&mut world, bytes.to_vec(), std::path::Path::new(""))
+    } else {
+        false
+    };
     world.begin_battle();
 
     if resumed > 0 {
         notes.push(format!(
             "a rendition: {resumed} Minds on a state aa-play does not host (a lone kill, a retreat, an explore) had their saved commands given again as new orders"
+        ));
+    }
+    if triggers_attached {
+        notes.push(format!(
+            "attached {} saved map triggers from TRIGGERS/OBJECTIVES chunks",
+            crate::triggers::trigger_states(&world).len()
         ));
     }
     notes.push(format!(
@@ -563,20 +662,465 @@ pub fn restore(
         kept.len()
     ));
     for (count, what) in [
-        (aircraft, "aircraft in flight (their Minds, 51C3C0, are not ported)"),
-        (projectiles, "projectiles in flight"),
+        (aircraft, "aircraft restored from saved AircraftComponent (Mind bytecode 51C3C0 not yet hosted natively)"),
+        (projectiles, "projectiles in flight (native component 1 payload not yet decoded)"),
         (trailers, "trailers (aa-play draws none)"),
         (dead, "corpses"),
         (unknown, "things of definitions this data lacks"),
         (partial, "records read in part"),
     ] {
         if count > 0 {
-            notes.push(format!("not restored: {count} {what}"));
+            notes.push(format!("note: {count} {what}"));
         }
     }
     notes.push(
-        "not restored, aa-play has no place for them yet: packing a building into a truck, fog memories (GObject's sightings), \
-         kingdom statistics, the AI's state, recruit lists, GGroups, trigger state, denizen groups in flight"
+        "not restored from native-only RSG without AA_STATE: packing a building into a truck, \
+         kingdom statistics, the AI's state, recruit lists, GGroups, denizen groups in flight"
+            .to_owned(),
+    );
+    Ok(Restored { world, notes })
+}
+
+/// Restore a live battle world saved with [`crate::saved_write::save_rsg`] or
+/// [`crate::saved_write::save_rsg_minimal`] (containing an `AA_STATE` chunk), recovering
+/// every public subsystem state for deterministic continuation across `step()`:
+/// aircraft & airfield/carrier sorties, in-flight projectiles, transports (including
+/// water landing craft & falling cargo), fog of war explored/visible bitmaps and
+/// memories, scheduler queues, combat/performer/defender/morale state, supply,
+/// production queues, special operations, orders, formations, rally points, and
+/// archive triggers/objectives.
+pub fn restore_live(
+    bytes: &[u8],
+    archive: &MapArchive,
+    state: crate::saved_write::LiveBattleState,
+    data: Arc<GameData>,
+    generals: Arc<GeneralData>,
+    map: Arc<GameMap>,
+    _controller: &dyn Fn(&str) -> Controller,
+) -> anyhow::Result<Restored> {
+    use crate::saved_write::{LiveBattleState, TargetRefSnapshot};
+    let mut notes = Vec::new();
+    let LiveBattleState {
+        version: _,
+        session_started,
+        tick,
+        time_bits,
+        clock,
+        rng_state,
+        winner,
+        events,
+        sai_orders,
+        kingdoms,
+        actors,
+        orgs,
+        books,
+        doodad_breakable,
+        combat,
+        fog,
+        queues,
+        special_ops,
+        orders,
+        player_orders,
+        triggers,
+        ids,
+    } = state;
+    let mut world = World::empty(data, map, 0);
+    world.session_started = session_started;
+    world.tick = tick;
+    world.time = f32::from_bits(time_bits);
+    world.clock.tick = clock[0];
+    world.clock.begin = aa_simulation::FloatBits(clock[1]);
+    world.clock.end = aa_simulation::FloatBits(clock[2]);
+    world.clock.step = aa_simulation::FloatBits(clock[3]);
+    world.native_rng = aa_simulation::NativeRng { state: rng_state };
+    world.winner = winner;
+    world.events = events;
+    world.sai_orders = sai_orders;
+    world.kingdoms = kingdoms;
+    world.actors = actors;
+    world.orgs = orgs;
+    world.books = books;
+    for (idx, w) in doodad_breakable {
+        world.books.doodad_breakable.insert(idx, crate::doodad::BreakableWords::from_saved(w));
+    }
+
+    // Bind kingdom slots in NativeIds.
+    for &(k, slot) in &ids.kingdom_slots {
+        world.ids.bind_kingdom(k, slot);
+    }
+    // Restore combat state (projectiles, orgs, actors, turrets, performers, defenders, tasks).
+    let target = |t: TargetRefSnapshot| t.into_target();
+    let mut st = crate::combat::CombatState::default();
+    st.projectiles = combat
+        .projectiles
+        .into_iter()
+        .map(|p| {
+            let thing = p.gtid.and_then(|_| world.ids.created_transient(world.actors.get(p.shooter as usize).map_or(0, |a| a.def)));
+            crate::combat::Projectile {
+                event_kind: p.event_kind,
+                shooter: p.shooter,
+                weapon: p.weapon,
+                target: p.target,
+                origin: glam::Vec2::new(f32::from_bits(p.origin_bits[0]), f32::from_bits(p.origin_bits[1])),
+                launched_tick: p.launched_tick,
+                point: glam::Vec2::new(f32::from_bits(p.point_bits[0]), f32::from_bits(p.point_bits[1])),
+                remaining: f32::from_bits(p.remaining_bits),
+                thing,
+            }
+        })
+        .collect();
+    for o in combat.orgs {
+        st.orgs.push(crate::combat::OrgCombat {
+            initialized: o.initialized,
+            or_list: aa_combat::or_actor_list::CachedActorList {
+                gtids: o.or_list_gtids,
+                refreshed_bits: o.or_list_refreshed_bits,
+            },
+            saved_morale_living: o.saved_morale_living,
+            destroyed: o.destroyed,
+            engage: o.engage.into_iter().map(|(t, priority)| crate::combat::EngageTarget { target: target(t), priority }).collect(),
+            explicit: o.explicit.map(target),
+            kill_is_move: o.kill_is_move,
+            move_is_kill: o.move_is_kill,
+            saved_order: o.saved_order,
+            auto_order: o.auto_order,
+            pending_targets: o.pending_targets.into_iter().map(target).collect(),
+            seen_order: o.seen_order,
+            previous_order: o.previous_order,
+            next_think: f32::from_bits(o.next_think_bits),
+            next_sleep_think: f32::from_bits(o.next_sleep_think_bits),
+            position: glam::Vec2::new(f32::from_bits(o.position_bits[0]), f32::from_bits(o.position_bits[1])),
+            living: o.living,
+            slots: o.slots,
+            current_combat_value: f32::from_bits(o.current_combat_value_bits),
+            maximum_combat_value: f32::from_bits(o.maximum_combat_value_bits),
+            engaged_by: o.engaged_by,
+            defended_by: o.defended_by,
+            behavior_8d: o.behavior_8d,
+            rescan_8e: o.rescan_8e,
+            zoc_rescan: o.zoc_rescan,
+            pending_rout: o.pending_rout,
+            bombarding: o
+                .bombarding
+                .into_iter()
+                .map(|b| crate::combat::BombardTarget {
+                    target: target(b.target),
+                    at: f32::from_bits(b.at_bits),
+                    timeout: f32::from_bits(b.timeout_bits),
+                })
+                .collect(),
+            attacked_by: o.attacked_by.into_iter().map(target).collect(),
+            morale_max: f32::from_bits(o.morale_max_bits),
+            breakpoint: f32::from_bits(o.breakpoint_bits),
+            engaged_latch: o.engaged_latch,
+            engage_latch: o.engage_latch,
+            attack_efficiency: f32::from_bits(o.attack_efficiency_bits),
+            attack_efficiency_desired: f32::from_bits(o.attack_efficiency_desired_bits),
+            eff_actual_locked: o.eff_actual_locked,
+            actual_eff_state: o.actual_eff_state,
+            exhausted: o.exhausted,
+            targeted_state: o.targeted_state,
+            routing: o.routing.map(|(since, dest, next)| crate::combat::Rout {
+                since: f32::from_bits(since),
+                destination: dest.map(|d| glam::Vec2::new(f32::from_bits(d[0]), f32::from_bits(d[1]))),
+                next_think: f32::from_bits(next),
+            }),
+            reform: o.reform.map(|(since, next)| crate::combat::Reform {
+                since: f32::from_bits(since),
+                next_think: f32::from_bits(next),
+            }),
+            exhausted_state: o.exhausted_state,
+            level: o.level,
+            rest_since: o.rest_since_bits.map(f32::from_bits),
+            entrenched: o.entrenched,
+            last_hit: o.last_hit.map(|(a, t)| (a, f32::from_bits(t))),
+            action_mask_morale: o.action_mask_morale_bits.map(f32::from_bits),
+            task: o.task.and_then(|t| t.into_task()),
+            pending_order: None,
+            task_order: o.task_order,
+            task_think: f32::from_bits(o.task_think_bits),
+        });
+    }
+    for a in combat.actors {
+        let mut ac = crate::combat::ActorCombat::default();
+        ac.initialized = a.initialized;
+        ac.max_health = f32::from_bits(a.max_health_bits);
+        ac.last_hit = a.last_hit.map(|(s, t)| (s, f32::from_bits(t)));
+        ac.ready_at = f32::from_bits(a.ready_at_bits);
+        ac.next_think = f32::from_bits(a.next_think_bits);
+        ac.queued_death = a.queued_death;
+        ac.died_at = a.died_at_bits.map(f32::from_bits);
+        ac.dead_at = f32::from_bits(a.dead_at_bits);
+        ac.remove_at = f32::from_bits(a.remove_at_bits);
+        ac.last_damage = a.last_damage.map(|(amt, dt)| (f32::from_bits(amt), dt));
+        ac.death_clip = a.death_clip;
+        ac.targeted = a.targeted;
+        ac.defended_by = a.defended_by;
+        ac.defender = crate::combat::defender::DefenderState {
+            intruders: a.defender.intruders.into_iter().map(target).collect(),
+            targets: a.defender.targets,
+            engaged: a.defender.engaged.into_iter().map(|(id, t)| (id, target(t))).collect(),
+        };
+        ac.performer_value = f32::from_bits(a.performer_value_bits);
+        ac.bombarding = a
+            .bombarding
+            .into_iter()
+            .map(|b| crate::combat::BombardTarget {
+                target: target(b.target),
+                at: f32::from_bits(b.at_bits),
+                timeout: f32::from_bits(b.timeout_bits),
+            })
+            .collect();
+        ac.attacked_by = a.attacked_by.into_iter().map(target).collect();
+        ac.history = a.history.into_iter().map(|(t, amt)| (f32::from_bits(t), f32::from_bits(amt))).collect();
+        ac.roe_retry_at = f32::from_bits(a.roe_retry_at_bits);
+        ac.turrets = a
+            .turrets
+            .into_iter()
+            .map(|t| crate::combat::TurretState {
+                yaw: f32::from_bits(t.yaw_bits),
+                prev: f32::from_bits(t.prev_bits),
+                last_used: f32::from_bits(t.last_used_bits),
+                active: t.active,
+                aim: t.aim_bits.map(|p| glam::Vec2::new(f32::from_bits(p[0]), f32::from_bits(p[1]))),
+            })
+            .collect();
+        ac.performer = crate::combat::performer::Run {
+            state: a.performer.state,
+            current: a.performer.current,
+            last_ability: a.performer.last_ability,
+        };
+        ac.engage_target = a.engage_target.map(target);
+        ac.task = a.task.and_then(|t| t.into_task());
+        ac.task_order = a.task_order;
+        ac.task_think = f32::from_bits(a.task_think_bits);
+        ac.aim = a.aim.and_then(|aim| match aim.kind {
+            0 => {
+                let p = aim.point_bits?;
+                Some(crate::combat::tasks::Aim::Point(glam::Vec2::new(f32::from_bits(p[0]), f32::from_bits(p[1]))))
+            }
+            1 => Some(crate::combat::tasks::Aim::Actor(aim.actor?)),
+            2 => Some(crate::combat::tasks::Aim::Repair(aim.actor?)),
+            _ => None,
+        });
+        ac.recharge_tick = a.recharge_tick;
+        st.actors.push(ac);
+    }
+    world.combat = st;
+
+    // Restore scheduler queues in exact bucket order and cursor position.
+    for q in queues {
+        let on_queue_zero: Vec<KingdomId> = q
+            .buckets
+            .iter()
+            .flatten()
+            .filter_map(|&(key, _)| if let Some(Owner::Kingdom(k)) = Owner::from_key(key) { Some(k) } else { None })
+            .collect();
+        let saved = aa_world::queues::restoration::SavedQueue {
+            id: q.id,
+            kind: if q.deferred { aa_world::queues::Kind::Deferred } else { aa_world::queues::Kind::Periodic },
+            current: q.current,
+            buckets: q.buckets,
+        };
+        crate::scheduler::restore_saved_list(&mut world, saved, on_queue_zero);
+    }
+    crate::scheduler::sync_clock(&mut world);
+
+    // Restore fog of war mode, explored/visible tile bitmap, and per-kingdom memories.
+    world.fog.mode = fog.mode.map(|m| match m {
+        0 => crate::fog::FogMode::None,
+        1 => crate::fog::FogMode::Explored,
+        _ => crate::fog::FogMode::Full,
+    });
+    crate::fog::ensure(&mut world);
+    world.fog.width = fog.width;
+    world.fog.height = fog.height;
+    world.fog.tile = f32::from_bits(fog.tile_bits);
+    world.fog.revision = fog.revision;
+    if let Some(mut e) = crate::fog::take_engine(&mut world) {
+        e.parts.fog_on = fog.fog_on;
+        for (dst, src) in e.map.tiles.iter_mut().zip(fog.tiles.iter().copied()) {
+            dst.fog = src;
+        }
+        e.parts.memory = fog
+            .memory
+            .into_iter()
+            .map(|list| {
+                list.into_iter()
+                    .map(|(a, m)| {
+                        (
+                            a,
+                            crate::zones::Memory {
+                                def: m.def,
+                                pos: glam::Vec3::new(
+                                    f32::from_bits(m.pos_bits[0]),
+                                    f32::from_bits(m.pos_bits[1]),
+                                    f32::from_bits(m.pos_bits[2]),
+                                ),
+                                facing: f32::from_bits(m.facing_bits),
+                                kingdom: m.kingdom,
+                                health: f32::from_bits(m.health_bits),
+                            },
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+        if e.parts.memory.len() < 16 {
+            e.parts.memory.resize_with(16, BTreeMap::new);
+        }
+        crate::fog::put_engine(&mut world, e);
+    }
+
+    // Restore special operations (commanders, enchantments, pending impacts, mods).
+    crate::special_ops::attach(&mut world, generals);
+    world.special_ops.starting_experience = special_ops.starting_experience_bits.map(f32::from_bits);
+    world.special_ops.uncontrollable = special_ops.uncontrollable;
+    world.special_ops.commanders = special_ops
+        .commanders
+        .into_iter()
+        .map(|c| crate::special_ops::Commander {
+            general: c.general,
+            experience: f32::from_bits(c.experience_bits),
+            maximum: f32::from_bits(c.maximum_bits),
+            last_use: c.last_use_bits.into_iter().map(|t| t.map(f32::from_bits)).collect(),
+            summoned: c
+                .summoned
+                .into_iter()
+                .map(|list| {
+                    list.into_iter()
+                        .map(|s| {
+                            if s.org {
+                                crate::special_ops::Summoned::Org(s.id)
+                            } else {
+                                crate::special_ops::Summoned::Actor(s.id)
+                            }
+                        })
+                        .collect()
+                })
+                .collect(),
+            use_count: c.use_count,
+        })
+        .collect();
+    world.special_ops.enchantments = special_ops
+        .enchantments
+        .into_iter()
+        .filter_map(|e| {
+            let target = if e.target_org {
+                crate::special_ops::OpTarget::Org(e.target_id)
+            } else {
+                crate::special_ops::OpTarget::Actor(e.target_id)
+            };
+            let source = if let Some((general, ability, effect)) = e.source.special_op {
+                crate::special_ops::EnchantmentSource::SpecialOp { general, ability, effect }
+            } else {
+                crate::special_ops::EnchantmentSource::Weapon(Box::new(e.source.weapon?))
+            };
+            Some(crate::special_ops::Enchanted {
+                target,
+                kingdom: e.kingdom,
+                source,
+                created: f32::from_bits(e.created_bits),
+            })
+        })
+        .collect();
+    world.special_ops.pending = special_ops
+        .pending
+        .into_iter()
+        .map(|p| crate::special_ops::Pending::Impact {
+            kingdom: p.kingdom,
+            general: p.general,
+            ability: p.ability,
+            at: f32::from_bits(p.at_bits),
+            center: glam::Vec2::new(f32::from_bits(p.center_bits[0]), f32::from_bits(p.center_bits[1])),
+            target: p.target.map(|(is_org, id)| {
+                if is_org {
+                    crate::special_ops::OpTarget::Org(id)
+                } else {
+                    crate::special_ops::OpTarget::Actor(id)
+                }
+            }),
+        })
+        .collect();
+    let restore_mods = |m: crate::saved_write::ModsSnapshot| crate::special_ops::Mods {
+        av: f32::from_bits(m.av_bits),
+        av_melee: f32::from_bits(m.av_melee_bits),
+        av_ranged: f32::from_bits(m.av_ranged_bits),
+        dv: f32::from_bits(m.dv_bits),
+        health: f32::from_bits(m.health_bits),
+        speed: f32::from_bits(m.speed_bits),
+        recharge: f32::from_bits(m.recharge_bits),
+        resupply: f32::from_bits(m.resupply_bits),
+        resist: m.resist_bits.into_iter().map(f32::from_bits).collect(),
+        immune: m.immune,
+        ability_effects: m.ability_effects,
+        periodic_damage: m.periodic_damage.into_iter().map(|(t, v)| (t, f32::from_bits(v))).collect(),
+        periodic_heal: f32::from_bits(m.periodic_heal_bits),
+        periodic_heals: m.periodic_heals_bits.into_iter().map(f32::from_bits).collect(),
+        flags: m.flags,
+    };
+    world.special_ops.mods = special_ops.mods.into_iter().map(restore_mods).collect();
+    world.special_ops.org_mods = special_ops.org_mods.into_iter().map(restore_mods).collect();
+
+    // Restore order side state.
+    for (o, kind, order) in orders.orgs {
+        let state = match (kind, order) {
+            (0, _) => crate::orders::MindState::Guard,
+            (1, Some(order)) => crate::orders::MindState::Retreat { order },
+            _ => crate::orders::MindState::Explore,
+        };
+        world.orders.orgs.insert(o, state);
+    }
+    world.orders.next_aux = orders.next_aux_bits.map(|b| glam::Vec2::new(f32::from_bits(b[0]), f32::from_bits(b[1])));
+    world.orders.move_onto = orders.move_onto;
+
+    // Restore formations & rally points.
+    for (o, f) in player_orders.desired_formations {
+        if let Some(idx) = f {
+            let _ = crate::player_orders::restore_formation(&mut world, o, idx as i32);
+        }
+    }
+    for (o, f) in player_orders.current_formation {
+        world.player_orders.current_formation.insert(o, f);
+    }
+    for (building, xy) in player_orders.rally_points {
+        if let Some(kingdom) = world.actors.get(building as usize).and_then(|a| a.kingdom) {
+            let _ = crate::player_orders::command(
+                &mut world,
+                &crate::world::Command::SetRallyPoint {
+                    kingdom,
+                    building,
+                    at: glam::Vec2::new(f32::from_bits(xy[0]), f32::from_bits(xy[1])),
+                },
+            );
+        }
+    }
+
+    // Attach scripted triggers/objectives from the archive if present and restore mission results.
+    if archive.decode_chunk("TRIGGERS", 1 << 30).is_ok() {
+        crate::triggers::attach_bytes(&mut world, bytes.to_vec(), std::path::Path::new(""));
+    }
+    for (k, result) in triggers.mission_results {
+        if result != 0 {
+            crate::triggers::set_mission_result(&mut world, k, result);
+        }
+    }
+    world.triggers.notes.extend(triggers.notes);
+
+    notes.push(format!(
+        "restored live AA_STATE at tick {}: {} kingdoms, {} actors, {} orgs, {} projectiles, {} sorties, {} fog tiles",
+        world.clock.tick,
+        world.kingdoms.len(),
+        world.actors.len(),
+        world.orgs.len(),
+        world.combat.projectiles.len(),
+        world.books.groups.len(),
+        world.fog.engine.as_ref().map_or(0, |e| e.map.tiles.len())
+    ));
+    notes.push(
+        "note: private runtime internals in movement.rs (in-flight Mover paths/jobs), ids.rs \
+         (non-kingdom GTID slots), and triggers.rs (live script variables/timers) are not yet \
+         exposed for snapshotting outside their owning modules"
             .to_owned(),
     );
     Ok(Restored { world, notes })

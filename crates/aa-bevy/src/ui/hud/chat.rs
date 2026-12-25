@@ -21,6 +21,10 @@ pub(in crate::ui) struct Chat {
 }
 
 impl Chat {
+    pub(super) fn is_open(&self) -> bool {
+        self.open
+    }
+
     pub(super) fn bind(&mut self, ui: &mut Ui, link: Option<&crate::net::game::Link>) {
         if link.is_some() != self.node.is_some() {
             self.close(ui);

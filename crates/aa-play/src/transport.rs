@@ -71,6 +71,9 @@ pub struct WaterTransport {
     pub phase: WaterTransportPhase,
     pub beach: [f32; 2],
     pub next_drop_at: f32,
+    /// Planned water waypoints for `Approaching` and `Returning` (empty falls back to direct steering).
+    #[serde(default)]
+    pub path: Vec<[f32; 2]>,
 }
 
 /// The TransportComponent while it holds a cargo.
@@ -116,6 +119,9 @@ pub struct Transport {
     /// Set for water/amphibious landing craft (`*_transport_water`, no `AircraftComponent`).
     #[serde(default)]
     pub water: Option<WaterTransport>,
+    /// Trigger script name published when a trigger-spawned transport drops its cargo.
+    #[serde(default)]
+    pub script_name: Option<Vec<u16>>,
 }
 
 /// A Mover falling: Mover +0x20, +0x56 and +0x58..+0x88.
@@ -247,6 +253,271 @@ fn nearest_matching(world: &World, anchor: Vec2, radii: &[f32], pred: impl Fn(&W
     None
 }
 
+/// True when the straight segment from `from` to `to` stays on water-passable cells.
+fn water_segment_clear(world: &World, from: Vec2, to: Vec2) -> bool {
+    let dist = from.distance(to);
+    if dist <= 0.25 {
+        return water_passable(world, to);
+    }
+    let step = (world.map.cell_size * 0.5).clamp(0.5, 4.0);
+    let n = (dist / step).ceil() as usize;
+    for i in 0..=n {
+        let t = i as f32 / n as f32;
+        if !water_passable(world, from.lerp(to, t)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Coarse A* over `world.map` water-passable cells. Returns waypoints ending at `goal`,
+/// or empty if no water route exists (or on synthetic/flat maps without cell grids).
+fn find_water_path(world: &World, start: Vec2, goal: Vec2) -> Vec<[f32; 2]> {
+    let map = &world.map;
+    if map.width == 0 || map.height == 0 || map.cell_size <= 0.0 {
+        return Vec::new();
+    }
+    if start.distance_squared(goal) <= 1.0 || water_segment_clear(world, start, goal) {
+        return vec![[goal.x, goal.y]];
+    }
+    let coarse_stride = map.width.max(map.height).div_ceil(96).max(1);
+    if let Some(path) = astar_water_grid(world, start, goal, coarse_stride) {
+        return path;
+    }
+    if coarse_stride > 1 && (map.width as u64) * (map.height as u64) <= 128 * 128 {
+        if let Some(path) = astar_water_grid(world, start, goal, 1) {
+            return path;
+        }
+    }
+    Vec::new()
+}
+
+fn astar_water_grid(world: &World, start: Vec2, goal: Vec2, stride: u32) -> Option<Vec<[f32; 2]>> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    let map = &world.map;
+    let cell_w = stride as f32 * map.cell_size;
+    let gw = map.width.div_ceil(stride) as usize;
+    let gh = map.height.div_ceil(stride) as usize;
+    if gw == 0 || gh == 0 {
+        return None;
+    }
+    let center = |cx: usize, cy: usize| -> Vec2 {
+        let x = ((cx as f32 + 0.5) * cell_w).min(map.width as f32 * map.cell_size - 0.5);
+        let y = ((cy as f32 + 0.5) * cell_w).min(map.height as f32 * map.cell_size - 0.5);
+        Vec2::new(x, y)
+    };
+    let to_cell = |p: Vec2| -> (usize, usize) {
+        let cx = ((p.x / cell_w).floor().max(0.0) as usize).min(gw - 1);
+        let cy = ((p.y / cell_w).floor().max(0.0) as usize).min(gh - 1);
+        (cx, cy)
+    };
+    let mut passable = vec![false; gw * gh];
+    for cy in 0..gh {
+        for cx in 0..gw {
+            passable[cy * gw + cx] = water_passable(world, center(cx, cy));
+        }
+    }
+    let snap = |c: (usize, usize)| -> Option<(usize, usize)> {
+        if passable[c.1 * gw + c.0] {
+            return Some(c);
+        }
+        let max_r = 4usize.min(gw.max(gh));
+        for r in 1..=max_r {
+            let mut best: Option<(usize, usize)> = None;
+            let mut best_d2 = usize::MAX;
+            let x0 = c.0.saturating_sub(r);
+            let y0 = c.1.saturating_sub(r);
+            let x1 = (c.0 + r).min(gw - 1);
+            let y1 = (c.1 + r).min(gh - 1);
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    if !passable[y * gw + x] {
+                        continue;
+                    }
+                    let dx = x.abs_diff(c.0);
+                    let dy = y.abs_diff(c.1);
+                    let d2 = dx * dx + dy * dy;
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best = Some((x, y));
+                    }
+                }
+            }
+            if best.is_some() {
+                return best;
+            }
+        }
+        None
+    };
+
+    let sc = snap(to_cell(start))?;
+    let gc = snap(to_cell(goal))?;
+    if sc == gc {
+        return water_segment_clear(world, start, goal).then(|| vec![[goal.x, goal.y]]);
+    }
+
+    let idx = |x: usize, y: usize| y * gw + x;
+    let heur = |x: usize, y: usize| -> u32 {
+        let dx = x.abs_diff(gc.0) as u32;
+        let dy = y.abs_diff(gc.1) as u32;
+        let (mn, mx) = if dx < dy { (dx, dy) } else { (dy, dx) };
+        10 * mx + 4 * mn
+    };
+
+    let total = gw * gh;
+    let mut g_score = vec![u32::MAX; total];
+    let mut came_from = vec![u32::MAX; total];
+    let mut closed = vec![false; total];
+    let mut open = BinaryHeap::new();
+
+    let si = idx(sc.0, sc.1);
+    let gi = idx(gc.0, gc.1);
+    g_score[si] = 0;
+    open.push(Reverse((heur(sc.0, sc.1), si)));
+
+    const DIRS: [(i32, i32, u32); 8] = [
+        (1, 0, 10),
+        (-1, 0, 10),
+        (0, 1, 10),
+        (0, -1, 10),
+        (1, 1, 14),
+        (1, -1, 14),
+        (-1, 1, 14),
+        (-1, -1, 14),
+    ];
+    let max_expansions = 16_384usize;
+    let mut expansions = 0usize;
+    let mut found = false;
+
+    while let Some(Reverse((_, cur))) = open.pop() {
+        if closed[cur] {
+            continue;
+        }
+        closed[cur] = true;
+        if cur == gi {
+            found = true;
+            break;
+        }
+        expansions += 1;
+        if expansions >= max_expansions {
+            return None;
+        }
+        let cx = cur % gw;
+        let cy = cur / gw;
+        let cp = center(cx, cy);
+        for &(dx, dy, step_cost) in &DIRS {
+            let nx = cx as i32 + dx;
+            let ny = cy as i32 + dy;
+            if nx < 0 || ny < 0 || nx >= gw as i32 || ny >= gh as i32 {
+                continue;
+            }
+            let (nx, ny) = (nx as usize, ny as usize);
+            let ni = idx(nx, ny);
+            if closed[ni] || !passable[ni] {
+                continue;
+            }
+            // Prevent diagonal corner-cutting across land cells.
+            if dx != 0 && dy != 0 {
+                if !passable[idx(nx, cy)] || !passable[idx(cx, ny)] {
+                    continue;
+                }
+            }
+            // On coarse strides, verify the edge doesn't hop a narrow land strip.
+            if stride > 1 && !water_segment_clear(world, cp, center(nx, ny)) {
+                continue;
+            }
+            let ng = g_score[cur].saturating_add(step_cost);
+            if ng < g_score[ni] {
+                g_score[ni] = ng;
+                came_from[ni] = cur as u32;
+                open.push(Reverse((ng.saturating_add(heur(nx, ny)), ni)));
+            }
+        }
+    }
+    if !found {
+        return None;
+    }
+
+    let mut raw = Vec::new();
+    let mut cur = gi;
+    loop {
+        let cx = cur % gw;
+        let cy = cur / gw;
+        raw.push(center(cx, cy));
+        if cur == si {
+            break;
+        }
+        let prev = came_from[cur];
+        if prev == u32::MAX {
+            return None;
+        }
+        cur = prev as usize;
+    }
+    raw.reverse();
+    raw.push(goal);
+
+    // Greedy line-of-sight smoothing to avoid grid zig-zagging while staying strictly on water.
+    let mut out = Vec::new();
+    let mut anchor = start;
+    let mut i = 0usize;
+    while i < raw.len() {
+        let mut furthest = i;
+        for j in (i + 1..raw.len()).rev() {
+            if water_segment_clear(world, anchor, raw[j]) {
+                furthest = j;
+                break;
+            }
+        }
+        let wp = raw[furthest];
+        out.push([wp.x, wp.y]);
+        anchor = wp;
+        i = furthest + 1;
+    }
+    if out.last().copied() != Some([goal.x, goal.y]) {
+        out.push([goal.x, goal.y]);
+    }
+    Some(out)
+}
+
+/// Trigger-spawned aircraft transport (`actor_create_transported_named`, `543BA0`):
+/// flies from `enter` at cruise altitude across `to`, drops real falling cargo with
+/// parachutes, publishes `name` on first drop, and exits off the far map edge.
+pub(crate) fn trigger_fly_in(
+    world: &mut World,
+    kingdom: KingdomId,
+    plane: DefId,
+    cargo: DefId,
+    mut enter: Vec2,
+    to: Vec2,
+    name: Vec<u16>,
+) -> ActorId {
+    let bounds = map_bounds(world);
+    let mut enter_xy = [enter.x, enter.y];
+    let _ = falling::clamp_to_interior(bounds, &mut enter_xy, PC);
+    enter = Vec2::new(enter_xy[0], enter_xy[1]);
+
+    let mut d = (to - enter).normalize_or_zero();
+    if d == Vec2::ZERO {
+        d = Vec2::X;
+    }
+    let a = fly_in(world, kingdom, plane, cargo, enter, d, to, None);
+    let longest = bounds.extent[0].max(bounds.extent[1]).max(64.0) * 2.0;
+    let far = to + d * longest;
+    let out = map_crossing(bounds, to, far)
+        .map(|mut xy| {
+            let _ = falling::clamp_to_interior(bounds, &mut xy, PC);
+            xy
+        })
+        .unwrap_or([enter.x, enter.y]);
+    if let Some(t) = world.books.actor_mut(a).transport.as_mut() {
+        t.out = [out[0].to_bits(), out[1].to_bits()];
+        t.script_name = (!name.is_empty()).then_some(name);
+    }
+    a
+}
+
 /// Spawn a non-aircraft water/amphibious landing craft that sails from `enter`
 /// to `beach`, unloads cargo directly on `land_point`, and sails back to `out`.
 #[allow(clippy::too_many_arguments)]
@@ -323,10 +594,17 @@ fn water_sail_in(
         .or_else(|| nearest_matching(world, land_point, &[2.0, 4.0, 8.0, 12.0, 18.0, 26.0, 36.0, 48.0], water_passable))
         .unwrap_or(enter);
 
-    let d = (beach - enter).normalize_or_zero();
+    let path = find_water_path(world, enter, beach);
+    let first_wp = path.first().map(|p| Vec2::new(p[0], p[1])).unwrap_or(beach);
+    let d = (first_wp - enter).normalize_or_zero();
     let d = if d == Vec2::ZERO {
-        let dl = (land_point - enter).normalize_or_zero();
-        if dl == Vec2::ZERO { Vec2::X } else { dl }
+        let dl = (beach - enter).normalize_or_zero();
+        if dl == Vec2::ZERO {
+            let dl2 = (land_point - enter).normalize_or_zero();
+            if dl2 == Vec2::ZERO { Vec2::X } else { dl2 }
+        } else {
+            dl
+        }
     } else {
         d
     };
@@ -361,7 +639,9 @@ fn water_sail_in(
             phase: WaterTransportPhase::Approaching,
             beach: [beach.x, beach.y],
             next_drop_at: 0.0,
+            path,
         }),
+        script_name: None,
     });
     a
 }
@@ -398,6 +678,7 @@ fn fly_in(world: &mut World, kingdom: KingdomId, plane: DefId, cargo: DefId, ent
         summon,
         hq: None,
         water: None,
+        script_name: None,
     });
     // The Move command `0x4CA760` -> `0x4D9B60` makes the Mind think in the next update
     // (`0x52C320`): measured, its first step is two updates after the creation.
@@ -571,6 +852,9 @@ pub(crate) fn drop_one(world: &mut World, a: ActorId) {
             if world.orgs[o as usize].alive {
                 crate::statistics::recruited(world, kingdom, t.cargo, Some(o));
                 world.events.push(Event::Recruited { kingdom, org: Some(o), actor: None });
+                if let Some(name) = t.script_name.take() {
+                    crate::triggers::publish_unit(world, &name, crate::Unit::Org(o));
+                }
             }
         }
         let Some(o) = t.org.filter(|&o| world.orgs.get(o as usize).is_some_and(|x| x.alive)) else {
@@ -604,6 +888,9 @@ pub(crate) fn drop_one(world: &mut World, a: ActorId) {
         world.actors[m as usize].pos.z = z;
         crate::statistics::recruited(world, kingdom, t.cargo, None);
         world.events.push(Event::Recruited { kingdom, org: None, actor: Some(m) });
+        if let Some(name) = t.script_name.take() {
+            crate::triggers::publish_unit(world, &name, crate::Unit::Actor(m));
+        }
         m
     };
     if let Some((controllable, property)) = &t.summon {
@@ -944,14 +1231,36 @@ pub(crate) fn fly_to(world: &mut World, a: ActorId, point: Vec3, direction: Vec3
     with_unit(world, a, |unit, host| aircraft::fly_to(unit, [point.x, point.y, point.z], dir, PC, host));
 }
 
+/// Choose a reachable dry-land position for amphibious unloading, never pushing cargo into water.
+fn dry_land_position(world: &mut World, def: DefId, land_point: Vec2, craft_pos: Vec2, dir: Vec2) -> Vec2 {
+    let at = crate::production::open_position(world, def, land_point, craft_pos, dir, 4.0);
+    if world.map.width == 0 || land_passable(world, at) {
+        return at;
+    }
+    // Retry without walking backward toward the craft in water.
+    let retry = crate::production::open_position(world, def, land_point, land_point, dir, 4.0);
+    if land_passable(world, retry) {
+        return retry;
+    }
+    let land_radii = [2.0, 4.0, 8.0, 12.0, 18.0, 24.0, 32.0];
+    if let Some(safe) = nearest_matching(world, land_point, &land_radii, land_passable) {
+        let placed = crate::production::open_position(world, def, safe, safe, dir, 4.0);
+        return if land_passable(world, placed) { placed } else { safe };
+    }
+    if land_passable(world, land_point) { land_point } else { at }
+}
+
 /// Unload one cargo unit or regiment member directly onto the beach/ground
 /// (for water/amphibious transports — no `begin_fall`).
 fn unload_one_ground(world: &mut World, a: ActorId) {
+    let Some(craft) = world.actors.get(a as usize).cloned() else { return };
+    if !craft.alive || craft.removed {
+        return;
+    }
     let Some(mut t) = world.books.actor(a).and_then(|b| b.transport.clone()) else { return };
     if t.dropped >= t.count {
         return;
     }
-    let craft = world.actors[a as usize].clone();
     let Some(kingdom) = craft.kingdom else { return };
     let land_point = Vec2::new(f32::from_bits(t.point[0]), f32::from_bits(t.point[1]));
     let dir = (land_point - craft.pos.truncate()).normalize_or_zero();
@@ -962,15 +1271,18 @@ fn unload_one_ground(world: &mut World, a: ActorId) {
     let first_drop = t.dropped == 0;
     let m = if t.organization {
         let d = data.def(t.cargo);
-        if first_drop {
+        if first_drop && t.org.is_none() {
             let leader = d.slots.iter().map(|s| s.0).find(|&s| holds(s)).unwrap_or(t.cargo);
-            let at = crate::production::open_position(world, leader, land_point, craft.pos.truncate(), dir, 4.0);
+            let at = dry_land_position(world, leader, land_point, craft.pos.truncate(), dir);
             let hq = t.hq.take().filter(|&h| world.actors.get(h as usize).is_some_and(|x| x.alive && !x.removed));
             let o = crate::production::new_organization(world, t.cargo, kingdom, at, heading, hq);
             t.org = Some(o);
             if world.orgs[o as usize].alive {
                 crate::statistics::recruited(world, kingdom, t.cargo, Some(o));
                 world.events.push(Event::Recruited { kingdom, org: Some(o), actor: None });
+                if let Some(name) = t.script_name.take() {
+                    crate::triggers::publish_unit(world, &name, crate::Unit::Org(o));
+                }
             }
         }
         let Some(o) = t.org.filter(|&o| world.orgs.get(o as usize).is_some_and(|x| x.alive)) else {
@@ -979,8 +1291,19 @@ fn unload_one_ground(world: &mut World, a: ActorId) {
             return;
         };
         let mut slot = t.next;
-        while slot < d.slots.len() && !holds(d.slots[slot].0) {
-            slot += 1;
+        while slot < d.slots.len() {
+            if !holds(d.slots[slot].0) {
+                slot += 1;
+                continue;
+            }
+            let occupied = world.orgs[o as usize].members.iter().any(|&id| {
+                world.actors.get(id as usize).is_some_and(|x| x.slot == Some(slot as u16) && x.alive && !x.removed)
+            });
+            if occupied {
+                slot += 1;
+                continue;
+            }
+            break;
         }
         t.next = slot + 1;
         if slot >= d.slots.len() {
@@ -989,7 +1312,7 @@ fn unload_one_ground(world: &mut World, a: ActorId) {
             return;
         }
         let member = crate::production::slot_element(world, o, slot).unwrap_or(d.slots[slot].0);
-        let at = crate::production::open_position(world, member, land_point, craft.pos.truncate(), dir, 4.0);
+        let at = dry_land_position(world, member, land_point, craft.pos.truncate(), dir);
         let m = crate::production::spawn_single_no_overlaps(world, member, Some(kingdom), at, heading);
         world.actors[m as usize].pos.z = world.map.height_at(at);
         world.actors[m as usize].org = Some(o);
@@ -999,11 +1322,14 @@ fn unload_one_ground(world: &mut World, a: ActorId) {
         crate::movement::member_added(world, o, m);
         m
     } else {
-        let at = crate::production::open_position(world, t.cargo, land_point, craft.pos.truncate(), dir, 4.0);
+        let at = dry_land_position(world, t.cargo, land_point, craft.pos.truncate(), dir);
         let m = crate::production::spawn_single(world, t.cargo, Some(kingdom), at, heading);
         world.actors[m as usize].pos.z = world.map.height_at(at);
         crate::statistics::recruited(world, kingdom, t.cargo, None);
         world.events.push(Event::Recruited { kingdom, org: None, actor: Some(m) });
+        if let Some(name) = t.script_name.take() {
+            crate::triggers::publish_unit(world, &name, crate::Unit::Actor(m));
+        }
         m
     };
     if let Some((controllable, property)) = &t.summon {
@@ -1027,6 +1353,10 @@ fn unload_one_ground(world: &mut World, a: ActorId) {
 
 /// Tick a water/amphibious transport craft (approach shore -> unload -> return -> leave).
 fn water_tick(world: &mut World, a: ActorId) {
+    if !world.actors.get(a as usize).is_some_and(|x| x.alive && !x.removed) {
+        world.unschedule(Owner::Mover(a));
+        return;
+    }
     let dt = tick_length(world);
     let Some(t) = world.books.actor(a).and_then(|b| b.transport.clone()) else { return };
     let Some(mut wt) = t.water.clone() else { return };
@@ -1041,9 +1371,24 @@ fn water_tick(world: &mut World, a: ActorId) {
 
     match wt.phase {
         WaterTransportPhase::Approaching => {
-            let to = beach - pos;
+            let arrive = step.max(1.5);
+            let wp_arrive = step.max(0.5);
+            while wt.path.len() > 1 {
+                let wp = Vec2::new(wt.path[0][0], wt.path[0][1]);
+                let next_wp = Vec2::new(wt.path[1][0], wt.path[1][1]);
+                if pos.distance(wp) <= wp_arrive && water_segment_clear(world, pos, next_wp) {
+                    wt.path.remove(0);
+                } else {
+                    break;
+                }
+            }
+            if wt.path.len() == 1 && pos.distance(Vec2::new(wt.path[0][0], wt.path[0][1])) <= arrive {
+                wt.path.remove(0);
+            }
+            let target = wt.path.first().map(|p| Vec2::new(p[0], p[1])).unwrap_or(beach);
+            let to = target - pos;
             let dist = to.length();
-            if dist <= step.max(1.5) {
+            if pos.distance(beach) <= arrive {
                 let d = (land_point - beach).normalize_or_zero();
                 let d = if d == Vec2::ZERO { Vec2::new(t.facing[0], t.facing[1]).normalize_or_zero() } else { d };
                 let d = if d == Vec2::ZERO { Vec2::X } else { d };
@@ -1056,14 +1401,19 @@ fn water_tick(world: &mut World, a: ActorId) {
                 crate::movement::thing_moved(world, a);
                 wt.phase = WaterTransportPhase::Unloading;
                 wt.next_drop_at = world.time;
+                wt.path.clear();
                 if let Some(tr) = world.books.actor_mut(a).transport.as_mut() {
                     tr.speed = 0.0;
                     tr.facing = [d.x, d.y, 0.0];
                     tr.water = Some(wt);
                 }
-            } else {
+            } else if dist > 1e-4 && step > 0.0 {
                 let d = to / dist;
-                let next = pos + d * step;
+                let move_len = step.min(dist);
+                let next = pos + d * move_len;
+                if move_len >= dist - 1e-4 && !wt.path.is_empty() {
+                    wt.path.remove(0);
+                }
                 let z = world.map.height_at(next);
                 let x = &mut world.actors[a as usize];
                 x.pos = Vec3::new(next.x, next.y, z);
@@ -1081,9 +1431,20 @@ fn water_tick(world: &mut World, a: ActorId) {
         WaterTransportPhase::Unloading => {
             if world.time >= wt.next_drop_at {
                 unload_one_ground(world, a);
+                let finished = world
+                    .books
+                    .actor(a)
+                    .and_then(|b| b.transport.as_ref())
+                    .is_some_and(|tr| tr.dropped >= tr.count);
+                let return_path = if finished {
+                    find_water_path(world, pos, out)
+                } else {
+                    Vec::new()
+                };
                 if let Some(tr) = world.books.actor_mut(a).transport.as_mut() {
-                    if tr.dropped >= tr.count {
+                    if finished {
                         wt.phase = WaterTransportPhase::Returning;
+                        wt.path = return_path;
                     } else {
                         wt.next_drop_at = world.time + delay;
                     }
@@ -1092,24 +1453,48 @@ fn water_tick(world: &mut World, a: ActorId) {
             }
         }
         WaterTransportPhase::Returning => {
-            let to = out - pos;
-            let dist = to.length();
-            if dist <= step.max(2.0) || out.distance(beach) < 2.0 {
+            let arrive = step.max(2.0);
+            let wp_arrive = step.max(0.5);
+            while wt.path.len() > 1 {
+                let wp = Vec2::new(wt.path[0][0], wt.path[0][1]);
+                let next_wp = Vec2::new(wt.path[1][0], wt.path[1][1]);
+                if pos.distance(wp) <= wp_arrive && water_segment_clear(world, pos, next_wp) {
+                    wt.path.remove(0);
+                } else {
+                    break;
+                }
+            }
+            if wt.path.len() == 1 && pos.distance(Vec2::new(wt.path[0][0], wt.path[0][1])) <= arrive {
+                wt.path.remove(0);
+            }
+            if pos.distance(out) <= arrive || out.distance(beach) < 2.0 {
+                if let Some(b) = world.books.actors.get_mut(a as usize) {
+                    b.transport = None;
+                }
                 leave(world, a);
             } else {
-                let d = to / dist;
-                let next = pos + d * step;
-                let z = world.map.height_at(next);
-                let x = &mut world.actors[a as usize];
-                x.pos = Vec3::new(next.x, next.y, z);
-                x.facing = d.y.atan2(d.x);
-                x.motion.speed = speed;
-                x.motion.velocity = d * speed;
-                crate::movement::thing_moved(world, a);
-                if let Some(tr) = world.books.actor_mut(a).transport.as_mut() {
-                    tr.speed = speed;
-                    tr.facing = [d.x, d.y, 0.0];
-                    tr.water = Some(wt);
+                let target = wt.path.first().map(|p| Vec2::new(p[0], p[1])).unwrap_or(out);
+                let to = target - pos;
+                let dist = to.length();
+                if dist > 1e-4 && step > 0.0 {
+                    let d = to / dist;
+                    let move_len = step.min(dist);
+                    let next = pos + d * move_len;
+                    if move_len >= dist - 1e-4 && !wt.path.is_empty() {
+                        wt.path.remove(0);
+                    }
+                    let z = world.map.height_at(next);
+                    let x = &mut world.actors[a as usize];
+                    x.pos = Vec3::new(next.x, next.y, z);
+                    x.facing = d.y.atan2(d.x);
+                    x.motion.speed = speed;
+                    x.motion.velocity = d * speed;
+                    crate::movement::thing_moved(world, a);
+                    if let Some(tr) = world.books.actor_mut(a).transport.as_mut() {
+                        tr.speed = speed;
+                        tr.facing = [d.x, d.y, 0.0];
+                        tr.water = Some(wt);
+                    }
                 }
             }
         }
@@ -1119,7 +1504,7 @@ fn water_tick(world: &mut World, a: ActorId) {
 /// The Mover Tick of a transport: `0x577E50` -> Aircraft MoveTick `0x5612F0`, at the path end
 /// Mind +0x144 (`0x517DD0`).
 pub fn flight_tick(world: &mut World, a: ActorId) {
-    if !world.actors[a as usize].alive {
+    if !world.actors.get(a as usize).is_some_and(|x| x.alive && !x.removed) {
         world.unschedule(Owner::Mover(a));
         return;
     }
@@ -1259,6 +1644,7 @@ mod tests {
             summon: None,
             hq: Some(hq),
             water: None,
+            script_name: None,
         });
 
         // In-flight transport reserves an HQ attachment slot (0x573AF0).
@@ -1387,5 +1773,167 @@ mod tests {
         assert!(world.actors[s as usize].pos.x >= 32.0);
         assert!(world.actors[boat_org as usize].removed, "boat sailed back and left");
         assert!(world.actors[boat_single as usize].removed, "single-cargo boat sailed back and left");
+    }
+
+    fn island_test_world() -> crate::world::World {
+        use crate::data::{Def, DefClass, GameData};
+        use crate::map::{GameMap, NOT_LAND_PASSABLE, NOT_WATER_PASSABLE, TERRAIN_TYPE_SHIFT};
+        use std::sync::Arc;
+
+        let data = GameData {
+            by_id: [("boat".into(), 0), ("amphib_reg".into(), 1), ("soldier".into(), 2)].into_iter().collect(),
+            defs: vec![
+                Def { id: "boat".into(), class: Some(DefClass::Member), speed_max: 8.0, transport_delay: 0.25, health: 60.0, water_based: true, ..Default::default() },
+                Def { id: "amphib_reg".into(), class: Some(DefClass::Organization), slots: vec![(2, [0.0, 0.0]), (2, [1.0, 0.0])], ..Default::default() },
+                Def { id: "soldier".into(), class: Some(DefClass::Member), health: 100.0, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let width = 48u32;
+        let height = 48u32;
+        let cell_size = 2.0f32;
+        let mut flags = vec![0u32; (width * height) as usize];
+        for y in 0..height {
+            for x in 0..width {
+                let is_mainland = x >= 36;
+                // An island blocking the direct route between spawn (x~6, y~24) and beach (x~35, y~24).
+                let is_island = (18..=26).contains(&x) && (16..=32).contains(&y);
+                flags[(y * width + x) as usize] = if is_mainland || is_island {
+                    NOT_WATER_PASSABLE
+                } else {
+                    NOT_LAND_PASSABLE | (2 << TERRAIN_TYPE_SHIFT)
+                };
+            }
+        }
+        let map = GameMap {
+            width,
+            height,
+            cell_size,
+            world_extents: [width as f32 * cell_size, height as f32 * cell_size],
+            heights: vec![0.0; ((width + 1) * (height + 1)) as usize],
+            flags,
+            speed_limit: vec![crate::map::NO_SPEED_LIMIT; (width * height) as usize],
+            ..Default::default()
+        };
+        crate::world::World::empty(Arc::new(data), Arc::new(map), 1)
+    }
+
+    #[test]
+    fn water_transport_steers_around_island_on_approach_and_return() {
+        let mut world = island_test_world();
+        let spawn = glam::Vec2::new(12.0, 48.0);
+        let land_goal = glam::Vec2::new(78.0, 48.0);
+        let boat = super::water_sail_in(&mut world, 0, 0, 2, spawn, land_goal, None);
+
+        let init_path = world.books.actor(boat).unwrap().transport.as_ref().unwrap().water.as_ref().unwrap().path.clone();
+        assert!(init_path.len() >= 2, "path must detour around island, got {init_path:?}");
+
+        let mut saw_unloading = false;
+        let mut saw_returning = false;
+        let mut max_detour_y = 0.0f32;
+        for _ in 0..800 {
+            if !world.actors[boat as usize].alive {
+                break;
+            }
+            world.time += 1.0 / 16.0;
+            super::flight_tick(&mut world, boat);
+            let p = world.actors[boat as usize].pos.truncate();
+            assert!(super::water_passable(&world, p), "landing craft crossed non-water cell at {p:?}");
+            max_detour_y = max_detour_y.max((p.y - 48.0).abs());
+            if let Some(wt) = world.books.actor(boat).and_then(|b| b.transport.as_ref()).and_then(|t| t.water.as_ref()) {
+                saw_unloading |= wt.phase == super::WaterTransportPhase::Unloading;
+                saw_returning |= wt.phase == super::WaterTransportPhase::Returning;
+            }
+        }
+        assert!(max_detour_y > 16.0, "craft must steer wide around island, max |y-48|={max_detour_y}");
+        assert!(saw_unloading, "craft reached beach and unloaded");
+        assert!(saw_returning, "craft entered Returning phase");
+        assert!(!world.actors[boat as usize].alive && world.actors[boat as usize].removed, "craft departed cleanly");
+        assert!(world.books.actor(boat).unwrap().transport.is_none(), "transport state cleared on leave");
+        assert!(!world.is_scheduled(crate::scheduler::Owner::Mover(boat)), "mover unscheduled on leave");
+    }
+
+    #[test]
+    fn water_unload_lands_on_dry_ground_without_duplication() {
+        let mut world = island_test_world();
+        // Put the nominal land point slightly in water near the mainland shoreline (x=72 is mainland edge).
+        let spawn = glam::Vec2::new(12.0, 48.0);
+        let wet_point = glam::Vec2::new(70.0, 48.0);
+        let boat = super::water_sail_in(&mut world, 0, 0, 1, spawn, wet_point, None);
+
+        let before = world.actors.len();
+        super::unload_one_ground(&mut world, boat);
+        // Simulate a lagging `next` index on an already-occupied slot.
+        if let Some(t) = world.books.actor_mut(boat).transport.as_mut() {
+            t.next = 0;
+        }
+        super::unload_one_ground(&mut world, boat);
+        super::unload_one_ground(&mut world, boat);
+        // Extra calls after all cargo unloaded must be strict no-ops.
+        super::unload_one_ground(&mut world, boat);
+        super::unload_one_ground(&mut world, boat);
+
+        let spawned: Vec<crate::world::ActorId> = (before as crate::world::ActorId..world.actors.len() as crate::world::ActorId).collect();
+        assert_eq!(spawned.len(), 2, "must spawn each org slot at most once");
+        for m in spawned {
+            let p = world.actors[m as usize].pos.truncate();
+            assert!(super::land_passable(&world, p), "cargo {m} must land on dry land, got {p:?}");
+        }
+        let org = world.books.actor(boat).unwrap().transport.as_ref().unwrap().org.expect("org created");
+        assert_eq!(world.orgs[org as usize].members.len(), 2);
+    }
+
+    #[test]
+    fn water_path_falls_back_gracefully_when_no_route_exists() {
+        use crate::data::{Def, DefClass, GameData};
+        use crate::map::{GameMap, NOT_LAND_PASSABLE, NOT_WATER_PASSABLE, TERRAIN_TYPE_SHIFT};
+        use std::sync::Arc;
+
+        let data = GameData {
+            by_id: [("boat".into(), 0), ("soldier".into(), 1)].into_iter().collect(),
+            defs: vec![
+                Def { id: "boat".into(), class: Some(DefClass::Member), speed_max: 8.0, transport_delay: 0.25, health: 60.0, water_based: true, ..Default::default() },
+                Def { id: "soldier".into(), class: Some(DefClass::Member), health: 100.0, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let width = 24u32;
+        let height = 24u32;
+        let cell_size = 2.0f32;
+        let mut flags = vec![0u32; (width * height) as usize];
+        // A solid north-south wall separates west sea from east sea.
+        for y in 0..height {
+            for x in 0..width {
+                flags[(y * width + x) as usize] = if x == 12 || x >= 20 {
+                    NOT_WATER_PASSABLE
+                } else {
+                    NOT_LAND_PASSABLE | (2 << TERRAIN_TYPE_SHIFT)
+                };
+            }
+        }
+        let map = GameMap {
+            width,
+            height,
+            cell_size,
+            world_extents: [width as f32 * cell_size, height as f32 * cell_size],
+            heights: vec![0.0; ((width + 1) * (height + 1)) as usize],
+            flags,
+            speed_limit: vec![crate::map::NO_SPEED_LIMIT; (width * height) as usize],
+            ..Default::default()
+        };
+        let mut world = crate::world::World::empty(Arc::new(data), Arc::new(map), 1);
+        let path = super::find_water_path(&world, glam::Vec2::new(8.0, 24.0), glam::Vec2::new(34.0, 24.0));
+        assert!(path.is_empty(), "sealed wall must yield empty fallback path");
+
+        // Crafting still falls back to direct steering, unloads on land, and leaves cleanly.
+        let boat = super::water_sail_in(&mut world, 0, 0, 1, glam::Vec2::new(8.0, 24.0), glam::Vec2::new(42.0, 24.0), None);
+        for _ in 0..300 {
+            if !world.actors[boat as usize].alive {
+                break;
+            }
+            world.time += 1.0 / 16.0;
+            super::flight_tick(&mut world, boat);
+        }
+        assert!(world.actors[boat as usize].removed);
     }
 }

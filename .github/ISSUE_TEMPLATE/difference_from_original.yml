@@ -7,7 +7,6 @@ body:
     attributes:
       value: |
         OpenAllies aims to be indistinguishable from the original game, so every difference counts, however small.
-        New features the original doesn't have are out of scope.
         Never attach the original game's files. Screenshots of the original running on your own copy are fine.
   - type: textarea
     id: original

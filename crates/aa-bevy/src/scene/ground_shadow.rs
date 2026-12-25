@@ -70,7 +70,7 @@ pub(super) fn refresh(
 /// scripted views can use the entire frustum. Three fixed, overlapping slices
 /// preserve full near-camera shadow texel density across gameplay zooms (1.0
 /// and 1.5) while retaining Bevy's texel-snapped projection.
-pub(super) fn sun_cascades() -> CascadeShadowConfig {
+pub(crate) fn sun_cascades() -> CascadeShadowConfig {
     // The shader uses a strict < far_bound comparison.
     let far = camera::FAR + camera::NEAR;
     let step = far / 3.0;
@@ -81,16 +81,28 @@ pub(super) fn sun_cascades() -> CascadeShadowConfig {
     }
 }
 
+/// Map ground elevation range in render Y metres, used to skip trailing
+/// shadow cascades whose far depth lies entirely beyond the visible ground.
+#[derive(Resource, Clone, Copy, Debug)]
+pub(super) struct MapElevationBounds {
+    pub(super) min_y: f32,
+    pub(super) max_y: f32,
+}
+
 /// Bevy 0.19 builds sun cascades for every active camera. Only the battlefield
 /// `RtsCamera` samples the scene sun's shadow maps; 2D UI overlays and the
 /// offscreen `PORTRAIT_LAYER` camera (`NotShadowCaster`/`NotShadowReceiver`)
 /// never read them, so prune all non-battlefield cameras from the scene sun.
+/// When `MapElevationBounds` is known, also drop trailing cascades whose
+/// preceding bound already exceeds every visible frustum corner's depth to
+/// the lowest ground elevation (with conservative headroom).
 pub(super) fn prepare_cascades(
     non_battle: Query<Entity, (With<Camera>, Without<camera::RtsCamera>)>,
-    battlefield: Query<Entity, With<camera::RtsCamera>>,
-    mut lights: Query<(&DirectionalLight, &mut Cascades), With<SceneEntity>>,
+    battlefield: Query<(Entity, Option<&GlobalTransform>, Option<&Projection>), With<camera::RtsCamera>>,
+    elevation: Option<Res<MapElevationBounds>>,
+    mut lights: Query<(&DirectionalLight, Option<&CascadeShadowConfig>, &mut Cascades), With<SceneEntity>>,
 ) {
-    for (sun, mut light) in &mut lights {
+    for (sun, config, mut light) in &mut lights {
         for view in &non_battle {
             light.cascades.remove(&view);
         }
@@ -98,8 +110,35 @@ pub(super) fn prepare_cascades(
         if !sun.shadow_maps_enabled {
             continue;
         }
-        for view in &battlefield {
+        for (view, tf, proj) in &battlefield {
             let Some(slices) = light.cascades.get_mut(&view) else { continue };
+            if let (Some(bounds), Some(config), Some(tf), Some(proj)) = (elevation.as_deref(), config, tf, proj)
+                && slices.len() > 1
+            {
+                let floor_y = bounds.min_y - 10.0;
+                let eye = tf.translation();
+                let rot = tf.to_scale_rotation_translation().1;
+                let mut max_depth = 0.0f32;
+                let mut full = false;
+                for &corner in &proj.get_frustum_corners(-1.0, -1.0)[..4] {
+                    let ray = rot * Vec3::from(corner);
+                    if ray.y >= -0.02 {
+                        full = true;
+                        break;
+                    }
+                    let d = (floor_y - eye.y) / ray.y;
+                    if d.is_finite() {
+                        max_depth = max_depth.max(d);
+                    }
+                }
+                if !full && max_depth > 0.0 {
+                    let needed = (0..slices.len())
+                        .take_while(|&i| i == 0 || config.bounds.get(i - 1).is_some_and(|&prev| prev <= max_depth + 2.0))
+                        .count()
+                        .max(1);
+                    slices.truncate(needed);
+                }
+            }
             for slice in slices {
                 // Bevy fits depth exactly to the eight frustum corners, then
                 // offsets the receiver by its normal and depth bias. Reserve
@@ -574,6 +613,55 @@ pub(crate) fn extract_shadow_meshes(bytes: &[u8]) -> Option<Vec<ShadowMesh>> {
     (!out.is_empty()).then_some(out)
 }
 
+/// Merge static authored shadow helper meshes into a single draw call while
+/// leaving any helper attached to a `moving_nodes` bone (e.g. a rotating turret)
+/// separate so turret rotation still moves its shadow hull.
+pub(crate) fn merge_static_shadow_meshes(list: Vec<ShadowMesh>, moving_nodes: &[String]) -> Vec<ShadowMesh> {
+    if list.len() < 2 {
+        return list;
+    }
+    let mut out = Vec::new();
+    let mut pos: Vec<[f32; 3]> = Vec::new();
+    let mut nrm: Vec<[f32; 3]> = Vec::new();
+    let mut idx: Vec<u32> = Vec::new();
+    for sm in list {
+        let is_moving = !moving_nodes.is_empty()
+            && sm.path.iter().any(|p| moving_nodes.iter().any(|m| p.eq_ignore_ascii_case(m)));
+        if is_moving {
+            out.push(sm);
+            continue;
+        }
+        let (Some(bevy::mesh::VertexAttributeValues::Float32x3(mp)), Some(bevy::mesh::Indices::U32(mi))) = (
+            sm.mesh.attribute(Mesh::ATTRIBUTE_POSITION),
+            sm.mesh.indices(),
+        ) else {
+            out.push(sm);
+            continue;
+        };
+        let base = pos.len() as u32;
+        pos.extend_from_slice(mp);
+        if let Some(bevy::mesh::VertexAttributeValues::Float32x3(mn)) = sm.mesh.attribute(Mesh::ATTRIBUTE_NORMAL)
+            && mn.len() == mp.len()
+        {
+            nrm.extend_from_slice(mn);
+        } else {
+            nrm.extend(std::iter::repeat_n([0.0, 1.0, 0.0], mp.len()));
+        }
+        idx.extend(mi.iter().map(|&i| base + i));
+    }
+    if !idx.is_empty() {
+        let mut merged = Mesh::new(
+            bevy::mesh::PrimitiveTopology::TriangleList,
+            bevy::asset::RenderAssetUsages::MAIN_WORLD | bevy::asset::RenderAssetUsages::RENDER_WORLD,
+        );
+        merged.insert_attribute(Mesh::ATTRIBUTE_POSITION, pos);
+        merged.insert_attribute(Mesh::ATTRIBUTE_NORMAL, nrm);
+        merged.insert_indices(bevy::mesh::Indices::U32(idx));
+        out.insert(0, ShadowMesh { mesh: merged, path: Vec::new() });
+    }
+    out
+}
+
 /// STENCIL is shared by every variation of a thing, but a foliage
 /// variation can omit the shadow helper. Its visible leaf cards are a
 /// poor substitute and project disconnected dark shapes down hills.
@@ -797,6 +885,64 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_cascade_pruning_keeps_all_visible_ground_covered() {
+        use bevy::camera::CameraProjection;
+        use bevy::light::{DirectionalLightShadowMap, cascade::build_directional_light_cascades};
+
+        let mut world = World::new();
+        world.insert_resource(DirectionalLightShadowMap::default());
+        world.insert_resource(MapElevationBounds { min_y: 0.0, max_y: 30.0 });
+        let config = sun_cascades();
+        let to_light = Vec3::new(-1., 2., 1.).normalize();
+        let sun = world.spawn((
+            DirectionalLight { shadow_maps_enabled: true, ..default() },
+            SceneEntity,
+            config.clone(),
+            GlobalTransform::from(Transform::default().looking_to(-to_light, Vec3::Y)),
+        )).id();
+        let mut projection = camera::NativeProjection::new();
+        projection.update(1600., 900.);
+        let rays = projection.get_frustum_corners(-1., -1.);
+        let target = Vec3::new(194., 11.7, -96.);
+        let view = world.spawn((
+            Camera3d::default(),
+            Projection::custom(projection),
+            camera::RtsCamera {
+                focus: target, home: target, yaw: 0., pitch: 0., distance: 0.,
+                min: Vec2::ZERO, max: Vec2::splat(384.),
+            },
+        )).id();
+        let pitch = camera::PITCH_DEG.to_radians();
+        let yaw = camera::YAW_DEG.to_radians();
+        let dir = Vec3::new(yaw.sin() * pitch.cos(), -pitch.sin(), -yaw.cos() * pitch.cos());
+
+        for (zoom, max_expected) in [(0.7_f32, 2usize), (1.0, 2), (2.1, 3)] {
+            let eye = target - dir * (zoom * camera::HEIGHT / pitch.sin());
+            let pose = Transform::from_translation(eye).looking_at(target, Vec3::Y);
+            world.entity_mut(view).insert(GlobalTransform::from(pose));
+            world.run_system_once(build_directional_light_cascades).unwrap();
+            world.run_system_once(prepare_cascades).unwrap();
+            let slices = &world.get::<Cascades>(sun).unwrap().cascades[&view];
+            assert!(slices.len() <= max_expected, "zoom {zoom}: got {} cascades", slices.len());
+            if zoom == 0.7 {
+                // At min zoom on 0..30m terrain, the entire viewport fits inside cascade 0.
+                assert_eq!(slices.len(), 1);
+            }
+            for &corner in &rays[..4] {
+                let ray = pose.rotation * Vec3::from(corner);
+                for y in [0.0_f32, 11.7, 30.0] {
+                    let depth = (y - eye.y) / ray.y;
+                    let idx = config.bounds.iter().position(|&far| depth < far).unwrap();
+                    assert!(idx < slices.len(), "zoom {zoom} y {y} depth {depth} needs cascade {idx} >= {}", slices.len());
+                    let p = eye + ray * depth;
+                    let clip = slices[idx].clip_from_world.transform_point3(p);
+                    assert!(clip.xy().abs().max_element() < 1. && (0.0..=1.).contains(&clip.z));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn stencil_casters_follow_the_model_in_a_mixed_bush_family() {
         assert_eq!(aa_assets::convert::has_shadow_geometry(b"unrecognized"), None);
         let Some(root) = crate::ui::reconstruction_root() else { return };
@@ -868,6 +1014,33 @@ mod tests {
         }
         assert!(on_crest);
         assert!(b.indices.len() < 8 * 8 * 6);
+    }
+
+    #[test]
+    fn static_shadow_helpers_merge_while_preserving_turret_ancestry() {
+        let make = |x: f32, path: &[&str]| {
+            let mut mesh = Mesh::new(
+                bevy::mesh::PrimitiveTopology::TriangleList,
+                bevy::asset::RenderAssetUsages::MAIN_WORLD | bevy::asset::RenderAssetUsages::RENDER_WORLD,
+            );
+            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[x, 0.0, 0.0], [x + 1.0, 0.0, 0.0], [x, 1.0, 0.0]]);
+            mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 0.0, 1.0]; 3]);
+            mesh.insert_indices(bevy::mesh::Indices::U32(vec![0, 1, 2]));
+            ShadowMesh { mesh, path: path.iter().map(|s| (*s).to_owned()).collect() }
+        };
+        let merged = merge_static_shadow_meshes(
+            vec![
+                make(0.0, &["root", "hull_sg"]),
+                make(2.0, &["root", "roof_sg"]),
+                make(4.0, &["root", "turret_01", "gun_sg"]),
+            ],
+            &["turret_01".to_owned()],
+        );
+        assert_eq!(merged.len(), 2);
+        assert!(merged[0].path.is_empty());
+        assert_eq!(merged[0].mesh.indices().unwrap().len(), 6);
+        assert_eq!(merged[1].path, vec!["root", "turret_01", "gun_sg"]);
+        assert_eq!(merged[1].mesh.indices().unwrap().len(), 3);
     }
 
     #[test]

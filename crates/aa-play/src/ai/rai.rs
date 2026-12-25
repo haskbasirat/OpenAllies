@@ -586,13 +586,34 @@ fn attack_think(c: &Ctx<'_, '_>, player: &mut Player, a: &Assignment, actors: &[
     for o in bombarders {
         let ov = &c.view.orgs[o];
         let reach = super::goals::bombard_range(c, ov);
-        let best = hostile.iter().filter(|h| h.pos.distance(ov.pos) <= reach).min_by(|x, y| x.pos.distance_squared(ov.pos).partial_cmp(&y.pos.distance_squared(ov.pos)).unwrap_or(std::cmp::Ordering::Equal));
-        if let Some(h) = best {
-            if player.rai.states.get(&ov.id).is_some_and(|s| s.kind == StateKind::Attack && s.target == Some(h.thing)) {
+        if reach <= 0.0 {
+            continue;
+        }
+        let reach_sq = reach * reach;
+        // Prefer the goal's explicit non-city target when it is within bombard range,
+        // otherwise fall back to the nearest hostile within range.
+        let explicit = target
+            .filter(|_| !city)
+            .map(|(thing, actor)| (thing, actor, w.actors[actor as usize].pos.truncate()))
+            .filter(|&(_, _, pos)| pos.distance_squared(ov.pos) <= reach_sq);
+        let best = explicit.or_else(|| {
+            hostile
+                .iter()
+                .filter(|h| h.pos.distance_squared(ov.pos) <= reach_sq)
+                .min_by(|x, y| {
+                    x.pos
+                        .distance_squared(ov.pos)
+                        .partial_cmp(&y.pos.distance_squared(ov.pos))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|h| (h.thing, h.actor, h.pos))
+        });
+        if let Some((b_thing, b_actor, _)) = best {
+            if player.rai.states.get(&ov.id).is_some_and(|s| s.kind == StateKind::Attack && s.target == Some(b_thing)) {
                 continue;
             }
-            player.rai.states.insert(ov.id, OrderState { kind: StateKind::Attack, target: Some(h.thing), region: None, retreat: None });
-            commands.push(Command::Bombard { kingdom: me, units: vec![Unit::Org(ov.id)], target: crate::world::AbilityTarget::Actor(h.actor) });
+            player.rai.states.insert(ov.id, OrderState { kind: StateKind::Attack, target: Some(b_thing), region: None, retreat: None });
+            commands.push(Command::Bombard { kingdom: me, units: vec![Unit::Org(ov.id)], target: crate::world::AbilityTarget::Actor(b_actor) });
         }
     }
     if let Some((thing, actor)) = target.filter(|_| city) {

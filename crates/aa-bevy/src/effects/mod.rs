@@ -29,6 +29,7 @@ use crate::battle_view::{ActorView, render_yaw, to_render};
 use crate::look::OriginalMaterial;
 use crate::session::{AppState, Battle};
 use aa_play::{Activity, ActorId, Event, World};
+use bevy::camera::primitives::{Frustum, Sphere};
 use bevy::camera::visibility::NoFrustumCulling;
 use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
@@ -38,8 +39,72 @@ use player::{Player, Rng};
 use render::{FxMaterial, Quad, View};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
+
+#[inline]
+fn fx_stats_enabled() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("AA_BEVY_FX_STATS").is_some())
+}
+
+#[inline]
+fn fx_frames_enabled() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("AA_BEVY_FX_FRAMES").is_some())
+}
+
+#[inline]
+fn fx_plane_shots_prefix() -> Option<&'static str> {
+    static PREFIX: OnceLock<Option<String>> = OnceLock::new();
+    PREFIX
+        .get_or_init(|| std::env::var_os("AA_BEVY_FX_PLANE_SHOTS").map(|s| s.to_string_lossy().into_owned()))
+        .as_deref()
+}
+
+/// Fast FNV-1a hash for short bone-name strings in the per-frame bone cache.
+#[inline]
+fn hash_bone_name(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Bit index for each supported actor state tracked in `actor_state`.
+#[inline]
+fn state_bit(state: &str) -> Option<u16> {
+    let bit = match state {
+        "structure_normal" => 0,
+        "dead" => 1,
+        "structure_packing" => 2,
+        "structure_unpacking" => 3,
+        "construction" => 4,
+        "active_construction" => 5,
+        "under_siege" => 6,
+        "out_of_supply" => 7,
+        "falling" => 8,
+        _ => return None,
+    };
+    Some(1u16 << bit)
+}
+
+/// Evaluate only the actor-state bits referenced by this definition's enter/leave FXCs.
+fn eval_state_mask(world: &aa_play::World, a: &aa_play::Actor, relevant: u16) -> u16 {
+    let mut mask = 0u16;
+    if relevant & (1 << 0) != 0 && actor_state(world, a, "structure_normal") { mask |= 1 << 0; }
+    if relevant & (1 << 1) != 0 && !a.alive { mask |= 1 << 1; }
+    if relevant & (1 << 2) != 0 && a.activity == Activity::Packing { mask |= 1 << 2; }
+    if relevant & (1 << 3) != 0 && a.activity == Activity::Unpacking { mask |= 1 << 3; }
+    if relevant & (1 << 4) != 0 && a.alive && under_construction(world, a.id) { mask |= 1 << 4; }
+    if relevant & (1 << 5) != 0 && a.alive && world.books.actor(a.id).is_some_and(|b| b.constructing && b.active_construction) { mask |= 1 << 5; }
+    if relevant & (1 << 6) != 0 && aa_play::supply::under_siege(world, a.id) { mask |= 1 << 6; }
+    if relevant & (1 << 7) != 0 && world.books.actor(a.id).is_some_and(|b| b.out_of_supply) { mask |= 1 << 7; }
+    if relevant & (1 << 8) != 0 && aa_play::transport::is_falling(world, a.id) { mask |= 1 << 8; }
+    mask
+}
 
 /// Rendered effect quads per frame.
 const MAX_QUADS: usize = 24_000;
@@ -859,8 +924,15 @@ impl DecalMount {
 }
 
 impl Decal {
+    #[cfg(test)]
     fn visible(&self, night: bool, hidden: &HashSet<ActorId>) -> bool {
         (!self.nightonly || night) && !self.owner.is_some_and(|a| hidden.contains(&a))
+    }
+
+    #[inline]
+    fn visible_dense(&self, night: bool, hidden: &[bool]) -> bool {
+        (!self.nightonly || night)
+            && !self.owner.is_some_and(|a| hidden.get(a as usize).copied().unwrap_or(false))
     }
 }
 
@@ -1044,10 +1116,40 @@ struct AnimInstance {
     shown: usize,
 }
 
-/// A model's Bevy assets: per part its frame meshes (one for a still
-/// model) and material.
+/// Lazily uploaded per-frame mesh slot for animated effect models (flags, debris,
+/// scaffolds, parachutes), avoiding upfront multi-frame `Assets<Mesh>` bursts.
+struct FxPartFrames {
+    slots: Mutex<Vec<(Option<Mesh>, Option<Handle<Mesh>>)>>,
+    material: Handle<OriginalMaterial>,
+}
+
+impl FxPartFrames {
+    fn new(meshes: Vec<Mesh>, material: Handle<OriginalMaterial>) -> Self {
+        let slots = meshes.into_iter().map(|m| (Some(m), None)).collect();
+        Self { slots: Mutex::new(slots), material }
+    }
+
+    fn frame(&self, index: usize, assets: &mut Assets<Mesh>) -> Option<Handle<Mesh>> {
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let len = slots.len();
+        if len == 0 {
+            return None;
+        }
+        let slot = &mut slots[index.min(len - 1)];
+        if let Some(h) = &slot.1 {
+            return Some(h.clone());
+        }
+        let mesh = slot.0.take()?;
+        let handle = assets.add(mesh);
+        slot.1 = Some(handle.clone());
+        Some(handle)
+    }
+}
+
+/// A model's Bevy assets: per part its lazily-uploaded frame meshes (one for a
+/// still model) and material.
 struct ModelAssets {
-    parts: Vec<(Vec<Handle<Mesh>>, Handle<OriginalMaterial>)>,
+    parts: Vec<FxPartFrames>,
     frames: usize,
     looping: bool,
     /// The NIF's animation length (0: none): a temporary model VFX lasts it.
@@ -1193,8 +1295,12 @@ pub struct FxState {
     moving: Vec<bool>,
     seen: Vec<bool>,
     unbuilt: HashMap<ActorId, PendingBuild>,
-    /// The actor states of a thing with WhenEnter / WhenLeave lists that held last tick.
-    actor_states: HashMap<ActorId, Vec<String>>,
+    /// Active tracked actor-state bitmask per actor slot (replaces `HashMap<ActorId, Vec<String>>`).
+    actor_state_mask: Vec<u16>,
+    /// Relevant tracked actor-state bitmask per `DefId`.
+    def_state_mask: Vec<u16>,
+    /// Cached bitmask for the `"infantry"` target type.
+    infantry_bit_cache: Option<u32>,
     /// VFXTintModifier on an actor (`under_siege_vfx`, `out_of_supply_vfx`), by its IDS.
     tints: Vec<ActorTint>,
     frame_tints: HashMap<ActorId, ([f32; 3], [f32; 4])>,
@@ -1208,8 +1314,14 @@ pub struct FxState {
     decal_mesh: Handle<Mesh>,
     quads_entity: Entity,
     decal_entity: Entity,
-    /// Actors fog hides from the local player this frame (their effects hidden).
-    fog_hidden: std::collections::HashSet<ActorId>,
+    /// Dense fog-hidden lookup indexed by `ActorId` (replaces per-tick `HashSet` allocs).
+    fog_hidden_vec: Vec<bool>,
+    fog_next_vec: Vec<bool>,
+    fog_checked_gen: Vec<u64>,
+    fog_gen: u64,
+    /// Reusable scratch buffers for `draw_decals`.
+    decal_order: Vec<usize>,
+    decal_quads: Vec<Quad>,
     /// The doodads at the water's edge: where each stands, its model playing.
     shore: Vec<(Vec3, Player)>,
     lamps: Vec<(usize, Player)>,
@@ -1394,7 +1506,9 @@ fn poll_loading(
         moving: Vec::new(),
         seen: Vec::new(),
         unbuilt: HashMap::new(),
-        actor_states: HashMap::new(),
+        actor_state_mask: Vec::new(),
+        def_state_mask: Vec::new(),
+        infantry_bit_cache: None,
         tints: Vec::new(),
         frame_tints: HashMap::new(),
         seen_orgs: 0,
@@ -1406,7 +1520,12 @@ fn poll_loading(
         decal_mesh,
         quads_entity,
         decal_entity,
-        fog_hidden: Default::default(),
+        fog_hidden_vec: Vec::new(),
+        fog_next_vec: Vec::new(),
+        fog_checked_gen: Vec::new(),
+        fog_gen: 0,
+        decal_order: Vec::new(),
+        decal_quads: Vec::new(),
         shore: Vec::new(),
         lamps: Vec::new(),
         trailer_lamps: HashMap::new(),
@@ -1457,7 +1576,7 @@ fn poll_loading(
         quads_upload_key: None,
         quads_upload_clock: f32::NEG_INFINITY,
     });
-    if std::env::var_os("AA_BEVY_FX_FRAMES").is_some() {
+    if fx_frames_enabled() {
         info!("effects: battle set up in {:.1} ms", started.elapsed().as_secs_f32() * 1000.0);
     }
 }
@@ -1495,7 +1614,8 @@ struct Frame<'a> {
     surface: Option<&'a crate::terrain::Surface>,
     /// Actor IDs are dense world slots. Most actors have no attached effect,
     /// so convert a transform to a matrix only when an effect requests it.
-    drawn: &'a [Option<&'a Transform>],
+    drawn: &'a [(u64, Transform)],
+    drawn_gen: u64,
     local: u32,
 }
 
@@ -1524,7 +1644,9 @@ struct Spawn<'a, 'w, 's> {
 }
 
 fn actor_matrix(frame: &Frame, id: ActorId) -> Option<Mat4> {
-    if let Some(Some(t)) = frame.drawn.get(id as usize) {
+    if let Some(&(g, t)) = frame.drawn.get(id as usize)
+        && g == frame.drawn_gen
+    {
         return Some(t.to_matrix());
     }
     let a = frame.world.actor(id)?;
@@ -1562,12 +1684,7 @@ impl FxState {
         if location.is_empty() {
             return Some(base);
         }
-        let key = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            location.hash(&mut h);
-            (actor, h.finish())
-        };
+        let key = (actor, hash_bone_name(location));
         if let Some(m) = self.bone_cache.get(&key) {
             return Some(*m);
         }
@@ -1651,6 +1768,16 @@ impl FxState {
             if self.def_health_stops.len() <= i {
                 self.def_health_stops.resize(i + 1, None);
             }
+            if self.def_state_mask.len() <= i {
+                self.def_state_mask.resize(i + 1, 0);
+            }
+            let mut smask = 0u16;
+            for f in fx.enter.iter().chain(&fx.leave) {
+                if let Some(bit) = state_bit(&f.state) {
+                    smask |= bit;
+                }
+            }
+            self.def_state_mask[i] = smask;
             self.def_stops[i] = Some(stops);
             self.def_health_stops[i] = Some(hstops);
             self.def_fx[i] = Some(fx);
@@ -1863,7 +1990,7 @@ impl FxState {
                         for ex in self.extrusions.iter_mut().filter(|ex| ex.owner == Some(thing) && ex.ids == fxc.ids) {
                             ex.stopping = true;
                         }
-                        if std::env::var_os("AA_BEVY_FX_STATS").is_some() {
+                        if fx_stats_enabled() {
                             info!("fx: stop {} ({}) on actor {thing} at tick {}: instance {stopped}, tint {}", fxc.ids, fxc.state, frame.world.tick, tints != self.tints.len());
                         }
                     }
@@ -1893,7 +2020,7 @@ impl FxState {
             "PLAY_OBJECT_ANIMATION" => {
                 if let Some(a) = ctx.actor {
                     spawn.object_animations.0.insert(a, (fxc.ids.clone(), frame.world.time));
-                    if std::env::var_os("AA_BEVY_FX_STATS").is_some() {
+                    if fx_stats_enabled() {
                         let pos = frame.world.actor(a).map(|x| x.pos);
                         info!("fx: object animation {} on actor {a} at {pos:?}, battle time {:.2}", fxc.ids, frame.world.time);
                     }
@@ -2072,7 +2199,9 @@ impl FxState {
     }
 
     fn infantry_bit(&mut self, frame: &Frame) -> u32 {
-        frame.world.data.target_types.iter().position(|n| n.eq_ignore_ascii_case("infantry")).map_or(0, |i| 1 << i)
+        *self.infantry_bit_cache.get_or_insert_with(|| {
+            frame.world.data.target_types.iter().position(|n| n.eq_ignore_ascii_case("infantry")).map_or(0, |i| 1 << i)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2259,7 +2388,7 @@ impl FxState {
                     .into_iter()
                     .map(|(meshes, material, image)| {
                         let texture = image.map(|i| spawn.images.add(i));
-                        (meshes.into_iter().map(|m| spawn.meshes.add(m)).collect::<Vec<_>>(), spawn.materials.add(crate::look::model_material(&material, texture)))
+                        FxPartFrames::new(meshes, spawn.materials.add(crate::look::model_material(&material, texture)))
                     })
                     .collect(),
                 frames,
@@ -2279,9 +2408,9 @@ impl FxState {
     fn instantiate(parts: &Parts, transform: Transform, spawn: &mut Spawn) -> (Entity, Vec<Entity>) {
         let parent = spawn.commands.spawn((transform, Visibility::default())).id();
         let mut children = Vec::new();
-        for (meshes, material) in parts.parts.iter() {
-            let Some(mesh) = meshes.first() else { continue };
-            children.push(spawn.commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()), ChildOf(parent))).id());
+        for part in parts.parts.iter() {
+            let Some(mesh) = part.frame(0, spawn.meshes) else { continue };
+            children.push(spawn.commands.spawn((Mesh3d(mesh), MeshMaterial3d(part.material.clone()), ChildOf(parent))).id());
         }
         (parent, children)
     }
@@ -2618,9 +2747,14 @@ impl FxState {
         self.next_object += 1;
         let object = crate::audio::effect_object(self.next_object);
         let dir = (to - from) / span;
+        let cruise_z = if t.from[2] <= 0.1 {
+            fx.and_then(|f| f.operational_height).unwrap_or(t.from[2])
+        } else {
+            t.from[2]
+        };
         let plane = Plane {
             key: (model_key(&path, true), team),
-            from: to_render(Vec3::new(from.x, from.y, t.from[2])),
+            from: to_render(Vec3::new(from.x, from.y, cruise_z)),
             dir: Vec3::new(dir.x, 0.0, -dir.y),
             speed: span / t.seconds,
             start: self.time,
@@ -2631,7 +2765,7 @@ impl FxState {
             shots: 0,
             follow: None,
         };
-        spawn.sfx.objects.insert(object, Vec3::new(from.x, from.y, t.from[2]));
+        spawn.sfx.objects.insert(object, Vec3::new(from.x, from.y, cruise_z));
         self.planes.push(plane);
     }
 
@@ -2702,11 +2836,11 @@ impl FxState {
             // Measurement only (AA_BEVY_FX_PLANE_SHOTS=<file prefix>):
             // screenshots 3 s and 1 s before the plane is over the drop
             // point, at it and 2 s after.
-            if let Some(prefix) = std::env::var_os("AA_BEVY_FX_PLANE_SHOTS") {
+            if let Some(prefix) = fx_plane_shots_prefix() {
                 const AT: [f32; 4] = [-3.0, -1.0, 0.0, 2.0];
                 let p = &mut self.planes[i];
                 if p.shots < AT.len() && now >= p.arrive + AT[p.shots] {
-                    let path = format!("{}_{}_{:+.1}.png", prefix.to_string_lossy(), p.shots, now - p.arrive);
+                    let path = format!("{prefix}_{}_{:+.1}.png", p.shots, now - p.arrive);
                     info!("plane shots: {path}");
                     spawn.commands.spawn(bevy::render::view::screenshot::Screenshot::primary_window()).observe(bevy::render::view::screenshot::save_to_disk(path));
                     p.shots += 1;
@@ -2832,7 +2966,7 @@ impl FxState {
             (None, None) => return,
         };
         let at_point = target.is_none();
-        if at_point && std::env::var_os("AA_BEVY_FX_STATS").is_some() {
+        if at_point && fx_stats_enabled() {
             info!("fx: actor {shooter} weapon {weapon} fired at {:?} (projectile {:?}, spawn bone {:?})", ground, fx.projectile, fx.spawn_bone);
         }
         let ctx = Ctx {
@@ -2938,8 +3072,13 @@ impl FxState {
             e.permanent = false;
             e.attach = None;
         }
-        self.decals.retain(|d| !ends(d.owner, d.list));
-        self.decals_dirty = true;
+        if !self.decals.is_empty() {
+            let before = self.decals.len();
+            self.decals.retain(|d| !ends(d.owner, d.list));
+            if self.decals.len() != before {
+                self.decals_dirty = true;
+            }
+        }
         let commands = &mut *spawn.commands;
         self.models.retain(|m| {
             if ends(m.owner, m.list) {
@@ -3032,8 +3171,10 @@ impl FxState {
             self.seen.resize(n, false);
             self.health.resize(n, 1.0);
             self.moving.resize(n, false);
+            self.actor_state_mask.resize(n, 0);
         }
-        let timing = self.first_frame && std::env::var_os("AA_BEVY_FX_FRAMES").is_some();
+        let timing = self.first_frame && fx_frames_enabled();
+        let fx_stats = fx_stats_enabled();
         let mut spent = [0f32; 4];
         let mut clock = Instant::now();
         let mut lap = |slot: usize, clock: &mut Instant| {
@@ -3047,6 +3188,7 @@ impl FxState {
             if a.removed {
                 if self.seen[i] {
                     self.seen[i] = false;
+                    self.actor_state_mask[i] = 0;
                     self.forget(a.id, spawn);
                 }
                 continue;
@@ -3057,51 +3199,58 @@ impl FxState {
             lap(0, &mut clock);
             // The states 0x4D64F0 sets, and their lists (0x4985E0): what entered and left
             // since the last tick. Only the states the world can tell apart run.
-            if let Some(fx) = fx.filter(|f| !f.enter.is_empty() || !f.leave.is_empty()) {
-                // State transitions are rare. Compare the borrowed state
-                // names in order, including duplicates, before allocating.
-                let active = || fx.enter.iter().chain(&fx.leave).map(|f| &f.state)
-                    .filter(|s| actor_state(frame.world, a, s));
-                let previous = self.actor_states.get(&a.id).map_or(&[][..], Vec::as_slice);
-                if !active().eq(previous) {
-                    let on: Vec<String> = active().cloned().collect();
-                    let before = self.actor_states.remove(&a.id).unwrap_or_default();
+            let relevant = self.def_state_mask.get(a.def as usize).copied().unwrap_or(0);
+            if relevant != 0
+                && let Some(fx) = fx
+            {
+                let cur_mask = eval_state_mask(frame.world, a, relevant);
+                let prev_mask = self.actor_state_mask[i];
+                if cur_mask != prev_mask {
+                    self.actor_state_mask[i] = cur_mask;
+                    let left_mask = prev_mask & !cur_mask;
+                    let entered_mask = cur_mask & !prev_mask;
                     let ctx = Ctx { actor: Some(a.id), target: None, at: None, target_ground: None, shooter_ground: Some(a.pos), kingdom: None, hit: None };
-                    // Each state that ended runs its WhenLeave (0x4D64F0 -> 0x4D16B0 ->
-                    // 0x4D0A00), whose head holds the StopVFX made at load (`state_stops`):
-                    // so a state's permanent attached VFX is stopped first (emission ends,
-                    // live particles finish). `building_pack` ends this way with the
-                    // unpacking: 0x5762FA sets structure_normal, which clears
-                    // structure_unpacking. A stop with no actor_state (a chained
-                    // command's) passes for any state (0x42A770).
-                    let stops = self.def_stops.get(a.def as usize).cloned().flatten().unwrap_or_default();
-                    let mut left: Vec<&String> = Vec::new();
-                    for s in before.iter().filter(|s| !on.contains(s)) {
-                        if !left.contains(&s) {
-                            left.push(s);
+                    if fx_stats {
+                        info!("fx: actor {} ({}) states 0x{prev_mask:x} -> 0x{cur_mask:x} at tick {}, activity {:?}", a.id, def.id, frame.world.tick, a.activity);
+                    }
+                    if left_mask != 0 {
+                        let stops = self.def_stops.get(a.def as usize).cloned().flatten().unwrap_or_default();
+                        // Preserve first-occurrence order across enter + leave for states that left.
+                        let mut seen_left = 0u16;
+                        for f in fx.enter.iter().chain(&fx.leave) {
+                            let Some(bit) = state_bit(&f.state) else { continue };
+                            if left_mask & bit == 0 || seen_left & bit != 0 {
+                                continue;
+                            }
+                            seen_left |= bit;
+                            let s = &f.state;
+                            for sf in stops.iter().filter(|sf| sf.state.is_empty() || sf.state == *s) {
+                                self.run_fxc(sf, ctx, frame, spawn, ListKind::Other, false);
+                            }
+                            for lf in fx.leave.iter().filter(|lf| lf.state == *s) {
+                                // Neither a destroyed site nor an airfield lost
+                                // during deployment should announce completion.
+                                if !a.alive && matches!(s.as_str(), "construction" | "structure_unpacking") {
+                                    continue;
+                                }
+                                self.run_fxc(lf, ctx, frame, spawn, ListKind::Other, false);
+                            }
                         }
                     }
-                    if std::env::var_os("AA_BEVY_FX_STATS").is_some() {
-                        info!("fx: actor {} ({}) states {before:?} -> {on:?} at tick {}, activity {:?}", a.id, def.id, frame.world.tick, a.activity);
-                    }
-                    for s in left {
-                        for f in stops.iter().filter(|f| f.state.is_empty() || f.state == *s) {
-                            self.run_fxc(f, ctx, frame, spawn, ListKind::Other, false);
+                    if entered_mask != 0 {
+                        for f in fx.enter.iter() {
+                            if let Some(bit) = state_bit(&f.state)
+                                && entered_mask & bit != 0
+                            {
+                                let kind = if matches!(f.state.as_str(), "construction" | "active_construction") {
+                                    ListKind::Construction
+                                } else {
+                                    ListKind::Other
+                                };
+                                self.run_fxc(f, ctx, frame, spawn, kind, false);
+                            }
                         }
-                        for f in fx.leave.iter().filter(|f| f.state == *s) {
-                            // Neither a destroyed site nor an airfield lost
-                            // during deployment should announce completion.
-                            if !a.alive && matches!(s.as_str(), "construction" | "structure_unpacking") { continue; }
-                            self.run_fxc(f, ctx, frame, spawn, ListKind::Other, false);
-                        }
                     }
-                    for f in fx.enter.iter().filter(|f| on.contains(&f.state) && !before.contains(&f.state)) {
-                        let kind = if matches!(f.state.as_str(), "construction" | "active_construction") {
-                            ListKind::Construction
-                        } else { ListKind::Other };
-                        self.run_fxc(f, ctx, frame, spawn, kind, false);
-                    }
-                    self.actor_states.insert(a.id, on);
                 }
             }
             let ctx = Ctx { actor: Some(a.id), target: None, at: None, target_ground: None, shooter_ground: Some(a.pos), kingdom: None, hit: None };
@@ -3160,7 +3309,7 @@ impl FxState {
             if !self.unbuilt.is_empty() && a.activity != Activity::Unpacking && !under_construction(frame.world, a.id)
                 && let Some(pending) = self.unbuilt.remove(&a.id) && a.alive
             {
-                if std::env::var_os("AA_BEVY_FX_STATS").is_some() {
+                if fx_stats {
                     info!("fx: actor {} ({}) WhenConstructed at tick {}", a.id, def.id, frame.world.tick);
                 }
                 for f in &fx.constructed {
@@ -3186,85 +3335,92 @@ impl FxState {
                     }
                 }
             }
-            let moving = a.alive && a.activity == Activity::Moving;
-            if moving != self.moving[i] {
-                self.moving[i] = moving;
-                if moving {
-                    self.run_list(&fx.start_moving, ctx, frame, spawn, ListKind::Moving);
-                } else {
-                    for e in self.effects.iter_mut().filter(|e| e.owner == Some(a.id) && e.list == ListKind::Moving) {
-                        e.player.stop();
-                        e.permanent = false;
+            if !fx.start_moving.is_empty() || !fx.stop_moving.is_empty() {
+                let moving = a.alive && a.activity == Activity::Moving;
+                if moving != self.moving[i] {
+                    self.moving[i] = moving;
+                    if moving {
+                        self.run_list(&fx.start_moving, ctx, frame, spawn, ListKind::Moving);
+                    } else {
+                        if !fx.start_moving.is_empty() {
+                            for e in self.effects.iter_mut().filter(|e| e.owner == Some(a.id) && e.list == ListKind::Moving) {
+                                e.player.stop();
+                                e.permanent = false;
+                            }
+                            for ex in self.extrusions.iter_mut().filter(|ex| ex.owner == Some(a.id) && ex.list == ListKind::Moving) {
+                                ex.stopping = true;
+                            }
+                        }
+                        self.run_list(&fx.stop_moving, ctx, frame, spawn, ListKind::Moving);
                     }
-                    for ex in self.extrusions.iter_mut().filter(|ex| ex.owner == Some(a.id) && ex.list == ListKind::Moving) {
-                        ex.stopping = true;
-                    }
-                    self.run_list(&fx.stop_moving, ctx, frame, spawn, ListKind::Moving);
                 }
             }
         }
         // Special-op enchantments: run `WhenAdded` FXCs (glows, decals, particles, SFX)
         // on affected actors and stop them automatically when the enchantment expires.
         if !self.tables.enchantments.is_empty() {
-            let mut want: HashSet<(ActorId, String)> = HashSet::new();
-            for (target, prop_id) in aa_play::special_ops::active_enchantment_ids(frame.world) {
-                if !self.tables.enchantments.contains_key(&prop_id) {
-                    continue;
-                }
-                match target {
-                    aa_play::special_ops::OpTarget::Actor(a) => {
-                        if frame.world.actor(a).is_some_and(|x| x.alive && !x.removed) {
-                            want.insert((a, prop_id));
-                        }
+            let active_list = aa_play::special_ops::active_enchantment_ids(frame.world);
+            if !active_list.is_empty() || !self.active_enchants.is_empty() {
+                let mut want: HashSet<(ActorId, String)> = HashSet::new();
+                for (target, prop_id) in active_list {
+                    if !self.tables.enchantments.contains_key(&prop_id) {
+                        continue;
                     }
-                    aa_play::special_ops::OpTarget::Org(o) => {
-                        if let Some(org) = frame.world.orgs.get(o as usize).filter(|x| x.alive) {
-                            for &m in &org.members {
-                                if frame.world.actor(m).is_some_and(|x| x.alive && !x.removed) {
-                                    want.insert((m, prop_id.clone()));
+                    match target {
+                        aa_play::special_ops::OpTarget::Actor(a) => {
+                            if frame.world.actor(a).is_some_and(|x| x.alive && !x.removed) {
+                                want.insert((a, prop_id));
+                            }
+                        }
+                        aa_play::special_ops::OpTarget::Org(o) => {
+                            if let Some(org) = frame.world.orgs.get(o as usize).filter(|x| x.alive) {
+                                for &m in &org.members {
+                                    if frame.world.actor(m).is_some_and(|x| x.alive && !x.removed) {
+                                        want.insert((m, prop_id.clone()));
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
-            if want != self.active_enchants {
-                let ended: Vec<(ActorId, String)> = self.active_enchants.difference(&want).cloned().collect();
-                for (actor, prop) in ended {
-                    self.tints.retain(|t| !(t.actor == actor && t.enchant.as_deref() == Some(prop.as_str())));
-                    for e in self.effects.iter_mut().filter(|e| e.owner == Some(actor) && e.enchant.as_deref() == Some(prop.as_str())) {
-                        e.player.stop();
-                        e.permanent = false;
-                    }
-                    for ex in self.extrusions.iter_mut().filter(|ex| ex.owner == Some(actor) && ex.enchant.as_deref() == Some(prop.as_str())) {
-                        ex.stopping = true;
-                    }
-                    let before_d = self.decals.len();
-                    self.decals.retain(|d| !(d.owner == Some(actor) && d.enchant.as_deref() == Some(prop.as_str())));
-                    if self.decals.len() != before_d {
-                        self.decals_dirty = true;
-                    }
-                    let cmds = &mut *spawn.commands;
-                    self.models.retain(|m| {
-                        if m.owner == Some(actor) && m.enchant.as_deref() == Some(prop.as_str()) {
-                            cmds.entity(m.entity).despawn();
-                            false
-                        } else {
-                            true
+                if want != self.active_enchants {
+                    let ended: Vec<(ActorId, String)> = self.active_enchants.difference(&want).cloned().collect();
+                    for (actor, prop) in ended {
+                        self.tints.retain(|t| !(t.actor == actor && t.enchant.as_deref() == Some(prop.as_str())));
+                        for e in self.effects.iter_mut().filter(|e| e.owner == Some(actor) && e.enchant.as_deref() == Some(prop.as_str())) {
+                            e.player.stop();
+                            e.permanent = false;
                         }
-                    });
-                }
-                let added: Vec<(ActorId, String)> = want.difference(&self.active_enchants).cloned().collect();
-                let tables = self.tables.clone();
-                for (actor, prop) in added {
-                    if let (Some(fxcs), Some(a)) = (tables.enchantments.get(&prop), frame.world.actor(actor)) {
-                        let ctx = Ctx { actor: Some(actor), target: None, at: None, target_ground: None, shooter_ground: Some(a.pos), kingdom: a.kingdom, hit: None };
-                        self.running_enchant = Some(prop);
-                        self.run_list(fxcs, ctx, frame, spawn, ListKind::Enchant);
-                        self.running_enchant = None;
+                        for ex in self.extrusions.iter_mut().filter(|ex| ex.owner == Some(actor) && ex.enchant.as_deref() == Some(prop.as_str())) {
+                            ex.stopping = true;
+                        }
+                        let before_d = self.decals.len();
+                        self.decals.retain(|d| !(d.owner == Some(actor) && d.enchant.as_deref() == Some(prop.as_str())));
+                        if self.decals.len() != before_d {
+                            self.decals_dirty = true;
+                        }
+                        let cmds = &mut *spawn.commands;
+                        self.models.retain(|m| {
+                            if m.owner == Some(actor) && m.enchant.as_deref() == Some(prop.as_str()) {
+                                cmds.entity(m.entity).despawn();
+                                false
+                            } else {
+                                true
+                            }
+                        });
                     }
+                    let added: Vec<(ActorId, String)> = want.difference(&self.active_enchants).cloned().collect();
+                    let tables = self.tables.clone();
+                    for (actor, prop) in added {
+                        if let (Some(fxcs), Some(a)) = (tables.enchantments.get(&prop), frame.world.actor(actor)) {
+                            let ctx = Ctx { actor: Some(actor), target: None, at: None, target_ground: None, shooter_ground: Some(a.pos), kingdom: a.kingdom, hit: None };
+                            self.running_enchant = Some(prop);
+                            self.run_list(fxcs, ctx, frame, spawn, ListKind::Enchant);
+                            self.running_enchant = None;
+                        }
+                    }
+                    self.active_enchants = want;
                 }
-                self.active_enchants = want;
             }
         }
         if timing {
@@ -3274,15 +3430,19 @@ impl FxState {
 
     /// The actor left the battle: its permanent effects end, its wreck goes.
     fn forget(&mut self, actor: ActorId, spawn: &mut Spawn) {
-        self.actor_states.remove(&actor);
         self.unbuilt.remove(&actor);
         for e in self.effects.iter_mut().filter(|e| e.owner == Some(actor) || e.attach.as_ref().is_some_and(|(a, _)| *a == actor)) {
             e.player.stop();
             e.permanent = false;
             e.attach = None;
         }
-        self.decals.retain(|d| !(d.permanent && d.owner == Some(actor)));
-        self.decals_dirty = true;
+        if !self.decals.is_empty() {
+            let before = self.decals.len();
+            self.decals.retain(|d| !(d.permanent && d.owner == Some(actor)));
+            if self.decals.len() != before {
+                self.decals_dirty = true;
+            }
+        }
         if let Some(e) = self.wrecks.remove(&actor) {
             spawn.commands.entity(e).despawn();
         }
@@ -3324,7 +3484,8 @@ impl FxState {
         // A wreck is the actor's aspect_death model: it stays where the
         // actor's view is, so it sinks with the corpse (0x457DF0).
         for (actor, entity) in &self.wrecks {
-            if let Some(Some(source)) = frame.drawn.get(*actor as usize)
+            if let Some(&(g, source)) = frame.drawn.get(*actor as usize)
+                && g == frame.drawn_gen
                 && let Ok((mut t, _)) = transforms.get_mut(*entity)
             {
                 let want = Transform::from_matrix(source.to_matrix());
@@ -3366,8 +3527,13 @@ impl FxState {
         for f in landed {
             self.land(&f, frame, spawn);
         }
-        // NIF effects follow their attachment.
+        // NIF effects follow their attachment. Skip 60 Hz substep simulation and
+        // bone lookups for effects far beyond the camera's visible reach so
+        // distant off-screen combat across a 16-player map never burns CPU/EMIT_BUDGET.
         let is_night = crate::look::is_night();
+        let focus = self.focus;
+        let sim_reach = self.view.eye.distance(focus) * 2.0 + 110.0;
+        let sim_reach_sq = sim_reach * sim_reach;
         let mut chains = Vec::new();
         let mut budget = EMIT_BUDGET;
         let mut k = 0;
@@ -3381,6 +3547,40 @@ impl FxState {
                 continue;
             }
             let from = self.effects[k].player.origin();
+            // Cheap root check before bone lookup / particle substepping when far off-screen.
+            let far_pos = if let Some((actor, _)) = &self.effects[k].attach {
+                frame.drawn.get(*actor as usize)
+                    .filter(|&&(g, _)| g == frame.drawn_gen)
+                    .map(|&(_, t)| t.translation)
+                    .or_else(|| frame.world.actor(*actor).map(|a| to_render(a.pos)))
+                    .unwrap_or(from)
+            } else {
+                from
+            };
+            if far_pos.distance_squared(focus) > sim_reach_sq && from.distance_squared(focus) > sim_reach_sq {
+                if let Some((actor, _)) = &self.effects[k].attach {
+                    if frame.world.actor(*actor).is_none() {
+                        self.effects[k].player.stop();
+                    } else if far_pos != from {
+                        self.effects[k].player.set_placement(Mat4::from_translation(far_pos));
+                    }
+                }
+                let e = &mut self.effects[k];
+                let elapsed = self.particle_clock.elapsed(particle_dt, e.started_at.take());
+                if !e.permanent {
+                    e.player.age += elapsed;
+                    if e.player.age >= e.player.emit_until {
+                        // Retire far off-screen non-permanent effects promptly while still running chains.
+                        let e = self.effects.swap_remove(k);
+                        if !e.chain.is_empty() {
+                            chains.push((e.chain, e.chain_src, e.ctx));
+                        }
+                        continue;
+                    }
+                }
+                k += 1;
+                continue;
+            }
             if let Some((actor, bone)) = self.effects[k].attach.take() {
                 if frame.world.actor(actor).is_some() {
                     if let Some(m) = self.bone(frame, actor, bone.as_deref().unwrap_or("")) {
@@ -3475,7 +3675,7 @@ impl FxState {
         // hidden attachment catches up on the first visible frame.
         for i in 0..self.decals.len() {
             let d = &self.decals[i];
-            if d.mount.is_none() || !d.visible(night, &self.fog_hidden) {
+            if d.mount.is_none() || !d.visible_dense(night, &self.fog_hidden_vec) {
                 continue;
             }
             let Some(owner) = d.owner else { continue };
@@ -3550,12 +3750,12 @@ impl FxState {
                 continue;
             }
             a.shown = f;
-            for (part, (frames, _)) in a.parts.iter().zip(&a.assets.parts) {
-                if let Some(h) = frames.get(f).or(frames.first())
+            for (part, fx_part) in a.parts.iter().zip(&a.assets.parts) {
+                if let Some(h) = fx_part.frame(f, spawn.meshes)
                     && let Ok((_, Some(mut mesh))) = transforms.get_mut(*part)
-                    && mesh.0 != *h
+                    && mesh.0 != h
                 {
-                    mesh.0 = h.clone();
+                    mesh.0 = h;
                 }
             }
         }
@@ -3575,7 +3775,7 @@ impl FxState {
         });
     }
 
-    fn draw(&mut self, battle: &Battle, trailers: &[(ActorId, Mat4)], spawn: &mut Spawn, transforms: &mut Query<(&mut Transform, Option<&mut Mesh3d>), Without<ActorView>>) -> usize {
+    fn draw(&mut self, battle: &Battle, frustum: Option<&Frustum>, trailers: &[(ActorId, Mat4)], spawn: &mut Spawn, transforms: &mut Query<(&mut Transform, Option<&mut Mesh3d>), Without<ActorView>>) -> usize {
         // Advance each tint once. Attached lights share the owner's multiplier
         // with the mesh rendered this frame. Leave smoke and impact effects alone.
         if !self.tints.is_empty() || !self.frame_tints.is_empty() {
@@ -3611,6 +3811,9 @@ impl FxState {
         let pos_visible = |p: Vec3| -> bool {
             aa_play::fog::point_view(&battle.world, viewer, Vec2::new(p.x, -p.z)) == aa_play::fog::TileView::Visible
         };
+        let reach = (view.eye.distance(self.focus) * 2.0_f32.max(view.tan_half_y * 6.0) + 30.0).max(DISCARD_DISTANCE);
+        let reach_sq = reach * reach;
+        let focus = self.focus;
         let mut quads = std::mem::take(&mut self.quads);
         quads.clear();
         for e in &self.effects {
@@ -3620,11 +3823,20 @@ impl FxState {
             if e.nightonly && !is_night {
                 continue;
             }
+            let origin = e.player.origin();
+            if origin.distance_squared(focus) > reach_sq {
+                continue;
+            }
+            if let Some(f) = frustum
+                && !f.intersects_sphere(&Sphere { center: origin.into(), radius: 28.0 }, true)
+            {
+                continue;
+            }
             if let Some(owner) = e.owner {
-                if self.fog_hidden.contains(&owner) {
+                if self.fog_hidden_vec.get(owner as usize).copied().unwrap_or(false) {
                     continue;
                 }
-            } else if !pos_visible(e.player.origin()) {
+            } else if !pos_visible(origin) {
                 continue;
             }
             let start = quads.len();
@@ -3645,6 +3857,9 @@ impl FxState {
         for &(id, pose) in trailers {
             if quads.len() >= MAX_QUADS {
                 break;
+            }
+            if pose.w_axis.truncate().distance_squared(focus) > reach_sq {
+                continue;
             }
             let Some(a) = battle.world.actor(id) else { continue };
             if !a.alive || matches!(a.activity, Activity::Dying | Activity::Dead) || !crate::ui::fog::drawn(battle, id) {
@@ -3671,7 +3886,13 @@ impl FxState {
             if ex.nightonly && !is_night {
                 continue;
             }
-            if ex.owner.is_some_and(|a| self.fog_hidden.contains(&a)) || ex.samples.len() < 2 {
+            if ex.owner.is_some_and(|a| self.fog_hidden_vec.get(a as usize).copied().unwrap_or(false)) || ex.samples.len() < 2 {
+                continue;
+            }
+            if let Some((_, pts)) = ex.samples.back()
+                && let Some(&p) = pts.first()
+                && p.distance_squared(focus) > (reach + 60.0) * (reach + 60.0)
+            {
                 continue;
             }
             for w in 0..ex.samples.len() - 1 {
@@ -3709,8 +3930,6 @@ impl FxState {
         self.weather.render(&view, &mut quads, MAX_QUADS);
         // The shore's models, near what the camera looks at: all on one clock, so one
         // that comes back into view is where the others are.
-        let reach = view.eye.distance(self.focus) * 2.0 + 30.0;
-        let focus = self.focus;
         let clock = self.shore_clock;
         if is_night {
             let books = &battle.world.books;
@@ -3719,7 +3938,7 @@ impl FxState {
                     break;
                 }
                 let at = player.origin();
-                if at.distance(focus) > reach || !pos_visible(at) || books.cleared_doodads.contains(pid)
+                if at.distance_squared(focus) > reach_sq || !pos_visible(at) || books.cleared_doodads.contains(pid)
                     || books.doodad_breakable.contains_key(&(*pid as u32)) {
                     continue;
                 }
@@ -3732,7 +3951,7 @@ impl FxState {
             if quads.len() >= MAX_QUADS {
                 break;
             }
-            if at.distance(focus) > reach {
+            if at.distance_squared(focus) > reach_sq {
                 continue;
             }
             player.age = clock;
@@ -3740,6 +3959,9 @@ impl FxState {
             player.render(&view, &mut quads, MAX_QUADS);
         }
         for t in &self.tracers {
+            if quads.len() >= MAX_QUADS {
+                break;
+            }
             let head_d = (t.t * t.speed).min(t.dist);
             let tail_d = (t.t * t.speed - t.length).max(0.0);
             if head_d <= tail_d {
@@ -3747,6 +3969,15 @@ impl FxState {
             }
             let head = t.from + t.dir * head_d;
             let tail = t.from + t.dir * tail_d;
+            let mid = (head + tail) * 0.5;
+            if mid.distance_squared(focus) > reach_sq {
+                continue;
+            }
+            if let Some(f) = frustum
+                && !f.intersects_sphere(&Sphere { center: mid.into(), radius: (head_d - tail_d) * 0.5 + 4.0 }, true)
+            {
+                continue;
+            }
             if !pos_visible(head) && !pos_visible(tail) {
                 continue;
             }
@@ -3800,13 +4031,17 @@ impl FxState {
         // Unlit decals: drawn first among the transparent objects (their
         // entity sits far ahead along the view), in decal_type order.
         let far = view.eye - view.back * 2000.0;
-        let mut order: Vec<usize> = (0..self.decals.len()).filter(|&i| {
-            let d = &self.decals[i];
-            !d.lit && d.visible(self.decals_night, &self.fog_hidden)
-        }).collect();
+        let mut order = std::mem::take(&mut self.decal_order);
+        order.clear();
+        for (i, d) in self.decals.iter().enumerate() {
+            if !d.lit && d.visible_dense(self.decals_night, &self.fog_hidden_vec) {
+                order.push(i);
+            }
+        }
         order.sort_by_key(|&i| self.decals[i].order);
-        let mut dq = Vec::new();
-        for i in order {
+        let mut dq = std::mem::take(&mut self.decal_quads);
+        dq.clear();
+        for &i in &order {
             let d = &self.decals[i];
             let color = [d.color[0], d.color[1], d.color[2], decal_alpha(d)];
             for t in d.verts.chunks_exact(3) {
@@ -3824,6 +4059,8 @@ impl FxState {
         if let Some(mut mesh) = spawn.meshes.get_mut(&self.decal_mesh) {
             render::write(&mut mesh, &dq, None);
         }
+        self.decal_order = order;
+        self.decal_quads = dq;
         if let Ok((mut t, _)) = transforms.get_mut(self.decal_entity) {
             t.translation = far;
         }
@@ -3835,7 +4072,7 @@ impl FxState {
         // after the terrain layers (entity even farther ahead).
         let far_lit = view.eye - view.back * 3000.0;
         let mut by_texture: HashMap<String, (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<[f32; 4]>)> = HashMap::new();
-        for d in self.decals.iter().filter(|d| d.lit && d.visible(self.decals_night, &self.fog_hidden)) {
+        for d in self.decals.iter().filter(|d| d.lit && d.visible_dense(self.decals_night, &self.fog_hidden_vec)) {
             let e = by_texture.entry(d.texture.to_ascii_lowercase()).or_default();
             let a = decal_alpha(d);
             for v in &d.verts {
@@ -3988,16 +4225,19 @@ fn run(
     state: Option<ResMut<FxState>>,
     mut sfx: ResMut<SfxQueue>,
     mut stats: ResMut<FxStats>,
-    cameras: Query<(&GlobalTransform, &crate::camera::NativeCamera)>,
+    cameras: Query<(&GlobalTransform, &crate::camera::NativeCamera, Option<&Frustum>, Option<&Projection>)>,
     windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
     drawn: Query<(&ActorView, &Transform)>,
     mut views: Query<(&ActorView, &mut Visibility)>,
     mut transforms: Query<(&mut Transform, Option<&mut Mesh3d>), Without<ActorView>>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<OriginalMaterial>>,
-    mut images: ResMut<Assets<Image>>,
+    (mut meshes, mut materials, mut images): (
+        ResMut<Assets<Mesh>>,
+        ResMut<Assets<OriginalMaterial>>,
+        ResMut<Assets<Image>>,
+    ),
     (ground, terrain): (Option<Res<crate::camera::Ground>>, Option<Res<crate::scene::TerrainQuality>>),
     mut object_animations: ResMut<crate::session::ObjectAnimations>,
+    mut scratch: Local<(Vec<(u64, Transform)>, u64, Vec<(ActorId, Mat4)>)>,
 ) {
     let (Some(battle), Some(mut state)) = (battle, state) else { return };
     let _profile = crate::frame_profile::span(crate::frame_profile::EFFECTS);
@@ -4006,28 +4246,44 @@ fn run(
     if *NO_FX.get_or_init(|| std::env::var_os("AA_BEVY_NO_FX").is_some()) {
         return;
     }
-    static FX_STATS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let fx_stats = *FX_STATS.get_or_init(|| std::env::var_os("AA_BEVY_FX_STATS").is_some());
+    let fx_stats = fx_stats_enabled();
     let started = Instant::now();
     let state = &mut *state;
-    if let Some((cam, native)) = cameras.iter().next() {
+    let mut cam_frustum: Option<Frustum> = None;
+    if let Some((cam, native, frustum, proj)) = cameras.iter().next() {
         let (width, height) = windows.iter().next().map_or((1600.0, 900.0), |w| (w.physical_width().max(1) as f32, w.physical_height().max(1) as f32));
+        let tan_half_y = proj
+            .map(|p| {
+                p.get_frustum_corners(-1.0, -1.0)[..4]
+                    .iter()
+                    .map(|c| c.y.abs())
+                    .fold(0.0f32, f32::max)
+            })
+            .filter(|v| *v > 1e-4 && v.is_finite())
+            .unwrap_or_else(|| (crate::camera::FOV_DEG.to_radians() * 0.5).tan());
         state.view = View {
             eye: cam.translation(),
             right: cam.right().as_vec3(),
             up: cam.up().as_vec3(),
             back: cam.back().as_vec3(),
-            pixel: (crate::camera::FOV_DEG.to_radians() * 0.5).tan() * 2.0 / height,
+            pixel: tan_half_y * 2.0 / height,
+            tan_half_y,
             aspect: width / height,
         };
         state.focus = to_render(native.target);
+        cam_frustum = frustum.copied();
     }
-    let mut drawn_map = vec![None; battle.world.actors.len()];
-    let mut trailers = Vec::new();
+    let (ref mut drawn_map, ref mut drawn_gen, ref mut trailers) = *scratch;
+    *drawn_gen = drawn_gen.wrapping_add(1).max(1);
+    let dgen = *drawn_gen;
+    if drawn_map.len() < battle.world.actors.len() {
+        drawn_map.resize(battle.world.actors.len(), (0, Transform::IDENTITY));
+    }
+    trailers.clear();
     let is_night = crate::look::is_night();
     for (view, transform) in &drawn {
         if let Some(slot) = drawn_map.get_mut(view.id as usize) {
-            *slot = Some(transform);
+            *slot = (dgen, *transform);
             if is_night && let Some(pose) = view.trailer_matrix() {
                 trailers.push((view.id, pose));
             }
@@ -4039,7 +4295,8 @@ fn run(
         world: &battle.world,
         ground: ground.as_deref(),
         surface: terrain.as_deref().and_then(|q| q.surface.as_ref()),
-        drawn: &drawn_map,
+        drawn: drawn_map,
+        drawn_gen: dgen,
         local: battle.local,
     };
     let _ = frame.local;
@@ -4089,6 +4346,7 @@ fn run(
     }
     let t2 = Instant::now();
     // Fog of war: effects of actors the local player cannot see are hidden too.
+    // Dense ActorId-indexed check deduplicated per owner via generation stamp.
     let fog_key = (
         battle.world.tick,
         battle.world.fog.revision,
@@ -4100,22 +4358,37 @@ fn run(
     );
     if state.first_frame || battle.is_added() || state.last_fog_key != Some(fog_key) {
         state.last_fog_key = Some(fog_key);
-        let hidden: std::collections::HashSet<ActorId> = state
+        let n = battle.world.actors.len();
+        state.fog_hidden_vec.resize(n, false);
+        state.fog_next_vec.clear();
+        state.fog_next_vec.resize(n, false);
+        state.fog_checked_gen.resize(n, 0);
+        state.fog_gen = state.fog_gen.wrapping_add(1).max(1);
+        let fgen = state.fog_gen;
+        let checked = &mut state.fog_checked_gen;
+        let next = &mut state.fog_next_vec;
+        for a in state
             .decals
             .iter()
             .filter_map(|d| d.owner)
             .chain(state.models.iter().filter_map(|m| m.owner))
             .chain(state.effects.iter().filter_map(|e| e.owner))
             .chain(state.extrusions.iter().filter_map(|e| e.owner))
-            .filter(|&a| !crate::ui::fog::drawn(&battle, a))
-            .collect();
-        if hidden != state.fog_hidden {
-            state.fog_hidden = hidden;
+        {
+            let idx = a as usize;
+            if idx < n && checked[idx] != fgen {
+                checked[idx] = fgen;
+                next[idx] = !crate::ui::fog::drawn(&battle, a);
+            }
+        }
+        if state.fog_next_vec != state.fog_hidden_vec {
+            std::mem::swap(&mut state.fog_hidden_vec, &mut state.fog_next_vec);
             state.decals_dirty = true;
         }
     }
     for m in &mut state.models {
-        let show = (!m.nightonly || is_night) && !m.owner.is_some_and(|a| state.fog_hidden.contains(&a));
+        let show = (!m.nightonly || is_night)
+            && !m.owner.is_some_and(|a| state.fog_hidden_vec.get(a as usize).copied().unwrap_or(false));
         if show != m.visible {
             m.visible = show;
             spawn.commands.entity(m.entity).insert(if show { Visibility::Inherited } else { Visibility::Hidden });
@@ -4126,7 +4399,7 @@ fn run(
     state.step(dt, particle_dt, &frame, &mut spawn, &mut transforms);
     state.flush_pending(&frame, &mut spawn, &mut views);
     let t3 = Instant::now();
-    let quads = state.draw(&battle, &trailers, &mut spawn, &mut transforms);
+    let quads = state.draw(&battle, cam_frustum.as_ref(), trailers, &mut spawn, &mut transforms);
     let t4 = Instant::now();
     for (k, d) in [t1 - t0, t2 - t1, t3 - t2, t4 - t3].into_iter().enumerate() {
         stats.phases[k] += d.as_secs_f32() * 1e6;
@@ -4433,6 +4706,27 @@ mod state_stop_tests {
         world.actors[id as usize].alive = false;
         assert!(!active(&world, "structure_normal"));
         assert!(active(&world, "dead"));
+        let all_bits = state_bit("structure_normal").unwrap() | state_bit("dead").unwrap() | state_bit("construction").unwrap() | state_bit("active_construction").unwrap();
+        assert_eq!(eval_state_mask(&world, &world.actors[id as usize], all_bits), state_bit("dead").unwrap());
+    }
+
+    #[test]
+    fn fx_part_frames_uploads_lazily_on_first_display() {
+        let tri = || {
+            let mut m = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::RENDER_WORLD);
+            m.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+            m.insert_indices(bevy::mesh::Indices::U32(vec![0, 1, 2]));
+            m
+        };
+        let mut meshes = Assets::<Mesh>::default();
+        let part = FxPartFrames::new(vec![tri(), tri(), tri()], Handle::default());
+        assert_eq!(meshes.len(), 0);
+        let h0 = part.frame(0, &mut meshes).unwrap();
+        assert_eq!(meshes.len(), 1);
+        assert_eq!(part.frame(0, &mut meshes).unwrap().id(), h0.id());
+        let h2 = part.frame(99, &mut meshes).unwrap();
+        assert_ne!(h2.id(), h0.id());
+        assert_eq!(meshes.len(), 2);
     }
 
     #[test]

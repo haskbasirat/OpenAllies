@@ -14,6 +14,7 @@ pub mod game_events;
 pub mod gamedata;
 pub mod glyphs;
 pub mod hud;
+pub mod modern;
 pub mod render;
 pub mod script;
 pub mod selection;
@@ -88,8 +89,10 @@ impl Plugin for UiPlugin {
             .init_resource::<Quit>()
             .init_resource::<order_marks::PointVfx>()
             .init_resource::<order_marks::Waypoints>()
+            .init_resource::<order_marks::ModernOrderLines>()
             .init_resource::<order_marks::Issued>()
             .init_resource::<zone_border::ZoneBorder>()
+            .add_plugins(modern::ModernUiPlugin)
             .add_systems(Last, (quit, long_frames, order_marks::drop_stale))
             .add_systems(Update, (script::run, front::frame, game_event_fx, minimap_update, portrait::update, names::place, render::update_camera, render::paint).chain())
             .add_systems(Update, selection::cursor.after(render::paint).after(crate::input::battle_input))
@@ -283,16 +286,13 @@ fn minimap_update(
     }
     let (Some(b), true) = (battle, front.page == front::Page::Game) else {
         draw.minimap = None;
+        draw.minimap_frustum_uv = None;
         return;
     };
     let rect = draw.list.commands.iter().find_map(|c| match &c.kind {
         aa_ui::draw::DrawKind::External { ve_type, rect, .. } if ve_type == "MiniMap" => Some(*rect),
         _ => None,
-    });
-    let Some(rect) = rect else {
-        draw.minimap = None;
-        return;
-    };
+    }).unwrap_or(aa_ui::layout::Rect::new(0.0, 0.0, 172.0, 172.0));
     let show_supply = front.ui.uvars.get_bool("ViewShowZoneFriendlySupply");
     art.terrain(&front.ui.store.root, &b, &mut images, minimap::target_pixels(&front.ui), show_supply);
     // 0x42EFEA..0x42F0BE: raycast each of the 4 frustum corners individually
@@ -313,6 +313,9 @@ fn minimap_update(
         }
         Some(out)
     })();
+    let mw = (b.world.map.width as f32 * b.world.map.cell_size).max(1.0);
+    let mh = (b.world.map.height as f32 * b.world.map.cell_size).max(1.0);
+    draw.minimap_frustum_uv = view.map(|corners| corners.map(|p| Vec2::new(p.x / mw, p.y / mh)));
     draw.minimap = minimap::draw(&front.ui, &mut art, &b, rect, view);
     draw.minimap_image = art.image.clone();
 }

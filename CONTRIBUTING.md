@@ -8,9 +8,8 @@ By taking part you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 1. **The original is the specification.** Every rule, number, screen and behaviour comes from the original game: its program (`AA.exe`) and its data files. If you don't know what the original does, find out before you write the code.
 2. **Show your evidence.** Cite the native function addresses (for example `0x4CA400`) your change follows, in a short code comment next to the code and in the pull request. For visible behaviour, a screenshot or a short description of the running original helps a lot.
-3. **No invented features.** Don't add mechanics, options, buttons or screens the original doesn't have, even good ones. Requests for new features will be closed. Ideas that make the original's limits go away, such as fixed-size pools or 32-bit memory limits, are welcome if gameplay stays the same.
-4. **Never commit the original game's files.** That means no art, audio, video, maps, rules data, executables, decompiled or disassembled code, memory dumps, traces or recordings of the original program, and no data extracted or converted from them. Tests and tools that need such files read them from the player's own installed copy, or from local, git-ignored folders made from it. `python research/check_public.py` scans for all of this: run it before every push.
-5. **Keep the game playable.** Each change should leave the game building and running. Large ports can land behind a switch until they work end to end.
+3. **Never commit the original game's files.** That means no art, audio, video, maps, rules data, executables, decompiled or disassembled code, memory dumps, traces or recordings of the original program, and no data extracted or converted from them. Tests and tools that need such files read them from the player's own installed copy, or from local, git-ignored folders made from it. `python research/check_public.py` scans for all of this: run it before every push.
+4. **Keep the game playable.** Each change should leave the game building and running. Large ports can land behind a switch until they work end to end.
 
 The detailed porting rules are in [`docs/NATIVE-PORT-RULES.md`](docs/NATIVE-PORT-RULES.md).
 
@@ -18,7 +17,7 @@ The detailed porting rules are in [`docs/NATIVE-PORT-RULES.md`](docs/NATIVE-PORT
 
 You need:
 
-- Windows 10 or 11 (x64) with a Vulkan or DirectX 12 driver; other platforms are planned;
+- Windows, macOS or Linux on x64 or ARM64, with a Vulkan, DirectX 12 or Metal driver;
 - a recent stable [Rust](https://rustup.rs/) toolchain (Rust 2024 edition);
 - your own installed copy of Axis & Allies (2004).
 

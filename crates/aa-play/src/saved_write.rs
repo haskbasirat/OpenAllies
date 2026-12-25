@@ -740,13 +740,17 @@ impl KingdomsChunk {
     /// - each stockpile of the list +1C4, from `KingdomBooks::stockpiled` (the restore
     ///   takes it from there);
     /// - the byte +23B stays as loaded: 0x4E6DB0 sets it to 1 at mission start and
-    ///   every kingdom record of the original's saves has 1, beaten ones included (a
-    ///   win or loss is +0x19C through 0x4E9720, not written from the world yet);
+    ///   every kingdom record of the original's saves has 1, beaten ones included;
+    /// - the word +0x19C (0 playing, 1 won, 2 defeated) follows `world.kingdoms[k].defeated`
+    ///   and `world.winner` when the kingdom's state changed since load;
+    /// - researched technologies (kind 1..=3 properties) are updated in place while
+    ///   preserving structure `TechnologyProperty` entries (kind = 0xa) and untouched
+    ///   entries verbatim;
     /// - the Commander's balance +0xC and each ability's last use +10 (-FLT_MAX for
     ///   never, 0x4C8650), from `special_ops::Commander`.
     ///
-    /// `Err` when the world holds what the record cannot say yet: a technology the
-    /// loaded properties list lacks, or a general the loaded record has no state for.
+    /// `Err` when the world holds what the record cannot say yet: a general the loaded
+    /// record has no state for.
     pub fn of_world(&self, world: &crate::world::World) -> Result<Self, String> {
         let mut out = self.clone();
         let majors = out.0.slots.iter().filter_map(|s| s.record.as_ref()).filter(|r| r.payload.word_190 == 0).count();
@@ -762,7 +766,16 @@ impl KingdomsChunk {
                 other - 1
             };
             let name = String::from_utf16_lossy(&r.thing.name_utf16);
-            world.kingdoms.get(k as usize).filter(|w| w.id == k).ok_or_else(|| format!("kingdom {name}: not in the world"))?;
+            let wk = world.kingdoms.get(k as usize).filter(|w| w.id == k).ok_or_else(|| format!("kingdom {name}: not in the world"))?;
+            if let Some(w19c) = r.payload.word_19c.as_mut() {
+                if wk.defeated {
+                    *w19c = 2;
+                } else if !wk.independent && world.winner.is_some_and(|w| w == wk.team) {
+                    *w19c = 1;
+                } else if *w19c == 1 || *w19c == 2 {
+                    *w19c = 0;
+                }
+            }
             let books = world.books.kingdom(k);
             for res in &mut r.payload.resources_1c4.values {
                 let id = String::from_utf16_lossy(&res.reference_utf16);
@@ -772,20 +785,75 @@ impl KingdomsChunk {
                     res.word = v.to_bits();
                 }
             }
-            let saved: Vec<String> = r
+            // Keep kind=0xa structure TechnologyProperty entries untouched and reconcile
+            // kind=1..=3 kingdom properties against `books.technologies` (skipping any
+            // entry sourced solely from a live structure actor).
+            let mut desired: Vec<String> = Vec::new();
+            if let Some(b) = books {
+                if !b.technology_sources.is_empty() {
+                    for (t, src) in &b.technology_sources {
+                        if src.is_none()
+                            && data.property(t).is_some()
+                            && !desired.iter().any(|d| d.eq_ignore_ascii_case(t))
+                        {
+                            desired.push(t.clone());
+                        }
+                    }
+                } else {
+                    for t in &b.technologies {
+                        if data.property(t).is_some()
+                            && !desired.iter().any(|d| d.eq_ignore_ascii_case(t))
+                        {
+                            desired.push(t.clone());
+                        }
+                    }
+                }
+            }
+            let existing_saved: Vec<String> = r
                 .payload
                 .properties
                 .iter()
                 .flat_map(|l| l.values.iter())
+                .filter(|p| p.word_08.is_some_and(|k| matches!(k, 1..=3)))
                 .map(|p| String::from_utf16_lossy(&p.reference_utf16))
                 .filter(|p| data.property(p).is_some())
                 .collect();
-            let held = books.map_or(&[][..], |b| &b.technologies[..]);
-            let same_techs = held.len() == saved.len()
-                && held.iter().all(|a| saved.iter().any(|b| a.eq_ignore_ascii_case(b)))
-                && saved.iter().all(|b| held.iter().any(|a| a.eq_ignore_ascii_case(b)));
+            let same_techs = desired.len() == existing_saved.len()
+                && desired.iter().all(|a| existing_saved.iter().any(|b| a.eq_ignore_ascii_case(b)))
+                && existing_saved.iter().all(|b| desired.iter().any(|a| a.eq_ignore_ascii_case(b)));
             if !same_techs {
-                return Err(format!("kingdom {name}: its technologies {held:?} are not the loaded {saved:?} (a property record is not written yet)"));
+                let template = r
+                    .payload
+                    .properties
+                    .as_ref()
+                    .and_then(|l| l.values.first())
+                    .map(|p| (p.version, p.byte_10, p.word_14))
+                    .unwrap_or((3, Some(0), Some(0)));
+                let list = r.payload.properties.get_or_insert_with(|| CountedList { serialized_count: 0, values: Vec::new() });
+                list.values.retain(|p| {
+                    if !p.word_08.is_some_and(|k| matches!(k, 1..=3)) {
+                        return true;
+                    }
+                    let id = String::from_utf16_lossy(&p.reference_utf16);
+                    desired.iter().any(|d| d.eq_ignore_ascii_case(&id))
+                });
+                for tech in &desired {
+                    let present = list.values.iter().any(|p| {
+                        p.word_08.is_some_and(|k| matches!(k, 1..=3))
+                            && String::from_utf16_lossy(&p.reference_utf16).eq_ignore_ascii_case(tech)
+                    });
+                    if !present {
+                        list.values.push(PropertyState {
+                            version: template.0,
+                            word_04: 0,
+                            word_08: Some(1),
+                            reference_utf16: units(tech),
+                            byte_10: template.1,
+                            word_14: template.2,
+                        });
+                    }
+                }
+                list.serialized_count = list.values.len() as u32;
             }
             if let Some(c) = world.special_ops.commanders.get(k as usize).filter(|c| c.general.is_some()) {
                 let state = r.payload.commander.as_mut().and_then(|c| c.state.as_mut()).ok_or_else(|| format!("kingdom {name}: a general without a saved Commander"))?;
@@ -1240,6 +1308,39 @@ impl Out {
         Some(())
     }
 
+    /// A saved AircraftComponent (slot 23, `55FEE0`), the inverse of
+    /// `aa_mapworld::saved_world::aircraft`. Supports zero-segment paths (path version 1,
+    /// five words) and matches the wire layout for version 0..=3.
+    pub fn aircraft(&mut self, a: &aa_mapworld::saved_world::SavedAircraft) -> Result<(), String> {
+        self.word(a.version);
+        if a.version > 0 {
+            if a.segments != 0 {
+                return Err("slot 23: non-empty aircraft path segments require raw bytes".into());
+            }
+            if a.path_words.len() != 5 {
+                return Err(format!("slot 23: expected 5 path words, got {}", a.path_words.len()));
+            }
+            self.byte(a.byte_10);
+            self.word(a.speed_fraction_bits);
+            self.word(a.turn_fraction_bits);
+            a.position_bits.iter().for_each(|&w| self.word(w));
+            self.word(1); // path version 1
+            self.word(0); // 0 segments
+            a.path_words.iter().for_each(|&w| self.word(w));
+            self.byte(a.byte_90);
+            if a.version < 2 {
+                self.word(0);
+            }
+            a.groups.iter().for_each(|&w| self.word(w));
+            if a.version < 3 {
+                self.byte(0);
+                self.byte(0);
+            }
+        }
+        self.updatable(&a.updatable);
+        Ok(())
+    }
+
     /// A ResourceVector (4CD3F0): version 0, the count, the values.
     fn resources(&mut self, v: &[u32]) {
         self.word(0);
@@ -1581,7 +1682,11 @@ pub fn thing_tail_over(t: &SavedThing, world_version: u32, over: Over<'_>) -> Re
                     return Err("slot 10: not written as saved".into());
                 }
             }
-            10 | 23 | 24 => return Err(format!("slot {slot}: the walk keeps only part of it")),
+            10 | 24 => return Err(format!("slot {slot}: the walk keeps only part of it")),
+            23 => match &t.aircraft {
+                Some(a) if a.segments == 0 => out.aircraft(a)?,
+                _ => return Err("slot 23: the walk keeps only part of it".into()),
+            },
             _ => {
                 let (s, c) = components.next().ok_or_else(|| format!("slot {slot}: not walked"))?;
                 if *s != slot {
@@ -1666,6 +1771,1001 @@ impl UpdatablesChunk {
         }
         out.0
     }
+
+    /// Encode the live scheduler queues (`world.sched.queues`) in the native five-queue
+    /// `UPDATABLES` file order (`DEFERRED`, `THINK`, `EVERY_TICK`, `EVERY_SECOND`,
+    /// `EVERY_FIVE_SECONDS`). Existing `Owner::Saved(id)` entries retain their table ids;
+    /// other owners receive deterministic sequential ids.
+    pub fn of_world(world: &crate::world::World, base_table_count: u32) -> Self {
+        use std::collections::BTreeMap;
+        let snaps = world.sched.queues.snapshot();
+        let mut map: BTreeMap<u64, u32> = BTreeMap::new();
+        let mut next_id = base_table_count.max(1);
+        for snap in &snaps {
+            for bucket in &snap.buckets {
+                for &(owner_key, _) in bucket {
+                    if let Some(crate::scheduler::Owner::Saved(id)) = crate::scheduler::Owner::from_key(owner_key) {
+                        map.entry(owner_key).or_insert(id);
+                        next_id = next_id.max(id.saturating_add(1));
+                    }
+                }
+            }
+        }
+        let order = [
+            crate::scheduler::DEFERRED,
+            crate::scheduler::THINK,
+            crate::scheduler::EVERY_TICK,
+            crate::scheduler::EVERY_SECOND,
+            crate::scheduler::EVERY_FIVE_SECONDS,
+        ];
+        let mut queues = Vec::with_capacity(order.len());
+        for qid in order {
+            let Some(snap) = snaps.iter().find(|s| s.id == qid) else {
+                queues.push(QueueWords { current: 0, buckets: vec![(0, Vec::new())] });
+                continue;
+            };
+            let mut buckets = Vec::with_capacity(snap.buckets.len());
+            for bucket in &snap.buckets {
+                let mut pairs = Vec::with_capacity(bucket.len());
+                for &(owner_key, data) in bucket {
+                    let id = *map.entry(owner_key).or_insert_with(|| {
+                        let assigned = next_id;
+                        next_id = next_id.saturating_add(1);
+                        assigned
+                    });
+                    pairs.push([id, data]);
+                }
+                buckets.push((pairs.len() as u32, pairs));
+            }
+            queues.push(QueueWords { current: snap.current as u32, buckets });
+        }
+        Self { table_count: next_id, queues }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Full TGCK v2 .RSG battle save writer and AA_STATE exact continuation chunk
+
+/// Name of the optional OpenAllies full-state chunk appended inside a saved `.RSG`
+/// (TGCK v2) archive so mid-battle saves round-trip every live system (aircraft
+/// sorties, projectiles, transports, fog bitmaps, triggers, queues, combat,
+/// economy, and RNG) with bit-exact `step()` continuation while keeping all 21
+/// standard original `.RSG` chunks intact.
+pub const AA_STATE_CHUNK: &str = "AA_STATE";
+
+/// Format version of [`LiveBattleState`].
+pub const AA_STATE_VERSION: u32 = 1;
+
+/// Write a TGCK version 2 chunk archive from `(name, raw_bytes)` entries.
+pub fn write_tgck(chunks: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend(b"TGCK");
+    out.extend(2u32.to_le_bytes());
+    out.extend((chunks.len() as u32).to_le_bytes());
+    let mut rows = Vec::with_capacity(chunks.len());
+    for (name, bytes) in chunks {
+        rows.push((name, out.len() as u64, bytes.len() as u64));
+        out.extend(bytes);
+    }
+    for (name, offset, len) in rows {
+        let mut field = [0u16; 32];
+        for (i, u) in name.encode_utf16().take(32).enumerate() {
+            field[i] = u;
+        }
+        out.extend(field.iter().flat_map(|u| u.to_le_bytes()));
+        for w in [offset, len, 0, len] {
+            out.extend(w.to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Bit-exact representation of a live `World` stored in the [`AA_STATE_CHUNK`] chunk.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct LiveBattleState {
+    pub version: u32,
+    pub session_started: bool,
+    pub tick: u64,
+    pub time_bits: u32,
+    /// `[tick, begin_bits, end_bits, step_bits]`.
+    pub clock: [u32; 4],
+    pub rng_state: u32,
+    pub winner: Option<u32>,
+    pub events: Vec<crate::world::Event>,
+    pub sai_orders: Vec<crate::world::Command>,
+    pub kingdoms: Vec<crate::world::Kingdom>,
+    pub actors: Vec<crate::world::Actor>,
+    pub orgs: Vec<crate::world::Organization>,
+    pub books: crate::books::Books,
+    pub doodad_breakable: Vec<(u32, [u32; 6])>,
+    pub combat: CombatSnapshot,
+    pub fog: FogSnapshot,
+    pub queues: Vec<QueueSnapshotMirror>,
+    pub special_ops: SpecialOpsSnapshot,
+    pub orders: OrdersSnapshot,
+    pub player_orders: PlayerOrdersSnapshot,
+    pub triggers: TriggersSnapshot,
+    pub ids: IdsSnapshot,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct TargetRefSnapshot {
+    pub org: bool,
+    pub id: u32,
+}
+
+impl From<crate::combat::TargetRef> for TargetRefSnapshot {
+    fn from(t: crate::combat::TargetRef) -> Self {
+        match t {
+            crate::combat::TargetRef::Org(o) => Self { org: true, id: o },
+            crate::combat::TargetRef::Actor(a) => Self { org: false, id: a },
+        }
+    }
+}
+
+impl TargetRefSnapshot {
+    pub fn into_target(self) -> crate::combat::TargetRef {
+        if self.org { crate::combat::TargetRef::Org(self.id) } else { crate::combat::TargetRef::Actor(self.id) }
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ProjectileSnapshot {
+    pub event_kind: u32,
+    pub shooter: u32,
+    pub weapon: usize,
+    pub target: Option<u32>,
+    pub origin_bits: [u32; 2],
+    pub launched_tick: u32,
+    pub point_bits: [u32; 2],
+    pub remaining_bits: u32,
+    pub gtid: Option<u32>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct TurretSnapshot {
+    pub yaw_bits: u32,
+    pub prev_bits: u32,
+    pub last_used_bits: u32,
+    pub active: bool,
+    pub aim_bits: Option<[u32; 2]>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct PerformerSnapshot {
+    pub state: Option<aa_combat::performer::Performer>,
+    pub current: bool,
+    pub last_ability: Option<usize>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct DefenderSnapshot {
+    pub intruders: Vec<TargetRefSnapshot>,
+    pub targets: Vec<(usize, Option<u32>)>,
+    pub engaged: Vec<(u32, TargetRefSnapshot)>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct BombardTargetSnapshot {
+    pub target: TargetRefSnapshot,
+    pub at_bits: u32,
+    pub timeout_bits: u32,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct TaskSnapshot {
+    pub kind: u8,
+    pub actor_target: Option<u32>,
+    pub point_bits: Option<[u32; 2]>,
+    pub def: Option<u32>,
+    pub facing_bits: Option<u32>,
+}
+
+impl From<&crate::combat::tasks::Task> for TaskSnapshot {
+    fn from(t: &crate::combat::tasks::Task) -> Self {
+        use crate::combat::tasks::Task;
+        use crate::world::AbilityTarget;
+        match *t {
+            Task::Bombard(AbilityTarget::Point(p)) => Self { kind: 0, actor_target: None, point_bits: Some([p.x.to_bits(), p.y.to_bits()]), def: None, facing_bits: None },
+            Task::Bombard(AbilityTarget::Actor(a)) => Self { kind: 1, actor_target: Some(a), point_bits: None, def: None, facing_bits: None },
+            Task::Repair(a) => Self { kind: 2, actor_target: Some(a), point_bits: None, def: None, facing_bits: None },
+            Task::Construct { def, at, facing } => Self { kind: 3, actor_target: None, point_bits: Some([at.x.to_bits(), at.y.to_bits()]), def: Some(def), facing_bits: Some(facing.to_bits()) },
+        }
+    }
+}
+
+impl TaskSnapshot {
+    pub fn into_task(self) -> Option<crate::combat::tasks::Task> {
+        use crate::combat::tasks::Task;
+        use crate::world::AbilityTarget;
+        use glam::Vec2;
+        match self.kind {
+            0 => {
+                let p = self.point_bits?;
+                Some(Task::Bombard(AbilityTarget::Point(Vec2::new(f32::from_bits(p[0]), f32::from_bits(p[1])))))
+            }
+            1 => Some(Task::Bombard(AbilityTarget::Actor(self.actor_target?))),
+            2 => Some(Task::Repair(self.actor_target?)),
+            3 => {
+                let p = self.point_bits?;
+                Some(Task::Construct {
+                    def: self.def?,
+                    at: Vec2::new(f32::from_bits(p[0]), f32::from_bits(p[1])),
+                    facing: f32::from_bits(self.facing_bits?),
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct AimSnapshot {
+    pub kind: u8,
+    pub actor: Option<u32>,
+    pub point_bits: Option<[u32; 2]>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct OrgCombatSnapshot {
+    pub initialized: bool,
+    pub or_list_gtids: Vec<u32>,
+    pub or_list_refreshed_bits: u32,
+    pub saved_morale_living: Option<i32>,
+    pub destroyed: bool,
+    pub engage: Vec<(TargetRefSnapshot, i32)>,
+    pub explicit: Option<TargetRefSnapshot>,
+    pub kill_is_move: bool,
+    pub move_is_kill: bool,
+    pub saved_order: Option<crate::world::Order>,
+    pub auto_order: Option<crate::world::Order>,
+    pub pending_targets: Vec<TargetRefSnapshot>,
+    pub seen_order: Option<crate::world::Order>,
+    pub previous_order: crate::world::Order,
+    pub next_think_bits: u32,
+    pub next_sleep_think_bits: u32,
+    pub position_bits: [u32; 2],
+    pub living: i32,
+    pub slots: i32,
+    pub current_combat_value_bits: u32,
+    pub maximum_combat_value_bits: u32,
+    pub engaged_by: Vec<u32>,
+    pub defended_by: Vec<u32>,
+    pub behavior_8d: bool,
+    pub rescan_8e: bool,
+    pub zoc_rescan: bool,
+    pub pending_rout: Option<bool>,
+    pub bombarding: Vec<BombardTargetSnapshot>,
+    pub attacked_by: Vec<TargetRefSnapshot>,
+    pub morale_max_bits: u32,
+    pub breakpoint_bits: u32,
+    pub engaged_latch: bool,
+    pub engage_latch: bool,
+    pub attack_efficiency_bits: u32,
+    pub attack_efficiency_desired_bits: u32,
+    pub eff_actual_locked: bool,
+    pub actual_eff_state: bool,
+    pub exhausted: bool,
+    pub targeted_state: bool,
+    pub routing: Option<(u32, Option<[u32; 2]>, u32)>,
+    pub reform: Option<(u32, u32)>,
+    pub exhausted_state: bool,
+    pub level: usize,
+    pub rest_since_bits: Option<u32>,
+    pub entrenched: bool,
+    pub last_hit: Option<(u32, u32)>,
+    pub action_mask_morale_bits: Option<u32>,
+    pub task: Option<TaskSnapshot>,
+    pub task_order: Option<crate::world::Order>,
+    pub task_think_bits: u32,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ActorCombatSnapshot {
+    pub initialized: bool,
+    pub max_health_bits: u32,
+    pub last_hit: Option<(u32, u32)>,
+    pub ready_at_bits: u32,
+    pub next_think_bits: u32,
+    pub queued_death: bool,
+    pub died_at_bits: Option<u32>,
+    pub dead_at_bits: u32,
+    pub remove_at_bits: u32,
+    pub last_damage: Option<(u32, Option<u32>)>,
+    pub death_clip: Option<usize>,
+    pub targeted: bool,
+    pub defended_by: Vec<u32>,
+    pub defender: DefenderSnapshot,
+    pub performer_value_bits: u32,
+    pub bombarding: Vec<BombardTargetSnapshot>,
+    pub attacked_by: Vec<TargetRefSnapshot>,
+    pub history: Vec<(u32, u32)>,
+    pub roe_retry_at_bits: u32,
+    pub turrets: Vec<TurretSnapshot>,
+    pub performer: PerformerSnapshot,
+    pub engage_target: Option<TargetRefSnapshot>,
+    pub task: Option<TaskSnapshot>,
+    pub task_order: Option<crate::world::Order>,
+    pub task_think_bits: u32,
+    pub aim: Option<AimSnapshot>,
+    pub recharge_tick: Vec<u32>,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct CombatSnapshot {
+    pub projectiles: Vec<ProjectileSnapshot>,
+    pub orgs: Vec<OrgCombatSnapshot>,
+    pub actors: Vec<ActorCombatSnapshot>,
+}
+
+/// Clone/serde mirror of `aa_world::queues::QueueSnapshot`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct QueueSnapshotMirror {
+    pub id: u8,
+    pub deferred: bool,
+    pub current: usize,
+    pub last_end_bits: u32,
+    pub buckets: Vec<Vec<(u64, u32)>>,
+}
+
+/// Bit-exact serde mirror of `crate::zones::Memory`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MemorySnapshot {
+    pub def: u32,
+    pub pos_bits: [u32; 3],
+    pub facing_bits: u32,
+    pub kingdom: Option<u32>,
+    pub health_bits: u32,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct FogSnapshot {
+    pub mode: Option<u8>,
+    pub width: i32,
+    pub height: i32,
+    pub tile_bits: u32,
+    pub revision: u64,
+    pub fog_on: bool,
+    /// Per-tile fog word: bits 0..15 explored per kingdom, bits 16..31 visible per kingdom.
+    pub tiles: Vec<u32>,
+    /// Per-kingdom fog memory ghost records (`(actor_id, MemorySnapshot)`).
+    pub memory: Vec<Vec<(u32, MemorySnapshot)>>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SummonedSnapshot {
+    pub org: bool,
+    pub id: u32,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct CommanderSnapshot {
+    pub general: Option<usize>,
+    pub experience_bits: u32,
+    pub maximum_bits: u32,
+    pub last_use_bits: Vec<Option<u32>>,
+    pub summoned: Vec<Vec<SummonedSnapshot>>,
+    pub use_count: Vec<u32>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct EnchantmentSourceSnapshot {
+    pub special_op: Option<(usize, usize, usize)>,
+    pub weapon: Option<crate::special_ops::Enchantment>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct EnchantedSnapshot {
+    pub target_org: bool,
+    pub target_id: u32,
+    pub kingdom: Option<u32>,
+    pub source: EnchantmentSourceSnapshot,
+    pub created_bits: u32,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct PendingOpSnapshot {
+    pub kingdom: u32,
+    pub general: usize,
+    pub ability: usize,
+    pub at_bits: u32,
+    pub center_bits: [u32; 2],
+    pub target: Option<(bool, u32)>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ModsSnapshot {
+    pub av_bits: u32,
+    pub av_melee_bits: u32,
+    pub av_ranged_bits: u32,
+    pub dv_bits: u32,
+    pub health_bits: u32,
+    pub speed_bits: u32,
+    pub recharge_bits: u32,
+    pub resupply_bits: u32,
+    pub resist_bits: Vec<u32>,
+    pub immune: Vec<Option<String>>,
+    pub ability_effects: Vec<(String, crate::special_ops::OpEffect)>,
+    pub periodic_damage: Vec<(u32, u32)>,
+    pub periodic_heal_bits: u32,
+    pub periodic_heals_bits: Vec<u32>,
+    pub flags: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct SpecialOpsSnapshot {
+    pub commanders: Vec<CommanderSnapshot>,
+    pub enchantments: Vec<EnchantedSnapshot>,
+    pub pending: Vec<PendingOpSnapshot>,
+    pub mods: Vec<ModsSnapshot>,
+    pub org_mods: Vec<ModsSnapshot>,
+    pub uncontrollable: Vec<u32>,
+    pub starting_experience_bits: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct OrdersSnapshot {
+    pub orgs: Vec<(u32, u8, Option<crate::world::Order>)>,
+    pub next_aux_bits: Option<[u32; 2]>,
+    pub move_onto: Vec<u32>,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct PlayerOrdersSnapshot {
+    pub desired_formations: Vec<(u32, Option<usize>)>,
+    pub current_formation: Vec<(u32, Option<usize>)>,
+    pub rally_points: Vec<(u32, [u32; 2])>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ObjectiveSnapshot {
+    pub id: String,
+    pub text: String,
+    pub state: u32,
+    pub primary: bool,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct TriggersSnapshot {
+    pub mission_results: Vec<(u32, u32)>,
+    pub trigger_states: Vec<(u32, String, bool)>,
+    pub objectives: Vec<(u32, Vec<ObjectiveSnapshot>)>,
+    pub counter_bits: Option<[u32; 2]>,
+    pub cutscene: bool,
+    pub weather: Option<String>,
+    pub sun: Option<([[u32; 3]; 3], u32)>,
+    pub notes: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct IdsSnapshot {
+    pub next_slot: u16,
+    pub highest_slot: i32,
+    pub generations: Vec<u16>,
+    pub kingdom_slots: Vec<(u32, usize)>,
+    pub placed_gtids: Vec<(usize, u32)>,
+    pub actor_gtids: Vec<(u32, u32)>,
+    pub org_gtids: Vec<(u32, u32)>,
+    pub transient_gtids: Vec<(u32, u32)>,
+}
+
+fn snapshot_mods(m: &crate::special_ops::Mods) -> ModsSnapshot {
+    ModsSnapshot {
+        av_bits: m.av.to_bits(),
+        av_melee_bits: m.av_melee.to_bits(),
+        av_ranged_bits: m.av_ranged.to_bits(),
+        dv_bits: m.dv.to_bits(),
+        health_bits: m.health.to_bits(),
+        speed_bits: m.speed.to_bits(),
+        recharge_bits: m.recharge.to_bits(),
+        resupply_bits: m.resupply.to_bits(),
+        resist_bits: m.resist.iter().map(|v| v.to_bits()).collect(),
+        immune: m.immune.clone(),
+        ability_effects: m.ability_effects.clone(),
+        periodic_damage: m.periodic_damage.iter().map(|&(t, v)| (t, v.to_bits())).collect(),
+        periodic_heal_bits: m.periodic_heal.to_bits(),
+        periodic_heals_bits: m.periodic_heals.iter().map(|v| v.to_bits()).collect(),
+        flags: m.flags.clone(),
+    }
+}
+
+impl LiveBattleState {
+    /// Capture the full live state of `world` into a deterministic serializable snapshot.
+    pub fn from_world(world: &crate::world::World) -> Self {
+        let projectiles = world
+            .combat
+            .projectiles
+            .iter()
+            .map(|p| ProjectileSnapshot {
+                event_kind: p.event_kind,
+                shooter: p.shooter,
+                weapon: p.weapon,
+                target: p.target,
+                origin_bits: [p.origin.x.to_bits(), p.origin.y.to_bits()],
+                launched_tick: p.launched_tick,
+                point_bits: [p.point.x.to_bits(), p.point.y.to_bits()],
+                remaining_bits: p.remaining.to_bits(),
+                gtid: p.thing.map(|g| g.raw()),
+            })
+            .collect();
+        let org_combat = world
+            .combat
+            .orgs
+            .iter()
+            .map(|o| OrgCombatSnapshot {
+                initialized: o.initialized,
+                or_list_gtids: o.or_list.gtids.clone(),
+                or_list_refreshed_bits: o.or_list.refreshed_bits,
+                saved_morale_living: o.saved_morale_living,
+                destroyed: o.destroyed,
+                engage: o.engage.iter().map(|e| (e.target.into(), e.priority)).collect(),
+                explicit: o.explicit.map(Into::into),
+                kill_is_move: o.kill_is_move,
+                move_is_kill: o.move_is_kill,
+                saved_order: o.saved_order.clone(),
+                auto_order: o.auto_order.clone(),
+                pending_targets: o.pending_targets.iter().copied().map(Into::into).collect(),
+                seen_order: o.seen_order.clone(),
+                previous_order: o.previous_order.clone(),
+                next_think_bits: o.next_think.to_bits(),
+                next_sleep_think_bits: o.next_sleep_think.to_bits(),
+                position_bits: [o.position.x.to_bits(), o.position.y.to_bits()],
+                living: o.living,
+                slots: o.slots,
+                current_combat_value_bits: o.current_combat_value.to_bits(),
+                maximum_combat_value_bits: o.maximum_combat_value.to_bits(),
+                engaged_by: o.engaged_by.clone(),
+                defended_by: o.defended_by.clone(),
+                behavior_8d: o.behavior_8d,
+                rescan_8e: o.rescan_8e,
+                zoc_rescan: o.zoc_rescan,
+                pending_rout: o.pending_rout,
+                bombarding: o
+                    .bombarding
+                    .iter()
+                    .map(|b| BombardTargetSnapshot { target: b.target.into(), at_bits: b.at.to_bits(), timeout_bits: b.timeout.to_bits() })
+                    .collect(),
+                attacked_by: o.attacked_by.iter().copied().map(Into::into).collect(),
+                morale_max_bits: o.morale_max.to_bits(),
+                breakpoint_bits: o.breakpoint.to_bits(),
+                engaged_latch: o.engaged_latch,
+                engage_latch: o.engage_latch,
+                attack_efficiency_bits: o.attack_efficiency.to_bits(),
+                attack_efficiency_desired_bits: o.attack_efficiency_desired.to_bits(),
+                eff_actual_locked: o.eff_actual_locked,
+                actual_eff_state: o.actual_eff_state,
+                exhausted: o.exhausted,
+                targeted_state: o.targeted_state,
+                routing: o.routing.as_ref().map(|r| (r.since.to_bits(), r.destination.map(|d| [d.x.to_bits(), d.y.to_bits()]), r.next_think.to_bits())),
+                reform: o.reform.as_ref().map(|r| (r.since.to_bits(), r.next_think.to_bits())),
+                exhausted_state: o.exhausted_state,
+                level: o.level,
+                rest_since_bits: o.rest_since.map(f32::to_bits),
+                entrenched: o.entrenched,
+                last_hit: o.last_hit.map(|(a, t)| (a, t.to_bits())),
+                action_mask_morale_bits: o.action_mask_morale.map(f32::to_bits),
+                task: o.task.as_ref().map(Into::into),
+                task_order: o.task_order.clone(),
+                task_think_bits: o.task_think.to_bits(),
+            })
+            .collect();
+        let actor_combat = world
+            .combat
+            .actors
+            .iter()
+            .map(|a| ActorCombatSnapshot {
+                initialized: a.initialized,
+                max_health_bits: a.max_health.to_bits(),
+                last_hit: a.last_hit.map(|(s, t)| (s, t.to_bits())),
+                ready_at_bits: a.ready_at.to_bits(),
+                next_think_bits: a.next_think.to_bits(),
+                queued_death: a.queued_death,
+                died_at_bits: a.died_at.map(f32::to_bits),
+                dead_at_bits: a.dead_at.to_bits(),
+                remove_at_bits: a.remove_at.to_bits(),
+                last_damage: a.last_damage.map(|(amt, dt)| (amt.to_bits(), dt)),
+                death_clip: a.death_clip,
+                targeted: a.targeted,
+                defended_by: a.defended_by.clone(),
+                defender: DefenderSnapshot {
+                    intruders: a.defender.intruders.iter().copied().map(Into::into).collect(),
+                    targets: a.defender.targets.clone(),
+                    engaged: a.defender.engaged.iter().map(|&(id, t)| (id, t.into())).collect(),
+                },
+                performer_value_bits: a.performer_value.to_bits(),
+                bombarding: a
+                    .bombarding
+                    .iter()
+                    .map(|b| BombardTargetSnapshot { target: b.target.into(), at_bits: b.at.to_bits(), timeout_bits: b.timeout.to_bits() })
+                    .collect(),
+                attacked_by: a.attacked_by.iter().copied().map(Into::into).collect(),
+                history: a.history.iter().map(|&(t, amt)| (t.to_bits(), amt.to_bits())).collect(),
+                roe_retry_at_bits: a.roe_retry_at.to_bits(),
+                turrets: a
+                    .turrets
+                    .iter()
+                    .map(|t| TurretSnapshot {
+                        yaw_bits: t.yaw.to_bits(),
+                        prev_bits: t.prev.to_bits(),
+                        last_used_bits: t.last_used.to_bits(),
+                        active: t.active,
+                        aim_bits: t.aim.map(|p| [p.x.to_bits(), p.y.to_bits()]),
+                    })
+                    .collect(),
+                performer: PerformerSnapshot {
+                    state: a.performer.state.clone(),
+                    current: a.performer.current,
+                    last_ability: a.performer.last_ability,
+                },
+                engage_target: a.engage_target.map(Into::into),
+                task: a.task.as_ref().map(Into::into),
+                task_order: a.task_order.clone(),
+                task_think_bits: a.task_think.to_bits(),
+                aim: a.aim.map(|aim| match aim {
+                    crate::combat::tasks::Aim::Point(p) => AimSnapshot { kind: 0, actor: None, point_bits: Some([p.x.to_bits(), p.y.to_bits()]) },
+                    crate::combat::tasks::Aim::Actor(id) => AimSnapshot { kind: 1, actor: Some(id), point_bits: None },
+                    crate::combat::tasks::Aim::Repair(id) => AimSnapshot { kind: 2, actor: Some(id), point_bits: None },
+                }),
+                recharge_tick: a.recharge_tick.clone(),
+            })
+            .collect();
+        let fog = FogSnapshot {
+            mode: world.fog.mode.map(|m| match m {
+                crate::fog::FogMode::None => 0,
+                crate::fog::FogMode::Explored => 1,
+                crate::fog::FogMode::Full => 2,
+            }),
+            width: world.fog.width,
+            height: world.fog.height,
+            tile_bits: world.fog.tile.to_bits(),
+            revision: world.fog.revision,
+            fog_on: world.fog.engine.as_ref().is_none_or(|e| e.parts.fog_on),
+            tiles: world.fog.engine.as_ref().map_or_else(Vec::new, |e| e.map.tiles.iter().map(|t| t.fog).collect()),
+            memory: world
+                .fog
+                .engine
+                .as_ref()
+                .map_or_else(Vec::new, |e| {
+                    e.parts
+                        .memory
+                        .iter()
+                        .map(|m| {
+                            m.iter()
+                                .map(|(&a, mem)| {
+                                    (
+                                        a,
+                                        MemorySnapshot {
+                                            def: mem.def,
+                                            pos_bits: [mem.pos.x.to_bits(), mem.pos.y.to_bits(), mem.pos.z.to_bits()],
+                                            facing_bits: mem.facing.to_bits(),
+                                            kingdom: mem.kingdom,
+                                            health_bits: mem.health.to_bits(),
+                                        },
+                                    )
+                                })
+                                .collect()
+                        })
+                        .collect()
+                }),
+        };
+        let doodad_breakable = world
+            .books
+            .doodad_breakable
+            .iter()
+            .map(|(&idx, bw)| {
+                (
+                    idx,
+                    [
+                        bw.state,
+                        bw.time.to_bits(),
+                        bw.grow_start.to_bits(),
+                        bw.direction[0].to_bits(),
+                        bw.direction[1].to_bits(),
+                        bw.scale.to_bits(),
+                    ],
+                )
+            })
+            .collect();
+        let special_ops = SpecialOpsSnapshot {
+            commanders: world
+                .special_ops
+                .commanders
+                .iter()
+                .map(|c| CommanderSnapshot {
+                    general: c.general,
+                    experience_bits: c.experience.to_bits(),
+                    maximum_bits: c.maximum.to_bits(),
+                    last_use_bits: c.last_use.iter().map(|t| t.map(f32::to_bits)).collect(),
+                    summoned: c
+                        .summoned
+                        .iter()
+                        .map(|list| {
+                            list.iter()
+                                .map(|s| match *s {
+                                    crate::special_ops::Summoned::Actor(a) => SummonedSnapshot { org: false, id: a },
+                                    crate::special_ops::Summoned::Org(o) => SummonedSnapshot { org: true, id: o },
+                                })
+                                .collect()
+                        })
+                        .collect(),
+                    use_count: c.use_count.clone(),
+                })
+                .collect(),
+            enchantments: world
+                .special_ops
+                .enchantments
+                .iter()
+                .map(|e| {
+                    let (target_org, target_id) = match e.target {
+                        crate::special_ops::OpTarget::Org(o) => (true, o),
+                        crate::special_ops::OpTarget::Actor(a) => (false, a),
+                    };
+                    let source = match &e.source {
+                        crate::special_ops::EnchantmentSource::SpecialOp { general, ability, effect } => {
+                            EnchantmentSourceSnapshot { special_op: Some((*general, *ability, *effect)), weapon: None }
+                        }
+                        crate::special_ops::EnchantmentSource::Weapon(enc) => {
+                            EnchantmentSourceSnapshot { special_op: None, weapon: Some((**enc).clone()) }
+                        }
+                    };
+                    EnchantedSnapshot { target_org, target_id, kingdom: e.kingdom, source, created_bits: e.created.to_bits() }
+                })
+                .collect(),
+            pending: world
+                .special_ops
+                .pending
+                .iter()
+                .map(|p| match *p {
+                    crate::special_ops::Pending::Impact { kingdom, general, ability, at, center, target } => PendingOpSnapshot {
+                        kingdom,
+                        general,
+                        ability,
+                        at_bits: at.to_bits(),
+                        center_bits: [center.x.to_bits(), center.y.to_bits()],
+                        target: target.map(|t| match t {
+                            crate::special_ops::OpTarget::Org(o) => (true, o),
+                            crate::special_ops::OpTarget::Actor(a) => (false, a),
+                        }),
+                    },
+                })
+                .collect(),
+            mods: world.special_ops.mods.iter().map(snapshot_mods).collect(),
+            org_mods: world.special_ops.org_mods.iter().map(snapshot_mods).collect(),
+            uncontrollable: world.special_ops.uncontrollable.clone(),
+            starting_experience_bits: world.special_ops.starting_experience.map(f32::to_bits),
+        };
+        let orders = OrdersSnapshot {
+            orgs: world
+                .orders
+                .orgs
+                .iter()
+                .map(|(&o, m)| match m {
+                    crate::orders::MindState::Guard => (o, 0, None),
+                    crate::orders::MindState::Retreat { order } => (o, 1, Some(order.clone())),
+                    crate::orders::MindState::Explore => (o, 2, None),
+                })
+                .collect(),
+            next_aux_bits: world.orders.next_aux.map(|v| [v.x.to_bits(), v.y.to_bits()]),
+            move_onto: world.orders.move_onto.clone(),
+        };
+        let desired_formations = world
+            .orgs
+            .iter()
+            .filter(|o| o.alive)
+            .map(|o| (o.id, crate::player_orders::desired_formation(world, o.id)))
+            .collect();
+        let current_formation = world.player_orders.current_formation.iter().map(|(&o, &f)| (o, f)).collect();
+        let rally_points = world
+            .actors
+            .iter()
+            .filter_map(|a| crate::player_orders::rally_point(world, a.id).map(|p| (a.id, [p.x.to_bits(), p.y.to_bits()])))
+            .collect();
+        let player_orders = PlayerOrdersSnapshot { desired_formations, current_formation, rally_points };
+        let mission_results = world
+            .kingdoms
+            .iter()
+            .map(|k| (k.id, crate::triggers::mission_result(world, k.id)))
+            .collect();
+        let objectives = world
+            .kingdoms
+            .iter()
+            .map(|k| {
+                let list = crate::triggers::objectives(world, k.id)
+                    .into_iter()
+                    .map(|o| ObjectiveSnapshot { id: o.key, text: o.text, state: o.state, primary: o.primary })
+                    .collect();
+                (k.id, list)
+            })
+            .collect();
+        let triggers = TriggersSnapshot {
+            mission_results,
+            trigger_states: crate::triggers::trigger_states(world),
+            objectives,
+            counter_bits: crate::triggers::counter(world).map(|(a, b)| [a.to_bits(), b.to_bits()]),
+            cutscene: crate::triggers::cutscene(world),
+            weather: crate::triggers::weather(world),
+            sun: crate::triggers::sun(world).map(|(c, a)| (c.map(|row| row.map(f32::to_bits)), a.to_bits())),
+            notes: world.triggers.notes.clone(),
+        };
+        let highest = world.ids.highest_slot().max(0) as u32;
+        let generations = (0..highest).map(|s| world.ids.generation_at(s as u16)).collect();
+        let kingdom_slots = world
+            .kingdoms
+            .iter()
+            .filter_map(|k| world.ids.kingdom_slot(k.id).map(|s| (k.id, s)))
+            .collect();
+        let mut placed_gtids = Vec::new();
+        let mut actor_gtids = Vec::new();
+        let mut org_gtids = Vec::new();
+        let mut transient_gtids = Vec::new();
+        for (gtid, thing) in world.ids.iter() {
+            match thing {
+                crate::ids::Thing::Placed(i) => placed_gtids.push((i, gtid.raw())),
+                crate::ids::Thing::Actor(a) => actor_gtids.push((a, gtid.raw())),
+                crate::ids::Thing::Org(o) => org_gtids.push((o, gtid.raw())),
+                crate::ids::Thing::Transient(def) => transient_gtids.push((gtid.raw(), def)),
+                _ => {}
+            }
+        }
+        let ids = IdsSnapshot {
+            next_slot: world.ids.next_slot(),
+            highest_slot: world.ids.highest_slot(),
+            generations,
+            kingdom_slots,
+            placed_gtids,
+            actor_gtids,
+            org_gtids,
+            transient_gtids,
+        };
+        Self {
+            version: AA_STATE_VERSION,
+            session_started: world.session_started,
+            tick: world.tick,
+            time_bits: world.time.to_bits(),
+            clock: [world.clock.tick, world.clock.begin.0, world.clock.end.0, world.clock.step.0],
+            rng_state: world.native_rng.state,
+            winner: world.winner,
+            events: world.events.clone(),
+            sai_orders: world.sai_orders.clone(),
+            kingdoms: world.kingdoms.clone(),
+            actors: world.actors.clone(),
+            orgs: world.orgs.clone(),
+            books: world.books.clone(),
+            doodad_breakable,
+            combat: CombatSnapshot { projectiles, orgs: org_combat, actors: actor_combat },
+            fog,
+            queues: world
+                .sched
+                .queues
+                .snapshot()
+                .into_iter()
+                .map(|q| QueueSnapshotMirror {
+                    id: q.id,
+                    deferred: matches!(q.kind, aa_world::queues::Kind::Deferred),
+                    current: q.current,
+                    last_end_bits: q.last_end_bits,
+                    buckets: q.buckets,
+                })
+                .collect(),
+            special_ops,
+            orders,
+            player_orders,
+            triggers,
+            ids,
+        }
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(self).map_err(|e| format!("encode AA_STATE: {e}"))
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        let state: Self = serde_json::from_slice(bytes).map_err(|e| format!("decode AA_STATE: {e}"))?;
+        if state.version != AA_STATE_VERSION {
+            return Err(format!("unsupported AA_STATE version {} (expected {AA_STATE_VERSION})", state.version));
+        }
+        Ok(state)
+    }
+}
+
+/// Save a live battle `world` into a complete TGCK v2 `.RSG` archive, updating the
+/// native chunks (`GWORLD`, `IDMGR`, `KINGDOMS`, `DYNAMIC_THINGS`,
+/// `DYNAMIC_THINGS_INDEX`, `UPDATABLES`) from the world while preserving all other
+/// standard chunks from `base_rsg`, and appending the [`AA_STATE_CHUNK`] chunk for
+/// full deterministic continuation across save -> load -> `step()`.
+pub fn save_rsg(world: &crate::world::World, base_rsg: &[u8]) -> Result<Vec<u8>, String> {
+    let archive = MapArchive::from_bytes(base_rsg.to_vec()).map_err(|e| format!("base RSG: {e}"))?;
+    let loaded_gworld = archive
+        .decode_chunk("GWORLD", 1 << 30)
+        .ok()
+        .and_then(|c| WorldState::decode(&c).ok())
+        .and_then(|s| GworldWords::of_state(&s))
+        .unwrap_or(GworldWords {
+            stream: world.native_rng.state,
+            tick: world.clock.tick,
+            begin: world.clock.begin.0,
+            end: world.clock.end.0,
+            step: world.clock.step.0,
+            next_gplayer_id: 0,
+            next_camera_id: 0,
+            next_area_id: 0,
+            next_structure_queue_item_id: world.books.next_item,
+            map_status: 2,
+            mission_state: if world.winner.is_some() {
+                MISSION_ENDED
+            } else if world.session_started {
+                MISSION_RUNNING
+            } else {
+                0
+            },
+        });
+    let gworld = GworldWords::of_world(world, &loaded_gworld).encode();
+    let idmgr = IdmgrWords::of_world(world).encode().ok_or("IDMGR generation count mismatch")?;
+    let kingdoms = archive
+        .decode_chunk("KINGDOMS", 1 << 30)
+        .ok()
+        .and_then(|c| KingdomsChunk::decode(&c, GWORLD_VERSION))
+        .and_then(|k| k.of_world(world).ok())
+        .and_then(|k| k.encode());
+    let things = ThingsChunk::decode(&archive).map(|t| t.of_world(world, GWORLD_VERSION));
+    let base_table = archive
+        .decode_chunk("UPDATABLES", 1 << 30)
+        .ok()
+        .and_then(|c| UpdatablesChunk::decode(&c.bytes))
+        .map_or(1, |u| u.table_count);
+    let updatables = UpdatablesChunk::of_world(world, base_table).encode();
+
+    let mut chunks = Vec::with_capacity(CHUNKS.len() + 1);
+    for (name, _) in CHUNKS {
+        let bytes = match name {
+            "GWORLD" => gworld.clone(),
+            "IDMGR" => idmgr.clone(),
+            "KINGDOMS" if kingdoms.is_some() => kingdoms.clone().unwrap_or_default(),
+            "DYNAMIC_THINGS" if things.is_some() => things.as_ref().map(|t| t.data.clone()).unwrap_or_default(),
+            "DYNAMIC_THINGS_INDEX" if things.is_some() => things.as_ref().map(|t| t.index.clone()).unwrap_or_default(),
+            "UPDATABLES" => updatables.clone(),
+            _ => archive.decode_chunk(name, 1 << 30).map(|c| c.bytes).unwrap_or_default(),
+        };
+        chunks.push((name.to_string(), bytes));
+    }
+    let aa_state = LiveBattleState::from_world(world).encode()?;
+    chunks.push((AA_STATE_CHUNK.to_string(), aa_state));
+    Ok(write_tgck(&chunks))
+}
+
+/// Save a live battle `world` (including synthetic test worlds that have no base `.RMP`
+/// / `.RSG` archive) into a minimal valid TGCK v2 `.RSG` archive containing `GWORLD`,
+/// `IDMGR`, `UPDATABLES`, and [`AA_STATE_CHUNK`].
+pub fn save_rsg_minimal(world: &crate::world::World) -> Result<Vec<u8>, String> {
+    let gworld = GworldWords {
+        stream: world.native_rng.state,
+        tick: world.clock.tick,
+        begin: world.clock.begin.0,
+        end: world.clock.end.0,
+        step: world.clock.step.0,
+        next_gplayer_id: 0,
+        next_camera_id: 0,
+        next_area_id: 0,
+        next_structure_queue_item_id: world.books.next_item,
+        map_status: 2,
+        mission_state: if world.winner.is_some() {
+            MISSION_ENDED
+        } else if world.session_started {
+            MISSION_RUNNING
+        } else {
+            0
+        },
+    }
+    .encode();
+    let idmgr = IdmgrWords::of_world(world).encode().ok_or("IDMGR generation count mismatch")?;
+    let updatables = UpdatablesChunk::of_world(world, 1).encode();
+    let aa_state = LiveBattleState::from_world(world).encode()?;
+    Ok(write_tgck(&[
+        ("GWORLD".to_string(), gworld),
+        ("IDMGR".to_string(), idmgr),
+        ("UPDATABLES".to_string(), updatables),
+        (AA_STATE_CHUNK.to_string(), aa_state),
+    ]))
 }
 
 #[cfg(test)]
@@ -1930,29 +3030,9 @@ mod tests {
         assert_eq!(Out::default().component(&SavedComponent::Properties(PropertiesPayload { updatable: u(1), version: 1, property_classes: vec![0] })), None);
     }
 
-    /// A chunk file of uncompressed chunks (the reader takes a chunk whose bytes
-    /// are not a zlib stream as stored).
+    /// A chunk file of uncompressed chunks (delegates to [`write_tgck`]).
     fn container(chunks: &[(String, Vec<u8>)]) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend(b"TGCK");
-        out.extend(2u32.to_le_bytes());
-        out.extend((chunks.len() as u32).to_le_bytes());
-        let mut rows = Vec::new();
-        for (name, bytes) in chunks {
-            rows.push((name, out.len() as u64, bytes.len() as u64));
-            out.extend(bytes);
-        }
-        for (name, offset, len) in rows {
-            let mut field = [0u16; 32];
-            for (i, u) in name.encode_utf16().enumerate() {
-                field[i] = u;
-            }
-            out.extend(field.iter().flat_map(|u| u.to_le_bytes()));
-            for w in [offset, len, 0, len] {
-                out.extend(w.to_le_bytes());
-            }
-        }
-        out
+        write_tgck(chunks)
     }
 
     /// The game data and an original saved game (`AA_SAVED_GAME`, read only).

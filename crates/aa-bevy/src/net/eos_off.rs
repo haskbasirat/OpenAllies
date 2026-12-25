@@ -6,6 +6,16 @@ use aa_ui::ui::Ui;
 #[derive(Default)]
 pub struct Online;
 
+impl Online {
+    pub(super) fn is_internet(&self) -> bool {
+        false
+    }
+
+    pub(super) fn internet_rows(&self) -> Vec<(bool, String, String, String, String)> {
+        Vec::new()
+    }
+}
+
 impl Lan {
     pub fn internet_lobby(&mut self, _ui: &mut Ui, _first_time: bool) -> bool {
         false

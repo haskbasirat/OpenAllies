@@ -819,6 +819,8 @@ pub fn sync(
             Camera3d::default(),
             Camera { order: 0, ..default() },
             bevy::core_pipeline::tonemapping::Tonemapping::None,
+            bevy::core_pipeline::tonemapping::DebandDither::Disabled,
+            bevy::light::cluster::ClusterConfig::None,
             Projection::custom(crate::camera::NativeProjection::new()),
             Transform::default(),
             MapCamera,

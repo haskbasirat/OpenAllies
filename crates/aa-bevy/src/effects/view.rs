@@ -676,10 +676,45 @@ mod trailer_tests {
     }
 }
 
+struct AnimFrameSlot {
+    mesh: Option<Mesh>,
+    handle: Option<Handle<Mesh>>,
+}
+
+/// One merged material group of an animated aspect model whose per-frame meshes
+/// are uploaded to `Assets<Mesh>` lazily on first display instead of upfront.
+pub struct AnimPart {
+    frames: std::sync::Mutex<Vec<AnimFrameSlot>>,
+    pub material: Handle<crate::look::OriginalMaterial>,
+}
+
+impl AnimPart {
+    pub fn from_meshes(frames: Vec<Mesh>, material: Handle<crate::look::OriginalMaterial>) -> Self {
+        let slots = frames.into_iter().map(|mesh| AnimFrameSlot { mesh: Some(mesh), handle: None }).collect();
+        Self { frames: std::sync::Mutex::new(slots), material }
+    }
+
+    pub fn frame(&self, index: usize, meshes: &mut Assets<Mesh>) -> Option<Handle<Mesh>> {
+        let mut frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+        let len = frames.len();
+        if len == 0 {
+            return None;
+        }
+        let slot = &mut frames[index.min(len - 1)];
+        if let Some(h) = &slot.handle {
+            return Some(h.clone());
+        }
+        let mesh = slot.mesh.take()?;
+        let handle = meshes.add(mesh);
+        slot.handle = Some(handle.clone());
+        Some(handle)
+    }
+}
+
 /// An original model with its own (embedded) animation baked at 20 Hz:
-/// per part the frame meshes and the material.
+/// per merged material group, lazily uploaded frame meshes and the material.
 pub struct AnimModel {
-    pub parts: Vec<(Vec<Handle<Mesh>>, Handle<crate::look::OriginalMaterial>)>,
+    pub parts: Vec<AnimPart>,
     pub frames: usize,
     pub looping: bool,
     /// The timeline's length (s); playback steps frames at 20 Hz.
@@ -745,22 +780,68 @@ impl AnimatedModels {
                         .unwrap_or_default();
                     bevy::log::info!("aspect model {path}: {} meshes, animated {:?}", converted.len(), animated);
                 }
-                let mut parts = Vec::new();
+                // Group submeshes sharing identical texture and render state into one
+                // merged mesh per animation frame, loading each texture only once.
+                let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
+                let mut group_idx: HashMap<_, usize> = HashMap::new();
                 for (i, mesh) in meshes.iter().enumerate() {
-                    let texture = mesh.material.texture.as_ref().and_then(|t| crate::textures::load(&store, t, crate::scene::kind(&mesh.material, team)).ok());
-                    let frames = match baked.as_ref().and_then(|b| b.parts.get(i)).and_then(|p| p.frames.as_ref()) {
-                        Some(frames) => frames
-                            .iter()
-                            .map(|(pos, nrm)| {
-                                let mut m = crate::scene::model_mesh(mesh);
-                                m.insert_attribute(Mesh::ATTRIBUTE_POSITION, pos.clone());
-                                m.insert_attribute(Mesh::ATTRIBUTE_NORMAL, nrm.clone());
-                                m
-                            })
-                            .collect(),
-                        None => vec![crate::scene::model_mesh(mesh)],
-                    };
-                    parts.push((frames, mesh.material.clone(), texture));
+                    let mat_key = (
+                        mesh.material.texture.as_deref().map(str::to_ascii_lowercase),
+                        crate::look::scenery_material_key(&mesh.material, None),
+                    );
+                    if let Some(&g) = group_idx.get(&mat_key) {
+                        groups[g].1.push(i);
+                    } else {
+                        let g = groups.len();
+                        group_idx.insert(mat_key, g);
+                        groups.push((i, vec![i]));
+                    }
+                }
+                let frame_total = baked.as_ref().map_or(1, |b| b.frames.max(1));
+                let mut parts = Vec::with_capacity(groups.len());
+                for (rep, members) in groups {
+                    let rep_mat = &meshes[rep].material;
+                    let texture = rep_mat.texture.as_ref().and_then(|t| crate::textures::load(&store, t, crate::scene::kind(rep_mat, team)).ok());
+                    let any_anim = members.iter().any(|&i| baked.as_ref().and_then(|b| b.parts.get(i)).and_then(|p| p.frames.as_ref()).is_some());
+                    let out_frames = if any_anim { frame_total } else { 1 };
+                    let mut total_verts = 0usize;
+                    let mut total_indices = 0usize;
+                    for &i in &members {
+                        total_verts += meshes[i].vertices.len();
+                        total_indices += meshes[i].indices.len();
+                    }
+                    let mut uvs = Vec::with_capacity(total_verts);
+                    let mut indices = Vec::with_capacity(total_indices);
+                    for &i in &members {
+                        let vbase = uvs.len() as u32;
+                        uvs.extend(meshes[i].vertices.iter().map(|v| crate::scene::model_uv(v.uv)));
+                        indices.extend(meshes[i].indices.iter().map(|&idx| vbase + idx));
+                    }
+                    let mut merged_frames = Vec::with_capacity(out_frames);
+                    for f in 0..out_frames {
+                        let mut positions = Vec::with_capacity(total_verts);
+                        let mut normals = Vec::with_capacity(total_verts);
+                        for &i in &members {
+                            let anim_frames = baked.as_ref().and_then(|b| b.parts.get(i)).and_then(|p| p.frames.as_ref());
+                            if let Some(af) = anim_frames
+                                && !af.is_empty()
+                            {
+                                let (pos, nrm) = &af[f.min(af.len() - 1)];
+                                positions.extend_from_slice(pos);
+                                normals.extend_from_slice(nrm);
+                            } else {
+                                positions.extend(meshes[i].vertices.iter().map(|v| v.position));
+                                normals.extend(meshes[i].vertices.iter().map(|v| v.normal));
+                            }
+                        }
+                        let mut m = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::RENDER_WORLD);
+                        m.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+                        m.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+                        m.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs.clone());
+                        m.insert_indices(bevy::mesh::Indices::U32(indices.clone()));
+                        merged_frames.push(m);
+                    }
+                    parts.push((merged_frames, rep_mat.clone(), texture));
                 }
                 Some((parts, baked.as_ref().map_or(1, |b| b.frames), baked.as_ref().is_some_and(|b| b.looping), baked.as_ref().map_or(0.0, |b| b.duration)))
             })();
@@ -770,7 +851,7 @@ impl AnimatedModels {
     }
 
     /// The model: None while decoding, Some(None) if it failed.
-    pub fn get(&mut self, path: &str, team: [u8; 3], meshes: &mut Assets<Mesh>, materials: &mut Assets<crate::look::OriginalMaterial>, images: &mut Assets<Image>) -> Option<Option<Arc<AnimModel>>> {
+    pub fn get(&mut self, path: &str, team: [u8; 3], _meshes: &mut Assets<Mesh>, materials: &mut Assets<crate::look::OriginalMaterial>, images: &mut Assets<Image>) -> Option<Option<Arc<AnimModel>>> {
         self.request(path, team);
         let key = (path.to_ascii_lowercase(), team);
         let decoded = match self.slots.get(&key)? {
@@ -785,7 +866,7 @@ impl AnimatedModels {
                     .into_iter()
                     .map(|(frames, material, image)| {
                         let texture = image.map(|i| images.add(i));
-                        (frames.into_iter().map(|m| meshes.add(m)).collect::<Vec<_>>(), materials.add(crate::scene::standard(&material, texture)))
+                        AnimPart::from_meshes(frames, materials.add(crate::scene::standard(&material, texture)))
                     })
                     .collect(),
                 frames,
@@ -798,5 +879,37 @@ impl AnimatedModels {
         }
         self.slots.insert(key, Slot::Ready(model.clone()));
         Some(model)
+    }
+}
+
+#[cfg(test)]
+mod anim_part_tests {
+    use super::*;
+
+    fn tri_mesh(x: f32) -> Mesh {
+        let mut m = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::RENDER_WORLD);
+        m.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[x, 0.0, 0.0], [x + 1.0, 0.0, 0.0], [x, 1.0, 0.0]]);
+        m.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 0.0, 1.0]; 3]);
+        m.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0, 0.0]; 3]);
+        m.insert_indices(bevy::mesh::Indices::U32(vec![0, 1, 2]));
+        m
+    }
+
+    #[test]
+    fn anim_part_uploads_frames_lazily_and_clamps_index() {
+        let mut meshes = Assets::<Mesh>::default();
+        let part = AnimPart::from_meshes(vec![tri_mesh(0.0), tri_mesh(1.0), tri_mesh(2.0)], Handle::default());
+        assert_eq!(meshes.len(), 0);
+        let h1 = part.frame(1, &mut meshes).unwrap();
+        assert_eq!(meshes.len(), 1);
+        let h1_again = part.frame(1, &mut meshes).unwrap();
+        assert_eq!(h1.id(), h1_again.id());
+        assert_eq!(meshes.len(), 1);
+        let h_last = part.frame(99, &mut meshes).unwrap();
+        assert_ne!(h_last.id(), h1.id());
+        assert_eq!(meshes.len(), 2);
+        let h2 = part.frame(2, &mut meshes).unwrap();
+        assert_eq!(h2.id(), h_last.id());
+        assert_eq!(meshes.len(), 2);
     }
 }

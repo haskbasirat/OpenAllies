@@ -1,38 +1,32 @@
-//! The player's menu movies are short BIKi clips. Keep one compressed movie
-//! and its prediction buffers on the video worker, never a list of RGBA frames.
+//! Streaming menu and globe movies backed by `aa-bink`.
+//!
+//! No 8 MB / 600-frame / 512×384 cap and no whole-file RAM buffer: only the container header,
+//! offset table, prediction buffers, and a single compressed frame live on the video worker.
 use super::{Frame, Movie};
+use aa_bink::container::parse_base_header;
+use aa_bink::BinkStream;
 use aa_ui::fs::DataRoot;
-use mercs2_bink::{Movie as Bink, VideoDecoder};
 use std::fs::File;
-use std::io::Read;
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 
-const MAX_BYTES: u64 = 8 * 1024 * 1024;
 const NATIONS: [&str; 5] = ["USA", "JPN", "GER", "RUS", "GBR"];
 
-// Validate before the decoder allocates its frame index or prediction buffers.
-// The largest shipped menu clip is 512x384, the longest is 501 frames.
+// Validate the 44-byte Bink 1 base header (BIKf/BIKg/BIKh/BIKi) without enforcing legacy
+// 8 MB / 600-frame / 512x384 caps.
 fn timing(header: &[u8]) -> Option<(usize, f32)> {
-    if header.len() < 44 || &header[..4] != b"BIKi" {
-        return None;
-    }
-    let word = |i: usize| u32::from_le_bytes(header[i..i + 4].try_into().unwrap());
-    let frames = word(8);
-    let fps = word(28) as f32 / word(32) as f32;
-    (frames > 0 && (frames..=600).contains(&word(16))
-        && (1..=512).contains(&word(20)) && (1..=384).contains(&word(24))
-        && (1.0..=60.0).contains(&fps) && word(40) <= 1)
-        .then_some((frames as usize, fps))
+    let (hdr, _tracks) = parse_base_header(header).ok()?;
+    Some((hdr.frame_count as usize, hdr.fps()))
 }
 
 fn clip(mounts: &DataRoot, depot: &str, name: &str) -> Option<Movie> {
     let path = mounts.find(&format!("{depot}/Video/MainMenu/{name}.bik"))?;
     let mut file = File::open(&path).ok()?;
     let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > MAX_BYTES {
+    if !meta.is_file() {
         return None;
     }
-    let mut header = [0; 44];
+    let mut header = [0u8; 44];
     file.read_exact(&mut header).ok()?;
     let (frames, fps) = timing(&header)?;
     Some(Movie { name: name.to_owned(), frames, fps, bink: Some(path), audio: None })
@@ -42,13 +36,17 @@ pub(super) fn playlist(mounts: &DataRoot, globe: bool) -> Vec<Movie> {
     if globe {
         return clip(mounts, "Data", "AAGlobeBig").into_iter().collect();
     }
-    let mut movies: Vec<_> = NATIONS.iter()
+    let mut movies: Vec<_> = NATIONS
+        .iter()
         .filter_map(|nation| clip(mounts, "Video", &format!("{nation}IntroMovie")))
         .collect();
     if movies.is_empty() {
         // Older installations only extracted Data.rwd. Its five identically
         // named single-frame versions are all the same authored backdrop.
-        if let Some(still) = NATIONS.iter().find_map(|nation| clip(mounts, "Data", &format!("{nation}IntroMovie"))) {
+        if let Some(still) = NATIONS
+            .iter()
+            .find_map(|nation| clip(mounts, "Data", &format!("{nation}IntroMovie")))
+        {
             movies.push(still);
         }
     }
@@ -58,37 +56,23 @@ pub(super) fn playlist(mounts: &DataRoot, globe: bool) -> Vec<Movie> {
 #[derive(Default)]
 pub(super) struct Stream {
     path: PathBuf,
-    bytes: Vec<u8>,
-    decoder: Option<VideoDecoder>,
-    next: usize,
+    decoder: Option<BinkStream<BufReader<File>>>,
+    rgba: Vec<u8>,
 }
 
 impl Stream {
     pub(super) fn frame(&mut self, path: &Path, index: usize) -> Option<Frame> {
-        if self.path != path {
-            self.bytes.clear();
+        if self.path != path || self.decoder.is_none() {
             self.decoder = None;
             self.path = path.to_owned();
-            File::open(path).ok()?.take(MAX_BYTES + 1).read_to_end(&mut self.bytes).ok()?;
-        }
-        if self.bytes.len() as u64 > MAX_BYTES || index >= timing(&self.bytes)?.0 {
-            return None;
-        }
-        let movie = Bink::parse(&self.bytes).ok()?;
-        if self.decoder.is_none() || index < self.next {
-            self.decoder = Some(VideoDecoder::new(&movie).ok()?);
-            self.next = 0;
+            self.decoder = BinkStream::open(path).ok();
         }
         let decoder = self.decoder.as_mut()?;
-        // Inter frames depend on every preceding frame, even when the game
-        // clock skipped ahead. Only the requested frame needs RGB conversion.
-        while self.next < index {
-            decoder.decode(&movie, self.next as u32).ok()?;
-            self.next += 1;
+        if index >= decoder.frame_count() {
+            return None;
         }
-        let frame = decoder.decode(&movie, index as u32).ok()?;
-        self.next += 1;
-        Some((frame.width, frame.height, mercs2_bink::rgb::to_rgba(frame)))
+        let (w, h) = decoder.decode_frame_at(index, &mut self.rgba).ok()?;
+        Some((w, h, self.rgba.clone()))
     }
 }
 
@@ -105,8 +89,9 @@ mod tests {
     }
 
     #[test]
-    fn refuses_invalid_metadata_before_decoding() {
+    fn refuses_invalid_metadata_and_allows_large_dimensions() {
         assert_eq!(timing(&header(512, 240, 1)), Some((240, 24.0)));
+        assert_eq!(timing(&header(800, 1852, 1)), Some((1852, 24.0)));
         assert_eq!(timing(&header(512, 1, 1)), Some((1, 24.0)));
         assert_eq!(timing(&header(512, 1, 0)), None);
         assert_eq!(timing(&header(512, u32::MAX, 1)), None);

@@ -40,13 +40,13 @@ pub use zip_extract::{
 };
 
 /// Current OpenAllies build number.
-pub const CURRENT_BUILD: u32 = 44;
+pub const CURRENT_BUILD: u32 = 45;
 
 /// Current OpenAllies semantic version string.
-pub const CURRENT_VERSION: &str = "0.44.0";
+pub const CURRENT_VERSION: &str = "0.45.0";
 
 /// Current OpenAllies display release name.
-pub const CURRENT_NAME: &str = "Development 44";
+pub const CURRENT_NAME: &str = "Development 45";
 
 /// Product identifier required in Schema 2 update feeds.
 pub const PRODUCT_ID: &str = "openallies";
@@ -372,9 +372,9 @@ mod tests {
 
     #[test]
     fn constants_and_platform_id_are_valid() {
-        assert_eq!(CURRENT_BUILD, 44);
-        assert_eq!(CURRENT_VERSION, "0.44.0");
-        assert_eq!(CURRENT_NAME, "Development 44");
+        assert_eq!(CURRENT_BUILD, 45);
+        assert_eq!(CURRENT_VERSION, "0.45.0");
+        assert_eq!(CURRENT_NAME, "Development 45");
         assert_eq!(PRODUCT_ID, "openallies");
         assert_eq!(
             PRODUCTION_FEED,

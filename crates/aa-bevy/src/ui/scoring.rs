@@ -251,6 +251,7 @@ pub struct Scoring {
     x_max_ticks: i32,
     y_max_ticks: i32,
     ranges: Ranges,
+    revision: u64,
 }
 
 fn label(name: &str) -> Widget {
@@ -328,15 +329,21 @@ impl Scoring {
             x_max_ticks: 2,
             y_max_ticks: 3,
             ranges: Ranges::default(),
+            revision: 1,
         };
         s.build(ui, defs);
         s
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// (Re)build the interface keeping the tab, graphed statistic and shown
     /// kingdoms (a new screen size rebuilds every interface).
     pub fn rebuild(&mut self, ui: &mut Ui, defs: &Defs) {
         self.build(ui, defs);
+        self.revision = self.revision.wrapping_add(1);
     }
 
     fn build(&mut self, ui: &mut Ui, defs: &Defs) {
@@ -697,12 +704,16 @@ impl Scoring {
                     let _ = ui.attach("Root/Scoring/ScoreChart", sheet);
                     ui.layout();
                     self.activate_sheet(ui, defs);
+                    self.revision = self.revision.wrapping_add(1);
                 }
                 Outcome::None
             }
             "SelectScoreGraphData" => {
                 if let Some(s) = arg.and_then(|a| defs.stats.iter().position(|d| d.index as i64 == a)) {
-                    self.select_stat(ui, defs, s);
+                    if self.stat != Some(s) {
+                        self.select_stat(ui, defs, s);
+                        self.revision = self.revision.wrapping_add(1);
+                    }
                 }
                 Outcome::None
             }
@@ -711,6 +722,7 @@ impl Scoring {
                 if let Some(k) = arg.filter(|&k| k >= 0).map(|k| k as usize) {
                     if let Some(v) = self.shown.get_mut(k) {
                         *v = !*v;
+                        self.revision = self.revision.wrapping_add(1);
                     }
                 }
                 Outcome::None
@@ -735,7 +747,10 @@ impl Scoring {
     /// UpdateSaveFilmButton `0x658FB0`: SaveFilm by what `0x772BB0` says now (a
     /// saved film has moved away).
     pub fn update_save_film(&mut self, ui: &mut Ui, film: bool) {
-        self.data.film = film;
+        if self.data.film != film {
+            self.data.film = film;
+            self.revision = self.revision.wrapping_add(1);
+        }
         ui.with_widget("Scoring/SaveFilm", |w| w.set_visible(film));
     }
 
@@ -813,13 +828,31 @@ fn line(out: &mut Vec<Quad>, a: (f32, f32), b: (f32, f32), color: [f32; 4]) {
         out.push(quad(l, y0, r.max(l + 1.0), y0 + 1.0));
         return;
     }
-    // a diagonal: one pixel per step along the major axis
+    // a diagonal: coalesce consecutive pixels on the same row or column into
+    // axis-aligned spans with identical integer pixel coverage.
     let (dx, dy) = (x1 - x0, y1 - y0);
     let n = dx.abs().max(dy.abs()) as i32;
+    let shallow = dx.abs() >= dy.abs();
+    let mut run: Option<(f32, f32, f32, f32)> = None;
     for s in 0..n {
         let f = s as f32 / n as f32;
         let (x, y) = ((x0 + dx * f).round(), (y0 + dy * f).round());
-        out.push(quad(x, y, x + 1.0, y + 1.0));
+        match run {
+            Some((l, t, r, bt)) if shallow && y == t && (x == r || x + 1.0 == l) => {
+                run = Some((l.min(x), t, r.max(x + 1.0), bt));
+            }
+            Some((l, t, r, bt)) if !shallow && x == l && (y == bt || y + 1.0 == t) => {
+                run = Some((l, t.min(y), r, bt.max(y + 1.0)));
+            }
+            Some((l, t, r, bt)) => {
+                out.push(quad(l, t, r, bt));
+                run = Some((x, y, x + 1.0, y + 1.0));
+            }
+            None => run = Some((x, y, x + 1.0, y + 1.0)),
+        }
+    }
+    if let Some((l, t, r, bt)) = run {
+        out.push(quad(l, t, r, bt));
     }
 }
 
@@ -881,5 +914,44 @@ mod tests {
         assert_eq!(index("overall_score"), Some(79));
         assert_eq!(defs.stats.iter().find(|s| s.ids == "military_score").map(|s| s.display), Some(Display::Fixed));
         assert_eq!(defs.stats.iter().find(|s| s.ids == "FAVORITE_UNIT").map(|s| s.display), Some(Display::Str));
+    }
+
+    #[test]
+    fn diagonal_line_coalesces_spans_with_identical_pixels() {
+        use std::collections::BTreeSet;
+        let naive_pixels = |a: (f32, f32), b: (f32, f32)| {
+            let (x0, y0) = (a.0.floor(), a.1.floor());
+            let (x1, y1) = (b.0.floor(), b.1.floor());
+            let (dx, dy) = (x1 - x0, y1 - y0);
+            let n = dx.abs().max(dy.abs()) as i32;
+            let mut set = BTreeSet::new();
+            for s in 0..n {
+                let f = s as f32 / n as f32;
+                set.insert(((x0 + dx * f).round() as i32, (y0 + dy * f).round() as i32));
+            }
+            set
+        };
+        let cases = [
+            ((10.0, 200.0), (210.0, 175.0)), // shallow positive dx, negative dy
+            ((210.0, 200.0), (10.0, 175.0)), // shallow negative dx, negative dy
+            ((10.0, 50.0), (210.0, 75.0)),   // shallow positive dx, positive dy
+            ((50.0, 200.0), (70.0, 20.0)),   // steep positive dx, negative dy
+            ((70.0, 20.0), (50.0, 200.0)),   // steep negative dx, positive dy
+        ];
+        for (a, b) in cases {
+            let mut quads = Vec::new();
+            line(&mut quads, a, b, [1.0; 4]);
+            let expected = naive_pixels(a, b);
+            let mut actual = BTreeSet::new();
+            for q in &quads {
+                for y in q.rect.t as i32..q.rect.b as i32 {
+                    for x in q.rect.l as i32..q.rect.r as i32 {
+                        actual.insert((x, y));
+                    }
+                }
+            }
+            assert_eq!(actual, expected, "pixel mismatch for {a:?} -> {b:?}");
+            assert!(quads.len() * 3 < expected.len(), "expected coalesced spans for {a:?} -> {b:?}: {} quads for {} pixels", quads.len(), expected.len());
+        }
     }
 }

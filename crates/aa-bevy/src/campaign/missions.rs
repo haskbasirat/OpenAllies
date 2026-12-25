@@ -226,6 +226,10 @@ pub fn map_id(path: &str) -> String {
 }
 
 impl Chooser {
+    pub fn difficulty_levels(&self) -> &[(String, String)] {
+        &self.levels
+    }
+
     fn load(&mut self, ui: &Ui) {
         if !self.campaigns.is_empty() {
             return;

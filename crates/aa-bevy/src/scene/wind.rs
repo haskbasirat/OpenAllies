@@ -81,8 +81,10 @@ impl Wind {
         }
         self.buffer = buffers.add(ShaderBuffer::from(self.poses.clone()));
         for (chunk, _) in chunks {
-            if !chunk.swivels.is_empty() && let Some(mut material) = materials.get_mut(&chunk.material) {
-                material.extension.swivels = self.buffer.clone();
+            if !chunk.swivels.is_empty()
+                && let Some(mut m) = materials.get_mut(&chunk.material)
+            {
+                m.extension.swivels = self.buffer.clone();
             }
         }
         commands.insert_resource(self);

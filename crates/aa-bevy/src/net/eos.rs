@@ -89,6 +89,22 @@ pub struct Online {
     shown_at: Option<Instant>,
 }
 
+impl Online {
+    pub(super) fn is_internet(&self) -> bool {
+        self.internet
+    }
+
+    pub(super) fn internet_rows(&self) -> Vec<(bool, String, String, String, String)> {
+        self.lobbies
+            .iter()
+            .map(|l| {
+                let players = format!("{}/{}", l.players, l.max_players);
+                (l.password, l.name.clone(), players, String::new(), l.map.clone())
+            })
+            .collect()
+    }
+}
+
 fn cant_connect(ui: &mut Ui, why: &str) {
     let head = ui.strings.resolve("#ui_lobby_cant_connect");
     box_ok(ui, format!("{head}\n{why}"));

@@ -37,6 +37,65 @@ use std::path::PathBuf;
 /// Render layer of the UI meshes (only the overlay camera draws it).
 pub const UI_LAYER: usize = 7;
 
+/// Aspect-preserving viewport mapping for Legacy `.tgi` UI.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LegacyViewport {
+    /// Physical window size in pixels.
+    pub window: [u32; 2],
+    /// Logical layout size passed to `aa_ui::Ui` (`1200x900` on `1600x900` in 4:3 mode).
+    pub ui_size: (i32, i32),
+    /// Top-left offset inside the physical window (in physical pixels).
+    pub offset: Vec2,
+}
+
+impl LegacyViewport {
+    /// Convert a window physical pixel position into Legacy UI coordinates.
+    #[inline]
+    pub fn window_to_ui(self, pos: Vec2) -> Vec2 {
+        pos - self.offset
+    }
+
+    /// Convert a Legacy UI coordinate into window physical pixels.
+    #[inline]
+    #[allow(dead_code)]
+    pub fn ui_to_window(self, pos: Vec2) -> Vec2 {
+        pos + self.offset
+    }
+
+    /// Whether a physical window coordinate lies inside the Legacy 4:3 UI frame.
+    #[inline]
+    pub fn contains_window_pos(self, pos: Vec2) -> bool {
+        let p = self.window_to_ui(pos);
+        p.x >= 0.0 && p.y >= 0.0 && p.x < self.ui_size.0 as f32 && p.y < self.ui_size.1 as f32
+    }
+}
+
+/// Compute the Legacy UI layout rectangle and centering offset for a physical window size.
+pub fn legacy_viewport(window: [u32; 2], aspect: crate::visual_settings::LegacyHudAspect) -> LegacyViewport {
+    let w = window[0].max(1) as i32;
+    let h = window[1].max(1) as i32;
+    if aspect == crate::visual_settings::LegacyHudAspect::ClassicStretched {
+        return LegacyViewport { window: [w as u32, h as u32], ui_size: (w, h), offset: Vec2::ZERO };
+    }
+    // Preserve true 4:3 proportion inside widescreen (pillarbox) or tall (letterbox) windows.
+    let (ui_w, ui_h) = if i64::from(w) * 3 > i64::from(h) * 4 {
+        let cw = ((h as f32 * 4.0 / 3.0).round() as i32).clamp(1, w);
+        (cw, h)
+    } else if i64::from(w) * 3 < i64::from(h) * 4 {
+        let ch = ((w as f32 * 3.0 / 4.0).round() as i32).clamp(1, h);
+        (w, ch)
+    } else {
+        (w, h)
+    };
+    let ox = ((w - ui_w) as f32 * 0.5).floor();
+    let oy = ((h - ui_h) as f32 * 0.5).floor();
+    LegacyViewport {
+        window: [w as u32, h as u32],
+        ui_size: (ui_w, ui_h),
+        offset: Vec2::new(ox, oy),
+    }
+}
+
 #[derive(Component)]
 pub struct UiCamera;
 
@@ -57,12 +116,25 @@ pub struct UiDraw {
     /// The minimap content (drawn at the GameMiniMap view element).
     pub minimap: Option<super::minimap::MinimapDraw>,
     pub minimap_image: Option<Handle<Image>>,
+    /// Normalized `(u, v)` map coordinates of the 4 camera frustum ground corners
+    /// (for the Modern CoH3 tactical minimap camera trapezoid).
+    pub minimap_frustum_uv: Option<[Vec2; 4]>,
     /// The object display's portrait render and banner image.
     pub portrait: Option<Handle<Image>>,
     /// Regiment banners for a group selection or the selected HQ's attachments.
     pub group_banners: std::collections::HashMap<u32, Handle<Image>>,
     pub banner: Option<Handle<Image>>,
     pub banner_bounds: Option<Rect>,
+    /// Centering offset applied to Legacy `UiBatch` quads when `LegacyHudAspect::Unstretched4x3` is active.
+    pub legacy_offset: Vec2,
+    /// When true, Modern CoH3 UI covers this screen so Legacy `UiBatch` meshes stay hidden.
+    pub hide_legacy_batches: bool,
+    /// Active menu background Bink video frame (`USAIntroMovie.bik`, etc.), kept live even when
+    /// Legacy `UiBatch` meshes are hidden so the Modern Main Menu displays animated WWII footage.
+    pub menu_video: Option<Handle<Image>>,
+    /// Active spinning Earth globe Bink video frame (`AAGlobeBig.bik`), kept live for the Modern
+    /// Main Menu / Single Player / Multiplayer emblem cutout.
+    pub globe_video: Option<Handle<Image>>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -123,6 +195,8 @@ pub fn add_grey(app: &mut App) {
     let _ = app.world_mut().resource_mut::<Assets<bevy::shader::Shader>>().insert(GREY_SHADER.id(), shader);
 }
 
+const MAX_FINE_RECTS: usize = 64;
+
 #[derive(PartialEq)]
 struct Batch {
     key: MatKey,
@@ -151,9 +225,10 @@ pub struct UiRenderer {
     video_root: PathBuf,
     movie_mounts: aa_ui::fs::DataRoot,
     seed: usize,
-    last: Option<(u64, Vec<Option<AssetId<Image>>>, [u32; 2], Option<([(f32, f32); 3], bool)>, [Option<AssetId<Image>>; 2])>,
+    last: Option<(u64, Vec<Option<AssetId<Image>>>, [u32; 2], [u32; 2], Option<([(f32, f32); 3], bool)>, [Option<AssetId<Image>>; 2])>,
     last_video_scan: Option<(u64, bool)>,
     last_group_banners: HashMap<u32, Handle<Image>>,
+    last_hidden: bool,
     pool: Vec<(Entity, Handle<Mesh>, UiMat, f32)>,
     previous_batches: Vec<Batch>,
     materials: HashMap<MatKey, UiMat>,
@@ -178,6 +253,7 @@ impl UiRenderer {
             last: None,
             last_video_scan: None,
             last_group_banners: HashMap::new(),
+            last_hidden: false,
             pool: Vec::new(),
             previous_batches: Vec::new(),
             materials: HashMap::new(),
@@ -213,6 +289,7 @@ pub fn spawn_camera(mut commands: Commands) {
         Msaa::Off,
         CompositingSpace::Srgb,
         bevy::core_pipeline::tonemapping::Tonemapping::None,
+        bevy::core_pipeline::tonemapping::DebandDither::Disabled,
         RenderLayers::layer(UI_LAYER),
         UiCamera,
     ));
@@ -223,16 +300,16 @@ fn screen_size(window: &Window) -> [u32; 2] {
 }
 
 /// Fit the overlay projection to the window's physical pixels and clear the
-/// window to black only while no other camera draws (menus, loading).
+/// window to black only while no 3D world camera draws (menus, loading).
 pub fn update_camera(
     windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
     mut cameras: Query<(&mut Camera, &mut Projection), With<UiCamera>>,
-    others: Query<&Camera, Without<UiCamera>>,
+    world_cams: Query<&Camera, (Without<UiCamera>, Without<super::modern::ModernOverlayCamera>)>,
 ) {
     let _profile = crate::frame_profile::span(crate::frame_profile::PAINT);
     let Ok(window) = windows.single() else { return };
     let [w, h] = screen_size(window);
-    let alone = !others.iter().any(|c| c.is_active);
+    let alone = !world_cams.iter().any(|c| c.is_active);
     for (mut cam, mut proj) in &mut cameras {
         let want = CameraOutputMode::Write {
             blend_state: Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
@@ -301,6 +378,7 @@ fn clip_quad(r: Rect, uv: [f32; 4], clip: Option<Rect>) -> Option<(Rect, [f32; 4
 struct Builder {
     batches: Vec<Batch>,
     half: [f32; 2],
+    offset: [f32; 2],
     barrier: usize,
 }
 
@@ -316,7 +394,8 @@ impl Builder {
                 break;
             }
             if rects_overlap(self.batches[i].bounds, rect)
-                && self.batches[i].rects.iter().any(|&r| rects_overlap(r, rect))
+                && (self.batches[i].rects.len() >= MAX_FINE_RECTS
+                    || self.batches[i].rects.iter().any(|&r| rects_overlap(r, rect)))
             {
                 break;
             }
@@ -324,7 +403,9 @@ impl Builder {
         if let Some(i) = found {
             let b = &mut self.batches[i];
             b.bounds = union_rect(b.bounds, rect);
-            b.rects.push(rect);
+            if b.rects.len() < MAX_FINE_RECTS {
+                b.rects.push(rect);
+            }
             return b;
         }
         self.batches.push(Batch {
@@ -353,10 +434,11 @@ impl Builder {
             b: pts.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max),
         };
         let (hx, hy) = (self.half[0], self.half[1]);
+        let (ox, oy) = (self.offset[0], self.offset[1]);
         let b = self.batch_for(key, image, rect);
         let base = b.pos.len() as u32;
         for p in pts {
-            b.pos.push([p.0 - hx, hy - p.1, 0.0]);
+            b.pos.push([p.0 + ox - hx, hy - (p.1 + oy), 0.0]);
         }
         b.uv.extend(uvs);
         let c = srgb_to_linear(color);
@@ -396,10 +478,11 @@ impl Builder {
             (None, _) => MatKey::Plain,
         };
         let (hx, hy) = (self.half[0], self.half[1]);
+        let (ox, oy) = (self.offset[0], self.offset[1]);
         let b = self.batch_for(key, image, r);
         let base = b.pos.len() as u32;
-        let x = |v: f32| v - hx;
-        let y = |v: f32| hy - v;
+        let x = |v: f32| v + ox - hx;
+        let y = |v: f32| hy - (v + oy);
         b.pos.extend([[x(r.l), y(r.t), 0.0], [x(r.r), y(r.t), 0.0], [x(r.r), y(r.b), 0.0], [x(r.l), y(r.b), 0.0]]);
         b.uv.extend([[uv[0], uv[1]], [uv[2], uv[1]], [uv[2], uv[3]], [uv[0], uv[3]]]);
         let c = srgb_to_linear(color);
@@ -420,7 +503,7 @@ pub(super) fn variant(blend: Blend, address: [Address; 2], effect: u8) -> Varian
 #[allow(clippy::too_many_arguments)]
 pub fn paint(
     mut commands: Commands,
-    draw: Res<UiDraw>,
+    mut draw: ResMut<UiDraw>,
     mut renderer: ResMut<UiRenderer>,
     time: Res<Time>,
     windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
@@ -433,8 +516,59 @@ pub fn paint(
     let Ok(window) = windows.single() else { return };
     let size = screen_size(window);
     let _profile = crate::frame_profile::span(crate::frame_profile::PAINT);
-    let list = &draw.list;
     let r = &mut *renderer;
+    if draw.hide_legacy_batches {
+        if !r.last_hidden {
+            for (entity, _, _, _) in &r.pool {
+                if let Ok(mut v) = visibility.get_mut(*entity)
+                    && *v != Visibility::Hidden
+                {
+                    *v = Visibility::Hidden;
+                }
+            }
+            if let Some((entity, _, _)) = r.minimap_lines
+                && let Ok(mut v) = visibility.get_mut(entity)
+                && *v != Visibility::Hidden
+            {
+                *v = Visibility::Hidden;
+            }
+            r.last_hidden = true;
+        }
+        // Keep the animated WWII menu Bink video and spinning Earth globe advancing for the Modern menus.
+        let mut live_video: Option<Handle<Image>> = None;
+        let mut live_globe: Option<Handle<Image>> = None;
+        let now = time.elapsed_secs_f64();
+        for cmd in &draw.list.commands {
+            if let DrawKind::Video(v) = &cmd.kind {
+                let is_globe = v.resources.iter().any(|s| s.to_ascii_lowercase().contains("aaglobe"));
+                if is_globe {
+                    if live_globe.is_none() {
+                        live_globe = r.video(&v.resources).frame(now, &mut images);
+                    }
+                } else if live_video.is_none() {
+                    live_video = r.video(&v.resources).frame(now, &mut images);
+                }
+                if live_video.is_some() && live_globe.is_some() {
+                    break;
+                }
+            }
+        }
+        draw.menu_video = live_video;
+        draw.globe_video = live_globe;
+        r.tex.poll(&mut images);
+        r.tex.prefetch_idle();
+        return;
+    }
+    let unhid = r.last_hidden;
+    if unhid {
+        r.last_hidden = false;
+        r.last = None;
+        r.previous_batches.clear();
+        r.last_minimap_lines.clear();
+    }
+    let list = &draw.list;
+    let offset = [draw.legacy_offset.x, draw.legacy_offset.y];
+    let offset_bits = [offset[0].to_bits(), offset[1].to_bits()];
     // cinematics advance every frame; skip scanning list.commands when the
     // current draw list contains no Video commands (e.g. every Battle frame).
     let has_video = match r.last_video_scan {
@@ -446,14 +580,28 @@ pub fn paint(
         }
     };
     let mut video_frames: Vec<Option<Handle<Image>>> = Vec::new();
+    let mut live_menu_video: Option<Handle<Image>> = None;
+    let mut live_globe_video: Option<Handle<Image>> = None;
     if has_video {
         let now = time.elapsed_secs_f64();
         for cmd in &list.commands {
             if let DrawKind::Video(v) = &cmd.kind {
-                video_frames.push(r.video(&v.resources).frame(now, &mut images));
+                let frame = r.video(&v.resources).frame(now, &mut images);
+                let is_globe = v.resources.iter().any(|s| s.to_ascii_lowercase().contains("aaglobe"));
+                if is_globe {
+                    if live_globe_video.is_none() {
+                        live_globe_video = frame.clone();
+                    }
+                } else if live_menu_video.is_none() {
+                    live_menu_video = frame.clone();
+                }
+                video_frames.push(frame);
             }
         }
     }
+    draw.menu_video = live_menu_video;
+    draw.globe_video = live_globe_video;
+    let list = &draw.list;
     let video_ids: Vec<Option<AssetId<Image>>> = video_frames.iter().map(|h| h.as_ref().map(|h| h.id())).collect();
     let extra = [draw.portrait.as_ref().map(|h| h.id()), draw.banner.as_ref().map(|h| h.id())];
     // a group's banners change their art under the same draw list
@@ -463,13 +611,13 @@ pub fn paint(
     }
     let minimap_base = draw.minimap.as_ref().map(|m| (m.quad, m.has_terrain));
     let textures_ready = r.tex.poll(&mut images);
-    let main_dirty = textures_ready || group_changed || r.last.as_ref().is_none_or(|(g, v, s, m, e)| *g != draw.list_gen || *v != video_ids || *s != size || *m != minimap_base || *e != extra);
+    let main_dirty = unhid || textures_ready || group_changed || r.last.as_ref().is_none_or(|(g, v, s, off, m, e)| *g != draw.list_gen || *v != video_ids || *s != size || *off != offset_bits || *m != minimap_base || *e != extra);
     let mut minimap_batch_idx: Option<usize> = None;
     if main_dirty {
     // Queue missing artwork while walking the list, without a second pass
     // that allocates and sorts a key for every quad.
     let skin = list.skin.clone();
-    let mut b = Builder { batches: Vec::new(), half: [size[0] as f32 * 0.5, size[1] as f32 * 0.5], barrier: 0 };
+    let mut b = Builder { batches: Vec::new(), half: [size[0] as f32 * 0.5, size[1] as f32 * 0.5], offset, barrier: 0 };
     let mut video_i = 0;
     for cmd in &list.commands {
         match &cmd.kind {
@@ -658,7 +806,7 @@ pub fn paint(
         }
     }
     r.previous_batches = b.batches;
-    r.last = Some((draw.list_gen, video_ids, size, minimap_base, extra));
+    r.last = Some((draw.list_gen, video_ids, size, offset_bits, minimap_base, extra));
     // hide the pool entries this frame did not use
     for (entity, _, _, _) in r.pool.iter().skip(used) {
         if let Ok(mut v) = visibility.get_mut(*entity)
@@ -672,11 +820,16 @@ pub fn paint(
     // Update dynamic minimap overlay lines (camera trapezoid) independently so
     // panning the camera does not rebuild all static UI meshes.
     let empty_lines = Vec::new();
-    let lines = draw.minimap.as_ref().map(|m| &m.lines).unwrap_or(&empty_lines);
+    let letterboxed = draw.list.commands.iter().any(|c| c.widget == "WELetterbox");
+    let lines = if letterboxed || draw.hide_legacy_batches {
+        &empty_lines
+    } else {
+        draw.minimap.as_ref().map(|m| &m.lines).unwrap_or(&empty_lines)
+    };
     let lines_dirty = main_dirty || *lines != r.last_minimap_lines;
     if lines_dirty {
         r.last_minimap_lines = lines.clone();
-        if lines.is_empty() || draw.minimap.is_none() {
+        if lines.is_empty() || draw.minimap.is_none() || letterboxed || draw.hide_legacy_batches {
             if let Some((entity, _, _)) = r.minimap_lines
                 && let Ok(mut v) = visibility.get_mut(entity)
                 && *v != Visibility::Hidden
@@ -684,7 +837,7 @@ pub fn paint(
                 *v = Visibility::Hidden;
             }
         } else {
-            let mut lb = Builder { batches: Vec::new(), half: [size[0] as f32 * 0.5, size[1] as f32 * 0.5], barrier: 0 };
+            let mut lb = Builder { batches: Vec::new(), half: [size[0] as f32 * 0.5, size[1] as f32 * 0.5], offset, barrier: 0 };
             for (a, e, c) in lines {
                 let (dx, dy) = (e.0 - a.0, e.1 - a.1);
                 let len = (dx * dx + dy * dy).sqrt().max(1e-3);
@@ -744,7 +897,7 @@ mod batch_tests {
 
     #[test]
     fn coalesces_non_overlapping_batches_and_preserves_overlap_and_barriers() {
-        let mut b = Builder { batches: Vec::new(), half: [800.0, 450.0], barrier: 0 };
+        let mut b = Builder { batches: Vec::new(), half: [800.0, 450.0], offset: [0.0, 0.0], barrier: 0 };
         let img_a: Handle<Image> = bevy::asset::uuid_handle!("11111111-1111-1111-1111-111111111111");
         let img_b: Handle<Image> = bevy::asset::uuid_handle!("22222222-2222-2222-2222-222222222222");
         // Disjoint alternating A, B, A, B coalesce into 2 batches.
@@ -762,5 +915,53 @@ mod batch_tests {
         b.barrier = b.batches.len();
         b.quad(Some(img_a.clone()), Rect::new(200.0, 0.0, 220.0, 20.0), [0.0, 0.0, 1.0, 1.0], [1.0; 4], None);
         assert_eq!(b.batches.len(), 4);
+    }
+
+    #[test]
+    fn fine_rects_cap_prevents_quadratic_scans_and_preserves_bounds_blocking() {
+        let mut b = Builder { batches: Vec::new(), half: [800.0, 450.0], offset: [0.0, 0.0], barrier: 0 };
+        let img_a: Handle<Image> = bevy::asset::uuid_handle!("11111111-1111-1111-1111-111111111111");
+        b.quad(Some(img_a.clone()), Rect::new(0.0, 0.0, 10.0, 10.0), [0.0, 0.0, 1.0, 1.0], [1.0; 4], None);
+        for i in 0..2000 {
+            let x = (i % 100) as f32 * 2.0;
+            let y = (i / 100) as f32 * 2.0;
+            b.quad(None, Rect::new(x, y, x + 1.0, y + 1.0), [0.0, 0.0, 1.0, 1.0], [1.0; 4], None);
+        }
+        assert_eq!(b.batches.len(), 2);
+        assert_eq!(b.batches[1].rects.len(), MAX_FINE_RECTS);
+        // Overlapping the capped plain batch's bounding box must conservatively block coalescing behind it.
+        b.quad(Some(img_a), Rect::new(150.0, 30.0, 155.0, 35.0), [0.0, 0.0, 1.0, 1.0], [1.0; 4], None);
+        assert_eq!(b.batches.len(), 3);
+    }
+
+    #[test]
+    fn legacy_viewport_preserves_4x3_on_widescreen_and_maps_mouse_coordinates() {
+        use crate::visual_settings::LegacyHudAspect;
+        // 16:9 widescreen -> centered 1200x900 with 200 px pillarbox each side.
+        let vp = legacy_viewport([1600, 900], LegacyHudAspect::Unstretched4x3);
+        assert_eq!(vp.ui_size, (1200, 900));
+        assert_eq!(vp.offset, Vec2::new(200.0, 0.0));
+        assert!(!vp.contains_window_pos(Vec2::new(199.0, 450.0)));
+        assert!(vp.contains_window_pos(Vec2::new(200.0, 450.0)));
+        assert!(vp.contains_window_pos(Vec2::new(1399.0, 450.0)));
+        assert!(!vp.contains_window_pos(Vec2::new(1400.0, 450.0)));
+        let ui_pt = vp.window_to_ui(Vec2::new(800.0, 450.0));
+        assert_eq!(ui_pt, Vec2::new(600.0, 450.0));
+        assert_eq!(vp.ui_to_window(ui_pt), Vec2::new(800.0, 450.0));
+
+        // 21:9 ultrawide -> centered 1440x1080 inside 2560x1080.
+        let uw = legacy_viewport([2560, 1080], LegacyHudAspect::Unstretched4x3);
+        assert_eq!(uw.ui_size, (1440, 1080));
+        assert_eq!(uw.offset, Vec2::new(560.0, 0.0));
+
+        // Native 4:3 -> exact 1:1 with zero offset.
+        let sq = legacy_viewport([1024, 768], LegacyHudAspect::Unstretched4x3);
+        assert_eq!(sq.ui_size, (1024, 768));
+        assert_eq!(sq.offset, Vec2::ZERO);
+
+        // ClassicStretched -> full window with zero offset.
+        let st = legacy_viewport([1920, 1080], LegacyHudAspect::ClassicStretched);
+        assert_eq!(st.ui_size, (1920, 1080));
+        assert_eq!(st.offset, Vec2::ZERO);
     }
 }

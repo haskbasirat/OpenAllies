@@ -12,6 +12,7 @@ use std::sync::{Arc, OnceLock};
 type Shared<T> = OnceLock<std::result::Result<Arc<T>, String>>;
 
 static STORE: Shared<AssetStore> = OnceLock::new();
+static ARCHIVE_FALLBACK: OnceLock<Option<Arc<aa_assets::ArchiveFallback>>> = OnceLock::new();
 static FIXES: Shared<crate::model_fixes::ModelFixes> = OnceLock::new();
 static GAME: Shared<aa_play::GameData> = OnceLock::new();
 static AI: Shared<aa_play::ai::AiData> = OnceLock::new();
@@ -25,9 +26,68 @@ fn get<T>(cell: &'static Shared<T>, init: impl FnOnce() -> Result<T>) -> Result<
     cell.get_or_init(|| init().map(Arc::new).map_err(|e| format!("{e:#}"))).clone().map_err(anyhow::Error::msg)
 }
 
+fn archive_cache_dir() -> Option<PathBuf> {
+    crate::session::own_profile().map(|p| p.join("cache").join("archives"))
+}
+
+fn archive_fallback_for(game_root: &Path) -> Option<Arc<aa_assets::ArchiveFallback>> {
+    let cache = archive_cache_dir()?;
+    aa_assets::ArchiveFallback::open_from_game_root(game_root, cache)
+}
+
+/// Optional on-demand `.rwd`/`.res` archive fallback when `AA_GAME_ROOT` points directly at an
+/// untouched Axis & Allies install without pre-extracted `reconstruction/assets/original/`.
+pub fn archive_fallback() -> Option<Arc<aa_assets::ArchiveFallback>> {
+    ARCHIVE_FALLBACK
+        .get_or_init(|| {
+            let root = std::env::var_os("AA_GAME_ROOT")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)?;
+            archive_fallback_for(&root)
+        })
+        .clone()
+}
+
+/// Resolve an original game file under `mount` (e.g. `"Data"`, `"Video"`, `"Video_En"`):
+/// checks the fast `aa-setup` extracted `reconstruction/assets/original/<mount>/<rel>` layout
+/// first, then lazily extracts/caches from `.rwd`/`.res` archives into `<own_profile>/cache/`.
+pub fn resolve_original(reconstruction: Option<&Path>, mount: &str, rel: &str) -> Option<PathBuf> {
+    if let Some(recon) = reconstruction {
+        let extracted = recon.join("assets/original").join(mount).join(rel);
+        if extracted.is_file() {
+            return Some(extracted);
+        }
+    }
+    if let Some(fb) = archive_fallback()
+        && let Some(p) = fb.extract_to_cache(mount, rel)
+    {
+        return Some(p);
+    }
+    // Also check sibling archives under `reconstruction.parent()` if AA_GAME_ROOT wasn't set.
+    if let Some(parent) = reconstruction.and_then(Path::parent)
+        && let Some(fb) = archive_fallback_for(parent)
+        && let Some(p) = fb.extract_to_cache(mount, rel)
+    {
+        return Some(p);
+    }
+    None
+}
+
 /// `reconstruction` is the converted-assets root; its parent is the install.
 pub fn store(reconstruction: &Path) -> Result<Arc<AssetStore>> {
-    get(&STORE, || Ok(AssetStore::open(reconstruction)?))
+    get(&STORE, || {
+        let store = AssetStore::open(reconstruction)?;
+        if let Some(cache) = archive_cache_dir() {
+            let game_root = std::env::var_os("AA_GAME_ROOT")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| reconstruction.parent().map(Path::to_path_buf));
+            if let Some(root) = game_root {
+                let _ = store.set_archive_fallback(root, cache);
+            }
+        }
+        Ok(store)
+    })
 }
 pub fn fixes(reconstruction: &Path) -> Result<Arc<crate::model_fixes::ModelFixes>> {
     let store = store(reconstruction)?;
@@ -233,7 +293,17 @@ pub fn shadow_types(reconstruction: &Path) -> Result<Arc<ShadowTypes>> {
                 }
             }
         }
-        let sources: Vec<Vec<u8>> = files.values().filter_map(|path| std::fs::read(path).ok()).collect();
+        let mut sources: Vec<Vec<u8>> = files.values().filter_map(|path| std::fs::read(path).ok()).collect();
+        // Optional on-demand fallback when `assets/original/Data` is not extracted yet.
+        if sources.is_empty()
+            && let Some(fb) = archive_fallback().or_else(|| reconstruction.parent().and_then(archive_fallback_for))
+        {
+            for member in fb.list_members("Data", "", "tgi") {
+                if let Some(bytes) = fb.read_bytes("Data", &member) {
+                    sources.push(bytes);
+                }
+            }
+        }
         Ok(ShadowTypes::parse(sources))
     })
 }
@@ -486,5 +556,22 @@ mod tests {
         let t = shadow_types(&root).unwrap();
         assert_eq!(t.get("temperate_bridge"), Some(ShadowType::Stencil));
         assert_eq!(t.get("arctic_grasstall"), Some(ShadowType::None));
+    }
+
+    #[test]
+    fn resolve_original_prefers_extracted_file_before_archive() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let recon = std::env::temp_dir().join(format!("aa-preload-orig-{}-{nanos}", std::process::id()));
+        let extracted = recon.join("assets/original/Video/Campaign/AlliesIntro.bik");
+        std::fs::create_dir_all(extracted.parent().unwrap()).unwrap();
+        std::fs::write(&extracted, b"extracted").unwrap();
+
+        let got = resolve_original(Some(&recon), "Video", "Campaign/AlliesIntro.bik").unwrap();
+        assert_eq!(got, extracted);
+
+        let _ = std::fs::remove_dir_all(&recon);
     }
 }

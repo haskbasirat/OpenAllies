@@ -308,6 +308,25 @@ fn stepped_speed(v: f32, dir: f32, lo: f32, hi: f32) -> f32 {
 #[derive(Resource)]
 pub struct PendingFilm(pub std::sync::Mutex<Option<(World, FilmPlayer)>>);
 
+/// Decides whether `step_battle` may run another 16 Hz simulation tick in the
+/// current frame without starving UI/input responsiveness.
+///
+/// Always allows the first due tick (`steps == 0`) so simulation makes forward
+/// progress even if a single tick exceeds the frame budget, then continues only
+/// while both the wall-clock budget and step ceiling remain unspent.
+fn should_step_more(steps: usize, elapsed_secs: f32, speed: f32) -> bool {
+    if steps == 0 {
+        return true;
+    }
+    let (budget_secs, max_steps) = if speed > 1.01 {
+        let cap = (speed.ceil().max(1.0) as usize).saturating_mul(2).clamp(4, 32);
+        (0.020, cap)
+    } else {
+        (0.012, 4)
+    };
+    steps < max_steps && elapsed_secs < budget_secs
+}
+
 /// Fixed 16 Hz simulation, decoupled from the frame rate.
 pub fn step_battle(time: Res<Time>, battle: Option<ResMut<Battle>>) {
     let _profile = crate::frame_profile::span(crate::frame_profile::SIM);
@@ -344,11 +363,12 @@ pub fn step_battle(time: Res<Time>, battle: Option<ResMut<Battle>>) {
     }
     // Natively the world ticks on its own thread and none is dropped: the admin clock
     // (0x755290, 0x76B780) keeps the game time it owes, however long the frames take.
-    // Here they share the frame: eight ticks at least, then as many as 50 ms hold, and
-    // what is left waits for the next frame, up to two seconds of play.
+    // Here they share the frame: always run at least one due tick, then continue only
+    // while within a bounded time budget and step cap so heavy battles never spiral
+    // into 160-400 ms UI lockups while fast-forward stays responsive.
     let started = std::time::Instant::now();
     let mut steps = 0;
-    while battle.accumulator >= aa_play::DT && (steps < 8 || started.elapsed().as_secs_f32() < 0.05) {
+    while battle.accumulator >= aa_play::DT && should_step_more(steps, started.elapsed().as_secs_f32(), battle.speed) {
         battle.accumulator -= aa_play::DT;
         let commands = std::mem::take(&mut battle.pending);
         // a film's world tick: its record, then the update (0x752AE0); the
@@ -504,5 +524,24 @@ mod tests {
             Some(PathBuf::from("/home/tester/.local/share/AxisAlliesRust"))
         );
         assert_eq!(own_profile_with(ProfilePlatform::Linux, None, None, None, None), None);
+    }
+
+    #[test]
+    fn step_budget_prevents_spiral_of_death_while_allowing_fast_forward() {
+        // Always allow the first due tick, even if elapsed is already high.
+        assert!(should_step_more(0, 0.0, 1.0));
+        assert!(should_step_more(0, 0.05, 1.0));
+        assert!(should_step_more(0, 0.10, 16.0));
+        // Heavy 1x tick (e.g. 20 ms): stops immediately after 1 step instead of forcing 8 ticks.
+        assert!(!should_step_more(1, 0.020, 1.0));
+        // Fast 1x catch-up runs up to 4 ticks within 12 ms.
+        assert!(should_step_more(1, 0.002, 1.0));
+        assert!(should_step_more(3, 0.006, 1.0));
+        assert!(!should_step_more(4, 0.008, 1.0));
+        // Fast-forward (16x) allows up to 32 ticks while within 20 ms budget, then yields for UI.
+        assert!(should_step_more(1, 0.005, 16.0));
+        assert!(should_step_more(15, 0.015, 16.0));
+        assert!(!should_step_more(1, 0.021, 16.0));
+        assert!(!should_step_more(32, 0.005, 16.0));
     }
 }

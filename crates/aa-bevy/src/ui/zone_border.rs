@@ -235,7 +235,7 @@ fn to_render(p: Vec3) -> Vec3 {
     Vec3::new(p.x, p.z, -p.y)
 }
 
-/// The zone border ribbons in 3D.
+/// The zone border ribbon in 3D (authentic original green friendly supply border).
 #[derive(Resource, Default)]
 pub struct ZoneBorder {
     entity: Option<Entity>,
@@ -247,6 +247,8 @@ pub struct ZoneBorder {
     map: Option<String>,
     /// Native terrain change count when the ribbon was last draped.
     ground_changes: usize,
+    /// Whether `camera::Ground` was available when the ribbon was last draped.
+    ground_ready: bool,
     looks: Option<Looks>,
 }
 
@@ -256,6 +258,56 @@ struct Looks {
     color: [f32; 3],
     period: f32,
     texture: Option<Handle<Image>>,
+}
+
+/// Build a full premultiplied-alpha-correct mip chain for a straight-RGBA
+/// border stripe texture so thin 4-5 px solid/dashed lines stay smooth and
+/// continuously visible at wide zoom-out levels without shimmering or darkening.
+fn build_border_mipmaps(base: &[u8], w: u32, h: u32) -> (Vec<u8>, u32) {
+    let mut data = base.to_vec();
+    let mut cur_w = w.max(1);
+    let mut cur_h = h.max(1);
+    let mut cur = base.to_vec();
+    let mut mips = 1u32;
+    while cur_w > 1 || cur_h > 1 {
+        let next_w = (cur_w / 2).max(1);
+        let next_h = (cur_h / 2).max(1);
+        let mut next = vec![0u8; (next_w * next_h * 4) as usize];
+        for y in 0..next_h {
+            for x in 0..next_w {
+                let mut sum_a = 0.0f32;
+                let mut sum_rgb = [0.0f32; 3];
+                let mut count = 0.0f32;
+                for dy in 0..2 {
+                    let sy = (y * 2 + dy).min(cur_h - 1);
+                    for dx in 0..2 {
+                        let sx = (x * 2 + dx).min(cur_w - 1);
+                        let i = ((sy * cur_w + sx) * 4) as usize;
+                        let a = f32::from(cur[i + 3]) / 255.0;
+                        sum_a += a;
+                        for c in 0..3 {
+                            sum_rgb[c] += (f32::from(cur[i + c]) / 255.0) * a;
+                        }
+                        count += 1.0;
+                    }
+                }
+                let out_a = sum_a / count;
+                let o = ((y * next_w + x) * 4) as usize;
+                if sum_a > 1e-4 {
+                    for c in 0..3 {
+                        next[o + c] = ((sum_rgb[c] / sum_a).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    }
+                }
+                next[o + 3] = (out_a.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+        }
+        data.extend_from_slice(&next);
+        cur = next;
+        cur_w = next_w;
+        cur_h = next_h;
+        mips += 1;
+    }
+    (data, mips)
 }
 
 fn load_looks(data: &aa_ui::fs::DataRoot, images: &mut Assets<Image>) -> Looks {
@@ -274,13 +326,15 @@ fn load_looks(data: &aa_ui::fs::DataRoot, images: &mut Assets<Image>) -> Looks {
     let texture = data.find(path.trim().trim_start_matches('/')).and_then(|p| image::open(p).ok()).map(|img| {
         let img = img.to_rgba8();
         let (w, h) = img.dimensions();
+        let (mip_data, mip_levels) = build_border_mipmaps(img.as_raw(), w, h);
         let mut image = Image::new(
             bevy::render::render_resource::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             bevy::render::render_resource::TextureDimension::D2,
-            img.into_raw(),
+            mip_data,
             bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
             RenderAssetUsages::RENDER_WORLD,
         );
+        image.texture_descriptor.mip_level_count = mip_levels;
         image.sampler = bevy::image::ImageSampler::Descriptor(bevy::image::ImageSamplerDescriptor {
             address_mode_u: bevy::image::ImageAddressMode::ClampToEdge,
             address_mode_v: bevy::image::ImageAddressMode::Repeat,
@@ -377,7 +431,7 @@ fn ribbon_mesh(b: &Battle, inside: &[bool], width: f32, ground: &dyn Fn(f32, f32
     Some(mesh)
 }
 
-/// Keep the ribbon of the friendly supply network up to date.
+/// Keep the ribbon of the friendly supply network up to date (authentic green supply border).
 #[allow(clippy::too_many_arguments)]
 pub fn update(
     mut commands: Commands,
@@ -399,6 +453,7 @@ pub fn update(
         state.checked_at = None;
         state.map = None;
         state.ground_changes = 0;
+        state.ground_ready = false;
         return;
     };
     let looks = match &state.looks {
@@ -410,17 +465,18 @@ pub fn update(
         }
     };
     let show = front.ui.uvars.get_bool("ViewShowZoneFriendlySupply");
-    if let Some(e) = state.entity {
-        if let Ok(mut v) = visibility.get_mut(e) {
-            let want = if show { Visibility::Inherited } else { Visibility::Hidden };
-            if *v != want {
-                *v = want;
-            }
+    if let Some(e) = state.entity
+        && let Ok(mut v) = visibility.get_mut(e)
+    {
+        let want = if show { Visibility::Inherited } else { Visibility::Hidden };
+        if *v != want {
+            *v = want;
         }
     }
     let now = b.world.time;
     let changes = b.world.map.native_terrain.as_ref().map_or(0, |n| n.changes.len());
-    let ground_changed = state.ground_changes != changes;
+    let ground_ready = ground.is_some();
+    let ground_changed = state.ground_changes != changes || (ground_ready && !state.ground_ready);
     let new_map = b.is_added() || state.map.as_deref() != Some(b.world.map.id.as_str());
     let mask = supply_mask(&b);
     if !new_map && !ground_changed && state.mask == mask && state.checked_at.is_some_and(|t| now - t < looks.period && now >= t) {
@@ -433,6 +489,7 @@ pub fn update(
         return;
     }
     state.ground_changes = changes;
+    state.ground_ready = ground_ready;
     state.map = Some(b.world.map.id.clone());
     let map = &b.world.map;
     let height = |x: f32, z: f32| match &ground {
@@ -444,8 +501,7 @@ pub fn update(
     if let Some(e) = state.entity.take() {
         commands.entity(e).despawn();
     }
-    let Some(mesh) = mesh else { return };
-    let material = state
+    let friendly_mat = state
         .material
         .get_or_insert_with(|| {
             materials.add(StandardMaterial {
@@ -460,17 +516,19 @@ pub fn update(
             })
         })
         .clone();
-    let e = commands
-        .spawn((
-            Mesh3d(meshes.add(mesh)),
-            MeshMaterial3d(material),
-            Transform::IDENTITY,
-            if show { Visibility::Inherited } else { Visibility::Hidden },
-            bevy::light::NotShadowCaster,
-            bevy::light::NotShadowReceiver,
-        ))
-        .id();
-    state.entity = Some(e);
+    if let Some(mesh) = mesh {
+        let e = commands
+            .spawn((
+                Mesh3d(meshes.add(mesh)),
+                MeshMaterial3d(friendly_mat),
+                Transform::IDENTITY,
+                if show { Visibility::Inherited } else { Visibility::Hidden },
+                bevy::light::NotShadowCaster,
+                bevy::light::NotShadowReceiver,
+            ))
+            .id();
+        state.entity = Some(e);
+    }
 }
 
 #[cfg(test)]
@@ -539,5 +597,28 @@ mod tests {
         let inside = supply_tiles(&b);
         assert!(inside[11] && inside[17]);
         assert!(!inside[13] && !inside[26] && !inside[28]);
+    }
+
+    #[test]
+    fn border_mipmaps_preserve_white_stripe_color_without_dark_collapse() {
+        // 4x4 image: one opaque white column surrounded by transparent black texels.
+        let mut base = vec![0u8; 4 * 4 * 4];
+        for y in 0..4 {
+            let i = (y * 4 + 1) * 4;
+            base[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+        }
+        let (mips, levels) = build_border_mipmaps(&base, 4, 4);
+        assert_eq!(levels, 3);
+        assert_eq!(mips.len(), (4 * 4 + 2 * 2 + 1) * 4);
+        // Mip 1 (2x2): left pixel averages 2 opaque white + 2 transparent black -> RGB stays 255, alpha ~128.
+        let m1 = 4 * 4 * 4;
+        assert_eq!(&mips[m1..m1 + 3], &[255, 255, 255]);
+        assert!((mips[m1 + 3] as i32 - 128).abs() <= 1);
+        // Right pixel remains completely transparent.
+        assert_eq!(mips[m1 + 4 + 3], 0);
+        // Mip 2 (1x1): RGB stays 255, alpha ~64.
+        let m2 = m1 + 2 * 2 * 4;
+        assert_eq!(&mips[m2..m2 + 3], &[255, 255, 255]);
+        assert!((mips[m2 + 3] as i32 - 64).abs() <= 1);
     }
 }

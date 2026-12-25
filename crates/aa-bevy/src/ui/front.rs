@@ -194,7 +194,7 @@ pub struct Front {
     cached_ui_gen: Option<u64>,
     cached_ui_list: aa_ui::draw::DrawList,
     /// Last published `UiDraw::list` key so unchanged frames skip cloning `DrawList`.
-    last_published: Option<(u64, Page, (i32, i32), Option<([u32; 2], [u32; 2])>)>,
+    last_published: Option<(u64, Page, (i32, i32), Option<([u32; 2], [u32; 2])>, Option<u64>)>,
     /// Cached `over_world_5c3bc0` query: `(visual_gen, x, y, result)`.
     last_over_world: Option<(u64, i16, i16, bool)>,
     /// Cached `ui.pick` query: `(visual_gen, x_bits, y_bits, path)`.
@@ -210,8 +210,28 @@ pub struct Front {
     pub volume_preview: Option<[f32; 5]>,
     /// Pending window physical resolution change from Options Video page.
     pending_resolution: Option<(i32, i32)>,
+    /// Last observed primary window physical size `(width, height)`.
+    last_window_size: (i32, i32),
+    /// Active network connection type (`56K`, `DSL`, `T1-LAN` / original connection IDS).
+    network_connection: String,
+    /// Cached hotkey configuration options `(ids, localized display label)`.
+    hotkey_configs_cache: Vec<(String, String)>,
     /// In-game Main Menu update workflow (`CheckForUpdates`).
     updater: super::update::UpdateController,
+    /// Native UI commands queued by the CoH3 Modern UI (`ui/modern/*`).
+    pub queued_commands: Vec<String>,
+    /// Native widget-scoped commands `(widget_path, command)` queued by the Modern UI.
+    pub queued_widget_commands: Vec<(String, String)>,
+    /// Battle actions queued directly by the CoH3 Modern HUD (`ui/modern/hud.rs`).
+    pub queued_game_actions: Vec<super::hud::GameAction>,
+    /// Set when `OpenOptionsMenu` / `OptionsDialog` fires while Modern UI is active.
+    pub open_modern_settings: bool,
+    /// Cached flag telling `command()` whether `OpenOptionsMenu` should open Modern Settings.
+    modern_ui_active: bool,
+    /// Latest `VisualSettings` snapshot synced into Legacy `Options` when opened.
+    openallies_snapshot: aa_ui::options::OpenAlliesSettings,
+    /// Pending OpenAllies settings update emitted by native Legacy `Options` controls.
+    pending_openallies_update: Option<aa_ui::options::OpenAlliesUpdate>,
 }
 
 /// The background open of a film.
@@ -276,6 +296,28 @@ impl Front {
         super::banners::warm(ui.store.root.clone());
         super::minimap::warm(ui.store.root.clone());
         super::names::warm(ui.store.root.clone());
+        let last_window_size = screen
+            .filter(|s| s.width >= 640 && s.height >= 480)
+            .map(|s| (s.width, s.height))
+            .unwrap_or_else(|| {
+                (
+                    ui.uvars.get_i32("ResolutionX").max(640),
+                    ui.uvars.get_i32("ResolutionY").max(480),
+                )
+            });
+        let network_connection = match ui
+            .avars
+            .get("DefaultNetworkConnectionType")
+            .unwrap_or("Broadband")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "modem" | "56k" => "56K".to_string(),
+            "dsl" => "DSL".to_string(),
+            _ => "T1-LAN".to_string(),
+        };
+        let hotkey_configs_cache = load_hotkey_configs(&mut ui);
         Self {
             ui,
             page: if super::video::intro_enabled() { Page::Intro } else { Page::MainMenu },
@@ -297,7 +339,17 @@ impl Front {
             lan_left_game: false,
             volume_preview: None,
             pending_resolution: None,
+            last_window_size,
+            network_connection,
+            hotkey_configs_cache,
             updater: Default::default(),
+            queued_commands: Vec::new(),
+            queued_widget_commands: Vec::new(),
+            queued_game_actions: Vec::new(),
+            open_modern_settings: false,
+            modern_ui_active: true,
+            openallies_snapshot: Default::default(),
+            pending_openallies_update: None,
             hud: None,
             hud_load: None,
             artwork,
@@ -504,6 +556,414 @@ impl Front {
         self.options.as_ref().is_some_and(|o| o.is_open())
     }
 
+    #[allow(dead_code)]
+    pub fn options_tab(&self) -> Option<&'static str> {
+        self.options.as_ref().filter(|o| o.is_open()).map(|o| o.current_tab())
+    }
+
+    pub fn score_data(&self) -> Option<&scoring::ScoreData> {
+        self.score_data.as_ref()
+    }
+
+    pub fn scoring_defs_mut(&mut self) -> &scoring::Defs {
+        let root = self.ui.store.root.clone();
+        self.scoring_defs.get_or_insert_with(|| scoring::Defs::load(&root))
+    }
+
+    pub fn loading_finished(&self) -> bool {
+        self.loading_finished
+    }
+
+    pub fn loading_status_text(&self) -> String {
+        if self.loading_finished {
+            self.ui.strings.resolve("#app_status_finished")
+        } else if self.loading_status.starts_with('#') || self.loading_status.starts_with("app_status") {
+            self.ui.strings.resolve(&format!("#{}", self.loading_status.trim_start_matches('#')))
+        } else if self.loading_status.is_empty() {
+            self.ui.strings.resolve("#app_status_loading_data")
+        } else {
+            self.loading_status.clone()
+        }
+    }
+
+    /// Read-only `(title, description, nation, mission_textures)` for the
+    /// active loading screen across Campaign, WWII Strategic, Resumed, and
+    /// Custom Skirmish battles (mirroring `refresh_loading`).
+    pub fn loading_display_info(&self) -> (String, String, Option<String>, Option<(String, String)>) {
+        let resolve = |s: String| {
+            if s.starts_with('#') {
+                self.ui.strings.resolve(&s)
+            } else {
+                s
+            }
+        };
+        if self.campaign.in_mission() {
+            let (name, textures) = self
+                .campaign
+                .missions
+                .loading_info()
+                .unwrap_or_else(|| (self.custom.loading_info().0, None));
+            let name = resolve(name);
+            let ch = &self.campaign.missions;
+            let (ci, _mi) = ch.playing.unwrap_or((ch.campaign, ch.mission));
+            let campaign = ch.campaigns.get(ci);
+            let campaign_name = campaign
+                .map(|c| resolve(c.name.clone()))
+                .filter(|s| !s.trim().is_empty());
+            let side_fallback = campaign.and_then(|c| {
+                let ids = c.ids.to_ascii_lowercase();
+                if ids.contains("allies") {
+                    Some("Allies".to_string())
+                } else if ids.contains("axis") {
+                    Some("Axis".to_string())
+                } else if ids.contains("tutorial") {
+                    Some("Tutorial".to_string())
+                } else {
+                    None
+                }
+            });
+            let nation = self
+                .custom
+                .loading_info()
+                .2
+                .filter(|n| !n.trim().is_empty())
+                .or(side_fallback);
+            let description = match (campaign_name, name.is_empty()) {
+                (Some(cn), false) => format!("{cn} — {name}"),
+                (Some(cn), true) => cn,
+                (None, false) => format!("Campaign Operation — {name}"),
+                (None, true) => String::new(),
+            };
+            (name, description, nation, textures)
+        } else if self.campaign.battle == Some(crate::campaign::BattleOrigin::MetaGame) {
+            let (name, desc, nation) = self.custom.loading_info();
+            (resolve(name), resolve(desc), nation, None)
+        } else {
+            let (name, desc, nation) = match &self.resumed_caption {
+                Some((name, nation)) => (name.clone(), String::new(), Some(nation.clone())),
+                None => self.custom.loading_info(),
+            };
+            (resolve(name), resolve(desc), nation, None)
+        }
+    }
+
+    pub fn message_box(&self) -> Option<&aa_ui::message_box::MessageBoxRequest> {
+        self.ui.message_box.as_ref()
+    }
+
+    pub fn close_message_box_and_run(&mut self, command: &str) {
+        self.ui.close_message_box();
+        self.dialog = None;
+        if !command.is_empty() {
+            self.queued_commands.push(command.to_string());
+        }
+    }
+
+    /// Resolve a message-box button command with prompt `%s` substitution before closing.
+    pub fn close_message_box_button(&mut self, idx: usize) {
+        let cmd = self.ui.message_box_command(idx).unwrap_or_default();
+        self.ui.close_message_box();
+        self.dialog = None;
+        if !cmd.is_empty() {
+            self.queued_commands.push(cmd);
+        }
+    }
+
+    /// Path of the visible modal prompt editbox (LAN nickname / server password), if any.
+    pub fn prompt_editbox_path(&self) -> Option<String> {
+        let name = self.ui.modal.as_deref()?;
+        let path = format!("Root/{name}/MessageBoxEditbox");
+        self.ui
+            .widget(&path)
+            .is_some_and(|w| w.flags & 1 != 0)
+            .then_some(path)
+    }
+
+    pub fn credits_snapshot(&self) -> Option<&aa_ui::credits::Credits> {
+        self.credits.as_ref()
+    }
+
+    pub fn battle_chat_open(&self) -> bool {
+        self.hud.as_ref().is_some_and(|h| h.chat_open())
+    }
+
+    pub fn is_editor_open(&self) -> bool {
+        self.editor.is_some()
+    }
+
+    pub fn is_battle_files_open(&self) -> bool {
+        self.battle_files.is_some()
+    }
+
+    pub fn is_save_film_open(&self) -> bool {
+        self.save_film.is_some()
+    }
+
+    pub fn set_audio_volume(&mut self, channel: u8, value: f32) {
+        let v = value.clamp(0.0, 1.0);
+        match channel {
+            0 => self.ui.uvars.set_f32("AudioMainVolume", v),
+            1 => {
+                self.ui.uvars.set_f32("Audio2DVolume", v);
+                self.ui.uvars.set_f32("Audio3DVolume", v);
+            }
+            2 => self.ui.uvars.set_f32("AudioSpeechVolume", v),
+            3 => self.ui.uvars.set_f32("AudioMusicVolume", v),
+            _ => {}
+        }
+        let uv = &self.ui.uvars;
+        self.volume_preview = Some([
+            uv.get_f32("AudioMainVolume"),
+            uv.get_f32("Audio2DVolume"),
+            uv.get_f32("Audio3DVolume"),
+            uv.get_f32("AudioSpeechVolume"),
+            uv.get_f32("AudioMusicVolume"),
+        ]);
+    }
+
+    pub fn save_uvar_settings(&self) {
+        self.save_settings();
+    }
+
+    /// Running battle speed range & current exponent `(lo, hi, cur)` while in battle (`Page::Game`).
+    /// `speed = 2^exp` (`-2.0 => 25%`, `0.0 => 100%`, `+2.0 => 400%`).
+    pub fn battle_speed_info(&self) -> Option<(f32, f32, f32)> {
+        let (lo, hi) = self.battle_speed_limits;
+        self.battle_speed
+            .filter(|_| self.page == Page::Game)
+            .map(|s| (lo, hi, s.max(1e-3).log2()))
+    }
+
+    /// Set the live battle game speed by exponent (`-2.0..=2.0` -> `25%..=400%`).
+    pub fn set_battle_speed(&mut self, exp: f32) {
+        if self.page != Page::Game || self.battle_speed.is_none() {
+            return;
+        }
+        let (lo, hi) = self.battle_speed_limits;
+        let clamped = exp.clamp(lo, hi);
+        let speed = 2f32.powf(clamped);
+        self.battle_speed = Some(speed);
+        self.pending.push(super::hud::GameAction::SetSpeed(speed));
+    }
+
+    /// Update `CameraScaleZoom` and request live camera zoom when a battle camera is active.
+    pub fn request_camera_zoom(&mut self, zoom: f32) {
+        let clamped = zoom.clamp(crate::camera::ZOOM_MIN, crate::camera::ZOOM_MAX);
+        self.ui.uvars.set_f32("CameraScaleZoom", clamped);
+        self.pending.push(super::hud::GameAction::CameraZoom(clamped));
+    }
+
+    /// Current display resolution `(width, height)` in physical pixels.
+    pub fn current_resolution(&self) -> (i32, i32) {
+        self.pending_resolution.unwrap_or_else(|| {
+            if self.last_window_size.0 >= 640 && self.last_window_size.1 >= 480 {
+                self.last_window_size
+            } else {
+                (
+                    self.ui.uvars.get_i32("ResolutionX").max(640),
+                    self.ui.uvars.get_i32("ResolutionY").max(480),
+                )
+            }
+        })
+    }
+
+    /// Queue a physical window resolution change and persist `ResolutionX`/`ResolutionY` UVars.
+    pub fn request_resolution(&mut self, w: i32, h: i32) {
+        if w >= 640 && h >= 480 {
+            self.ui.uvars.set_i32("ResolutionX", w);
+            self.ui.uvars.set_i32("ResolutionY", h);
+            self.pending_resolution = Some((w, h));
+            self.last_window_size = (w, h);
+        }
+    }
+
+    /// Available hotkey configurations `(ids, display_name)` from `hotkey_configuration_data.tgi`.
+    pub fn hotkey_configs(&self) -> &[(String, String)] {
+        &self.hotkey_configs_cache
+    }
+
+    /// Active `HotkeyConfiguration` IDS.
+    pub fn hotkey_config(&self) -> String {
+        self.ui.uvars.get_str("HotkeyConfiguration")
+    }
+
+    /// Set the active `HotkeyConfiguration` IDS (reloaded live by `GameHud::update`).
+    pub fn set_hotkey_config(&mut self, ids: &str) {
+        if !ids.is_empty() {
+            self.ui.uvars.set_str("HotkeyConfiguration", ids);
+        }
+    }
+
+    /// Active profile LAN nickname (`profile+0x2C`, fallback `#default_lan_name`).
+    pub fn lan_nickname(&self) -> String {
+        self.lan_name
+            .clone()
+            .unwrap_or_else(|| self.ui.strings.resolve("#default_lan_name"))
+    }
+
+    /// Active network connection tier (`56K`, `DSL`, `T1-LAN`).
+    pub fn network_connection(&self) -> &str {
+        &self.network_connection
+    }
+
+    /// Update the active network connection tier.
+    pub fn set_network_connection(&mut self, conn: &str) {
+        if !conn.is_empty() {
+            self.network_connection = conn.to_string();
+            if let Some(o) = &mut self.options {
+                o.connection = match conn {
+                    "56K" => "Modem".to_string(),
+                    _ => "Broadband".to_string(),
+                };
+            }
+        }
+    }
+
+    /// Apply original Axis & Allies `GraphicsPresets.tgi` values to all 9 legacy Video Advanced UVars.
+    pub fn apply_legacy_graphics_preset(&mut self, preset: crate::visual_settings::GraphicsPreset) {
+        use crate::visual_settings::GraphicsPreset;
+        let uv = &mut self.ui.uvars;
+        match preset {
+            GraphicsPreset::Low => {
+                uv.set_bool("TerrainTrilinearFilter", false);
+                uv.set_i32("TerrainQuadSize", 2);
+                uv.set_bool("TerrainExtraQuality", false);
+                uv.set_i32("RenderLODShadows", 0);
+                uv.set_f32("ParticleGeneratePCG", 0.25);
+                uv.set_bool("RenderDrawFootsteps", false);
+                uv.set_bool("UnitFogSimplified", true);
+                uv.set_bool("RendererUseHighQualityTextures", false);
+                uv.set_bool("PerformanceDisableDecals", true);
+            }
+            GraphicsPreset::Medium => {
+                uv.set_bool("TerrainTrilinearFilter", true);
+                uv.set_i32("TerrainQuadSize", 1);
+                uv.set_bool("TerrainExtraQuality", false);
+                uv.set_i32("RenderLODShadows", 1);
+                uv.set_f32("ParticleGeneratePCG", 0.6);
+                uv.set_bool("RenderDrawFootsteps", true);
+                uv.set_bool("UnitFogSimplified", true);
+                uv.set_bool("RendererUseHighQualityTextures", true);
+                uv.set_bool("PerformanceDisableDecals", false);
+            }
+            GraphicsPreset::High | GraphicsPreset::Ultra => {
+                uv.set_bool("TerrainTrilinearFilter", true);
+                uv.set_i32("TerrainQuadSize", 1);
+                uv.set_bool("TerrainExtraQuality", true);
+                uv.set_i32("RenderLODShadows", 3);
+                uv.set_f32("ParticleGeneratePCG", 1.0);
+                uv.set_bool("RenderDrawFootsteps", true);
+                uv.set_bool("UnitFogSimplified", false);
+                uv.set_bool("RendererUseHighQualityTextures", true);
+                uv.set_bool("PerformanceDisableDecals", false);
+            }
+        }
+    }
+
+    /// Reset all Options-controlled UVars to their default values (matching `OptionsDefaults`).
+    pub fn reset_options_uvars_to_defaults(&mut self) {
+        const BOOL_VARS: &[&str] = &[
+            "CameraRotate",
+            "UIToolTipsShow",
+            "UIMessageBoxConfirmation",
+            "UIStructureAutoPlacement",
+            "ViewShowVFXObjectName",
+            "UIEventFilterSiege",
+            "UIEventFilterEngagement",
+            "UIEventFilterEngagementMessages",
+            "UIEventFilterProduction",
+            "ViewShowDamage",
+            "ViewShowZoneFriendlySupply",
+            "ViewShowElapsedGameTime",
+            "RenderDrawFootsteps",
+            "TerrainExtraQuality",
+            "TerrainTrilinearFilter",
+            "UnitFogSimplified",
+            "RendererUseHighQualityTextures",
+            "PerformanceDisableDecals",
+            "UnitAcknowledgement",
+            "UIEventFilterChatSound",
+            "NetworkReportGameInProgress",
+            "UIMessageFilterBuddy",
+            "UIMessageFilterChat",
+            "UIMessageFilterAFK",
+            "UIMessageFilterPlayerJoinLeave",
+            "NetworkFilterSameVersion",
+            "NetworkFilterSameGroupRoom",
+            "NetworkFilterFullGames",
+            "NetworkFilterPlayingGames",
+            "NetworkFilterSameLanguage",
+            "NetworkAutoRefresh",
+            "UIMessageFilterMetaGameGeneric",
+            "UIMessageFilterMetaGameMovement",
+            "UIMessageFilterMetaGamePurchases",
+            "UIMessageFilterMetaGameBattles",
+            "MetaGameViewShowVFXMovement",
+            "MetaGameViewShowVFXObjectName",
+            "MetaGameViewShowVFXArrows",
+            "MetaGameUIShowHelpPopup",
+            "MetaGameUIFastMGAI",
+            "MetaGameUIComputerQuickBattle",
+            "MetaGameUIPurchaseConfirm",
+        ];
+        const INT_VARS: &[&str] = &[
+            "UIMessageLogFadeTime",
+            "UIMessageLogMaximumLines",
+            "TerrainQuadSize",
+            "RenderLODShadows",
+            "AFKTime",
+            "NetworkRefreshTime",
+        ];
+        const FLOAT_VARS: &[&str] = &[
+            "CameraScrollSpeedMax",
+            "CameraScrollSpeed",
+            "CameraScrollAcceleration",
+            "CameraScaleZoom",
+            "ParticleGeneratePCG",
+            "AudioMainVolume",
+            "Audio2DVolume",
+            "Audio3DVolume",
+            "AudioSpeechVolume",
+            "AudioMusicVolume",
+        ];
+        for k in BOOL_VARS {
+            let v = self.ui.uvars.default_bool(k);
+            self.ui.uvars.set_bool(k, v);
+        }
+        for k in INT_VARS {
+            let v = self.ui.uvars.default_i32(k);
+            self.ui.uvars.set_i32(k, v);
+        }
+        for k in FLOAT_VARS {
+            let v = self.ui.uvars.default_f32(k);
+            self.ui.uvars.set_f32(k, v);
+        }
+        let hk = self.ui.uvars.default_str("HotkeyConfiguration");
+        self.ui.uvars.set_str("HotkeyConfiguration", &hk);
+        self.set_audio_volume(0, self.ui.uvars.get_f32("AudioMainVolume"));
+        self.set_audio_volume(1, self.ui.uvars.get_f32("Audio2DVolume"));
+        self.set_audio_volume(2, self.ui.uvars.get_f32("AudioSpeechVolume"));
+        self.set_audio_volume(3, self.ui.uvars.get_f32("AudioMusicVolume"));
+        self.request_camera_zoom(crate::camera::ZOOM_DEFAULT);
+        if self.battle_speed_info().is_some() {
+            self.set_battle_speed(0.0);
+        }
+    }
+
+    /// Restore UVar overrides snapshot captured when Settings opened (for `CANCEL`).
+    pub fn restore_uvar_snapshot(&mut self, overrides: &BTreeMap<String, String>) {
+        self.reset_options_uvars_to_defaults();
+        self.ui.uvars.apply_overrides(overrides);
+        let uv = &self.ui.uvars;
+        self.volume_preview = Some([
+            uv.get_f32("AudioMainVolume"),
+            uv.get_f32("Audio2DVolume"),
+            uv.get_f32("Audio3DVolume"),
+            uv.get_f32("AudioSpeechVolume"),
+            uv.get_f32("AudioMusicVolume"),
+        ]);
+    }
+
     /// The options dialog (`OpenOptionsMenu` 0x650700 -> 0x6792A0(""); the
     /// staging's `StagingOpenOptions` 0x65DE10 -> 0x6792A0("Network")).
     fn open_options(&mut self, size: (i32, i32), tab: &str) {
@@ -539,6 +999,7 @@ impl Front {
             // (a film: GameSpeedFilmMin / GameSpeedFilmMax, 0x675F80, 0x6A2670)
             let (lo, hi) = self.battle_speed_limits;
             o.game_speed = self.battle_speed.filter(|_| self.page == Page::Game).map(|s| (lo, hi, s.max(1e-3).log2()));
+            o.openallies = self.openallies_snapshot.clone();
             o.show(&mut self.ui, tab);
         }
     }
@@ -872,6 +1333,9 @@ impl Front {
         }
         if let Some(o) = &mut self.options {
             if let Some(effects) = o.command(&mut self.ui, command) {
+                if let Some(upd) = o.take_openallies_update() {
+                    self.pending_openallies_update = Some(upd);
+                }
                 if self.ui.message_box.is_some() {
                     self.remember_dialog();
                 }
@@ -1046,9 +1510,21 @@ impl Front {
             }
             "RequestMainMenu" => self.show(Page::MainMenu),
             // main menu Options (0x650700) / game menu Options
-            "OpenOptionsMenu" | "OptionsDialog" => self.open_options(size, ""),
-            // the staging's options button (0x65DE10): the Network page
-            "StagingOpenOptions" => self.open_options(size, "Network"),
+            "OpenOptionsMenu" | "OptionsDialog" => {
+                if self.modern_ui_active {
+                    self.open_modern_settings = true;
+                } else {
+                    self.open_options(size, "");
+                }
+            }
+            // the staging's options button (0x65DE10): Modern Settings when active, else Legacy Network page
+            "StagingOpenOptions" => {
+                if self.modern_ui_active {
+                    self.open_modern_settings = true;
+                } else {
+                    self.open_options(size, "Network");
+                }
+            }
             // the staging's score button (0x65BD60): the last world's score
             // screen (slot 5) while it exists
             "StagingOpenScoring" if self.page == Page::Staging => {
@@ -1237,6 +1713,143 @@ impl Front {
             let _ = std::fs::write(path, text);
         }
     }
+}
+
+/// Convert Bevy `VisualSettings` into the renderer-neutral `aa_ui::options::OpenAlliesSettings`
+/// displayed by the native Legacy Options dialog.
+pub(crate) fn visual_to_openallies(
+    vs: &crate::visual_settings::VisualSettings,
+) -> aa_ui::options::OpenAlliesSettings {
+    use crate::visual_settings::{AaMode, GraphicsPreset, LegacyHudAspect, StyleMode, WindowDisplayMode};
+    use aa_ui::options::{
+        OpenAlliesAaMode, OpenAlliesLegacyAspect, OpenAlliesQuality, OpenAlliesSettings,
+        OpenAlliesStyle, OpenAlliesWindowMode,
+    };
+    let style = |m: StyleMode| match m {
+        StyleMode::Modern => OpenAlliesStyle::Modern,
+        StyleMode::Legacy => OpenAlliesStyle::Legacy,
+    };
+    OpenAlliesSettings {
+        ui: style(vs.ui),
+        graphics: style(vs.graphics),
+        camera_pov: style(vs.camera_pov),
+        window_mode: match vs.window_mode {
+            WindowDisplayMode::Windowed => OpenAlliesWindowMode::Windowed,
+            WindowDisplayMode::BorderlessFullscreen => OpenAlliesWindowMode::Borderless,
+            WindowDisplayMode::Fullscreen => OpenAlliesWindowMode::Fullscreen,
+        },
+        fps_limit: vs.fps_limit,
+        legacy_hud_aspect: match vs.legacy_hud_aspect {
+            LegacyHudAspect::Unstretched4x3 => OpenAlliesLegacyAspect::Pillarbox4x3,
+            LegacyHudAspect::ClassicStretched => OpenAlliesLegacyAspect::Stretch,
+        },
+        graphics_preset: match vs.graphics_preset {
+            GraphicsPreset::Low => OpenAlliesQuality::Low,
+            GraphicsPreset::Medium => OpenAlliesQuality::Medium,
+            GraphicsPreset::High => OpenAlliesQuality::High,
+            GraphicsPreset::Ultra => OpenAlliesQuality::Ultra,
+        },
+        aa_mode: match vs.aa_mode {
+            AaMode::Off => OpenAlliesAaMode::Off,
+            AaMode::Fxaa => OpenAlliesAaMode::Fxaa,
+            AaMode::Smaa => OpenAlliesAaMode::Smaa,
+            AaMode::Msaa4x => OpenAlliesAaMode::Msaa4x,
+        },
+        vsync: vs.vsync,
+        brightness: vs.brightness,
+        dynamic_shadows: vs.dynamic_shadows,
+        ssao: vs.ssao,
+        bloom: vs.bloom,
+        night_lights: vs.night_lights,
+        ray_tracing_reflections: vs.ray_tracing_reflections,
+        volumetric_atmosphere: vs.volumetric_atmosphere,
+        wasd_camera_pan: vs.wasd_camera_pan,
+        clamp_mouse: vs.clamp_mouse,
+        modern_fov_deg: vs.modern_fov_deg,
+        ui_scale: vs.ui_scale,
+    }
+}
+
+/// Apply `aa_ui::options::OpenAlliesSettings` from the native Legacy Options dialog back into
+/// Bevy's `VisualSettings` resource and sanitize all numeric ranges.
+pub(crate) fn apply_openallies_to_visual(
+    vs: &mut crate::visual_settings::VisualSettings,
+    oa: &aa_ui::options::OpenAlliesSettings,
+) {
+    use crate::visual_settings::{AaMode, GraphicsPreset, LegacyHudAspect, StyleMode, WindowDisplayMode};
+    use aa_ui::options::{
+        OpenAlliesAaMode, OpenAlliesLegacyAspect, OpenAlliesQuality, OpenAlliesStyle,
+        OpenAlliesWindowMode,
+    };
+    let style = |m: OpenAlliesStyle| match m {
+        OpenAlliesStyle::Modern => StyleMode::Modern,
+        OpenAlliesStyle::Legacy => StyleMode::Legacy,
+    };
+    vs.ui = style(oa.ui);
+    vs.graphics = style(oa.graphics);
+    vs.camera_pov = style(oa.camera_pov);
+    vs.window_mode = match oa.window_mode {
+        OpenAlliesWindowMode::Windowed => WindowDisplayMode::Windowed,
+        OpenAlliesWindowMode::Borderless => WindowDisplayMode::BorderlessFullscreen,
+        OpenAlliesWindowMode::Fullscreen => WindowDisplayMode::Fullscreen,
+    };
+    vs.fps_limit = oa.fps_limit;
+    vs.legacy_hud_aspect = match oa.legacy_hud_aspect {
+        OpenAlliesLegacyAspect::Pillarbox4x3 => LegacyHudAspect::Unstretched4x3,
+        OpenAlliesLegacyAspect::Stretch => LegacyHudAspect::ClassicStretched,
+    };
+    vs.graphics_preset = match oa.graphics_preset {
+        OpenAlliesQuality::Low => GraphicsPreset::Low,
+        OpenAlliesQuality::Medium => GraphicsPreset::Medium,
+        OpenAlliesQuality::High => GraphicsPreset::High,
+        OpenAlliesQuality::Ultra => GraphicsPreset::Ultra,
+    };
+    vs.aa_mode = match oa.aa_mode {
+        OpenAlliesAaMode::Off => AaMode::Off,
+        OpenAlliesAaMode::Fxaa => AaMode::Fxaa,
+        OpenAlliesAaMode::Smaa => AaMode::Smaa,
+        OpenAlliesAaMode::Msaa4x => AaMode::Msaa4x,
+    };
+    vs.vsync = oa.vsync;
+    vs.brightness = oa.brightness;
+    vs.dynamic_shadows = oa.dynamic_shadows;
+    vs.ssao = oa.ssao;
+    vs.bloom = oa.bloom;
+    vs.night_lights = oa.night_lights;
+    vs.ray_tracing_reflections = oa.ray_tracing_reflections;
+    vs.volumetric_atmosphere = oa.volumetric_atmosphere;
+    vs.wasd_camera_pan = oa.wasd_camera_pan;
+    vs.clamp_mouse = oa.clamp_mouse;
+    vs.modern_fov_deg = oa.modern_fov_deg;
+    vs.ui_scale = oa.ui_scale;
+    vs.sanitize();
+}
+
+/// Load hotkey configurations (`Localization/Hotkeys/Actions/hotkey_configuration_data.tgi`)
+/// with built-in fallback so the Gameplay Hotkeys cycler always lists valid entries.
+fn load_hotkey_configs(ui: &mut Ui) -> Vec<(String, String)> {
+    let file = "Localization/Hotkeys/Actions/hotkey_configuration_data.tgi";
+    if let Ok(root) = ui.store.load_file(file) {
+        let configs: Vec<(String, String)> = root
+            .children
+            .iter()
+            .map(|n| {
+                let ids = n.string_or_empty("IDS");
+                let name = ui.strings.resolve(&n.string_or_empty("name"));
+                (ids, name)
+            })
+            .filter(|(i, _)| !i.is_empty())
+            .collect();
+        if !configs.is_empty() {
+            return configs;
+        }
+    }
+    vec![
+        ("classic_hotkey_config".into(), "Standard".into()),
+        ("visual_hotkey_config".into(), "Visual".into()),
+        ("visual_dvorak_config".into(), "Visual Dvorak".into()),
+        ("visual_left_handed_config".into(), "Visual Left-Handed".into()),
+    ]
 }
 
 /// An edit box has the edit focus (widget flag 0x10000, `0x5D1000`).
@@ -1477,23 +2090,35 @@ pub fn frame(
     mut wheel: MessageReader<MouseWheel>,
     mut keyboard: MessageReader<KeyboardInput>,
     script: Option<ResMut<super::script::Script>>,
-    state: Res<State<AppState>>,
-    mut next: ResMut<NextState<AppState>>,
+    (state, mut next): (Res<State<AppState>>, ResMut<NextState<AppState>>),
     mut battle: Option<ResMut<Battle>>,
     progress: Option<Res<LoadProgress>>,
     selecting: Option<Res<crate::input::Selecting>>,
     mut commands: Commands,
-    mut quit: ResMut<super::Quit>,
-    mut sfx: Option<ResMut<crate::audio::SfxQueue>>,
+    (mut quit, mut sfx): (ResMut<super::Quit>, Option<ResMut<crate::audio::SfxQueue>>),
+    (mut visual_settings, mut modern_state): (
+        Option<ResMut<crate::visual_settings::VisualSettings>>,
+        Option<ResMut<super::modern::ModernUiState>>,
+    ),
 ) {
     let Ok(mut window) = windows.single_mut() else { return };
     if let Some((rw, rh)) = front.pending_resolution.take() {
         window.resolution.set_physical_resolution(rw.max(640) as u32, rh.max(480) as u32);
     }
     let size = (window.physical_width().max(1) as i32, window.physical_height().max(1) as i32);
+    let visual = visual_settings.as_deref().cloned().unwrap_or_default();
+    let legacy_vp = super::render::legacy_viewport([size.0 as u32, size.1 as u32], visual.legacy_hud_aspect);
     let _profile = crate::frame_profile::span(crate::frame_profile::FRONT);
     let _slow = SlowFrame(std::time::Instant::now(), front.page);
     let f = front.as_mut();
+    f.last_window_size = size;
+    f.modern_ui_active = visual.modern_ui();
+    f.openallies_snapshot = visual_to_openallies(&visual);
+    if visual.modern_ui() && f.options_open() {
+        if let Some(o) = &mut f.options {
+            o.hide(&mut f.ui);
+        }
+    }
     f.ui_ms = Some(time.elapsed().as_millis() as u64);
     f.battle_speed = battle.as_ref().map(|b| b.speed);
     if let Some(b) = battle.as_ref() {
@@ -1560,9 +2185,21 @@ pub fn frame(
         }
         f.show(p);
     }
+    let modern_covers = modern_state
+        .as_deref()
+        .is_some_and(|ms| super::modern::modern_replaces_legacy(&visual, f, ms));
+    let modern_settings_open = modern_state.as_deref().is_some_and(|ms| ms.settings_open);
+    let modern_pointer_over = modern_state
+        .as_deref()
+        .is_some_and(|ms| ms.pointer_over_modern_ui || ms.settings_open);
+    let fullscreen_ui = modern_covers
+        || (visual.modern_ui() && f.page == Page::Game && f.ui.render_level == 0x14);
+    let ui_size = if fullscreen_ui { size } else { legacy_vp.ui_size };
+    draw.hide_legacy_batches = modern_covers;
+    draw.legacy_offset = if fullscreen_ui { Vec2::ZERO } else { legacy_vp.offset };
     let battle_ref = battle.as_deref();
-    if f.built_for != Some((size.0, size.1, f.page)) {
-        f.build(size, battle_ref, progress.as_deref());
+    if f.built_for != Some((ui_size.0, ui_size.1, f.page)) {
+        f.build(ui_size, battle_ref, progress.as_deref());
     } else if f.page == Page::Loading
         && !f.loading_finished
         && (progress.as_ref().is_some_and(|p| p.is_changed()) || f.loading_status != crate::session::load_status())
@@ -1576,13 +2213,17 @@ pub fn frame(
         f.updater.maybe_start_silent_check();
     }
     // pointer input (window physical pixels), script injection first
+    let wheel_sum: f32 = wheel.read().map(|e| e.y).sum();
+    let wheel_blocked = modern_state
+        .as_deref()
+        .is_some_and(|m| m.settings_open || m.settings_dropdown_open || m.staging_dropdown_open);
     let mut input = PointerInput {
         pos: window.physical_cursor_position(),
         left_pressed: buttons.just_pressed(MouseButton::Left),
         left_released: buttons.just_released(MouseButton::Left),
         right_pressed: buttons.just_pressed(MouseButton::Right),
         right_released: buttons.just_released(MouseButton::Right),
-        wheel: wheel.read().map(|e| e.y).sum(),
+        wheel: if wheel_blocked { 0.0 } else { wheel_sum },
     };
     let mut typed: Vec<(KeyCode, Option<String>)> = keyboard
         .read()
@@ -1622,54 +2263,147 @@ pub fn frame(
         return;
     }
     if let Some(p) = input.pos {
-        let (x, y) = (p.x, p.y);
-        let over_world = if f.page == Page::Game {
-            let ui_gen = f.ui.visual_generation();
-            let (ix, iy) = (x as i16, y as i16);
-            if let Some((g, px, py, val)) = f.last_over_world
-                && g == ui_gen && px == ix && py == iy
-            {
-                val
+        if modern_covers {
+            let over_ui = if f.page == Page::Game {
+                modern_pointer_over
+                    || f.hud.as_ref().is_some_and(|h| h.menu_open())
+                    || f.ui.message_box.is_some()
             } else {
-                let val = f.ui.over_world_5c3bc0(ix, iy);
-                f.last_over_world = Some((ui_gen, ix, iy, val));
-                val
+                true
+            };
+            f.pointer_over_ui = over_ui;
+            if input.left_pressed {
+                f.press_on_ui = over_ui;
+            }
+        } else if modern_pointer_over {
+            // Modern Settings (F10) or Legacy Options -> Video style dock is consuming this pointer.
+            f.pointer_over_ui = true;
+            if input.left_pressed {
+                f.press_on_ui = true;
+            }
+        } else if !legacy_vp.contains_window_pos(p) {
+            // Cursor is in the widescreen 4:3 pillarbox margin: pass clicks through to the 3D battle world.
+            let over_world = f.page == Page::Game && f.ui.message_box.is_none() && !f.options_open();
+            f.pointer_over_ui = !over_world;
+            if input.left_pressed {
+                f.press_on_ui = !over_world;
             }
         } else {
-            false
-        };
-        f.pointer_over_ui = !over_world;
-        f.ui.mouse_move(x, y);
-        if input.left_pressed {
-            f.press_on_ui = !over_world;
-            let now = f.clock.elapsed().as_millis() as u64;
-            let double = f
-                .last_press
-                .is_some_and(|(t, px, py)| now.saturating_sub(t) <= DOUBLE_CLICK_MS && (x - px).abs() <= 4.0 && (y - py).abs() <= 4.0);
-            if double {
-                f.ui.mouse_double(x, y, UiButton::Left);
-                f.last_press = None;
+            let ui_p = legacy_vp.window_to_ui(p);
+            let (x, y) = (ui_p.x, ui_p.y);
+            let over_world = if f.page == Page::Game {
+                let ui_gen = f.ui.visual_generation();
+                let (ix, iy) = (x as i16, y as i16);
+                if let Some((g, px, py, val)) = f.last_over_world
+                    && g == ui_gen && px == ix && py == iy
+                {
+                    val
+                } else {
+                    let val = f.ui.over_world_5c3bc0(ix, iy);
+                    f.last_over_world = Some((ui_gen, ix, iy, val));
+                    val
+                }
             } else {
-                f.ui.mouse_down(x, y, UiButton::Left);
-                f.last_press = Some((now, x, y));
+                false
+            };
+            f.pointer_over_ui = !over_world;
+            f.ui.mouse_move(x, y);
+            if input.left_pressed {
+                f.press_on_ui = !over_world;
+                let now = f.clock.elapsed().as_millis() as u64;
+                let double = f
+                    .last_press
+                    .is_some_and(|(t, px, py)| now.saturating_sub(t) <= DOUBLE_CLICK_MS && (x - px).abs() <= 4.0 && (y - py).abs() <= 4.0);
+                if double {
+                    f.ui.mouse_double(x, y, UiButton::Left);
+                    f.last_press = None;
+                } else {
+                    f.ui.mouse_down(x, y, UiButton::Left);
+                    f.last_press = Some((now, x, y));
+                }
             }
-        }
-        if input.left_released {
-            f.ui.mouse_up(x, y, UiButton::Left);
-        }
-        if input.right_pressed {
-            f.ui.mouse_down(x, y, UiButton::Right);
-        }
-        if input.right_released {
-            f.ui.mouse_up(x, y, UiButton::Right);
-        }
-        if input.wheel != 0.0 && !over_world {
-            f.ui.mouse_wheel(x, y, input.wheel);
+            if input.left_released {
+                f.ui.mouse_up(x, y, UiButton::Left);
+            }
+            if input.right_pressed {
+                f.ui.mouse_down(x, y, UiButton::Right);
+            }
+            if input.right_released {
+                f.ui.mouse_up(x, y, UiButton::Right);
+            }
+            if input.wheel != 0.0 && !over_world {
+                f.ui.mouse_wheel(x, y, input.wheel);
+            }
         }
     }
     // keyboard: the focused edit box / open drop-down, then the UI hotkeys
     let mut game_keys = Vec::new();
     let mut esc_actions: Vec<super::hud::GameAction> = Vec::new();
+    let settings_dd_open = modern_state.as_deref().is_some_and(|m| m.settings_dropdown_open);
+    let staging_dd_open = modern_state.as_deref().is_some_and(|m| m.staging_dropdown_open);
+    let mut toggle_modern_settings = false;
+    let mut close_settings_dropdown = false;
+    let mut close_modern_settings = false;
+    let mut close_staging_dropdown = false;
+    typed.retain(|(code, _)| {
+        if *code == KeyCode::F10 {
+            toggle_modern_settings = true;
+            false
+        } else if modern_settings_open && settings_dd_open && *code == KeyCode::Escape {
+            close_settings_dropdown = true;
+            false
+        } else if modern_settings_open && *code == KeyCode::Escape {
+            close_modern_settings = true;
+            false
+        } else if staging_dd_open && *code == KeyCode::Escape {
+            close_staging_dropdown = true;
+            false
+        } else {
+            true
+        }
+    });
+    if toggle_modern_settings {
+        if let Some(m) = modern_state.as_deref_mut() {
+            m.settings_open = !m.settings_open;
+            if !m.settings_open {
+                m.settings_dropdown_open = false;
+            }
+        }
+    } else if close_settings_dropdown {
+        if let Some(m) = modern_state.as_deref_mut() {
+            m.settings_dropdown_open = false;
+        }
+    } else if close_modern_settings {
+        if let Some(m) = modern_state.as_deref_mut() {
+            m.settings_open = false;
+            m.settings_dropdown_open = false;
+        }
+    } else if close_staging_dropdown {
+        if let Some(m) = modern_state.as_deref_mut() {
+            m.staging_dropdown_open = false;
+        }
+    }
+    let modern_settings_open = modern_state.as_deref().is_some_and(|m| m.settings_open);
+    // Support AA_AUTO_DEPLOY=1 and Enter/Space on finished Loading screen (both live & AA_UI_SCRIPT).
+    if f.page == Page::Loading && f.loading_finished && !modern_settings_open {
+        let auto_deploy = std::env::var("AA_AUTO_DEPLOY")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+        let mut ready_pressed = false;
+        typed.retain(|(code, _)| {
+            if matches!(code, KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space) {
+                ready_pressed = true;
+                false
+            } else {
+                true
+            }
+        });
+        if auto_deploy || ready_pressed {
+            f.queued_commands.push("UserReady".to_string());
+        }
+    }
+    if modern_settings_open {
+        typed.clear();
+    }
     for (code, text) in typed {
         let editing = editbox_focused(&f.ui.root);
         if f.page == Page::Game && f.ui.message_box.is_none() && f.options.is_none()
@@ -1772,11 +2506,20 @@ pub fn frame(
         match e {
             UiEvent::Command { command, widget } => {
                 if !f.battle_file_command(&command, battle.as_deref()) {
-                    f.command(&command, &widget, size, &mut out);
+                    f.command(&command, &widget, ui_size, &mut out);
                 }
             }
             UiEvent::Value { widget, value } => {
-                let effects = f.options.as_mut().and_then(|o| o.value(&widget, value)).unwrap_or_default();
+                let (effects, oa_upd) = match f.options.as_mut() {
+                    Some(o) => {
+                        let eff = o.value(&widget, value).unwrap_or_default();
+                        (eff, o.take_openallies_update())
+                    }
+                    None => (Vec::new(), None),
+                };
+                if let Some(upd) = oa_upd {
+                    f.pending_openallies_update = Some(upd);
+                }
                 f.effects(effects);
             }
             UiEvent::Select { widget, index, param } => {
@@ -1803,6 +2546,35 @@ pub fn frame(
             UiEvent::Clipboard { text } => clipboard_set(&text),
         }
     }
+    // Drain commands & battle actions queued by the Modern CoH3 UI.
+    let queued_cmds = std::mem::take(&mut f.queued_commands);
+    for cmd in queued_cmds {
+        if !f.battle_file_command(&cmd, battle.as_deref()) {
+            f.command(&cmd, "ModernUI", ui_size, &mut out);
+        }
+    }
+    let queued_wcmds = std::mem::take(&mut f.queued_widget_commands);
+    for (widget, cmd) in queued_wcmds {
+        if !f.battle_file_command(&cmd, battle.as_deref()) {
+            f.command(&cmd, &widget, ui_size, &mut out);
+        }
+    }
+    if let Some(upd) = f.pending_openallies_update.take()
+        && let Some(vs) = visual_settings.as_deref_mut()
+    {
+        let (oa, save) = match upd {
+            aa_ui::options::OpenAlliesUpdate::Preview(oa) => (oa, false),
+            aa_ui::options::OpenAlliesUpdate::Apply(oa) => (oa, true),
+            aa_ui::options::OpenAlliesUpdate::Revert(oa) => (oa, false),
+        };
+        apply_openallies_to_visual(vs, &oa);
+        if save && let Err(e) = vs.save() {
+            warn!("visual_settings save failed: {e}");
+        }
+        f.openallies_snapshot = visual_to_openallies(vs);
+        f.modern_ui_active = vs.modern_ui();
+    }
+    out.game.append(&mut f.queued_game_actions);
     {
         let ok = f.ui.strings.resolve("#button_ok");
         let on_main_menu = f.page == Page::MainMenu;
@@ -1822,7 +2594,7 @@ pub fn frame(
         if f.setup_ready(&command).is_some() {
             f.ui.close_message_box();
             f.dialog = None;
-            f.command(&command, &widget, size, &mut out);
+            f.command(&command, &widget, ui_size, &mut out);
         } else {
             f.pending_setup = Some((page, command, widget));
         }
@@ -1836,29 +2608,39 @@ pub fn frame(
         if f.campaign.update(&mut f.ui, now) {
             f.built_for = None;
         }
-        let hovered = input.pos.and_then(|p| f.ui.pick_tooltip(p.x, p.y));
+        let hovered = input
+            .pos
+            .filter(|p| !modern_covers && !modern_pointer_over && legacy_vp.contains_window_pos(*p))
+            .and_then(|p| {
+                let q = legacy_vp.window_to_ui(p);
+                f.ui.pick_tooltip(q.x, q.y)
+            });
         f.campaign.iface.update_purchase_tip(&mut f.ui, hovered.as_deref());
         for k in std::mem::take(&mut game_keys) {
             if let Some(a) = f.campaign.key(&mut f.ui, k) {
-                f.campaign_action(a, size);
+                f.campaign_action(a, ui_size);
             }
         }
     }
     // the HUD reads the battle every frame
     if f.page == Page::Game {
-        let hovered = input.pos.and_then(|p| {
-            let ui_gen = f.ui.visual_generation();
-            let (xb, yb) = (p.x.to_bits(), p.y.to_bits());
-            if let Some((g, lx, ly, ref hit)) = f.last_pick
-                && g == ui_gen && lx == xb && ly == yb
-            {
-                hit.clone()
-            } else {
-                let hit = f.ui.pick(p.x, p.y);
-                f.last_pick = Some((ui_gen, xb, yb, hit.clone()));
-                hit
-            }
-        });
+        let hovered = input
+            .pos
+            .filter(|p| !modern_covers && !modern_pointer_over && legacy_vp.contains_window_pos(*p))
+            .and_then(|p| {
+                let q = legacy_vp.window_to_ui(p);
+                let ui_gen = f.ui.visual_generation();
+                let (xb, yb) = (q.x.to_bits(), q.y.to_bits());
+                if let Some((g, lx, ly, ref hit)) = f.last_pick
+                    && g == ui_gen && lx == xb && ly == yb
+                {
+                    hit.clone()
+                } else {
+                    let hit = f.ui.pick(q.x, q.y);
+                    f.last_pick = Some((ui_gen, xb, yb, hit.clone()));
+                    hit
+                }
+            });
         let starting_experience = f.starting_experience;
         let now_ms = f.now_ms();
         let battle_files_enabled = f.can_save_battle(battle.as_deref());
@@ -1873,7 +2655,10 @@ pub fn frame(
             if hud.names.kingdoms.is_empty() && !f.kingdom_names.is_empty() {
                 hud.names.kingdoms = f.kingdom_names.clone();
             }
-            hud.set_hover(hovered.as_deref());
+            if !f.modern_ui_active {
+                hud.set_hover(hovered.as_deref());
+            }
+            hud.set_wasd_pan_active(visual.wasd_pan_active());
             let _hud = crate::frame_profile::span(crate::frame_profile::HUD);
             hud.update(&mut f.ui, b);
         }
@@ -2091,6 +2876,7 @@ pub fn frame(
     // the in-game action hotkeys go to the HUD's buttons first
     if f.page == Page::Game {
         if let Some(hud) = f.hud.as_mut() {
+            hud.set_wasd_pan_active(visual.wasd_pan_active());
             hud.set_key_modifiers(ctrl, shift, keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight));
             game_keys.retain(|k| match hud.hotkey(&mut f.ui, *k) {
                 Some(acts) => {
@@ -2105,12 +2891,18 @@ pub fn frame(
     if battle.is_some() && !out.leave && (!out.game.is_empty() || !game_keys.is_empty()) {
         commands.insert_resource(super::hud::GameInput { actions: std::mem::take(&mut out.game), keys: game_keys });
     }
-    if f.built_for != Some((size.0, size.1, f.page)) {
-        f.build(size, battle.as_deref(), progress.as_deref());
+    if f.built_for != Some((ui_size.0, ui_size.1, f.page)) {
+        f.build(ui_size, battle.as_deref(), progress.as_deref());
     }
     // tooltips (after the HUD set this frame's buttons)
     {
-        let pointer = input.pos.map(|p| (p.x, p.y));
+        let pointer = input
+            .pos
+            .filter(|p| !modern_covers && !modern_pointer_over && legacy_vp.contains_window_pos(*p))
+            .map(|p| {
+                let q = legacy_vp.window_to_ui(p);
+                (q.x, q.y)
+            });
         let pressed = input.left_pressed || input.right_pressed;
         let game = f.page == Page::Game;
         let now = f.now_ms();
@@ -2129,13 +2921,17 @@ pub fn frame(
     }
     let drag = (f.page == Page::Game).then(|| selecting.as_ref().and_then(|s| s.drag)).flatten();
     let drag_key = drag.map(|(a, b)| ([a.x.to_bits(), a.y.to_bits()], [b.x.to_bits(), b.y.to_bits()]));
-    let pub_key = (ui_gen, f.page, size, drag_key);
-    if f.page == Page::Scoring || draw.has_overlays || f.last_published != Some(pub_key) {
+    let scoring_rev = (f.page == Page::Scoring)
+        .then(|| f.scoring.as_ref().map(scoring::Scoring::revision))
+        .flatten();
+    let pub_key = (ui_gen, f.page, ui_size, drag_key, scoring_rev);
+    if draw.has_overlays || f.last_published != Some(pub_key) {
         let mut list = f.cached_ui_list.clone();
         // the drag box (0x5CD850): a flat screen rectangle of vertex colour
         // (0, 0, 0.5) at 30 % alpha, drawn with the world (under the HUD)
         if let Some((a, b)) = drag {
-            let (lo, hi) = (a.min(b), a.max(b));
+            let off = draw.legacy_offset;
+            let (lo, hi) = (a.min(b) - off, a.max(b) - off);
             list.commands.insert(
                 0,
                 aa_ui::draw::DrawCmd {
@@ -2171,7 +2967,7 @@ pub fn frame(
                     ve: String::new(),
                     kind: aa_ui::draw::DrawKind::Quad(aa_ui::draw::Quad {
                         texture: None,
-                        rect: aa_ui::layout::Rect { l: 0.0, t: 0.0, r: size.0 as f32, b: size.1 as f32 },
+                        rect: aa_ui::layout::Rect { l: 0.0, t: 0.0, r: ui_size.0 as f32, b: ui_size.1 as f32 },
                         uv: [0.0, 0.0, 1.0, 1.0],
                         color: [0.0, 0.0, 0.0, 1.0],
                         blend: aa_ui::draw::Blend::Opaque,
@@ -2186,7 +2982,7 @@ pub fn frame(
         draw.list = list;
         draw.has_overlays = false;
         draw.list_gen = draw.list_gen.wrapping_add(1);
-        f.last_published = (f.page != Page::Scoring).then_some(pub_key);
+        f.last_published = Some(pub_key);
     }
     if f.quit {
         quit.requested = true;
@@ -2456,5 +3252,54 @@ mod tests {
         assert_eq!(mission_result_lost(true, 0, Some(0)), Some(true));
         // everybody fell in the same tick
         assert_eq!(mission_result_lost(true, 0, Some(u32::MAX)), Some(true));
+    }
+
+    #[test]
+    fn legacy_options_dialog_switches_to_modern_ui_on_preset_and_ok() {
+        use crate::visual_settings::{
+            AaMode, GraphicsPreset, LegacyHudAspect, VisualSettings, WindowDisplayMode,
+        };
+        let data = aa_ui::fs::DataRoot::workspace_default();
+        if !data.root().is_dir() {
+            return;
+        }
+        let mut ui = aa_ui::ui::Ui::new(data, aa_ui::layout::Screen { width: 1600, height: 900 });
+        let mut vs = VisualSettings::default();
+        vs.set_all_legacy();
+        vs.window_mode = WindowDisplayMode::Windowed;
+        vs.fps_limit = 120;
+        vs.legacy_hud_aspect = LegacyHudAspect::ClassicStretched;
+        vs.graphics_preset = GraphicsPreset::Medium;
+        vs.aa_mode = AaMode::Fxaa;
+        vs.brightness = 0.85;
+        vs.modern_fov_deg = 44.0;
+        vs.ui_scale = 1.15;
+
+        let mut opts = aa_ui::options::Options::new(&mut ui);
+        opts.video_modes = vec![(1600, 900, 32)];
+        opts.current_mode = (1600, 900);
+        opts.openallies = super::visual_to_openallies(&vs);
+        opts.show(&mut ui, "Video");
+
+        // Switch Style Preset -> All Modern and press OK
+        opts.command(&mut ui, "OptionsOaStylePreset modern").unwrap();
+        opts.command(&mut ui, "OptionsOaWindowMode fullscreen").unwrap();
+        opts.command(&mut ui, "OptionsOK").unwrap();
+        match opts.take_openallies_update() {
+            Some(aa_ui::options::OpenAlliesUpdate::Apply(oa)) => {
+                super::apply_openallies_to_visual(&mut vs, &oa);
+            }
+            other => panic!("expected Apply update on OK, got {other:?}"),
+        }
+        assert!(vs.all_modern());
+        assert!(vs.modern_ui());
+        assert_eq!(vs.window_mode, WindowDisplayMode::Fullscreen);
+        assert_eq!(vs.fps_limit, 120);
+        assert_eq!(vs.legacy_hud_aspect, LegacyHudAspect::ClassicStretched);
+        assert_eq!(vs.graphics_preset, GraphicsPreset::Medium);
+        assert_eq!(vs.aa_mode, AaMode::Fxaa);
+        assert!((vs.brightness - 0.85).abs() < 1e-4);
+        assert!((vs.modern_fov_deg - 44.0).abs() < 1e-4);
+        assert!((vs.ui_scale - 1.15).abs() < 1e-4);
     }
 }

@@ -153,8 +153,9 @@ pub enum Notice {
     /// 79F5D0: a kingdom's SAI profile changed.
     SaiProfile { kingdom: KingdomId, ids: String },
     /// 543BA0: a transport (`ids`, ActorData+184) flies from a point to the
-    /// unload point in `seconds`; the cargo appears on arrival.
-    Transport { kingdom: KingdomId, ids: String, from: [f32; 3], to: [f32; 2], seconds: f32 },
+    /// unload point in `seconds`; `simulated` is true when a real `transport::fly_in`
+    /// aircraft actor handles the flight & parachute drop (so the view skips fake visuals).
+    Transport { kingdom: KingdomId, ids: String, from: [f32; 3], to: [f32; 2], seconds: f32, simulated: bool },
 }
 
 /// A transported creation on its way (543BA0, see the module documentation).
@@ -1266,6 +1267,29 @@ pub fn set_selection(world: &mut World, kingdom: KingdomId, units: Vec<Unit>) {
     if let Some(sc) = world.triggers.scenario.as_deref_mut() {
         sc.env.selections.insert(kingdom, units);
     }
+}
+
+/// Publish a newly dropped unit's script name in the active scenario table (`4F9510`).
+pub(crate) fn publish_unit(world: &mut World, name: &[u16], unit: Unit) {
+    let Some(mut sc) = world.triggers.scenario.take() else { return };
+    if let Some(key) = name_key(name).filter(|k| !k.is_empty()) {
+        let made = match unit {
+            Unit::Org(o) => obj(tag::ORG, u64::from(o)),
+            Unit::Actor(a) => obj(tag::ACTOR, u64::from(a)),
+        };
+        let raw_res = {
+            let host = Host { world, env: &mut sc.env };
+            aa_triggers::selectors::Registry::raw_id(&host, made)
+        };
+        if let Ok(raw) = raw_res {
+            let rows = sc.env.names.entry(key).or_default();
+            if !rows.is_empty() {
+                rows.remove(0);
+            }
+            rows.insert(0, raw);
+        }
+    }
+    world.triggers.scenario = Some(sc);
 }
 
 /// 4BEDF0: a kingdom's name in the script commands (its map slot id).
@@ -2564,10 +2588,15 @@ impl aa_triggers::actions::Effects for Host<'_> {
         Ok(match (split(object), offset) {
             ((tag::DATA, d), 0x174) => self.world.data.defs.get(d as usize).map_or(0, |x| if x.class == Some(DefClass::Organization) || !x.slots.is_empty() { 0x80 } else { 0 }),
             ((tag::DATA, d), 0x1c) => self.world.data.defs.get(d as usize).map_or(0, |x| if x.flying { 0x1000 } else { 0 }),
-            // ActorData +1C bit 12 (flying), +414 the aircraft's operational
-            // height is the view's: the flight is not simulated (module doc)
+            // ActorData +1C bit 12 (flying), +414 the aircraft's operational cruise height.
             ((tag::TRANSPORT, d), 0x1c) => self.world.data.defs.get(d as usize).map_or(0, |x| if x.flying { 0x1000 } else { 0 }),
-            ((tag::TRANSPORT, _), 0x414) => 0,
+            ((tag::TRANSPORT, d), 0x414) => self
+                .world
+                .data
+                .defs
+                .get(d as usize)
+                .and_then(|x| x.aircraft.as_ref())
+                .map_or(0, |a| a.operational_height.to_bits()),
             ((tag::DATA, _), _) | ((tag::TRANSPORT, _), _) => 0,
             (_, 0x20 | 0x24 | 0x28) => {
                 let p = self.position(object).unwrap_or_default();
@@ -2679,11 +2708,24 @@ impl aa_triggers::actions::Effects for Host<'_> {
         let to = Vec2::new(f(destination[0]), f(destination[1]));
         let (transport, from) = self.env.pending_transport.take().unwrap_or((d as crate::data::DefId, [f(position[0]), f(position[1]), 0.0]));
         let t = self.world.data.def(transport);
-        let (speed, ids) = (t.speed_max, t.id.clone());
+        let (speed, ids, is_air) = (t.speed_max, t.id.clone(), t.aircraft.is_some());
         let seconds = if speed > 0.0 { Vec2::new(from[0], from[1]).distance(to) / speed } else { 0.0 };
-        let now = f(self.world.clock.begin.0);
-        self.env.drops.push(Drop { due: now + seconds, kingdom: k, cargo: d as crate::data::DefId, name: name.to_vec(), at: to });
-        self.notice(Notice::Transport { kingdom: k, ids, from, to: [to.x, to.y], seconds });
+        if is_air {
+            crate::transport::trigger_fly_in(
+                self.world,
+                k,
+                transport,
+                d as crate::data::DefId,
+                Vec2::new(from[0], from[1]),
+                to,
+                name.to_vec(),
+            );
+            self.notice(Notice::Transport { kingdom: k, ids, from, to: [to.x, to.y], seconds, simulated: true });
+        } else {
+            let now = f(self.world.clock.begin.0);
+            self.env.drops.push(Drop { due: now + seconds, kingdom: k, cargo: d as crate::data::DefId, name: name.to_vec(), at: to });
+            self.notice(Notice::Transport { kingdom: k, ids, from, to: [to.x, to.y], seconds, simulated: false });
+        }
         Ok(())
     }
     /// ActorData +174.

@@ -740,6 +740,14 @@ impl CampaignUi {
         self.iface.dialog.is_some() || self.iface.help.shown() || self.saves.is_some()
     }
 
+    pub fn saves_open(&self) -> bool {
+        self.saves.is_some()
+    }
+
+    pub fn ready_data() -> Option<Arc<data::CampaignData>> {
+        data::ready().and_then(Result::ok)
+    }
+
     pub fn key(&mut self, ui: &mut Ui, code: bevy::input::keyboard::KeyCode) -> Option<Action> {
         if ui.message_box.is_some() {
             return None;

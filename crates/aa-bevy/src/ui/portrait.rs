@@ -548,6 +548,8 @@ pub fn update(
                 projection,
                 Transform::from_translation(eye).looking_at(look, up),
                 bevy::core_pipeline::tonemapping::Tonemapping::None,
+                bevy::core_pipeline::tonemapping::DebandDither::Disabled,
+                bevy::light::cluster::ClusterConfig::None,
                 Msaa::Off,
                 layer,
             ))

@@ -1,0 +1,14 @@
+[package]
+name = "aa-bink"
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+publish = false
+description = "Streaming MPL-2.0 Bink 1 (BIKf/BIKg/BIKh/BIKi) video and audio (DCT + RDFT) decoder for OpenAllies"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+# MIT-licensed, zero-dependency Bink 1 (BIKi) video & DCT audio block decoder.
+mercs2_bink = "=0.1.2"

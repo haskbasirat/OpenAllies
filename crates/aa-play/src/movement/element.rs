@@ -1342,7 +1342,9 @@ impl Host<'_> {
         // 0x53796D: the next Think in 3 s with a Reattach still on the stack, else in 1 s.
         let reattach = self.state(offsets::REATTACH)?;
         self.schedule_mind(if a.state(reattach)?.status == 2 { 0x4040_0000 } else { ONE_BITS });
-        self.lone_order_over();
+        if !self.is_current(a, offsets::MOVE)? {
+            self.lone_order_over();
+        }
         Ok(true)
     }
     /// `0x52F7A0` EventReachedDestination: the actor's shape must be clear where
@@ -1463,7 +1465,9 @@ impl Host<'_> {
             if self.is_current(a, offsets::SLEEP)? {
                 self.schedule_mind(ONE_BITS);
             }
-            self.lone_order_over();
+            if !self.is_current(a, offsets::MOVE)? {
+                self.lone_order_over();
+            }
             return Ok(true);
         }
         // 0x532794: Engage returning to its formation slot re-thinks in 0.6 s.
@@ -3477,4 +3481,45 @@ fn begin_unpack_defers_while_deploying() {
     assert_eq!(world.books.minds.top_offset(id), Some(offsets::SLEEP));
     assert!(begin_unpack(&mut ms, &mut world, rules, id, Vec2::new(12.0, 0.0)));
     assert_eq!(world.books.minds.top_offset(id), Some(offsets::UNPACK));
+}
+
+#[test]
+fn failed_deploy_preserves_deferred_player_move_order() {
+    let def = Def { health: 100.0, speed_max: 2.0, ..Default::default() };
+    let data = GameData { defs: vec![def], ..Default::default() };
+    let map = crate::map::GameMap {
+        width: 32,
+        height: 32,
+        cell_size: 2.0,
+        world_extents: [64.0, 64.0],
+        heights: vec![0.0; 33 * 33],
+        flags: vec![0; 32 * 32],
+        speed_limit: vec![crate::map::NO_SPEED_LIMIT; 32 * 32],
+        ..Default::default()
+    };
+    let mut world = World::empty(std::sync::Arc::new(data), std::sync::Arc::new(map), 1);
+    let id = world.spawn_actor(0, Some(0), glam::Vec3::new(8.0, 8.0, 0.0), 0.0);
+    let mut ms = MovementState::default();
+    ms.ensure(&world);
+    let rules = ms.prepare(&world);
+    ensure_mind(&mut ms, &mut world, id);
+
+    // Enter DEPLOY (walking out of a factory), then queue a player Move order.
+    begin_deploy(&mut ms, &mut world, rules, id, Vec2::new(16.0, 8.0), 0);
+    assert_eq!(world.books.minds.top_offset(id), Some(offsets::DEPLOY));
+    let dest = Vec2::new(32.0, 8.0);
+    let order = Order::Move { to: dest, attack_move: false };
+    ms.actors[id as usize].order.active = true;
+    ms.actors[id as usize].order.destination = dest;
+    world.actors[id as usize].order = order.clone();
+    deliver_lone_move(&mut ms, &mut world, rules, id, bits(dest), None, None);
+    assert_eq!(world.books.minds.top_offset(id), Some(offsets::DEPLOY));
+
+    // When DEPLOY's embedded move fails, DEPLOY pops and resumes the deferred Move.
+    // `lone_order_over()` must NOT wipe the newly resumed Move order.
+    let (ret, ..) = with_mind(&mut ms, &mut world, rules, id, |host, p, a| host.failed(p, a));
+    assert_eq!(ret.unwrap(), true);
+    assert_eq!(world.books.minds.top_offset(id), Some(offsets::MOVE));
+    assert!(ms.actors[id as usize].order.active, "resumed Move must stay active");
+    assert_eq!(world.actors[id as usize].order, order, "player Move order must survive failed DEPLOY");
 }

@@ -1,13 +1,23 @@
 //! A standing tree is part of a static scenery batch. Only during a
 //! Breakable transition does it need a transform of its own. Keep the
 //! displaced index ranges so regrowth can put it back in the same batch.
-use super::{DoodadChunk, DoodadChunks, OriginalMaterial, SceneEntity, build_doodad_chunk_mesh};
+use super::{DoodadChunk, DoodadChunks, OriginalMaterial, SceneEntity};
 use aa_assets::{AssetStore, PreparedScene};
 use aa_play::doodad::BreakableVisual;
 use aa_play::fog::{self, TileView};
+use bevy::asset::RenderAssetUsages;
+use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Minimum interval between GPU re-uploads of the same 256 m doodad chunk
+/// during unpaused bursts (50 ms < 1 sim tick at 1x = 62.5 ms, so 1x gameplay
+/// always flushes immediately while 16x fast-forward / stampedes coalesce).
+const CHUNK_COALESCE: Duration = Duration::from_millis(50);
+/// Maximum doodad chunk GPU re-uploads per unpaused frame to prevent hitches.
+const MAX_CHUNKS_PER_FRAME: usize = 2;
 
 fn key(path: &str) -> String {
     path.trim_start_matches(['/', '\\']).replace('\\', "/").to_ascii_lowercase()
@@ -83,38 +93,50 @@ pub(crate) fn scenery_visible(world: &aa_play::World, viewer: Option<aa_play::Ki
     fog::point_view(world, viewer, Vec2::new(p.position[0], p.position[1])) == TileView::Visible
 }
 
-/// An absent entry is the standing mesh. A hidden object retains its last
-/// actual pose, including partial sinking or regrowth, without a live clock.
-#[derive(Clone, Copy)]
-enum Appearance {
-    Broken(BreakableVisual),
-    Cleared,
+#[inline]
+fn same_visual(a: BreakableVisual, b: BreakableVisual) -> bool {
+    a.direction == b.direction
+        && a.angle == b.angle
+        && a.scale == b.scale
+        && a.sink == b.sink
+        && a.trampled == b.trampled
 }
 
 #[derive(Default)]
 struct Memory {
-    seen: HashMap<usize, Appearance>,
+    /// Active breakable doodads currently displaced from static chunks.
+    broken: HashMap<usize, BreakableVisual>,
+    /// Permanently cleared placements already observed by this viewer.
+    cleared_seen: HashSet<usize>,
+    /// Cleared placements newly observed since the last apply pass.
+    newly_cleared: Vec<usize>,
     pending: Vec<usize>,
     cleared: usize,
     fog_revision: u64,
 }
 
 impl Memory {
+    fn contains(&self, pid: usize) -> bool {
+        self.broken.contains_key(&pid) || self.cleared_seen.contains(&pid)
+    }
+
     fn observe(&mut self, world: &aa_play::World, viewer: Option<aa_play::KingdomId>, subtick: f32) {
         let books = &world.books;
         let visible = |pid| scenery_visible(world, viewer, pid);
         // A regrown tree leaves the simulation's sparse list. Only restore
         // its standing mesh once the viewer can see the site again.
-        self.seen.retain(|&pid, old| {
-            matches!(old, Appearance::Cleared) || books.doodad_breakable.contains_key(&(pid as u32)) || !visible(pid)
-        });
+        if !self.broken.is_empty() {
+            self.broken.retain(|&pid, _| {
+                books.doodad_breakable.contains_key(&(pid as u32)) || !visible(pid)
+            });
+        }
         for &index in books.doodad_breakable.keys() {
             let pid = index as usize;
             if visible(pid) {
                 if let Some(state) = aa_play::doodad::visual_at(world, index, subtick) {
-                    self.seen.insert(pid, Appearance::Broken(state));
+                    self.broken.insert(pid, state);
                 } else {
-                    self.seen.remove(&pid);
+                    self.broken.remove(&pid);
                 }
             }
         }
@@ -124,11 +146,17 @@ impl Memory {
             self.pending.extend_from_slice(&books.cleared_doodads[self.cleared..]);
             self.cleared = books.cleared_doodads.len();
             self.fog_revision = world.fog.revision;
+            let cleared_seen = &mut self.cleared_seen;
+            let newly_cleared = &mut self.newly_cleared;
+            let broken = &mut self.broken;
             self.pending.retain(|&pid| {
                 if !visible(pid) {
                     return true;
                 }
-                self.seen.insert(pid, Appearance::Cleared);
+                broken.remove(&pid);
+                if cleared_seen.insert(pid) {
+                    newly_cleared.push(pid);
+                }
                 false
             });
         }
@@ -140,6 +168,77 @@ pub(super) struct Dynamic {
     instances: HashMap<usize, Instance>,
     active: HashMap<usize, Moving>,
     views: HashMap<Option<aa_play::KingdomId>, Memory>,
+    last_viewer: Option<Option<aa_play::KingdomId>>,
+    dirty_chunks: BTreeSet<usize>,
+    chunk_flushed_at: HashMap<usize, Instant>,
+    last_idle_key: Option<(u64, u64, usize, usize, u32)>,
+}
+
+/// Build an editable replacement chunk mesh retained in MAIN_WORLD so subsequent
+/// crushed trees patch `indices` in-place without re-cloning vertex attributes.
+fn build_editable_chunk_mesh(c: &DoodadChunk) -> Mesh {
+    let mut out = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+    );
+    out.insert_attribute(Mesh::ATTRIBUTE_POSITION, c.positions.clone());
+    out.insert_attribute(Mesh::ATTRIBUTE_NORMAL, c.normals.clone());
+    out.insert_attribute(Mesh::ATTRIBUTE_UV_0, c.uvs.clone());
+    if !c.swivels.is_empty() {
+        debug_assert_eq!(c.positions.len(), c.swivels.len());
+        out.insert_attribute(crate::look::WIND_INDEX, c.swivels.clone());
+    }
+    out.insert_indices(Indices::U32(c.indices.clone()));
+    out
+}
+
+/// Update one doodad chunk's GPU mesh: patches indices in-place if the mesh is
+/// already retained in `MAIN_WORLD`, otherwise promotes it once (safely handling
+/// `RENDER_WORLD`-only meshes whose CPU buffers were extracted by Bevy).
+fn sync_chunk_mesh(c: &DoodadChunk, meshes: &mut Assets<Mesh>) {
+    if let Some(mut mesh) = meshes.get_mut(&c.handle)
+        && mesh.asset_usage.contains(RenderAssetUsages::MAIN_WORLD)
+        && let Ok(Indices::U32(idx)) = mesh.try_indices_mut()
+        && idx.len() == c.indices.len()
+    {
+        idx.copy_from_slice(&c.indices);
+        return;
+    }
+    let _ = meshes.insert(c.handle.id(), build_editable_chunk_mesh(c));
+}
+
+/// Flush dirty chunks with per-chunk coalescing during active combat bursts.
+/// Returns the number of chunks flushed.
+fn flush_dirty_chunks(
+    dirty: &mut BTreeSet<usize>,
+    flushed_at: &mut HashMap<usize, Instant>,
+    chunks: &[DoodadChunk],
+    meshes: &mut Assets<Mesh>,
+    now: Instant,
+    flush_all: bool,
+) -> usize {
+    if dirty.is_empty() {
+        return 0;
+    }
+    let mut ready = Vec::new();
+    for &ci in dirty.iter() {
+        if flush_all
+            || flushed_at.get(&ci).is_none_or(|t| now.saturating_duration_since(*t) >= CHUNK_COALESCE)
+        {
+            ready.push(ci);
+            if !flush_all && ready.len() >= MAX_CHUNKS_PER_FRAME {
+                break;
+            }
+        }
+    }
+    for &ci in &ready {
+        dirty.remove(&ci);
+        if let Some(c) = chunks.get(ci) {
+            sync_chunk_mesh(c, meshes);
+            flushed_at.insert(ci, now);
+        }
+    }
+    ready.len()
 }
 
 impl Dynamic {
@@ -210,6 +309,7 @@ struct Moving {
     hidden: Vec<Span>,
     parts: Vec<Entity>,
     trampled: bool,
+    last_state: Option<BreakableVisual>,
 }
 
 impl Moving {
@@ -217,6 +317,7 @@ impl Moving {
         for entity in self.parts.drain(..) {
             commands.entity(entity).despawn();
         }
+        self.last_state = None;
     }
 
     fn update(
@@ -226,8 +327,13 @@ impl Moving {
         commands: &mut Commands,
         transforms: &mut Query<&mut Transform, With<MovingPart>>,
     ) {
+        if self.last_state.is_some_and(|prev| same_visual(prev, state)) {
+            return;
+        }
+        self.last_state = Some(state);
         if self.trampled != state.trampled || state.scale <= 0.0 {
             self.despawn(commands);
+            self.last_state = Some(state);
             self.trampled = state.trampled;
         }
         if state.scale <= 0.0 {
@@ -274,41 +380,87 @@ pub(super) fn clear_doodads(
     if books.cleared_doodads.is_empty() && books.doodad_breakable.is_empty() && batches.dynamic.views.is_empty() {
         return;
     }
-    let mut touched = BTreeSet::new();
     let DoodadChunks { chunks, by_placed, dynamic, .. } = &mut *batches;
     let viewer = battle.view_kingdom().filter(|_| fog::enabled(world));
-    let memory = dynamic.views.entry(viewer).or_default();
+    let viewer_switched = dynamic.last_viewer != Some(viewer);
     let subtick = crate::session::tick_fraction(&battle) * aa_play::DT;
-    memory.observe(world, viewer, subtick);
-    dynamic.active.retain(|&pid, active| {
-        if memory.seen.contains_key(&pid) {
-            return true;
+    let state_key = (
+        world.tick,
+        world.fog.revision,
+        books.cleared_doodads.len(),
+        books.doodad_breakable.len(),
+        if books.doodad_breakable.is_empty() { 0 } else { subtick.to_bits() },
+    );
+    if !viewer_switched && dynamic.last_idle_key == Some(state_key) {
+        if !dynamic.dirty_chunks.is_empty() {
+            flush_dirty_chunks(
+                &mut dynamic.dirty_chunks,
+                &mut dynamic.chunk_flushed_at,
+                chunks,
+                &mut meshes,
+                Instant::now(),
+                battle.paused,
+            );
         }
-        active.despawn(&mut commands);
-        restore(chunks, &active.hidden, &mut touched);
-        false
-    });
-    for (&pid, &appearance) in &memory.seen {
-        let Some(list) = by_placed.get(&pid) else { continue };
-        let active = dynamic.active.entry(pid).or_insert_with(|| Moving {
-            hidden: mask(chunks, list, pid, true, &mut touched),
-            ..Default::default()
+        return;
+    }
+    dynamic.last_viewer = Some(viewer);
+    dynamic.last_idle_key = Some(state_key);
+    let memory = dynamic.views.entry(viewer).or_default();
+    memory.observe(world, viewer, subtick);
+    let touched = &mut dynamic.dirty_chunks;
+    if viewer_switched || !memory.broken.is_empty() || dynamic.active.len() > memory.cleared_seen.len() {
+        dynamic.active.retain(|&pid, active| {
+            if memory.contains(pid) {
+                return true;
+            }
+            active.despawn(&mut commands);
+            restore(chunks, &active.hidden, touched);
+            false
         });
-        match appearance {
-            Appearance::Cleared => active.despawn(&mut commands),
-            Appearance::Broken(state) => {
-                if let Some(source) = dynamic.instances.get(&pid) {
-                    active.update(source, state, &mut commands, &mut transforms);
-                }
+    }
+    if viewer_switched {
+        memory.newly_cleared.clear();
+        for &pid in &memory.cleared_seen {
+            let Some(list) = by_placed.get(&pid) else { continue };
+            let active = dynamic.active.entry(pid).or_insert_with(|| Moving {
+                hidden: mask(chunks, list, pid, true, touched),
+                ..Default::default()
+            });
+            if !active.parts.is_empty() {
+                active.despawn(&mut commands);
+            }
+        }
+    } else if !memory.newly_cleared.is_empty() {
+        for pid in memory.newly_cleared.drain(..) {
+            let Some(list) = by_placed.get(&pid) else { continue };
+            let active = dynamic.active.entry(pid).or_insert_with(|| Moving {
+                hidden: mask(chunks, list, pid, true, touched),
+                ..Default::default()
+            });
+            if !active.parts.is_empty() {
+                active.despawn(&mut commands);
             }
         }
     }
-    // Rebuild once per affected chunk on entry or recovery. Animation
-    // frames update only the independent model transforms.
-    for ci in touched {
-        let c = &chunks[ci];
-        let _ = meshes.insert(c.handle.id(), build_doodad_chunk_mesh(&c.positions, &c.normals, &c.uvs, &c.indices, &c.swivels));
+    for (&pid, &state) in &memory.broken {
+        let Some(list) = by_placed.get(&pid) else { continue };
+        let active = dynamic.active.entry(pid).or_insert_with(|| Moving {
+            hidden: mask(chunks, list, pid, true, touched),
+            ..Default::default()
+        });
+        if let Some(source) = dynamic.instances.get(&pid) {
+            active.update(source, state, &mut commands, &mut transforms);
+        }
     }
+    flush_dirty_chunks(
+        &mut dynamic.dirty_chunks,
+        &mut dynamic.chunk_flushed_at,
+        chunks,
+        &mut meshes,
+        Instant::now(),
+        battle.paused || viewer_switched,
+    );
 }
 
 #[cfg(test)]
@@ -410,5 +562,61 @@ mod tests {
         assert_eq!(touched, BTreeSet::from([0, 1]));
         assert_eq!(chunks[0].indices, [1, 2, 3, 0, 0, 0, 7, 8, 9]);
         assert_eq!(chunks[1].indices, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    }
+
+    #[test]
+    fn dirty_chunk_flushing_patches_indices_in_place_and_coalesces_bursts() {
+        let mut meshes = Assets::<Mesh>::default();
+        let make_chunk = |meshes: &mut Assets<Mesh>, idx: Vec<u32>| {
+            let mut m = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
+            m.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0; 3]; 3]);
+            m.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 1.0, 0.0]; 3]);
+            m.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0; 2]; 3]);
+            m.insert_indices(Indices::U32(idx.clone()));
+            let handle = meshes.add(m);
+            DoodadChunk {
+                handle,
+                positions: vec![[0.0; 3]; 3],
+                normals: vec![[0.0, 1.0, 0.0]; 3],
+                uvs: vec![[0.0; 2]; 3],
+                swivels: Vec::new(),
+                indices: idx,
+                placed_spans: HashMap::new(),
+            }
+        };
+        let mut chunks = [
+            make_chunk(&mut meshes, vec![0, 1, 2]),
+            make_chunk(&mut meshes, vec![0, 1, 2]),
+            make_chunk(&mut meshes, vec![0, 1, 2]),
+        ];
+        let mut dirty = BTreeSet::from([0, 1, 2]);
+        let mut flushed_at = HashMap::new();
+        let t0 = Instant::now();
+        // Unpaused frame caps at MAX_CHUNKS_PER_FRAME (2); chunk 2 remains queued.
+        assert_eq!(flush_dirty_chunks(&mut dirty, &mut flushed_at, &chunks, &mut meshes, t0, false), 2);
+        assert_eq!(dirty, BTreeSet::from([2]));
+        // Re-touching chunk 0 within CHUNK_COALESCE coalesces while chunk 2 flushes next frame.
+        chunks[0].indices = vec![0, 0, 0];
+        dirty.insert(0);
+        let t1 = t0 + Duration::from_millis(10);
+        assert_eq!(flush_dirty_chunks(&mut dirty, &mut flushed_at, &chunks, &mut meshes, t1, false), 1);
+        assert_eq!(dirty, BTreeSet::from([0]));
+        // After CHUNK_COALESCE (or when paused), chunk 0 patches indices in place in MAIN_WORLD.
+        let t2 = t0 + CHUNK_COALESCE + Duration::from_millis(1);
+        assert_eq!(flush_dirty_chunks(&mut dirty, &mut flushed_at, &chunks, &mut meshes, t2, false), 1);
+        assert!(dirty.is_empty());
+        let mesh0 = meshes.get(&chunks[0].handle).expect("promoted to MAIN_WORLD");
+        assert!(mesh0.asset_usage.contains(RenderAssetUsages::MAIN_WORLD));
+        assert!(matches!(mesh0.indices(), Some(Indices::U32(v)) if v.as_slice() == [0, 0, 0]));
+
+        // Simulate a RENDER_WORLD-only mesh whose CPU data was already extracted by Bevy:
+        // `sync_chunk_mesh` must not panic and must promote it cleanly to MAIN_WORLD.
+        let mut extracted_chunk = make_chunk(&mut meshes, vec![3, 4, 5]);
+        let _ = meshes.get_mut(&extracted_chunk.handle).unwrap().take_gpu_data().expect("extract gpu data");
+        extracted_chunk.indices = vec![0, 0, 0];
+        sync_chunk_mesh(&extracted_chunk, &mut meshes);
+        let promoted = meshes.get(&extracted_chunk.handle).expect("promoted after extraction");
+        assert!(promoted.asset_usage.contains(RenderAssetUsages::MAIN_WORLD));
+        assert!(matches!(promoted.indices(), Some(Indices::U32(v)) if v.as_slice() == [0, 0, 0]));
     }
 }

@@ -165,6 +165,29 @@ pub struct ScenarioUi {
     trigger_log: Vec<(u32, String, bool)>,
     /// The flare things' FlareComponents (`ui::flares`), read at the first flare.
     flares: Option<super::flares::FlareTable>,
+    /// Active scripted `DisplayBanner` mirrored for Modern HUD: `(text, alpha)`.
+    pub active_banner: Option<(String, f32)>,
+    /// Active scripted `Counter` label mirrored for Modern HUD (e.g. `"0:04:32"`).
+    pub active_counter: Option<String>,
+}
+
+impl ScenarioUi {
+    /// Whether a tutorial UI button flash targeting `cmd` is currently in its lit phase.
+    pub fn is_command_flashing(&self, cmd: &str, now_ms: u64, period_ms: u64, toggles: u64) -> bool {
+        let needle = cmd.trim();
+        if needle.is_empty() {
+            return false;
+        }
+        self.flashing.iter().any(|(flashing_cmd, start)| {
+            let trimmed = flashing_cmd.trim();
+            let normalized = trimmed.trim_end_matches("%i").trim();
+            if !(normalized.eq_ignore_ascii_case(needle) || trimmed.eq_ignore_ascii_case(needle)) {
+                return false;
+            }
+            let (lit, running) = flash_state(now_ms.saturating_sub(*start), period_ms, toggles);
+            lit && running
+        })
+    }
 }
 
 /// The views' flash starts (+98, application seconds, 0x459600).
@@ -354,6 +377,7 @@ fn show_banner(s: &mut ScenarioUi, ui: &mut aa_ui::ui::Ui, text: &str, ms: u32, 
     if text.is_empty() {
         set_visible(ui, BANNER_PANEL, false);
         s.banner_visible = false;
+        s.active_banner = None;
         return;
     }
     info!("display banner ({ms} ms): {text}");
@@ -383,6 +407,7 @@ fn show_banner(s: &mut ScenarioUi, ui: &mut aa_ui::ui::Ui, text: &str, ms: u32, 
     }
     set_visible(ui, BANNER_PANEL, true);
     s.banner_visible = true;
+    s.active_banner = Some((text.to_string(), 1.0));
 }
 
 /// The banner part of `0x612010`.
@@ -403,10 +428,14 @@ fn fade_banner(s: &mut ScenarioUi, ui: &mut aa_ui::ui::Ui, paused: bool) {
     if elapsed > fade {
         set_visible(ui, BANNER_PANEL, false);
         s.banner_visible = false;
+        s.active_banner = None;
     } else {
-        let alpha = 1.0 - elapsed / fade;
+        let alpha = (1.0 - elapsed / fade).clamp(0.0, 1.0);
         set_alpha(ui, BANNER_BACKGROUND, alpha);
         set_alpha(ui, BANNER_LABEL, alpha);
+        if let Some((_, a)) = s.active_banner.as_mut() {
+            *a = alpha;
+        }
     }
 }
 
@@ -662,9 +691,11 @@ pub fn update(
                     }
                 }
             }
-            // 543BA0: the transport on its way (the sim's Drop lands the cargo)
-            aa_play::triggers::Notice::Transport { kingdom, ids, from, to, seconds } => {
-                marks.transports.push(super::order_marks::TransportRun { kingdom: *kingdom, ids: ids.clone(), from: *from, to: *to, seconds: *seconds, follow: None, offset: [0.0; 3] });
+            // 543BA0: non-simulated fallback transport (real aircraft transports are simulated actors).
+            aa_play::triggers::Notice::Transport { kingdom, ids, from, to, seconds, simulated } => {
+                if !*simulated {
+                    marks.transports.push(super::order_marks::TransportRun { kingdom: *kingdom, ids: ids.clone(), from: *from, to: *to, seconds: *seconds, follow: None, offset: [0.0; 3] });
+                }
             }
             // 50D280: the VFX at its point
             aa_play::triggers::Notice::Vfx { ids, at, .. } => {
@@ -813,6 +844,7 @@ pub fn update(
             }
             let text = counter_text(b.world.time, start, duration);
             front.ui.set_label("Counter", &text);
+            s.active_counter = Some(text);
         }
         None => {
             if s.counter_attached {
@@ -820,6 +852,7 @@ pub fn update(
                 front.ui.layout();
                 s.counter_attached = false;
             }
+            s.active_counter = None;
         }
     }
 }
@@ -852,5 +885,23 @@ mod tests {
         assert_eq!(super::counter_text(10.0, 0.0, 3725.5), "1:01:55");
         assert_eq!(super::counter_text(100.0, 0.0, 30.0), "0:00:00");
         assert_eq!(super::counter_text(61.9, 0.0, 0.0), "0:01:01");
+    }
+
+    #[test]
+    fn is_command_flashing_tracks_period_case_and_formation_wildcard() {
+        let mut s = super::ScenarioUi::default();
+        s.flashing.push(("ButtonObjectives".into(), 1000));
+        s.flashing.push(("FormationChange 0 %i".into(), 1000));
+
+        // Lit at start (elapsed = 0 ms), dark at 600 ms, lit at 1000 ms, expired at 9000 ms.
+        assert!(s.is_command_flashing("buttonobjectives", 1000, 500, 16));
+        assert!(!s.is_command_flashing("ButtonObjectives", 1600, 500, 16));
+        assert!(s.is_command_flashing("ButtonObjectives", 2000, 500, 16));
+        assert!(!s.is_command_flashing("ButtonObjectives", 10000, 500, 16));
+
+        // `%i` suffix trimmed cleanly for formation commands.
+        assert!(s.is_command_flashing("FormationChange 0", 1200, 500, 16));
+        assert!(!s.is_command_flashing("FormationChange 1", 1200, 500, 16));
+        assert!(!s.is_command_flashing("", 1200, 500, 16));
     }
 }

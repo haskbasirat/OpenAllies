@@ -3,17 +3,16 @@
 //! priorities); only the output is shaped for Bevy meshes.
 use aa_assets::{PreparedTerrain, TerrainLayerInput, TerrainLayerPlanner, TerrainMap, TerrainTextureLayer};
 use anyhow::{Context, Result};
-use bevy::prelude::{Assets, Res, ResMut, Resource, Vec2, Vec4};
-use bevy::render::storage::ShaderBuffer;
+use bevy::prelude::{Res, ResMut, Resource, Vec2};
 use rayon::prelude::*;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 mod atlas;
 mod pool;
 mod surface;
-pub use atlas::batch_transitions;
+pub use atlas::{batch_transitions, pack_terrain_arrays};
 pub(crate) use pool::GroundPool;
-pub(crate) use surface::Surface;
+pub(crate) use surface::{Surface, building_pad, world_building_pads};
 
 /// Terrain +4C starts at the biome's maximum speed (724D6C). The cloud
 /// shadow and the water use the same accumulated UV displacement (+50/+54).
@@ -65,7 +64,6 @@ pub(crate) fn scroll_clouds(
     battle: Option<Res<crate::session::Battle>>,
     maps: Option<Res<crate::scene::ActiveGroundMaps>>,
     scroll: Option<ResMut<CloudScroll>>,
-    mut buffers: ResMut<Assets<ShaderBuffer>>,
 ) {
     let _profile = crate::frame_profile::span(crate::frame_profile::SCENERY);
     let (Some(battle), Some(maps), Some(mut scroll)) = (battle, maps, scroll) else { return };
@@ -74,13 +72,10 @@ pub(crate) fn scroll_clouds(
     }
     let offset = scroll.sample(&maps.0, battle.world.tick, crate::session::tick_fraction(&battle));
     // Sub-0.01-texel motion does not visibly change the 128x128 cloud shadow
-    // map; skip redundant GPU buffer uploads on high-FPS frames.
-    if scroll.offset.is_none_or(|prev| (offset - prev).length_squared() >= 1e-9)
-        && let Some(mut buffer) = buffers.get_mut(crate::look::CLOUD_OFFSET.id())
-    {
+    // map; `graphics_modern::update_modern_scene_buffer` uploads `scroll.offset`
+    // together with the shared `ModernSceneGpu` buffer.
+    if scroll.offset.is_none_or(|prev| (offset - prev).length_squared() >= 1e-9) {
         scroll.offset = Some(offset);
-        buffer.clear();
-        buffer.extend_from_slice(&[Vec4::new(offset.x, offset.y, 0.0, 0.0)]);
     }
 }
 
@@ -167,13 +162,16 @@ pub struct Mask {
 pub struct Draw {
     chunk: [u16; 2],
     pub slot: u8,
+    pub overlay_order: usize,
     pub texture: Option<String>,
+    pub array_tex: Option<(String, Option<String>)>,
     pub color: [f32; 4],
     pub mask: Option<Mask>,
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
     pub cell_uvs: Vec<[f32; 2]>,
+    pub layers: Vec<u32>,
     pub indices: Vec<u32>,
 }
 
@@ -288,13 +286,16 @@ pub fn build(map: &TerrainMap, terrain: &PreparedTerrain) -> Result<Vec<Draw>> {
             let draw = batches.entry(key).or_insert_with(|| Draw {
                 chunk: [chunk_x, chunk_y],
                 slot,
+                overlay_order: slot as usize,
                 texture: texture.clone(),
+                array_tex: None,
                 color,
                 mask,
                 positions: Vec::new(),
                 normals: Vec::new(),
                 uvs: Vec::new(),
                 cell_uvs: Vec::new(),
+                layers: Vec::new(),
                 indices: Vec::new(),
             });
             let first = u32::try_from(draw.positions.len())?;

@@ -85,6 +85,8 @@ pub enum GameAction {
     CancelTarget,
     /// Minimap press/drag: jump the camera to (u, v) of the map.
     MinimapJump(f32, f32),
+    /// Minimap right-click: issue default point/rally order at (u, v) of the map.
+    MinimapOrder(f32, f32),
     /// Jump camera directly to a native world point (e.g. MessageLogAction click).
     LookAt(Vec2),
     /// Select control group `0..10` (clickable `GroupFloater` slot).
@@ -147,6 +149,117 @@ pub enum TargetOrder {
     /// clicked location.
     AirAttack(aa_play::ActorId),
     AirRecon(aa_play::ActorId),
+}
+
+/// Snapshot of one live action button in the 4×3 tactical command grid for the Modern HUD.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModernActionSlot {
+    pub slot: usize,
+    pub texture: String,
+    pub command: String,
+    pub enabled: bool,
+    pub selected: bool,
+    pub name: String,
+    pub tooltip: String,
+    pub hotkey: String,
+}
+
+/// Snapshot of one formation toggle for the selected regiment(s) in the Modern HUD.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModernFormationSlot {
+    pub id: usize,
+    pub name: String,
+    pub icon: String,
+    pub selected: bool,
+}
+
+/// Snapshot of one squad-member slot inside a selected regiment for the Modern HUD.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModernUnitSlot {
+    pub texture: Option<String>,
+    pub name: String,
+    pub health_frac: f32,
+    pub replenishing: bool,
+}
+
+/// Snapshot of one attached regiment or queued production entry on a selected HQ/building.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModernHqEntry {
+    pub texture: Option<String>,
+    pub banner_org: Option<u32>,
+    pub health_frac: f32,
+    pub morale_frac: f32,
+    pub progress: Option<f32>,
+    pub command: Option<String>,
+    pub tooltip: String,
+}
+
+/// Snapshot of one selected unit mini-card inside a multi-unit `GroupDisplay` for the Modern HUD.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModernGroupMini {
+    pub gtid: u32,
+    pub name: String,
+    pub org_id: Option<u32>,
+    pub icon: Option<String>,
+    pub primary_health: Option<f32>,
+    pub morale: f32,
+    pub attack_efficiency: f32,
+    pub member_bars: Vec<f32>,
+    pub retreat_cmd: Option<String>,
+}
+
+/// Snapshot of one queued production/research item on a selected building.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModernQueueItem {
+    pub texture: Option<String>,
+    pub name: String,
+    pub progress: f32,
+    pub command: Option<String>,
+}
+
+/// Snapshot of one compact combat stat badge (attack weapon or armor shield).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModernStatBadge {
+    pub icon: String,
+    pub value: i32,
+    pub tooltip: String,
+}
+
+/// One projected column in the hover Resource Preview Bar (`[Money, Ammo, Oil, Buildings, Regiments]`).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct ModernImpactCell {
+    pub text: String,
+    pub invalid: bool,
+}
+
+/// Live hover economy impact preview mirroring Legacy's sliding `EconomicImpact` bar.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct ModernEconomyImpact {
+    pub cells: [Option<ModernImpactCell>; 5],
+}
+
+/// Read-only snapshot of the active selection's unit console metadata for the Modern HUD.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct ModernUnitSnapshot {
+    pub name: String,
+    pub owner_name: String,
+    pub owner_color: [f32; 3],
+    pub health_frac: f32,
+    pub morale_frac: f32,
+    pub morale_max: f32,
+    pub supply_frac: Option<f32>,
+    pub state_label: String,
+    pub properties: Vec<String>,
+    pub economy: Vec<f32>,
+    pub slots: Vec<ModernUnitSlot>,
+    pub hq_entries: Vec<Option<ModernHqEntry>>,
+    pub queue_items: Vec<ModernQueueItem>,
+    pub queue_has_more: bool,
+    pub attack_stats: Vec<ModernStatBadge>,
+    pub defense_stat: Option<ModernStatBadge>,
+    pub is_group: bool,
+    pub group_count: usize,
+    pub group_minis: Vec<ModernGroupMini>,
 }
 
 /// HUD output for the battle input this frame.
@@ -374,6 +487,9 @@ pub struct GameHud {
     /// The modifier flags of this frame's keys (alt 0x10, shift 0x20,
     /// ctrl 0x40).
     key_modifiers: u32,
+    /// When true, Modern WASD camera panning owns unmodified W/A/S/D keys so
+    /// panning never fires Attack (A), Stop (S), or other unmodified WASD hotkeys.
+    wasd_pan_active: bool,
     /// Each action slot's command as the original's button carries it
     /// (0x5F5710 compares a VERIFY hotkey's command with it), for the
     /// shown, enabled buttons.
@@ -383,6 +499,16 @@ pub struct GameHud {
     /// The formation buttons shown: `CompanyFormationButtons` or
     /// `GroupFormationButtons`.
     formation_widget: Option<&'static str>,
+    /// Live 12-slot tactical command grid snapshot for the Modern HUD.
+    pub modern_actions: Vec<Option<ModernActionSlot>>,
+    /// Live formation options for the currently selected regiment(s).
+    pub modern_formations: Vec<ModernFormationSlot>,
+    /// Live read-only unit console snapshot for the current selection.
+    pub modern_unit: Option<ModernUnitSnapshot>,
+    /// Live projected economy impact row while hovering a build/deploy command or placing.
+    pub modern_impact: Option<ModernEconomyImpact>,
+    /// Active command sub-page title (`ORDERS`, `RECRUIT`, `DEPLOY`, `RESEARCH`, `CONSTRUCT`, `TEAM`).
+    pub modern_page_label: &'static str,
 }
 
 const RESOURCE_KINDS: [(&str, u8); 3] = [("PurchaseResource", 0), ("UpkeepResource", 1), ("LimitedConsumedResource", 2)];
@@ -948,9 +1074,15 @@ impl GameHud {
             hotkeys: ui.hotkey_table(),
             hotkey_configuration: ui.uvars.get_str("HotkeyConfiguration"),
             key_modifiers: 0,
+            wasd_pan_active: false,
             slot_native: vec![None; 12],
             slot_enabled: vec![false; 12],
             formation_widget: None,
+            modern_actions: vec![None; 12],
+            modern_formations: Vec::new(),
+            modern_unit: None,
+            modern_impact: None,
+            modern_page_label: "ORDERS",
         };
         if let Some(b) = battle {
             g.update(ui, b);
@@ -1070,9 +1202,109 @@ impl GameHud {
         self.slot_commands = buttons.iter().map(|a| a.as_ref().map(|a| a.command.clone())).collect();
         self.slot_native = buttons.iter().map(|a| a.as_ref().filter(|a| a.enabled).and_then(|a| button_command_text(&b.world, &a.command, &self.team_commands))).collect();
         self.slot_enabled = buttons.iter().map(|a| a.as_ref().is_some_and(|a| a.enabled)).collect();
+        self.modern_page_label = match self.page {
+            ActionPage::Main => "ORDERS",
+            ActionPage::Recruit(_) => "RECRUIT",
+            ActionPage::RecruitLocation(_) => "DEPLOY",
+            ActionPage::Research(_) => "RESEARCH",
+            ActionPage::Construct => "CONSTRUCT",
+            ActionPage::Team => "TEAM",
+        };
+        self.modern_actions = buttons
+            .iter()
+            .enumerate()
+            .map(|(slot, opt)| {
+                opt.as_ref().map(|a| {
+                    let (name, tooltip) = view.tip(ui, &a.command).unwrap_or_else(|| (String::new(), String::new()));
+                    let native = button_command_text(&b.world, &a.command, &self.team_commands);
+                    let hotkey = self.action_hotkey_label(slot, native.as_deref());
+                    ModernActionSlot {
+                        slot,
+                        texture: a.texture.clone(),
+                        command: a.command.clone(),
+                        enabled: a.enabled,
+                        selected: a.selected,
+                        name,
+                        tooltip,
+                        hotkey,
+                    }
+                })
+            })
+            .collect();
         view.hovered = self.hovered.and_then(|i| self.slot_commands.get(i)).and_then(Option::as_deref);
         self.slot_tip = view.hovered.and_then(|cmd| view.tip(ui, cmd));
         let selection = view.selection();
+        let mut modern_unit = modern_unit_from_selection(&selection);
+        if let Some(u) = modern_unit.as_mut()
+            && !u.is_group
+            && let [Unit::Actor(a)] = b.selection.as_slice()
+            && let Some(actor) = b.world.actor(*a)
+            && b.world.data.def(actor.def).class == Some(DefClass::Building)
+            && aa_play::production::hq_org(&b.world, actor.id).is_none()
+            && shows_production(&b.world, b.local, actor)
+        {
+            let items = queue_items(&b.world, actor.id);
+            u.queue_has_more = items.len() > QUEUE_WIDGETS;
+            u.queue_items = items
+                .into_iter()
+                .map(|it| {
+                    let label = match &it.research {
+                        Some(p) => b
+                            .world
+                            .data
+                            .property(p)
+                            .map(|x| name(ui, &x.name))
+                            .unwrap_or_else(|| p.clone()),
+                        None => name(ui, &b.world.data.def(it.def).name),
+                    };
+                    let icon = match &it.research {
+                        Some(p) => self
+                            .research_art
+                            .get(&p.to_ascii_lowercase())
+                            .map(|x| x.icon.clone())
+                            .filter(|s| !s.is_empty()),
+                        None => b.world.data.def(it.def).icon.clone(),
+                    };
+                    let command = (actor.kingdom == Some(b.local))
+                        .then(|| format!("AAPlay cancel_recruit {} {}", actor.id, it.index));
+                    ModernQueueItem {
+                        texture: icon,
+                        name: label,
+                        progress: it.progress.clamp(0.0, 1.0),
+                        command,
+                    }
+                })
+                .collect();
+        }
+        self.modern_unit = modern_unit;
+        self.modern_impact = compute_modern_economy_impact(
+            &self.resources,
+            view.economy().as_ref(),
+            view.economic_impact().as_ref(),
+        );
+        self.modern_formations = match &selection {
+            HudSelection::Company(c) => c
+                .formations
+                .iter()
+                .map(|f| ModernFormationSlot {
+                    id: f.id as usize,
+                    name: view.formation_name(f.id as usize),
+                    icon: f.texture.clone(),
+                    selected: f.selected,
+                })
+                .collect(),
+            HudSelection::Group(g) => g
+                .formations
+                .iter()
+                .map(|f| ModernFormationSlot {
+                    id: f.id as usize,
+                    name: view.formation_name(f.id as usize),
+                    icon: f.texture.clone(),
+                    selected: f.selected,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
         (self.formation_tips, self.formation_widget) = match &selection {
             HudSelection::Company(c) => (c.formations.iter().map(|f| view.formation_name(f.id as usize)).collect(), Some("CompanyFormationButtons")),
             HudSelection::Group(g) => (g.formations.iter().map(|f| view.formation_name(f.id as usize)).collect(), Some("GroupFormationButtons")),
@@ -1646,10 +1878,155 @@ impl GameHud {
         self.menu_open
     }
 
+    pub fn chat_open(&self) -> bool {
+        self.chat.is_open()
+    }
+
+    /// Returns `(battle_files_enabled, connection_status_enabled, leave_button_label)`
+    /// mirroring the exact original `GameMenuDialog` state in `open_menu`.
+    pub fn pause_menu_state(&self, ui: &Ui) -> (bool, bool, String) {
+        let key = if self.in_film {
+            "#ui_game_menu_leave_game_host_film"
+        } else if self.game_over {
+            "#ui_game_menu_leave_game_host_game_over"
+        } else {
+            "#ui_game_menu_leave_game_host_game_not_over_only_human_vs_ai_left"
+        };
+        (
+            self.battle_files_enabled,
+            self.connections.enabled(),
+            ui.strings.resolve(key),
+        )
+    }
+
+    pub fn abilities(&self) -> &[aa_play::special_ops::AbilityView] {
+        &self.abilities
+    }
+
+    pub fn ability_tips(&self) -> &[(String, String)] {
+        &self.ability_tips
+    }
+
+    /// Read-only view of the live 1..10 control groups mirrored from `input::Selecting`.
+    pub fn groups(&self) -> &[Vec<Unit>] {
+        &self.groups
+    }
+
+    /// Whether the team flare/command action page (`GoToTeamCommands`) is currently open.
+    pub fn team_page_open(&self) -> bool {
+        self.page == ActionPage::Team
+    }
+
+    /// Read-only view of the loaded `resources.tgi` resource registry order.
+    pub fn resources(&self) -> &[HudResource] {
+        &self.resources
+    }
+
+    /// Resolve a concise uppercase hotkey label (`A`, `S`, `H`, `R`, `DEL`, ...) for action grid slot `slot`.
+    fn action_hotkey_label(&self, slot: usize, native_cmd: Option<&str>) -> String {
+        use aa_ui::hotkeys::{KEY_NAMES, key_flag};
+        let suppressed_wasd = |code: u32, flags: u32| -> bool {
+            self.wasd_pan_active
+                && (flags & (key_flag::CTRL | key_flag::ALT)) == 0
+                && matches!(code, 0x41 | 0x44 | 0x53 | 0x57)
+        };
+        let fmt_key = |code: u32, flags: u32| -> String {
+            let name = KEY_NAMES
+                .iter()
+                .find(|(_, c)| *c == code)
+                .map(|(n, _)| *n)
+                .unwrap_or("");
+            let lower = name.to_ascii_lowercase();
+            let short = match lower.as_str() {
+                "escape" | "esc" => "ESC",
+                "delete" => "DEL",
+                "space" => "SPC",
+                "backspace" => "BS",
+                "enter" | "return" => "ENT",
+                "tab" => "TAB",
+                "insert" => "INS",
+                "pause" => "PAU",
+                "leftbracket" | "[" => "[",
+                "rightbracket" | "]" => "]",
+                other => other,
+            };
+            let upper = short.to_ascii_uppercase();
+            if upper.len() > 3 {
+                return String::new();
+            }
+            if flags & key_flag::CTRL != 0 {
+                format!("^{upper}")
+            } else if flags & key_flag::ALT != 0 {
+                if upper.len() == 1 {
+                    format!("A+{upper}")
+                } else {
+                    upper
+                }
+            } else {
+                upper
+            }
+        };
+        let widget_name = format!("ActionButtonsButton_{slot}");
+        if let Some(b) = self
+            .hotkeys
+            .list(&widget_name)
+            .iter()
+            .find(|b| b.flags & key_flag::DOWN != 0 && !suppressed_wasd(b.code, b.flags))
+        {
+            let lbl = fmt_key(b.code, b.flags);
+            if !lbl.is_empty() {
+                return lbl;
+            }
+        }
+        if let Some(cmd) = native_cmd {
+            let mut best: Option<&aa_ui::hotkeys::Binding> = None;
+            for b in self.hotkeys.list("game") {
+                if b.flags & key_flag::DOWN == 0
+                    || suppressed_wasd(b.code, b.flags)
+                    || !b.command.eq_ignore_ascii_case(cmd)
+                {
+                    continue;
+                }
+                let unmodified = (b.flags & (key_flag::CTRL | key_flag::ALT | key_flag::SHIFT)) == 0;
+                let replace = match best {
+                    None => true,
+                    Some(prev) => {
+                        let prev_unmod = (prev.flags & (key_flag::CTRL | key_flag::ALT | key_flag::SHIFT)) == 0;
+                        (unmodified && !prev_unmod) || (unmodified == prev_unmod && b.priority > prev.priority)
+                    }
+                };
+                if replace {
+                    best = Some(b);
+                }
+            }
+            if let Some(b) = best {
+                return fmt_key(b.code, b.flags);
+            }
+        }
+        String::new()
+    }
+
+    pub fn battle_files_enabled(&self) -> bool {
+        self.battle_files_enabled
+    }
+
     /// The modifiers held with this frame's keys (alt, shift, ctrl).
     pub fn set_key_modifiers(&mut self, ctrl: bool, shift: bool, alt: bool) {
         use aa_ui::hotkeys::key_flag;
         self.key_modifiers = if ctrl { key_flag::CTRL } else { 0 } | if shift { key_flag::SHIFT } else { 0 } | if alt { key_flag::ALT } else { 0 };
+    }
+
+    /// Sync whether Modern WASD camera panning currently owns unmodified `W`/`A`/`S`/`D` keys.
+    pub fn set_wasd_pan_active(&mut self, active: bool) {
+        if self.wasd_pan_active != active {
+            self.wasd_pan_active = active;
+            self.inputs = None;
+        }
+    }
+
+    /// Returns true while Modern WASD camera panning suppresses unmodified `W`/`A`/`S`/`D` hotkeys.
+    pub fn wasd_pan_active(&self) -> bool {
+        self.wasd_pan_active
     }
 
     /// 0x40FCA0 for the Game interface's hotkeys: ACTION | VERIFY holds
@@ -1705,6 +2082,15 @@ impl GameHud {
     /// camera and group keys.
     pub fn hotkey(&mut self, ui: &mut Ui, key: KeyCode) -> Option<Vec<GameAction>> {
         use aa_ui::hotkeys::{Fire, key_flag};
+        // When WASD camera panning is active, unmodified W/A/S/D belong to camera
+        // panning so panning never fires Attack (A), Stop (S), or other WASD orders.
+        // Ctrl/Alt-modified chords (e.g. Ctrl+S supply border) still pass through.
+        if self.wasd_pan_active
+            && (self.key_modifiers & (key_flag::CTRL | key_flag::ALT)) == 0
+            && matches!(key, KeyCode::KeyW | KeyCode::KeyA | KeyCode::KeyS | KeyCode::KeyD)
+        {
+            return None;
+        }
         let code = virtual_key(key)?;
         let flags = key_flag::DOWN | self.key_modifiers;
         let mut pressed: Option<String> = None;
@@ -1771,6 +2157,12 @@ impl GameHud {
             };
             Some(i)
         });
+    }
+
+    /// Set the hovered tactical command slot directly from the Modern HUD so the
+    /// live `ModernEconomyImpact` projection bar stays in 1:1 parity with Legacy.
+    pub fn set_modern_hover(&mut self, slot: Option<usize>) {
+        self.hovered = slot;
     }
 
     /// The structure being placed (the placement mode) and whether it is a
@@ -2272,6 +2664,257 @@ fn recruit_queue(ui: &mut Ui, b: &Battle, research_art: &std::collections::HashM
         }
         let more = items.len() > QUEUE_WIDGETS;
         ui.with_widget(&rel(&format!("{qp}/Queue/QueueMoreIndicator")), |x| x.set_visible(more));
+    }
+}
+
+/// Compute the 5-column hover Resource Preview Row (`[Money, Ammo, Oil, Buildings, Regiments]`)
+/// mirroring `aa_ui::hud::Hud::bar_update` (`0x602D10`) exactly.
+fn compute_modern_economy_impact(
+    resources: &[HudResource],
+    econ: Option<&HudEconomy>,
+    impact: Option<&HudImpact>,
+) -> Option<ModernEconomyImpact> {
+    let econ = econ?;
+    let imp = impact?;
+    let n = resources.len();
+    if n == 0 {
+        return None;
+    }
+    let get = |v: &Vec<f32>, i: usize| v.get(i).copied().unwrap_or(0.0);
+    let upkeep_changes = imp.upkeep.iter().any(|v| *v != 0.0);
+    let cost_changes = imp.cost.iter().any(|v| *v != 0.0);
+    if !upkeep_changes && !cost_changes {
+        return None;
+    }
+
+    let mut net = vec![0.0f32; n];
+    for i in 0..n {
+        if !upkeep_changes {
+            net[i] = get(&econ.production, i) - get(&econ.upkeep, i);
+        } else {
+            let r = &resources[i];
+            let mut v = (get(&econ.preview_production, i) - get(&econ.upkeep, i)) + get(&imp.upkeep, i);
+            if r.limit_provider && econ.limited_max < v {
+                v = econ.limited_max;
+            }
+            net[i] = v;
+            if r.kind == 1 {
+                let d = get(&imp.upkeep, i);
+                let shortfall = if d >= 0.0 || net[i] >= 0.0 {
+                    let base = get(&econ.production, i) - get(&econ.upkeep, i);
+                    if 0.0 < d && base < 0.0 {
+                        d.min(-base)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    d.max(net[i])
+                };
+                for kk in 0..n {
+                    if resources[kk].kind == 0 {
+                        net[kk] += shortfall * r.purchase_cost.get(kk).copied().unwrap_or(0.0);
+                    }
+                }
+            }
+        }
+    }
+
+    let fmt_signed = |v: f32| -> String {
+        let r = v.round() as i32;
+        if r >= 0 { format!("+{r}") } else { format!("{r}") }
+    };
+
+    let mut cells: [Option<ModernImpactCell>; 5] = [None, None, None, None, None];
+    let mut any_visible = false;
+    for i in 0..n {
+        let r = &resources[i];
+        if r.limit_provider {
+            continue;
+        }
+        let base = get(&econ.production, i) - get(&econ.upkeep, i);
+        let unchanged = get(&imp.upkeep, i) == 0.0 && get(&imp.cost, i) == 0.0 && net[i] == base;
+        let visible = if r.kind != 2 {
+            !unchanged
+        } else {
+            let j = r.limited_by.unwrap_or(i);
+            !(unchanged && get(&imp.upkeep, j) == 0.0 && get(&imp.cost, j) == 0.0)
+        };
+        if !visible {
+            continue;
+        }
+        let id_low = r.ids.to_ascii_lowercase();
+        let col_idx = if id_low.contains("ammo") {
+            1
+        } else if id_low.contains("oil") || id_low.contains("fuel") {
+            2
+        } else if id_low.contains("building") {
+            3
+        } else if id_low.contains("unit") || id_low.contains("regiment") {
+            4
+        } else if r.kind == 0 {
+            0
+        } else {
+            continue;
+        };
+        let cell = if r.kind == 2 {
+            let j = r.limited_by.unwrap_or(i);
+            let amt = -net[i];
+            let lim = net[j];
+            let amt_clean = if amt.abs() < 0.5 { 0.0 } else { amt };
+            let lim_clean = if lim.abs() < 0.5 { 0.0 } else { lim };
+            ModernImpactCell {
+                text: format!("{:.0}/{:.0}", amt_clean.round(), lim_clean.round()),
+                invalid: amt > lim + 0.001,
+            }
+        } else if r.kind == 0 {
+            let stock = get(&econ.stock, i) - get(&imp.cost, i);
+            let stock_floor = stock.floor() as i32;
+            ModernImpactCell {
+                text: format!("{stock_floor}({})", fmt_signed(net[i])),
+                invalid: stock < 0.0 || net[i] < 0.0,
+            }
+        } else {
+            ModernImpactCell {
+                text: fmt_signed(net[i]),
+                invalid: net[i] < 0.0,
+            }
+        };
+        cells[col_idx] = Some(cell);
+        any_visible = true;
+    }
+
+    any_visible.then_some(ModernEconomyImpact { cells })
+}
+
+/// Build the read-only Modern HUD snapshot from a resolved `HudSelection`.
+/// Keeps every non-leader squad member (never truncated) for `Company` selections
+/// and every mini-card with per-person health bars for `Group` selections.
+fn modern_unit_from_selection(selection: &HudSelection) -> Option<ModernUnitSnapshot> {
+    let mut modern_impact_fn_marker = ();
+    let _ = &mut modern_impact_fn_marker;
+    match selection {
+        HudSelection::Company(c) => Some(ModernUnitSnapshot {
+            name: c.name.clone(),
+            owner_name: c.owner.as_ref().map(|o| o.name.clone()).unwrap_or_default(),
+            owner_color: c.owner.as_ref().map(|o| o.kingdom_color).unwrap_or([0.85, 0.72, 0.36]),
+            health_frac: c.health.clamp(0.0, 1.0),
+            morale_frac: c.morale.0.clamp(0.0, 1.0),
+            morale_max: c.maxima.morale,
+            supply_frac: c.supply.map(|v| v.clamp(0.0, 1.0)),
+            state_label: c.state.clone().unwrap_or_default(),
+            properties: c.properties.clone(),
+            economy: c.economy.clone().unwrap_or_default(),
+            slots: c
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i as i32 != c.leader_slot)
+                .filter_map(|(_, s)| {
+                    let u = s.unit.as_ref()?;
+                    Some(ModernUnitSlot {
+                        texture: u.texture.clone(),
+                        name: u.name.clone(),
+                        health_frac: u.health.clamp(0.0, 1.0),
+                        replenishing: u.replenishing,
+                    })
+                })
+                .collect(),
+            hq_entries: c
+                .hq
+                .as_ref()
+                .map(|list| {
+                    list.iter()
+                        .map(|opt| {
+                            opt.as_ref().map(|h| ModernHqEntry {
+                                texture: h.texture.clone(),
+                                banner_org: h.banner,
+                                health_frac: h.health.clamp(0.0, 1.0),
+                                morale_frac: h.morale.clamp(0.0, 1.0),
+                                progress: h.progress.map(|p| p.clamp(0.0, 1.0)),
+                                command: h.command.clone(),
+                                tooltip: h.tooltip.clone(),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            queue_items: Vec::new(),
+            queue_has_more: false,
+            attack_stats: c
+                .values
+                .attack
+                .iter()
+                .map(|v| ModernStatBadge {
+                    icon: v.icon.clone(),
+                    value: v.value,
+                    tooltip: v.tooltip.clone(),
+                })
+                .collect(),
+            defense_stat: c.values.defense.as_ref().map(|v| ModernStatBadge {
+                icon: v.icon.clone(),
+                value: v.value,
+                tooltip: v.tooltip.clone(),
+            }),
+            is_group: false,
+            group_count: 1,
+            group_minis: Vec::new(),
+        }),
+        HudSelection::Group(g) => Some(ModernUnitSnapshot {
+            name: g.name.clone(),
+            owner_name: g.owner.as_ref().map(|o| o.name.clone()).unwrap_or_default(),
+            owner_color: g.owner.as_ref().map(|o| o.kingdom_color).unwrap_or([0.85, 0.72, 0.36]),
+            health_frac: 1.0,
+            morale_frac: 1.0,
+            morale_max: 0.0,
+            supply_frac: None,
+            state_label: format!("{} UNITS", g.minis.len()),
+            properties: Vec::new(),
+            economy: Vec::new(),
+            slots: Vec::new(),
+            hq_entries: Vec::new(),
+            queue_items: Vec::new(),
+            queue_has_more: false,
+            attack_stats: Vec::new(),
+            defense_stat: None,
+            is_group: true,
+            group_count: g.minis.len(),
+            group_minis: g
+                .minis
+                .iter()
+                .map(|m| match &m.kind {
+                    aa_ui::hud::MiniKind::Company {
+                        org,
+                        health,
+                        morale,
+                        attack_efficiency,
+                        bars,
+                        retreat,
+                    } => ModernGroupMini {
+                        gtid: m.gtid,
+                        name: m.name.clone(),
+                        org_id: Some(*org),
+                        icon: None,
+                        primary_health: health.map(|h| h.clamp(0.0, 1.0)),
+                        morale: morale.0.clamp(0.0, 1.0),
+                        attack_efficiency: attack_efficiency.0.clamp(0.0, 1.0),
+                        member_bars: bars.iter().map(|(h, _)| h.clamp(0.0, 1.0)).collect(),
+                        retreat_cmd: retreat.clone(),
+                    },
+                    aa_ui::hud::MiniKind::Simple { icon, health } => ModernGroupMini {
+                        gtid: m.gtid,
+                        name: m.name.clone(),
+                        org_id: None,
+                        icon: icon.clone(),
+                        primary_health: Some(health.clamp(0.0, 1.0)),
+                        morale: 1.0,
+                        attack_efficiency: 1.0,
+                        member_bars: Vec::new(),
+                        retreat_cmd: None,
+                    },
+                })
+                .collect(),
+        }),
+        _ => None,
     }
 }
 
@@ -4202,5 +4845,200 @@ mod hotkey_tests {
         assert_eq!(virtual_key(KeyCode::Numpad4), key_code("numpad-left"));
         assert_eq!(virtual_key(KeyCode::Equal), key_code("plus"));
         assert_eq!(virtual_key(KeyCode::Backquote), key_code("grave"));
+    }
+
+    #[test]
+    fn wasd_pan_suppresses_unmodified_wasd_hotkeys_but_preserves_ctrl_chords_and_legacy_mode() {
+        let data = aa_ui::fs::DataRoot::workspace_default();
+        if !data.root().is_dir() {
+            return;
+        }
+        // 1. Test unmodified classic WASD bindings (stock Data/Localization/Hotkeys/Actions).
+        let stock = aa_ui::fs::DataRoot::new(
+            aa_ui::fs::DataRoot::reconstruction_dir().join("assets/original/Data"),
+        );
+        let mut ui = Ui::new(stock, aa_ui::layout::Screen { width: 1280, height: 720 });
+        ui.uvars.set_str("HotkeyConfiguration", "classic_hotkey_config");
+        let mut hud = GameHud::show(&mut ui, None);
+        hud.slot_commands[1] = Some("AAPlay kill".into());
+        hud.slot_native[1] = Some("ActorCommand kill".into());
+        hud.slot_enabled[1] = true;
+        hud.slot_commands[3] = Some("AAPlay stop".into());
+        hud.slot_native[3] = Some("ActorCommand stop".into());
+        hud.slot_enabled[3] = true;
+        hud.formation_widget = Some("CompanyFormationButtons");
+        hud.formation_tips = vec!["Line".into(), "Wedge".into(), "Column".into()];
+
+        // Default (wasd_pan_active = false): classic A (Attack), S (Stop), W (Formation 1) work.
+        assert!(!hud.wasd_pan_active());
+        hud.set_key_modifiers(false, false, false);
+        assert_eq!(hud.hotkey(&mut ui, KeyCode::KeyA), Some(vec![GameAction::Target(TargetOrder::Attack)]));
+        assert_eq!(hud.hotkey(&mut ui, KeyCode::KeyS), Some(vec![GameAction::Stop]));
+        assert_eq!(hud.hotkey(&mut ui, KeyCode::KeyW), Some(vec![GameAction::SetFormation(1)]));
+        assert_eq!(hud.action_hotkey_label(1, Some("ActorCommand kill")), "A");
+        assert_eq!(hud.action_hotkey_label(3, Some("ActorCommand stop")), "S");
+
+        // Enable WASD camera pan: unmodified W/A/S/D must be ignored by battle hotkeys.
+        hud.set_wasd_pan_active(true);
+        assert!(hud.wasd_pan_active());
+        hud.set_key_modifiers(false, false, false);
+        for key in [KeyCode::KeyW, KeyCode::KeyA, KeyCode::KeyS, KeyCode::KeyD] {
+            assert_eq!(hud.hotkey(&mut ui, key), None, "{key:?} must not fire battle hotkey while WASD pan is active");
+        }
+        // Shift+WASD (no Ctrl/Alt) is also ignored by battle hotkeys while WASD pan is active.
+        hud.set_key_modifiers(false, true, false);
+        assert_eq!(hud.hotkey(&mut ui, KeyCode::KeyA), None);
+        assert_eq!(hud.hotkey(&mut ui, KeyCode::KeyS), None);
+        // Action hotkey badge omits suppressed unmodified A/S when WASD pan is active.
+        assert_ne!(hud.action_hotkey_label(1, Some("ActorCommand kill")), "A");
+        assert_ne!(hud.action_hotkey_label(3, Some("ActorCommand stop")), "S");
+
+        // Non-WASD hotkeys and Ctrl chords (e.g. Ctrl+1 SaveGroup) continue working normally!
+        hud.set_key_modifiers(false, false, false);
+        assert_eq!(hud.hotkey(&mut ui, KeyCode::F5), Some(vec![GameAction::CycleIdle(2)]));
+        hud.set_key_modifiers(true, false, false);
+        assert_eq!(hud.hotkey(&mut ui, KeyCode::Digit1), Some(vec![GameAction::SaveGroup(0)]));
+
+        // Turning WASD pan back OFF restores classic A/S hotkeys immediately.
+        hud.set_wasd_pan_active(false);
+        hud.set_key_modifiers(false, false, false);
+        assert_eq!(hud.hotkey(&mut ui, KeyCode::KeyA), Some(vec![GameAction::Target(TargetOrder::Attack)]));
+        assert_eq!(hud.hotkey(&mut ui, KeyCode::KeyS), Some(vec![GameAction::Stop]));
+
+        // 2. Also verify stock Visual grid hotkeys (W=slot 1, A=slot 4, S=slot 5, D=slot 6).
+        ui.uvars.set_str("HotkeyConfiguration", "visual_hotkey_config");
+        let mut visual_hud = GameHud::show(&mut ui, None);
+        visual_hud.slot_commands[1] = Some("AAPlay kill".into());
+        visual_hud.slot_enabled[1] = true;
+        visual_hud.slot_commands[4] = Some("AAPlay stop".into());
+        visual_hud.slot_enabled[4] = true;
+        visual_hud.set_key_modifiers(false, false, false);
+        assert_eq!(visual_hud.hotkey(&mut ui, KeyCode::KeyW), Some(vec![GameAction::Target(TargetOrder::Attack)]));
+        assert_eq!(visual_hud.hotkey(&mut ui, KeyCode::KeyA), Some(vec![GameAction::Stop]));
+        visual_hud.set_wasd_pan_active(true);
+        assert_eq!(visual_hud.hotkey(&mut ui, KeyCode::KeyW), None);
+        assert_eq!(visual_hud.hotkey(&mut ui, KeyCode::KeyA), None);
+        assert_ne!(visual_hud.action_hotkey_label(1, None), "W");
+        assert_ne!(visual_hud.action_hotkey_label(4, None), "A");
+
+        // 3. Expanded v16.1 Alt+A/Alt+S bindings still fire when Alt is held even with WASD pan ON!
+        let mut exp_ui = Ui::new(data, aa_ui::layout::Screen { width: 1280, height: 720 });
+        exp_ui.uvars.set_str("HotkeyConfiguration", "classic_hotkey_config");
+        let mut exp_hud = GameHud::show(&mut exp_ui, None);
+        exp_hud.slot_commands[1] = Some("AAPlay kill".into());
+        exp_hud.slot_native[1] = Some("ActorCommand kill".into());
+        exp_hud.slot_enabled[1] = true;
+        exp_hud.slot_commands[3] = Some("AAPlay stop".into());
+        exp_hud.slot_native[3] = Some("ActorCommand stop".into());
+        exp_hud.slot_enabled[3] = true;
+        exp_hud.set_wasd_pan_active(true);
+        exp_hud.set_key_modifiers(false, false, true);
+        assert_eq!(exp_hud.hotkey(&mut exp_ui, KeyCode::KeyA), Some(vec![GameAction::Target(TargetOrder::Attack)]));
+        assert_eq!(exp_hud.hotkey(&mut exp_ui, KeyCode::KeyS), Some(vec![GameAction::Stop]));
+        assert_eq!(exp_hud.action_hotkey_label(1, Some("ActorCommand kill")), "A+A");
+        assert_eq!(exp_hud.action_hotkey_label(3, Some("ActorCommand stop")), "A+S");
+    }
+
+    #[test]
+    fn modern_unit_snapshot_preserves_group_minis_per_person_bars_and_all_company_slots() {
+        use aa_ui::hud::{GroupInfo, MiniInfo, MiniKind};
+
+        // 1. Multi-unit GroupSelection preserves EVERY mini-card + per-person health bar!
+        let group = HudSelection::Group(Box::new(GroupInfo {
+            name: "1st Infantry Regiment".into(),
+            owner: Some(OwnerInfo {
+                name: "Player".into(),
+                rank_glyph: None,
+                kingdom_color: [0.2, 0.5, 1.0],
+                relation_color: None,
+            }),
+            minis: vec![
+                MiniInfo {
+                    gtid: 101,
+                    name: "1st Infantry Regiment".into(),
+                    maxima: BarMaxima::default(),
+                    kind: MiniKind::Company {
+                        org: 7,
+                        health: Some(0.85),
+                        morale: (0.90, 0.25),
+                        attack_efficiency: (0.75, 1.0),
+                        bars: vec![
+                            (1.0, 100.0), (0.8, 100.0), (0.5, 100.0), (0.2, 100.0),
+                            (0.0, 100.0), (1.2, 100.0), (0.65, 100.0), (0.95, 100.0),
+                        ],
+                        retreat: Some("ActorCommand retreat 101".into()),
+                    },
+                },
+                MiniInfo {
+                    gtid: 202,
+                    name: "HQ Truck".into(),
+                    maxima: BarMaxima::default(),
+                    kind: MiniKind::Simple {
+                        icon: Some("/UI/Icons/Truck.png".into()),
+                        health: 0.60,
+                    },
+                },
+            ],
+            formations: Vec::new(),
+        }));
+        let snap = modern_unit_from_selection(&group).expect("group snapshot");
+        assert!(snap.is_group);
+        assert_eq!(snap.group_count, 2);
+        assert_eq!(snap.group_minis.len(), 2);
+        let c = &snap.group_minis[0];
+        assert_eq!(c.gtid, 101);
+        assert_eq!(c.org_id, Some(7));
+        assert_eq!(c.primary_health, Some(0.85));
+        assert_eq!(c.morale, 0.90);
+        assert_eq!(c.attack_efficiency, 0.75);
+        assert_eq!(c.member_bars, vec![1.0, 0.8, 0.5, 0.2, 0.0, 1.0, 0.65, 0.95]);
+        assert_eq!(c.retreat_cmd.as_deref(), Some("ActorCommand retreat 101"));
+        let s = &snap.group_minis[1];
+        assert_eq!(s.gtid, 202);
+        assert_eq!(s.org_id, None);
+        assert_eq!(s.icon.as_deref(), Some("/UI/Icons/Truck.png"));
+        assert_eq!(s.primary_health, Some(0.60));
+        assert!(s.member_bars.is_empty());
+
+        // 2. Single-unit CompanySelection keeps leader HP on portrait bar and ALL >8 non-leader slots!
+        let mut slots = Vec::new();
+        for i in 0..11 {
+            slots.push(LayoutSlot {
+                position: i,
+                definition: 0,
+                unit: Some(UnitIcon {
+                    texture: Some(format!("soldier_{i}.png")),
+                    name: format!("Soldier {i}"),
+                    max_health: 100.0,
+                    health: if i == 0 { 0.72 } else { 0.90 },
+                    replenishing: false,
+                    alt_background: false,
+                }),
+            });
+        }
+        let company = HudSelection::Company(Box::new(CompanyInfo {
+            name: "Heavy Infantry".into(),
+            owner: None,
+            portrait_model: Some("officer.nif".into()),
+            banner_model: None,
+            values: Default::default(),
+            health: 0.72,
+            maxima: BarMaxima::default(),
+            morale: (0.8, 0.2),
+            attack_efficiency: (1.0, 1.0),
+            supply: None,
+            economy: None,
+            state: None,
+            slots,
+            leader_slot: 0,
+            hq: None,
+            formations: Vec::new(),
+            properties: Vec::new(),
+        }));
+        let csnap = modern_unit_from_selection(&company).expect("company snapshot");
+        assert!(!csnap.is_group);
+        assert_eq!(csnap.health_frac, 0.72);
+        assert_eq!(csnap.slots.len(), 10, "all 10 non-leader soldiers must be kept without truncation");
+        assert!(csnap.group_minis.is_empty());
     }
 }

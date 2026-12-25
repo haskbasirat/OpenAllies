@@ -1109,4 +1109,106 @@ mod tests {
         assert_eq!(door, origin + rotate([1.0, 4.0], angle));
         assert_eq!(goal, origin + rotate([-5.0, 3.0], angle));
     }
+
+    #[test]
+    fn truck_move_and_deploy_orders_survive_factory_exit() {
+        use crate::data::{Def, GameData};
+        use crate::map::GameMap;
+        use crate::world::{Controller, Kingdom, Unit};
+        use aa_mind::uai_thinks::element as off;
+
+        let mut data = GameData::default();
+        // Def 0: HQ factory with distinct creation and deployment points.
+        data.defs.push(Def {
+            id: "hq_factory".into(),
+            class: Some(DefClass::Building),
+            structure: true,
+            recruits: vec![1],
+            creation_offset: Some([0.0, 0.0]),
+            deployment_offset: Some([8.0, 0.0]),
+            ..Default::default()
+        });
+        // Def 1: HQ truck that can move and unpack into def 2.
+        data.defs.push(Def {
+            id: "hq_truck".into(),
+            class: Some(DefClass::Member),
+            health: 100.0,
+            speed_max: 4.0,
+            unpacks_to: Some(2),
+            ..Default::default()
+        });
+        // Def 2: Unpacked HQ building.
+        data.defs.push(Def {
+            id: "hq_building".into(),
+            class: Some(DefClass::Building),
+            structure: true,
+            health: 500.0,
+            ..Default::default()
+        });
+        let map = GameMap {
+            width: 32,
+            height: 32,
+            cell_size: 2.0,
+            world_extents: [64.0, 64.0],
+            heights: vec![0.0; 33 * 33],
+            flags: vec![0; 32 * 32],
+            speed_limit: vec![crate::map::NO_SPEED_LIMIT; 32 * 32],
+            ..Default::default()
+        };
+        let mut world = World::empty(data.into(), map.into(), 1);
+        world.kingdoms.push(Kingdom {
+            id: 0,
+            name: String::new(),
+            nation: String::new(),
+            team: 0,
+            color: [0; 3],
+            controller: Controller::Human,
+            stockpile: [0.0; 3],
+            income: [0.0; 3],
+            unit_limit: 0.0,
+            units_used: 0.0,
+            defeated: false,
+            independent: false,
+        });
+        let factory = world.spawn_actor_no_overlaps(0, Some(0), glam::Vec3::new(16.0, 32.0, 0.0), 0.0);
+        let item = QueueItem {
+            id: 1,
+            def: 1,
+            paid: vec![],
+            requested_upkeep: vec![],
+            current_upkeep: vec![],
+            attaches: false,
+            research: None,
+            organization_slot: 0,
+            elements: None,
+            location: None,
+        };
+
+        // 1. Move order issued while the truck is exiting its factory is deferred in DEPLOY and survives.
+        assert!(fulfill(&mut world, factory, &item));
+        let truck_move = 1 as ActorId;
+        assert_eq!(world.books.minds.top_offset(truck_move), Some(off::DEPLOY));
+        let dest = Vec2::new(40.0, 32.0);
+        crate::movement::command(
+            &mut world,
+            &Command::Move { kingdom: 0, units: vec![Unit::Actor(truck_move)], to: dest, attack_move: false },
+        )
+        .unwrap();
+        assert_eq!(world.actors[truck_move as usize].order, Order::Move { to: dest, attack_move: false });
+        assert_eq!(world.books.minds.top_offset(truck_move), Some(off::DEPLOY), "Move is deferred while DEPLOY is active");
+        let pending = world.books.minds.arena.minds.get(&aa_mind::MindId(truck_move)).unwrap().pending_commands.len();
+        assert_eq!(pending, 1, "player Move command must be queued on Mind while exiting factory");
+
+        // 2. Deploy order issued while the truck is exiting its factory stays on the actor and defers UNPACK.
+        assert!(fulfill(&mut world, factory, &item));
+        let truck_deploy = 2 as ActorId;
+        assert_eq!(world.books.minds.top_offset(truck_deploy), Some(off::DEPLOY));
+        let deploy_at = Vec2::new(36.0, 24.0);
+        world.actors[truck_deploy as usize].order = Order::Deploy { at: deploy_at, facing: 0.0 };
+        crate::movement::begin_deploy(&mut world, truck_deploy, deploy_at, 0.0);
+        assert_eq!(world.books.minds.top_offset(truck_deploy), Some(off::DEPLOY), "DEPLOY stays active until exit finishes");
+        assert_eq!(world.actors[truck_deploy as usize].order, Order::Deploy { at: deploy_at, facing: 0.0 });
+        crate::movement::tick(&mut world);
+        assert_eq!(world.actors[truck_deploy as usize].order, Order::Deploy { at: deploy_at, facing: 0.0 }, "Deploy order must survive exit ticks");
+    }
 }

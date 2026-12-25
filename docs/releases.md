@@ -10,7 +10,7 @@ After an unavailable check, it retries in five minutes while idle.
 
 For a notification without an installer, publish a newer, non-draft,
 non-prerelease GitHub release named with the next development tag, such
-as `development-44`, and mark it **Latest**. The launcher can display
+as `development-45`, and mark it **Latest**. The launcher can display
 **New update available** and link to that release when no newer signed
 package is available. It reads the tag from [GitHub's latest release API](https://docs.github.com/en/rest/releases/releases#get-the-latest-release).
 Only a matching package in a verified signed feed enables **Update &
@@ -47,7 +47,7 @@ executables and Apple notarization.
 
 ## Preparing a build
 
-Development 44 uses version `0.44.0`. Increase the build number and version
+Development 45 uses version `0.45.0`. Increase the build number and version
 in `crates/aa-updater/src/lib.rs` for a new release. Update the game title
 in `crates/aa-bevy/src/scene.rs` and the corresponding tests. Put concise
 release notes in `research/development<build>/changes.txt`, one change per
@@ -63,10 +63,10 @@ For a local package, use your compiled binaries and a new output folder.
 This example assumes a clean source commit.
 
 ```sh
-python -B research/package_release.py --build 44 --platform linux-arm64 \
+python -B research/package_release.py --build 45 --platform linux-arm64 \
   --game-bin crates/aa-bevy/target/aarch64-unknown-linux-gnu/release/AxisAlliesBevy \
   --launcher-bin target/aarch64-unknown-linux-gnu/release/OpenAllies \
-  --out-dir target/packages/Development-44-linux-arm64
+  --out-dir target/packages/Development-45-linux-arm64
 ```
 
 The packaging script checks binary headers, architecture, build markers,
@@ -86,7 +86,7 @@ Run the [device login, lobby and peer checks](../crates/aa-eos/README.md) using 
 
 The manual **Build Multi-Platform OpenAllies Releases** workflow uses
 read-only repository permissions. It builds the six packages, collects
-them in the **openallies-packages-44** workflow artifact and previews the
+them in the **openallies-packages-45** workflow artifact and previews the
 feed. It never signs a release or publishes one.
 
 Use hosted runners only when those machines are approved to handle your
@@ -129,8 +129,8 @@ the graphical launcher requires a separate session with a display.
 2. Preview the exact platform list, download URLs, sizes and digests.
 
    ```sh
-   python -B research/publish_openallies_update.py --build 44 --version 0.44.0 \
-     --notes research/development44/changes.txt --release-dir /private/online-packages \
+   python -B research/publish_openallies_update.py --build 45 --version 0.45.0 \
+     --notes research/development45/changes.txt --release-dir /private/online-packages \
      --require-all-platforms --dry-run
    ```
 
@@ -147,7 +147,7 @@ the graphical launcher requires a separate session with a display.
    verifies the result against the trusted public keys. Optionally add
    `--site ../playopenallies-site` in the same invocation to stage identical
    bytes in the website's `site/updates` folder. Both actions are local.
-4. Create a draft GitHub release for `development-44`. Attach each platform
+4. Create a draft GitHub release for `development-45`. Attach each platform
    ZIP under its original filename, its checksum, and the two signed feed
    files `openallies.json` and `openallies.json.sig`. Publish the reviewed
    release and mark it **Latest** so the launcher can discover it. If using

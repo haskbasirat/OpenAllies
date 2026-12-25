@@ -176,6 +176,18 @@ impl Joining {
     }
 }
 
+/// One row of the Multiplayer server browser (LAN or Internet) for the Modern UI.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LobbyBrowserRow {
+    pub index: usize,
+    pub locked: bool,
+    pub name: String,
+    pub players: String,
+    pub ping: String,
+    pub map: String,
+    pub selected: bool,
+}
+
 /// The front end's side of a LAN session.
 pub struct Lan {
     pub node: SharedNode,
@@ -299,6 +311,82 @@ impl Lan {
     /// A session exists.
     pub fn active(&self) -> bool {
         self.node.lock().is_ok_and(|n| n.is_some())
+    }
+
+    pub fn is_internet(&self) -> bool {
+        self.online.is_internet()
+    }
+
+    pub fn active_dialog(&self) -> Option<&'static str> {
+        self.dialog
+    }
+
+    pub fn lobby_sort(&self) -> (usize, bool) {
+        (self.sort_col, self.sort_asc)
+    }
+
+    pub fn is_host(&self) -> bool {
+        self.node.lock().is_ok_and(|n| n.as_ref().is_some_and(|n| n.role() == lan::Role::Host))
+    }
+
+    pub fn lobby_rows(&self, ui: &Ui) -> Vec<LobbyBrowserRow> {
+        let selected = ui.listbox_selected(SERVER_LIST);
+        if self.online.is_internet() {
+            let rows = self.online.internet_rows();
+            if !rows.is_empty() {
+                return rows
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (locked, name, players, ping, map))| LobbyBrowserRow {
+                        index,
+                        locked,
+                        name,
+                        players,
+                        ping,
+                        map,
+                        selected: selected == Some(index),
+                    })
+                    .collect();
+            }
+        } else if let Some(b) = &self.browser
+            && !b.games.is_empty()
+        {
+            return b
+                .games
+                .iter()
+                .enumerate()
+                .map(|(index, g)| LobbyBrowserRow {
+                    index,
+                    locked: g.info.password,
+                    name: g.info.name.clone(),
+                    players: format!("{}/{}", g.info.players, g.info.max_players),
+                    ping: format!("{}", g.ping_ms),
+                    map: g.info.map.clone(),
+                    selected: selected == Some(index),
+                })
+                .collect();
+        }
+        // Fallback to whatever rows are already loaded in SERVER_LIST.
+        ui.listbox_entries(SERVER_LIST)
+            .iter()
+            .enumerate()
+            .map(|(index, e)| LobbyBrowserRow {
+                index,
+                locked: false,
+                name: e.text.clone(),
+                players: String::new(),
+                ping: String::new(),
+                map: String::new(),
+                selected: selected == Some(index),
+            })
+            .collect()
+    }
+
+    pub fn select_lobby_row(&mut self, ui: &mut Ui, index: usize) {
+        ui.listbox_select(SERVER_LIST, index, false);
+        ui.with_widget("LobbyMenu/LANButtonsPanel/JoinButton", |w| w.set_enabled(true));
+        ui.with_widget("LobbyMenu/InternetButtonsPanel/JoinButton", |w| w.set_enabled(true));
+        ui.layout();
     }
 
     fn game_root(&self) -> PathBuf {
@@ -818,9 +906,7 @@ impl Lan {
         if matches!(cmd, "ChatToggleWhisper" | "StagingWhisper") || cmd.starts_with("ChatOpenPlayer ") {
             // A double/right click also requests a whisper. Leave no active
             // channel until the player explicitly picks All or Team.
-            for name in ["AllToggle", "TeamToggle", "WhisperToggle"] {
-                ui.set_flag(&format!("{FILTERS}/{name}"), aa_ui::state::widget_flag::SELECTED, false);
-            }
+            select_chat_scope(ui, "");
             send_message(ui, "Whisper is unavailable. Select All or Team to send.");
             return Some(Action::None);
         }
@@ -843,10 +929,10 @@ impl Lan {
                 return Some(Action::None);
             }
             // 0x69D6C0 MoveHere: this player into the slot's kingdom
-            "StagingMoveHere" | "StagingMoveToTeam" | "StagingMoveToObserver" => {
+            _ if matches!(cmd, "StagingMoveHere" | "StagingMoveToTeam" | "StagingMoveToObserver") || cmd.starts_with("StagingMoveToTeam ") => {
                 let target = match cmd {
-                    "StagingMoveToTeam" => custom.selected_net_team_seat(),
                     "StagingMoveToObserver" => Some(String::new()),
+                    _ if cmd.starts_with("StagingMoveToTeam") => custom.net_team_seat(cmd),
                     _ => custom.selected_net_slot_ids().or_else(|| custom.net_slot_ids(ui, widget)),
                 };
                 if let Some(ids) = target {
@@ -884,6 +970,8 @@ impl Lan {
                 return Some(Action::None);
             }
             "ChatToggleAll" | "ChatToggleTeam" => {
+                // The original's radio buttons have switched already; the Modern lobby sends only the command.
+                select_chat_scope(ui, if cmd == "ChatToggleTeam" { "TeamToggle" } else { "AllToggle" });
                 ui.focus_editbox(STAGING_EDIT);
                 return Some(Action::None);
             }
@@ -1363,8 +1451,20 @@ impl Lan {
 
 const SERVER_LIST: &str = "Root/LobbyMenu/ServerBrowserPanel/ServerListBox";
 const PLAYERS_LIST: &str = "Root/StagingMenu/StagingChatPanel/PlayersListBoxPanel/PlayersListbox";
-const STAGING_EDIT: &str = "Root/StagingMenu/StagingChatPanel/MessageLogPanel/MessageEditbox";
+pub const STAGING_EDIT: &str = "Root/StagingMenu/StagingChatPanel/MessageLogPanel/MessageEditbox";
 const FILTERS: &str = "Root/StagingMenu/StagingChatPanel/PlayersListBoxPanel/FilterPanel";
+
+/// Switch the staging chat to one of its toggles, or to none of them.
+fn select_chat_scope(ui: &mut Ui, on: &str) {
+    for name in ["AllToggle", "TeamToggle", "WhisperToggle"] {
+        ui.set_flag(&format!("{FILTERS}/{name}"), aa_ui::state::widget_flag::SELECTED, name == on);
+    }
+}
+
+/// The staging chat goes to the sender's team only.
+pub fn staging_chat_to_team(ui: &Ui) -> bool {
+    staging_chat_scope(ui) == Some(d::TEAM_CHAT_REQUEST)
+}
 
 fn staging_chat_scope(ui: &Ui) -> Option<usize> {
     use aa_ui::state::widget_flag as wf;
@@ -1487,6 +1587,13 @@ mod staging_tests {
             ui.mouse_up(x, y, MouseButton::Left);
             assert_eq!(staging_chat_scope(&ui), Some(kind));
         }
+        for (name, kind) in [("TeamToggle", d::TEAM_CHAT_REQUEST), ("AllToggle", d::PUBLIC_CHAT_REQUEST)] {
+            select_chat_scope(&mut ui, name);
+            assert_eq!(staging_chat_scope(&ui), Some(kind));
+        }
+        // the box the Modern lobby types into is the one that is sent
+        ui.focus_editbox(STAGING_EDIT);
+        assert!(ui.editbox_text(STAGING_EDIT).is_some());
         ui.set_flag(&filter("WhisperToggle"), wf::SELECTED, true);
         assert_eq!(staging_chat_scope(&ui), None);
         ui.set_flag(&filter("AllToggle"), wf::SELECTED, false);

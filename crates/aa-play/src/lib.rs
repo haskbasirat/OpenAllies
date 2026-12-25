@@ -85,3 +85,5 @@ pub mod triggers;
 pub mod saved_world;
 /// Writing a saved game (GWorld's Save 0x4F2DB0), in part.
 pub mod saved_write;
+/// Opt-in per-subsystem tick profiler and optional Tracy spans.
+pub mod perf_trace;

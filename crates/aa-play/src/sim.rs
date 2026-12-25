@@ -59,6 +59,7 @@ impl World {
 
     /// The update after the tick's decrees: clock, then the systems.
     fn update(&mut self) {
+        let _perf_tick = crate::perf_trace::TickGuard::begin();
         self.trace.log(crate::trace::SKind::Clock, self.clock.begin.0);
         self.clock.advance_fragment();
         self.tick = u64::from(self.clock.tick);
@@ -66,50 +67,54 @@ impl World {
         crate::scheduler::sync_clock(self);
         crate::combat::zoc_rescans(self);
         // 0x7AF220 emits requests: the next admin tick runs them (`World::step`).
-        let ai_commands = crate::ai::think(self);
+        let ai_commands = crate::perf_trace::time(crate::perf_trace::Subsystem::Ai, || crate::ai::think(self));
         self.sai_orders.extend(ai_commands);
         // (core) the periodic queues (GWorld+1AC/+1C0/+1D4, step 6 of
         // 0x4F9970): the production queues and the kingdom economy ticks
         // (victory inside) on queue 0, newest registration first
         // (crate::scheduler).
-        crate::scheduler::periodic(self);
-        crate::scheduler::deferred(self);
-        crate::deploy::tick(self);
+        crate::perf_trace::time(crate::perf_trace::Subsystem::Economy, || crate::scheduler::periodic(self));
+        crate::perf_trace::time(crate::perf_trace::Subsystem::Scheduler, || crate::scheduler::deferred(self));
+        crate::perf_trace::time(crate::perf_trace::Subsystem::Deploy, || crate::deploy::tick(self));
         // (orders) the Thinks of the guard and explore states
-        crate::orders::tick(self);
-        crate::movement::tick(self);
-        crate::combat::tick(self);
-        crate::morale::tick(self);
-        crate::supply::tick(self);
+        crate::perf_trace::time(crate::perf_trace::Subsystem::Orders, || crate::orders::tick(self));
+        crate::perf_trace::time(crate::perf_trace::Subsystem::Movement, || crate::movement::tick(self));
+        crate::perf_trace::time(crate::perf_trace::Subsystem::Combat, || crate::combat::tick(self));
+        crate::perf_trace::time(crate::perf_trace::Subsystem::Morale, || crate::morale::tick(self));
+        crate::perf_trace::time(crate::perf_trace::Subsystem::Supply, || crate::supply::tick(self));
         // (core) the victory checks 0x4E9960 / 0x4E9A40 run inside each
         // kingdom's economy tick (crate::economy).
         // appended by the UI owner: rally points of this tick's recruits,
         // then the detection zones and fog after the actors moved
-        crate::player_orders::tick(self);
-        crate::fog::tick(self);
+        crate::perf_trace::time(crate::perf_trace::Subsystem::PlayerOrders, || crate::player_orders::tick(self));
+        crate::perf_trace::time(crate::perf_trace::Subsystem::Fog, || crate::fog::tick(self));
         // appended by the combat owner: commander experience, landing
         // special operations, enchantments (expiry, periodic effects) and
         // the SAI general powers
-        crate::special_ops::tick(self);
+        crate::perf_trace::time(crate::perf_trace::Subsystem::SpecialOps, || crate::special_ops::tick(self));
         // appended by the scenarios owner: the World+13C trigger manager
         // (0x4F9AC2 `call 54C280`, after the queues and phase 4, before
         // phase 5 and the +208 queue).
-        crate::triggers::tick(self);
+        crate::perf_trace::time(crate::perf_trace::Subsystem::Triggers, || crate::triggers::tick(self));
         // (core) step 8 of 0x4F9970: the deferred +208 (the minds' "schedule
         // in" re-thinks), after the passes that stand for phases 4 and 5.
-        crate::scheduler::think(self);
-        crate::morale::refresh_efficiency_targets(self);
+        crate::perf_trace::time(crate::perf_trace::Subsystem::Scheduler, || crate::scheduler::think(self));
+        crate::perf_trace::time(crate::perf_trace::Subsystem::Morale, || crate::morale::refresh_efficiency_targets(self));
         // (supplyfog owner) what the queue-4 Minds created has its zones from its
         // creation (0x4D7230), so the first Detection Tick finds them.
-        crate::fog::observe_now(self);
+        crate::perf_trace::time(crate::perf_trace::Subsystem::Fog, || crate::fog::observe_now(self));
         // (scenarios owner) what happened after the manager ran goes into its
         // queue for the next update, as the native events do.
-        crate::triggers::late_events(self);
+        crate::perf_trace::time(crate::perf_trace::Subsystem::Triggers, || crate::triggers::late_events(self));
         // (core) ids of the things removed this tick go back.
         crate::ids::sweep(self);
         if self.trace.recording() {
             let digest = crate::trace::digest(self);
             self.trace.digests.push(digest);
+        }
+        if crate::perf_trace::is_enabled() {
+            let alive = self.actors.iter().filter(|a| a.alive && !a.removed).count();
+            _perf_tick.finish(self.tick, self.time, self.actors.len(), alive, self.orgs.len());
         }
     }
 

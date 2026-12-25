@@ -158,6 +158,9 @@ pub struct AssetStore {
     /// A profile's own art, converted the way the stock art is: consulted first.
     /// Shared by every clone of the store, so one battle sets it for all its readers.
     art: std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<crate::convert::FolderArt>>>>,
+    /// Optional on-demand `.rwd`/`.res` archive fallback when pointing directly at an
+    /// untouched game install without pre-extracted `reconstruction/assets/original/`.
+    archive: std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<crate::archive::ArchiveFallback>>>>,
 }
 
 
@@ -267,6 +270,7 @@ impl AssetStore {
                 by_path: BTreeMap::new(),
             },
             art: Default::default(),
+            archive: Default::default(),
         };
         store.maps = store.read_json("game/data/maps/index.json")?;
         store.models = store.read_json("assets/converted/models/manifest.json")?;
@@ -304,6 +308,33 @@ impl AssetStore {
     fn overlay(&self) -> Option<std::sync::Arc<crate::convert::FolderArt>> {
         self.art.read().ok().and_then(|art| art.clone())
     }
+    /// Attach an optional on-demand `.rwd`/`.res` archive fallback backed by `game_root`
+    /// and caching lazily extracted members into `cache_dir`.
+    /// Returns `true` if at least one archive was discovered under `game_root`.
+    pub fn set_archive_fallback(&self, game_root: impl AsRef<Path>, cache_dir: impl AsRef<Path>) -> bool {
+        let fb = crate::archive::ArchiveFallback::open_from_game_root(game_root, cache_dir);
+        let active = fb.is_some();
+        if let Ok(mut slot) = self.archive.write() {
+            *slot = fb;
+        }
+        active
+    }
+    /// Currently attached on-demand archive fallback, if any.
+    pub fn archive_fallback(&self) -> Option<std::sync::Arc<crate::archive::ArchiveFallback>> {
+        self.archive.read().ok().and_then(|slot| slot.clone())
+    }
+    /// Resolve an original game file under `mount` (e.g. `"Data"`, `"Video"`), preferring the
+    /// fast extracted `reconstruction/assets/original/<mount>/<rel>` layout and falling back to
+    /// lazy archive extraction into `<cache_dir>` only when absent on disk.
+    pub fn resolve_original_file(&self, mount: &str, rel: &str) -> Option<PathBuf> {
+        let clean = relative_parts(rel).ok()?;
+        let mount_clean = relative_parts(mount).ok()?;
+        let disk_rel = format!("assets/original/{mount_clean}/{clean}");
+        if let Ok(p) = self.resolve_relative(&disk_rel) {
+            return Some(p);
+        }
+        self.archive_fallback()?.extract_to_cache(&mount_clean, &clean)
+    }
     pub fn maps(&self) -> &[MapInfo] {
         &self.maps
     }
@@ -332,7 +363,20 @@ impl AssetStore {
             }
         }
         if let Some(path) = url.strip_prefix("/assets/") {
-            self.resolve_relative(&format!("assets/{}", relative_parts(path)?))
+            let rel = relative_parts(path)?;
+            match self.resolve_relative(&format!("assets/{rel}")) {
+                Ok(found) => Ok(found),
+                Err(primary_err) => {
+                    if let Some(after_orig) = rel.strip_prefix("original/")
+                        && let Some((mount, member)) = after_orig.split_once('/')
+                        && let Some(fb) = self.archive_fallback()
+                        && let Some(cached) = fb.extract_to_cache(mount, member)
+                    {
+                        return Ok(cached);
+                    }
+                    Err(primary_err)
+                }
+            }
         } else if let Some(path) = url.strip_prefix("/data/") {
             self.resolve_relative(&format!("game/data/{}", relative_parts(path)?))
         } else {
@@ -669,5 +713,100 @@ mod placement_tests {
         assert!(super::resolve_case_insensitive_under(&root, "terrain/europe/missing.png").is_none());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn archive_fallback_is_used_only_when_extracted_file_is_missing() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("aa-store-fb-{}-{nanos}", std::process::id()));
+        let recon = base.join("reconstruction");
+        let game = base.join("game");
+        let cache = base.join("profile/cache");
+        std::fs::create_dir_all(recon.join("game/data/maps")).unwrap();
+        std::fs::create_dir_all(recon.join("assets/converted/models")).unwrap();
+        std::fs::create_dir_all(recon.join("assets/original/Data")).unwrap();
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(recon.join("game/data/maps/index.json"), b"[]").unwrap();
+        std::fs::write(
+            recon.join("assets/converted/models/manifest.json"),
+            br#"{"format":"aa-model-manifest-v1","modelCount":0,"models":[],"byPath":{}}"#,
+        )
+        .unwrap();
+        // Primary extracted file exists on disk.
+        std::fs::write(recon.join("assets/original/Data/both.txt"), b"extracted").unwrap();
+
+        // Build a tiny TGCK v2 Data.rwd with both `both.txt` and `only_rwd.txt`.
+        let entries: &[(&str, &[u8])] = &[
+            ("both.txt", b"archive"),
+            ("only_rwd.txt", b"from-archive"),
+        ];
+        let mut files_chunk = Vec::new();
+        let mut footer_chunk = Vec::new();
+        footer_chunk.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for (i, (name, data)) in entries.iter().enumerate() {
+            let rel_off = files_chunk.len() as u64;
+            files_chunk.extend_from_slice(data);
+            let utf16: Vec<u16> = name.encode_utf16().collect();
+            footer_chunk.extend_from_slice(&(utf16.len() as u16).to_le_bytes());
+            for ch in utf16 {
+                footer_chunk.extend_from_slice(&ch.to_le_bytes());
+            }
+            footer_chunk.extend_from_slice(&rel_off.to_le_bytes());
+            footer_chunk.extend_from_slice(&(data.len() as u64).to_le_bytes());
+            footer_chunk.extend_from_slice(&0u32.to_le_bytes());
+            footer_chunk.extend_from_slice(&(i as u32).to_le_bytes());
+        }
+        let mut rwd = Vec::new();
+        rwd.extend_from_slice(b"TGCK");
+        rwd.extend_from_slice(&2u32.to_le_bytes());
+        rwd.extend_from_slice(&2u32.to_le_bytes());
+        let files_off = rwd.len() as u64;
+        rwd.extend_from_slice(&files_chunk);
+        let footer_off = rwd.len() as u64;
+        rwd.extend_from_slice(&footer_chunk);
+        for (name, off, sz) in [
+            ("Files", files_off, files_chunk.len() as u64),
+            ("Footer", footer_off, footer_chunk.len() as u64),
+        ] {
+            let mut n = [0u16; 32];
+            for (d, s) in n.iter_mut().zip(name.encode_utf16()) {
+                *d = s;
+            }
+            for c in n {
+                rwd.extend_from_slice(&c.to_le_bytes());
+            }
+            rwd.extend_from_slice(&off.to_le_bytes());
+            rwd.extend_from_slice(&sz.to_le_bytes());
+            rwd.extend_from_slice(&0u64.to_le_bytes());
+            rwd.extend_from_slice(&sz.to_le_bytes());
+        }
+        std::fs::write(game.join("Data.rwd"), rwd).unwrap();
+
+        let store = super::AssetStore::open(&recon).unwrap();
+        assert!(store.set_archive_fallback(&game, &cache));
+
+        // Primary extracted layout always wins when present.
+        let both = store.resolve_url("/assets/original/Data/both.txt").unwrap();
+        assert_eq!(std::fs::read(&both).unwrap(), b"extracted");
+
+        // Missing file transparently falls back to archive and caches under `cache`.
+        let only = store.resolve_url("/assets/original/Data/only_rwd.txt").unwrap();
+        assert!(only.starts_with(&cache));
+        assert_eq!(std::fs::read(&only).unwrap(), b"from-archive");
+
+        // resolve_original_file follows the exact same precedence.
+        assert_eq!(
+            std::fs::read(store.resolve_original_file("Data", "both.txt").unwrap()).unwrap(),
+            b"extracted"
+        );
+        assert_eq!(
+            std::fs::read(store.resolve_original_file("Data", "only_rwd.txt").unwrap()).unwrap(),
+            b"from-archive"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -37,8 +37,86 @@ use crate::camera::NativeCamera;
 use crate::input::Selecting;
 use crate::session::Battle;
 use aa_play::Unit;
+use bevy::camera::primitives::{Frustum, Sphere};
 use bevy::prelude::*;
 use std::collections::HashMap;
+
+const NO_LAYER: u16 = u16::MAX;
+
+/// Compact stack-only cache key for a composed banner texture, avoiding
+/// per-frame `Vec<String>` and `format!` allocations.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+struct CompactKey {
+    color: [u8; 3],
+    /// Bits: 0=rout, 1=out_of_supply, 2=bleeding, 3=entrenched, 4=engaged,
+    /// bits 5..7 = rank level (0..=3).
+    flags: u8,
+    base_layer: u16,
+    icon_layer: u16,
+    badge_layer: u16,
+}
+
+impl CompactKey {
+    const ROUT: u8 = 1 << 0;
+    const OUT_OF_SUPPLY: u8 = 1 << 1;
+    const BLEEDING: u8 = 1 << 2;
+    const ENTRENCHED: u8 = 1 << 3;
+    const ENGAGED: u8 = 1 << 4;
+
+    #[inline]
+    fn new(
+        color: [u8; 3],
+        base_layer: u16,
+        icon_layer: u16,
+        badge_layer: u16,
+        rout: bool,
+        out_of_supply: bool,
+        bleeding: bool,
+        entrenched: bool,
+        engaged: bool,
+        rank: u8,
+    ) -> Self {
+        let mut flags = (rank.min(3)) << 5;
+        if rout { flags |= Self::ROUT; }
+        if out_of_supply { flags |= Self::OUT_OF_SUPPLY; }
+        if bleeding { flags |= Self::BLEEDING; }
+        if entrenched { flags |= Self::ENTRENCHED; }
+        if engaged { flags |= Self::ENGAGED; }
+        Self { color, flags, base_layer, icon_layer, badge_layer }
+    }
+
+    #[inline]
+    fn rank(self) -> usize {
+        ((self.flags >> 5) & 0x3) as usize
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CachedDefBanner {
+    known: bool,
+    z_offset: f32,
+    icon_layer: u16,
+    /// `None` = use the kingdom's faction banner, `Some(NO_LAYER)` = ambient/hidden,
+    /// `Some(id)` = explicit base frame layer id.
+    explicit_base: Option<u16>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct CachedKingdomBanner {
+    id: u32,
+    nation_base: u16,
+    badges: Vec<u16>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SharedDecalIds {
+    rout: u16,
+    out_of_supply: u16,
+    bleeding: u16,
+    entrenched: u16,
+    engaged: u16,
+    ranks: [u16; 4],
+}
 
 /// The flashing decals' toggle (AVar UIFlashToggleSeconds).
 const FLASH_SECONDS: f32 = 0.5;
@@ -148,13 +226,6 @@ struct ThingBanner {
     z_offset: f32,
 }
 
-/// The layers one banner image is composed of.
-#[derive(Clone, Debug, Hash, PartialEq, Eq)]
-struct Key {
-    color: [u8; 3],
-    layers: Vec<String>,
-}
-
 #[derive(Resource, Default)]
 pub struct BannerArt {
     /// The banner material of the object display's organization.
@@ -175,8 +246,25 @@ pub struct BannerArt {
     things: HashMap<String, ThingBanner>,
     /// banner ids -> resource prefix (Organizations/Banners/*.tgi).
     banners: HashMap<String, String>,
-    layers: HashMap<String, Option<image::RgbaImage>>,
-    composed: HashMap<Key, Handle<StandardMaterial>>,
+    /// Interned decal texture paths (`u16` index -> path) for zero-alloc keys.
+    layer_paths: Vec<String>,
+    layer_ids: HashMap<String, u16>,
+    shared_decals: SharedDecalIds,
+    layers: HashMap<u16, Option<image::RgbaImage>>,
+    composed: HashMap<CompactKey, Handle<StandardMaterial>>,
+    /// Per-battle cached def banner metadata indexed by `DefId`.
+    def_cache: Vec<Option<CachedDefBanner>>,
+    /// Per-battle cached kingdom banner metadata aligned with `world.kingdoms`.
+    kingdom_cache: Vec<CachedKingdomBanner>,
+    /// Per-org cached `(CompactKey, Handle<StandardMaterial>)` to skip HashMap lookups.
+    org_mat: Vec<Option<(CompactKey, Handle<StandardMaterial>)>>,
+    /// Reusable generation-stamped actor view positions indexed by `ActorId`.
+    view_pos: Vec<(u64, Vec3)>,
+    view_gen: u64,
+    /// Reusable per-frame scratch buffers.
+    selected_buf: Vec<u32>,
+    focused_buf: Vec<u32>,
+    want_buf: Vec<(Handle<Mesh>, Handle<StandardMaterial>, Transform)>,
     tints: Vec<[u8; 3]>,
     focus: Vec<Handle<StandardMaterial>>,
     focus_size: f32,
@@ -187,6 +275,11 @@ pub struct BannerArt {
     anchors: Vec<Option<Anchor>>,
     raise_settings: Option<(f32, f32)>,
     pool: Vec<Entity>,
+    bevy_pool_active: bool,
+    dots_quad_mesh: Option<crate::dots::DotsMeshId>,
+    dots_banner_mesh: Option<crate::dots::DotsMeshId>,
+    dots_slots: Vec<crate::dots::DotsSlotId>,
+    dots_active_len: usize,
     /// Banners drawn this frame: (organization, render centre, half size),
     /// for picking.
     pub placed: Vec<(u32, Vec3, f32)>,
@@ -256,6 +349,19 @@ impl BannerArt {
         let parsed = warmed.unwrap_or_else(|| parse(data));
         self.things = parsed.things;
         self.banners = parsed.banners;
+        self.shared_decals = SharedDecalIds {
+            rout: self.intern_layer("Organizations/Banners/Shared/BannerRout.png"),
+            out_of_supply: self.intern_layer("Organizations/Banners/Shared/BannerOutOfSupply.png"),
+            bleeding: self.intern_layer("Organizations/Banners/Shared/BannerBleeding.png"),
+            entrenched: self.intern_layer("Organizations/Banners/Shared/BannerEntrenched.png"),
+            engaged: self.intern_layer("Organizations/Banners/Shared/BannerEngaged1.png"),
+            ranks: [
+                self.intern_layer("Organizations/Banners/Shared/BannerRankBase.png"),
+                self.intern_layer("Organizations/Banners/Shared/BannerRank1.png"),
+                self.intern_layer("Organizations/Banners/Shared/BannerRank2.png"),
+                self.intern_layer("Organizations/Banners/Shared/BannerRank3.png"),
+            ],
+        };
         self.load_assets(data, images, materials);
         // The model is not centred at the origin. Use the transformed
         // NIF bounds so the edge and the morale attachment stay together.
@@ -387,27 +493,157 @@ impl BannerArt {
         );
     }
 
-    fn layer(&mut self, data: &aa_ui::fs::DataRoot, path: &str) -> Option<image::RgbaImage> {
-        if let Some(l) = self.layers.get(path) {
+    fn clear_stale(&mut self, mut hide: impl FnMut(Entity)) {
+        if self.bevy_pool_active || !self.placed.is_empty() || self.selected.is_some() || !self.by_org.is_empty() {
+            for &e in &self.pool {
+                hide(e);
+            }
+            self.bevy_pool_active = false;
+            self.placed.clear();
+            self.selected = None;
+            self.by_org.clear();
+        }
+    }
+
+    fn intern_layer(&mut self, path: &str) -> u16 {
+        if let Some(&id) = self.layer_ids.get(path) {
+            return id;
+        }
+        let id = self.layer_paths.len() as u16;
+        debug_assert!(id < NO_LAYER);
+        let owned = path.to_string();
+        self.layer_paths.push(owned.clone());
+        self.layer_ids.insert(owned, id);
+        id
+    }
+
+    fn base_layer_for_prefix(&mut self, prefix: &str) -> u16 {
+        if prefix.len() >= 7 && prefix[..7].eq_ignore_ascii_case("ambient") {
+            return NO_LAYER;
+        }
+        let path = format!("Organizations/Banners/{prefix}BannerBase.png");
+        self.intern_layer(&path)
+    }
+
+    fn def_banner(&mut self, w: &aa_play::World, def_id: aa_play::DefId) -> CachedDefBanner {
+        let idx = def_id as usize;
+        if self.def_cache.len() <= idx {
+            self.def_cache.resize(idx + 1, None);
+        }
+        if let Some(cached) = self.def_cache[idx] {
+            return cached;
+        }
+        let def = w.data.def(def_id);
+        let info = self.things.get(&lower(&def.id)).cloned();
+        let entry = match info {
+            Some(info) => {
+                let icon_layer = info.icon.as_deref().map_or(NO_LAYER, |p| self.intern_layer(p));
+                let explicit_base = info.banner_ids.as_ref().and_then(|ids| {
+                    let prefix = self.banners.get(ids)?.clone();
+                    Some(self.base_layer_for_prefix(&prefix))
+                });
+                CachedDefBanner {
+                    known: true,
+                    z_offset: info.z_offset,
+                    icon_layer,
+                    explicit_base,
+                }
+            }
+            None => CachedDefBanner {
+                known: false,
+                z_offset: 0.0,
+                icon_layer: NO_LAYER,
+                explicit_base: None,
+            },
+        };
+        self.def_cache[idx] = Some(entry);
+        entry
+    }
+
+    fn ensure_kingdom_cache(&mut self, w: &aa_play::World) {
+        if self.kingdom_cache.len() == w.kingdoms.len()
+            && self.kingdom_cache.iter().zip(&w.kingdoms).all(|(c, k)| c.id == k.id)
+        {
+            return;
+        }
+        self.kingdom_cache.clear();
+        self.kingdom_cache.reserve(w.kingdoms.len());
+        for k in &w.kingdoms {
+            let nation_key = format!("{}_banner", lower(&k.nation));
+            let nation_base = match self.banners.get(&nation_key).cloned() {
+                Some(prefix) => self.base_layer_for_prefix(&prefix),
+                None => NO_LAYER,
+            };
+            let badges = match w.data.nation(&k.nation) {
+                Some(n) => n
+                    .badges
+                    .iter()
+                    .map(|raw| {
+                        let t = raw.trim();
+                        if t.is_empty() || t.eq_ignore_ascii_case("null") {
+                            NO_LAYER
+                        } else {
+                            let p = badge_path(t);
+                            self.intern_layer(&p)
+                        }
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
+            self.kingdom_cache.push(CachedKingdomBanner {
+                id: k.id,
+                nation_base,
+                badges,
+            });
+        }
+    }
+
+    #[inline]
+    fn kingdom_index(&self, kingdom_id: u32) -> Option<usize> {
+        if let Some(c) = self.kingdom_cache.get(kingdom_id as usize)
+            && c.id == kingdom_id
+        {
+            return Some(kingdom_id as usize);
+        }
+        self.kingdom_cache.iter().position(|k| k.id == kingdom_id)
+    }
+
+    fn hq_badge_layer(&self, w: &aa_play::World, org_id: u32) -> u16 {
+        let Some(index) = w.books.org(org_id).and_then(|s| s.hq_badge) else { return NO_LAYER };
+        let Some(org) = w.orgs.get(org_id as usize).filter(|o| o.alive) else { return NO_LAYER };
+        let Some(ki) = self.kingdom_index(org.kingdom) else { return NO_LAYER };
+        self.kingdom_cache[ki].badges.get(index).copied().unwrap_or(NO_LAYER)
+    }
+
+    fn layer_by_id(&mut self, data: &aa_ui::fs::DataRoot, id: u16) -> Option<image::RgbaImage> {
+        if id == NO_LAYER {
+            return None;
+        }
+        if let Some(l) = self.layers.get(&id) {
             return l.clone();
         }
+        let path = self.layer_paths.get(id as usize)?.as_str();
         let img = data.find(path).and_then(|file| super::tex::read_art(&file)).map(|i| {
             if i.width() != 64 || i.height() != 64 { image::imageops::resize(&i, 64, 64, image::imageops::FilterType::Triangle) } else { i }
         });
         if img.is_none() {
             debug!("banners: no texture {path}");
         }
-        self.layers.insert(path.to_string(), img.clone());
+        self.layers.insert(id, img.clone());
         img
+    }
+
+    fn layer(&mut self, data: &aa_ui::fs::DataRoot, path: &str) -> Option<image::RgbaImage> {
+        let id = self.intern_layer(path);
+        self.layer_by_id(data, id)
     }
 
     /// The composed banner material: the player colour plane, then the
     /// decal plane's layers (alpha test 128 / 130, no blending).
-    fn material(&mut self, data: &aa_ui::fs::DataRoot, key: &Key, images: &mut Assets<Image>, materials: &mut Assets<StandardMaterial>) -> Handle<StandardMaterial> {
-        if let Some(m) = self.composed.get(key) {
+    fn material(&mut self, data: &aa_ui::fs::DataRoot, key: CompactKey, images: &mut Assets<Image>, materials: &mut Assets<StandardMaterial>) -> Handle<StandardMaterial> {
+        if let Some(m) = self.composed.get(&key) {
             return m.clone();
         }
-        debug!("banners: compose {:?} {:?}", key.color, key.layers);
         // Transparent texels stay black: filtered samples at the alpha-test
         // edge darken the frame's outer bevel like the original (white
         // exterior RGB gave a light halo in S4/S5/S7).
@@ -422,8 +658,22 @@ impl BannerArt {
                 }
             }
         }
-        for l in &key.layers {
-            let Some(img) = self.layer(data, l) else { continue };
+        // Stack decals in exact AABanner order.
+        let sd = self.shared_decals;
+        let mut stack = [NO_LAYER; 9];
+        let mut len = 0usize;
+        stack[len] = key.base_layer; len += 1;
+        if key.flags & CompactKey::ROUT != 0 { stack[len] = sd.rout; len += 1; }
+        if key.flags & CompactKey::OUT_OF_SUPPLY != 0 { stack[len] = sd.out_of_supply; len += 1; }
+        if key.flags & CompactKey::BLEEDING != 0 { stack[len] = sd.bleeding; len += 1; }
+        if key.flags & CompactKey::ENTRENCHED != 0 { stack[len] = sd.entrenched; len += 1; }
+        if key.icon_layer != NO_LAYER { stack[len] = key.icon_layer; len += 1; }
+        if key.flags & CompactKey::ENGAGED != 0 { stack[len] = sd.engaged; len += 1; }
+        let rank = key.rank();
+        if rank > 0 { stack[len] = sd.ranks[rank]; len += 1; }
+        if key.badge_layer != NO_LAYER { stack[len] = key.badge_layer; len += 1; }
+        for &layer_id in &stack[..len] {
+            let Some(img) = self.layer_by_id(data, layer_id) else { continue };
             stamp_decal(&mut out, &img);
         }
         let mut img = super::tex::make_image(64, 64, out, super::tex::Variant::default(), false);
@@ -436,7 +686,7 @@ impl BannerArt {
             cull_mode: None,
             ..default()
         });
-        self.composed.insert(key.clone(), m.clone());
+        self.composed.insert(key, m.clone());
         m
     }
 }
@@ -470,6 +720,7 @@ fn badge_path(texture: &str) -> String {
 /// 0x4E2640 already chose a free slot when the HQ entered the battle.
 /// Replaying a lottery here would change badges on saves, late joins and
 /// Expanded battles where only exhausted original slots unlock gold ones.
+#[cfg(test)]
 fn hq_badge(w: &aa_play::World, org_id: u32) -> Option<String> {
     let index = w.books.org(org_id)?.hq_badge?;
     let org = w.orgs.get(org_id as usize).filter(|o| o.alive)?;
@@ -478,6 +729,7 @@ fn hq_badge(w: &aa_play::World, org_id: u32) -> Option<String> {
     (!texture.is_empty() && !texture.eq_ignore_ascii_case("null")).then(|| badge_path(texture))
 }
 
+#[cfg(test)]
 fn regiment_badge(w: &aa_play::World, org: &aa_play::Organization, hq_org: Option<u32>) -> Option<String> {
     hq_badge(w, org.id).or_else(|| hq_org.and_then(|h| hq_badge(w, h)))
 }
@@ -577,6 +829,117 @@ mod badge_tests {
     }
 
     #[test]
+    fn compact_banner_key_and_layer_interning_match_cached_badges() {
+        let mut art = BannerArt::default();
+        let a = art.intern_layer("Organizations/Banners/RUS/BannerBase.png");
+        let b = art.intern_layer("Organizations/Banners/RUS/BannerBase.png");
+        assert_eq!(a, b);
+        assert_eq!(art.base_layer_for_prefix("Ambient/"), NO_LAYER);
+        assert_ne!(art.base_layer_for_prefix("RUS/"), NO_LAYER);
+        let k1 = CompactKey::new([10, 20, 30], a, NO_LAYER, NO_LAYER, true, false, true, false, true, 3);
+        let k2 = CompactKey::new([10, 20, 30], a, NO_LAYER, NO_LAYER, true, false, true, false, true, 3);
+        let k3 = CompactKey::new([10, 20, 30], a, NO_LAYER, NO_LAYER, false, false, true, false, true, 3);
+        assert_eq!(k1, k2);
+        assert_ne!(k1, k3);
+        assert_eq!(k1.rank(), 3);
+        let nation = aa_play::data::NationDef {
+            id: "gbr".into(),
+            ids: "nation_gbr".into(),
+            badges: vec!["GBR/Base.png".into(), "GBR/Second_extra.png".into(), String::new()],
+            ..Default::default()
+        };
+        let data = aa_play::GameData { defs: vec![Default::default()], nations: vec![nation], ..Default::default() };
+        let mut w = aa_play::World::empty(std::sync::Arc::new(data), Default::default(), 1);
+        w.kingdoms.push(aa_play::Kingdom {
+            id: 0,
+            name: "Test".into(),
+            nation: "GBR".into(),
+            team: 0,
+            color: [255; 3],
+            controller: aa_play::Controller::Human,
+            stockpile: Default::default(),
+            income: Default::default(),
+            unit_limit: 0.0,
+            units_used: 0.0,
+            defeated: false,
+            independent: false,
+        });
+        let hq = aa_play::production::spawn_organization(&mut w, 0, 0, Default::default(), 0.0, None);
+        w.books.org_mut(hq).hq_badge = Some(1);
+        art.ensure_kingdom_cache(&w);
+        let cached = art.hq_badge_layer(&w, hq);
+        assert_ne!(cached, NO_LAYER);
+        assert_eq!(art.layer_paths[cached as usize], "Nations/GBR/Second_extra.png");
+    }
+
+    #[test]
+    fn banner_quads_and_materials_register_into_dots_bridge() {
+        let mut meshes = Assets::<Mesh>::default();
+        let mut materials = Assets::<StandardMaterial>::default();
+        let mut dots = crate::dots::DotsSceneBridge::default();
+
+        let quad = meshes.add(Rectangle::new(1.0, 1.0));
+        let mut banner_mesh = Mesh::from(Rectangle::new(1.0, 1.0));
+        if let Some(bevy::mesh::VertexAttributeValues::Float32x2(uvs)) = banner_mesh.attribute_mut(Mesh::ATTRIBUTE_UV_0) {
+            for uv in uvs.iter_mut() {
+                uv[0] = 0.00297 + uv[0] * (0.99797 - 0.00297);
+                uv[1] = 0.00296 + uv[1] * (0.99796 - 0.00296);
+            }
+        }
+        let banner_quad = meshes.add(banner_mesh);
+        let mat = materials.add(StandardMaterial {
+            base_color: Color::WHITE,
+            unlit: true,
+            alpha_mode: AlphaMode::Mask(130.0 / 255.0),
+            double_sided: true,
+            cull_mode: None,
+            ..default()
+        });
+
+        let qid = dots.register_mesh(quad.id(), meshes.get(&quad).unwrap()).unwrap();
+        let bid = dots.register_mesh(banner_quad.id(), meshes.get(&banner_quad).unwrap()).unwrap();
+        assert_ne!(qid, bid);
+        let mid = dots.register_banner_material(mat.id(), materials.get(&mat).unwrap());
+        let slot = dots.alloc_slot(bid, mid, Mat4::IDENTITY, crate::dots::flags::BANNER_DEFAULT);
+        assert_eq!(dots.resident_count(), 1);
+        dots.set_visible(slot, false);
+        dots.free_slot(slot);
+        assert_eq!(dots.resident_count(), 0);
+    }
+
+    #[test]
+    fn exiting_battle_clears_stale_banner_state_and_hides_pool() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        let e = world.spawn((
+            Visibility::Visible,
+            BannerEntity,
+        )).id();
+        let mut art = BannerArt::default();
+        art.pool.push(e);
+        art.bevy_pool_active = true;
+        art.selected = Some(Handle::default());
+        art.by_org.insert(1, Handle::default());
+        art.placed.push((1, Vec3::ZERO, 1.0));
+        world.insert_resource(art);
+        world.run_system_once(|mut art: ResMut<BannerArt>, mut vis_q: Query<&mut Visibility, With<BannerEntity>>| {
+            art.clear_stale(|e| {
+                if let Ok(mut vis) = vis_q.get_mut(e)
+                    && *vis != Visibility::Hidden
+                {
+                    *vis = Visibility::Hidden;
+                }
+            });
+        }).unwrap();
+        let art = world.resource::<BannerArt>();
+        assert!(!art.bevy_pool_active);
+        assert!(art.placed.is_empty());
+        assert!(art.selected.is_none());
+        assert!(art.by_org.is_empty());
+        assert_eq!(*world.get::<Visibility>(e).unwrap(), Visibility::Hidden);
+    }
+
+    #[test]
     #[ignore = "requires the supplied banner model"]
     fn banner_model_keeps_its_authored_margin_in_the_hud() {
         let bytes = DataRoot::workspace_default().read(BANNER_PATH).unwrap();
@@ -648,23 +1011,45 @@ pub fn update(
     mut art: ResMut<BannerArt>,
     front: Res<super::front::Front>,
     battle: Option<Res<Battle>>,
+    (render_mode, mut dots): (
+        Option<Res<crate::render_mode::RenderModeState>>,
+        Option<ResMut<crate::dots::DotsSceneBridge>>,
+    ),
     sel: Res<Selecting>,
     time: Res<Time>,
     flash: Res<super::objectives::ViewFlash>,
-    cameras: Query<(&GlobalTransform, &NativeCamera)>,
+    cameras: Query<(&GlobalTransform, &NativeCamera, Option<&Frustum>)>,
     sun: Option<Res<crate::look::SceneSun>>,
     views: Query<(&ActorView, &GlobalTransform)>,
-    mut images: ResMut<Assets<Image>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    mut meshes: ResMut<Assets<Mesh>>,
+    (mut images, mut materials, mut meshes): (
+        ResMut<Assets<Image>>,
+        ResMut<Assets<StandardMaterial>>,
+        ResMut<Assets<Mesh>>,
+    ),
     mut entities: Query<(&mut Mesh3d, &mut Transform, &mut MeshMaterial3d<StandardMaterial>, &mut Visibility), With<BannerEntity>>,
 ) {
     let _profile = crate::frame_profile::span(crate::frame_profile::BANNERS);
-    let Some(b) = battle else { return };
+    let Some(b) = battle else {
+        art.clear_stale(|e| {
+            if let Ok((_, _, _, mut vis)) = entities.get_mut(e)
+                && *vis != Visibility::Hidden
+            {
+                *vis = Visibility::Hidden;
+            }
+        });
+        return;
+    };
     if !art.loaded {
         art.load(&front, &mut images, &mut materials, &mut meshes);
     }
-    let Ok((cam, camera)) = cameras.single() else { return };
+    let dots_reset = dots.as_deref().is_some_and(|d| d.total_slots() == 0 && (!art.dots_slots.is_empty() || art.dots_quad_mesh.is_some()));
+    if b.is_added() || dots_reset {
+        art.dots_slots.clear();
+        art.dots_active_len = 0;
+        art.dots_quad_mesh = None;
+        art.dots_banner_mesh = None;
+    }
+    let Ok((cam, camera, frustum)) = cameras.single() else { return };
     let cam_pos = cam.translation();
     let cam_rot = cam.compute_transform().rotation;
     let up = cam_rot * Vec3::Y;
@@ -679,36 +1064,60 @@ pub fn update(
         *old = tint;
     }
     if tint_changed {
-        let BannerArt { composed, tints, .. } = &mut *art;
+        let BannerArt { composed, tints, org_mat, .. } = &mut *art;
         composed.retain(|key, _| tints.contains(&key.color));
+        org_mat.clear();
     }
     if b.is_added() {
         art.raise.clear();
         art.anchors.clear();
+        art.def_cache.clear();
+        art.kingdom_cache.clear();
+        art.org_mat.clear();
     }
+    art.ensure_kingdom_cache(w);
     art.raise.resize(w.orgs.len(), None);
     art.anchors.resize(w.orgs.len(), None);
+    art.org_mat.resize(w.orgs.len(), None);
     let frac = crate::session::tick_fraction(&b);
     let now = w.time + frac * aa_play::DT;
     let data = &front.ui.store.root;
-    let view_pos: HashMap<u32, Vec3> = views.iter().map(|(v, tf)| (v.id, tf.translation())).collect();
+    // Direct ActorId-indexed generation-stamped table: zero HashMap allocs/hashing.
+    art.view_gen = art.view_gen.wrapping_add(1).max(1);
+    let view_gen = art.view_gen;
+    if art.view_pos.len() < w.actors.len() {
+        art.view_pos.resize(w.actors.len(), (0, Vec3::ZERO));
+    }
+    for (v, tf) in &views {
+        if let Some(slot) = art.view_pos.get_mut(v.id as usize) {
+            *slot = (view_gen, tf.translation());
+        }
+    }
     let flash_on = (time.elapsed_secs() / FLASH_SECONDS) as u64 % 2 == 0;
     // Focused organizations (0x458ED0): focus VFX (`banner_focus_vfx`,
     // BannerFocus.NIF) runs only for view flags 0x8000 (hovered / drag-box
     // candidate), 0x10000 (UI-focused), or active target flash (0x459600).
     // Selected organizations (bit 17, 0x20000) show `VFXMoraleBar` only;
     // `banner_selection_vfx` is `/special/empty.NIF` (Data/Effects/game_vfx.tgi).
-    let selected: Vec<u32> = b.selection.iter().filter_map(|u| match u {
+    let mut selected = std::mem::take(&mut art.selected_buf);
+    selected.clear();
+    selected.extend(b.selection.iter().filter_map(|u| match u {
         Unit::Org(o) => Some(*o),
         Unit::Actor(a) => w.actor(*a).and_then(|x| x.org),
-    }).collect();
-    let mut focused: Vec<u32> = sel.hover.and_then(|id| w.actor(id)).and_then(|a| a.org).into_iter().collect();
+    }));
+    let mut focused = std::mem::take(&mut art.focused_buf);
+    focused.clear();
+    if let Some(o) = sel.hover.and_then(|id| w.actor(id)).and_then(|a| a.org) {
+        focused.push(o);
+    }
     // the dragged box's candidates (0x4371A0: view flag 0x8000)
     focused.extend(sel.box_candidates.iter().filter_map(|u| if let Unit::Org(o) = u { Some(*o) } else { None }));
     // a target/trigger flash (0x459600) shows the same VFX, blinking
     focused.extend(flash.orgs.iter().filter(|(_, s)| flash.lit(**s, time.elapsed_secs())).map(|(o, _)| *o));
-    let mut want: Vec<(Handle<Mesh>, Handle<StandardMaterial>, Transform)> = Vec::new();
-    let mut placed = Vec::new();
+    let mut want = std::mem::take(&mut art.want_buf);
+    want.clear();
+    let mut placed = std::mem::take(&mut art.placed);
+    placed.clear();
     // the object display's banner: the first selected organization's, or
     // the HQ organization of a selected HQ structure
     let shown_org = match b.selection.first() {
@@ -718,34 +1127,39 @@ pub fn update(
     };
     art.selected = None;
     art.by_org.clear();
-    // an organization the local kingdom does not see has no banner
-    for o in w.orgs.iter().filter(|o| o.alive && aa_play::fog::org_visible(w, o.id, Some(b.local))) {
-        let def = w.data.def(o.def);
-        let Some(info) = art.things.get(&lower(&def.id)).cloned() else { continue };
-        let Some(index) = w.kingdoms.iter().position(|k| k.id == o.kingdom) else { continue };
-        let k = &w.kingdoms[index];
-        let nation = lower(&k.nation);
-        // banner ids: the thing's own, else the nation's (use_faction_banner)
-        let prefix = info
-            .banner_ids
-            .as_ref()
-            .and_then(|ids| art.banners.get(ids))
-            .or_else(|| art.banners.get(&format!("{nation}_banner")))
-            .cloned();
-        let Some(prefix) = prefix else { continue };
-        if prefix.to_ascii_lowercase().starts_with("ambient") {
+    let k = camera.zoom;
+    let size = art.size * k;
+    let banner_dummy = art.banner_dummy * k;
+    let banner_local = art.banner_local * k;
+    let focus_dummy = art.focus_dummy * k;
+    let focus_local = art.focus_local * k;
+    let focus_size = art.focus_size * k;
+    let morale_size = art.morale_size * k;
+    let cull_radius = (size.max(focus_size) * 1.25) + art.banner_top * k + art.morale_center * k;
+    // an organization the viewed kingdom does not see has no banner
+    let viewer = b.view_kingdom();
+    for o in w.orgs.iter().filter(|o| o.alive && aa_play::fog::org_visible(w, o.id, viewer)) {
+        let def_info = art.def_banner(w, o.def);
+        if !def_info.known {
             continue;
         }
-        // the organization position (follows the leader), smoothed by the
-        // members' drawn positions
-        let members: Vec<Vec3> = o.members.iter().filter(|m| w.actor(**m).is_some_and(|a| a.alive)).filter_map(|m| view_pos.get(m).copied()).collect();
-        if members.is_empty() {
+        let Some(k_idx) = art.kingdom_index(o.kingdom) else { continue };
+        let base_layer = def_info.explicit_base.unwrap_or(art.kingdom_cache[k_idx].nation_base);
+        if base_layer == NO_LAYER {
             continue;
         }
         let combat = aa_play::combat::org_state(w, o.id);
         let native = combat.map(|c| c.position).filter(|p| p.length_squared() > 0.0);
+        // Check for at least one drawn alive member without allocating a Vec.
         let centre = match native {
             Some(p) => {
+                let any_drawn = o.members.iter().any(|&m| {
+                    w.actor(m).is_some_and(|a| a.alive)
+                        && art.view_pos.get(m as usize).is_some_and(|&(g, _)| g == view_gen)
+                });
+                if !any_drawn {
+                    continue;
+                }
                 // 0x4519B0 / 0x57C080: interpolate the organization's own
                 // MoverCatchupSpeed anchor across ticks so moving banners keep
                 // their native trailing lag behind the leader.
@@ -766,7 +1180,21 @@ pub fn update(
                 anchor.prev.lerp(anchor.cur, frac)
             }
             None => {
-                let c = members.iter().copied().sum::<Vec3>() / members.len() as f32;
+                let mut sum = Vec3::ZERO;
+                let mut count = 0u32;
+                for &m in &o.members {
+                    if w.actor(m).is_some_and(|a| a.alive)
+                        && let Some(&(g, vp)) = art.view_pos.get(m as usize)
+                        && g == view_gen
+                    {
+                        sum += vp;
+                        count += 1;
+                    }
+                }
+                if count == 0 {
+                    continue;
+                }
+                let c = sum / count as f32;
                 Vec2::new(c.x, -c.z)
             }
         };
@@ -775,114 +1203,195 @@ pub fn update(
             let moving = aa_play::movement::banner_moving(w, o.id);
             lift(&mut art.raise[o.id as usize], moving, now, height, duration)
         });
-        let pos = to_render(Vec3::new(centre.x, centre.y, ground.z + info.z_offset + raised));
-        // layers in AABanner decal order
-        let mut layers = vec![format!("Organizations/Banners/{prefix}BannerBase.png")];
-        let routing = combat.is_some_and(|c| c.routing.is_some());
-        if routing && flash_on {
-            layers.push("Organizations/Banners/Shared/BannerRout.png".into());
-        }
-        if w.books.org(o.id).is_some_and(|s| s.out_of_supply) {
-            layers.push("Organizations/Banners/Shared/BannerOutOfSupply.png".into());
-        }
-        if w.books.kingdom(o.kingdom).is_some_and(|s| s.shortage_ratio > 0.0) && flash_on {
-            layers.push("Organizations/Banners/Shared/BannerBleeding.png".into());
-        }
-        if combat.is_some_and(|c| c.entrenched) {
-            layers.push("Organizations/Banners/Shared/BannerEntrenched.png".into());
-        }
-        if let Some(icon) = &info.icon {
-            layers.push(icon.clone());
-        }
-        if combat.is_some_and(|c| c.engaging()) {
-            layers.push("Organizations/Banners/Shared/BannerEngaged1.png".into());
-        }
-        let rank = ["BannerRankBase", "BannerRank1", "BannerRank2", "BannerRank3"];
-        let level = combat.map(|c| c.level).unwrap_or(0).min(rank.len() - 1);
-        if level > 0 {
-            layers.push(format!("Organizations/Banners/Shared/{}.png", rank[level]));
-        }
-        // the HQ badge: the HQ organization's own, else its HQ's
-        let hq_org = o.hq.and_then(|h| w.actor(h)).and_then(|a| a.org);
-        if let Some(badge) = regiment_badge(w, o, hq_org) {
-            layers.push(badge);
-        }
-        let key = Key { color: art.tints[index], layers };
-        let m = art.material(data, &key, &mut images, &mut materials);
-        if shown_org == Some(o.id) {
-            art.selected = Some(m.clone());
-        }
-        if selected.contains(&o.id) || (b.selection.len() == 1 && hq_org.is_some() && hq_org == shown_org) {
-            art.by_org.insert(o.id, m.clone());
-        }
+        let pos = to_render(Vec3::new(centre.x, centre.y, ground.z + def_info.z_offset + raised));
         // 0x44EAD1..0x44EB3B: Camera +0x208 is the zoom. Apply Dummy's world
         // offset outside billboard rotation, orient via NiBillboardNode mode 0
         // (ALWAYS_FACE_CAMERA), then apply DecalPlane's local offset inside it.
-        let k = camera.zoom;
-        let size = art.size * k;
-        let banner_pivot = pos + art.banner_dummy * k;
+        let banner_pivot = pos + banner_dummy;
         let bb_rot = billboard_always_face(banner_pivot, cam_pos, up, cam_rot);
-        let center = banner_pivot + bb_rot * art.banner_local * k;
-        want.push((art.banner_quad.clone(), m, Transform::from_translation(center).with_rotation(bb_rot).with_scale(Vec3::new(size, size, 1.0))));
+        let center = banner_pivot + bb_rot * banner_local;
         placed.push((o.id, center, size * 0.5));
-        let relation = aa_play::setup::relation(w, Some(b.local), Some(o.kingdom)) as usize;
+        let in_frustum = frustum.is_none_or(|f| {
+            f.intersects_sphere(&Sphere { center: center.into(), radius: cull_radius }, true)
+        });
+        let hq_org = o.hq.and_then(|h| w.actor(h)).and_then(|a| a.org);
+        let is_shown = shown_org == Some(o.id);
+        let is_selected = selected.contains(&o.id);
+        let needs_hud = is_shown || is_selected || (b.selection.len() == 1 && hq_org.is_some() && hq_org == shown_org);
+        if !in_frustum && !needs_hud {
+            continue;
+        }
+        let rout = flash_on && combat.is_some_and(|c| c.routing.is_some());
+        let out_of_supply = w.books.org(o.id).is_some_and(|s| s.out_of_supply);
+        let bleeding = flash_on && w.books.kingdom(o.kingdom).is_some_and(|s| s.shortage_ratio > 0.0);
+        let entrenched = combat.is_some_and(|c| c.entrenched);
+        let engaged = combat.is_some_and(|c| c.engaging());
+        let level = combat.map(|c| c.level).unwrap_or(0).min(3) as u8;
+        let badge_own = art.hq_badge_layer(w, o.id);
+        let badge_layer = if badge_own != NO_LAYER {
+            badge_own
+        } else {
+            hq_org.map_or(NO_LAYER, |h| art.hq_badge_layer(w, h))
+        };
+        let key = CompactKey::new(
+            art.tints[k_idx],
+            base_layer,
+            def_info.icon_layer,
+            badge_layer,
+            rout,
+            out_of_supply,
+            bleeding,
+            entrenched,
+            engaged,
+            level,
+        );
+        let m = if let Some((cached_key, cached_mat)) = &art.org_mat[o.id as usize]
+            && *cached_key == key
+        {
+            cached_mat.clone()
+        } else {
+            let mat = art.material(data, key, &mut images, &mut materials);
+            art.org_mat[o.id as usize] = Some((key, mat.clone()));
+            mat
+        };
+        if is_shown {
+            art.selected = Some(m.clone());
+        }
+        if is_selected || (b.selection.len() == 1 && hq_org.is_some() && hq_org == shown_org) {
+            art.by_org.insert(o.id, m.clone());
+        }
+        if !in_frustum {
+            continue;
+        }
+        want.push((art.banner_quad.clone(), m, Transform::from_translation(center).with_rotation(bb_rot).with_scale(Vec3::new(size, size, 1.0))));
         if focused.contains(&o.id) {
+            let relation = aa_play::setup::relation(w, Some(b.local), Some(o.kingdom)) as usize;
             if let Some(f) = art.focus.get(relation.min(3)).cloned() {
-                let s = art.focus_size * k;
-                let focus_pivot = pos + art.focus_dummy * k;
+                let focus_pivot = pos + focus_dummy;
                 let focus_rot = billboard_always_face(focus_pivot, cam_pos, up, cam_rot);
-                let focus_center = focus_pivot + focus_rot * art.focus_local * k;
-                want.push((art.quad.clone(), f, Transform::from_translation(focus_center).with_rotation(focus_rot).with_scale(Vec3::new(s, s, 1.0))));
+                let focus_center = focus_pivot + focus_rot * focus_local;
+                want.push((art.quad.clone(), f, Transform::from_translation(focus_center).with_rotation(focus_rot).with_scale(Vec3::new(focus_size, focus_size, 1.0))));
             }
         }
-        if selected.contains(&o.id) && !art.morale.is_empty() {
+        if is_selected && !art.morale.is_empty() {
             let frames = &art.morale;
             let maximum = combat.filter(|c| c.initialized).map_or(1., |c| c.morale_max);
             let i = morale_frame(o.morale, maximum, frames.len());
-            let s = art.morale_size * k;
             let at = morale_position(pos, up, k, art.banner_top, art.morale_center);
             let morale_rot = billboard_always_face(at, cam_pos, up, cam_rot);
-            want.push((art.quad.clone(), frames[i].clone(), Transform::from_translation(at).with_rotation(morale_rot).with_scale(s.extend(1.0))));
+            want.push((art.quad.clone(), frames[i].clone(), Transform::from_translation(at).with_rotation(morale_rot).with_scale(morale_size.extend(1.0))));
         }
     }
     art.placed = placed;
-    while art.pool.len() < want.len() {
-        let (ref mesh, ref mat, _) = want[art.pool.len()];
-        let e = commands
-            .spawn((
-                Mesh3d(mesh.clone()),
-                MeshMaterial3d(mat.clone()),
-                Transform::default(),
-                Visibility::Hidden,
-                bevy::light::NotShadowCaster,
-                bevy::light::NotShadowReceiver,
-                BannerEntity,
-            ))
-            .id();
-        art.pool.push(e);
-    }
-    for (i, e) in art.pool.iter().enumerate() {
-        let Ok((mut mesh, mut tf, mut mat, mut vis)) = entities.get_mut(*e) else { continue };
-        match want.get(i) {
-            Some((qm, m, t)) => {
-                if mesh.0 != *qm {
-                    mesh.0 = qm.clone();
-                }
-                if *tf != *t {
-                    *tf = *t;
-                }
-                if mat.0 != *m {
-                    mat.0 = m.clone();
-                }
-                if *vis != Visibility::Visible {
-                    *vis = Visibility::Visible;
-                }
-            }
-            None => {
-                if *vis != Visibility::Hidden {
+    art.selected_buf = selected;
+    art.focused_buf = focused;
+    let use_dots = render_mode
+        .as_deref()
+        .is_some_and(crate::render_mode::RenderModeState::use_dots_renderer)
+        && dots.is_some();
+    if use_dots && let Some(dots) = dots.as_deref_mut() {
+        // Hide any CPU/Bevy billboard pool entities when switching to Mode C/D DOTS.
+        if art.bevy_pool_active {
+            for &e in &art.pool {
+                if let Ok((_, _, _, mut vis)) = entities.get_mut(e)
+                    && *vis != Visibility::Hidden
+                {
                     *vis = Visibility::Hidden;
                 }
             }
+            art.bevy_pool_active = false;
         }
+        let quad_id = match art.dots_quad_mesh {
+            Some(id) => Some(id),
+            None => meshes
+                .get(&art.quad)
+                .and_then(|m| dots.register_mesh(art.quad.id(), m))
+                .inspect(|&id| art.dots_quad_mesh = Some(id)),
+        };
+        let banner_id = match art.dots_banner_mesh {
+            Some(id) => Some(id),
+            None => meshes
+                .get(&art.banner_quad)
+                .and_then(|m| dots.register_mesh(art.banner_quad.id(), m))
+                .inspect(|&id| art.dots_banner_mesh = Some(id)),
+        };
+        let mut used = 0usize;
+        if let (Some(quad_id), Some(banner_id)) = (quad_id, banner_id) {
+            let banner_asset = art.banner_quad.id();
+            for (qm, m, t) in &want {
+                let Some(mat_asset) = materials.get(m) else { continue };
+                let mesh_id = if qm.id() == banner_asset { banner_id } else { quad_id };
+                let mat_id = dots.register_banner_material(m.id(), mat_asset);
+                let mat4 = t.to_matrix();
+                if used < art.dots_slots.len() {
+                    let slot = art.dots_slots[used];
+                    dots.set_mesh(slot, mesh_id);
+                    dots.set_material(slot, mat_id);
+                    dots.set_transform(slot, mat4);
+                    dots.set_visible(slot, true);
+                } else {
+                    let slot = dots.alloc_slot(mesh_id, mat_id, mat4, crate::dots::flags::BANNER_DEFAULT);
+                    art.dots_slots.push(slot);
+                }
+                used += 1;
+            }
+        }
+        for i in used..art.dots_active_len {
+            if let Some(&slot) = art.dots_slots.get(i) {
+                dots.set_visible(slot, false);
+            }
+        }
+        art.dots_active_len = used;
+    } else {
+        // Cleanly hide DOTS banner slots if Mode D Hybrid transitioned back to CPU.
+        if art.dots_active_len > 0 && let Some(dots) = dots.as_deref_mut() {
+            for i in 0..art.dots_active_len {
+                if let Some(&slot) = art.dots_slots.get(i) {
+                    dots.set_visible(slot, false);
+                }
+            }
+            art.dots_active_len = 0;
+        }
+        while art.pool.len() < want.len() {
+            let (ref mesh, ref mat, _) = want[art.pool.len()];
+            let e = commands
+                .spawn((
+                    Mesh3d(mesh.clone()),
+                    MeshMaterial3d(mat.clone()),
+                    Transform::default(),
+                    Visibility::Hidden,
+                    bevy::light::NotShadowCaster,
+                    bevy::light::NotShadowReceiver,
+                    BannerEntity,
+                ))
+                .id();
+            art.pool.push(e);
+        }
+        for (i, e) in art.pool.iter().enumerate() {
+            let Ok((mut mesh, mut tf, mut mat, mut vis)) = entities.get_mut(*e) else { continue };
+            match want.get(i) {
+                Some((qm, m, t)) => {
+                    if mesh.0 != *qm {
+                        mesh.0 = qm.clone();
+                    }
+                    if *tf != *t {
+                        *tf = *t;
+                    }
+                    if mat.0 != *m {
+                        mat.0 = m.clone();
+                    }
+                    if *vis != Visibility::Visible {
+                        *vis = Visibility::Visible;
+                    }
+                }
+                None => {
+                    if *vis != Visibility::Hidden {
+                        *vis = Visibility::Hidden;
+                    }
+                }
+            }
+        }
+        art.bevy_pool_active = !want.is_empty();
     }
+    art.want_buf = want;
 }

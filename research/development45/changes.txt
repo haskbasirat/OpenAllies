@@ -1,0 +1,11 @@
+Fixed the crash at the main menu on macOS.
+Choose a Modern interface, camera and graphics, or keep the original look. Each has its own switch on the redesigned Settings page.
+In the Modern multiplayer lobby, Join Team now puts you on the team you choose, and chat works with separate All and Team messages.
+The score screen now has line charts for every commander, with all seven tabs and their columns.
+Campaign loading screens show the mission title, side and briefing. Mission banners, timers and tutorial hints also show in the Modern interface.
+Paratroopers fly in and land where the mission sends them, including Maleme Airfield in Crete.
+Skip a movie with Esc, Space, Enter or a click. The camera stays still while a movie or scripted scene plays.
+Landing craft steer around islands, unload on dry land and sail away again.
+Minimap move and rally orders work, headquarters trucks keep an order given while they are being built, and artillery picks its targets better.
+Battles stay audible when the camera is zoomed out, and tracers and weather fit the wider Modern view.
+Fixed allied supply borders that shimmered at a distance, and flags and banners left over after a pause or a battle.

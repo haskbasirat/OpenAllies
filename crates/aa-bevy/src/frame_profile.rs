@@ -41,7 +41,9 @@ const NAMES_CSV: &str = "front_us,hud_us,draw_us,paint_us,map_us,input_us,sim_us
 audio_us,selection_us,tracks_us,banners_us,objectives_us,names_us,portrait_us,camera_us,fog_us,zone_us,\
 waypoints_us,ground_us,tints_us,cursor_us,scenery_us,pre_phase_us,update_phase_us,post_phase_us,\
 pu_xform_us,pu_cam_us,pu_vis_us,pu_light_us,pu_tail_us,\
-r_prep_us,r_queue_us,r_prep_res_us,r_batch_us,r_bind_grp_us,r_draw_us,r_total_us";
+r_prep_us,r_queue_us,r_prep_res_us,r_batch_us,r_bind_grp_us,r_draw_us,r_total_us,\
+gpu_frame_us,direct_draws,indirect_draws,indirect_commands,mdi_active,visible_instances,\
+culled_instances,gpu_preprocess_mode,render_mode,effective_path,dots_resident,dots_dirty_uploads";
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static COSTS: [AtomicU64; SPANS] = [const { AtomicU64::new(0) }; SPANS];
@@ -75,13 +77,30 @@ struct MarkPostUpdate;
 struct MarkLast;
 
 pub fn install(app: &mut App) {
-    let Some(path) = std::env::var_os("AA_FRAME_PROFILE") else { return };
-    let Ok(file) = std::fs::File::create(&path) else {
-        warn!("Unable to write frame profile {path:?}");
+    // Also honor --perf <file> / AA_PERF_LOG for per-subsystem tick JSONL logging.
+    if let Some(perf_path) = parse_perf_cli_arg(std::env::args().skip(1)) {
+        if let Err(e) = aa_play::perf_trace::enable_path(&perf_path) {
+            warn!("Unable to enable perf log {perf_path:?}: {e}");
+        }
+    } else if let Err(e) = aa_play::perf_trace::enable_from_env() {
+        warn!("Unable to enable perf log from AA_PERF_LOG: {e}");
+    }
+    let csv_path = std::env::var_os("AA_FRAME_PROFILE");
+    let perf_active = aa_play::perf_trace::is_enabled();
+    if csv_path.is_none() && !perf_active {
         return;
-    };
-    let mut out = BufWriter::with_capacity(64 * 1024, file);
-    let _ = writeln!(out, "frame,page,click,elapsed_us,update_us,{NAMES_CSV}");
+    }
+    let mut csv_out = csv_path.and_then(|path| match std::fs::File::create(&path) {
+        Ok(file) => {
+            let mut w = BufWriter::with_capacity(64 * 1024, file);
+            let _ = writeln!(w, "frame,page,click,elapsed_us,update_us,{NAMES_CSV}");
+            Some(w)
+        }
+        Err(_) => {
+            warn!("Unable to write frame profile {path:?}");
+            None
+        }
+    });
     ENABLED.store(true, Relaxed);
     let mut last = Instant::now();
     let first = std::sync::Arc::new(std::sync::OnceLock::<Instant>::new());
@@ -200,42 +219,108 @@ pub fn install(app: &mut App) {
         let update = now_us.saturating_sub(start);
         frame += 1;
         let click = if front.pointer.left_released { "up" } else if front.pointer.left_pressed { "down" } else { "" };
-        let _ = write!(out, "{frame},{:?},{click},{dt},{update}", front.page);
-        for c in &COSTS {
-            let _ = write!(out, ",{}", c.swap(0, Relaxed));
+        if let Some(out) = csv_out.as_mut() {
+            let _ = write!(out, "{frame},{:?},{click},{dt},{update}", front.page);
+            for c in &COSTS {
+                let _ = write!(out, ",{}", c.swap(0, Relaxed));
+            }
+            let [u, p, l] = [&MARKS[0], &MARKS[1], &MARKS[2]].map(|m| m.load(Relaxed));
+            let [px, pc, pv, pl] = [&PU_MARKS[0], &PU_MARKS[1], &PU_MARKS[2], &PU_MARKS[3]].map(|m| m.load(Relaxed));
+            let [r0, r1, r2, r3, r4, r5, r6] = [
+                R_DURS[0].load(Relaxed),
+                R_DURS[1].load(Relaxed),
+                R_DURS[2].load(Relaxed),
+                R_DURS[3].load(Relaxed),
+                R_DURS[4].load(Relaxed),
+                R_DURS[5].load(Relaxed),
+                R_DURS[6].load(Relaxed),
+            ];
+            let gpu = crate::gpu_stats::snapshot();
+            let _ = writeln!(
+                out,
+                ",{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                u.saturating_sub(start),
+                p.saturating_sub(u),
+                l.saturating_sub(p),
+                px.saturating_sub(p),
+                pc.saturating_sub(px),
+                pv.saturating_sub(pc),
+                pl.saturating_sub(pv),
+                l.saturating_sub(pl),
+                r0,
+                r1,
+                r2,
+                r3,
+                r4,
+                r5,
+                r6,
+                gpu.gpu_frame_us,
+                gpu.direct_draws,
+                gpu.indirect_draws,
+                gpu.indirect_commands,
+                gpu.mdi_active,
+                gpu.visible_instances,
+                gpu.culled_instances,
+                gpu.gpu_preprocess_mode,
+                gpu.render_mode,
+                gpu.effective_path,
+                gpu.dots_resident,
+                gpu.dots_dirty_uploads,
+            );
+            if quit.requested || frame.is_multiple_of(256) {
+                let _ = out.flush();
+            }
+        } else {
+            for c in &COSTS {
+                c.store(0, Relaxed);
+            }
         }
-        let [u, p, l] = [&MARKS[0], &MARKS[1], &MARKS[2]].map(|m| m.load(Relaxed));
-        let [px, pc, pv, pl] = [&PU_MARKS[0], &PU_MARKS[1], &PU_MARKS[2], &PU_MARKS[3]].map(|m| m.load(Relaxed));
-        let [r0, r1, r2, r3, r4, r5, r6] = [
-            R_DURS[0].load(Relaxed),
-            R_DURS[1].load(Relaxed),
-            R_DURS[2].load(Relaxed),
-            R_DURS[3].load(Relaxed),
-            R_DURS[4].load(Relaxed),
-            R_DURS[5].load(Relaxed),
-            R_DURS[6].load(Relaxed),
-        ];
-        let _ = writeln!(
-            out,
-            ",{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
-            u.saturating_sub(start),
-            p.saturating_sub(u),
-            l.saturating_sub(p),
-            px.saturating_sub(p),
-            pc.saturating_sub(px),
-            pv.saturating_sub(pc),
-            pl.saturating_sub(pv),
-            l.saturating_sub(pl),
-            r0,
-            r1,
-            r2,
-            r3,
-            r4,
-            r5,
-            r6,
-        );
-        if quit.requested || frame.is_multiple_of(256) {
-            let _ = out.flush();
+        if aa_play::perf_trace::is_enabled() {
+            let line = serde_json::json!({
+                "kind": "frame",
+                "frame": frame,
+                "page": format!("{:?}", front.page),
+                "frame_us": dt as u64,
+                "update_us": update,
+            });
+            aa_play::perf_trace::write_extra_json_line(&line.to_string());
+            if quit.requested {
+                aa_play::perf_trace::flush();
+            }
         }
     }).before(crate::ui::quit));
+}
+
+/// Extract `--perf <file>` or `--perf=<file>` from CLI arguments.
+pub fn parse_perf_cli_arg<I: IntoIterator<Item = String>>(args: I) -> Option<std::path::PathBuf> {
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--perf" {
+            return iter.next().map(std::path::PathBuf::from);
+        }
+        if let Some(rest) = arg.strip_prefix("--perf=")
+            && !rest.is_empty()
+        {
+            return Some(std::path::PathBuf::from(rest));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_perf_cli_flag_forms() {
+        assert_eq!(
+            parse_perf_cli_arg(["--perf", "out/tick_perf.jsonl"].into_iter().map(String::from)),
+            Some(std::path::PathBuf::from("out/tick_perf.jsonl"))
+        );
+        assert_eq!(
+            parse_perf_cli_arg(["--perf=perf.jsonl"].into_iter().map(String::from)),
+            Some(std::path::PathBuf::from("perf.jsonl"))
+        );
+        assert_eq!(parse_perf_cli_arg(["--other"].into_iter().map(String::from)), None);
+    }
 }

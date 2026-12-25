@@ -231,14 +231,14 @@ fn pick(rng: &mut Rng, blocks: &[Vec2]) -> Option<Vec2> {
     Some(b + Vec2::new(rng.next(), rng.next()) * BLOCK)
 }
 
-/// The camera's frustum at its fixed 15 degrees and 4:3 (camera.rs), native point.
+/// The active camera's vertical frustum test (Legacy 15 deg or Modern 32..55 deg).
 fn on_screen(view: &View, p: Vec3) -> bool {
     let r = crate::battle_view::to_render(p) - view.eye;
     let ahead = -r.dot(view.back);
     if ahead <= 0.0 {
         return false;
     }
-    let half = (crate::camera::FOV_DEG.to_radians() * 0.5).tan();
+    let half = view.tan_half_y;
     r.dot(view.up).abs() <= ahead * half && r.dot(view.right).abs() <= ahead * half * view.aspect.max(4.0 / 3.0)
 }
 
@@ -255,7 +255,8 @@ pub fn visible_blocks(view: &View, ground: &dyn Fn(f32, f32) -> f32, width: f32,
     out.clear();
     // the part of the map under the view: from the eye, at most its reach along the ground
     let eye = view.eye;
-    let reach = eye.y.max(1.0) * 1.6;
+    let diag = view.tan_half_y * (1.0 + view.aspect * view.aspect).sqrt();
+    let reach = eye.y.max(1.0) * 1.6_f32.max(diag * 2.2);
     let c = Vec2::new(eye.x, -eye.z) + Vec2::new(-view.back.x, view.back.z) * eye.y.max(1.0);
     let (x0, x1) = (((c.x - reach) / BLOCK).floor().max(0.0) as i32, ((c.x + reach) / BLOCK).ceil().min(width / BLOCK) as i32);
     let (y0, y1) = (((c.y - reach) / BLOCK).floor().max(0.0) as i32, ((c.y + reach) / BLOCK).ceil().min(height / BLOCK) as i32);
@@ -267,5 +268,37 @@ pub fn visible_blocks(view: &View, ground: &dyn Fn(f32, f32) -> f32, width: f32,
                 out.push(corner);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn on_screen_uses_active_camera_fov_for_modern_wide_views() {
+        let eye = Vec3::new(50.0, 40.0, -50.0);
+        // Looking straight down (-Y) so `up` = -Z, `right` = +X, `back` = +Y.
+        let legacy = View {
+            eye,
+            right: Vec3::X,
+            up: Vec3::NEG_Z,
+            back: Vec3::Y,
+            tan_half_y: (crate::camera::FOV_DEG.to_radians() * 0.5).tan(),
+            aspect: 16.0 / 9.0,
+            ..Default::default()
+        };
+        let modern = View { tan_half_y: (42.0_f32.to_radians() * 0.5).tan(), ..legacy };
+        // Native point 12 m off-centre in X at z = 0 (ahead = 40 m):
+        // Legacy half-width = 40 * tan(7.5°) * 16/9 = 9.36 m (outside).
+        // Modern half-width = 40 * tan(21°) * 16/9 = 27.3 m (inside).
+        let side_pt = Vec3::new(62.0, 50.0, 0.0);
+        assert!(!on_screen(&legacy, side_pt));
+        assert!(on_screen(&modern, side_pt));
+        // Visible block scan fills the wider Modern viewport.
+        let (mut lblocks, mut mblocks) = (Vec::new(), Vec::new());
+        visible_blocks(&legacy, &|_, _| 0.0, 128.0, 128.0, &mut lblocks);
+        visible_blocks(&modern, &|_, _| 0.0, 128.0, 128.0, &mut mblocks);
+        assert!(mblocks.len() > lblocks.len());
     }
 }

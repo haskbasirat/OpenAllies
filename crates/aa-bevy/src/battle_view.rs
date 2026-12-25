@@ -12,6 +12,7 @@
 //! (KKC_VTrailer), crew equipment shown and hidden by FXC_Equipment, and the
 //! buildings' aspects: the packing, unpacking and death models with their
 //! own timelines and the normal model's own animation.
+use crate::dots::{DotsMaterialId, DotsMeshId, DotsSceneBridge, DotsSlotId, flags as dots_flags};
 use crate::effects::view::{self, AnimModel, Running, Trailer};
 use crate::look::OriginalMaterial;
 use crate::model_fixes::ModelFixes;
@@ -22,11 +23,62 @@ use aa_animation::{AnimatedAsset, PlaybackMode};
 use aa_assets::AssetStore;
 use aa_play::{Activity, ActorId, DefClass, World};
 use bevy::asset::RenderAssetUsages;
+use bevy::camera::primitives::{Aabb, Frustum, Sphere};
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+#[inline]
+fn fx_stats_enabled() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("AA_BEVY_FX_STATS").is_some())
+}
+
+#[inline]
+fn fx_frames_enabled() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("AA_BEVY_FX_FRAMES").is_some())
+}
+
+/// Dense `ActorId -> Entity` index for O(1) lookups in `apply_tints` and
+/// other per-actor systems without iterating all `ActorView` entities.
+#[derive(Resource, Default)]
+pub struct ActorEntityMap(pub Vec<Option<Entity>>);
+
+impl ActorEntityMap {
+    #[inline]
+    fn set(&mut self, id: ActorId, entity: Entity) {
+        let idx = id as usize;
+        if self.0.len() <= idx {
+            self.0.resize(idx + 1, None);
+        }
+        self.0[idx] = Some(entity);
+    }
+
+    #[inline]
+    fn remove(&mut self, id: ActorId) {
+        if let Some(slot) = self.0.get_mut(id as usize) {
+            *slot = None;
+        }
+    }
+
+    #[inline]
+    fn get(&self, id: ActorId) -> Option<Entity> {
+        self.0.get(id as usize).copied().flatten()
+    }
+}
+
+/// Cached per-`DefId` render/FX metadata so `sync_actors` and `corpse_sink`
+/// never allocate lowercase `String` keys or probe `tables.actors` per frame.
+#[derive(Clone)]
+struct DefRenderMeta {
+    fx: Option<Arc<crate::effects::data::ActorFx>>,
+    size_height: f32,
+    normal_skin: Option<String>,
+    falling_model: Option<String>,
+}
 
 /// Animation sampling rate for the frame cache.
 const FRAME_RATE: f32 = crate::effects::anim::RATE;
@@ -42,21 +94,50 @@ fn animation_time(time: f32, alpha: f32) -> f32 {
 pub struct BattleViewPlugin;
 impl Plugin for BattleViewPlugin {
     fn build(&self, app: &mut App) {
+        app.init_resource::<ActorEntityMap>();
         app.add_systems(Update, sync_actors.after(crate::session::step_battle).run_if(in_state(crate::session::AppState::Battle)));
         app.add_systems(Update, draw_ghost.after(crate::input::battle_input).run_if(in_state(crate::session::AppState::Battle)));
-        app.init_resource::<ActorTints>().add_systems(Update, (crate::effects::publish_tints.after(crate::effects::EffectsSet), apply_tints.after(crate::effects::publish_tints)).run_if(in_state(crate::session::AppState::Battle)));
+        app.init_resource::<ActorTints>().add_systems(
+            Update,
+            (
+                crate::effects::publish_tints.after(crate::effects::EffectsSet),
+                apply_tints
+                    .after(crate::effects::publish_tints)
+                    .after(crate::ui::fog::hide_unseen),
+            )
+                .run_if(in_state(crate::session::AppState::Battle)),
+        );
         app.add_systems(OnExit(crate::session::AppState::Battle), leave_battle);
     }
 }
 
 /// Leaving a battle takes its actor views with it.
-fn leave_battle(mut commands: Commands, views: Query<(Entity, &ActorView)>) {
+fn leave_battle(mut commands: Commands, views: Query<(Entity, &ActorView)>, mut actor_map: ResMut<ActorEntityMap>) {
     for (entity, view) in &views {
-        if let Some(t) = &view.look.trailer {
-            commands.entity(t.entity).despawn();
+        if let Some(te) = view.look.trailer.as_ref().and_then(|t| t.entity) {
+            commands.entity(te).despawn();
         }
         commands.entity(entity).despawn();
     }
+    actor_map.0.clear();
+}
+
+/// Register a newly uploaded `Handle<Mesh>` into `DotsSceneBridge` while its CPU
+/// vertex data is still resident in `Assets<Mesh>` (before `ExtractSchedule`).
+#[inline]
+fn register_mesh_dots(dots: &mut Option<&mut DotsSceneBridge>, handle: &Handle<Mesh>, meshes: &Assets<Mesh>) -> Option<DotsMeshId> {
+    let d = dots.as_deref_mut()?;
+    if let Some(id) = d.mesh_id(handle.id()) {
+        return Some(id);
+    }
+    let m = meshes.get(handle)?;
+    d.register_mesh(handle.id(), m)
+}
+
+#[inline]
+fn register_mat_dots(dots: &mut DotsSceneBridge, handle: &Handle<OriginalMaterial>, materials: &Assets<OriginalMaterial>) -> Option<DotsMaterialId> {
+    let m = materials.get(handle)?;
+    Some(dots.register_original_material(handle.id(), m))
 }
 
 type Parts = Arc<Vec<(Handle<Mesh>, Handle<OriginalMaterial>)>>;
@@ -86,14 +167,25 @@ pub struct Library {
     /// Cached `0x878790` ground-slice half-extents `(half_x, half_y)` in render-local
     /// space (`x` = side / native X, `z` = forward / native -Y), computed once on model load.
     ground_extents: HashMap<String, (f32, f32)>,
+    /// Cached model-space tight `Aabb` (union of all meshes) for lightweight Mode C picking proxies.
+    model_aabbs: HashMap<String, Aabb>,
     /// KF clips baked on the models (the character animations a rig lacks),
     /// by model, KF, parts and the nodes held from before.
     kf: HashMap<(String, String, bool, Option<Held>), KfSlot>,
     /// When each clip baked for held nodes was last asked for.
     held_used: HashMap<(String, String, bool, Option<Held>), f32>,
     /// Blends between character animations (`blend_clip`) and when each was
-    /// last asked for (unused ones are dropped).
+    /// last asked for (unused ones are dropped with bounded LRU eviction).
     blends: HashMap<BlendKey, (KfSlot, f32)>,
+    /// Last battle time when blend/held eviction ran (avoids scanning every miss).
+    last_blend_prune: f32,
+    /// Number of brand-new blend bakes spawned during the current frame.
+    new_blends_this_frame: usize,
+    /// Reusable per-frame map of actors that fired this frame.
+    fired_buf: HashMap<ActorId, u32>,
+    /// Cached per-`DefId` FX & render metadata (populated once when FxTables arrive).
+    def_meta: Vec<Option<DefRenderMeta>>,
+    def_meta_tables: Option<usize>,
     /// What the bakes of a model share (`BakeBase`), shared with the loader
     /// threads.
     bases: Bases,
@@ -112,6 +204,8 @@ pub struct Library {
     characters: HashMap<String, Arc<CharacterDef>>,
     /// Static building NIF path (lower case) -> authored `Sg`/`Sg2`/`Sgv` shadow meshes.
     shadow_models: HashMap<String, Option<Arc<Vec<(Handle<Mesh>, Vec<String>)>>>>,
+    /// Deduplicated actor materials keyed by `(scenery_material_key, team)`.
+    material_cache: HashMap<((Option<AssetId<Image>>, u8, bool, [u32; 3], [u32; 3], [u32; 3], u32, u32, u32), [u8; 3]), Handle<OriginalMaterial>>,
 }
 
 pub struct Rig {
@@ -124,6 +218,40 @@ pub struct Rig {
     attack: Option<usize>,
     deaths: Vec<usize>,
     extras: Option<Arc<Extras>>,
+}
+
+fn is_animated_node_name(name: &str) -> bool {
+    const ANIMATED_TOKENS: [&str; 10] = [
+        "wheel",
+        "tire",
+        "turret",
+        "track",
+        "tred",
+        "bip01",
+        "prop",
+        "rotor",
+        "barrel",
+        "hitch",
+    ];
+    let lower = name.to_ascii_lowercase();
+    ANIMATED_TOKENS.iter().any(|tok| lower.contains(tok))
+}
+
+fn can_merge_static_parts(drawn_len: usize, extras: Option<&Extras>) -> bool {
+    if drawn_len <= 1 {
+        return false;
+    }
+    let Some(e) = extras else {
+        return false;
+    };
+    e.treads.is_empty()
+        && e.info.parts.len() == drawn_len
+        && !e.info.nodes.keys().any(|n| is_animated_node_name(n))
+        && e.info.parts.iter().all(|p| {
+            p.tread.is_none()
+                && p.equipment.is_none()
+                && !p.path.iter().any(|n| is_animated_node_name(n))
+        })
 }
 
 impl Library {
@@ -142,9 +270,15 @@ impl Library {
             textures: HashMap::new(),
             extras: HashMap::new(),
             ground_extents: HashMap::new(),
+            model_aabbs: HashMap::new(),
             kf: HashMap::new(),
             held_used: HashMap::new(),
             blends: HashMap::new(),
+            last_blend_prune: f32::NEG_INFINITY,
+            new_blends_this_frame: 0,
+            fired_buf: HashMap::new(),
+            def_meta: Vec::new(),
+            def_meta_tables: None,
             bases: Bases::default(),
             tracks_asked: HashSet::new(),
             animated,
@@ -154,6 +288,7 @@ impl Library {
             skins: HashMap::new(),
             characters: HashMap::new(),
             shadow_models: HashMap::new(),
+            material_cache: HashMap::new(),
         }
     }
 
@@ -196,13 +331,13 @@ impl Library {
         let from = texture_stem(normal_skin);
         let to = texture_stem(skin);
         let mut list = Vec::with_capacity(model.parts.len());
-        for ((url, material), (_, original)) in model.src.iter().zip(model.parts.iter()) {
+        for ((url, material), part) in model.src.iter().zip(model.parts.iter()) {
             let handle = match url.as_deref().filter(|u| texture_stem(u) == from) {
                 Some(u) => match self.texture(&with_stem(u, &to), kind(material, team), images) {
                     Some(t) => materials.add(standard(material, Some(t))),
-                    None => original.clone(),
+                    None => part.material.clone(),
                 },
-                None => original.clone(),
+                None => part.material.clone(),
             };
             list.push(handle);
         }
@@ -228,7 +363,7 @@ impl Library {
     }
 
     /// The model's view-animation data, from its original NIF (once per path).
-    fn make_extras(&mut self, path: &str, meshes: &[&aa_assets::PreparedMesh], assets: &mut Assets<Mesh>) -> Option<Arc<Extras>> {
+    fn make_extras(&mut self, path: &str, meshes: &[&aa_assets::PreparedMesh], assets: &mut Assets<Mesh>, mut dots: Option<&mut DotsSceneBridge>) -> Option<Arc<Extras>> {
         let key = path.to_ascii_lowercase().replace('\\', "/");
         if let Some(e) = self.extras.get(&key) {
             return e.clone();
@@ -236,7 +371,22 @@ impl Library {
         let nif = crate::effects::bones::find_file(&self.data_root, path).and_then(|p| std::fs::read(p).ok()).and_then(|b| aa_formats::nif::load(&b).ok());
         let extras = nif.map(|nif| {
             let info = view::model_info(&nif, meshes);
-            let treads = info.parts.iter().enumerate().filter_map(|(i, p)| p.tread.map(|t| (i, view::tread_variants(meshes[i], t, assets), t))).collect();
+            let treads: Vec<_> = info
+                .parts
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| {
+                    p.tread.map(|t| {
+                        let variants = view::tread_variants(meshes[i], t, assets);
+                        if dots.is_some() {
+                            for h in variants.iter() {
+                                register_mesh_dots(&mut dots, h, assets);
+                            }
+                        }
+                        (i, variants, t)
+                    })
+                })
+                .collect();
             Arc::new(Extras { info, treads })
         });
         self.extras.insert(key, extras.clone());
@@ -263,16 +413,49 @@ impl Library {
         });
     }
 
+    fn def_meta(&mut self, world: &World, tables: &crate::effects::data::FxTables, def_id: aa_play::DefId) -> &DefRenderMeta {
+        let ptr = tables as *const crate::effects::data::FxTables as usize;
+        if self.def_meta_tables != Some(ptr) {
+            self.def_meta.clear();
+            self.def_meta_tables = Some(ptr);
+        }
+        let idx = def_id as usize;
+        if self.def_meta.len() <= idx {
+            self.def_meta.resize(idx + 1, None);
+        }
+        if self.def_meta[idx].is_none() {
+            let key = world.data.def(def_id).id.to_ascii_lowercase();
+            let fx = tables.actors.get(&key).cloned().map(Arc::new);
+            let size_height = fx.as_deref().map_or(0.0, |f| f.size_height);
+            let normal_skin = fx
+                .as_deref()
+                .and_then(|f| f.view.aspects.iter().find(|a| a.ids == "aspect_normal"))
+                .and_then(|a| a.skin.clone());
+            let falling_model = fx
+                .as_deref()
+                .and_then(|f| aspect_model(f, "falling"))
+                .map(str::to_owned);
+            self.def_meta[idx] = Some(DefRenderMeta {
+                fx,
+                size_height,
+                normal_skin,
+                falling_model,
+            });
+        }
+        self.def_meta[idx].as_ref().unwrap()
+    }
+
     /// A character animation's KF clip baked on `model` (effects/anim.rs
     /// bake_clip) on a loader thread: None while baking, Some(None) if the
     /// clip cannot be played. `all_meshes`: the parts are every converted
     /// mesh (a rig's), else the drawn ones. `held`: nodes the KF does not
     /// drive that keep the pose they had (`held_of`), and when it is asked.
+    /// Per-frame GPU `Mesh` uploads happen lazily when a frame is first drawn.
     #[allow(clippy::too_many_arguments)]
-    fn kf_clip(&mut self, model: &str, kf: &str, looping: bool, all_meshes: bool, held: Option<(&Held, f32)>, meshes: &mut Assets<Mesh>) -> Option<Option<Arc<KfClip>>> {
+    fn kf_clip(&mut self, model: &str, kf: &str, looping: bool, all_meshes: bool, held: Option<(&Held, f32)>) -> Option<Option<Arc<KfClip>>> {
         let key = (model.to_ascii_lowercase(), kf.to_ascii_lowercase(), all_meshes, held.map(|(h, _)| h.clone()));
         if let Some((_, now)) = held {
-            if !self.kf.contains_key(&key) {
+            if !self.kf.contains_key(&key) && now - self.last_blend_prune >= BLEND_PRUNE_INTERVAL {
                 // Client memory rule, not the original's: a clip baked for
                 // held nodes nobody has shown for BLEND_KEEP seconds is
                 // dropped with its meshes.
@@ -294,7 +477,8 @@ impl Library {
                     let clip = base.tracks(&kf)?;
                     let mut tracks = clip.0.clone();
                     if let Some(h) = &held {
-                        tracks.extend(held_tracks(&base.driven(&kf)?, h, clip.1));
+                        let driven = base.driven_cached(&kf)?;
+                        tracks.extend(held_tracks(&driven.nodes, h, clip.1));
                     }
                     base.bake(&tracks, clip.1, looping)
                 })();
@@ -306,7 +490,7 @@ impl Library {
             KfSlot::Ready(c) => return Some(c.clone()),
             KfSlot::Loading(slot) => slot.lock().unwrap().take()?,
         };
-        let clip = decoded.map(|(frames, duration)| Arc::new(KfClip { frames: frames.into_iter().map(|list| list.into_iter().map(|m| meshes.add(m)).collect()).collect(), duration }));
+        let clip = decoded.map(|(frames, duration)| Arc::new(KfClip::from_decoded(frames, duration)));
         if clip.is_none() {
             self.failures.push(format!("animation {kf} on {model} could not be baked"));
         }
@@ -314,32 +498,42 @@ impl Library {
         Some(clip)
     }
 
-    /// The blend from the pose `from` into the KF `to` over `time` seconds,
-    /// baked on `model` like `kf_clip` (None while baking, Some(None) if it
-    /// cannot be played). The original (7170F0 -> 0x884940 -> 0x883CD0,
-    /// updated by 0x884060 and each controller's 0x8BFD30) captures every
-    /// node of the new sequence as it stands, holds the new sequence at its
-    /// first frame and moves each node there in a straight line over the
-    /// blend time: weight (now - start) / time, translation and scale
-    /// lerped, rotation slerped the short way. Nodes only the old sequence
-    /// moved keep their pose. Each 20 Hz frame here is that pose, skinned.
-    /// The model's data is read once (`BakeBase`), so a blend bakes in a
-    /// frame or two.
+    /// The blend from `from` into the KF `to` over `time` seconds, baked on
+    /// `model` like `kf_clip` (None while baking, Some(None) if it cannot be
+    /// played). Keyed by snapped source KF frame or quantized canonical pose so
+    /// 1,000+ soldiers share a compact, bounded blend cache with lazy GPU mesh
+    /// uploads instead of thrashing `Assets<Mesh>` and `r_prep`.
     #[allow(clippy::too_many_arguments)]
-    fn blend_clip(&mut self, model: &str, from: &PoseBits, to: &str, time: f32, all_meshes: bool, now: f32, meshes: &mut Assets<Mesh>) -> Option<Option<Arc<KfClip>>> {
+    fn blend_clip(&mut self, model: &str, from: &BlendFrom, to: &str, time: f32, all_meshes: bool, now: f32) -> Option<Option<Arc<KfClip>>> {
         let key = BlendKey { model: model.to_ascii_lowercase(), from: from.clone(), to: to.to_ascii_lowercase(), time: time.to_bits(), all_meshes };
         if !self.blends.contains_key(&key) {
-            // Client memory rule, not the original's: blends nobody has shown
-            // for BLEND_KEEP seconds are dropped with their meshes.
-            self.blends.retain(|_, (_, used)| now - *used < BLEND_KEEP);
+            if self.new_blends_this_frame >= MAX_NEW_BLENDS_PER_FRAME {
+                // Smoothly fall back to playing the target KF directly under
+                // extreme transition bursts instead of queuing hundreds of bakes.
+                return Some(None);
+            }
+            if now - self.last_blend_prune >= BLEND_PRUNE_INTERVAL || self.blends.len() >= MAX_CACHED_BLENDS {
+                self.last_blend_prune = now;
+                self.blends.retain(|_, (_, used)| now - *used < BLEND_KEEP);
+                if self.blends.len() >= MAX_CACHED_BLENDS {
+                    let drop_n = self.blends.len() - (MAX_CACHED_BLENDS * 3 / 4);
+                    let mut oldest: Vec<(f32, BlendKey)> = self.blends.iter().map(|(k, (_, u))| (*u, k.clone())).collect();
+                    oldest.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    for (_, k) in oldest.into_iter().take(drop_n) {
+                        self.blends.remove(&k);
+                    }
+                }
+            }
+            self.new_blends_this_frame += 1;
             let slot = Arc::new(std::sync::Mutex::new(None));
             let out = slot.clone();
             let (bases, store, fixes, root, model, from, to) = (self.bases.clone(), self.store.clone(), self.fixes.clone(), self.data_root.clone(), model.to_owned(), from.clone(), to.to_owned());
             rayon::spawn(move || {
                 let decoded = (|| -> Option<KfDecoded> {
                     let base = base_of(&bases, &store, &fixes, &root, &model, all_meshes)?;
-                    let target = base.driven(&to)?;
-                    let tracks = blend_tracks(&target, &from.pose(), time);
+                    let target = base.driven_cached(&to)?;
+                    let pose = from.resolve_pose(&base)?;
+                    let tracks = blend_tracks_fast(&base, &target, &pose, time);
                     base.bake(&tracks, time, false)
                 })();
                 *out.lock().unwrap() = Some(decoded);
@@ -352,7 +546,7 @@ impl Library {
             KfSlot::Ready(c) => return Some(c.clone()),
             KfSlot::Loading(slot) => slot.lock().unwrap().take()?,
         };
-        let clip = decoded.map(|(frames, duration)| Arc::new(KfClip { frames: frames.into_iter().map(|list| list.into_iter().map(|m| meshes.add(m)).collect()).collect(), duration }));
+        let clip = decoded.map(|(frames, duration)| Arc::new(KfClip::from_decoded(frames, duration)));
         if clip.is_none() {
             self.failures.push(format!("blend into {to} on {model} could not be baked"));
         }
@@ -415,9 +609,57 @@ impl Library {
         self.ground_extents.insert(key, ext);
     }
 
+    fn record_model_aabb(&mut self, path: &str, meshes: &[aa_assets::PreparedMesh]) {
+        let key = path.to_ascii_lowercase().replace('\\', "/");
+        if self.model_aabbs.contains_key(&key) {
+            return;
+        }
+        let mut min = Vec3::splat(f32::MAX);
+        let mut max = Vec3::splat(f32::MIN);
+        let mut any = false;
+        for m in meshes.iter().filter(|m| !m.indices.is_empty()) {
+            for v in &m.vertices {
+                let p = Vec3::from_array(v.position);
+                min = min.min(p);
+                max = max.max(p);
+                any = true;
+            }
+        }
+        let aabb = if any { Aabb::from_min_max(min, max) } else { Aabb::from_min_max(Vec3::splat(-0.5), Vec3::splat(0.5)) };
+        self.model_aabbs.insert(key, aabb);
+    }
+
+    fn record_rig_aabb(&mut self, path: &str, asset: &AnimatedAsset) {
+        let key = path.to_ascii_lowercase().replace('\\', "/");
+        if self.model_aabbs.contains_key(&key) {
+            return;
+        }
+        let mut min = Vec3::splat(f32::MAX);
+        let mut max = Vec3::splat(f32::MIN);
+        let mut any = false;
+        for m in &asset.meshes {
+            for &pos in &m.positions {
+                let p = Vec3::from_array(pos);
+                min = min.min(p);
+                max = max.max(p);
+                any = true;
+            }
+        }
+        let aabb = if any { Aabb::from_min_max(min, max) } else { Aabb::from_min_max(Vec3::splat(-0.5), Vec3::splat(0.5)) };
+        self.model_aabbs.insert(key, aabb);
+    }
+
+    fn model_aabb(&self, path: &str) -> Aabb {
+        self.model_aabbs
+            .get(&path.to_ascii_lowercase().replace('\\', "/"))
+            .copied()
+            .unwrap_or_else(|| Aabb::from_min_max(Vec3::splat(-0.5), Vec3::splat(0.5)))
+    }
+
     /// Authored NIF `Sg`/`Sg2`/`Sgv` shadow-caster meshes for static buildings
-    /// (`0x879A90`). Cached once per model path; `None` falls back to visible meshes.
-    fn shadow_model(&mut self, path: &str, assets: &mut Assets<Mesh>) -> Option<Arc<Vec<(Handle<Mesh>, Vec<String>)>>> {
+    /// (`0x879A90`). Static helpers are merged into one mesh while turret-mounted
+    /// helpers stay separate. Cached once per model path; `None` falls back to visible meshes.
+    fn shadow_model(&mut self, path: &str, moving_nodes: &[String], assets: &mut Assets<Mesh>, mut dots: Option<&mut DotsSceneBridge>) -> Option<Arc<Vec<(Handle<Mesh>, Vec<String>)>>> {
         let key = path.to_ascii_lowercase().replace('\\', "/");
         if let Some(cached) = self.shadow_models.get(&key) {
             return cached.clone();
@@ -425,10 +667,15 @@ impl Library {
         let extracted = crate::effects::bones::find_file(&self.data_root, path)
             .and_then(|p| std::fs::read(p).ok())
             .and_then(|bytes| crate::scene::ground_shadow::extract_shadow_meshes(&bytes))
+            .map(|list| crate::scene::ground_shadow::merge_static_shadow_meshes(list, moving_nodes))
             .map(|list| {
                 Arc::new(
                     list.into_iter()
-                        .map(|sm| (assets.add(sm.mesh), sm.path))
+                        .map(|sm| {
+                            let h = assets.add(sm.mesh);
+                            register_mesh_dots(&mut dots, &h, assets);
+                            (h, sm.path)
+                        })
                         .collect::<Vec<_>>(),
                 )
             });
@@ -436,7 +683,21 @@ impl Library {
         extracted
     }
 
-    fn static_model(&mut self, path: &str, team: [u8; 3], assets: &mut Assets<Mesh>, materials: &mut Assets<OriginalMaterial>, images: &mut Assets<Image>) -> Option<Parts> {
+    fn shared_material(
+        &mut self,
+        m: &aa_assets::Material,
+        texture: Option<Handle<Image>>,
+        team: [u8; 3],
+        materials: &mut Assets<OriginalMaterial>,
+    ) -> Handle<OriginalMaterial> {
+        let key = (crate::look::scenery_material_key(m, texture.as_ref().map(Handle::id)), team);
+        self.material_cache
+            .entry(key)
+            .or_insert_with(|| materials.add(standard(m, texture)))
+            .clone()
+    }
+
+    fn static_model(&mut self, path: &str, team: [u8; 3], assets: &mut Assets<Mesh>, materials: &mut Assets<OriginalMaterial>, images: &mut Assets<Image>, mut dots: Option<&mut DotsSceneBridge>) -> Option<Parts> {
         let key = (path.to_ascii_lowercase(), team);
         if let Some(m) = self.models.get(&key) {
             return m.clone();
@@ -447,17 +708,60 @@ impl Library {
                 if let Err(e) = self.fixes.apply(&self.store, &mut model) {
                     self.failures.push(format!("model fixes {path}: {e:#}"));
                 }
+                self.record_ground_extents(path, &model.meshes);
+                self.record_model_aabb(path, &model.meshes);
+                let drawn: Vec<&aa_assets::PreparedMesh> = model.meshes.iter().filter(|m| !m.indices.is_empty()).collect();
+                let extras = self.make_extras(path, &drawn, assets, dots.as_deref_mut());
+                let can_merge = can_merge_static_parts(drawn.len(), extras.as_deref());
                 let mut parts = Vec::new();
                 let mut src = Vec::new();
-                for mesh in model.meshes.iter().filter(|m| !m.indices.is_empty()) {
-                    let texture = mesh.material.texture.clone().and_then(|t| self.texture(&t, kind(&mesh.material, team), images));
-                    parts.push((assets.add(model_mesh(mesh)), materials.add(standard(&mesh.material, texture))));
-                    src.push((mesh.material.texture.clone(), mesh.material.clone()));
+                if can_merge {
+                    let mut by_mat: std::collections::BTreeMap<usize, (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<u32>, Handle<OriginalMaterial>, (Option<String>, aa_assets::Material))> = std::collections::BTreeMap::new();
+                    let mut key_to_slot: HashMap<_, usize> = HashMap::new();
+                    let mut order: Vec<usize> = Vec::new();
+                    for mesh in &drawn {
+                        let texture = mesh.material.texture.clone().and_then(|t| self.texture(&t, kind(&mesh.material, team), images));
+                        let mat_key = crate::look::scenery_material_key(&mesh.material, texture.as_ref().map(Handle::id));
+                        let slot = *key_to_slot.entry(mat_key).or_insert_with(|| {
+                            let s = order.len();
+                            order.push(s);
+                            let handle = self.shared_material(&mesh.material, texture.clone(), team, materials);
+                            by_mat.insert(s, (Vec::new(), Vec::new(), Vec::new(), Vec::new(), handle, (mesh.material.texture.clone(), mesh.material.clone())));
+                            s
+                        });
+                        let entry = by_mat.get_mut(&slot).unwrap();
+                        let vbase = entry.0.len() as u32;
+                        entry.0.extend(mesh.vertices.iter().map(|v| v.position));
+                        entry.1.extend(mesh.vertices.iter().map(|v| v.normal));
+                        entry.2.extend(mesh.vertices.iter().map(|v| crate::scene::model_uv(v.uv)));
+                        entry.3.extend(mesh.indices.iter().map(|&i| vbase + i));
+                    }
+                    for s in order {
+                        let (pos, nrm, uv, idx, mat, meta) = by_mat.remove(&s).unwrap();
+                        let mut merged = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
+                        merged.insert_attribute(Mesh::ATTRIBUTE_POSITION, pos);
+                        merged.insert_attribute(Mesh::ATTRIBUTE_NORMAL, nrm);
+                        merged.insert_attribute(Mesh::ATTRIBUTE_UV_0, uv);
+                        merged.insert_indices(Indices::U32(idx));
+                        let h = assets.add(merged);
+                        register_mesh_dots(&mut dots, &h, assets);
+                        parts.push((h, mat));
+                        src.push(meta);
+                    }
+                    if parts.len() < drawn.len() {
+                        self.extras.insert(path.to_ascii_lowercase().replace('\\', "/"), None);
+                    }
+                } else {
+                    for mesh in &drawn {
+                        let texture = mesh.material.texture.clone().and_then(|t| self.texture(&t, kind(&mesh.material, team), images));
+                        let mat = self.shared_material(&mesh.material, texture, team, materials);
+                        let h = assets.add(model_mesh(mesh));
+                        register_mesh_dots(&mut dots, &h, assets);
+                        parts.push((h, mat));
+                        src.push((mesh.material.texture.clone(), mesh.material.clone()));
+                    }
                 }
                 self.parts_src.insert(key.clone(), Arc::new(src));
-                self.record_ground_extents(path, &model.meshes);
-                let drawn: Vec<&aa_assets::PreparedMesh> = model.meshes.iter().filter(|m| !m.indices.is_empty()).collect();
-                self.make_extras(path, &drawn, assets);
                 Some(Arc::new(parts))
             }
             Err(e) => {
@@ -469,7 +773,7 @@ impl Library {
         parts
     }
 
-    fn rig(&mut self, path: &str, team: [u8; 3], assets: &mut Assets<Mesh>, materials: &mut Assets<OriginalMaterial>, images: &mut Assets<Image>) -> Option<Arc<Rig>> {
+    fn rig(&mut self, path: &str, team: [u8; 3], assets: &mut Assets<Mesh>, materials: &mut Assets<OriginalMaterial>, images: &mut Assets<Image>, mut dots: Option<&mut DotsSceneBridge>) -> Option<Arc<Rig>> {
         let key = (path.to_ascii_lowercase().replace('\\', "/"), team);
         if let Some(r) = self.rigs.get(&key) {
             return r.clone();
@@ -481,6 +785,7 @@ impl Library {
                 if let Ok(mut model) = self.store.load_model(&asset.source).map_err(|e| e.to_string()).and_then(|m| m.prepare_serial().map_err(|e| e.to_string())) {
                     let _ = self.fixes.apply(&self.store, &mut model);
                     self.record_ground_extents(path, &model.meshes);
+                    self.record_model_aabb(path, &model.meshes);
                     if model.meshes.len() == asset.meshes.len() {
                         for (rig, mesh) in asset.meshes.iter_mut().zip(&model.meshes) {
                             rig.material = mesh.material.clone();
@@ -488,16 +793,17 @@ impl Library {
                         // The rig meshes are the model's: the same view data.
                         if asset.meshes.iter().zip(&model.meshes).all(|(r, m)| r.positions.len() == m.vertices.len()) {
                             let all: Vec<&aa_assets::PreparedMesh> = model.meshes.iter().collect();
-                            extras = self.make_extras(path, &all, assets);
+                            extras = self.make_extras(path, &all, assets, dots.as_deref_mut());
                         }
                     }
                 }
+                self.record_rig_aabb(path, &asset);
                 let mats = asset
                     .meshes
                     .iter()
                     .map(|m| {
                         let texture = m.material.texture.clone().and_then(|t| self.texture(&t, kind(&m.material, team), images));
-                        materials.add(standard(&m.material, texture))
+                        self.shared_material(&m.material, texture, team, materials)
                     })
                     .collect();
                 let find = |names: &[&str]| asset.clips.iter().position(|c| names.iter().any(|n| c.name.eq_ignore_ascii_case(n)));
@@ -558,7 +864,7 @@ impl Rig {
         normal.or_else(rest)
     }
 
-    fn frame(&self, clip: usize, time: f32, mode: PlaybackMode, meshes: &mut Assets<Mesh>) -> Option<Arc<Vec<Handle<Mesh>>>> {
+    fn frame(&self, clip: usize, time: f32, mode: PlaybackMode, meshes: &mut Assets<Mesh>, mut dots: Option<&mut DotsSceneBridge>) -> Option<Arc<Vec<Handle<Mesh>>>> {
         let duration = self.asset.clips.get(clip)?.duration.max(1.0 / FRAME_RATE);
         let t = match mode {
             PlaybackMode::Loop => time.rem_euclid(duration),
@@ -581,7 +887,9 @@ impl Rig {
                 mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, posed.normals);
                 mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, rig.uvs.iter().map(|uv| crate::scene::model_uv(*uv)).collect::<Vec<_>>());
                 mesh.insert_indices(Indices::U32(rig.indices.clone()));
-                meshes.add(mesh)
+                let h = meshes.add(mesh);
+                register_mesh_dots(&mut dots, &h, meshes);
+                h
             })
             .collect();
         let handles = Arc::new(handles);
@@ -590,13 +898,64 @@ impl Rig {
     }
 }
 
-/// A KF clip baked on a model: per frame (20 Hz) one mesh per part.
+enum KfFrameSlot {
+    Pending(Vec<Mesh>),
+    Uploaded(Arc<Vec<Handle<Mesh>>>),
+}
+
+/// A KF clip baked on a model: per frame (20 Hz) one mesh per part, uploaded
+/// lazily to `Assets<Mesh>` on the first frame an on-screen actor displays it.
 struct KfClip {
-    frames: Vec<Vec<Handle<Mesh>>>,
+    frames: std::sync::Mutex<Vec<KfFrameSlot>>,
+    frame_count: usize,
     duration: f32,
 }
 
 impl KfClip {
+    fn from_decoded(frames: Vec<Vec<Mesh>>, duration: f32) -> Self {
+        let frame_count = frames.len();
+        let slots = frames.into_iter().map(KfFrameSlot::Pending).collect();
+        Self { frames: std::sync::Mutex::new(slots), frame_count, duration }
+    }
+
+    #[cfg(test)]
+    fn from_handles(frames: Vec<Vec<Handle<Mesh>>>, duration: f32) -> Self {
+        let frame_count = frames.len();
+        let slots = frames.into_iter().map(|list| KfFrameSlot::Uploaded(Arc::new(list))).collect();
+        Self { frames: std::sync::Mutex::new(slots), frame_count, duration }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.frame_count
+    }
+
+    /// Upload frame `index` to `Assets<Mesh>` on first access and return its
+    /// shared per-part mesh handles.
+    fn frame(&self, index: usize, meshes: &mut Assets<Mesh>, mut dots: Option<&mut DotsSceneBridge>) -> Option<Arc<Vec<Handle<Mesh>>>> {
+        let mut slots = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = slots.get_mut(index)?;
+        if let KfFrameSlot::Uploaded(handles) = slot {
+            return Some(handles.clone());
+        }
+        let pending = match std::mem::replace(slot, KfFrameSlot::Pending(Vec::new())) {
+            KfFrameSlot::Pending(m) => m,
+            KfFrameSlot::Uploaded(h) => return Some(h),
+        };
+        let handles = Arc::new(
+            pending
+                .into_iter()
+                .map(|m| {
+                    let h = meshes.add(m);
+                    register_mesh_dots(&mut dots, &h, meshes);
+                    h
+                })
+                .collect::<Vec<_>>(),
+        );
+        *slot = KfFrameSlot::Uploaded(handles.clone());
+        Some(handles)
+    }
+
     /// The bake rounds a looping sequence to a whole number of frames.
     /// Wrap at the KF's actual length so rounding does not change its
     /// cadence, particularly when the same walk repeats for many cycles.
@@ -606,7 +965,7 @@ impl KfClip {
         } else {
             elapsed
         };
-        crate::effects::anim::frame_at(self.frames.len(), false, age)
+        crate::effects::anim::frame_at(self.frame_count, false, age)
     }
 }
 
@@ -617,16 +976,32 @@ type Tracks = Vec<(String, crate::effects::nif::Keyframes)>;
 /// A node's local translation, rotation and uniform scale.
 type Trs = (Vec3, Quat, f32);
 
+/// Precomputed driven scene-node cache for one `(model, kf)`, eliminating
+/// per-transition `Vec<Node>` + `Keyframes` clones and O(N^2) name scans.
+struct DrivenClip {
+    nodes: Vec<Node>,
+    driven: Vec<bool>,
+    /// Fast bitset of driven node indices `< 128` (plus fallback flag for large rigs).
+    mask_lo: u64,
+    mask_hi: u64,
+    has_high_nodes: bool,
+    first_frame_trs: Vec<Trs>,
+}
+
 /// What every bake on a model shares, read once on a loader thread: the
 /// model NIF and its scene nodes, the parts' prepared meshes and each KF's
 /// tracks with its length.
 struct BakeBase {
     file: aa_formats::nif::NifFile,
     nodes: Vec<Node>,
+    first_of_name: Vec<bool>,
+    bind_bits: Vec<[u32; 8]>,
+    name_to_node: HashMap<String, usize>,
     parts: Vec<aa_assets::PreparedMesh>,
     converted: Vec<(String, usize)>,
     root: PathBuf,
     kfs: std::sync::Mutex<HashMap<String, Option<Arc<(Tracks, f32)>>>>,
+    driven_cache: std::sync::Mutex<HashMap<String, Option<Arc<DrivenClip>>>>,
 }
 
 /// (model, all meshes) -> its BakeBase, read by the first thread that needs it.
@@ -653,7 +1028,36 @@ impl BakeBase {
         let converted = parts.iter().map(|m| (m.name.clone(), m.vertices.len())).collect();
         let file = read_nif(root, model)?;
         let nodes = crate::effects::extract::scene(&file).nodes;
-        Some(BakeBase { file, nodes, parts, converted, root: root.to_path_buf(), kfs: Default::default() })
+        let mut name_to_node = HashMap::with_capacity(nodes.len());
+        let mut first_of_name = Vec::with_capacity(nodes.len());
+        let mut bind_bits = Vec::with_capacity(nodes.len());
+        for (i, n) in nodes.iter().enumerate() {
+            let is_first = if n.name.is_empty() {
+                false
+            } else {
+                let lower = n.name.to_ascii_lowercase();
+                if let std::collections::hash_map::Entry::Vacant(e) = name_to_node.entry(lower) {
+                    e.insert(i);
+                    true
+                } else {
+                    false
+                }
+            };
+            first_of_name.push(is_first);
+            bind_bits.push(trs_bits(trs(n.local(0.0))));
+        }
+        Some(BakeBase {
+            file,
+            nodes,
+            first_of_name,
+            bind_bits,
+            name_to_node,
+            parts,
+            converted,
+            root: root.to_path_buf(),
+            kfs: Default::default(),
+            driven_cache: Default::default(),
+        })
     }
 
     /// A KF's tracks and length (extract::kf_tracks), read once.
@@ -662,7 +1066,12 @@ impl BakeBase {
         if let Some(t) = self.kfs.lock().unwrap().get(&key) {
             return t.clone();
         }
-        let bind = |name: &str| self.nodes.iter().find(|n| n.name.eq_ignore_ascii_case(name)).map_or(Mat3::IDENTITY, |n| Mat3::from_quat(Quat::from_xyzw(n.q[0], n.q[1], n.q[2], n.q[3]).normalize()));
+        let bind = |name: &str| {
+            self.name_to_node
+                .get(&name.to_ascii_lowercase())
+                .map(|&i| &self.nodes[i])
+                .map_or(Mat3::IDENTITY, |n| Mat3::from_quat(Quat::from_xyzw(n.q[0], n.q[1], n.q[2], n.q[3]).normalize()))
+        };
         // KF sequences store the quaternions one way (checked against the
         // exported rigs: identical poses).
         let t = read_nif(&self.root, kf).map(|f| Arc::new(crate::effects::extract::kf_tracks(&f, &bind, Some(1.0))));
@@ -670,17 +1079,38 @@ impl BakeBase {
         t
     }
 
-    /// The model's nodes with a KF's tracks on them (as bake_clip: each
-    /// track drives the first node of its name).
-    fn driven(&self, kf: &str) -> Option<Vec<Node>> {
-        let clip = self.tracks(kf)?;
-        let mut nodes = self.nodes.clone();
-        for (name, k) in &clip.0 {
-            if let Some(n) = nodes.iter_mut().find(|n| n.name.eq_ignore_ascii_case(name)) {
-                n.kf = Some(k.clone());
-            }
+    /// Cached driven nodes and pre-evaluated first frame for a KF.
+    fn driven_cached(&self, kf: &str) -> Option<Arc<DrivenClip>> {
+        let key = kf.to_ascii_lowercase();
+        if let Some(cached) = self.driven_cache.lock().unwrap().get(&key) {
+            return cached.clone();
         }
-        Some(nodes)
+        let built = self.tracks(kf).map(|clip| {
+            let mut nodes = self.nodes.clone();
+            let mut driven = vec![false; nodes.len()];
+            let mut mask_lo = 0u64;
+            let mut mask_hi = 0u64;
+            let mut has_high_nodes = false;
+            for (name, k) in &clip.0 {
+                if let Some(&i) = self.name_to_node.get(&name.to_ascii_lowercase()) {
+                    nodes[i].kf = Some(k.clone());
+                    if self.first_of_name[i] {
+                        driven[i] = true;
+                        if i < 64 {
+                            mask_lo |= 1u64 << i;
+                        } else if i < 128 {
+                            mask_hi |= 1u64 << (i - 64);
+                        } else {
+                            has_high_nodes = true;
+                        }
+                    }
+                }
+            }
+            let first_frame_trs = nodes.iter().map(|n| trs(n.local(0.0))).collect();
+            Arc::new(DrivenClip { nodes, driven, mask_lo, mask_hi, has_high_nodes, first_frame_trs })
+        });
+        self.driven_cache.lock().unwrap().insert(key, built.clone());
+        built
     }
 
     /// The parts' meshes at every 20 Hz frame of `tracks` (bake_clip).
@@ -713,24 +1143,76 @@ fn bits_trs(b: &[u32; 8]) -> Trs {
     (Vec3::new(f(0), f(1), f(2)), Quat::from_xyzw(f(3), f(4), f(5), f(6)), f(7))
 }
 
+fn norm_quat(q: Quat) -> Quat {
+    if q.length_squared() > 1e-12 {
+        q.normalize()
+    } else {
+        Quat::IDENTITY
+    }
+}
+
+/// Quantize a node's TRS into compact integers (~4 mm translation, ~0.45 deg
+/// canonicalized rotation, ~0.8% scale) so nearby poses share blend meshes.
+fn quantize_trs(p: Trs) -> [i32; 8] {
+    let (t, mut r, s) = p;
+    r = norm_quat(r);
+    if r.w < 0.0 || (r.w == 0.0 && (r.x < 0.0 || (r.x == 0.0 && (r.y < 0.0 || (r.y == 0.0 && r.z < 0.0))))) {
+        r = -r;
+    }
+    let qt = |v: f32| (v * 256.0).round().clamp(-1_000_000.0, 1_000_000.0) as i32;
+    let qr = |v: f32| (v * 128.0).round().clamp(-128.0, 128.0) as i32;
+    let qs = |v: f32| (v * 128.0).round().clamp(-100_000.0, 100_000.0) as i32;
+    [qt(t.x), qt(t.y), qt(t.z), qr(r.x), qr(r.y), qr(r.z), qr(r.w), qs(s)]
+}
+
+fn dequantize_trs(q: &[i32; 8]) -> Trs {
+    let t = Vec3::new(q[0] as f32 / 256.0, q[1] as f32 / 256.0, q[2] as f32 / 256.0);
+    let r = norm_quat(Quat::from_xyzw(q[3] as f32 / 128.0, q[4] as f32 / 128.0, q[5] as f32 / 128.0, q[6] as f32 / 128.0));
+    let s = q[7] as f32 / 128.0;
+    (t, r, s)
+}
+
 /// A node's local transform as translation, rotation and uniform scale.
 fn trs(m: Mat4) -> Trs {
     let (s, r, t) = m.to_scale_rotation_translation();
     (t, r, s.x)
 }
 
-/// Every scene node's pose (scene order), as bits: the pose a blend starts
-/// from (0x8BFD30 reads each node's translation, rotation and scale when
-/// the blend starts), and its cache key.
+/// Every scene node's quantized pose (scene order), used as a deduplicated
+/// cache key when blending out of a held pose or interrupted mid-blend.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct PoseBits(Arc<Vec<[u32; 8]>>);
+struct PoseBits(Arc<Vec<[i32; 8]>>);
 
 impl PoseBits {
     fn of(pose: &[Trs]) -> Self {
-        PoseBits(Arc::new(pose.iter().map(|p| trs_bits(*p)).collect()))
+        PoseBits(Arc::new(pose.iter().map(|p| quantize_trs(*p)).collect()))
     }
     fn pose(&self) -> Vec<Trs> {
-        self.0.iter().map(bits_trs).collect()
+        self.0.iter().map(dequantize_trs).collect()
+    }
+}
+
+/// Compact key describing the starting pose of a character animation blend.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum BlendFrom {
+    /// Blend starting from a regular KF clip frame (snapped to 10 Hz steps so
+    /// 100+ soldiers share ~8-12 cached blend clips with zero main-thread pose
+    /// evaluation on cache hits).
+    KfFrame { kf: String, frame: u32 },
+    /// Blend starting from a quantized general pose (held nodes or mid-blend).
+    Pose(PoseBits),
+}
+
+impl BlendFrom {
+    fn resolve_pose(&self, base: &BakeBase) -> Option<Vec<Trs>> {
+        match self {
+            BlendFrom::KfFrame { kf, frame } => {
+                let driven = base.driven_cached(kf)?;
+                let t = *frame as f32 / crate::effects::anim::RATE;
+                Some(driven.nodes.iter().map(|n| trs(n.local(t))).collect())
+            }
+            BlendFrom::Pose(bits) => Some(bits.pose()),
+        }
     }
 }
 
@@ -747,21 +1229,24 @@ enum Shown {
     /// A 20 Hz frame of a KF clip with the nodes it holds.
     Kf { anim: Anim, frame: u32, held: Option<Held> },
     /// A frame of a blend.
-    Blend { from: PoseBits, anim: Anim, time: f32, frame: u32 },
+    Blend { from: BlendFrom, anim: Anim, time: f32, frame: u32 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct BlendKey {
     model: String,
-    from: PoseBits,
+    from: BlendFrom,
     to: String,
     time: u32,
     all_meshes: bool,
 }
 
 /// Seconds a baked blend, or a clip baked for held nodes, is kept after it
-/// was last shown (a client memory rule, not the original's).
-const BLEND_KEEP: f32 = 10.0;
+/// was last shown (longer LRU window prevents 10 s combat re-bake thrashing).
+const BLEND_KEEP: f32 = 45.0;
+const BLEND_PRUNE_INTERVAL: f32 = 2.0;
+const MAX_CACHED_BLENDS: usize = 384;
+const MAX_NEW_BLENDS_PER_FRAME: usize = 8;
 
 /// Whether a scene node takes the first track of its name (bake_clip), so
 /// a track can move it.
@@ -783,37 +1268,41 @@ fn line_track(a: Trs, b: Trs, time: f32) -> crate::effects::nif::Keyframes {
     }
 }
 
-/// The pose the parts show in `shown`, per scene node.
+/// The pose the parts show in `shown`, per scene node (using cached `DrivenClip`).
 fn pose_now(base: &BakeBase, shown: &Shown) -> Option<Vec<Trs>> {
     match shown {
         Shown::Kf { anim, frame, held } => {
-            let nodes = base.driven(&anim.kf)?;
+            let driven = base.driven_cached(&anim.kf)?;
             let t = *frame as f32 / crate::effects::anim::RATE;
             Some(
-                nodes
+                driven
+                    .nodes
                     .iter()
                     .enumerate()
                     .map(|(i, n)| match held.as_ref().and_then(|h| h.0.get(i).copied().flatten()) {
-                        Some(b) if n.kf.is_none() && first_of_name(&nodes, i) => bits_trs(&b),
+                        Some(b) if !driven.driven[i] && base.first_of_name[i] => bits_trs(&b),
                         _ => trs(n.local(t)),
                     })
                     .collect(),
             )
         }
         Shown::Blend { from, anim, time, frame } => {
-            let nodes = base.driven(&anim.kf)?;
-            let from = from.pose();
-            let s = (*frame as f32 / crate::effects::anim::RATE / time.max(1.0e-6)).clamp(0.0, 1.0);
+            let driven = base.driven_cached(&anim.kf)?;
+            let from_pose = from.resolve_pose(base)?;
+            // Quantize interrupted mid-blend fraction to quarters to bound unique poses.
+            let raw_s = (*frame as f32 / crate::effects::anim::RATE / time.max(1.0e-6)).clamp(0.0, 1.0);
+            let s = (raw_s * 4.0).round() * 0.25;
             Some(
-                nodes
+                driven
+                    .nodes
                     .iter()
                     .enumerate()
-                    .map(|(i, n)| {
-                        let a = from.get(i).copied().unwrap_or_else(|| trs(n.local(0.0)));
-                        if n.kf.is_none() || !first_of_name(&nodes, i) {
+                    .map(|(i, _)| {
+                        let a = from_pose.get(i).copied().unwrap_or(driven.first_frame_trs[i]);
+                        if !driven.driven[i] {
                             return a;
                         }
-                        let d = trs(n.local(0.0));
+                        let d = driven.first_frame_trs[i];
                         (a.0 + (d.0 - a.0) * s, a.1.slerp(d.1, s), a.2 + (d.2 - a.2) * s)
                     })
                     .collect(),
@@ -822,13 +1311,44 @@ fn pose_now(base: &BakeBase, shown: &Shown) -> Option<Vec<Trs>> {
     }
 }
 
+/// Fast check: if `from_kf` has no held nodes and every node driven by
+/// `from_kf` is also driven by `to_kf`, `held_of` is guaranteed `None`.
+fn fast_no_held(base: &BakeBase, from_kf: &str, to_kf: &str) -> bool {
+    let (Some(from_d), Some(to_d)) = (base.driven_cached(from_kf), base.driven_cached(to_kf)) else {
+        return false;
+    };
+    if from_d.has_high_nodes || to_d.has_high_nodes {
+        return from_d.driven.iter().zip(&to_d.driven).all(|(&f, &t)| !f || t);
+    }
+    (from_d.mask_lo & !to_d.mask_lo) == 0 && (from_d.mask_hi & !to_d.mask_hi) == 0
+}
+
 /// The nodes of `pose` that the KF `to` does not drive and that are not as
 /// bound: they keep their pose while `to` plays. None: there are none.
 fn held_of(base: &BakeBase, pose: &[Trs], to: &str) -> Option<Held> {
-    held_in(&base.driven(to)?, pose)
+    let target = base.driven_cached(to)?;
+    let mut any = false;
+    let mut list = Vec::with_capacity(base.nodes.len());
+    for i in 0..base.nodes.len() {
+        let Some(&p) = pose.get(i) else {
+            list.push(None);
+            continue;
+        };
+        if !target.driven[i] && base.first_of_name[i] {
+            let bits = trs_bits(p);
+            if bits != base.bind_bits[i] {
+                any = true;
+                list.push(Some(bits));
+                continue;
+            }
+        }
+        list.push(None);
+    }
+    any.then(|| Held(Arc::new(list)))
 }
 
 /// `held_of` on the model's nodes with the new KF's tracks.
+#[cfg(test)]
 fn held_in(nodes: &[Node], pose: &[Trs]) -> Option<Held> {
     let list: Vec<Option<[u32; 8]>> = nodes
         .iter()
@@ -856,10 +1376,28 @@ fn held_tracks(nodes: &[Node], held: &Held, length: f32) -> Tracks {
     tracks
 }
 
+/// Fast blend track construction using precomputed `DrivenClip` and `BakeBase`.
+fn blend_tracks_fast(base: &BakeBase, target: &DrivenClip, from: &[Trs], time: f32) -> Tracks {
+    let mut tracks = Vec::new();
+    for (i, n) in target.nodes.iter().enumerate() {
+        let Some(&p) = from.get(i) else { continue };
+        if !base.first_of_name[i] {
+            continue;
+        }
+        if target.driven[i] {
+            tracks.push((n.name.clone(), line_track(p, target.first_frame_trs[i], time)));
+        } else if trs_bits(p) != base.bind_bits[i] {
+            tracks.push((n.name.clone(), line_track(p, p, time)));
+        }
+    }
+    tracks
+}
+
 /// The tracks that bake a blend (`Library::blend_clip`) on `target`, the
 /// model's nodes with the new KF's tracks: per node the new KF drives, a
 /// straight line from its pose in `from` to the KF's first frame over
 /// `time`; a node it does not drive stays where `from` has it.
+#[cfg(test)]
 fn blend_tracks(target: &[Node], from: &[Trs], time: f32) -> Tracks {
     let mut tracks = Vec::new();
     for (i, n) in target.iter().enumerate() {
@@ -917,7 +1455,7 @@ impl CharacterDef {
 
     /// Prepare each set's first idle, its moves and ability animations.
     /// Read the remaining tracks for blends without baking them yet.
-    fn preload(&self, model: &str, all_meshes: bool, library: &mut Library, meshes: &mut Assets<Mesh>) {
+    fn preload(&self, model: &str, all_meshes: bool, library: &mut Library) {
         let mut wanted = HashSet::new();
         for list in std::iter::once(&self.base).chain(self.sets.iter().map(|(_, l)| l)) {
             let first_idle = list.iter().find(|a| a.kind == "IDLE");
@@ -926,7 +1464,7 @@ impl CharacterDef {
             for a in first_idle.into_iter().chain(list.iter().filter(|a| a.kind == "MOVE")).chain(abilities) {
                 if !a.kf.is_empty() && wanted.insert(a.kf.as_str()) {
                     let looping = matches!(a.kind.as_str(), "MOVE" | "IDLE");
-                    let _ = library.kf_clip(model, &a.kf, looping, all_meshes, None, meshes);
+                    let _ = library.kf_clip(model, &a.kf, looping, all_meshes, None);
                 }
             }
         }
@@ -1049,8 +1587,8 @@ struct Character {
     /// An animation started since the last frame: the pose shown then, and
     /// whether 44F7B0 / 7170F0 blend into it (from when).
     pending: Option<(Option<Shown>, Option<f32>)>,
-    /// A blend into `current` running: the pose it started from and when.
-    blend: Option<(PoseBits, f32)>,
+    /// A blend into `current` running: the starting pose key and when it began.
+    blend: Option<(BlendFrom, f32)>,
     /// When the blend into `current` ended (or ends).
     blend_end: Option<f32>,
     /// Nodes the current KF does not drive that keep an earlier pose.
@@ -1432,10 +1970,291 @@ fn equipment(list: &[crate::effects::data::Fxc], hidden: &mut HashSet<String>) {
     }
 }
 
+/// Logical per-part render state retained when DOTS asset registration is active
+/// (Mode C `CustomGpu` and Mode D `Hybrid`), enabling zero-entity Mode C rendering
+/// and seamless live `Hybrid` CPU <-> DOTS transitions.
+#[derive(Clone)]
+struct PartState {
+    mesh: Handle<Mesh>,
+    material: Handle<OriginalMaterial>,
+    local_tf: Transform,
+    local_visible: bool,
+    base_flags: u32,
+    slot: Option<DotsSlotId>,
+}
+
+/// Logical state for an authored NIF `Sg`/`Sg2`/`Sgv` shadow-only helper part.
+#[derive(Clone)]
+struct ShadowPartState {
+    mesh: Handle<Mesh>,
+    path: Vec<String>,
+    local_tf: Transform,
+    local_visible: bool,
+    slot: Option<DotsSlotId>,
+}
+
+#[inline]
+fn apply_tint_to_slot(dots: &mut DotsSceneBridge, slot: DotsSlotId, tint: Option<([f32; 3], [f32; 4])>) {
+    match tint {
+        Some((mul, lirp)) => dots.set_tint(slot, [mul[0], mul[1], mul[2], 1.0], lirp),
+        None => dots.set_tint(slot, [1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0]),
+    }
+}
+
+fn alloc_part_slot(
+    dots: &mut DotsSceneBridge,
+    part: &mut PartState,
+    root_mat: Mat4,
+    parent_visible: bool,
+    tint: Option<([f32; 3], [f32; 4])>,
+    meshes: &Assets<Mesh>,
+    materials: &Assets<OriginalMaterial>,
+) {
+    if part.slot.is_some() {
+        return;
+    }
+    let mesh_id = match dots.mesh_id(part.mesh.id()) {
+        Some(id) => id,
+        None => match meshes.get(&part.mesh).and_then(|m| dots.register_mesh(part.mesh.id(), m)) {
+            Some(id) => id,
+            None => return,
+        },
+    };
+    let Some(mat_id) = register_mat_dots(dots, &part.material, materials) else {
+        return;
+    };
+    let mut inst_flags = part.base_flags;
+    if !(parent_visible && part.local_visible) {
+        inst_flags &= !dots_flags::VISIBLE;
+    }
+    let world = root_mat * part.local_tf.to_matrix();
+    let slot = dots.alloc_slot(mesh_id, mat_id, world, inst_flags);
+    if tint.is_some() {
+        apply_tint_to_slot(dots, slot, tint);
+    }
+    part.slot = Some(slot);
+}
+
+fn alloc_shadow_slot(
+    dots: &mut DotsSceneBridge,
+    sp: &mut ShadowPartState,
+    root_mat: Mat4,
+    parent_visible: bool,
+    meshes: &Assets<Mesh>,
+) {
+    if sp.slot.is_some() {
+        return;
+    }
+    let mesh_id = match dots.mesh_id(sp.mesh.id()) {
+        Some(id) => id,
+        None => match meshes.get(&sp.mesh).and_then(|m| dots.register_mesh(sp.mesh.id(), m)) {
+            Some(id) => id,
+            None => return,
+        },
+    };
+    let mat_id = dots.shadow_only_material_id();
+    let mut inst_flags = dots_flags::SHADOW_HELPER;
+    if !(parent_visible && sp.local_visible) {
+        inst_flags &= !dots_flags::VISIBLE;
+    }
+    let world = root_mat * sp.local_tf.to_matrix();
+    sp.slot = Some(dots.alloc_slot(mesh_id, mat_id, world, inst_flags));
+}
+
+fn free_actor_dots_slots(view: &mut ActorView, dots: &mut DotsSceneBridge) {
+    for p in &mut view.part_states {
+        if let Some(s) = p.slot.take() {
+            dots.free_slot(s);
+        }
+    }
+    for sp in &mut view.shadow_states {
+        if let Some(s) = sp.slot.take() {
+            dots.free_slot(s);
+        }
+    }
+    if let Some(t) = view.look.trailer.as_mut() {
+        for p in &mut t.part_states {
+            if let Some(s) = p.slot.take() {
+                dots.free_slot(s);
+            }
+        }
+    }
+    if let Some(f) = view.look.falling.as_mut() {
+        for p in &mut f.part_states {
+            if let Some(s) = p.slot.take() {
+                dots.free_slot(s);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn switch_actor_to_dots(
+    entity: Entity,
+    view: &mut ActorView,
+    root_mat: Mat4,
+    parent_visible: bool,
+    aabb: Aabb,
+    commands: &mut Commands,
+    meshes: &Assets<Mesh>,
+    materials: &Assets<OriginalMaterial>,
+    dots: &mut DotsSceneBridge,
+) {
+    for p in view.parts.drain(..) {
+        commands.entity(p).despawn();
+    }
+    for (se, _) in view.shadow_parts.drain(..) {
+        commands.entity(se).despawn();
+    }
+    if let Some(t) = view.look.trailer.as_mut() {
+        t.parts.clear();
+        if let Some(te) = t.entity.take() {
+            commands.entity(te).despawn();
+        }
+    }
+    if let Some(f) = view.look.falling.as_mut() {
+        for p in f.parts.drain(..) {
+            commands.entity(p).despawn();
+        }
+    }
+    if view.pick_proxy.is_none() {
+        view.pick_proxy = Some(commands.spawn((aabb, Transform::IDENTITY, ChildOf(entity))).id());
+    }
+    view.dots_active = true;
+    view.dots_parent_visible = parent_visible;
+    let tint = view.last_tint;
+    for p in &mut view.part_states {
+        alloc_part_slot(dots, p, root_mat, parent_visible, tint, meshes, materials);
+    }
+    for sp in &mut view.shadow_states {
+        alloc_shadow_slot(dots, sp, root_mat, parent_visible, meshes);
+    }
+    if let Some(t) = view.look.trailer.as_mut() {
+        let t_root = t.world_tf.to_matrix();
+        let t_vis = parent_visible && t.visible;
+        for p in &mut t.part_states {
+            alloc_part_slot(dots, p, t_root, t_vis, None, meshes, materials);
+        }
+    }
+    if let Some(f) = view.look.falling.as_mut() {
+        for p in &mut f.part_states {
+            alloc_part_slot(dots, p, root_mat, parent_visible, tint, meshes, materials);
+        }
+    }
+}
+
+fn switch_actor_to_bevy(
+    entity: Entity,
+    view: &mut ActorView,
+    commands: &mut Commands,
+    dots: &mut DotsSceneBridge,
+) {
+    free_actor_dots_slots(view, dots);
+    if let Some(proxy) = view.pick_proxy.take() {
+        commands.entity(proxy).despawn();
+    }
+    view.dots_active = false;
+    for p in &view.part_states {
+        let vis = if p.local_visible { Visibility::Inherited } else { Visibility::Hidden };
+        let mut e = commands.spawn((
+            Mesh3d(p.mesh.clone()),
+            MeshMaterial3d(p.material.clone()),
+            p.local_tf,
+            vis,
+            ChildOf(entity),
+        ));
+        if (p.base_flags & dots_flags::CAST_SHADOW) == 0 {
+            e.insert(bevy::light::NotShadowCaster);
+        }
+        view.parts.push(e.id());
+    }
+    for sp in &view.shadow_states {
+        let vis = if sp.local_visible { Visibility::Inherited } else { Visibility::Hidden };
+        let se = commands
+            .spawn((
+                Mesh3d(sp.mesh.clone()),
+                MeshMaterial3d(crate::look::SHADOW_ONLY_MATERIAL.clone()),
+                bevy::light::NotShadowReceiver,
+                sp.local_tf,
+                vis,
+                ChildOf(entity),
+            ))
+            .id();
+        view.shadow_parts.push((se, sp.path.clone()));
+    }
+    if let Some(t) = view.look.trailer.as_mut() {
+        let t_vis = if view.dots_parent_visible && t.visible { Visibility::Inherited } else { Visibility::Hidden };
+        let te = commands.spawn((t.world_tf, t_vis)).id();
+        t.entity = Some(te);
+        t.parts = t
+            .part_states
+            .iter()
+            .map(|p| {
+                commands
+                    .spawn((
+                        Mesh3d(p.mesh.clone()),
+                        MeshMaterial3d(p.material.clone()),
+                        p.local_tf,
+                        ChildOf(te),
+                    ))
+                    .id()
+            })
+            .collect();
+    }
+    if let Some(f) = view.look.falling.as_mut() {
+        f.parts = f
+            .part_states
+            .iter()
+            .map(|p| {
+                commands
+                    .spawn((
+                        Mesh3d(p.mesh.clone()),
+                        MeshMaterial3d(p.material.clone()),
+                        p.local_tf,
+                        ChildOf(entity),
+                    ))
+                    .id()
+            })
+            .collect();
+    }
+}
+
+fn sync_actor_dots_visibility(view: &ActorView, dots: &mut DotsSceneBridge) {
+    let pv = view.dots_parent_visible;
+    for p in &view.part_states {
+        if let Some(slot) = p.slot {
+            dots.set_visible(slot, pv && p.local_visible);
+        }
+    }
+    for sp in &view.shadow_states {
+        if let Some(slot) = sp.slot {
+            dots.set_visible(slot, pv && sp.local_visible);
+        }
+    }
+    if let Some(t) = &view.look.trailer {
+        let tv = pv && t.visible;
+        for p in &t.part_states {
+            if let Some(slot) = p.slot {
+                dots.set_visible(slot, tv && p.local_visible);
+            }
+        }
+    }
+    if let Some(f) = &view.look.falling {
+        for p in &f.part_states {
+            if let Some(slot) = p.slot {
+                dots.set_visible(slot, pv && p.local_visible);
+            }
+        }
+    }
+}
+
 /// A truck's towed trailer, drawn as its own model.
 struct TrailerView {
-    entity: Entity,
+    entity: Option<Entity>,
     parts: Vec<Entity>,
+    part_states: Vec<PartState>,
+    world_tf: Transform,
+    visible: bool,
     state: Trailer,
     running: Option<Running>,
     /// The truck model's Hitch node (model space, NIF frame).
@@ -1579,6 +2398,11 @@ struct Look {
     /// What falls (StanceFalling, actor state 24): AspectFalling's own model, shown over
     /// the hidden parts, with the time it started and the frame shown.
     falling: Option<FallingView>,
+    /// True while outside the padded camera frustum or fog-hidden, so per-frame
+    /// mesh/bone/turret updates skip cleanly until re-entering view.
+    culled: bool,
+    /// Last `native_terrain.changes.len()` observed for static building placement.
+    terrain_changes: usize,
 }
 
 impl Look {
@@ -1594,6 +2418,7 @@ impl Look {
 struct FallingView {
     model: Arc<AnimModel>,
     parts: Vec<Entity>,
+    part_states: Vec<PartState>,
     start: f32,
     shown: usize,
 }
@@ -1613,7 +2438,7 @@ fn in_hangar(world: &World, id: ActorId) -> bool {
 /// timer (rot + sink, capped at 10 s, 0x562380) removes it, so the sink and
 /// the removal stay together; with rot + sink > 10 s the corpse is removed
 /// before it sinks, as in the original.
-fn corpse_sink(world: &World, actor: &aa_play::Actor, tables: Option<&crate::effects::data::FxTables>, alpha: f32) -> f32 {
+fn corpse_sink(world: &World, actor: &aa_play::Actor, size_height: f32, alpha: f32) -> f32 {
     let def = world.data.def(actor.def);
     let Some(c) = world.combat.actor(actor.id) else { return 0.0 };
     if def.sink_time < 1.0e-4 {
@@ -1623,12 +2448,13 @@ fn corpse_sink(world: &World, actor: &aa_play::Actor, tables: Option<&crate::eff
     if t <= 0.0 {
         return 0.0;
     }
-    let height = tables.and_then(|t| t.actors.get(&def.id.to_ascii_lowercase())).map_or(0.0, |f| f.size_height);
-    let height = if height > 0.0 { height } else { 2.0 };
+    let height = if size_height > 0.0 { size_height } else { 2.0 };
     height * (t / def.sink_time).min(1.0)
 }
 
-/// One drawn actor: a parent with its transform and one child per model mesh.
+/// One drawn actor: a parent with its transform and either per-part Bevy child
+/// entities (Mode A/B) or persistent GPU-resident DOTS slots + 1 lightweight
+/// picking proxy (Mode C/D).
 #[derive(Component)]
 pub struct ActorView {
     // (see `apply_tints` for the parts' tinted materials)
@@ -1638,6 +2464,18 @@ pub struct ActorView {
     /// Authored `Sg`/`Sg2`/`Sgv` shadow-only children (and their NIF node ancestry)
     /// when a static building casts stencil shadows from helper geometry.
     shadow_parts: Vec<(Entity, Vec<String>)>,
+    /// True when this actor's parts are currently driven by `DotsSceneBridge` slots.
+    dots_active: bool,
+    /// Last synced parent `Visibility != Visibility::Hidden` (fog / wreck hide).
+    dots_parent_visible: bool,
+    /// Cached `ActorTints` value for seamless Mode D Hybrid transitions.
+    last_tint: Option<([f32; 3], [f32; 4])>,
+    /// Single lightweight `(Aabb, Transform, ChildOf)` entity for Mode C picking/selection.
+    pick_proxy: Option<Entity>,
+    /// Logical per-part backing state (populated whenever `should_register_dots_assets()`).
+    part_states: Vec<PartState>,
+    /// Logical authored shadow-helper backing state.
+    shadow_states: Vec<ShadowPartState>,
     /// The simulation's terrain placement at the last two ticks.
     prev: Placement,
     cur: Placement,
@@ -1677,19 +2515,104 @@ struct TintedPart {
 }
 
 /// The tint multiplies the material's colours or blends via `lirp` (`0x717E40`):
-/// each part of a tinted actor gets its own copy for as long as the tint lasts.
-fn apply_tints(mut commands: Commands, tints: Res<ActorTints>, views: Query<&ActorView>, mut parts: Query<(&mut MeshMaterial3d<OriginalMaterial>, Option<&mut TintedPart>)>, mut materials: ResMut<Assets<OriginalMaterial>>, mut any: Local<bool>) {
+/// each part of a tinted actor gets its own copy for as long as the tint lasts
+/// (Mode A/B) or updates its GPU instance tint in place (Mode C/D).
+/// Also syncs post-fog / post-effects parent `Visibility` changes into
+/// `DotsSceneBridge` on the exact same frame with zero pop-in.
+#[allow(clippy::too_many_arguments)]
+fn apply_tints(
+    mut commands: Commands,
+    (tints, actor_map): (Res<ActorTints>, Res<ActorEntityMap>),
+    (render_mode, mut dots): (
+        Option<Res<crate::render_mode::RenderModeState>>,
+        Option<ResMut<DotsSceneBridge>>,
+    ),
+    mut views: Query<(&mut ActorView, &Visibility)>,
+    mut parts: Query<(&mut MeshMaterial3d<OriginalMaterial>, Option<&mut TintedPart>)>,
+    mut materials: ResMut<Assets<OriginalMaterial>>,
+    (mut prev_tinted, mut next_tinted): (Local<Vec<ActorId>>, Local<Vec<ActorId>>),
+) {
     let _profile = crate::frame_profile::span(crate::frame_profile::TINTS);
-    if tints.0.is_empty() && !*any {
+    let use_dots = render_mode
+        .as_deref()
+        .is_some_and(crate::render_mode::RenderModeState::use_dots_renderer)
+        && dots.is_some();
+    if use_dots && let Some(dots) = dots.as_deref_mut() {
+        for (mut view, vis) in &mut views {
+            if !view.dots_active {
+                continue;
+            }
+            let pv = *vis != Visibility::Hidden;
+            if pv != view.dots_parent_visible {
+                view.dots_parent_visible = pv;
+                sync_actor_dots_visibility(&view, dots);
+            }
+        }
+    }
+    if tints.0.is_empty() && prev_tinted.is_empty() {
         return;
     }
-    *any = !tints.0.is_empty();
-    for view in &views {
-        let tint = tints.0.get(&view.id);
+    // Untint actors that were tinted last frame and are no longer in `tints.0`.
+    for &id in prev_tinted.iter() {
+        if tints.0.contains_key(&id) {
+            continue;
+        }
+        let Some(entity) = actor_map.get(id) else { continue };
+        let Ok((mut view, _)) = views.get_mut(entity) else { continue };
+        view.last_tint = None;
+        if view.dots_active {
+            if let Some(dots) = dots.as_deref_mut() {
+                for p in &view.part_states {
+                    if let Some(slot) = p.slot {
+                        apply_tint_to_slot(dots, slot, None);
+                    }
+                }
+                if let Some(f) = &view.look.falling {
+                    for p in &f.part_states {
+                        if let Some(slot) = p.slot {
+                            apply_tint_to_slot(dots, slot, None);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        for &p in &view.parts {
+            let Ok((mut mat, Some(t))) = parts.get_mut(p) else { continue };
+            if mat.0 == t.tinted {
+                mat.0 = t.plain.clone();
+            }
+            materials.remove(&t.tinted);
+            commands.entity(p).remove::<TintedPart>();
+        }
+    }
+    next_tinted.clear();
+    for (&id, &(mul, lirp)) in &tints.0 {
+        next_tinted.push(id);
+        let Some(entity) = actor_map.get(id) else { continue };
+        let Ok((mut view, _)) = views.get_mut(entity) else { continue };
+        view.last_tint = Some((mul, lirp));
+        if view.dots_active {
+            if let Some(dots) = dots.as_deref_mut() {
+                for p in &view.part_states {
+                    if let Some(slot) = p.slot {
+                        apply_tint_to_slot(dots, slot, Some((mul, lirp)));
+                    }
+                }
+                if let Some(f) = &view.look.falling {
+                    for p in &f.part_states {
+                        if let Some(slot) = p.slot {
+                            apply_tint_to_slot(dots, slot, Some((mul, lirp)));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         for &p in &view.parts {
             let Ok((mut mat, tinted)) = parts.get_mut(p) else { continue };
-            match (tint, tinted) {
-                (Some(&(mul, lirp)), None) => {
+            match tinted {
+                None => {
                     let Some(mut copy) = materials.get(&mat.0).cloned() else { continue };
                     let plain = mat.0.clone();
                     let p3 = Vec4::new(mul[0], mul[1], mul[2], 1.0);
@@ -1700,7 +2623,7 @@ fn apply_tints(mut commands: Commands, tints: Res<ActorTints>, views: Query<&Act
                     mat.0 = new.clone();
                     commands.entity(p).insert(TintedPart { plain, tinted: new, last: (mul, lirp) });
                 }
-                (Some(&(mul, lirp)), Some(mut t)) if mat.0 == t.tinted => {
+                Some(mut t) if mat.0 == t.tinted => {
                     if t.last == (mul, lirp) {
                         continue;
                     }
@@ -1713,17 +2636,11 @@ fn apply_tints(mut commands: Commands, tints: Res<ActorTints>, views: Query<&Act
                     }
                     t.last = (mul, lirp);
                 }
-                (None, Some(t)) => {
-                    if mat.0 == t.tinted {
-                        mat.0 = t.plain.clone();
-                    }
-                    materials.remove(&t.tinted);
-                    commands.entity(p).remove::<TintedPart>();
-                }
                 _ => {}
             }
         }
     }
+    std::mem::swap(&mut *prev_tinted, &mut *next_tinted);
 }
 
 /// Native (x, y ground, z up) -> render (x, z, -y).
@@ -1903,6 +2820,10 @@ fn set_up(
     materials: &mut Assets<OriginalMaterial>,
     images: &mut Assets<Image>,
     rig_meshes: bool,
+    use_dots: bool,
+    should_register: bool,
+    parent_visible: bool,
+    mut dots: Option<&mut DotsSceneBridge>,
 ) {
     look.setup = true;
     let def = world.data.def(actor.def);
@@ -1937,7 +2858,8 @@ fn set_up(
             && let Some(truck_hitch) = extras.info.nodes.get(&node(hitch_bone)).map(|b| b.global.w_axis.truncate())
         {
             let path = format!("{prefix}.nif");
-            if let Some(parts) = library.static_model(&path, look.team, meshes, materials, images)
+            let reg_dots = if should_register { dots.as_deref_mut() } else { None };
+            if let Some(parts) = library.static_model(&path, look.team, meshes, materials, images, reg_dots)
                 && let Some(textras) = library.extras_of(&path)
             {
                 let trailer_bone = tfx.view.hitch.as_ref().map_or("hitch".to_owned(), |(b, _)| node(b));
@@ -1949,13 +2871,54 @@ fn set_up(
                 state.seed(h, f, aa_play::movement::trailer_pose(world, actor.id), |p| world.map.height_at(p));
                 let tires: Vec<(String, bool)> = tfx.view.tires.iter().map(|(b, front)| (node(b), *front)).collect();
                 let running = Running::new(&textras.info, &tires, tfx.view.tire_circumference, textras.treads.clone());
-                let entity = commands.spawn((view::render_transform(state.matrix()), Visibility::default())).id();
-                let parts: Vec<Entity> = parts.iter().map(|(mesh, material)| commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()), ChildOf(entity))).id()).collect();
-                look.trailer = Some(TrailerView { entity, parts, state, running, truck_hitch });
+                let world_tf = view::render_transform(state.matrix());
+                let dead = matches!(actor.activity, Activity::Dying | Activity::Dead);
+                let visible = !dead;
+                let mut part_states = Vec::new();
+                if should_register {
+                    part_states.reserve(parts.len());
+                    for (mesh, material) in parts.iter() {
+                        part_states.push(PartState {
+                            mesh: mesh.clone(),
+                            material: material.clone(),
+                            local_tf: Transform::IDENTITY,
+                            local_visible: true,
+                            base_flags: dots_flags::ACTOR_DEFAULT,
+                            slot: None,
+                        });
+                    }
+                }
+                let (entity, bevy_parts) = if use_dots {
+                    if let Some(d) = dots.as_deref_mut() {
+                        let t_root = world_tf.to_matrix();
+                        let t_vis = parent_visible && visible;
+                        for p in &mut part_states {
+                            alloc_part_slot(d, p, t_root, t_vis, None, meshes, materials);
+                        }
+                    }
+                    (None, Vec::new())
+                } else {
+                    let entity = commands.spawn((world_tf, Visibility::default())).id();
+                    let bevy_parts: Vec<Entity> = parts
+                        .iter()
+                        .map(|(mesh, material)| commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()), ChildOf(entity))).id())
+                        .collect();
+                    (Some(entity), bevy_parts)
+                };
+                look.trailer = Some(TrailerView {
+                    entity,
+                    parts: bevy_parts,
+                    part_states,
+                    world_tf,
+                    visible,
+                    state,
+                    running,
+                    truck_hitch,
+                });
             }
         }
     }
-    if std::env::var_os("AA_BEVY_FX_STATS").is_some() && (look.running.is_some() || look.trailer.is_some() || look.equipment.iter().any(Option::is_some)) {
+    if fx_stats_enabled() && (look.running.is_some() || look.trailer.is_some() || look.equipment.iter().any(Option::is_some)) {
         info!(
             "view: actor {} {} ({}): {} tires, {} treads, equipment {:?} hidden {:?}, trailer {}",
             actor.id,
@@ -1976,7 +2939,7 @@ fn set_up(
             let cdef = Arc::new(CharacterDef::new(fx));
             // The KF bakes are shared across teams and live for the battle.
             // Schedule them once per definition, not once per recruit.
-            cdef.preload(&look.model, rig_meshes, library, meshes);
+            cdef.preload(&look.model, rig_meshes, library);
             library.characters.insert(key, cdef.clone());
             cdef
         };
@@ -2012,6 +2975,8 @@ fn animate_character(
     actor: &aa_play::Actor,
     world: &World,
     now: f32,
+    tick_changed: bool,
+    in_view: bool,
     fired: Option<u32>,
     log: bool,
     hidden: &mut HashSet<String>,
@@ -2019,57 +2984,96 @@ fn animate_character(
     model: &str,
     library: &mut Library,
     meshes: &mut Assets<Mesh>,
-    draw: impl FnOnce(&[Handle<Mesh>]),
+    dots: Option<&mut DotsSceneBridge>,
+    draw: impl FnOnce(&[Handle<Mesh>], Option<&mut DotsSceneBridge>),
 ) -> bool {
-    let death = death_clip(world, actor);
-    if ch.update(actor, world, fired, death, hidden) {
-        if ch.mode == Mode::Die {
-            ch.started = actor.activity_since;
-            ch.anim_start = actor.activity_since;
-        }
-        if log {
-            let c = ch.current.as_ref();
-            info!(
-                "character: actor {} {} [{}] {:?} speed {:.2} -> {:?} {} {} ({}) length {} blend {}",
-                actor.id,
-                world.data.def(actor.def).id,
-                ch.set.map_or("normal", |i| ch.def.sets[i].0.as_str()),
-                actor.activity,
-                actor.motion.speed,
-                ch.mode,
-                c.map_or("-", |a| a.kind.as_str()),
-                c.map_or("-", |a| a.ids.as_str()),
-                c.map_or("-", |a| a.kf.as_str()),
-                c.map_or(0.0, |a| a.length),
-                if ch.pending.as_ref().is_some_and(|p| p.1.is_some()) { ch.def.blend_time } else { 0.0 }
-            );
+    // Character::update only inspects tick-rate simulation state (`world.time`,
+    // activity, speed, stance, performer, fired). Skip it on interpolated frames
+    // between 16 Hz ticks once initialized.
+    if tick_changed || fired.is_some() || ch.current.is_none() {
+        let death = death_clip(world, actor);
+        if ch.update(actor, world, fired, death, hidden) {
+            if ch.mode == Mode::Die {
+                ch.started = actor.activity_since;
+                ch.anim_start = actor.activity_since;
+            }
+            if log {
+                let c = ch.current.as_ref();
+                info!(
+                    "character: actor {} {} [{}] {:?} speed {:.2} -> {:?} {} {} ({}) length {} blend {}",
+                    actor.id,
+                    world.data.def(actor.def).id,
+                    ch.set.map_or("normal", |i| ch.def.sets[i].0.as_str()),
+                    actor.activity,
+                    actor.motion.speed,
+                    ch.mode,
+                    c.map_or("-", |a| a.kind.as_str()),
+                    c.map_or("-", |a| a.ids.as_str()),
+                    c.map_or("-", |a| a.kf.as_str()),
+                    c.map_or(0.0, |a| a.length),
+                    if ch.pending.as_ref().is_some_and(|p| p.1.is_some()) { ch.def.blend_time } else { 0.0 }
+                );
+            }
         }
     }
     let Some(a) = ch.current.as_ref() else { return false };
-    // The animation started: the pose on screen then is where the blend
-    // starts, and the nodes the new KF does not drive keep it.
-    if let Some((shown, blend_at)) = ch.pending.take() {
-        let base = library.ready_base(model, all_meshes);
-        let from = base.as_ref().zip(shown.as_ref()).and_then(|(b, s)| pose_now(b, s));
-        ch.held = match (&base, &from) {
-            (Some(b), Some(p)) if !a.kf.is_empty() => held_of(b, p, &a.kf),
-            _ => None,
-        };
-        ch.blend = from.zip(blend_at).map(|(p, at)| (PoseBits::of(&p), at));
-        ch.blend_end = ch.blend.as_ref().map(|(_, at)| at + ch.def.blend_time);
-        if log && ch.held.is_some() {
-            info!("character: actor {} keeps the pose of nodes {} does not drive", actor.id, a.kf);
-        }
-        if log && base.is_none() && shown.is_some() {
-            info!("character: actor {} switches to {} without a blend: the model's data is still loading", actor.id, a.kf);
+    // WhenDoAtTime cues (gameplay seconds into the animation) run even off-screen
+    // so equipment visibility stays synchronized when panning back into view.
+    let cues = &a.at_time;
+    if ch.cues < cues.len() {
+        let elapsed = now - ch.started;
+        while ch.cues < cues.len() && elapsed >= cues[ch.cues].time {
+            equipment(std::slice::from_ref(&cues[ch.cues]), hidden);
+            ch.cues += 1;
         }
     }
-    // WhenDoAtTime cues (gameplay seconds into the animation).
-    let elapsed = now - ch.started;
-    let cues = &a.at_time;
-    while ch.cues < cues.len() && elapsed >= cues[ch.cues].time {
-        equipment(std::slice::from_ref(&cues[ch.cues]), hidden);
-        ch.cues += 1;
+    // Off-screen or fog-hidden actors never trigger blend bakes, lazy GPU mesh
+    // uploads, or `Mesh3d` component mutations.
+    if !in_view {
+        if ch.pending.take().is_some() {
+            ch.held = None;
+            ch.blend = None;
+            ch.blend_end = None;
+        }
+        ch.ready_frame = None;
+        return ch.drawn;
+    }
+    // The animation started: determine held nodes and compact blend start key.
+    if let Some((shown, blend_at)) = ch.pending.take() {
+        let base = library.ready_base(model, all_meshes);
+        match (&base, &shown) {
+            (Some(b), Some(Shown::Kf { anim: old_anim, frame: old_frame, held: None }))
+                if !a.kf.is_empty() && fast_no_held(b, &old_anim.kf, &a.kf) =>
+            {
+                // Fast path: target KF drives every node the previous KF moved,
+                // so no held-node clip or main-thread `pose_now` evaluation is needed.
+                ch.held = None;
+                ch.blend = blend_at.map(|at| {
+                    (BlendFrom::KfFrame { kf: old_anim.kf.to_ascii_lowercase(), frame: old_frame & !1 }, at)
+                });
+                ch.blend_end = ch.blend.as_ref().map(|(_, at)| at + ch.def.blend_time);
+            }
+            (Some(b), Some(s)) => {
+                let from = pose_now(b, s);
+                ch.held = match &from {
+                    Some(p) if !a.kf.is_empty() => held_of(b, p, &a.kf),
+                    _ => None,
+                };
+                ch.blend = from.zip(blend_at).map(|(p, at)| (BlendFrom::Pose(PoseBits::of(&p)), at));
+                ch.blend_end = ch.blend.as_ref().map(|(_, at)| at + ch.def.blend_time);
+                if log && ch.held.is_some() {
+                    info!("character: actor {} keeps the pose of nodes {} does not drive", actor.id, a.kf);
+                }
+            }
+            _ => {
+                ch.held = None;
+                ch.blend = None;
+                ch.blend_end = None;
+                if log && base.is_none() && shown.is_some() {
+                    info!("character: actor {} switches to {} without a blend: the model's data is still loading", actor.id, a.kf);
+                }
+            }
+        }
     }
     // 499FF0: idle and move loop, the other types play once.
     let looping = matches!(a.kind.as_str(), "MOVE" | "IDLE");
@@ -2080,7 +3084,7 @@ fn animate_character(
     } else if a.kf.is_empty() {
         None
     } else {
-        let clip = library.kf_clip(model, &a.kf, looping, all_meshes, ch.held.as_ref().map(|h| (h, now)), meshes).flatten();
+        let clip = library.kf_clip(model, &a.kf, looping, all_meshes, ch.held.as_ref().map(|h| (h, now))).flatten();
         if ch.held.is_none() {
             ch.ready_clip.clone_from(&clip);
         }
@@ -2088,8 +3092,7 @@ fn animate_character(
     };
     // 44F7B0 -> 7170F0 on every view update: the rate is KF length /
     // length x the state's rate; a new sequence, or a new start or rate of
-    // the same one, puts the sequence offset at -start (KF time = rate x
-    // (now - start), so a move's cycle jumps when its speed changes).
+    // the same one, puts the sequence offset at -start.
     if let Some(c) = &clip {
         let rate = c.duration.max(1.0 / FRAME_RATE) / length * ch.state_rate;
         if ch.seq_new || rate != ch.seq_rate || ch.anim_start != ch.seq_start {
@@ -2103,13 +3106,6 @@ fn animate_character(
             ch.seq_new = false;
         }
     }
-    // 884060 while a blend runs, and on its last update: the offset is
-    // first frame / rate - the blend's end, so the KF runs from frame 0 at
-    // the blend's end (until a new start or rate). The end's 882880 ->
-    // 8827D0(1) adds controller +0x28 / frequency - +0x24 only when +0x24
-    // (the last time 89E9B0 saw) is set: 882EB0 cleared it (Stop, 89E990)
-    // when the sequence started, and the blend's updates pass time
-    // frame 0 / rate = 0, which leaves +0x28 = +0x24 = 0, so it adds 0.
     if let Some((_, start)) = &ch.blend {
         let end = start + ch.def.blend_time;
         ch.offset = -end;
@@ -2118,15 +3114,13 @@ fn animate_character(
         }
     }
     // 7170F0 / 884060: a blend into this animation is running.
-    // Keep the shared clip alive and borrow its meshes. Copying every
-    // handle here used to allocate a fresh vector for every visible actor.
     let mut blended = None;
     if let Some((from, start)) = ch.blend.clone() {
         let time = ch.def.blend_time;
-        match library.blend_clip(model, &from, &a.kf, time, all_meshes, now, meshes) {
+        match library.blend_clip(model, &from, &a.kf, time, all_meshes, now) {
             Some(Some(c)) => {
-                let f = crate::effects::anim::frame_at(c.frames.len(), false, now - start);
-                if f < c.frames.len() {
+                let f = crate::effects::anim::frame_at(c.len(), false, now - start);
+                if f < c.len() {
                     blended = Some((c, f));
                     ch.shown = Some(Shown::Blend { from, anim: a.clone(), time, frame: f as u32 });
                 }
@@ -2138,7 +3132,7 @@ fn animate_character(
                 }
                 return ch.drawn;
             }
-            // It cannot be baked: the KF plays from its start at once.
+            // It cannot be baked (or burst cap reached): the KF plays from its start at once.
             Some(None) => {
                 ch.blend = None;
                 ch.blend_end = None;
@@ -2146,8 +3140,10 @@ fn animate_character(
             }
         }
     }
+    let mut dots = dots;
     let frame = if let Some((c, f)) = &blended {
-        c.frames.get(*f)
+        ch.ready_frame = None;
+        c.frame(*f, meshes, dots.as_deref_mut())
     } else {
         let Some(c) = clip.as_ref() else { return ch.drawn };
         let t = ch.seq_rate * (now + ch.offset);
@@ -2155,7 +3151,7 @@ fn animate_character(
         if ch.ready_frame == Some(f) {
             return true;
         }
-        let frame = c.frames.get(f);
+        let frame = c.frame(f, meshes, dots.as_deref_mut());
         if frame.is_some() {
             ch.ready_frame = ch.ready_clip.is_some().then_some(f);
             ch.shown = Some(Shown::Kf { anim: a.clone(), frame: f as u32, held: ch.held.clone() });
@@ -2164,95 +3160,185 @@ fn animate_character(
     };
     let Some(frame) = frame else { return ch.drawn };
     ch.drawn = true;
-    draw(frame);
+    draw(&frame, dots);
     true
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn sync_actors(
     mut commands: Commands,
-    battle: Option<Res<Battle>>,
-    library: Option<ResMut<Library>>,
-    fx: Option<Res<crate::effects::FxData>>,
+    (battle, library, fx): (
+        Option<Res<Battle>>,
+        Option<ResMut<Library>>,
+        Option<Res<crate::effects::FxData>>,
+    ),
+    (render_mode, mut dots): (
+        Option<Res<crate::render_mode::RenderModeState>>,
+        Option<ResMut<DotsSceneBridge>>,
+    ),
+    mut actor_map: ResMut<ActorEntityMap>,
+    cameras: Query<&Frustum, With<crate::camera::NativeCamera>>,
     mut views: Query<(Entity, &mut ActorView, &mut Transform, &Visibility)>,
     mut parts_q: Query<(&mut Mesh3d, &mut Transform, &mut Visibility), Without<ActorView>>,
     mut trailers: Query<(&mut Transform, &mut Visibility), (Without<ActorView>, Without<Mesh3d>)>,
     mut mats_q: Query<&mut MeshMaterial3d<OriginalMaterial>, Without<ActorView>>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<OriginalMaterial>>,
-    mut images: ResMut<Assets<Image>>,
-    object_animations: Option<Res<crate::session::ObjectAnimations>>,
-    time: Res<Time>,
+    (mut meshes, mut materials, mut images): (
+        ResMut<Assets<Mesh>>,
+        ResMut<Assets<OriginalMaterial>>,
+        ResMut<Assets<Image>>,
+    ),
+    (object_animations, time): (Option<Res<crate::session::ObjectAnimations>>, Res<Time>),
     mut log_timer: Local<f32>,
 ) {
     let _profile = crate::frame_profile::span(crate::frame_profile::VIEWS);
+    let log_characters = fx_stats_enabled();
     *log_timer += time.delta_secs();
-    let log_now = *log_timer >= 2.0 && std::env::var_os("AA_BEVY_FX_STATS").is_some();
+    let log_now = *log_timer >= 2.0 && log_characters;
     if *log_timer >= 2.0 {
         *log_timer = 0.0;
     }
     let (Some(battle), Some(mut library)) = (battle, library) else { return };
+    library.new_blends_this_frame = 0;
+    let use_dots = render_mode
+        .as_deref()
+        .is_some_and(crate::render_mode::RenderModeState::use_dots_renderer)
+        && dots.is_some();
+    let should_register = render_mode
+        .as_deref()
+        .is_some_and(crate::render_mode::RenderModeState::should_register_dots_assets)
+        && dots.is_some();
     let world = &battle.world;
+    let cam_frustum = cameras.iter().next().copied();
+    let terrain_changes = world.map.native_terrain.as_ref().map_or(0, |n| n.changes.len());
     let object = |id: ActorId| object_animations.as_ref().and_then(|o| o.0.get(&id)).map(|(n, t)| (n.as_str(), *t));
     let alpha = tick_fraction(&battle);
     let now = animation_time(world.time, alpha);
     let tables = fx.as_ref().map(|f| f.0.clone());
+    let frame_dt = if battle.paused { 0.0 } else { time.delta_secs() * battle.speed };
     // An ability used at an actor or at a ground point (a bombard) plays the
-    // same fire animation.
-    let fired: HashMap<ActorId, u32> = battle
-        .frame_events
-        .iter()
-        .filter_map(|e| match e {
-            aa_play::Event::Fired { shooter, weapon, .. } | aa_play::Event::FiredAt { shooter, weapon, .. } => Some((*shooter, *weapon)),
-            _ => None,
-        })
-        .collect();
-    let log_characters = std::env::var_os("AA_BEVY_FX_STATS").is_some();
+    // same fire animation. Reuse the map across frames to avoid allocations.
+    let mut fired = std::mem::take(&mut library.fired_buf);
+    fired.clear();
+    for e in &battle.frame_events {
+        match *e {
+            aa_play::Event::Fired { shooter, weapon, .. } | aa_play::Event::FiredAt { shooter, weapon, .. } => {
+                fired.insert(shooter, weapon);
+            }
+            _ => {}
+        }
+    }
     // Update and remove existing views.
     for (entity, mut view, mut transform, visibility) in &mut views {
         let Some(actor) = world.actors.get(view.id as usize).filter(|a| !a.removed) else {
-            if let Some(t) = view.look.trailer.take() {
-                commands.entity(t.entity).despawn();
+            actor_map.remove(view.id);
+            if let Some(d) = dots.as_deref_mut() {
+                free_actor_dots_slots(&mut view, d);
+            }
+            if let Some(te) = view.look.trailer.take().and_then(|t| t.entity) {
+                commands.entity(te).despawn();
             }
             commands.entity(entity).despawn();
             continue;
         };
         let view = &mut *view;
-        let current_team = team_of(world, actor);
-        if current_team != view.look.team {
-            view.look.team = current_team;
-            view.look.skin = None;
-            if view.rig.is_some() {
-                if let Some(rig) = library.rig(&view.look.model, current_team, &mut meshes, &mut materials, &mut images) {
-                    for (part, m) in view.parts.iter().zip(rig.materials.iter()) {
-                        if let Ok(mut mm) = mats_q.get_mut(*part) {
+        let parent_visible = *visibility != Visibility::Hidden;
+        if use_dots && !view.dots_active && let Some(d) = dots.as_deref_mut() {
+            let aabb = library.model_aabb(&view.look.model);
+            switch_actor_to_dots(entity, view, transform.to_matrix(), parent_visible, aabb, &mut commands, &meshes, &materials, d);
+        } else if !use_dots && view.dots_active && let Some(d) = dots.as_deref_mut() {
+            switch_actor_to_bevy(entity, view, &mut commands, d);
+        }
+        let tick_changed = view.tick != world.tick;
+        let was_towing = view.look.trailer.is_some();
+        let just_setup = if !view.look.setup
+            && let Some(tables) = tables.as_deref()
+        {
+            set_up(
+                &mut view.look,
+                actor,
+                world,
+                tables,
+                &mut library,
+                &mut commands,
+                &mut meshes,
+                &mut materials,
+                &mut images,
+                view.rig.is_some(),
+                view.dots_active,
+                should_register,
+                parent_visible,
+                if should_register { dots.as_deref_mut() } else { None },
+            );
+            true
+        } else {
+            false
+        };
+        if tick_changed || just_setup {
+            let current_team = team_of(world, actor);
+            if current_team != view.look.team {
+                view.look.team = current_team;
+                view.look.skin = None;
+                let reg_dots = if should_register { dots.as_deref_mut() } else { None };
+                if view.rig.is_some() {
+                    if let Some(rig) = library.rig(&view.look.model, current_team, &mut meshes, &mut materials, &mut images, reg_dots) {
+                        for (i, m) in rig.materials.iter().enumerate() {
+                            if let Some(ps) = view.part_states.get_mut(i) {
+                                ps.material = m.clone();
+                                if view.dots_active
+                                    && let Some(slot) = ps.slot
+                                    && let Some(d) = dots.as_deref_mut()
+                                    && let Some(mat_id) = register_mat_dots(d, m, &materials)
+                                {
+                                    d.set_material(slot, mat_id);
+                                }
+                            }
+                            if !view.dots_active
+                                && let Some(&part) = view.parts.get(i)
+                                && let Ok(mut mm) = mats_q.get_mut(part)
+                            {
+                                mm.0 = m.clone();
+                            }
+                        }
+                        view.rig = Some(rig);
+                    }
+                } else if view.look.aspect.is_some() {
+                    // Reload the active building aspect with the new kingdom's
+                    // team colour in the aspect block below.
+                    view.look.aspect = None;
+                    view.look.static_normal = false;
+                } else if let Some(list) = library.static_model(&view.look.model, current_team, &mut meshes, &mut materials, &mut images, reg_dots) {
+                    for (i, (_, m)) in list.iter().enumerate() {
+                        if let Some(ps) = view.part_states.get_mut(i) {
+                            ps.material = m.clone();
+                            if view.dots_active
+                                && let Some(slot) = ps.slot
+                                && let Some(d) = dots.as_deref_mut()
+                                && let Some(mat_id) = register_mat_dots(d, m, &materials)
+                            {
+                                d.set_material(slot, mat_id);
+                            }
+                        }
+                        if !view.dots_active
+                            && let Some(&part) = view.parts.get(i)
+                            && let Ok(mut mm) = mats_q.get_mut(part)
+                        {
                             mm.0 = m.clone();
                         }
-                    }
-                    view.rig = Some(rig);
-                }
-            } else if view.look.aspect.is_some() {
-                // Reload the active building aspect with the new kingdom's
-                // team colour in the aspect block below.
-                view.look.aspect = None;
-                view.look.static_normal = false;
-            } else if let Some(list) = library.static_model(&view.look.model, current_team, &mut meshes, &mut materials, &mut images) {
-                for (part, (_, m)) in view.parts.iter().zip(list.iter()) {
-                    if let Ok(mut mm) = mats_q.get_mut(*part) {
-                        mm.0 = m.clone();
                     }
                 }
             }
         }
-        let was_towing = view.look.trailer.is_some();
-        if !view.look.setup
-            && let Some(tables) = tables.as_deref()
-        {
-            set_up(&mut view.look, actor, world, tables, &mut library, &mut commands, &mut meshes, &mut materials, &mut images, view.rig.is_some());
-        }
-        if view.tick != world.tick {
+        if tick_changed {
             view.prev = view.cur;
-            view.cur = Placement::of(world, actor);
+            let static_building_unchanged = view.look.building
+                && view.look.terrain_changes == terrain_changes
+                && view.cur.origin.x == actor.pos.x
+                && view.cur.origin.y == actor.pos.y
+                && view.cur.facing == actor.facing;
+            if !static_building_unchanged {
+                view.cur = Placement::of(world, actor);
+                view.look.terrain_changes = terrain_changes;
+            }
             if was_towing && let Some(t) = view.look.trailer.as_mut() {
                 let skipped = battle.trailer_samples.by_truck.get(&actor.id).map(Vec::as_slice).unwrap_or_default();
                 let ground = |p| world.map.height_at(p);
@@ -2275,32 +3361,94 @@ pub fn sync_actors(
                 r.tick(view.cur.origin);
             }
         }
-        let mut pose = view.prev.between(view.cur, alpha);
-        let facing = pose.facing;
         let sink = if actor.activity == Activity::Dead {
-            corpse_sink(world, actor, tables.as_deref(), alpha)
+            let h = tables.as_deref().map_or(0.0, |t| library.def_meta(world, t, actor.def).size_height);
+            corpse_sink(world, actor, h, alpha)
+        } else if view.look.construction_raise {
+            construction_sink(world, actor, true)
         } else {
-            construction_sink(world, actor, view.look.construction_raise)
+            0.0
         };
-        if log_characters && sink > 0.0 && world.tick % 5 == 0 && view.tick == world.tick {
+        if log_characters && sink > 0.0 && world.tick % 5 == 0 && tick_changed {
             info!("corpse: actor {} {} sunk {sink:.2} m at {:.2}", actor.id, world.data.def(actor.def).id, world.time);
         }
-        pose.origin -= Vec3::Z * sink;
-        if view.pose != pose {
-            view.pose = pose;
-            view.model_matrix = pose.matrix();
-            let next_tf = view::render_transform(view.model_matrix);
-            if *transform != next_tf {
-                *transform = next_tf;
+        let mut root_changed = false;
+        if view.prev != view.cur || sink != 0.0 || view.pose != view.cur {
+            let mut pose = view.prev.between(view.cur, alpha);
+            pose.origin -= Vec3::Z * sink;
+            if view.pose != pose {
+                view.pose = pose;
+                view.model_matrix = pose.matrix();
+                let next_tf = view::render_transform(view.model_matrix);
+                if *transform != next_tf {
+                    *transform = next_tf;
+                    root_changed = true;
+                }
+            }
+        }
+        let root_mat = transform.to_matrix();
+        if root_changed && view.dots_active && let Some(d) = dots.as_deref_mut() {
+            for p in &view.part_states {
+                if let Some(slot) = p.slot {
+                    d.set_transform(slot, root_mat * p.local_tf.to_matrix());
+                }
+            }
+            for sp in &view.shadow_states {
+                if let Some(slot) = sp.slot {
+                    d.set_transform(slot, root_mat * sp.local_tf.to_matrix());
+                }
+            }
+            if let Some(f) = &view.look.falling {
+                for p in &f.part_states {
+                    if let Some(slot) = p.slot {
+                        d.set_transform(slot, root_mat * p.local_tf.to_matrix());
+                    }
+                }
             }
         }
         let model = view.model_matrix;
+        let facing = view.pose.facing;
         let hidden = *visibility == Visibility::Hidden;
+        let cull_radius = if view.look.building { 24.0 } else { 12.0 };
+        let in_view = !hidden
+            && cam_frustum.as_ref().is_none_or(|f| {
+                f.intersects_sphere(&Sphere { center: transform.translation.into(), radius: cull_radius }, true)
+            });
+        let reentered = view.look.culled && in_view;
+        view.look.culled = !in_view;
+        if reentered {
+            if let Some(ch) = view.look.character.as_mut() {
+                ch.ready_frame = None;
+            }
+            if let Some(a) = view.look.aspect.as_mut() {
+                a.shown = usize::MAX;
+            }
+            for t in view.look.turrets.iter_mut().flatten() {
+                t.shown = f32::NAN;
+            }
+        }
+        let fired_weapon = if fired.is_empty() { None } else { fired.get(&actor.id).copied() };
         if !hidden {
-            let mut draw = |frame: &[Handle<Mesh>]| {
-                for (i, (part, mesh)) in view.parts.iter().zip(frame.iter()).enumerate() {
-                    if !view.look.own_mesh.get(i).copied().unwrap_or(false)
-                        && let Ok((mut m, _, _)) = parts_q.get_mut(*part)
+            let mut draw = |frame: &[Handle<Mesh>], mut d: Option<&mut DotsSceneBridge>| {
+                for (i, mesh) in frame.iter().enumerate() {
+                    if view.look.own_mesh.get(i).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    if let Some(ps) = view.part_states.get_mut(i)
+                        && ps.mesh != *mesh
+                    {
+                        ps.mesh = mesh.clone();
+                        if view.dots_active
+                            && let Some(slot) = ps.slot
+                            && let Some(dots) = d.as_deref_mut()
+                            && let Some(mid) = dots.mesh_id(mesh.id())
+                        {
+                            dots.set_mesh(slot, mid);
+                        }
+                    }
+                    if !view.dots_active
+                        && let Some(&part) = view.parts.get(i)
+                        && let Ok((mut m, _, _)) = parts_q.get_mut(part)
                         && m.0 != *mesh
                     {
                         m.0 = mesh.clone();
@@ -2308,176 +3456,350 @@ pub fn sync_actors(
                 }
             };
             let drawn = view.look.character.as_mut().is_some_and(|ch| {
-                animate_character(ch, actor, world, now, fired.get(&actor.id).copied(), log_characters, &mut view.look.hidden,
-                    view.rig.is_some(), &view.look.model, &mut library, &mut meshes, &mut draw)
+                animate_character(
+                    ch,
+                    actor,
+                    world,
+                    now,
+                    tick_changed || reentered || just_setup,
+                    in_view,
+                    fired_weapon,
+                    log_characters,
+                    &mut view.look.hidden,
+                    view.rig.is_some(),
+                    &view.look.model,
+                    &mut library,
+                    &mut meshes,
+                    if should_register { dots.as_deref_mut() } else { None },
+                    &mut draw,
+                )
             });
-            if !drawn && let Some(rig) = &view.rig
+            if in_view
+                && !drawn
+                && let Some(rig) = &view.rig
                 && let Some((clip, t, mode)) = rig.clip_for(actor.id, animation_activity(actor), actor.activity_since, now, death_clip(world, actor), object(actor.id))
-                && let Some(frame) = rig.frame(clip, t, mode, &mut meshes)
+                && let Some(frame) = rig.frame(clip, t, mode, &mut meshes, if should_register { dots.as_deref_mut() } else { None })
             {
-                draw(&frame);
+                draw(&frame, if should_register { dots.as_deref_mut() } else { None });
             }
         }
         // Buildings: the aspect for what they do, from its own model.
         if view.look.building
+            && (tick_changed || view.look.waiting_aspect || view.look.aspect.is_some() || just_setup || reentered)
             && let Some(tables) = tables.as_deref()
-            && let Some(fx) = tables.actors.get(&world.data.def(actor.def).id.to_ascii_lowercase())
         {
-            // The aspect of the active stance (45E620); one with the normal
-            // model and only a skin (aspect_disabled) keeps the normal parts
-            // and changes their texture.
-            let BuildingAspect { ids: want, path, skin } = active_building_aspect(world, actor, fx);
-            let normal_parts = view.look.aspect.as_ref().is_none_or(|a| a.ids == "aspect_normal");
-            if normal_parts && skin != view.look.skin.as_deref() {
-                let normal_skin = fx.view.aspects.iter().find(|a| a.ids == "aspect_normal").and_then(|a| a.skin.clone());
-                let team = view.look.team;
-                let list = match (skin, &normal_skin, view.look.aspect.as_ref()) {
-                    (Some(s), Some(n), Some(a)) => Some(library.skinned_anim(&a.model, team, n, s, &mut materials, &mut images)),
-                    (Some(s), Some(n), None) => library.skinned(&view.look.model, team, n, s, &mut materials, &mut images),
-                    (_, _, Some(a)) => Some(Arc::new(a.model.parts.iter().map(|(_, m)| m.clone()).collect())),
-                    (_, _, None) => library.models.get(&(view.look.model.to_ascii_lowercase(), team)).cloned().flatten().map(|p| Arc::new(p.iter().map(|(_, m)| m.clone()).collect())),
-                };
-                if let Some(list) = list {
-                    for (part, m) in view.parts.iter().zip(list.iter()) {
-                        if let Ok(mut mm) = mats_q.get_mut(*part) {
-                            mm.0 = m.clone();
+            let meta = library.def_meta(world, tables, actor.def).clone();
+            if let Some(fx) = meta.fx.as_deref() {
+                if tick_changed || view.look.waiting_aspect || just_setup || !view.look.static_normal {
+                    let BuildingAspect { ids: want, path, skin } = active_building_aspect(world, actor, fx);
+                    let normal_parts = view.look.aspect.as_ref().is_none_or(|a| a.ids == "aspect_normal");
+                    if normal_parts && skin != view.look.skin.as_deref() {
+                        let normal_skin = meta.normal_skin.as_deref();
+                        let team = view.look.team;
+                        let list = match (skin, normal_skin, view.look.aspect.as_ref()) {
+                            (Some(s), Some(n), Some(a)) => Some(library.skinned_anim(&a.model, team, n, s, &mut materials, &mut images)),
+                            (Some(s), Some(n), None) => library.skinned(&view.look.model, team, n, s, &mut materials, &mut images),
+                            (_, _, Some(a)) => Some(Arc::new(a.model.parts.iter().map(|p| p.material.clone()).collect())),
+                            (_, _, None) => library.models.get(&(view.look.model.to_ascii_lowercase(), team)).cloned().flatten().map(|p| Arc::new(p.iter().map(|(_, m)| m.clone()).collect())),
+                        };
+                        if let Some(list) = list {
+                            for (i, m) in list.iter().enumerate() {
+                                if let Some(ps) = view.part_states.get_mut(i) {
+                                    ps.material = m.clone();
+                                    if view.dots_active
+                                        && let Some(slot) = ps.slot
+                                        && let Some(d) = dots.as_deref_mut()
+                                        && let Some(mat_id) = register_mat_dots(d, m, &materials)
+                                    {
+                                        d.set_material(slot, mat_id);
+                                    }
+                                }
+                                if !view.dots_active
+                                    && let Some(&part) = view.parts.get(i)
+                                    && let Ok(mut mm) = mats_q.get_mut(part)
+                                {
+                                    mm.0 = m.clone();
+                                }
+                            }
+                            view.look.skin = skin.map(str::to_owned);
                         }
                     }
-                    view.look.skin = skin.map(str::to_owned);
-                }
-            }
-            // Hide the original parts only while a replacement decodes.
-            // Cancelling packing or a failed decode must bring them back.
-            let needs_model = view.look.aspect.as_ref().map_or(want != "aspect_normal" || !view.look.static_normal, |a| a.ids != want);
-            let requested = path.filter(|_| needs_model);
-            let loaded = requested.and_then(|p| library.animated.get(p, view.look.team, &mut meshes, &mut materials, &mut images));
-            let waiting = want != "aspect_normal" && requested.is_some() && loaded.is_none();
-            if waiting || view.look.waiting_aspect {
-                view.look.waiting_aspect = waiting;
-                for (i, p) in view.parts.iter().enumerate() {
-                    let vis = view.look.initial_visibility(i);
-                    if let Ok((_, _, mut v)) = parts_q.get_mut(*p) && *v != vis {
-                        *v = vis;
-                    }
-                }
-                let shadow_vis = if waiting || view.look.in_hangar || view.look.aspect.as_ref().is_some_and(|a| a.ids != "aspect_normal") {
-                    Visibility::Hidden
-                } else {
-                    Visibility::Inherited
-                };
-                for &(se, _) in &view.shadow_parts {
-                    if let Ok((_, _, mut v)) = parts_q.get_mut(se) && *v != shadow_vis {
-                        *v = shadow_vis;
-                    }
-                }
-            }
-            if want == "aspect_normal" && view.look.aspect.is_none() && matches!(&loaded, Some(Some(m)) if m.frames <= 1) {
-                view.look.static_normal = true;
-            } else if let (Some(path), Some(Some(m))) = (requested, loaded) {
-                for p in view.parts.drain(..) {
-                    commands.entity(p).despawn();
-                }
-                if log_characters {
-                    info!("aspect: actor {} {} {:?} -> {want} ({path}) {} frames, start {:.2} now {:.2}, at {:?}", actor.id, world.data.def(actor.def).id, actor.activity, m.frames, actor.activity_since, world.time, actor.pos);
-                }
-                // Children only enter the query next frame. Spawn directly
-                // on the current pose, including a completed one-shot.
-                let play = AspectPlay::new(want, m, actor.activity_since, now);
-                let use_shadow_helpers = want == "aspect_normal" && !view.shadow_parts.is_empty();
-                for (frames, material) in &play.model.parts {
-                    if let Some(mesh) = frames.get(play.shown).or(frames.last()) {
-                        let mut part = commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()), ChildOf(entity)));
-                        if use_shadow_helpers {
-                            part.insert(bevy::light::NotShadowCaster);
+                    // Hide the original parts only while a replacement decodes.
+                    // Cancelling packing or a failed decode must bring them back.
+                    let needs_model = view.look.aspect.as_ref().map_or(want != "aspect_normal" || !view.look.static_normal, |a| a.ids != want);
+                    let requested = path.filter(|_| needs_model);
+                    let loaded = requested.and_then(|p| library.animated.get(p, view.look.team, &mut meshes, &mut materials, &mut images));
+                    let waiting = want != "aspect_normal" && requested.is_some() && loaded.is_none();
+                    if waiting || view.look.waiting_aspect {
+                        view.look.waiting_aspect = waiting;
+                        let part_count = view.parts.len().max(view.part_states.len());
+                        for i in 0..part_count {
+                            let vis = view.look.initial_visibility(i);
+                            let local_vis = vis != Visibility::Hidden;
+                            if let Some(ps) = view.part_states.get_mut(i) {
+                                ps.local_visible = local_vis;
+                                if view.dots_active
+                                    && let Some(slot) = ps.slot
+                                    && let Some(d) = dots.as_deref_mut()
+                                {
+                                    d.set_visible(slot, view.dots_parent_visible && local_vis);
+                                }
+                            }
+                            if !view.dots_active
+                                && let Some(&p) = view.parts.get(i)
+                                && let Ok((_, _, mut v)) = parts_q.get_mut(p)
+                                && *v != vis
+                            {
+                                *v = vis;
+                            }
                         }
-                        view.parts.push(part.id());
+                        let shadow_vis = if waiting || view.look.in_hangar || view.look.aspect.as_ref().is_some_and(|a| a.ids != "aspect_normal") {
+                            Visibility::Hidden
+                        } else {
+                            Visibility::Inherited
+                        };
+                        let shadow_local = shadow_vis != Visibility::Hidden;
+                        for sp in &mut view.shadow_states {
+                            sp.local_visible = shadow_local;
+                            if view.dots_active
+                                && let Some(slot) = sp.slot
+                                && let Some(d) = dots.as_deref_mut()
+                            {
+                                d.set_visible(slot, view.dots_parent_visible && shadow_local);
+                            }
+                        }
+                        if !view.dots_active {
+                            for &(se, _) in &view.shadow_parts {
+                                if let Ok((_, _, mut v)) = parts_q.get_mut(se) && *v != shadow_vis {
+                                    *v = shadow_vis;
+                                }
+                            }
+                        }
+                    }
+                    if want == "aspect_normal" && view.look.aspect.is_none() && matches!(&loaded, Some(Some(m)) if m.frames <= 1) {
+                        view.look.static_normal = true;
+                    } else if let (Some(path), Some(Some(m))) = (requested, loaded) {
+                        for p in view.parts.drain(..) {
+                            commands.entity(p).despawn();
+                        }
+                        if let Some(d) = dots.as_deref_mut() {
+                            for p in &mut view.part_states {
+                                if let Some(s) = p.slot.take() {
+                                    d.free_slot(s);
+                                }
+                            }
+                        }
+                        view.part_states.clear();
+                        if log_characters {
+                            info!("aspect: actor {} {} {:?} -> {want} ({path}) {} frames, start {:.2} now {:.2}, at {:?}", actor.id, world.data.def(actor.def).id, actor.activity, m.frames, actor.activity_since, world.time, actor.pos);
+                        }
+                        // Children only enter the query next frame. Spawn directly
+                        // on the current pose, including a completed one-shot.
+                        let play = AspectPlay::new(want, m, actor.activity_since, now);
+                        let use_shadow_helpers = want == "aspect_normal" && (!view.shadow_parts.is_empty() || !view.shadow_states.is_empty());
+                        let base_flags = if use_shadow_helpers { dots_flags::ACTOR_NO_SHADOW_CASTER } else { dots_flags::ACTOR_DEFAULT };
+                        for part in &play.model.parts {
+                            if let Some(mesh) = part.frame(play.shown, &mut meshes) {
+                                if should_register {
+                                    let mut reg_dots = dots.as_deref_mut();
+                                    register_mesh_dots(&mut reg_dots, &mesh, &meshes);
+                                    let mut ps = PartState {
+                                        mesh: mesh.clone(),
+                                        material: part.material.clone(),
+                                        local_tf: Transform::IDENTITY,
+                                        local_visible: true,
+                                        base_flags,
+                                        slot: None,
+                                    };
+                                    if view.dots_active && let Some(d) = dots.as_deref_mut() {
+                                        alloc_part_slot(d, &mut ps, root_mat, view.dots_parent_visible, view.last_tint, &meshes, &materials);
+                                    }
+                                    view.part_states.push(ps);
+                                }
+                                if !view.dots_active {
+                                    let mut e = commands.spawn((Mesh3d(mesh), MeshMaterial3d(part.material.clone()), ChildOf(entity)));
+                                    if use_shadow_helpers {
+                                        e.insert(bevy::light::NotShadowCaster);
+                                    }
+                                    view.parts.push(e.id());
+                                }
+                            }
+                        }
+                        let shadow_vis = if use_shadow_helpers && !view.look.in_hangar { Visibility::Inherited } else { Visibility::Hidden };
+                        let shadow_local = shadow_vis != Visibility::Hidden;
+                        for sp in &mut view.shadow_states {
+                            sp.local_visible = shadow_local;
+                            if view.dots_active
+                                && let Some(slot) = sp.slot
+                                && let Some(d) = dots.as_deref_mut()
+                            {
+                                d.set_visible(slot, view.dots_parent_visible && shadow_local);
+                            }
+                        }
+                        if !view.dots_active {
+                            for &(se, _) in &view.shadow_parts {
+                                if let Ok((_, _, mut v)) = parts_q.get_mut(se) && *v != shadow_vis {
+                                    *v = shadow_vis;
+                                }
+                            }
+                        }
+                        view.look.aspect = Some(play);
+                        view.look.running = None;
+                        view.look.equipment.clear();
+                        // The new parts wear their own textures.
+                        view.look.skin = None;
                     }
                 }
-                let shadow_vis = if use_shadow_helpers && !view.look.in_hangar { Visibility::Inherited } else { Visibility::Hidden };
-                for &(se, _) in &view.shadow_parts {
-                    if let Ok((_, _, mut v)) = parts_q.get_mut(se) && *v != shadow_vis {
-                        *v = shadow_vis;
-                    }
-                }
-                view.look.aspect = Some(play);
-                view.look.running = None;
-                view.look.equipment.clear();
-                // The new parts wear their own textures.
-                view.look.skin = None;
-            }
-            if let Some(a) = view.look.aspect.as_mut() {
-                let f = crate::effects::anim::frame_at(a.model.frames, a.looping, now - a.start);
-                if f != a.shown {
-                    a.shown = f;
-                    for (part, (frames, _)) in view.parts.iter().zip(a.model.parts.iter()) {
-                        if let Some(h) = frames.get(f).or(frames.last())
-                            && let Ok((mut m, _, _)) = parts_q.get_mut(*part)
-                        {
-                            m.0 = h.clone();
+                if in_view && let Some(a) = view.look.aspect.as_mut() {
+                    let f = crate::effects::anim::frame_at(a.model.frames, a.looping, now - a.start);
+                    if f != a.shown {
+                        a.shown = f;
+                        for (i, part) in a.model.parts.iter().enumerate() {
+                            if let Some(h) = part.frame(f, &mut meshes) {
+                                if should_register {
+                                    let mut reg_dots = dots.as_deref_mut();
+                                    let mid = register_mesh_dots(&mut reg_dots, &h, &meshes);
+                                    if let Some(ps) = view.part_states.get_mut(i)
+                                        && ps.mesh != h
+                                    {
+                                        ps.mesh = h.clone();
+                                        if view.dots_active
+                                            && let Some(slot) = ps.slot
+                                            && let Some(mid) = mid
+                                            && let Some(d) = dots.as_deref_mut()
+                                        {
+                                            d.set_mesh(slot, mid);
+                                        }
+                                    }
+                                }
+                                if !view.dots_active
+                                    && let Some(&pe) = view.parts.get(i)
+                                    && let Ok((mut m, _, _)) = parts_q.get_mut(pe)
+                                    && m.0 != h
+                                {
+                                    m.0 = h;
+                                }
+                            }
                         }
                     }
                 }
             }
         }
-        // Tires and treads (453600 / 73D1E0).
-        if let Some(r) = view.look.running.as_mut() {
+        // Tires and treads (453600 / 73D1E0): update only when visible on screen.
+        if in_view && let Some(r) = view.look.running.as_mut() {
             let changes = r.update(model);
             if log_now && actor.activity == Activity::Moving {
                 info!("view: actor {} moving: {}", actor.id, r.state());
             }
             for (i, tf) in changes.transforms {
-                if let Some(&part) = view.parts.get(i)
+                if let Some(ps) = view.part_states.get_mut(i)
+                    && ps.local_tf != tf
+                {
+                    ps.local_tf = tf;
+                    if view.dots_active
+                        && let Some(slot) = ps.slot
+                        && let Some(d) = dots.as_deref_mut()
+                    {
+                        d.set_transform(slot, root_mat * tf.to_matrix());
+                    }
+                }
+                if !view.dots_active
+                    && let Some(&part) = view.parts.get(i)
                     && let Ok((_, mut t, _)) = parts_q.get_mut(part)
+                    && *t != tf
                 {
                     *t = tf;
                 }
             }
             for (i, h) in changes.meshes {
-                if let Some(&part) = view.parts.get(i)
+                if let Some(ps) = view.part_states.get_mut(i)
+                    && ps.mesh != h
+                {
+                    ps.mesh = h.clone();
+                    if view.dots_active
+                        && let Some(slot) = ps.slot
+                        && let Some(d) = dots.as_deref_mut()
+                        && let Some(mid) = d.mesh_id(h.id())
+                    {
+                        d.set_mesh(slot, mid);
+                    }
+                }
+                if !view.dots_active
+                    && let Some(&part) = view.parts.get(i)
                     && let Ok((mut m, _, _)) = parts_q.get_mut(part)
+                    && m.0 != h
                 {
                     m.0 = h;
                 }
             }
         }
         // Turrets turned to the sim's yaw, raised by the view's own pitch
-        // (453130 / 4521D0).
-        let frame_dt = if battle.paused { 0.0 } else { time.delta_secs() * battle.speed };
-        let tdefs = &world.data.def(actor.def).turrets;
-        for (i, t) in view.look.turrets.iter_mut().enumerate() {
-            let Some(t) = t else { continue };
-            let rel = view::turret_turn(world, actor.id, i, alpha).unwrap_or(0.0);
-            if let Some(td) = tdefs.get(i) {
-                // The pitch toward the combat target from the turret's pivot.
-                let want = actor.combat.target.and_then(|tg| world.actors.get(tg as usize)).map(|tg| {
-                    let pivot = model.transform_point3(t.pivot());
-                    let d = tg.pos - pivot;
-                    d.z.atan2(d.truncate().length().max(1e-4))
-                });
-                t.step_pitch(td, want, frame_dt);
-            }
-            let pitch_moved = (t.pitch - t.shown_pitch).abs() > 1e-4;
-            if log_now && actor.combat.target.is_some() {
-                let target = actor.combat.target.and_then(|t| world.actors.get(t as usize)).map(|t| t.pos.truncate() - actor.pos.truncate());
-                let want = target.map(|d| (d.y.atan2(d.x) - actor.facing).to_degrees().rem_euclid(360.0));
-                info!("turret: actor {} {} turret {i} at {:.1} deg from the hull, target at {:?} deg, {:?}", actor.id, world.data.def(actor.def).id, rel.to_degrees().rem_euclid(360.0), want, actor.activity);
-            }
-            if (rel - t.shown).abs() > 1e-4 || t.shown.is_nan() || pitch_moved {
-                t.shown = rel;
-                t.shown_pitch = t.pitch;
-                let tf = t.transform(rel, t.pitch);
-                for &p in &t.parts {
-                    if let Some(&part) = view.parts.get(p)
-                        && let Ok((_, mut pt, _)) = parts_q.get_mut(part)
-                    {
-                        *pt = tf;
-                    }
+        // (453130 / 4521D0). Skip when off-screen.
+        if in_view && !view.look.turrets.is_empty() {
+            let tdefs = &world.data.def(actor.def).turrets;
+            for (i, t) in view.look.turrets.iter_mut().enumerate() {
+                let Some(t) = t else { continue };
+                let rel = view::turret_turn(world, actor.id, i, alpha).unwrap_or(0.0);
+                if let Some(td) = tdefs.get(i) {
+                    // The pitch toward the combat target from the turret's pivot.
+                    let want = actor.combat.target.and_then(|tg| world.actors.get(tg as usize)).map(|tg| {
+                        let pivot = model.transform_point3(t.pivot());
+                        let d = tg.pos - pivot;
+                        d.z.atan2(d.truncate().length().max(1e-4))
+                    });
+                    t.step_pitch(td, want, frame_dt);
                 }
-                for (se, path) in &view.shadow_parts {
-                    if path.iter().any(|n| n == &t.node)
-                        && let Ok((_, mut pt, _)) = parts_q.get_mut(*se)
-                    {
-                        *pt = tf;
+                let pitch_moved = (t.pitch - t.shown_pitch).abs() > 1e-4;
+                if log_now && actor.combat.target.is_some() {
+                    let target = actor.combat.target.and_then(|t| world.actors.get(t as usize)).map(|t| t.pos.truncate() - actor.pos.truncate());
+                    let want = target.map(|d| (d.y.atan2(d.x) - actor.facing).to_degrees().rem_euclid(360.0));
+                    info!("turret: actor {} {} turret {i} at {:.1} deg from the hull, target at {:?} deg, {:?}", actor.id, world.data.def(actor.def).id, rel.to_degrees().rem_euclid(360.0), want, actor.activity);
+                }
+                if (rel - t.shown).abs() > 1e-4 || t.shown.is_nan() || pitch_moved {
+                    t.shown = rel;
+                    t.shown_pitch = t.pitch;
+                    let tf = t.transform(rel, t.pitch);
+                    let world_tf = root_mat * tf.to_matrix();
+                    for &p in &t.parts {
+                        if let Some(ps) = view.part_states.get_mut(p)
+                            && ps.local_tf != tf
+                        {
+                            ps.local_tf = tf;
+                            if view.dots_active
+                                && let Some(slot) = ps.slot
+                                && let Some(d) = dots.as_deref_mut()
+                            {
+                                d.set_transform(slot, world_tf);
+                            }
+                        }
+                        if !view.dots_active
+                            && let Some(&part) = view.parts.get(p)
+                            && let Ok((_, mut pt, _)) = parts_q.get_mut(part)
+                            && *pt != tf
+                        {
+                            *pt = tf;
+                        }
+                    }
+                    for sp in &mut view.shadow_states {
+                        if sp.path.iter().any(|n| n == &t.node) && sp.local_tf != tf {
+                            sp.local_tf = tf;
+                            if view.dots_active
+                                && let Some(slot) = sp.slot
+                                && let Some(d) = dots.as_deref_mut()
+                            {
+                                d.set_transform(slot, world_tf);
+                            }
+                        }
+                    }
+                    if !view.dots_active {
+                        for (se, path) in &view.shadow_parts {
+                            if path.iter().any(|n| n == &t.node)
+                                && let Ok((_, mut pt, _)) = parts_q.get_mut(*se)
+                                && *pt != tf
+                            {
+                                *pt = tf;
+                            }
+                        }
                     }
                 }
             }
@@ -2485,77 +3807,178 @@ pub fn sync_actors(
         // An aircraft in its hangar: every part hidden (the fog system owns
         // the root's visibility); released, the parts come back and the
         // equipment state below is applied again.
-        let hangar = in_hangar(world, actor.id);
-        if hangar || view.look.in_hangar {
-            for p in &view.parts {
-                if let Ok((_, _, mut v)) = parts_q.get_mut(*p) {
-                    let want = if hangar { Visibility::Hidden } else { Visibility::Inherited };
-                    if *v != want {
-                        *v = want;
+        if tick_changed || view.look.in_hangar || just_setup {
+            let hangar = in_hangar(world, actor.id);
+            if hangar || view.look.in_hangar {
+                let want = if hangar { Visibility::Hidden } else { Visibility::Inherited };
+                let local_vis = !hangar;
+                for ps in &mut view.part_states {
+                    ps.local_visible = local_vis;
+                    if view.dots_active
+                        && let Some(slot) = ps.slot
+                        && let Some(d) = dots.as_deref_mut()
+                    {
+                        d.set_visible(slot, view.dots_parent_visible && local_vis);
                     }
                 }
+                if !view.dots_active {
+                    for p in &view.parts {
+                        if let Ok((_, _, mut v)) = parts_q.get_mut(*p) && *v != want {
+                            *v = want;
+                        }
+                    }
+                }
+                if !hangar {
+                    view.look.applied = None;
+                }
+                view.look.in_hangar = hangar;
             }
-            if !hangar {
-                view.look.applied = None;
-            }
-            view.look.in_hangar = hangar;
         }
         // A paratrooper's fall: the stance's AspectFalling is a model of its own, soldier
         // and parachute, with `disable_animations` (template_aspect_aa.tgi); the
         // WhenLeave parachute_close plays where it ends.
-        let falling = aa_play::transport::is_falling(world, actor.id);
-        if falling && view.look.falling.is_none()
-            && let Some(path) = tables.as_deref().and_then(|t| t.actors.get(&world.data.def(actor.def).id.to_ascii_lowercase())).and_then(|fx| aspect_model(fx, "falling"))
-            && let Some(Some(m)) = library.animated.get(path, view.look.team, &mut meshes, &mut materials, &mut images)
-        {
-            let mut parts = Vec::new();
-            for (frames, material) in m.parts.iter() {
-                if let Some(first) = frames.first() {
-                    parts.push(commands.spawn((Mesh3d(first.clone()), MeshMaterial3d(material.clone()), ChildOf(entity))).id());
-                }
-            }
-            view.look.falling = Some(FallingView { model: m, parts, start: world.time, shown: 0 });
-            for p in &view.parts {
-                if let Ok((_, _, mut v)) = parts_q.get_mut(*p) {
-                    *v = Visibility::Hidden;
-                }
-            }
-        }
-        if let Some(f) = view.look.falling.as_mut() {
-            if falling {
-                let shown = crate::effects::anim::frame_at(f.model.frames, f.model.looping, now - f.start);
-                if shown != f.shown {
-                    f.shown = shown;
-                    for (part, (frames, _)) in f.parts.iter().zip(f.model.parts.iter()) {
-                        if let Some(h) = frames.get(shown).or(frames.last())
-                            && let Ok((mut m, _, _)) = parts_q.get_mut(*part)
-                        {
-                            m.0 = h.clone();
+        if tick_changed || view.look.falling.is_some() {
+            let falling = aa_play::transport::is_falling(world, actor.id);
+            if falling && view.look.falling.is_none()
+                && let Some(tables) = tables.as_deref()
+                && let Some(path) = library.def_meta(world, tables, actor.def).falling_model.clone()
+                && let Some(Some(m)) = library.animated.get(&path, view.look.team, &mut meshes, &mut materials, &mut images)
+            {
+                let mut parts = Vec::new();
+                let mut part_states = Vec::new();
+                for part in &m.parts {
+                    if let Some(first) = part.frame(0, &mut meshes) {
+                        if should_register {
+                            let mut reg_dots = dots.as_deref_mut();
+                            register_mesh_dots(&mut reg_dots, &first, &meshes);
+                            let mut ps = PartState {
+                                mesh: first.clone(),
+                                material: part.material.clone(),
+                                local_tf: Transform::IDENTITY,
+                                local_visible: true,
+                                base_flags: dots_flags::ACTOR_DEFAULT,
+                                slot: None,
+                            };
+                            if view.dots_active && let Some(d) = dots.as_deref_mut() {
+                                alloc_part_slot(d, &mut ps, root_mat, view.dots_parent_visible, view.last_tint, &meshes, &materials);
+                            }
+                            part_states.push(ps);
+                        }
+                        if !view.dots_active {
+                            parts.push(commands.spawn((Mesh3d(first), MeshMaterial3d(part.material.clone()), ChildOf(entity))).id());
                         }
                     }
                 }
-            } else {
-                for p in f.parts.drain(..) {
-                    commands.entity(p).despawn();
-                }
-                view.look.falling = None;
-                for p in &view.parts {
-                    if let Ok((_, _, mut v)) = parts_q.get_mut(*p) {
-                        *v = Visibility::Inherited;
+                view.look.falling = Some(FallingView { model: m, parts, part_states, start: world.time, shown: 0 });
+                for ps in &mut view.part_states {
+                    ps.local_visible = false;
+                    if view.dots_active
+                        && let Some(slot) = ps.slot
+                        && let Some(d) = dots.as_deref_mut()
+                    {
+                        d.set_visible(slot, false);
                     }
                 }
-                // (the equipment's parts are hidden again below)
-                view.look.applied = None;
+                if !view.dots_active {
+                    for p in &view.parts {
+                        if let Ok((_, _, mut v)) = parts_q.get_mut(*p) {
+                            *v = Visibility::Hidden;
+                        }
+                    }
+                }
+            }
+            if let Some(f) = view.look.falling.as_mut() {
+                if falling {
+                    if in_view {
+                        let shown = crate::effects::anim::frame_at(f.model.frames, f.model.looping, now - f.start);
+                        if shown != f.shown {
+                            f.shown = shown;
+                            for (i, part) in f.model.parts.iter().enumerate() {
+                                if let Some(h) = part.frame(shown, &mut meshes) {
+                                    if should_register {
+                                        let mut reg_dots = dots.as_deref_mut();
+                                        let mid = register_mesh_dots(&mut reg_dots, &h, &meshes);
+                                        if let Some(ps) = f.part_states.get_mut(i)
+                                            && ps.mesh != h
+                                        {
+                                            ps.mesh = h.clone();
+                                            if view.dots_active
+                                                && let Some(slot) = ps.slot
+                                                && let Some(mid) = mid
+                                                && let Some(d) = dots.as_deref_mut()
+                                            {
+                                                d.set_mesh(slot, mid);
+                                            }
+                                        }
+                                    }
+                                    if !view.dots_active
+                                        && let Some(&pe) = f.parts.get(i)
+                                        && let Ok((mut m, _, _)) = parts_q.get_mut(pe)
+                                        && m.0 != h
+                                    {
+                                        m.0 = h;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    if let Some(d) = dots.as_deref_mut() {
+                        for ps in &mut f.part_states {
+                            if let Some(s) = ps.slot.take() {
+                                d.free_slot(s);
+                            }
+                        }
+                    }
+                    for p in f.parts.drain(..) {
+                        commands.entity(p).despawn();
+                    }
+                    view.look.falling = None;
+                    for ps in &mut view.part_states {
+                        ps.local_visible = true;
+                        if view.dots_active
+                            && let Some(slot) = ps.slot
+                            && let Some(d) = dots.as_deref_mut()
+                        {
+                            d.set_visible(slot, view.dots_parent_visible);
+                        }
+                    }
+                    if !view.dots_active {
+                        for p in &view.parts {
+                            if let Ok((_, _, mut v)) = parts_q.get_mut(*p) {
+                                *v = Visibility::Inherited;
+                            }
+                        }
+                    }
+                    // (the equipment's parts are hidden again below)
+                    view.look.applied = None;
+                }
             }
         }
         // Equipment shown / hidden (FXC_Equipment).
-        if !view.look.in_hangar && !view.look.waiting_aspect && view.look.falling.is_none() && view.look.applied.as_ref() != Some(&view.look.hidden) && !view.look.equipment.is_empty() {
+        if !view.look.in_hangar && !view.look.waiting_aspect && view.look.falling.is_none() && !view.look.equipment.is_empty() && view.look.applied.as_ref() != Some(&view.look.hidden) {
             for (i, eq) in view.look.equipment.iter().enumerate() {
                 let Some(eq) = eq else { continue };
-                if let Some(&part) = view.parts.get(i)
+                let local_vis = !view.look.hidden.contains(eq);
+                if let Some(ps) = view.part_states.get_mut(i)
+                    && ps.local_visible != local_vis
+                {
+                    ps.local_visible = local_vis;
+                    if view.dots_active
+                        && let Some(slot) = ps.slot
+                        && let Some(d) = dots.as_deref_mut()
+                    {
+                        d.set_visible(slot, view.dots_parent_visible && local_vis);
+                    }
+                }
+                if !view.dots_active
+                    && let Some(&part) = view.parts.get(i)
                     && let Ok((_, _, mut v)) = parts_q.get_mut(part)
                 {
-                    *v = if view.look.hidden.contains(eq) { Visibility::Hidden } else { Visibility::Inherited };
+                    let want = if local_vis { Visibility::Inherited } else { Visibility::Hidden };
+                    if *v != want {
+                        *v = want;
+                    }
                 }
             }
             view.look.applied = Some(view.look.hidden.clone());
@@ -2565,22 +3988,59 @@ pub fn sync_actors(
             let h = model.transform_point3(t.truck_hitch);
             let moved = t.state.mirror(h, Vec2::from_angle(facing), alpha);
             let m = t.state.matrix();
-            if let Ok((mut tf, mut vis)) = trailers.get_mut(t.entity) {
-                let next = view::render_transform(m);
+            let next = view::render_transform(m);
+            let tf_changed = t.world_tf != next;
+            if tf_changed {
+                t.world_tf = next;
+            }
+            let dead = matches!(actor.activity, Activity::Dying | Activity::Dead);
+            let alive_vis = !dead;
+            let vis_changed = t.visible != alive_vis;
+            t.visible = alive_vis;
+            let t_root = t.world_tf.to_matrix();
+            if view.dots_active {
+                if (tf_changed || vis_changed) && let Some(d) = dots.as_deref_mut() {
+                    let show = view.dots_parent_visible && t.visible;
+                    for ps in &t.part_states {
+                        if let Some(slot) = ps.slot {
+                            if tf_changed {
+                                d.set_transform(slot, t_root * ps.local_tf.to_matrix());
+                            }
+                            if vis_changed {
+                                d.set_visible(slot, show && ps.local_visible);
+                            }
+                        }
+                    }
+                }
+            } else if let Some(te) = t.entity
+                && let Ok((mut tf, mut vis)) = trailers.get_mut(te)
+            {
                 if *tf != next {
                     *tf = next;
                 }
-                let dead = matches!(actor.activity, Activity::Dying | Activity::Dead);
                 let want = if dead { Visibility::Hidden } else { *visibility };
                 if *vis != want {
                     *vis = want;
                 }
             }
-            if moved && let Some(r) = t.running.as_mut() {
+            if in_view && moved && let Some(r) = t.running.as_mut() {
                 let changes = r.update(m);
                 for (i, tf) in changes.transforms {
-                    if let Some(&part) = t.parts.get(i)
+                    if let Some(ps) = t.part_states.get_mut(i)
+                        && ps.local_tf != tf
+                    {
+                        ps.local_tf = tf;
+                        if view.dots_active
+                            && let Some(slot) = ps.slot
+                            && let Some(d) = dots.as_deref_mut()
+                        {
+                            d.set_transform(slot, t_root * tf.to_matrix());
+                        }
+                    }
+                    if !view.dots_active
+                        && let Some(&part) = t.parts.get(i)
                         && let Ok((_, mut pt, _)) = parts_q.get_mut(part)
+                        && *pt != tf
                     {
                         *pt = tf;
                     }
@@ -2612,9 +4072,9 @@ pub fn sync_actors(
         };
         let team = team_of(world, actor);
         let placement = Placement::of(world, actor);
-        let rig = library.rig(&model, team, &mut meshes, &mut materials, &mut images);
+        let rig = library.rig(&model, team, &mut meshes, &mut materials, &mut images, if should_register { dots.as_deref_mut() } else { None });
         let list = if rig.is_none() {
-            library.static_model(&model, team, &mut meshes, &mut materials, &mut images)
+            library.static_model(&model, team, &mut meshes, &mut materials, &mut images, if should_register { dots.as_deref_mut() } else { None })
         } else {
             None
         };
@@ -2622,74 +4082,177 @@ pub fn sync_actors(
             Some(r) => r.extras.clone(),
             None => library.extras_of(&model),
         };
-        let mut look = Look { model: model.clone(), team, extras, in_hangar: in_hangar(world, actor.id), ..Default::default() };
+        let parent_visible = crate::ui::fog::drawn(&battle, actor.id);
+        let mut look = Look { model: model.clone(), team, extras, in_hangar: in_hangar(world, actor.id), terrain_changes, ..Default::default() };
         if let Some(tables) = tables.as_deref() {
-            set_up(&mut look, actor, world, tables, &mut library, &mut commands, &mut meshes, &mut materials, &mut images, rig.is_some());
-        }
-        // Consume the creation tick's events now. A ready KF can provide
-        // the very first pose, including equipment changes at time zero.
-        let mut pose = Vec::new();
-        if let Some(ch) = look.character.as_mut() {
-            animate_character(ch, actor, world, now, fired.get(&actor.id).copied(), log_characters, &mut look.hidden,
-                rig.is_some(), &model, &mut library, &mut meshes, |frame| pose.extend_from_slice(frame));
+            set_up(
+                &mut look,
+                actor,
+                world,
+                tables,
+                &mut library,
+                &mut commands,
+                &mut meshes,
+                &mut materials,
+                &mut images,
+                rig.is_some(),
+                use_dots,
+                should_register,
+                parent_visible,
+                if should_register { dots.as_deref_mut() } else { None },
+            );
         }
         let sink = if actor.activity == Activity::Dead {
-            corpse_sink(world, actor, tables.as_deref(), alpha)
+            let h = tables.as_deref().map_or(0.0, |t| library.def_meta(world, t, actor.def).size_height);
+            corpse_sink(world, actor, h, alpha)
         } else {
             construction_sink(world, actor, look.construction_raise)
         };
         let drawn = Placement { origin: placement.origin - Vec3::Z * sink, ..placement };
         let model_matrix = drawn.matrix();
         let transform = view::render_transform(model_matrix);
+        let root_mat = transform.to_matrix();
+        let spawn_cull_radius = if look.building { 24.0 } else { 12.0 };
+        let spawn_in_view = cam_frustum.as_ref().is_none_or(|f| {
+            f.intersects_sphere(&Sphere { center: transform.translation.into(), radius: spawn_cull_radius }, true)
+        });
+        look.culled = !spawn_in_view;
+        // Consume the creation tick's events now. A ready KF can provide
+        // the very first pose, including equipment changes at time zero.
+        let mut pose = Vec::new();
+        if let Some(ch) = look.character.as_mut() {
+            let fw = if fired.is_empty() { None } else { fired.get(&actor.id).copied() };
+            animate_character(
+                ch,
+                actor,
+                world,
+                now,
+                true,
+                spawn_in_view,
+                fw,
+                log_characters,
+                &mut look.hidden,
+                rig.is_some(),
+                &model,
+                &mut library,
+                &mut meshes,
+                if should_register { dots.as_deref_mut() } else { None },
+                |frame, _| pose.extend_from_slice(frame),
+            );
+        }
         let mut parts = Vec::new();
         let mut shadow_parts = Vec::new();
-        let parent = commands.spawn((transform, Visibility::default())).id();
+        let mut part_states = Vec::new();
+        let mut shadow_states = Vec::new();
+        let parent_vis_comp = if parent_visible { Visibility::default() } else { Visibility::Hidden };
+        let parent = commands.spawn((transform, parent_vis_comp)).id();
+        actor_map.set(actor.id, parent);
+        let moving_nodes: Vec<String> = tables
+            .as_deref()
+            .and_then(|t| library.def_meta(world, t, actor.def).fx.as_deref())
+            .map(|fx| {
+                fx.turrets
+                    .iter()
+                    .map(|ids| tables.as_deref().and_then(|t| t.bones.get(ids)).unwrap_or(ids).to_ascii_lowercase())
+                    .collect()
+            })
+            .unwrap_or_default();
         let shadow_helpers = (rig.is_none() && def.class == Some(DefClass::Building))
-            .then(|| library.shadow_model(&model, &mut meshes))
+            .then(|| library.shadow_model(&model, &moving_nodes, &mut meshes, if should_register { dots.as_deref_mut() } else { None }))
             .flatten();
         let use_shadow_helpers = shadow_helpers.as_ref().is_some_and(|s| !s.is_empty());
-        let mut add = |mesh: &Handle<Mesh>, material: &Handle<OriginalMaterial>| {
-            let vis = look.initial_visibility(parts.len());
-            let mut e = commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()), vis, ChildOf(parent)));
-            if use_shadow_helpers {
-                e.insert(bevy::light::NotShadowCaster);
+        let base_flags = if use_shadow_helpers { dots_flags::ACTOR_NO_SHADOW_CASTER } else { dots_flags::ACTOR_DEFAULT };
+        let mut part_idx = 0usize;
+        let mut add = |mesh: &Handle<Mesh>, material: &Handle<OriginalMaterial>, dots_arg: &mut Option<&mut DotsSceneBridge>, meshes_arg: &Assets<Mesh>| {
+            let vis = look.initial_visibility(part_idx);
+            part_idx += 1;
+            let local_visible = vis != Visibility::Hidden;
+            if should_register {
+                let mut ps = PartState {
+                    mesh: mesh.clone(),
+                    material: material.clone(),
+                    local_tf: Transform::IDENTITY,
+                    local_visible,
+                    base_flags,
+                    slot: None,
+                };
+                if use_dots && let Some(d) = dots_arg.as_deref_mut() {
+                    alloc_part_slot(d, &mut ps, root_mat, parent_visible, None, meshes_arg, &materials);
+                }
+                part_states.push(ps);
             }
-            parts.push(e.id());
+            if !use_dots {
+                let mut e = commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()), vis, ChildOf(parent)));
+                if use_shadow_helpers {
+                    e.insert(bevy::light::NotShadowCaster);
+                }
+                parts.push(e.id());
+            }
         };
         if let Some(rig) = &rig {
             let fallback = pose.is_empty().then(|| {
                 let (clip, t, mode) = rig.clip_for(actor.id, animation_activity(actor), actor.activity_since, now, death_clip(world, actor), object(actor.id))
                     .unwrap_or((0, 0.0, PlaybackMode::Clamp));
-                rig.frame(clip, t, mode, &mut meshes)
+                rig.frame(clip, t, mode, &mut meshes, if should_register { dots.as_deref_mut() } else { None })
             }).flatten();
+            let mut dots_arg = if should_register { dots.as_deref_mut() } else { None };
             for (mesh, material) in fallback.as_deref().unwrap_or(&pose).iter().zip(&rig.materials) {
-                add(mesh, material);
+                add(mesh, material, &mut dots_arg, &meshes);
             }
         } else if let Some(list) = list {
+            let mut dots_arg = if should_register { dots.as_deref_mut() } else { None };
             for (i, (mesh, material)) in list.iter().enumerate() {
-                add(pose.get(i).unwrap_or(mesh), material);
+                add(pose.get(i).unwrap_or(mesh), material, &mut dots_arg, &meshes);
             }
         }
         if let Some(helpers) = shadow_helpers {
             let shadow_vis = if look.in_hangar || look.waiting_aspect { Visibility::Hidden } else { Visibility::Inherited };
+            let shadow_local = shadow_vis != Visibility::Hidden;
             for (mesh, path) in helpers.iter() {
-                let se = commands
-                    .spawn((
-                        Mesh3d(mesh.clone()),
-                        MeshMaterial3d(crate::look::SHADOW_ONLY_MATERIAL.clone()),
-                        bevy::light::NotShadowReceiver,
-                        shadow_vis,
-                        ChildOf(parent),
-                    ))
-                    .id();
-                shadow_parts.push((se, path.clone()));
+                if should_register {
+                    let mut sp = ShadowPartState {
+                        mesh: mesh.clone(),
+                        path: path.clone(),
+                        local_tf: Transform::IDENTITY,
+                        local_visible: shadow_local,
+                        slot: None,
+                    };
+                    if use_dots && let Some(d) = dots.as_deref_mut() {
+                        alloc_shadow_slot(d, &mut sp, root_mat, parent_visible, &meshes);
+                    }
+                    shadow_states.push(sp);
+                }
+                if !use_dots {
+                    let se = commands
+                        .spawn((
+                            Mesh3d(mesh.clone()),
+                            MeshMaterial3d(crate::look::SHADOW_ONLY_MATERIAL.clone()),
+                            bevy::light::NotShadowReceiver,
+                            shadow_vis,
+                            ChildOf(parent),
+                        ))
+                        .id();
+                    shadow_parts.push((se, path.clone()));
+                }
             }
         }
+        let pick_proxy = if use_dots {
+            let aabb = library.model_aabb(&model);
+            Some(commands.spawn((aabb, Transform::IDENTITY, ChildOf(parent))).id())
+        } else {
+            None
+        };
         commands.entity(parent).insert(ActorView {
             id: actor.id,
             rig,
             parts,
             shadow_parts,
+            dots_active: use_dots,
+            dots_parent_visible: parent_visible,
+            last_tint: None,
+            pick_proxy,
+            part_states,
+            shadow_states,
             prev: placement,
             cur: placement,
             pose: drawn,
@@ -2698,8 +4261,9 @@ pub fn sync_actors(
             look,
         });
     }
+    library.fired_buf = fired;
     let spawn_ms = spawn_started.elapsed().as_secs_f32() * 1000.0;
-    if spawn_ms > 20.0 && std::env::var_os("AA_BEVY_FX_FRAMES").is_some() {
+    if spawn_ms > 20.0 && fx_frames_enabled() {
         info!("battle_view: {new_count} new actor views in {spawn_ms:.0} ms");
     }
     for f in library.failures.drain(..) {
@@ -2733,11 +4297,16 @@ pub struct GhostView {
 pub fn draw_ghost(
     mut commands: Commands,
     ghost: Option<Res<crate::ui::placement::Ghost>>,
-    battle: Option<Res<Battle>>,
-    library: Option<ResMut<Library>>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<OriginalMaterial>>,
-    mut images: ResMut<Assets<Image>>,
+    (battle, library): (Option<Res<Battle>>, Option<ResMut<Library>>),
+    (render_mode, mut dots): (
+        Option<Res<crate::render_mode::RenderModeState>>,
+        Option<ResMut<DotsSceneBridge>>,
+    ),
+    (mut meshes, mut materials, mut images): (
+        ResMut<Assets<Mesh>>,
+        ResMut<Assets<OriginalMaterial>>,
+        ResMut<Assets<Image>>,
+    ),
     mut state: Local<GhostView>,
     mut roots: Query<(&mut Transform, &mut Visibility), Without<ActorView>>,
     mut mats: Query<&mut MeshMaterial3d<OriginalMaterial>, Without<ActorView>>,
@@ -2770,7 +4339,10 @@ pub fn draw_ghost(
         state.shown = None;
         state.key = None;
         let Some(model) = world.data.def(g.def).model.clone() else { return };
-        let Some(parts) = library.static_model(&model, team, &mut meshes, &mut materials, &mut images) else { return };
+        let should_register = render_mode
+            .as_deref()
+            .is_some_and(crate::render_mode::RenderModeState::should_register_dots_assets);
+        let Some(parts) = library.static_model(&model, team, &mut meshes, &mut materials, &mut images, if should_register { dots.as_deref_mut() } else { None }) else { return };
         let parent = commands.spawn((Transform::default(), Visibility::Hidden)).id();
         for (mesh, material) in parts.iter() {
             let Some(base) = materials.get(material).cloned() else { continue };
@@ -3115,7 +4687,7 @@ mod blend_tests {
 
     #[test]
     fn pose_sampling_uses_subticks_and_preserves_authored_loop_length() {
-        let clip = KfClip { frames: vec![Vec::new(); 20], duration: 1.0 };
+        let clip = KfClip::from_handles(vec![Vec::new(); 20], 1.0);
         let mut shown = Vec::new();
         // At 64 Hz rendering each simulation tick spans four frames.
         for frame in 0..64 {
@@ -3124,10 +4696,64 @@ mod blend_tests {
         }
         shown.dedup();
         assert_eq!(shown, (0..20).collect::<Vec<_>>());
-        let short = KfClip { frames: vec![Vec::new(); 8], duration: 0.375 };
+        let short = KfClip::from_handles(vec![Vec::new(); 8], 0.375);
         assert_eq!(short.frame_at(true, 0.375), 0);
         assert_eq!(short.frame_at(true, 0.375 * 31.0 + 0.125), 2);
         assert_eq!(short.frame_at(false, 0.375), 7);
+    }
+
+    #[test]
+    fn kf_clip_uploads_frames_lazily_and_pose_quantization_canonicalizes_quats() {
+        let tri = || {
+            let mut m = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
+            m.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+            m.insert_indices(Indices::U32(vec![0, 1, 2]));
+            m
+        };
+        let mut meshes = Assets::<Mesh>::default();
+        let mut dots = DotsSceneBridge::default();
+        let clip = KfClip::from_decoded(vec![vec![tri(), tri()], vec![tri(), tri()], vec![tri(), tri()]], 0.15);
+        assert_eq!(meshes.len(), 0);
+        let f1 = clip.frame(1, &mut meshes, Some(&mut dots)).unwrap();
+        assert_eq!(f1.len(), 2);
+        assert_eq!(meshes.len(), 2);
+        assert!(dots.mesh_id(f1[0].id()).is_some());
+        assert!(dots.mesh_id(f1[1].id()).is_some());
+        let f1_again = clip.frame(1, &mut meshes, Some(&mut dots)).unwrap();
+        assert_eq!(f1[0].id(), f1_again[0].id());
+        assert_eq!(meshes.len(), 2);
+        let f2 = clip.frame(2, &mut meshes, Some(&mut dots)).unwrap();
+        assert_eq!(meshes.len(), 4);
+        assert!(dots.mesh_id(f2[0].id()).is_some());
+
+        // Exercise PartState -> DotsSceneBridge slot allocation, visibility, tint, and free.
+        let mut materials = Assets::<OriginalMaterial>::default();
+        let mat_handle = materials.add(standard(&aa_assets::Material::default(), None));
+        let mut ps = PartState {
+            mesh: f1[0].clone(),
+            material: mat_handle,
+            local_tf: Transform::IDENTITY,
+            local_visible: true,
+            base_flags: dots_flags::ACTOR_DEFAULT,
+            slot: None,
+        };
+        alloc_part_slot(&mut dots, &mut ps, Mat4::from_translation(Vec3::new(10.0, 0.0, -5.0)), true, Some(([0.5, 0.5, 0.5], [1.0, 0.0, 0.0, 0.5])), &meshes, &materials);
+        let slot = ps.slot.expect("slot allocated");
+        assert_eq!(dots.resident_count(), 1);
+        dots.set_visible(slot, false);
+        apply_tint_to_slot(&mut dots, slot, None);
+        dots.free_slot(slot);
+        assert_eq!(dots.resident_count(), 0);
+
+        // Opposite-sign quaternions represent the same rotation and must hash identically.
+        let q = Quat::from_rotation_y(0.75).normalize();
+        let neg_q = Quat::from_xyzw(-q.x, -q.y, -q.z, -q.w);
+        assert_eq!(quantize_trs((Vec3::new(1.0, 2.0, 3.0), q, 1.0)), quantize_trs((Vec3::new(1.0, 2.0, 3.0), neg_q, 1.0)));
+        // Sub-millimeter noise collapses to the same quantized key.
+        assert_eq!(
+            quantize_trs((Vec3::new(1.0, 2.0, 3.0), q, 1.0)),
+            quantize_trs((Vec3::new(1.0005, 1.9996, 3.0004), q, 1.0))
+        );
     }
 
     #[test]
@@ -3300,7 +4926,7 @@ mod blend_tests {
         assert_eq!(anim.at_time.iter().map(|c| c.ids.as_str()).collect::<Vec<_>>(), ["first", "second", "last"]);
         assert_eq!(fx.view.animations[0].at_time[0].ids, "last");
         let mut ch = Character::new(def, 0, 0.0);
-        ch.ready_clip = Some(Arc::new(KfClip { frames: vec![Vec::new()], duration: 1.0 }));
+        ch.ready_clip = Some(Arc::new(KfClip::from_handles(vec![Vec::new()], 1.0)));
         ch.ready_frame = Some(0);
         ch.switch(Some(anim), Mode::Idle, 1.0, &mut HashSet::new());
         assert!(ch.ready_clip.is_none() && ch.ready_frame.is_none());
@@ -3438,5 +5064,78 @@ mod blend_tests {
             }
             eprintln!("{folder} KFs driving bones the idle does not: {extra:?}");
         }
+    }
+
+    #[test]
+    fn static_model_does_not_merge_wheeled_or_animated_models() {
+        let plain_part = |path: &[&str], eq: Option<&str>| view::PartInfo {
+            path: path.iter().map(|s| s.to_string()).collect(),
+            tread: None,
+            equipment: eq.map(str::to_string),
+            origin: Vec3::ZERO,
+        };
+        let dummy_bind = view::NodeBind { pivot: Mat4::IDENTITY, r0: Mat3::IDENTITY, global: Mat4::IDENTITY };
+
+        // None extras -> never merge blindly.
+        assert!(!can_merge_static_parts(2, None));
+        // Single mesh -> no need to merge.
+        let single = Extras {
+            info: view::ModelInfo { parts: vec![plain_part(&["root", "body"], None)], nodes: HashMap::new() },
+            treads: Vec::new(),
+        };
+        assert!(!can_merge_static_parts(1, Some(&single)));
+
+        // Plain multi-mesh static building -> safe to merge.
+        let plain_building = Extras {
+            info: view::ModelInfo {
+                parts: vec![plain_part(&["scene root", "walls"], None), plain_part(&["scene root", "roof"], None)],
+                nodes: [("scene root".to_string(), dummy_bind), ("walls".to_string(), dummy_bind)].into_iter().collect(),
+            },
+            treads: Vec::new(),
+        };
+        assert!(can_merge_static_parts(2, Some(&plain_building)));
+
+        // Mismatched parts count -> unsafe.
+        assert!(!can_merge_static_parts(3, Some(&plain_building)));
+
+        // Animated node names in part path -> unsafe.
+        for bad in ["wheelback", "wheelfrontleft", "turret", "tire", "trackleft", "bip01", "propeller", "rotor", "barrel", "hitch"] {
+            let mut info = plain_building.info.clone();
+            info.parts[1] = plain_part(&["scene root", bad], None);
+            assert!(!can_merge_static_parts(2, Some(&Extras { info, treads: Vec::new() })), "should not merge part path containing {bad}");
+
+            let mut info = plain_building.info.clone();
+            info.nodes.insert(bad.to_string(), dummy_bind);
+            assert!(!can_merge_static_parts(2, Some(&Extras { info, treads: Vec::new() })), "should not merge model with node {bad}");
+        }
+
+        // Equipment-tagged part -> unsafe.
+        let mut info = plain_building.info.clone();
+        info.parts[0] = plain_part(&["scene root", "crate"], Some("eq_cargo"));
+        assert!(!can_merge_static_parts(2, Some(&Extras { info, treads: Vec::new() })));
+    }
+
+    #[test]
+    fn german_truck_keeps_unmerged_wheel_parts() {
+        let Some(root) = crate::effects::reconstruction_root() else {
+            eprintln!("german truck test skipped: no original data");
+            return;
+        };
+        let store = crate::preload::store(&root).unwrap();
+        let data = root.join("assets/original/Data");
+        let rel = "Units/GER/GERTruck/GERTruck.NIF";
+        let model = store.load_model(rel).expect("load GERTruck.NIF").prepare_serial().expect("prepare GERTruck.NIF");
+        let drawn: Vec<&aa_assets::PreparedMesh> = model.meshes.iter().filter(|m| !m.indices.is_empty()).collect();
+        assert!(drawn.len() > 1, "expected multi-part GERTruck.NIF");
+        let nif_bytes = std::fs::read(crate::effects::bones::find_file(&data, rel).expect("find GERTruck.NIF")).expect("read GERTruck.NIF");
+        let nif = aa_formats::nif::load(&nif_bytes).expect("parse GERTruck.NIF");
+        let info = view::model_info(&nif, &drawn);
+        assert!(
+            info.nodes.keys().any(|n| n.contains("wheelback") || n.contains("wheelfront")),
+            "expected wheel bones in GERTruck.NIF: {:?}",
+            info.nodes.keys().collect::<Vec<_>>()
+        );
+        let extras = Extras { info, treads: Vec::new() };
+        assert!(!can_merge_static_parts(drawn.len(), Some(&extras)));
     }
 }

@@ -1037,8 +1037,20 @@ impl Custom {
 
     /// First open seat on the selected team, or the empty kingdom for the
     /// observer header. The selection is in visible team order.
-    pub fn selected_net_team_seat(&self) -> Option<String> {
-        let aa_ui::staging::SelectedSlot::Team(team) = self.staging.as_ref()?.selected_slot()? else { return None };
+    /// The team a `StagingMoveToTeam` command is for. The Modern lobby has a button in every team's
+    /// header and names its team (`StagingMoveToTeam 1`); the original's one button takes the selected header.
+    fn command_team(&self, cmd: &str) -> Option<usize> {
+        if let Some(team) = cmd.strip_prefix("StagingMoveToTeam ") {
+            return team.trim().parse().ok();
+        }
+        match self.staging.as_ref()?.selected_slot()? {
+            aa_ui::staging::SelectedSlot::Team(team) => Some(team),
+            _ => None,
+        }
+    }
+
+    pub fn net_team_seat(&self, cmd: &str) -> Option<String> {
+        let team = self.command_team(cmd)?;
         if team == self.state.teams.len() {
             return (self.state.observers_allowed && self.state.local_has_kingdom).then(String::new);
         }
@@ -1475,8 +1487,8 @@ impl Custom {
                 }
                 Some(Action::None)
             }
-            "StagingMoveToTeam" => {
-                if let Some(aa_ui::staging::SelectedSlot::Team(team_i)) = self.staging.as_ref().and_then(|st| st.selected_slot())
+            _ if cmd == "StagingMoveToTeam" || cmd.starts_with("StagingMoveToTeam ") => {
+                if let Some(team_i) = self.command_team(cmd)
                     && let Some(s) = self.session.as_mut()
                 {
                     let mut active_team = 0usize;

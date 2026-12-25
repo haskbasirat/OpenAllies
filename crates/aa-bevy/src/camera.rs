@@ -45,6 +45,7 @@
 //! Native coordinates (X/Y ground, Z up) map to render as (x, z, -y)
 //! (`battle_view::to_render`).
 use crate::session::Battle;
+use crate::visual_settings::VisualSettings;
 use bevy::camera::CameraProjection;
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
@@ -84,6 +85,33 @@ pub const PITCH_MIN_DEG: f32 = 10.0;
 /// AVars.tgi CameraZoomMin / CameraZoomMax: the cutscene's range (0x6FEA20).
 pub const ZOOM_SCRIPT_MIN: f32 = 0.1;
 pub const ZOOM_SCRIPT_MAX: f32 = 1.5;
+
+/// Modern 3D RTS perspective constants (`VisualSettings::camera_pov == StyleMode::Modern`).
+pub const MODERN_NEAR: f32 = 0.8;
+pub const MODERN_FAR: f32 = 1200.0;
+pub const MODERN_ZOOM_MIN: f32 = 0.55;
+pub const MODERN_ZOOM_MAX: f32 = 2.35;
+pub const MODERN_BASE_DISTANCE: f32 = 50.0;
+/// Fixed comfortable Modern RTS pitch angle: zooming in/out ONLY changes eye distance
+/// (`modern_eye_distance`) and NEVER auto-tilts camera pitch.
+pub const MODERN_DEFAULT_PITCH_DEG: f32 = 42.0;
+pub const MODERN_PITCH_MIN_DEG: f32 = 18.0;
+pub const MODERN_PITCH_MAX_DEG: f32 = 74.0;
+
+/// Steady Modern RTS base pitch in radians (constant across all zoom levels so
+/// scrolling in/out never auto-tilts the camera).
+pub fn modern_curve_pitch_rad(_zoom: f32) -> f32 {
+    MODERN_DEFAULT_PITCH_DEG.to_radians()
+}
+
+/// Calibrated Modern 3D camera eye distance from target so ground framing feels natural
+/// across the `32..=55` deg vertical FOV range.
+pub fn modern_eye_distance(zoom: f32, fov_v_deg: f32) -> f32 {
+    let ref_tan = (40.0f32.to_radians() * 0.5).tan();
+    let cur_tan = (fov_v_deg.clamp(32.0, 55.0).to_radians() * 0.5).tan().max(0.1);
+    let fov_comp = (ref_tan / cur_tan).powf(0.65);
+    zoom * MODERN_BASE_DISTANCE * fov_comp
+}
 
 /// The kingdom's start location (native ground point): Kingdom+1F8, the
 /// start-location thing of its map slot, whose position 4F61A0
@@ -127,6 +155,23 @@ pub struct NativeCamera {
     /// scroller (0x5E0570 -> 0x5CC7C0 clears its key bits; a held key does not
     /// repeat into BeginScroll): they scroll again only once pressed anew.
     dropped_keys: u32,
+    /// Active camera mode mirrored from `VisualSettings` so `eye()` matches the active frustum.
+    modern_active: bool,
+    modern_fov_deg: f32,
+    /// Smooth damped Modern targets (bypassed in Legacy mode).
+    goal_target: Vec2,
+    goal_zoom: f32,
+    goal_yaw: f32,
+    pitch_offset: f32,
+    goal_pitch_offset: f32,
+    /// Modern 2D free orbit + pitch tilt drag state (Middle-drag or Alt+Left-drag).
+    modern_drag: Option<ModernOrbitDrag>,
+}
+
+#[derive(Clone, Debug)]
+struct ModernOrbitDrag {
+    last: Option<Vec2>,
+    via_alt_left: bool,
 }
 
 /// Camera+2C4..+338 of 0x701110.
@@ -252,10 +297,16 @@ impl NativeCamera {
         Vec3::new(y.sin() * p.cos(), y.cos() * p.cos(), -p.sin())
     }
     /// 0x6FF220 keeps the distance of the reset (CameraHeight / sin of the
-    /// CameraPitch, 0x700E30) whatever pitch comes later.
+    /// CameraPitch, 0x700E30) whatever pitch comes later. In Modern POV, uses
+    /// calibrated 3D perspective eye distance so buildings and terrain have rich depth.
     pub fn eye(&self) -> Vec3 {
-        let base = HEIGHT / PITCH_DEG.to_radians().sin();
-        self.target - self.view_dir_now() * (self.zoom * base)
+        let dist = if self.modern_active {
+            modern_eye_distance(self.zoom, self.modern_fov_deg)
+        } else {
+            let base = HEIGHT / PITCH_DEG.to_radians().sin();
+            self.zoom * base
+        };
+        self.target - self.view_dir_now() * dist
     }
     /// LookAt (0x6FF130) through the map clamp (0x6FEDB0).
     pub fn look_at(&mut self, p: Vec2, pad: f32) {
@@ -264,43 +315,101 @@ impl NativeCamera {
         let y = if self.map.y > pad { p.y.clamp(half, self.map.y - half) } else { p.y };
         self.target.x = x;
         self.target.y = y;
+        self.goal_target = Vec2::new(x, y);
+    }
+
+    fn clamp_ground(&self, p: Vec2, pad: f32) -> Vec2 {
+        let half = pad * 0.5;
+        let x = if self.map.x > pad { p.x.clamp(half, self.map.x - half) } else { p.x };
+        let y = if self.map.y > pad { p.y.clamp(half, self.map.y - half) } else { p.y };
+        Vec2::new(x, y)
+    }
+
+    /// Reset Modern orbit/pitch/zoom goals back to default angle smoothly.
+    pub fn reset_modern_angles(&mut self) {
+        self.goal_yaw = YAW_DEG.to_radians();
+        self.goal_pitch_offset = 0.0;
+        self.goal_zoom = ZOOM_DEFAULT;
+        self.scale_zoom = ZOOM_DEFAULT;
     }
 }
 
-/// The original frustum: horizontal FOV 15 deg, vertical extent
-/// tan(FOV/2) * 0.75 (aspect fixed at 4:3, not adapted to the window).
+/// Battlefield & portrait projection:
+/// - `NativeProjection::new()` / `fixed()` keep the original 15 deg horizontal FOV
+///   and fixed 4:3 aspect ratio (matching Legacy AA.exe and authored NIF cameras).
+/// - `NativeProjection::modern(fov_v_deg, aspect)` uses true vertical 3D perspective
+///   FOV and dynamically adapts to the window's true aspect ratio with zero stretching.
 #[derive(Clone, Debug)]
-pub struct NativeProjection(PerspectiveProjection);
+pub struct NativeProjection {
+    proj: PerspectiveProjection,
+    adapt_aspect: bool,
+}
 
 impl NativeProjection {
     /// The renderer may stretch a native camera's output to a UI rectangle.
     /// Keep its authored frustum independent of that rectangle's dimensions.
     pub fn fixed(projection: PerspectiveProjection) -> Self {
-        Self(projection)
+        Self { proj: projection, adapt_aspect: false }
     }
 
     pub fn new() -> Self {
         let h = (FOV_DEG.to_radians() * 0.5).tan();
         let fov_v = 2.0 * (h * 0.75).atan();
-        Self(PerspectiveProjection { fov: fov_v, aspect_ratio: 4.0 / 3.0, near: NEAR, far: FAR, ..default() })
+        Self {
+            proj: PerspectiveProjection { fov: fov_v, aspect_ratio: 4.0 / 3.0, near: NEAR, far: FAR, ..default() },
+            adapt_aspect: false,
+        }
+    }
+
+    /// Unstretched Modern 3D RTS perspective frustum using true window aspect ratio.
+    pub fn modern(fov_v_deg: f32, aspect_ratio: f32) -> Self {
+        let aspect = if aspect_ratio.is_finite() && aspect_ratio > 0.25 {
+            aspect_ratio
+        } else {
+            16.0 / 9.0
+        };
+        Self {
+            proj: PerspectiveProjection {
+                fov: fov_v_deg.clamp(32.0, 55.0).to_radians(),
+                aspect_ratio: aspect,
+                near: MODERN_NEAR,
+                far: MODERN_FAR,
+                ..default()
+            },
+            adapt_aspect: true,
+        }
+    }
+
+    pub fn is_modern(&self) -> bool {
+        self.adapt_aspect
+    }
+
+    pub fn aspect_ratio(&self) -> f32 {
+        self.proj.aspect_ratio
+    }
+
+    pub fn fov_radians(&self) -> f32 {
+        self.proj.fov
     }
 }
 
 impl CameraProjection for NativeProjection {
     fn get_clip_from_view(&self) -> Mat4 {
-        self.0.get_clip_from_view()
+        self.proj.get_clip_from_view()
     }
     fn get_clip_from_view_for_sub(&self, sub_view: &bevy::camera::SubCameraView) -> Mat4 {
-        self.0.get_clip_from_view_for_sub(sub_view)
+        self.proj.get_clip_from_view_for_sub(sub_view)
     }
-    fn update(&mut self, _width: f32, _height: f32) {
-        // Neither the 4:3 battlefield nor a NIF's own camera is refitted.
+    fn update(&mut self, width: f32, height: f32) {
+        if self.adapt_aspect && width > 0.0 && height > 0.0 {
+            self.proj.aspect_ratio = width / height;
+        }
     }
     fn far(&self) -> f32 {
-        self.0.far
+        self.proj.far
     }
     fn get_frustum_corners(&self, z_near: f32, z_far: f32) -> [bevy::math::Vec3A; 8] {
-        self.0.get_frustum_corners(z_near, z_far)
+        self.proj.get_frustum_corners(z_near, z_far)
     }
 }
 
@@ -341,22 +450,37 @@ pub enum ScriptRequest {
     Restore,
 }
 
-/// Turn the scene's camera into the original camera on its first frame.
+/// Turn the scene's camera into the active battlefield camera on its first frame.
 pub fn attach(
     mut commands: Commands,
     cams: Query<(Entity, &RtsCamera), Without<NativeCamera>>,
     battle: Option<Res<Battle>>,
+    settings: Option<Res<VisualSettings>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
 ) {
+    let modern = settings.as_deref().is_some_and(VisualSettings::modern_camera);
+    let fov_deg = settings.as_deref().map_or(40.0, |s| s.modern_fov_deg);
+    let aspect = windows
+        .single()
+        .ok()
+        .filter(|w| w.height() > 0.0)
+        .map_or(16.0 / 9.0, |w| w.width() / w.height());
     for (e, rts) in &cams {
         let map = battle
             .as_ref()
             .map(|b| Vec2::new(b.world.map.width as f32 * b.world.map.cell_size, b.world.map.height as f32 * b.world.map.cell_size))
             .unwrap_or_else(|| Vec2::new(rts.max.x - rts.min.x, rts.max.y - rts.min.y).abs());
         let target = from_render(rts.home);
-        commands.entity(e).insert((
-            NativeCamera::new(target, map),
-            Projection::custom(NativeProjection::new()),
-        ));
+        let mut cam = NativeCamera::new(target, map);
+        cam.modern_active = modern;
+        cam.modern_fov_deg = fov_deg;
+        let projection = if modern {
+            cam.pitch = MODERN_DEFAULT_PITCH_DEG.to_radians();
+            Projection::custom(NativeProjection::modern(fov_deg, aspect))
+        } else {
+            Projection::custom(NativeProjection::new())
+        };
+        commands.entity(e).insert((cam, projection));
     }
 }
 
@@ -379,6 +503,14 @@ impl NativeCamera {
             shake_velocity: 0.0,
             rotate: None,
             dropped_keys: 0,
+            modern_active: false,
+            modern_fov_deg: 40.0,
+            goal_target: target.truncate(),
+            goal_zoom: ZOOM_DEFAULT,
+            goal_yaw: YAW_DEG.to_radians(),
+            pitch_offset: 0.0,
+            goal_pitch_offset: 0.0,
+            modern_drag: None,
         }
     }
 
@@ -512,6 +644,59 @@ impl NativeCamera {
     }
 }
 
+fn any_editbox_focused(w: &aa_ui::widget::Widget) -> bool {
+    (w.class == aa_ui::widget::WidgetClass::Editbox
+        && w.flags & aa_ui::state::widget_flag::EDIT_FOCUS != 0)
+        || w.children.iter().any(any_editbox_focused)
+}
+
+/// Compute normalized screen-plane pan direction from keyboard (Arrows + optional WASD)
+/// and optional screen-edge cursor position. Keyboard panning works even when `cursor`
+/// is `None`; screen-edge scrolling activates only when `cursor` is `Some`.
+fn modern_pan_input(
+    arrow_held: u32,
+    wasd_held: u32,
+    cursor: Option<(Vec2, Vec2)>,
+    edge_allowed: bool,
+) -> Vec2 {
+    let key_bits = arrow_held | wasd_held;
+    let mut s = Vec2::ZERO;
+    if key_bits & 4 != 0 {
+        s.x -= 1.0;
+    }
+    if key_bits & 8 != 0 {
+        s.x += 1.0;
+    }
+    if key_bits & 1 != 0 {
+        s.y += 1.0;
+    }
+    if key_bits & 2 != 0 {
+        s.y -= 1.0;
+    }
+    if let Some((c, size)) = cursor.filter(|_| edge_allowed) {
+        if c.x <= 0.0 {
+            s.x = -1.0;
+        }
+        if c.x >= size.x - 1.0 {
+            s.x = 1.0;
+        }
+        if c.y <= 0.0 {
+            s.y = 1.0;
+        }
+        if c.y >= size.y - 1.0 {
+            s.y = -1.0;
+        }
+    }
+    s.normalize_or_zero()
+}
+
+/// Project a normalized screen-plane pan direction onto native ground (X, Y) along `yaw`.
+fn modern_pan_ground_delta(dir: Vec2, yaw: f32, dist: f32) -> Vec2 {
+    let (sy, cy) = yaw.sin_cos();
+    // Native ground forward = (sin yaw, cos yaw), right = (cos yaw, -sin yaw).
+    Vec2::new(dir.x * cy + dir.y * sy, dir.y * cy - dir.x * sy) * dist
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn update(
     time: Res<Time>,
@@ -522,11 +707,19 @@ pub fn update(
     windows: Query<&Window, With<PrimaryWindow>>,
     ground: Option<Res<Ground>>,
     battle: Option<Res<Battle>>,
+    settings: Option<Res<VisualSettings>>,
+    modern_state: Option<Res<crate::ui::modern::ModernUiState>>,
     mut front: Option<ResMut<crate::ui::front::Front>>,
     mut requests: ResMut<CameraRequests>,
-    mut cameras: Query<(&mut NativeCamera, &mut Transform)>,
+    mut cameras: Query<(&mut NativeCamera, &mut Transform, &mut Projection)>,
+    mut last_proj: Local<Option<(bool, u32, u32)>>,
 ) {
     let _profile = crate::frame_profile::span(crate::frame_profile::CAMERA);
+    let modern_pov = settings.as_deref().is_some_and(VisualSettings::modern_camera);
+    let wasd_pan = settings.as_deref().is_some_and(VisualSettings::wasd_pan_active);
+    let modern_fov_deg = settings
+        .as_deref()
+        .map_or(40.0, |s| s.modern_fov_deg.clamp(32.0, 55.0));
     // UVars (Data/UVars.tgi, options-dialog overrides)
     let uv = |name: &str, default: f32| front.as_ref().map(|f| f.ui.uvars.get_f32(name)).filter(|v| v.is_finite() && *v != 0.0).unwrap_or(default);
     let speed = uv("CameraScrollSpeed", 2.0);
@@ -542,8 +735,14 @@ pub fn update(
     let scale_yaw = uv_any("CameraScaleYaw", 10.0);
     let scale_pitch = uv_any("CameraScalePitch", 10.0);
     let rotate_speed = uv_any("CameraRotateSpeed", 0.5);
-    // the UI takes the keyboard while an edit box has focus or a dialog is up
-    let ui_busy = front.as_ref().is_some_and(|f| f.ui.message_box.is_some() || f.hud.as_ref().is_some_and(|h| h.menu_open()));
+    // the UI takes the keyboard while an edit box has focus or a dialog/settings menu is up
+    let ui_busy = front.as_ref().is_some_and(|f| {
+        f.ui.message_box.is_some()
+            || f.options_open()
+            || f.hud.as_ref().is_some_and(|h| h.menu_open())
+            || any_editbox_focused(&f.ui.root)
+    }) || modern_state.as_deref().is_some_and(|m| m.settings_open);
+    let real_dt = time.delta_secs().clamp(0.0001, 0.1);
     let dt_us = (time.delta_secs() * 1.0e6).clamp(10_000.0, 100_000.0);
     let ms = (dt_us / 1000.0).trunc();
     // one 0x5EFCCC "deltazoom" command per wheel message (delta / 1200)
@@ -556,8 +755,15 @@ pub fn update(
         .filter(|n| *n != 0.0)
         .collect();
     let window = windows.single().ok();
+    let aspect = window
+        .filter(|w| w.height() > 0.0)
+        .map_or(16.0 / 9.0, |w| w.width() / w.height());
     let cursor = window.and_then(|w| front.as_ref().and_then(|f| f.pointer.pos).or(w.physical_cursor_position()).map(|c| (c, Vec2::new(w.physical_width() as f32, w.physical_height() as f32))));
     let over_world = front.as_ref().is_none_or(|f| !f.pointer_over_ui);
+    let has_selection = battle.as_ref().is_some_and(|b| !b.selection.is_empty());
+    let proj_key = (modern_pov, modern_fov_deg.to_bits(), aspect.to_bits());
+    let proj_changed = *last_proj != Some(proj_key);
+    *last_proj = Some(proj_key);
     // 0x6FEDB0 -> 0x6FF288: the target stands on the world's HEIGHT_MAP (0x550210),
     // without the mountain overlay.
     let height = |p: Vec2| -> f32 {
@@ -569,7 +775,36 @@ pub fn update(
         }
         ground.as_ref().map(|g| (g.0)(p.x, -p.y)).unwrap_or(0.0)
     };
-    for (mut cam, mut transform) in &mut cameras {
+    for (mut cam, mut transform, mut projection) in &mut cameras {
+        // Keep projection & mode state synchronized live when toggling Modern <-> Legacy.
+        let mode_switched = cam.modern_active != modern_pov;
+        cam.modern_active = modern_pov;
+        cam.modern_fov_deg = modern_fov_deg;
+        if proj_changed || mode_switched {
+            *projection = if modern_pov {
+                Projection::custom(NativeProjection::modern(modern_fov_deg, aspect))
+            } else {
+                Projection::custom(NativeProjection::new())
+            };
+        }
+        if mode_switched {
+            cam.rotate = None;
+            cam.modern_drag = None;
+            if modern_pov {
+                cam.goal_target = cam.target.truncate();
+                cam.goal_zoom = cam.zoom.clamp(MODERN_ZOOM_MIN, MODERN_ZOOM_MAX);
+                cam.goal_yaw = cam.yaw;
+                cam.pitch_offset = 0.0;
+                cam.goal_pitch_offset = 0.0;
+                cam.pitch = MODERN_DEFAULT_PITCH_DEG.to_radians();
+            } else {
+                cam.zoom = cam.zoom.clamp(ZOOM_MIN, ZOOM_MAX);
+                cam.pitch = PITCH_DEG.to_radians();
+                if !free_yaw {
+                    cam.yaw = YAW_DEG.to_radians();
+                }
+            }
+        }
         if !cam.placed {
             // the game starts on the local kingdom's start location
             // (4F61A0 -> 43F0A0 LookAt), else on its first building
@@ -585,15 +820,33 @@ pub fn update(
             // clamped to the gameplay range (Data/UVars.tgi holds 0.5, so a
             // fresh profile opens at 0.7; the QA profile holds 2.1)
             if let Some(s) = scale_zoom_uvar {
-                cam.set_zoom_7005f0(s);
+                if modern_pov {
+                    // Open Modern battles at an inviting tactical zoom (default ~1.0)
+                    // rather than pinning a fresh profile's 0.5 UVar right onto the ground.
+                    let start_zoom = if s <= 0.55 { ZOOM_DEFAULT } else { s.clamp(MODERN_ZOOM_MIN, MODERN_ZOOM_MAX) };
+                    cam.zoom = start_zoom;
+                    cam.goal_zoom = start_zoom;
+                    cam.scale_zoom = s;
+                    cam.pitch = MODERN_DEFAULT_PITCH_DEG.to_radians();
+                } else {
+                    cam.set_zoom_7005f0(s);
+                }
+            } else if modern_pov {
+                cam.zoom = ZOOM_DEFAULT;
+                cam.goal_zoom = ZOOM_DEFAULT;
+                cam.pitch = MODERN_DEFAULT_PITCH_DEG.to_radians();
             }
+            cam.goal_target = cam.target.truncate();
+            cam.goal_yaw = cam.yaw;
+            cam.pitch_offset = 0.0;
+            cam.goal_pitch_offset = 0.0;
             cam.placed = true;
         }
         // the scripted camera (ui/objectives.rs)
         let cutscene = battle.as_ref().is_some_and(|b| aa_play::triggers::cutscene(&b.world));
         let view_now = battle.as_ref().map_or(0.0, |b| b.world.time + crate::session::tick_fraction(b) * aa_play::DT);
         let real_now = time.elapsed_secs();
-        let limit = limits(cutscene, free_yaw, ZOOM_SCRIPT_MIN, ZOOM_SCRIPT_MAX);
+        let limit = limits(cutscene, free_yaw || modern_pov, ZOOM_SCRIPT_MIN, ZOOM_SCRIPT_MAX);
         for request in std::mem::take(&mut requests.script) {
             match &request {
                 ScriptRequest::Move { at, .. } => {
@@ -609,15 +862,30 @@ pub fn update(
                 ScriptRequest::Store => cam.stored_zoom = cam.zoom,
                 ScriptRequest::Restore => {
                     cam.yaw = YAW_DEG.to_radians();
-                    cam.pitch = PITCH_DEG.to_radians();
+                    cam.goal_yaw = cam.yaw;
+                    cam.pitch_offset = 0.0;
+                    cam.goal_pitch_offset = 0.0;
                     let z = cam.stored_zoom;
-                    cam.set_zoom_7005f0(z);
+                    if modern_pov {
+                        cam.zoom = z.clamp(MODERN_ZOOM_MIN, MODERN_ZOOM_MAX);
+                        cam.goal_zoom = cam.zoom;
+                        cam.pitch = MODERN_DEFAULT_PITCH_DEG.to_radians();
+                    } else {
+                        cam.pitch = PITCH_DEG.to_radians();
+                        cam.set_zoom_7005f0(z);
+                    }
                     cam.stored_zoom = ZOOM_DEFAULT;
                 }
             }
         }
         let track = !(cutscene && cam.moving.is_some());
+        let was_moving = cam.moving.is_some();
         cam.step_move(view_now, real_now, limit, track, &height);
+        if was_moving {
+            cam.goal_target = cam.target.truncate();
+            cam.goal_zoom = cam.zoom;
+            cam.goal_yaw = cam.yaw;
+        }
         if cam.moving.is_none() {
             // +2D0: the actor's point (0x6FF130), until it is gone
             if let (Some(u), Some(b)) = (cam.follow, battle.as_ref()) {
@@ -638,166 +906,348 @@ pub fn update(
             cam.look_at(p, pad);
         }
         if let Some(z) = requests.zoom.take() {
-            cam.set_zoom_7005f0(z);
-            stored = Some(cam.scale_zoom);
+            if modern_pov {
+                if z.is_finite() {
+                    cam.goal_zoom = z.clamp(MODERN_ZOOM_MIN, MODERN_ZOOM_MAX);
+                    cam.scale_zoom = z;
+                    stored = Some(cam.scale_zoom);
+                }
+            } else {
+                cam.set_zoom_7005f0(z);
+                stored = Some(cam.scale_zoom);
+            }
         }
         // 5C92F0 / 5CD320 run the scroller and the impulses only while the
         // application is active (App+34 bit 1, window activation)
         let active = window.is_none_or(|w| w.focused);
         use bevy::input::keyboard::Key;
-        // the arrows' scroll bits (BeginScroll 5CD560 / EndScroll 5CCD30)
         const ARROWS: [(KeyCode, u32); 4] = [(KeyCode::ArrowLeft, 4), (KeyCode::ArrowRight, 8), (KeyCode::ArrowUp, 1), (KeyCode::ArrowDown, 2)];
         let held = ARROWS.iter().filter(|(k, _)| keys.pressed(*k)).fold(0, |a, (_, bit)| a | bit);
         let pressed_anew = ARROWS.iter().any(|(k, _)| keys.just_pressed(*k));
         cam.dropped_keys &= held;
-        // +button3 / -button3 (vworld): BeginCameraRotate 5C21C0 only with UVar
-        // CameraRotate on or the cutscene camera (6FE9C0); 5CCEB0 needs a
-        // non-zero rate and takes the UI's active state from the scroller
-        // (5E0570), EndCameraRotate 5CC870 gives it back
-        if active && !ui_busy && over_world && mouse.just_pressed(MouseButton::Middle) && (free_yaw || cutscene) {
-            let rate = rotate_speed * DEG2RAD;
-            if rate != 0.0 {
-                cam.rotate = Some(RotateDrag { rate, last: None });
-                cam.scrolling = false;
-                cam.dropped_keys = held;
-            }
-        }
-        if mouse.just_released(MouseButton::Middle) {
+
+        if cutscene {
+            cam.modern_drag = None;
             cam.rotate = None;
+            cam.scrolling = false;
+            cam.goal_target = cam.target.truncate();
+            cam.goal_zoom = cam.zoom;
+            cam.goal_yaw = cam.yaw;
+            cam.pitch_offset = 0.0;
+            cam.goal_pitch_offset = 0.0;
         }
-        // an arrow pressed anew starts the scroller (5CD560), ending the rotation
-        if active && !ui_busy && pressed_anew {
-            cam.rotate = None;
-        }
-        // 5C1AF0 -> 5CCF00 on each cursor move while the rotation is active:
-        // 6FEBA0 turns the camera, 6FF200 puts the target back (a locked
-        // camera, +214, does not turn)
-        if active {
-            let yaw = cam.yaw;
-            let turned = match (cam.rotate.as_mut(), cursor) {
-                (Some(r), Some((c, _))) => r.mouse_move(c.x.floor() as i32, yaw),
-                _ => None,
-            };
-            if let Some(yaw) = turned.filter(|_| !requests.blocked) {
-                cam.yaw = yaw;
-            }
-        }
-        if !requests.blocked && !ui_busy && active {
-            // scroll bits: arrows (+left/+right/+up/+down) ...
-            let bits = held & !cam.dropped_keys;
-            let mut s = Vec2::ZERO;
-            if bits & 4 != 0 {
-                s.x -= 1.0;
-            }
-            if bits & 8 != 0 {
-                s.x += 1.0;
-            }
-            if bits & 1 != 0 {
-                s.y += 1.0;
-            }
-            if bits & 2 != 0 {
-                s.y -= 1.0;
-            }
-            // ... and the outermost pixels (5CCC90); an edge only starts a
-            // scroll with the world view under the cursor and no rotation
-            // active (5CD420/5EFA80), an active scroller keeps taking it
-            // (5CD410)
-            let edge_counts = (over_world && cam.rotate.is_none()) || cam.scrolling || s != Vec2::ZERO;
-            if let Some((c, size)) = cursor.filter(|_| edge_counts) {
-                if c.x <= 0.0 {
-                    s.x = -1.0;
-                }
-                if c.x >= size.x - 1.0 {
-                    s.x = 1.0;
-                }
-                if c.y <= 0.0 {
-                    s.y = 1.0;
-                }
-                if c.y >= size.y - 1.0 {
-                    s.y = -1.0;
+        if modern_pov {
+            // --- MODERN 3D RTS CAMERA CONTROLS (CoH3-style 360 orbit, tilt, smooth damped pan/zoom) ---
+            let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
+            let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
+            let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+            if !cutscene && active && !ui_busy && over_world {
+                if mouse.just_pressed(MouseButton::Middle) {
+                    cam.modern_drag = Some(ModernOrbitDrag { last: cursor.map(|(c, _)| c), via_alt_left: false });
+                    cam.scrolling = false;
+                } else if alt && mouse.just_pressed(MouseButton::Left) {
+                    cam.modern_drag = Some(ModernOrbitDrag { last: cursor.map(|(c, _)| c), via_alt_left: true });
+                    cam.scrolling = false;
                 }
             }
-            if s != Vec2::ZERO {
-                if !cam.scrolling {
-                    cam.scroll_acc = 0.0;
-                    cam.scrolling = true;
+            if let Some(drag) = &cam.modern_drag {
+                let released = if drag.via_alt_left {
+                    !mouse.pressed(MouseButton::Left) || !alt
+                } else {
+                    !mouse.pressed(MouseButton::Middle)
+                };
+                if released || !active {
+                    cam.modern_drag = None;
                 }
-                // 5CD320 pans only with the cursor inside the client area
-                if cursor.is_some() {
+            }
+            if !cutscene && active && !requests.blocked {
+                let drag_delta = match (cam.modern_drag.as_mut(), cursor) {
+                    (Some(drag), Some((c, _))) => {
+                        let delta = drag.last.map(|prev| c - prev);
+                        drag.last = Some(c);
+                        delta
+                    }
+                    _ => None,
+                };
+                if let Some(delta) = drag_delta {
+                    if delta.x != 0.0 {
+                        let sens_x = (rotate_speed.max(0.25) * 0.011).clamp(0.003, 0.012);
+                        cam.goal_yaw -= delta.x * sens_x;
+                    }
+                    if delta.y != 0.0 {
+                        cam.goal_pitch_offset = (cam.goal_pitch_offset + delta.y * 0.0042)
+                            .clamp(-24.0f32.to_radians(), 28.0f32.to_radians());
+                    }
+                }
+            }
+            if !cutscene && !requests.blocked && !ui_busy && active {
+                // Arrow keys + smooth WASD (when enabled) + screen-edge panning.
+                const WASD: [(KeyCode, u32); 4] = [
+                    (KeyCode::KeyA, 4),
+                    (KeyCode::KeyD, 8),
+                    (KeyCode::KeyW, 1),
+                    (KeyCode::KeyS, 2),
+                ];
+                let wasd_held = if wasd_pan && !ctrl && !alt {
+                    WASD.iter().filter(|(k, _)| keys.pressed(*k)).fold(0, |a, (_, bit)| a | bit)
+                } else {
+                    0
+                };
+                let key_held = held | wasd_held;
+                let edge_allowed = cam.modern_drag.is_none()
+                    && (over_world || (cam.scrolling && key_held == 0));
+                let dir = modern_pan_input(held, wasd_held, cursor, edge_allowed);
+                if dir != Vec2::ZERO {
+                    if !cam.scrolling {
+                        cam.scroll_acc = 0.0;
+                        cam.scrolling = true;
+                    }
                     cam.scroll_acc += dt_us;
                     let v = (speed + accel * cam.scroll_acc * 1.0e-6).min(speed_max);
                     let factor = v / speed;
-                    let k = scale_pan * speed * ms / 1000.0;
-                    let (sx, sy) = (factor * s.x * k, factor * s.y * k);
-                    // 700500: along the camera's direction now (+114 / +118)
-                    let d = cam.view_dir_now();
-                    let next = Vec2::new(cam.target.x + sx * d.y + sy * d.x, cam.target.y + sy * d.y - sx * d.x);
-                    cam.look_at(next, pad);
+                    let zoom_scale = (0.65 + 0.55 * cam.zoom).clamp(0.7, 2.0);
+                    let dist = scale_pan * speed * factor * zoom_scale * real_dt;
+                    let delta_ground = modern_pan_ground_delta(dir, cam.yaw, dist);
+                    let next = cam.clamp_ground(cam.goal_target + delta_ground, pad);
+                    cam.goal_target = next;
+                } else if cam.scrolling {
+                    cam.scrolling = false;
+                }
+
+                // Smooth scroll-wheel zoom.
+                if over_world {
+                    for n in &notches {
+                        let step = n * 0.14 * cam.goal_zoom.max(0.75);
+                        let next = (cam.goal_zoom - step).clamp(MODERN_ZOOM_MIN, MODERN_ZOOM_MAX);
+                        cam.goal_zoom = next;
+                        cam.scale_zoom = next;
+                        stored = Some(next);
+                    }
+                }
+                let zoom_key_rate = 1.35 * real_dt * cam.goal_zoom.max(0.75);
+                if keys.pressed(KeyCode::PageUp) || keys.pressed(KeyCode::Numpad9) {
+                    cam.goal_zoom = (cam.goal_zoom - zoom_key_rate).clamp(MODERN_ZOOM_MIN, MODERN_ZOOM_MAX);
+                    cam.scale_zoom = cam.goal_zoom;
+                    stored = Some(cam.goal_zoom);
+                }
+                if keys.pressed(KeyCode::PageDown) || keys.pressed(KeyCode::Numpad3) {
+                    cam.goal_zoom = (cam.goal_zoom + zoom_key_rate).clamp(MODERN_ZOOM_MIN, MODERN_ZOOM_MAX);
+                    cam.scale_zoom = cam.goal_zoom;
+                    stored = Some(cam.goal_zoom);
+                }
+
+                // 360-degree smooth keyboard orbit: Q/E (with Alt or when no unit is selected) and Numpad 4/6.
+                let qe_orbit_ok = !ctrl && !shift && (alt || !has_selection);
+                let orbit_rate = (scale_yaw * speed * DEG2RAD).clamp(0.8, 2.4) * real_dt;
+                let numpad = |code: KeyCode, digit: &'static str| keys.pressed(code) && logical.pressed(Key::Character(digit.into()));
+                if (qe_orbit_ok && keys.pressed(KeyCode::KeyQ)) || numpad(KeyCode::Numpad4, "4") {
+                    cam.goal_yaw += orbit_rate;
+                }
+                if (qe_orbit_ok && keys.pressed(KeyCode::KeyE)) || numpad(KeyCode::Numpad6, "6") {
+                    cam.goal_yaw -= orbit_rate;
+                }
+
+                // Smooth keyboard pitch tilt (Numpad 8/2).
+                let tilt_rate = (scale_pitch * speed * DEG2RAD * 0.75).clamp(0.5, 1.8) * real_dt;
+                if numpad(KeyCode::Numpad8, "8") {
+                    cam.goal_pitch_offset = (cam.goal_pitch_offset + tilt_rate)
+                        .clamp(-24.0f32.to_radians(), 28.0f32.to_radians());
+                }
+                if numpad(KeyCode::Numpad2, "2") {
+                    cam.goal_pitch_offset = (cam.goal_pitch_offset - tilt_rate)
+                        .clamp(-24.0f32.to_radians(), 28.0f32.to_radians());
+                }
+
+                // Reset Angle hotkey: Numpad 5 OR Backspace.
+                if (keys.just_pressed(KeyCode::Numpad5) && logical.pressed(Key::Character("5".into())))
+                    || keys.just_pressed(KeyCode::Backspace)
+                {
+                    cam.reset_modern_angles();
+                    stored = Some(cam.scale_zoom);
+                }
+
+                // Home / End closest / farthest zoom.
+                if keys.just_pressed(KeyCode::Home) || logical.just_pressed(Key::Home) {
+                    cam.goal_zoom = MODERN_ZOOM_MIN;
+                    cam.scale_zoom = MODERN_ZOOM_MIN;
+                    stored = Some(MODERN_ZOOM_MIN);
+                }
+                if keys.just_pressed(KeyCode::End) || logical.just_pressed(Key::End) {
+                    cam.goal_zoom = MODERN_ZOOM_MAX;
+                    cam.scale_zoom = MODERN_ZOOM_MAX;
+                    stored = Some(MODERN_ZOOM_MAX);
                 }
             } else if cam.scrolling {
                 cam.scrolling = false;
             }
-            // zoom: each wheel message over the world (43BC80 -> 7010F0)
-            if over_world {
-                for n in &notches {
-                    let value = cam.zoom - n * 0.1;
+
+            // Exponential damping toward Modern camera goals (bypassed during scripted cutscenes / moves).
+            if !cutscene && cam.moving.is_none() {
+                let k_pos = 1.0 - (-16.0 * real_dt).exp();
+                let k_zoom = 1.0 - (-13.0 * real_dt).exp();
+                let k_ang = 1.0 - (-15.0 * real_dt).exp();
+                let cur_xy = cam.target.truncate();
+                let next_xy = cur_xy.lerp(cam.goal_target, k_pos);
+                cam.target.x = next_xy.x;
+                cam.target.y = next_xy.y;
+                cam.zoom += (cam.goal_zoom - cam.zoom) * k_zoom;
+                cam.yaw += (cam.goal_yaw - cam.yaw) * k_ang;
+                cam.pitch_offset += (cam.goal_pitch_offset - cam.pitch_offset) * k_ang;
+                let base_pitch = MODERN_DEFAULT_PITCH_DEG.to_radians();
+                cam.pitch = (base_pitch + cam.pitch_offset)
+                    .clamp(MODERN_PITCH_MIN_DEG.to_radians(), MODERN_PITCH_MAX_DEG.to_radians());
+            }
+        } else {
+            // --- LEGACY EXACT AA.EXE CAMERA CONTROLS ---
+            // +button3 / -button3 (vworld): BeginCameraRotate 5C21C0 only with UVar
+            // CameraRotate on or the cutscene camera (6FE9C0); 5CCEB0 needs a
+            // non-zero rate and takes the UI's active state from the scroller
+            // (5E0570), EndCameraRotate 5CC870 gives it back
+            if !cutscene && active && !ui_busy && over_world && mouse.just_pressed(MouseButton::Middle) && free_yaw {
+                let rate = rotate_speed * DEG2RAD;
+                if rate != 0.0 {
+                    cam.rotate = Some(RotateDrag { rate, last: None });
+                    cam.scrolling = false;
+                    cam.dropped_keys = held;
+                }
+            }
+            if mouse.just_released(MouseButton::Middle) {
+                cam.rotate = None;
+            }
+            // an arrow pressed anew starts the scroller (5CD560), ending the rotation
+            if !cutscene && active && !ui_busy && pressed_anew {
+                cam.rotate = None;
+            }
+            // 5C1AF0 -> 5CCF00 on each cursor move while the rotation is active:
+            // 6FEBA0 turns the camera, 6FF200 puts the target back (a locked
+            // camera, +214, does not turn)
+            if !cutscene && active {
+                let yaw = cam.yaw;
+                let turned = match (cam.rotate.as_mut(), cursor) {
+                    (Some(r), Some((c, _))) => r.mouse_move(c.x.floor() as i32, yaw),
+                    _ => None,
+                };
+                if let Some(yaw) = turned.filter(|_| !requests.blocked) {
+                    cam.yaw = yaw;
+                }
+            }
+            if !cutscene && !requests.blocked && !ui_busy && active {
+                // scroll bits: arrows (+left/+right/+up/+down) ...
+                let bits = held & !cam.dropped_keys;
+                let mut s = Vec2::ZERO;
+                if bits & 4 != 0 {
+                    s.x -= 1.0;
+                }
+                if bits & 8 != 0 {
+                    s.x += 1.0;
+                }
+                if bits & 1 != 0 {
+                    s.y += 1.0;
+                }
+                if bits & 2 != 0 {
+                    s.y -= 1.0;
+                }
+                // ... and the outermost pixels (5CCC90); an edge only starts a
+                // scroll with the world view under the cursor and no rotation
+                // active (5CD420/5EFA80), an active scroller keeps taking it
+                // (5CD410)
+                let edge_counts = (over_world && cam.rotate.is_none()) || cam.scrolling || s != Vec2::ZERO;
+                if let Some((c, size)) = cursor.filter(|_| edge_counts) {
+                    if c.x <= 0.0 {
+                        s.x = -1.0;
+                    }
+                    if c.x >= size.x - 1.0 {
+                        s.x = 1.0;
+                    }
+                    if c.y <= 0.0 {
+                        s.y = 1.0;
+                    }
+                    if c.y >= size.y - 1.0 {
+                        s.y = -1.0;
+                    }
+                }
+                if s != Vec2::ZERO {
+                    if !cam.scrolling {
+                        cam.scroll_acc = 0.0;
+                        cam.scrolling = true;
+                    }
+                    // 5CD320 pans only with the cursor inside the client area
+                    if cursor.is_some() {
+                        cam.scroll_acc += dt_us;
+                        let v = (speed + accel * cam.scroll_acc * 1.0e-6).min(speed_max);
+                        let factor = v / speed;
+                        let k = scale_pan * speed * ms / 1000.0;
+                        let (sx, sy) = (factor * s.x * k, factor * s.y * k);
+                        // 700500: along the camera's direction now (+114 / +118)
+                        let d = cam.view_dir_now();
+                        let next = Vec2::new(cam.target.x + sx * d.y + sy * d.x, cam.target.y + sy * d.y - sx * d.x);
+                        cam.look_at(next, pad);
+                    }
+                } else if cam.scrolling {
+                    cam.scrolling = false;
+                }
+                // zoom: each wheel message over the world (43BC80 -> 7010F0)
+                if over_world {
+                    for n in &notches {
+                        let value = cam.zoom - n * 0.1;
+                        cam.set_zoom_7005f0(value);
+                        stored = Some(cam.scale_zoom);
+                    }
+                }
+                // +zoomin / +zoomout impulses: pageup / pagedown, numpad-9 /
+                // numpad-3 and their NumLock-off pageup / pagedown (5C29B0:
+                // ms * CameraScaleZoom * CameraScrollSpeed * -/+0.001)
+                let rate = ms * cam.scale_zoom * speed / 1000.0;
+                if keys.pressed(KeyCode::PageUp) || keys.pressed(KeyCode::Numpad9) {
+                    let value = cam.zoom - rate;
                     cam.set_zoom_7005f0(value);
                     stored = Some(cam.scale_zoom);
                 }
-            }
-            // +zoomin / +zoomout impulses: pageup / pagedown, numpad-9 /
-            // numpad-3 and their NumLock-off pageup / pagedown (5C29B0:
-            // ms * CameraScaleZoom * CameraScrollSpeed * -/+0.001)
-            let rate = ms * cam.scale_zoom * speed / 1000.0;
-            if keys.pressed(KeyCode::PageUp) || keys.pressed(KeyCode::Numpad9) {
-                let value = cam.zoom - rate;
-                cam.set_zoom_7005f0(value);
-                stored = Some(cam.scale_zoom);
-            }
-            if keys.pressed(KeyCode::PageDown) || keys.pressed(KeyCode::Numpad3) {
-                let value = cam.zoom + rate;
-                cam.set_zoom_7005f0(value);
-                stored = Some(cam.scale_zoom);
-            }
-            // +yawleft / +yawright / +pitchup / +pitchdown on numpad-left,
-            // -right, -up and -down, and DefaultAngles on numpad-5: the
-            // numpad's own key codes, sent only with NumLock on (the logical
-            // key is then the digit); each impulse tick runs 5C2090 / 5C20F0
-            let numpad = |code: KeyCode, digit: &'static str| keys.pressed(code) && logical.pressed(Key::Character(digit.into()));
-            let ticks = ms as u32;
-            for (code, digit, direction) in [(KeyCode::Numpad4, "4", 1.0f32), (KeyCode::Numpad6, "6", -1.0)] {
-                if numpad(code, digit) {
-                    let yaw = yaw_5c2090(cam.yaw, direction, ticks, scale_yaw, speed);
-                    cam.yaw_700440(yaw, limit);
+                if keys.pressed(KeyCode::PageDown) || keys.pressed(KeyCode::Numpad3) {
+                    let value = cam.zoom + rate;
+                    cam.set_zoom_7005f0(value);
+                    stored = Some(cam.scale_zoom);
                 }
-            }
-            for (code, digit, direction) in [(KeyCode::Numpad8, "8", 1.0f32), (KeyCode::Numpad2, "2", -1.0)] {
-                if numpad(code, digit) {
-                    let pitch = pitch_5c20f0(cam.pitch, direction, ticks, scale_pitch, speed, PITCH_RANGE_DEG, PITCH_MIN_DEG);
-                    cam.pitch_7004a0(pitch, limit);
+                // +yawleft / +yawright / +pitchup / +pitchdown on numpad-left,
+                // -right, -up and -down, and DefaultAngles on numpad-5: the
+                // numpad's own key codes, sent only with NumLock on (the logical
+                // key is then the digit); each impulse tick runs 5C2090 / 5C20F0
+                let numpad = |code: KeyCode, digit: &'static str| keys.pressed(code) && logical.pressed(Key::Character(digit.into()));
+                let ticks = ms as u32;
+                for (code, digit, direction) in [(KeyCode::Numpad4, "4", 1.0f32), (KeyCode::Numpad6, "6", -1.0)] {
+                    if numpad(code, digit) {
+                        let yaw = yaw_5c2090(cam.yaw, direction, ticks, scale_yaw, speed);
+                        cam.yaw_700440(yaw, limit);
+                    }
                 }
+                for (code, digit, direction) in [(KeyCode::Numpad8, "8", 1.0f32), (KeyCode::Numpad2, "2", -1.0)] {
+                    if numpad(code, digit) {
+                        let pitch = pitch_5c20f0(cam.pitch, direction, ticks, scale_pitch, speed, PITCH_RANGE_DEG, PITCH_MIN_DEG);
+                        cam.pitch_7004a0(pitch, limit);
+                    }
+                }
+                if keys.just_pressed(KeyCode::Numpad5) && logical.pressed(Key::Character("5".into())) {
+                    cam.default_angles_43bb10(limit);
+                    stored = Some(cam.scale_zoom);
+                }
+                // ZoomMin / ZoomMax (43BC20 / 43BC50): home / end and the
+                // NumLock-off numpad-home / numpad-end (the logical keys)
+                if keys.just_pressed(KeyCode::Home) || logical.just_pressed(Key::Home) {
+                    cam.set_zoom_7005f0(ZOOM_MIN);
+                    stored = Some(cam.scale_zoom);
+                }
+                if keys.just_pressed(KeyCode::End) || logical.just_pressed(Key::End) {
+                    cam.set_zoom_7005f0(ZOOM_MAX);
+                    stored = Some(cam.scale_zoom);
+                }
+            } else if cam.scrolling {
+                cam.scrolling = false;
             }
-            if keys.just_pressed(KeyCode::Numpad5) && logical.pressed(Key::Character("5".into())) {
-                cam.default_angles_43bb10(limit);
-                stored = Some(cam.scale_zoom);
-            }
-            // ZoomMin / ZoomMax (43BC20 / 43BC50): home / end and the
-            // NumLock-off numpad-home / numpad-end (the logical keys)
-            if keys.just_pressed(KeyCode::Home) || logical.just_pressed(Key::Home) {
-                cam.set_zoom_7005f0(ZOOM_MIN);
-                stored = Some(cam.scale_zoom);
-            }
-            if keys.just_pressed(KeyCode::End) || logical.just_pressed(Key::End) {
-                cam.set_zoom_7005f0(ZOOM_MAX);
-                stored = Some(cam.scale_zoom);
-            }
-            static CAMLOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let camlog = *CAMLOG.get_or_init(|| std::env::var_os("AA_UI_CAMLOG").is_some());
-            if cam.zoom != zoom_before && camlog {
-                info!("camera zoom {zoom_before} -> {} (wheel {notches:?}, pgup {}, pgdn {}, scale {})", cam.zoom, keys.pressed(KeyCode::PageUp), keys.pressed(KeyCode::PageDown), cam.scale_zoom);
-            }
-        } else if cam.scrolling {
-            cam.scrolling = false;
+        }
+        static CAMLOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let camlog = *CAMLOG.get_or_init(|| std::env::var_os("AA_UI_CAMLOG").is_some());
+        if cam.zoom != zoom_before && camlog {
+            info!("camera zoom {zoom_before} -> {} (wheel {notches:?}, pgup {}, pgdn {}, scale {})", cam.zoom, keys.pressed(KeyCode::PageUp), keys.pressed(KeyCode::PageDown), cam.scale_zoom);
         }
         // 7005F0 -> 40E0A0: the requested zoom becomes UVar CameraScaleZoom
         if let (Some(value), Some(front)) = (stored, front.as_mut()) {
@@ -1004,5 +1454,89 @@ mod tests {
         }
         assert!(peak > 0.1, "{peak}");
         assert_eq!(cam.shake, 0.0);
+    }
+
+    #[test]
+    fn modern_projection_adapts_aspect_and_legacy_stays_fixed_4_3() {
+        let mut legacy = NativeProjection::new();
+        assert!(!legacy.is_modern());
+        assert!((legacy.aspect_ratio() - 4.0 / 3.0).abs() < 1e-5);
+        legacy.update(2560.0, 1440.0);
+        // Legacy ignores window aspect to preserve original frustum.
+        assert!((legacy.aspect_ratio() - 4.0 / 3.0).abs() < 1e-5);
+
+        let mut modern = NativeProjection::modern(40.0, 16.0 / 9.0);
+        assert!(modern.is_modern());
+        assert!((modern.aspect_ratio() - 16.0 / 9.0).abs() < 1e-5);
+        assert!((modern.fov_radians() - 40.0f32.to_radians()).abs() < 1e-5);
+        assert_eq!(modern.far(), MODERN_FAR);
+        // Updating to 21:9 ultrawide adapts cleanly with zero horizontal stretch.
+        modern.update(3440.0, 1440.0);
+        assert!((modern.aspect_ratio() - 3440.0 / 1440.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn modern_zoom_keeps_steady_pitch_without_auto_tilt() {
+        let near = modern_curve_pitch_rad(MODERN_ZOOM_MIN).to_degrees();
+        let mid = modern_curve_pitch_rad(ZOOM_DEFAULT).to_degrees();
+        let far = modern_curve_pitch_rad(MODERN_ZOOM_MAX).to_degrees();
+        assert!((near - MODERN_DEFAULT_PITCH_DEG).abs() < 1e-4);
+        assert!((mid - MODERN_DEFAULT_PITCH_DEG).abs() < 1e-4);
+        assert!((far - MODERN_DEFAULT_PITCH_DEG).abs() < 1e-4);
+        assert!((near - far).abs() < 1e-6, "zooming must never auto-tilt pitch");
+
+        // Zooming ONLY changes camera eye distance while pitch stays rock-steady.
+        let mut cam = NativeCamera::new(Vec3::ZERO, Vec2::splat(512.0));
+        let legacy_dist = (cam.eye() - cam.target).length();
+        cam.modern_active = true;
+        cam.modern_fov_deg = 40.0;
+        cam.pitch = MODERN_DEFAULT_PITCH_DEG.to_radians();
+        let dist_default = (cam.eye() - cam.target).length();
+        assert!(dist_default < legacy_dist * 0.5 && dist_default > 30.0);
+
+        cam.zoom = MODERN_ZOOM_MIN;
+        let dist_near = (cam.eye() - cam.target).length();
+        cam.zoom = MODERN_ZOOM_MAX;
+        let dist_far = (cam.eye() - cam.target).length();
+        assert!(dist_near < dist_default && dist_default < dist_far);
+        assert!((cam.pitch - MODERN_DEFAULT_PITCH_DEG.to_radians()).abs() < 1e-6);
+
+        // Reset restores yaw, default zoom, and zero manual pitch offset.
+        cam.goal_yaw = 1.25;
+        cam.goal_pitch_offset = 0.2;
+        cam.goal_zoom = 1.8;
+        cam.reset_modern_angles();
+        assert!((cam.goal_yaw - YAW_DEG.to_radians()).abs() < 1e-6);
+        assert_eq!(cam.goal_pitch_offset, 0.0);
+        assert_eq!(cam.goal_zoom, ZOOM_DEFAULT);
+    }
+
+    #[test]
+    fn modern_wasd_and_arrow_panning_work_without_cursor_and_edge_requires_cursor() {
+        // Keyboard WASD + Arrow panning works even when cursor is None (outside window).
+        assert_eq!(modern_pan_input(0, 1, None, true), Vec2::new(0.0, 1.0)); // W = up
+        assert_eq!(modern_pan_input(0, 2, None, true), Vec2::new(0.0, -1.0)); // S = down
+        assert_eq!(modern_pan_input(0, 4, None, true), Vec2::new(-1.0, 0.0)); // A = left
+        assert_eq!(modern_pan_input(0, 8, None, true), Vec2::new(1.0, 0.0)); // D = right
+        // Diagonal W+D normalizes smoothly.
+        let diag = modern_pan_input(0, 1 | 8, None, true);
+        assert!((diag.length() - 1.0).abs() < 1e-5 && diag.x > 0.0 && diag.y > 0.0);
+        // Opposing keys cancel cleanly.
+        assert_eq!(modern_pan_input(4, 8, None, true), Vec2::ZERO);
+        // Screen-edge scrolling requires cursor to be Some and edge_allowed == true.
+        assert_eq!(modern_pan_input(0, 0, None, true), Vec2::ZERO);
+        assert_eq!(
+            modern_pan_input(0, 0, Some((Vec2::new(0.0, 500.0), Vec2::new(1920.0, 1080.0))), true),
+            Vec2::new(-1.0, 0.0)
+        );
+        assert_eq!(
+            modern_pan_input(0, 0, Some((Vec2::new(0.0, 500.0), Vec2::new(1920.0, 1080.0))), false),
+            Vec2::ZERO
+        );
+        // Ground projection aligns W (+Y) along camera yaw and D (+X) perpendicular right.
+        let fwd_north = modern_pan_ground_delta(Vec2::new(0.0, 1.0), 0.0, 10.0);
+        let right_east = modern_pan_ground_delta(Vec2::new(1.0, 0.0), 0.0, 10.0);
+        assert!((fwd_north - Vec2::new(0.0, 10.0)).length() < 1e-4);
+        assert!((right_east - Vec2::new(10.0, 0.0)).length() < 1e-4);
     }
 }

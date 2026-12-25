@@ -197,6 +197,7 @@ pub struct IntroRun {
     sprite: Option<Entity>,
     audio: Option<(Entity, crate::audio::mixer::Mixer)>,
     started: bool,
+    started_at: f64,
 }
 
 #[derive(Component)]
@@ -224,6 +225,8 @@ pub fn intro_enabled() -> bool {
 pub fn intro(
     front: Option<ResMut<super::front::Front>>,
     time: Res<Time>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
     mut images: ResMut<Assets<Image>>,
     mixers: Option<ResMut<Assets<crate::audio::mixer::MixerAsset>>>,
     windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
@@ -250,8 +253,10 @@ pub fn intro(
         front.show(super::front::Page::MainMenu);
         return;
     };
+    let now = time.elapsed_secs_f64();
     if !run.started {
         run.started = true;
+        run.started_at = now;
         // 0x5C4910: IntroVideo1, IntroVideo2, ... while the AVar exists
         let mut i = 1;
         while let Some(path) = front.ui.avars.get(&format!("IntroVideo{i}")).map(aa_ui::node::unquote) {
@@ -259,7 +264,24 @@ pub fn intro(
             i += 1;
         }
     }
-    let now = time.elapsed_secs_f64();
+    let skip_pressed = now - run.started_at >= 0.25
+        && (keys.just_pressed(KeyCode::Escape)
+            || keys.just_pressed(KeyCode::Space)
+            || keys.just_pressed(KeyCode::Enter)
+            || keys.just_pressed(KeyCode::NumpadEnter)
+            || mouse.just_pressed(MouseButton::Left));
+    if skip_pressed {
+        if let Some(e) = run.sprite.take() {
+            commands.entity(e).despawn();
+        }
+        if let Some((e, m)) = run.audio.take() {
+            m.stop(1);
+            commands.entity(e).despawn();
+        }
+        *run = IntroRun::default();
+        front.show(super::front::Page::MainMenu);
+        return;
+    }
     // 0x5C4AF0: the next movie once the current one completed
     if run.player.as_ref().is_none_or(|p| p.finished()) {
         if let Some((_, m)) = &run.audio {

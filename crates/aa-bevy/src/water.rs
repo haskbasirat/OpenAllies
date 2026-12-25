@@ -35,7 +35,7 @@ use std::ops::Range;
 
 /// Terrain cells a batch of the mesh covers on each side. The original's batches are its
 /// terrain blocks (8 m); a batch here only has to be small enough to be culled.
-const BATCH_CELLS: usize = 32;
+const BATCH_CELLS: usize = 128;
 const REGULAR_INDICES: [u32; 6] = [0, 3, 1, 2, 1, 3];
 
 #[derive(Deserialize)]
@@ -362,8 +362,40 @@ pub struct WaterView {
     scroll_enabled: bool,
 }
 
+/// Rebuild the flattened water SSR mesh buffer from active water batches.
+pub fn sync_modern_water(view: &WaterView, out: &mut crate::graphics_modern::ModernWaterGeometry) {
+    out.vertices.clear();
+    out.indices.clear();
+    for (_, batch) in &view.batches {
+        let base = out.vertices.len() as u32;
+        out.vertices.reserve(batch.positions.len());
+        for i in 0..batch.positions.len() {
+            let p = batch.positions[i];
+            let c = batch.colors[i];
+            let uv = batch.uvs[i];
+            out.vertices.push(crate::graphics_modern::WaterSsrVertex {
+                position: p,
+                alpha: c[3],
+                uv,
+                tint_rg: [c[0], c[1]],
+            });
+        }
+        out.indices.extend(batch.indices.iter().map(|&idx| base + idx));
+    }
+    out.revision = out.revision.wrapping_add(1);
+}
+
 /// The meshes and materials of a battle's water. `order` is the layer after the terrain's.
-pub fn spawn(commands: &mut Commands, water: Water, handles: &HashMap<(String, Kind), Handle<Image>>, order: usize, meshes: &mut Assets<Mesh>, materials: &mut Assets<OriginalMaterial>, marker: impl Bundle + Clone) {
+pub fn spawn(
+    commands: &mut Commands,
+    water: Water,
+    handles: &HashMap<(String, Kind), Handle<Image>>,
+    order: usize,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<OriginalMaterial>,
+    modern_water: Option<&mut crate::graphics_modern::ModernWaterGeometry>,
+    marker: impl Bundle + Clone,
+) {
     let mut view = WaterView::default();
     let mut made = Vec::with_capacity(water.materials.len());
     for m in &water.materials {
@@ -377,6 +409,9 @@ pub fn spawn(commands: &mut Commands, water: Water, handles: &HashMap<(String, K
         let mesh = meshes.add(batch.mesh());
         commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(made[batch.material].clone()), bevy::light::NotShadowCaster, marker.clone()));
         view.batches.push((mesh, batch));
+    }
+    if let Some(modern_water) = modern_water {
+        sync_modern_water(&view, modern_water);
     }
     commands.insert_resource(view);
 }
@@ -418,25 +453,40 @@ pub fn flip(battle: Option<Res<crate::session::Battle>>, view: Option<ResMut<Wat
 /// The ground changed under these terrain cells (`[x0, y0, x1, y1]`, from
 /// `scene::follow_ground`): the surface and the depth of their vertices are the height
 /// queries again.
-pub fn follow_ground(view: &mut WaterView, native: &NativeTerrain, rects: &[[i32; 4]], meshes: &mut Assets<Mesh>) {
-    let WaterView { batches, curves, .. } = view;
-    for (mesh, batch) in batches {
-        let mut touched = false;
-        for span in &batch.spans {
-            if !rects.iter().any(|r| (span.cell[0] as i32) >= r[0] && (span.cell[0] as i32) <= r[2] && (span.cell[1] as i32) >= r[1] && (span.cell[1] as i32) <= r[3]) {
-                continue;
+pub fn follow_ground(
+    view: &mut WaterView,
+    native: &NativeTerrain,
+    rects: &[[i32; 4]],
+    meshes: &mut Assets<Mesh>,
+    modern_water: Option<&mut crate::graphics_modern::ModernWaterGeometry>,
+) {
+    let mut any_touched = false;
+    {
+        let WaterView { batches, curves, .. } = view;
+        for (mesh, batch) in batches {
+            let mut touched = false;
+            for span in &batch.spans {
+                if !rects.iter().any(|r| (span.cell[0] as i32) >= r[0] && (span.cell[0] as i32) <= r[2] && (span.cell[1] as i32) >= r[1] && (span.cell[1] as i32) <= r[3]) {
+                    continue;
+                }
+                for i in span.first..span.first + span.count {
+                    let p = batch.positions[i as usize];
+                    let (z, color) = vertex(native, &curves[batch.material], p[0], -p[2]);
+                    batch.positions[i as usize][1] = z;
+                    batch.colors[i as usize] = color;
+                }
+                touched = true;
             }
-            for i in span.first..span.first + span.count {
-                let p = batch.positions[i as usize];
-                let (z, color) = vertex(native, &curves[batch.material], p[0], -p[2]);
-                batch.positions[i as usize][1] = z;
-                batch.colors[i as usize] = color;
+            if touched {
+                let _ = meshes.insert(mesh.id(), batch.mesh());
+                any_touched = true;
             }
-            touched = true;
         }
-        if touched {
-            let _ = meshes.insert(mesh.id(), batch.mesh());
-        }
+    }
+    if any_touched
+        && let Some(modern_water) = modern_water
+    {
+        sync_modern_water(view, modern_water);
     }
 }
 

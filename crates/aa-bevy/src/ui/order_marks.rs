@@ -91,6 +91,28 @@ pub struct Waypoints {
     pub marks: Vec<WaypointMark>,
 }
 
+/// Tactical ground order line category for Modern Visual Design (`ui/modern/world_design.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderLineKind {
+    Move,
+    Attack,
+    Rally,
+}
+
+/// One luminous tactical order line connecting a selected unit to its active target/waypoint.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ModernOrderLine {
+    pub from: Vec3,
+    pub to: Vec3,
+    pub kind: OrderLineKind,
+}
+
+/// Active order lines for the current selection, consumed by `ui/modern/world_design.rs`.
+#[derive(Resource, Default, Debug)]
+pub struct ModernOrderLines {
+    pub lines: Vec<ModernOrderLine>,
+}
+
 /// Which actor command the UI gave a unit, so its waypoint shows that
 /// command's VFX. The simulation folds move / run / guard / explore /
 /// attack-move into one `Order::Move`.
@@ -131,12 +153,35 @@ impl Issued {
 
     fn pending_move(&self, b: &Battle, u: Unit) -> Option<&IssuedOrder> {
         self.orders.iter().find(|o| {
-            o.unit == u && o.pending.is_some_and(|(tick, slot)| tick == b.world.clock.tick && slot < b.pending.len())
+            o.unit == u
+                && o.pending.is_some_and(|(tick, slot)| {
+                    tick == b.world.clock.tick
+                        && slot < b.pending.len()
+                        && !b.pending[slot + 1..].iter().any(|cmd| command_overrides(cmd, u))
+                })
         })
     }
 
     fn of(&self, u: Unit, to: Vec2) -> Option<&'static str> {
         self.orders.iter().find(|o| o.unit == u && o.to.distance_squared(to) < 1e-4).map(|o| o.vfx_ids)
+    }
+}
+
+fn command_overrides(cmd: &aa_play::Command, u: Unit) -> bool {
+    use aa_play::Command;
+    match cmd {
+        Command::Move { units, .. }
+        | Command::Attack { units, .. }
+        | Command::Bombard { units, .. }
+        | Command::Stop { units, .. }
+        | Command::Follow { units, .. }
+        | Command::Construct { units, .. }
+        | Command::Repair { units, .. }
+        | Command::Order { units, .. }
+        | Command::Hot { units, .. } => units.contains(&u),
+        Command::Deploy { truck, .. } => u == Unit::Actor(*truck),
+        Command::Pack { building, .. } => u == Unit::Actor(*building),
+        _ => false,
     }
 }
 
@@ -158,17 +203,30 @@ pub fn fill_waypoints(
     views: Query<(&ActorView, &GlobalTransform, Option<&Children>)>,
     parts: Query<(&Aabb, &GlobalTransform)>,
     mut marks: ResMut<Waypoints>,
+    mut order_lines: Option<ResMut<ModernOrderLines>>,
 ) {
     let _profile = crate::frame_profile::span(crate::frame_profile::WAYPOINTS);
     let Some(b) = battle else {
         if !marks.marks.is_empty() {
             marks.marks.clear();
         }
+        if let Some(ol) = order_lines.as_mut()
+            && !ol.lines.is_empty()
+        {
+            ol.lines.clear();
+        }
         return;
     };
     let w = &b.world;
     let mut out = Vec::new();
+    let mut lines_out = Vec::new();
     let ground = |p: Vec2| Vec3::new(p.x, p.y, w.map.height_at(p));
+    let unit_origin = |u: Unit| -> Option<Vec3> {
+        match u {
+            Unit::Org(o) => w.orgs.get(o as usize).filter(|g| g.alive).map(|g| ground(g.anchor)),
+            Unit::Actor(a) => w.actor(a).filter(|x| x.alive && !x.removed).map(|x| ground(x.pos.truncate())),
+        }
+    };
     let banner_top: HashMap<u32, Vec3> = banners
         .as_deref()
         .map(|bn| {
@@ -203,13 +261,14 @@ pub fn fill_waypoints(
         let z = if max_y > f32::MIN { max_y } else { w.map.height_at(t.pos.truncate()) + 2.0 };
         Some(Vec3::new(t.pos.x, t.pos.y, z))
     };
+    let viewer = b.view_kingdom();
     let target_pos = |tref: TargetRef| -> Option<Vec3> {
         let org_id = match tref {
             TargetRef::Org(o) => Some(o),
             TargetRef::Actor(a) => w.actor(a).and_then(|x| x.org),
         };
         if let Some(o) = org_id {
-            if let Some(org) = w.orgs.get(o as usize).filter(|g| g.alive && aa_play::fog::org_visible(w, g.id, Some(b.local))) {
+            if let Some(org) = w.orgs.get(o as usize).filter(|g| g.alive && aa_play::fog::org_visible(w, g.id, viewer)) {
                 if let Some(&p) = banner_top.get(&o) {
                     return Some(p);
                 }
@@ -222,7 +281,7 @@ pub fn fill_waypoints(
             TargetRef::Org(o) => w
                 .orgs
                 .get(o as usize)
-                .filter(|g| g.alive && aa_play::fog::org_visible(w, g.id, Some(b.local)))
+                .filter(|g| g.alive && aa_play::fog::org_visible(w, g.id, viewer))
                 .and_then(|g| g.members.iter().copied().find_map(&actor_top)),
         }
     };
@@ -232,7 +291,7 @@ pub fn fill_waypoints(
         let rally_building = match u {
             Unit::Actor(a) => w
                 .actor(*a)
-                .filter(|x| x.alive && x.kingdom == Some(b.local) && !w.data.def(x.def).recruits.is_empty())
+                .filter(|x| x.alive && !x.removed && x.kingdom == Some(b.local) && !w.data.def(x.def).recruits.is_empty())
                 .map(|x| x.id),
             Unit::Org(o) => w.orgs.get(*o as usize).filter(|g| g.alive && g.kingdom == b.local).and_then(|g| {
                 g.members.iter().copied().find(|m| {
@@ -244,7 +303,11 @@ pub fn fill_waypoints(
         };
         if let Some(building) = rally_building {
             if let Some(pt) = aa_play::player_orders::rally_point(w, building) {
-                out.push(WaypointMark { vfx_ids: "recruit_marker_rally_point".into(), at: ground(pt) });
+                let to = ground(pt);
+                out.push(WaypointMark { vfx_ids: "recruit_marker_rally_point".into(), at: to });
+                if let Some(from) = unit_origin(*u) {
+                    lines_out.push(ModernOrderLine { from, to, kind: OrderLineKind::Rally });
+                }
             }
             continue;
         }
@@ -256,7 +319,11 @@ pub fn fill_waypoints(
             continue;
         }
         if let Some(order) = issued.pending_move(&b, *u) {
-            out.push(WaypointMark { vfx_ids: order.vfx_ids.into(), at: ground(order.to) });
+            let to = ground(order.to);
+            out.push(WaypointMark { vfx_ids: order.vfx_ids.into(), at: to });
+            if let Some(from) = unit_origin(*u) {
+                lines_out.push(ModernOrderLine { from, to, kind: OrderLineKind::Move });
+            }
             continue;
         }
         // Check active combat/ability task first (Bombard / Repair / Construct)
@@ -269,21 +336,35 @@ pub fn fill_waypoints(
                 aa_play::combat::tasks::Task::Bombard(aa_play::AbilityTarget::Actor(target)) => {
                     if let Some(at) = target_pos(TargetRef::Actor(target)) {
                         out.push(WaypointMark { vfx_ids: "waypoint_bombard_actor".into(), at });
+                        if let Some(from) = unit_origin(*u) {
+                            lines_out.push(ModernOrderLine { from, to: ground(at.truncate()), kind: OrderLineKind::Attack });
+                        }
                     }
                     continue;
                 }
                 aa_play::combat::tasks::Task::Bombard(aa_play::AbilityTarget::Point(pt)) => {
-                    out.push(WaypointMark { vfx_ids: "waypoint_bombard_location".into(), at: ground(pt) });
+                    let to = ground(pt);
+                    out.push(WaypointMark { vfx_ids: "waypoint_bombard_location".into(), at: to });
+                    if let Some(from) = unit_origin(*u) {
+                        lines_out.push(ModernOrderLine { from, to, kind: OrderLineKind::Attack });
+                    }
                     continue;
                 }
                 aa_play::combat::tasks::Task::Repair(target) => {
                     if let Some(at) = target_pos(TargetRef::Actor(target)) {
                         out.push(WaypointMark { vfx_ids: "waypoint_build_actor".into(), at });
+                        if let Some(from) = unit_origin(*u) {
+                            lines_out.push(ModernOrderLine { from, to: ground(at.truncate()), kind: OrderLineKind::Rally });
+                        }
                     }
                     continue;
                 }
                 aa_play::combat::tasks::Task::Construct { at, .. } => {
-                    out.push(WaypointMark { vfx_ids: "waypoint_build_location".into(), at: ground(at) });
+                    let to = ground(at);
+                    out.push(WaypointMark { vfx_ids: "waypoint_build_location".into(), at: to });
+                    if let Some(from) = unit_origin(*u) {
+                        lines_out.push(ModernOrderLine { from, to, kind: OrderLineKind::Rally });
+                    }
                     continue;
                 }
             }
@@ -295,6 +376,10 @@ pub fn fill_waypoints(
         if let Some((tref, vfx_ids)) = aa_play::movement::actor_waypoint_target(w, *u) {
             if let Some(at) = target_pos(tref) {
                 out.push(WaypointMark { vfx_ids: vfx_ids.into(), at });
+                if let Some(from) = unit_origin(*u) {
+                    let kind = if vfx_ids.contains("attack") { OrderLineKind::Attack } else { OrderLineKind::Move };
+                    lines_out.push(ModernOrderLine { from, to: ground(at.truncate()), kind });
+                }
             }
             continue;
         }
@@ -307,18 +392,40 @@ pub fn fill_waypoints(
             Order::Move { to, attack_move } => {
                 // the command the UI gave; kill (attack-move) / move otherwise
                 let vfx = issued.of(*u, to).unwrap_or(if attack_move { "waypoint_attack_location" } else { "waypoint_move_location" });
-                out.push(WaypointMark { vfx_ids: vfx.into(), at: ground(to) });
+                let dest = ground(to);
+                out.push(WaypointMark { vfx_ids: vfx.into(), at: dest });
+                if let Some(from) = unit_origin(*u) {
+                    lines_out.push(ModernOrderLine {
+                        from,
+                        to: dest,
+                        kind: if attack_move { OrderLineKind::Attack } else { OrderLineKind::Move },
+                    });
+                }
             }
             Order::Attack { target } => {
                 if let Some(at) = target_pos(TargetRef::Actor(target)) {
                     out.push(WaypointMark { vfx_ids: "waypoint_attack_actor".into(), at });
+                    if let Some(from) = unit_origin(*u) {
+                        lines_out.push(ModernOrderLine { from, to: ground(at.truncate()), kind: OrderLineKind::Attack });
+                    }
                 }
             }
-            Order::Deploy { at, .. } => out.push(WaypointMark { vfx_ids: "waypoint_unpack".into(), at: ground(at) }),
+            Order::Deploy { at, .. } => {
+                let dest = ground(at);
+                out.push(WaypointMark { vfx_ids: "waypoint_unpack".into(), at: dest });
+                if let Some(from) = unit_origin(*u) {
+                    lines_out.push(ModernOrderLine { from, to: dest, kind: OrderLineKind::Rally });
+                }
+            }
         }
     }
     if marks.marks != out {
         marks.marks = out;
+    }
+    if let Some(ol) = order_lines.as_mut()
+        && ol.lines != lines_out
+    {
+        ol.lines = lines_out;
     }
 }
 
@@ -327,5 +434,37 @@ pub fn fill_waypoints(
 pub fn drop_stale(mut marks: ResMut<PointVfx>) {
     if !marks.requests.is_empty() {
         marks.requests.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aa_play::Command;
+
+    #[test]
+    fn later_queued_order_clears_stale_pending_move_flag_while_paused() {
+        let mut world = aa_play::World::empty(Default::default(), Default::default(), 1);
+        world.clock.tick = 5;
+        let mut b = Battle::new(world, 0);
+        let u = Unit::Org(1);
+        let other = Unit::Org(2);
+        let mut issued = Issued::default();
+        b.pending.push(Command::Move { kingdom: 0, units: vec![u], to: Vec2::new(10.0, 10.0), attack_move: false });
+        issued.orders.push(IssuedOrder { unit: u, to: Vec2::new(10.0, 10.0), vfx_ids: "waypoint_move_location", pending: Some((5, 0)) });
+        assert!(issued.pending_move(&b, u).is_some());
+
+        // Order for a different unit must not hide u's pending move flag.
+        b.pending.push(Command::Stop { kingdom: 0, units: vec![other] });
+        assert!(issued.pending_move(&b, u).is_some());
+
+        // Later Stop for u immediately supersedes the pending move flag.
+        b.pending.push(Command::Stop { kingdom: 0, units: vec![u] });
+        assert!(issued.pending_move(&b, u).is_none());
+
+        // After the tick advances, the old pending slot is ignored.
+        b.pending.truncate(1);
+        b.world.clock.tick = 6;
+        assert!(issued.pending_move(&b, u).is_none());
     }
 }

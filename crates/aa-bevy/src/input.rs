@@ -116,6 +116,9 @@ pub struct Selecting {
     right_press: Vec2,
     /// The dragged box's candidates (`0x4371A0`).
     pub box_candidates: Vec<Unit>,
+    /// True after dispatching an armed minimap order until LMB is released,
+    /// so holding LMB doesn't immediately jump the camera.
+    minimap_armed_hold: bool,
 }
 
 impl Selecting {
@@ -761,6 +764,9 @@ pub fn battle_input(
                 // a +SELF general ability: the order without a target
                 GameAction::UseAbility(i) => b.pending.push(Command::UseAbility { kingdom: local, ability: *i as u32, target: None }),
                 GameAction::MinimapJump(u, v) => {
+                    if sel.minimap_armed_hold {
+                        continue;
+                    }
                     let m = &b.world.map;
                     let pt = Vec2::new(*u * m.width as f32 * m.cell_size, *v * m.height as f32 * m.cell_size);
                     // Left-clicking the minimap while a location-targetable order is armed
@@ -842,8 +848,28 @@ pub fn battle_input(
                     } else {
                         false
                     };
-                    if !dispatched {
+                    if dispatched {
+                        sel.minimap_armed_hold = true;
+                    } else {
                         requests.look_at = Some(pt);
+                    }
+                }
+                GameAction::MinimapOrder(u, v) => {
+                    if sel.armed.is_some() || sel.drag.is_some() {
+                        sel.cancel_target();
+                    } else if (0.0..=1.0).contains(u) && (0.0..=1.0).contains(v) && !b.selection.is_empty() {
+                        let m = &b.world.map;
+                        let to = Vec2::new(*u * m.width as f32 * m.cell_size, *v * m.height as f32 * m.cell_size);
+                        if let Some(building) = selected_recruiting_building(&b) {
+                            order_marks::move_command(&mut marks, to);
+                            b.pending.push(Command::SetRallyPoint { kingdom: local, building, at: to });
+                        } else {
+                            let swap_alt = front.ui.uvars.get_bool("SwapRightClickWithAltRightClick");
+                            let alt = (keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight)) ^ swap_alt;
+                            let add = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+                            debug!("order: default at {to:?} (modern minimap)");
+                            send_point_hot(&mut b, &mut issued, &mut marks, to, Some(Vec2::ZERO), alt, add);
+                        }
                     }
                 }
                 GameAction::LookAt(pt) => {
@@ -1049,10 +1075,13 @@ pub fn battle_input(
         _ => false,
     };
     sel.hover_banner = on_banner && sel.hover.is_some();
-    // the order gate: a viewer without a kingdom selects nothing and gives no
-    // order (SelectionSet and the world commands are rejected, 0x766C70); the
-    // camera stays free
-    if b.local_kingdom().is_none() {
+    if !front.left_held {
+        sel.minimap_armed_hold = false;
+    }
+    // the order gate: a viewer without a kingdom (or an in-game scripted cutscene)
+    // selects nothing and gives no order
+    let in_cutscene = aa_play::triggers::cutscene(&b.world);
+    if b.local_kingdom().is_none() || in_cutscene {
         sel.cancel_target();
         sel.ability_valid = false;
         sel.bombard_invalid = false;
@@ -1062,7 +1091,7 @@ pub fn battle_input(
         if *ghost != Ghost::default() {
             *ghost = Ghost::default();
         }
-        if !b.selection.is_empty() {
+        if !in_cutscene && !b.selection.is_empty() {
             b.selection.clear();
         }
         return;
@@ -1740,6 +1769,7 @@ fn viewer_action(a: &GameAction) -> bool {
         a,
         GameAction::ObserveKingdom(_)
             | GameAction::MinimapJump(..)
+            | GameAction::MinimapOrder(..)
             | GameAction::LookAt(..)
             | GameAction::CycleMessageLog
             | GameAction::TogglePause

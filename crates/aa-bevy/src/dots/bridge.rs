@@ -1,0 +1,887 @@
+//! Main-world to Render-world SoA dirty-tracked scene bridge for Mode C.
+//!
+//! Battlefield systems (`battle_view.rs`, `ui/banners.rs`) register shared meshes
+//! and materials once and update persistent per-instance slots in place. Only
+//! changed slots (coalesced into contiguous ranges), newly registered geometry
+//! chunks, and updated materials/batches are transferred to the render thread.
+
+use crate::dots::buffers::{
+    compute_bounding_sphere, flags, mat_flags, pack_batch_offsets, DirtyRangeTracker, DotsVertex,
+    GpuBatchMeta, GpuInstance, GpuMaterial, MainPsoBucket, PackedBatchLayout, ShadowPsoBucket,
+    NO_TEXTURE,
+};
+use crate::look::OriginalMaterial;
+use bevy::asset::AssetId;
+use bevy::mesh::{Indices, VertexAttributeValues};
+use bevy::prelude::*;
+use std::collections::HashMap;
+
+/// Handle to a geometry range packed into the DOTS shared mega-buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DotsMeshId(pub u32);
+
+/// Handle to a registered material inside the DOTS GPU material table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DotsMaterialId(pub u32);
+
+/// Persistent handle to an instance slot in the GPU-resident instance buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DotsSlotId(pub u32);
+
+/// Metadata for one mesh stored in the geometry mega-buffer.
+#[derive(Clone, Copy, Debug)]
+pub struct MeshEntry {
+    pub base_vertex: i32,
+    pub first_index: u32,
+    pub index_count: u32,
+    pub bounds_center: [f32; 3],
+    pub bounds_radius: f32,
+}
+
+/// Newly appended mesh payload waiting to be uploaded to [`GeometryMegaBuffer`].
+#[derive(Clone, Debug)]
+pub struct PendingMeshUpload {
+    pub base_vertex: u32,
+    pub first_index: u32,
+    pub vertices: Vec<DotsVertex>,
+    pub indices: Vec<u32>,
+}
+
+/// CPU-side material record pairing GPU params with its Bevy `AssetId<Image>`.
+#[derive(Clone, Copy, Debug)]
+struct MaterialRecord {
+    gpu: GpuMaterial,
+    pso_bucket: MainPsoBucket,
+    shadow_bucket: ShadowPsoBucket,
+    texture_index: u32,
+}
+
+/// Internal batch entry keyed by `(DotsMeshId, DotsMaterialId)`.
+#[derive(Clone, Copy, Debug)]
+struct BatchRecord {
+    mesh_id: DotsMeshId,
+    material_id: DotsMaterialId,
+    resident_count: u32,
+    /// Stable slot in the sorted GPU batch array (updated when `batches_dirty`).
+    gpu_batch_index: u32,
+}
+
+/// Coalesced dirty slice of [`GpuInstance`]s extracted to the render world.
+#[derive(Clone, Debug)]
+pub struct DirtyInstanceSlice {
+    pub start_slot: u32,
+    pub instances: Vec<GpuInstance>,
+}
+
+/// Delta packet extracted from MainWorld -> RenderWorld each frame.
+/// When nothing changed on the battlefield, every `Vec` is empty!
+#[derive(Resource, Default, Clone, Debug)]
+pub struct ExtractedDotsDelta {
+    /// True when Mode C (or Mode D hybrid with DOTS engaged) is active this frame.
+    pub active: bool,
+    /// True when the scene was cleared (e.g. left battle / started new battle).
+    pub reset_scene: bool,
+    /// Current total instance slot high-water mark (`instances.len()`).
+    pub total_slots: u32,
+    /// Current number of live (allocated) resident instances.
+    pub resident_instances: u32,
+    /// Appended mesh geometry chunks for the mega-buffer.
+    pub pending_meshes: Vec<PendingMeshUpload>,
+    /// Newly registered or updated textures (`index -> AssetId<Image>`).
+    pub texture_table: Option<Vec<AssetId<Image>>>,
+    /// Full material table snapshot only when materials were added/changed.
+    pub materials_snapshot: Option<Vec<GpuMaterial>>,
+    /// Dirty instance ranges to upload via `queue.write_buffer`.
+    pub dirty_instances: Vec<DirtyInstanceSlice>,
+    /// Number of dirty instance slots uploaded this frame (for telemetry).
+    pub dirty_slot_count: u32,
+    /// Updated sorted batch metadata & bucket layout (only when batch topology/counts changed).
+    pub batch_update: Option<(Vec<GpuBatchMeta>, PackedBatchLayout)>,
+    /// CPU copy of instances kept ONLY when `DirectInstanced` fallback needs CPU culling.
+    pub fallback_all_instances: Option<Vec<GpuInstance>>,
+}
+
+/// Persistent Main-world SoA registry & dirty-tracked instance table for Mode C.
+#[derive(Resource)]
+pub struct DotsSceneBridge {
+    /// Next vertex offset in the mega-buffer.
+    next_vertex: u32,
+    /// Next index offset in the mega-buffer.
+    next_index: u32,
+    /// Registered meshes by `DotsMeshId`.
+    meshes: Vec<MeshEntry>,
+    /// Fast dedup lookup `AssetId<Mesh> -> DotsMeshId`.
+    mesh_by_asset: HashMap<AssetId<Mesh>, DotsMeshId>,
+    /// Queued mesh geometry uploads not yet extracted to RenderWorld.
+    pending_meshes: Vec<PendingMeshUpload>,
+
+    /// Registered diffuse textures (`texture_index -> AssetId<Image>`).
+    textures: Vec<AssetId<Image>>,
+    texture_by_asset: HashMap<AssetId<Image>, u32>,
+    textures_dirty: bool,
+
+    /// Registered materials (`DotsMaterialId(0)` is always the built-in `ShadowOnly` material).
+    materials: Vec<MaterialRecord>,
+    orig_mat_by_asset: HashMap<AssetId<OriginalMaterial>, DotsMaterialId>,
+    std_mat_by_asset: HashMap<AssetId<StandardMaterial>, DotsMaterialId>,
+    materials_dirty: bool,
+
+    /// Persistent SoA instance arrays.
+    instances: Vec<GpuInstance>,
+    /// Per-slot mesh ID (for recomputing world bounding sphere on transform updates).
+    slot_mesh: Vec<DotsMeshId>,
+    /// Per-slot material ID.
+    slot_material: Vec<DotsMaterialId>,
+    /// Per-slot world matrix (kept so mesh swap can recompute world sphere without caller re-passing transform).
+    slot_matrix: Vec<Mat4>,
+    /// Per-slot internal batch key index (into `batches`).
+    slot_raw_batch: Vec<u32>,
+    /// Whether slot is currently allocated (not in free list).
+    slot_alive: Vec<bool>,
+    /// Reusable freed slot IDs.
+    free_slots: Vec<u32>,
+    /// Count of currently allocated live slots.
+    resident_count: u32,
+    /// Dirty instance tracker.
+    dirty: DirtyRangeTracker,
+
+    /// Logical batches keyed by `(DotsMeshId, DotsMaterialId)`.
+    batches: Vec<BatchRecord>,
+    batch_by_key: HashMap<(DotsMeshId, DotsMaterialId), u32>,
+    batches_dirty: bool,
+    /// Last packed GPU batch table & layout (cached when `!batches_dirty`).
+    gpu_batches: Vec<GpuBatchMeta>,
+    batch_layout: PackedBatchLayout,
+
+    /// Set when `clear_battle()` was called and render world needs to reset.
+    pending_reset: bool,
+}
+
+impl Default for DotsSceneBridge {
+    fn default() -> Self {
+        let mut bridge = Self {
+            next_vertex: 0,
+            next_index: 0,
+            meshes: Vec::new(),
+            mesh_by_asset: HashMap::new(),
+            pending_meshes: Vec::new(),
+            textures: Vec::new(),
+            texture_by_asset: HashMap::new(),
+            textures_dirty: false,
+            materials: Vec::new(),
+            orig_mat_by_asset: HashMap::new(),
+            std_mat_by_asset: HashMap::new(),
+            materials_dirty: true,
+            instances: Vec::new(),
+            slot_mesh: Vec::new(),
+            slot_material: Vec::new(),
+            slot_matrix: Vec::new(),
+            slot_raw_batch: Vec::new(),
+            slot_alive: Vec::new(),
+            free_slots: Vec::new(),
+            resident_count: 0,
+            dirty: DirtyRangeTracker::default(),
+            batches: Vec::new(),
+            batch_by_key: HashMap::new(),
+            batches_dirty: false,
+            gpu_batches: Vec::new(),
+            batch_layout: PackedBatchLayout::default(),
+            pending_reset: false,
+        };
+        bridge.insert_builtin_shadow_only_material();
+        bridge
+    }
+}
+
+#[inline]
+#[allow(deprecated)]
+fn is_dedupable_asset_id<A: Asset>(id: AssetId<A>) -> bool {
+    id != AssetId::invalid()
+}
+
+impl DotsSceneBridge {
+    fn insert_builtin_shadow_only_material(&mut self) {
+        let gpu = GpuMaterial {
+            ambient: [0.0, 0.0, 0.0, 1.0],
+            diffuse: [0.0, 0.0, 0.0, 0.0],
+            emissive: [0.0, 0.0, 0.0, 0.0],
+            shadow: [0.7, 0.7, 0.6, 1.0],
+            tex_info: [
+                NO_TEXTURE,
+                0,
+                mat_flags::SHADOW_ONLY | mat_flags::DOUBLE_SIDED,
+                MainPsoBucket::ShadowOnly as u32,
+            ],
+        };
+        self.materials.push(MaterialRecord {
+            gpu,
+            pso_bucket: MainPsoBucket::ShadowOnly,
+            shadow_bucket: ShadowPsoBucket::OpaqueDouble,
+            texture_index: NO_TEXTURE,
+        });
+        self.materials_dirty = true;
+    }
+
+    /// Built-in material ID (`0`) for authored NIF `Sg`/`Sg2`/`Sgv` shadow-only helper meshes.
+    #[inline]
+    pub fn shadow_only_material_id(&self) -> DotsMaterialId {
+        DotsMaterialId(0)
+    }
+
+    /// Number of currently allocated live resident instances.
+    #[inline]
+    pub fn resident_count(&self) -> u32 {
+        self.resident_count
+    }
+
+    /// Total slot high-water mark in the persistent GPU instance buffer.
+    #[inline]
+    pub fn total_slots(&self) -> u32 {
+        self.instances.len() as u32
+    }
+
+    /// Reset all battle meshes, materials, batches, and instances cleanly.
+    pub fn clear_battle(&mut self) {
+        self.next_vertex = 0;
+        self.next_index = 0;
+        self.meshes.clear();
+        self.mesh_by_asset.clear();
+        self.pending_meshes.clear();
+        self.textures.clear();
+        self.texture_by_asset.clear();
+        self.textures_dirty = true;
+        self.materials.clear();
+        self.orig_mat_by_asset.clear();
+        self.std_mat_by_asset.clear();
+        self.insert_builtin_shadow_only_material();
+        self.instances.clear();
+        self.slot_mesh.clear();
+        self.slot_material.clear();
+        self.slot_matrix.clear();
+        self.slot_raw_batch.clear();
+        self.slot_alive.clear();
+        self.free_slots.clear();
+        self.resident_count = 0;
+        self.dirty.clear();
+        self.batches.clear();
+        self.batch_by_key.clear();
+        self.batches_dirty = true;
+        self.gpu_batches.clear();
+        self.batch_layout = PackedBatchLayout::default();
+        self.pending_reset = true;
+    }
+
+    /// Fast O(1) lookup for a previously registered mesh.
+    #[inline]
+    pub fn mesh_id(&self, asset_id: AssetId<Mesh>) -> Option<DotsMeshId> {
+        if !is_dedupable_asset_id(asset_id) {
+            return None;
+        }
+        self.mesh_by_asset.get(&asset_id).copied()
+    }
+
+    /// Register a Bevy `Mesh` into the shared geometry mega-buffer (idempotent).
+    pub fn register_mesh(&mut self, asset_id: AssetId<Mesh>, mesh: &Mesh) -> Option<DotsMeshId> {
+        if is_dedupable_asset_id(asset_id)
+            && let Some(&id) = self.mesh_by_asset.get(&asset_id)
+        {
+            return Some(id);
+        }
+        let positions = match mesh.try_attribute_option(Mesh::ATTRIBUTE_POSITION).ok().flatten()? {
+            VertexAttributeValues::Float32x3(v) => v.as_slice(),
+            _ => return None,
+        };
+        if positions.is_empty() {
+            return None;
+        }
+        let normals: &[[f32; 3]] = match mesh.try_attribute_option(Mesh::ATTRIBUTE_NORMAL).ok().flatten() {
+            Some(VertexAttributeValues::Float32x3(v)) if v.len() == positions.len() => v.as_slice(),
+            _ => &[],
+        };
+        let uvs: &[[f32; 2]] = match mesh.try_attribute_option(Mesh::ATTRIBUTE_UV_0).ok().flatten() {
+            Some(VertexAttributeValues::Float32x2(v)) if v.len() == positions.len() => v.as_slice(),
+            _ => &[],
+        };
+        let indices_owned: Vec<u32>;
+        let indices: &[u32] = match mesh.try_indices_option().ok()? {
+            Some(Indices::U32(idx)) => idx.as_slice(),
+            Some(Indices::U16(idx)) => {
+                indices_owned = idx.iter().map(|&i| u32::from(i)).collect();
+                &indices_owned
+            }
+            None => {
+                indices_owned = (0..positions.len() as u32).collect();
+                &indices_owned
+            }
+        };
+        self.register_mesh_raw(asset_id, positions, normals, uvs, indices)
+    }
+
+    /// Register raw mesh vertex/index slices into the shared geometry mega-buffer (idempotent).
+    /// `normals` and `uvs` may be empty (defaults to `[0, 1, 0]` and `[0, 0]`).
+    pub fn register_mesh_raw(
+        &mut self,
+        asset_id: AssetId<Mesh>,
+        positions: &[[f32; 3]],
+        normals: &[[f32; 3]],
+        uvs: &[[f32; 2]],
+        indices: &[u32],
+    ) -> Option<DotsMeshId> {
+        if is_dedupable_asset_id(asset_id)
+            && let Some(&id) = self.mesh_by_asset.get(&asset_id)
+        {
+            return Some(id);
+        }
+        if positions.is_empty() || indices.is_empty() {
+            return None;
+        }
+        let base_vertex = self.next_vertex;
+        let first_index = self.next_index;
+        let mut vertices = Vec::with_capacity(positions.len());
+        for (i, &position) in positions.iter().enumerate() {
+            let normal = normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
+            let uv = uvs.get(i).copied().unwrap_or([0.0, 0.0]);
+            vertices.push(DotsVertex { position, normal, uv });
+        }
+        let (bounds_center, bounds_radius) = compute_bounding_sphere(positions);
+        let id = DotsMeshId(self.meshes.len() as u32);
+        self.meshes.push(MeshEntry {
+            base_vertex: base_vertex as i32,
+            first_index,
+            index_count: indices.len() as u32,
+            bounds_center,
+            bounds_radius,
+        });
+        if is_dedupable_asset_id(asset_id) {
+            self.mesh_by_asset.insert(asset_id, id);
+        }
+        self.pending_meshes.push(PendingMeshUpload {
+            base_vertex,
+            first_index,
+            vertices,
+            indices: indices.to_vec(),
+        });
+        self.next_vertex = self.next_vertex.checked_add(positions.len() as u32)?;
+        self.next_index = self.next_index.checked_add(indices.len() as u32)?;
+        Some(id)
+    }
+
+    fn register_texture(&mut self, asset_id: Option<AssetId<Image>>) -> u32 {
+        let Some(id) = asset_id else {
+            return NO_TEXTURE;
+        };
+        if let Some(&idx) = self.texture_by_asset.get(&id) {
+            return idx;
+        }
+        let idx = self.textures.len() as u32;
+        self.textures.push(id);
+        self.texture_by_asset.insert(id, idx);
+        self.textures_dirty = true;
+        idx
+    }
+
+    /// Register an `OriginalMaterial` (actor/building/vehicle/prop material) into the DOTS material table.
+    pub fn register_original_material(
+        &mut self,
+        asset_id: AssetId<OriginalMaterial>,
+        mat: &OriginalMaterial,
+    ) -> DotsMaterialId {
+        if is_dedupable_asset_id(asset_id)
+            && let Some(&id) = self.orig_mat_by_asset.get(&asset_id)
+        {
+            return id;
+        }
+        let tex_idx = self.register_texture(mat.base.base_color_texture.as_ref().map(Handle::id));
+        let double_sided = mat.base.double_sided || mat.base.cull_mode.is_none();
+        let params = &mat.extension.params;
+        let additive = matches!(mat.base.alpha_mode, AlphaMode::Add) || params.emissive.w > 0.5;
+        let alpha_test = params.flags.y > 0.5 || matches!(mat.base.alpha_mode, AlphaMode::Mask(_));
+        let alpha_func = if params.flags.y > 0.5 {
+            params.flags.y
+        } else if matches!(mat.base.alpha_mode, AlphaMode::Mask(_)) {
+            7.0 // >=
+        } else {
+            0.0
+        };
+        let alpha_threshold = if params.flags.y > 0.5 {
+            params.flags.z
+        } else if let AlphaMode::Mask(cut) = mat.base.alpha_mode {
+            cut
+        } else {
+            0.0
+        };
+
+        let pso_bucket = if additive {
+            MainPsoBucket::AddDouble
+        } else if matches!(mat.base.alpha_mode, AlphaMode::Blend | AlphaMode::Premultiplied) {
+            MainPsoBucket::BlendDouble
+        } else if alpha_test {
+            if double_sided { MainPsoBucket::MaskDouble } else { MainPsoBucket::MaskBack }
+        } else if double_sided {
+            MainPsoBucket::OpaqueDouble
+        } else {
+            MainPsoBucket::OpaqueBack
+        };
+
+        let shadow_bucket = if matches!(pso_bucket, MainPsoBucket::AddDouble | MainPsoBucket::BlendDouble) {
+            // Blended/additive meshes rarely cast opaque shadows; still allow alpha-test shadows if masked.
+            if alpha_test {
+                if double_sided { ShadowPsoBucket::MaskDouble } else { ShadowPsoBucket::MaskBack }
+            } else {
+                ShadowPsoBucket::OpaqueDouble
+            }
+        } else if alpha_test {
+            if double_sided { ShadowPsoBucket::MaskDouble } else { ShadowPsoBucket::MaskBack }
+        } else if double_sided {
+            ShadowPsoBucket::OpaqueDouble
+        } else {
+            ShadowPsoBucket::OpaqueBack
+        };
+
+        let mut mflags = 0u32;
+        if tex_idx != NO_TEXTURE {
+            mflags |= mat_flags::HAS_TEXTURE;
+        }
+        if additive {
+            mflags |= mat_flags::ADDITIVE;
+        }
+        if params.sun.w > 0.5 {
+            mflags |= mat_flags::NO_FOG;
+        }
+        if double_sided {
+            mflags |= mat_flags::DOUBLE_SIDED;
+        }
+        if alpha_test {
+            mflags |= mat_flags::ALPHA_TEST;
+        }
+
+        let opacity = mat.base.base_color.alpha();
+        let gpu = GpuMaterial {
+            ambient: [params.ambient.x, params.ambient.y, params.ambient.z, opacity],
+            diffuse: [params.diffuse.x, params.diffuse.y, params.diffuse.z, alpha_func],
+            emissive: [params.emissive.x, params.emissive.y, params.emissive.z, alpha_threshold],
+            shadow: [params.shadow.x, params.shadow.y, params.shadow.z, 1.0],
+            tex_info: [tex_idx, 0, mflags, pso_bucket as u32],
+        };
+
+        let id = DotsMaterialId(self.materials.len() as u32);
+        self.materials.push(MaterialRecord {
+            gpu,
+            pso_bucket,
+            shadow_bucket,
+            texture_index: tex_idx,
+        });
+        if is_dedupable_asset_id(asset_id) {
+            self.orig_mat_by_asset.insert(asset_id, id);
+        }
+        self.materials_dirty = true;
+        id
+    }
+
+    /// Register a `StandardMaterial` (organization banners, focus rings, morale bars) as an unlit billboard material.
+    pub fn register_banner_material(
+        &mut self,
+        asset_id: AssetId<StandardMaterial>,
+        mat: &StandardMaterial,
+    ) -> DotsMaterialId {
+        if is_dedupable_asset_id(asset_id)
+            && let Some(&id) = self.std_mat_by_asset.get(&asset_id)
+        {
+            return id;
+        }
+        let tex_idx = self.register_texture(mat.base_color_texture.as_ref().map(Handle::id));
+        let linear = mat.base_color.to_linear();
+        let (pso_bucket, alpha_func, alpha_threshold, is_mask) = match mat.alpha_mode {
+            AlphaMode::Mask(cut) => (MainPsoBucket::MaskDouble, 7.0f32, cut, true),
+            AlphaMode::Add => (MainPsoBucket::AddDouble, 0.0, 0.0, false),
+            AlphaMode::Blend | AlphaMode::Premultiplied => (MainPsoBucket::BlendDouble, 0.0, 0.0, false),
+            _ => (MainPsoBucket::OpaqueDouble, 0.0, 0.0, false),
+        };
+        let mut mflags = mat_flags::UNLIT | mat_flags::NO_FOG | mat_flags::DOUBLE_SIDED;
+        if tex_idx != NO_TEXTURE {
+            mflags |= mat_flags::HAS_TEXTURE;
+        }
+        if is_mask {
+            mflags |= mat_flags::ALPHA_TEST;
+        }
+        if matches!(mat.alpha_mode, AlphaMode::Add) {
+            mflags |= mat_flags::ADDITIVE;
+        }
+
+        // For unlit materials, `ambient.rgb` carries the linear base_color RGB and `ambient.w` carries alpha.
+        let gpu = GpuMaterial {
+            ambient: [linear.red, linear.green, linear.blue, linear.alpha],
+            diffuse: [1.0, 1.0, 1.0, alpha_func],
+            emissive: [0.0, 0.0, 0.0, alpha_threshold],
+            shadow: [1.0, 1.0, 1.0, 1.0],
+            // sampler_id = 1 (clamp linear, matching BannerArt / SelectionArt).
+            tex_info: [tex_idx, 1, mflags, pso_bucket as u32],
+        };
+
+        let id = DotsMaterialId(self.materials.len() as u32);
+        self.materials.push(MaterialRecord {
+            gpu,
+            pso_bucket,
+            shadow_bucket: ShadowPsoBucket::None,
+            texture_index: tex_idx,
+        });
+        if is_dedupable_asset_id(asset_id) {
+            self.std_mat_by_asset.insert(asset_id, id);
+        }
+        self.materials_dirty = true;
+        id
+    }
+
+    fn get_or_create_raw_batch(&mut self, mesh_id: DotsMeshId, material_id: DotsMaterialId) -> u32 {
+        if let Some(&raw_idx) = self.batch_by_key.get(&(mesh_id, material_id)) {
+            return raw_idx;
+        }
+        let raw_idx = self.batches.len() as u32;
+        self.batches.push(BatchRecord {
+            mesh_id,
+            material_id,
+            resident_count: 0,
+            gpu_batch_index: raw_idx,
+        });
+        self.batch_by_key.insert((mesh_id, material_id), raw_idx);
+        self.batches_dirty = true;
+        raw_idx
+    }
+
+    /// Allocate a persistent instance slot (reusing freed slots via free-list).
+    pub fn alloc_slot(
+        &mut self,
+        mesh_id: DotsMeshId,
+        material_id: DotsMaterialId,
+        world_matrix: Mat4,
+        inst_flags: u32,
+    ) -> DotsSlotId {
+        let raw_batch = self.get_or_create_raw_batch(mesh_id, material_id);
+        self.batches[raw_batch as usize].resident_count += 1;
+        self.batches_dirty = true;
+
+        let mesh = self.meshes.get(mesh_id.0 as usize).copied().unwrap_or(MeshEntry {
+            base_vertex: 0,
+            first_index: 0,
+            index_count: 0,
+            bounds_center: [0.0; 3],
+            bounds_radius: 0.0,
+        });
+        let (r0, r1, r2) = GpuInstance::rows_from_mat4(world_matrix);
+        let sphere = GpuInstance::world_sphere(world_matrix, mesh.bounds_center, mesh.bounds_radius);
+        let gpu_batch_idx = self.batches[raw_batch as usize].gpu_batch_index;
+
+        let instance = GpuInstance {
+            world_row0: r0,
+            world_row1: r1,
+            world_row2: r2,
+            bounds_sphere: sphere,
+            tint_mul: [1.0, 1.0, 1.0, 1.0],
+            tint_lirp: [0.0, 0.0, 0.0, 0.0],
+            batch_id: gpu_batch_idx,
+            material_id: material_id.0,
+            flags: inst_flags,
+            anim_lod: 0,
+            extra: [0.0; 4],
+        };
+
+        self.resident_count += 1;
+        if let Some(slot) = self.free_slots.pop() {
+            let i = slot as usize;
+            self.instances[i] = instance;
+            self.slot_mesh[i] = mesh_id;
+            self.slot_material[i] = material_id;
+            self.slot_matrix[i] = world_matrix;
+            self.slot_raw_batch[i] = raw_batch;
+            self.slot_alive[i] = true;
+            self.dirty.mark_dirty(slot);
+            DotsSlotId(slot)
+        } else {
+            let slot = self.instances.len() as u32;
+            self.instances.push(instance);
+            self.slot_mesh.push(mesh_id);
+            self.slot_material.push(material_id);
+            self.slot_matrix.push(world_matrix);
+            self.slot_raw_batch.push(raw_batch);
+            self.slot_alive.push(true);
+            self.dirty.mark_dirty(slot);
+            DotsSlotId(slot)
+        }
+    }
+
+    /// Free a previously allocated slot (marks invisible and recycles its index).
+    pub fn free_slot(&mut self, slot: DotsSlotId) {
+        let i = slot.0 as usize;
+        if i >= self.slot_alive.len() || !self.slot_alive[i] {
+            return;
+        }
+        self.slot_alive[i] = false;
+        let raw_batch = self.slot_raw_batch[i] as usize;
+        if let Some(b) = self.batches.get_mut(raw_batch) {
+            b.resident_count = b.resident_count.saturating_sub(1);
+            self.batches_dirty = true;
+        }
+        self.instances[i].flags = 0;
+        self.instances[i].bounds_sphere[3] = 0.0;
+        self.resident_count = self.resident_count.saturating_sub(1);
+        self.free_slots.push(slot.0);
+        self.dirty.mark_dirty(slot.0);
+    }
+
+    /// Update an instance's world transform (value-checked: skips dirty mark if unchanged).
+    #[inline]
+    pub fn set_transform(&mut self, slot: DotsSlotId, world_matrix: Mat4) {
+        let i = slot.0 as usize;
+        if i >= self.slot_alive.len() || !self.slot_alive[i] || self.slot_matrix[i] == world_matrix {
+            return;
+        }
+        self.slot_matrix[i] = world_matrix;
+        let (r0, r1, r2) = GpuInstance::rows_from_mat4(world_matrix);
+        let mesh = self.meshes[self.slot_mesh[i].0 as usize];
+        let inst = &mut self.instances[i];
+        inst.world_row0 = r0;
+        inst.world_row1 = r1;
+        inst.world_row2 = r2;
+        inst.bounds_sphere = GpuInstance::world_sphere(world_matrix, mesh.bounds_center, mesh.bounds_radius);
+        self.dirty.mark_dirty(slot.0);
+    }
+
+    /// Switch an instance's mesh (e.g. 20 Hz animation frame switch). Value-checked.
+    pub fn set_mesh(&mut self, slot: DotsSlotId, mesh_id: DotsMeshId) {
+        let i = slot.0 as usize;
+        if i >= self.slot_alive.len() || !self.slot_alive[i] || self.slot_mesh[i] == mesh_id {
+            return;
+        }
+        let mat_id = self.slot_material[i];
+        let old_raw = self.slot_raw_batch[i] as usize;
+        if let Some(b) = self.batches.get_mut(old_raw) {
+            b.resident_count = b.resident_count.saturating_sub(1);
+        }
+        let new_raw = self.get_or_create_raw_batch(mesh_id, mat_id);
+        self.batches[new_raw as usize].resident_count += 1;
+        self.batches_dirty = true;
+
+        self.slot_mesh[i] = mesh_id;
+        self.slot_raw_batch[i] = new_raw;
+        let mesh = self.meshes[mesh_id.0 as usize];
+        let inst = &mut self.instances[i];
+        inst.batch_id = self.batches[new_raw as usize].gpu_batch_index;
+        inst.bounds_sphere = GpuInstance::world_sphere(self.slot_matrix[i], mesh.bounds_center, mesh.bounds_radius);
+        self.dirty.mark_dirty(slot.0);
+    }
+
+    /// Switch an instance's material (e.g. team capture, aspect skin, banner compose change). Value-checked.
+    pub fn set_material(&mut self, slot: DotsSlotId, material_id: DotsMaterialId) {
+        let i = slot.0 as usize;
+        if i >= self.slot_alive.len() || !self.slot_alive[i] || self.slot_material[i] == material_id {
+            return;
+        }
+        let mesh_id = self.slot_mesh[i];
+        let old_raw = self.slot_raw_batch[i] as usize;
+        if let Some(b) = self.batches.get_mut(old_raw) {
+            b.resident_count = b.resident_count.saturating_sub(1);
+        }
+        let new_raw = self.get_or_create_raw_batch(mesh_id, material_id);
+        self.batches[new_raw as usize].resident_count += 1;
+        self.batches_dirty = true;
+
+        self.slot_material[i] = material_id;
+        self.slot_raw_batch[i] = new_raw;
+        let inst = &mut self.instances[i];
+        inst.material_id = material_id.0;
+        inst.batch_id = self.batches[new_raw as usize].gpu_batch_index;
+        self.dirty.mark_dirty(slot.0);
+    }
+
+    /// Toggle visibility bit on an instance (fog of war, hangar, equipment hide). Value-checked.
+    #[inline]
+    pub fn set_visible(&mut self, slot: DotsSlotId, visible: bool) {
+        let i = slot.0 as usize;
+        if i >= self.slot_alive.len() || !self.slot_alive[i] {
+            return;
+        }
+        let cur = (self.instances[i].flags & flags::VISIBLE) != 0;
+        if cur == visible {
+            return;
+        }
+        if visible {
+            self.instances[i].flags |= flags::VISIBLE;
+        } else {
+            self.instances[i].flags &= !flags::VISIBLE;
+        }
+        self.dirty.mark_dirty(slot.0);
+    }
+
+    /// Replace full instance flags word. Value-checked.
+    #[inline]
+    pub fn set_flags(&mut self, slot: DotsSlotId, new_flags: u32) {
+        let i = slot.0 as usize;
+        if i >= self.slot_alive.len() || !self.slot_alive[i] || self.instances[i].flags == new_flags {
+            return;
+        }
+        self.instances[i].flags = new_flags;
+        self.dirty.mark_dirty(slot.0);
+    }
+
+    /// Update per-instance tint multiplier & `lirp` blend (`ActorTints`). Value-checked.
+    #[inline]
+    pub fn set_tint(&mut self, slot: DotsSlotId, mul_rgba: [f32; 4], lirp_rgba: [f32; 4]) {
+        let i = slot.0 as usize;
+        if i >= self.slot_alive.len() || !self.slot_alive[i] {
+            return;
+        }
+        let inst = &mut self.instances[i];
+        if inst.tint_mul == mul_rgba && inst.tint_lirp == lirp_rgba {
+            return;
+        }
+        inst.tint_mul = mul_rgba;
+        inst.tint_lirp = lirp_rgba;
+        self.dirty.mark_dirty(slot.0);
+    }
+
+    /// Update per-instance UV offset (e.g. tank tread scrolling). Value-checked.
+    #[inline]
+    pub fn set_uv_offset(&mut self, slot: DotsSlotId, uv_offset: [f32; 2]) {
+        let i = slot.0 as usize;
+        if i >= self.slot_alive.len() || !self.slot_alive[i] {
+            return;
+        }
+        let inst = &mut self.instances[i];
+        if inst.extra[0] == uv_offset[0] && inst.extra[1] == uv_offset[1] {
+            return;
+        }
+        inst.extra[0] = uv_offset[0];
+        inst.extra[1] = uv_offset[1];
+        self.dirty.mark_dirty(slot.0);
+    }
+
+    /// Rebuild sorted GPU batch table when batch topology or resident counts changed.
+    /// Sorting by `(pso_bucket, texture_index, material_id, mesh_id)` guarantees contiguous
+    /// bucket and per-texture sub-ranges for both bindless MDI and non-bindless fallback!
+    fn rebuild_batches_if_dirty(&mut self) -> bool {
+        if !self.batches_dirty {
+            return false;
+        }
+        self.batches_dirty = false;
+
+        // Keep all registered batches in sorted order (even when `resident_count` temporarily hits 0
+        // during animation frame switches) so `gpu_batch_index` stays 100% stable across frames and
+        // never triggers cascading `batch_id` remaps across thousands of unrelated instances!
+        // `cull.wesl::compact_draws` drops empty batches in O(1) GPU time (`if count == 0u { return; }`).
+        let mut active_raw: Vec<usize> = (0..self.batches.len()).collect();
+
+        let materials = &self.materials;
+        active_raw.sort_unstable_by_key(|&raw_idx| {
+            let b = self.batches[raw_idx];
+            let mat = &materials[b.material_id.0 as usize];
+            (
+                mat.pso_bucket as u32,
+                mat.texture_index,
+                b.material_id.0,
+                b.mesh_id.0,
+            )
+        });
+
+        let mut gpu_batches = Vec::with_capacity(active_raw.len());
+        let mut resident_counts = Vec::with_capacity(active_raw.len());
+        let mut any_remap = false;
+
+        for (new_gpu_idx, &raw_idx) in active_raw.iter().enumerate() {
+            let new_gpu_idx = new_gpu_idx as u32;
+            let b = &mut self.batches[raw_idx];
+            if b.gpu_batch_index != new_gpu_idx {
+                b.gpu_batch_index = new_gpu_idx;
+                any_remap = true;
+            }
+            let mesh = self.meshes[b.mesh_id.0 as usize];
+            let mat = &self.materials[b.material_id.0 as usize];
+            gpu_batches.push(GpuBatchMeta {
+                index_count: mesh.index_count,
+                first_index: mesh.first_index,
+                base_vertex: mesh.base_vertex,
+                base_instance_offset: 0,
+                pso_bucket: mat.pso_bucket as u32,
+                shadow_bucket: mat.shadow_bucket as u32,
+                texture_index: mat.texture_index,
+                material_id: b.material_id.0,
+            });
+            resident_counts.push(b.resident_count);
+        }
+
+        if any_remap {
+            for i in 0..self.instances.len() {
+                if !self.slot_alive[i] {
+                    continue;
+                }
+                let raw = self.slot_raw_batch[i] as usize;
+                let want = self.batches[raw].gpu_batch_index;
+                if self.instances[i].batch_id != want {
+                    self.instances[i].batch_id = want;
+                    self.dirty.mark_dirty(i as u32);
+                }
+            }
+        }
+
+        let layout = pack_batch_offsets(&mut gpu_batches, &resident_counts);
+        self.gpu_batches = gpu_batches;
+        self.batch_layout = layout;
+        true
+    }
+
+    /// Consume pending dirty deltas for extraction into the RenderWorld.
+    /// `need_cpu_fallback` is true only on backends lacking compute shaders (`DirectInstanced`).
+    pub fn take_delta(&mut self, active: bool, need_cpu_fallback: bool) -> ExtractedDotsDelta {
+        let reset_scene = core::mem::take(&mut self.pending_reset);
+        let pending_meshes = core::mem::take(&mut self.pending_meshes);
+        let texture_table = if core::mem::take(&mut self.textures_dirty) {
+            Some(self.textures.clone())
+        } else {
+            None
+        };
+        let materials_snapshot = if core::mem::take(&mut self.materials_dirty) {
+            Some(self.materials.iter().map(|m| m.gpu).collect())
+        } else {
+            None
+        };
+
+        let batches_changed = self.rebuild_batches_if_dirty();
+        let batch_update = if batches_changed || reset_scene {
+            Some((self.gpu_batches.clone(), self.batch_layout.clone()))
+        } else {
+            None
+        };
+
+        let total_slots = self.instances.len() as u32;
+        // Coalesce dirty slots separated by <= 4 slots (512 bytes) to minimize `write_buffer` calls.
+        let ranges = self.dirty.take_ranges(total_slots, 4);
+        let mut dirty_slot_count = 0u32;
+        let mut dirty_instances = Vec::with_capacity(ranges.len());
+        for (start, end) in ranges {
+            dirty_slot_count += end - start;
+            dirty_instances.push(DirtyInstanceSlice {
+                start_slot: start,
+                instances: self.instances[start as usize..end as usize].to_vec(),
+            });
+        }
+
+        let fallback_all_instances = if active && need_cpu_fallback {
+            Some(self.instances.clone())
+        } else {
+            None
+        };
+
+        ExtractedDotsDelta {
+            active,
+            reset_scene,
+            total_slots,
+            resident_instances: self.resident_count,
+            pending_meshes,
+            texture_table,
+            materials_snapshot,
+            dirty_instances,
+            dirty_slot_count,
+            batch_update,
+            fallback_all_instances,
+        }
+    }
+}

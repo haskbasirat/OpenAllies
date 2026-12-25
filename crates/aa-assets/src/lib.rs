@@ -4,12 +4,14 @@
 //! and Z height. Converted models already use `(native X, native Z, -native Y)`;
 //! their hierarchy transforms and vertical UV flip are already baked in.
 
+pub mod archive;
 pub mod convert;
 mod model;
 mod store;
 mod terrain;
 mod types;
 
+pub use archive::ArchiveFallback;
 pub use model::*;
 pub use store::*;
 pub use terrain::*;

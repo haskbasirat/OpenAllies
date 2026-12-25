@@ -7,14 +7,19 @@ mod battle_view;
 mod camera;
 mod campaign;
 mod debug_battle;
+mod dots;
 mod effects;
 mod film_record;
 mod model_fixes;
 mod net;
+mod playtest_mcp;
 mod frame_profile;
+mod gpu_stats;
+mod graphics_modern;
 mod look;
 mod input;
 mod preload;
+mod render_mode;
 mod scene;
 mod screenshot;
 mod session;
@@ -23,6 +28,7 @@ mod textures;
 mod tracks;
 mod ui;
 mod units;
+mod visual_settings;
 mod water;
 
 use bevy::prelude::*;
@@ -39,8 +45,16 @@ fn main() -> anyhow::Result<()> {
         return ui::update::run_finish_update(&finish);
     }
     let scene = scene::prepare()?;
+    let active_render_mode = render_mode::RenderMode::from_env();
+    let render_debug_flags = gpu_stats::debug_flags();
+    let wgpu_settings = render_mode::build_wgpu_settings();
     let mut app = App::new();
-    let mut plugins = DefaultPlugins
+    let plugins = DefaultPlugins
+        .set(bevy::render::RenderPlugin {
+            render_creation: wgpu_settings.into(),
+            debug_flags: render_debug_flags,
+            ..default()
+        })
         .set(WindowPlugin {
             // the UI ends the process when the window closes (ui::Quit: the
             // 2560x1440 exit crash)
@@ -65,26 +79,41 @@ fn main() -> anyhow::Result<()> {
             }),
             ..default()
         })
+        // Run Bevy's lightweight per-frame ECS parallel iterators inline instead
+        // of dispatching 16-thread ComputeTaskPool barriers across P/E-cores every
+        // sub-millisecond frame. Background loading uses rayon / std::thread.
+        .set(bevy::app::TaskPoolPlugin {
+            task_pool_options: bevy::app::TaskPoolOptions {
+                compute: bevy::app::TaskPoolThreadAssignmentPolicy {
+                    min_threads: 1,
+                    max_threads: 1,
+                    percent: 0.0,
+                    on_thread_spawn: None,
+                    on_thread_destroy: None,
+                },
+                ..default()
+            },
+        })
         // Trim unused built-in Bevy plugins so PreUpdate/PostUpdate do not run
         // gamepad polling, picking, scene/gltf, animation, gizmos, or a11y every frame.
-        // Disable deferred lighting, glTF StandardMaterial hooks, and the GPU
-        // compute instance-buffer builder (CPU batching via GpuPreprocessingMode::None
-        // is dramatically faster for ~150 visible meshes while rendering identically).
+        // Disable deferred lighting and glTF StandardMaterial hooks; select Bevy's
+        // GPU instance-buffer builder according to AA_RENDER_MODE (Mode B uses GPU
+        // preprocessing/culling/MDI; Modes A/C/D keep Bevy's own overhead minimal).
         .set(bevy::pbr::PbrPlugin {
             add_default_deferred_lighting_plugin: false,
             gltf_enable_standard_materials: false,
-            use_gpu_instance_buffer_builder: false,
+            use_gpu_instance_buffer_builder: active_render_mode.uses_bevy_gpu_preprocessing(),
+            debug_flags: render_debug_flags,
             ..default()
         })
         .disable::<bevy::gilrs::GilrsPlugin>()
         .disable::<bevy::gizmos_render::GizmoRenderPlugin>()
         .disable::<bevy::animation::AnimationPlugin>()
         .disable::<bevy::scene::ScenePlugin>()
+        .disable::<bevy::gltf::GltfPlugin>()
         .disable::<bevy::input_focus::InputFocusPlugin>()
         .disable::<bevy::input_focus::InputDispatchPlugin>()
         .disable::<bevy::input_focus::pointer_focus::PointerFocusPlugin>()
-        .disable::<bevy::picking::input::PointerInputPlugin>()
-        .disable::<bevy::picking::InteractionPlugin>()
         .disable::<bevy::ui_widgets::popover::PopoverPlugin>()
         .disable::<bevy::ui_widgets::ButtonPlugin>()
         .disable::<bevy::ui_widgets::CheckboxPlugin>()
@@ -98,12 +127,17 @@ fn main() -> anyhow::Result<()> {
         .disable::<bevy::ui_widgets::SliderPlugin>()
         .disable::<bevy::ui_widgets::TabPlugin>()
         .disable::<bevy::ui_widgets::TextInputPlugin>();
-    if std::env::var_os("AA_BEVY_DEBUG").is_none() {
-        plugins = plugins.disable::<bevy::ui::UiPlugin>().disable::<bevy::ui_render::UiRenderPlugin>();
-    }
     app.add_plugins(plugins)
+        .insert_resource(bevy::transform::systems::StaticTransformOptimizations::Disabled)
         .add_systems(Startup, window_icon::install)
-        .add_plugins(CpuBatchingPlugin)
+        .add_plugins(visual_settings::VisualSettingsPlugin)
+        .add_plugins((
+            render_mode::RenderModePlugin {
+                mode: active_render_mode,
+                dots_registered: true,
+            },
+            gpu_stats::GpuStatsPlugin,
+        ))
         .insert_resource(bevy::picking::PickingSettings {
             is_enabled: false,
             is_window_picking_enabled: false,
@@ -112,6 +146,8 @@ fn main() -> anyhow::Result<()> {
             ..default()
         })
     .add_plugins(scene)
+    .add_plugins(dots::DotsRenderPlugin)
+    .add_plugins(graphics_modern::ModernGraphicsPlugin)
     .add_plugins(activity::ActivityPlugin)
     .add_plugins(ui::UiPlugin)
     // The original front end first; AA_BEVY_START=loading starts straight
@@ -131,6 +167,7 @@ fn main() -> anyhow::Result<()> {
     .add_plugins(campaign::CampaignPlugin)
     .add_plugins(tracks::TracksPlugin);
     app.add_plugins(screenshot::ScreenshotPlugin);
+    app.add_plugins(playtest_mcp::PlaytestMcpPlugin);
     frame_profile::install(&mut app);
     // Keep PipelinedRenderingPlugin so Main and Render execute concurrently on
     // two threads, while avoiding 24-core MultiThreadedExecutor dispatch/barrier
@@ -149,43 +186,58 @@ fn main() -> anyhow::Result<()> {
             });
         }
         if let Some(render_app) = app.get_sub_app_mut(bevy::render::RenderApp) {
-            render_app.edit_schedule(bevy::render::ExtractSchedule, |s| {
-                s.set_executor(SingleThreadedExecutor::new());
-            });
-            render_app.edit_schedule(bevy::render::Render, |s| {
-                s.set_executor(SingleThreadedExecutor::new());
-            });
+            configure_render_schedules(render_app, cfg!(target_os = "macos"));
         }
     }
     app.run();
     Ok(())
 }
 
-/// Keeps `GpuPreprocessingSupport` aligned with `PbrPlugin { use_gpu_instance_buffer_builder: false }`
-/// so `BinnedRenderPhase` (`Opaque3d`, `AlphaMask3d`, `Shadow`) uses direct CPU
-/// `DynamicUniforms` batching instead of empty GPU indirect-draw buffers.
-struct CpuBatchingPlugin;
+fn configure_render_schedules(render_app: &mut bevy::app::SubApp, main_thread_surface: bool) {
+    use bevy::ecs::schedule::{ScheduleLabel, SingleThreadedExecutor};
+    use bevy::render::Render;
 
-impl Plugin for CpuBatchingPlugin {
-    fn build(&self, app: &mut App) {
-        use bevy::render::batching::gpu_preprocessing::{GpuPreprocessingMode, GpuPreprocessingSupport};
-        if let Some(render_app) = app.get_sub_app_mut(bevy::render::RenderApp) {
-            render_app.add_systems(
-                bevy::render::RenderStartup,
-                (|mut support: ResMut<GpuPreprocessingSupport>| {
-                    support.max_supported_mode = GpuPreprocessingMode::None;
-                })
-                .after(bevy::render::init_gpu_resource::<GpuPreprocessingSupport>),
-            );
+    for label in [
+        First.intern(),
+        bevy::render::ExtractSchedule.intern(),
+        Render.intern(),
+        bevy::render::renderer::RenderGraph.intern(),
+        bevy::core_pipeline::schedule::Core3d.intern(),
+        bevy::core_pipeline::schedule::Core2d.intern(),
+    ] {
+        // On macOS, create_surfaces touches NSView. Keep Bevy's default
+        // executor on Render so its NonSendMarker routes it to the app thread.
+        if main_thread_surface && label == Render.intern() {
+            continue;
         }
+        render_app.edit_schedule(label, |s| {
+            s.set_executor(SingleThreadedExecutor::new());
+        });
     }
+}
 
-    fn finish(&self, app: &mut App) {
-        use bevy::render::batching::gpu_preprocessing::{GpuPreprocessingMode, GpuPreprocessingSupport};
-        if let Some(render_app) = app.get_sub_app_mut(bevy::render::RenderApp) {
-            render_app.insert_resource(GpuPreprocessingSupport {
-                max_supported_mode: GpuPreprocessingMode::None,
-            });
-        }
-    }
+#[test]
+fn macos_surface_system_runs_on_the_app_thread_with_pipelined_rendering() {
+    use bevy::app::SubApp;
+    use bevy::ecs::{schedule::ScheduleLabel, system::NonSendMarker};
+    use bevy::render::{Render, RenderApp, pipelined_rendering::PipelinedRenderingPlugin};
+    use std::{sync::mpsc, thread};
+
+    // Exercise the macOS scheduling policy on any desktop without a Metal device.
+    let (tx, rx) = mpsc::channel();
+    let mut render = SubApp::new();
+    render.update_schedule = Some(Render.intern());
+    render.add_schedule(Render::base_schedule());
+    render.add_systems(Render, move |_: NonSendMarker| {
+        tx.send(thread::current().id()).unwrap();
+    });
+    configure_render_schedules(&mut render, true);
+    let mut app = App::new();
+    app.insert_sub_app(RenderApp, render);
+    app.add_plugins((bevy::app::TaskPoolPlugin::default(), PipelinedRenderingPlugin));
+    app.finish();
+    app.cleanup();
+    app.update(); // Start the first render frame.
+    app.update(); // Wait for it, servicing main-thread tasks.
+    assert_eq!(rx.try_recv().unwrap(), thread::current().id());
 }

@@ -30,13 +30,17 @@ pub struct View {
     pub back: Vec3,
     /// World size of one screen pixel at one metre (line widths).
     pub pixel: f32,
+    /// `tan(vertical_fov / 2)` of the active camera projection (15 deg Legacy,
+    /// 32..55 deg Modern).
+    pub tan_half_y: f32,
     /// Viewport width / height aspect ratio (for widescreen weather culling).
     pub aspect: f32,
 }
 
 impl Default for View {
     fn default() -> Self {
-        Self { eye: Vec3::new(0.0, 100.0, 0.0), right: Vec3::X, up: Vec3::Y, back: Vec3::Z, pixel: 0.0005, aspect: 16.0 / 9.0 }
+        let tan_half_y = (crate::camera::FOV_DEG.to_radians() * 0.5).tan();
+        Self { eye: Vec3::new(0.0, 100.0, 0.0), right: Vec3::X, up: Vec3::Y, back: Vec3::Z, pixel: 0.0005, tan_half_y, aspect: 16.0 / 9.0 }
     }
 }
 

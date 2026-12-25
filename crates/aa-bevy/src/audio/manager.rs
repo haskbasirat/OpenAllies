@@ -401,7 +401,7 @@ impl Manager {
             if let Place::Object(object) = inst.place && world.object_position(object).is_none() {
                 return Err("gone");
             }
-            if inst.def.world & WORLD_GLOBAL == 0 && self.camera.is_some() && self.mic.distance(inst.position) >= inst.def.range[1] {
+            if inst.def.world & WORLD_GLOBAL == 0 && self.camera.is_some() && self.mic.distance(inst.position) >= self.effective_range_max(inst.def.range[1]) {
                 return Err("distance");
             }
         }
@@ -442,10 +442,14 @@ impl Manager {
         self.interrupt(id).then_some(()).ok_or(if limited { "simultaneous limit" } else { "channels" })
     }
 
+    fn effective_range_max(&self, range_max: f32) -> f32 {
+        let centered = self.camera.map_or(0.0, |c| c.zoom) * self.vars.centered_radius;
+        range_max + centered
+    }
+
     fn muted(&self, i: &Inst, world: &impl World) -> bool {
         let fogged = i.def.world & (WORLD_FOGGED | WORLD_GLOBAL) == WORLD_FOGGED;
-        let centered = self.camera.map_or(0., |c| c.zoom) * self.vars.centered_radius;
-        (fogged && !world.fog_audible(i.position)) || self.mic.distance(i.position) > i.def.range[1] + centered
+        (fogged && !world.fog_audible(i.position)) || self.mic.distance(i.position) > self.effective_range_max(i.def.range[1])
     }
 
     fn list_ids(&self, kind: u8) -> Vec<u32> {
@@ -1157,5 +1161,63 @@ mod tests {
                 assert_eq!(m.inst(id).unwrap().current.as_deref(), Some("ok.mp3"));
             }
         }
+    }
+
+    #[test]
+    fn zoom_out_accepts_sources_within_effective_centered_range_without_changing_falloff() {
+        let mut m = manager(Mixer::default(), &["theme.mp3"]);
+        let center = Vec3::new(100., 100., 0.);
+        // At Modern zoom-out 2.35, centered radius pull is 2.35 * 12 = 28.2 m.
+        // Effective audible range for a range [4, 64] weapon/explosion is 92.2 m.
+        let camera = Camera { center, eye: Vec3::new(100., -20., 90.), zoom: 2.35 };
+        m.begin_frame(10., Some(camera));
+        let mic = m.mic;
+        // 75 m from mic: previously rejected by can_play (>= 64), now audible (eff dist ~46.8 m).
+        let in_view = mic + Vec3::new(75., 0., 0.);
+        let id = m.play("rustle", Place::Location(in_view), None, None, false, &NoWorld).expect("visible zoomed-out shot must play");
+        m.update(&mut Samples, &NoWorld);
+        let g = m.gains(id, &NoWorld).unwrap();
+        let expected_eff = 75.0 - 2.35 * m.vars.centered_radius;
+        let expected_gain = m.vars.d3 * m.vars.main * (4.0 / expected_eff);
+        assert!(g[1] > 0.05 && (g[1] - expected_gain).abs() < 1e-4, "got {g:?}, expected right gain {expected_gain}");
+        // Beyond 64 + 28.2 = 92.2 m: still rejected.
+        let too_far = mic + Vec3::new(95., 0., 0.);
+        assert!(m.play("rustle", Place::Location(too_far), None, None, false, &NoWorld).is_none());
+
+        // Legacy zoom 1.0 preserves exact min/dist attenuation inside [min, max].
+        let mut legacy = manager(Mixer::default(), &["theme.mp3"]);
+        let leg_cam = Camera { center, eye: Vec3::new(100., -20., 90.), zoom: 1.0 };
+        legacy.begin_frame(10., Some(leg_cam));
+        let p = legacy.mic + Vec3::new(32., 0., 0.);
+        let lid = legacy.play("rustle", Place::Location(p), None, None, false, &NoWorld).unwrap();
+        legacy.update(&mut Samples, &NoWorld);
+        let lg = legacy.gains(lid, &NoWorld).unwrap();
+        let expected_leg = legacy.vars.d3 * legacy.vars.main * (4.0 / (32.0 - 12.0));
+        assert!((lg[1] - expected_leg).abs() < 1e-4, "legacy got {lg:?}, expected {expected_leg}");
+    }
+
+    #[test]
+    fn fogged_world_sounds_remain_muted_until_visible() {
+        struct FogWorld { visible: bool }
+        impl World for FogWorld {
+            fn object_position(&self, _: u64) -> Option<Vec3> { None }
+            fn relation(&self, _: Option<u32>) -> Option<u32> { None }
+            fn fog_audible(&self, _: Vec3) -> bool { self.visible }
+        }
+        let fogged = AudioDef {
+            ids: "cannon".into(), control: CONTROL_WORLD, world: WORLD_FOGGED, who: 0x20,
+            volume: 1.0, range: [4., 64.], simultaneous_limit: 2, files: vec!["cannon.wav".into()],
+            ..Default::default()
+        };
+        let defs = [(fogged.ids.clone(), fogged)].into_iter().collect();
+        let mut m = Manager::new(Vars::default(), Arc::new(defs), Mixer::default());
+        let center = Vec3::new(50., 50., 0.);
+        m.begin_frame(1., Some(Camera { center, eye: Vec3::new(50., 0., 40.), zoom: 2.35 }));
+        let hidden = FogWorld { visible: false };
+        let id = m.play("cannon", Place::Location(m.mic + Vec3::new(70., 0., 0.)), None, None, false, &hidden).unwrap();
+        m.update(&mut Samples, &hidden);
+        assert_eq!(m.gains(id, &hidden), Some([0.0, 0.0]));
+        let revealed = FogWorld { visible: true };
+        assert!(m.gains(id, &revealed).unwrap()[1] > 0.0);
     }
 }
