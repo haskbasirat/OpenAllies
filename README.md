@@ -6,7 +6,7 @@
   <img alt="Language: Rust" src="https://img.shields.io/badge/language-Rust-b7410e?logo=rust&logoColor=white">
   <img alt="Edition 2024" src="https://img.shields.io/badge/edition-2024-6e5523">
   <img alt="Engine: Bevy 0.20.1" src="https://img.shields.io/badge/engine-Bevy%200.20.1-232326">
-  <a href="#download-development-44"><img alt="Download for Windows, macOS and Linux on x64 and ARM64" src="https://img.shields.io/badge/platforms-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-2f6f9f"></a>
+  <a href="#download-development-45"><img alt="Download for Windows, macOS and Linux on x64 and ARM64" src="https://img.shields.io/badge/platforms-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-2f6f9f"></a>
   <a href="LICENSE"><img alt="License: MPL-2.0" src="https://img.shields.io/badge/license-MPL--2.0-3b7f2f"></a>
   <img alt="Status: playable test build" src="https://img.shields.io/badge/status-playable%20test%20build-c77d00">
 </p>
@@ -18,60 +18,60 @@ The goal is a game so close to the original that a player can barely tell the di
 > [!IMPORTANT]
 > OpenAllies is a **work in progress**. You can play custom battles, campaign missions and the World War II strategic game, record films and watch original recordings. Long recordings can still diverge during playback. See [Project status](#project-status) and [Matching the original](#matching-the-original).
 
-## Download Development 44
+## Download Development 45
 
 Choose your operating system and processor below. You need your own **Axis & Allies (2004)** game files. The original game folder is enough.
 
 | System | x64 | ARM64 | Start the launcher |
 |---|---|---|---|
-| **Windows** | [Intel or AMD ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-44/OpenAllies-Development-44-windows-x64.zip) | [Windows on ARM ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-44/OpenAllies-Development-44-windows-arm64.zip) | `Start.cmd` |
-| **macOS** | [Intel Mac ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-44/OpenAllies-Development-44-macos-x64.zip) | [Apple silicon ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-44/OpenAllies-Development-44-macos-arm64.zip) | `Start.command` |
-| **Linux** | [Intel or AMD ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-44/OpenAllies-Development-44-linux-x64.zip) | [Linux ARM64 ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-44/OpenAllies-Development-44-linux-arm64.zip) | `./start.sh` |
+| **Windows** | [Intel or AMD ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-45/OpenAllies-Development-45-windows-x64.zip) | [Windows on ARM ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-45/OpenAllies-Development-45-windows-arm64.zip) | `Start.cmd` |
+| **macOS** | [Intel Mac ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-45/OpenAllies-Development-45-macos-x64.zip) | [Apple silicon ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-45/OpenAllies-Development-45-macos-arm64.zip) | `Start.command` |
+| **Linux** | [Intel or AMD ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-45/OpenAllies-Development-45-linux-x64.zip) | [Linux ARM64 ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-45/OpenAllies-Development-45-linux-arm64.zip) | `./start.sh` |
 
 1. Extract the **entire ZIP** into a writable folder. Open the launcher using the script above or run `OpenAllies.exe` on Windows.
 2. Select the original game folder containing `Data.rwd`. Keep the music, speech, video and skin archives with it. On macOS or Linux, you can copy the folder over without running the Windows game.
-3. Choose **Start setup** and then **Play**. If you have Development 43, use **Updates** in the launcher to install the new version.
+3. Choose **Start setup** and then **Play**. If you have Development 44, use **Updates** in the launcher to install the new version.
 
-[Release notes and SHA-256 checksums](https://github.com/haskbasirat/OpenAllies/releases/tag/development-44) · [Platform requirements](docs/releases.md#packages) · [Privacy](https://playopenallies.com/privacy)
+[Release notes and SHA-256 checksums](https://github.com/haskbasirat/OpenAllies/releases/tag/development-45) · [Platform requirements](docs/releases.md#packages) · [Privacy](https://playopenallies.com/privacy)
 
 ### Play together
 
-Use Development 44 on every computer. Select **Multiplayer → Internet**, read the online terms and choose **Yes** to continue. Epic Online Services signs you in automatically with a device ID. One player creates a game. The others select it in the list and choose **Join**. The ZIP includes the online components. You don’t need an Epic account or the Epic Games Launcher. **LAN** and **Join Direct** work even if you decline the online terms.
+Use Development 45 on every computer. Select **Multiplayer → Internet**, read the online terms and choose **Yes** to continue. Epic Online Services signs you in automatically with a device ID. One player creates a game. The others select it in the list and choose **Join**. The ZIP includes the online components. You don’t need an Epic account or the Epic Games Launcher. **LAN** and **Join Direct** work even if you decline the online terms.
 
-We removed the sample Friends panel. We verified hosting and joining in both directions between Windows x64 and Linux x64 under WSL on one computer. Both tests returned all 100 packets. In the locked-room test, the guest corrected a mistyped password, joined the battle and matched the host for 353 simulation ticks. A full match between separate Internet connections remains unverified.
+**What we tested.** The final Windows x64 and Linux x64 downloads played each other over the Internet service on one PC. Each hosted a locked room in turn, a wrong password was refused, and the corrected one let the player in. With Windows hosting, all 245 game updates were identical. With Linux hosting, 5 of 237 differed for a moment and then matched again, and the game never reported the players out of sync. LAN and Join Direct were tested between two Windows copies in the Modern and Legacy interfaces, with chat and opposing teams, and every update was identical. We have not yet tested a full match between two separate homes, or a full game on a Mac.
 
-### What’s new in Development 44
+### What’s new in Development 45
 
-Select the portrait for your profile. Mission results come from your campaign saves. The game records active battle time on this device from the first match played with this build. Menus, pauses, replays and spectating are excluded. Drag open space along the top of the launcher to move it or double-click there to maximize and restore it.
+- **Modern or Legacy, your choice.** A Modern interface, camera and graphics sit beside the original look. Each has its own switch on the redesigned Settings page, so you can mix them.
+- **Score screen.** Line charts for every commander, with all seven tabs and their columns.
+- **Campaigns.** Paratroopers fly in and land where the mission sends them, including Maleme Airfield in Crete. Movies can be skipped with `Esc`, `Space`, `Enter` or a click. Mission banners, timers and tutorial hints also show in the Modern interface.
+- **Multiplayer lobby.** In the Modern lobby, Join Team puts you on the team you choose, and chat works with separate All and Team messages.
+- **macOS.** The game no longer crashes when the main menu opens ([#1](https://github.com/haskbasirat/OpenAllies/issues/1)). A test that opens a real window the same way now passes on Intel and Apple silicon Macs; we haven't played a full game on a Mac.
+- **Orders and transport.** Minimap move and rally orders work, headquarters trucks keep an order given while they are being built, and landing craft steer around islands and unload on dry land.
+- **Sound and effects.** Battles stay audible when the camera is zoomed out, and tracers and weather fit the wider Modern view.
 
-The profile screenshot uses sample activity and the network address is an example.
-
-| The new launcher | Multiplayer |
-|---|---|
-| [![OpenAllies launcher with integrated window controls](docs/screenshots/development-44/overview.png)](docs/screenshots/development-44/overview.png) | [![Automatic device ID and local multiplayer](docs/screenshots/development-44/online.png)](docs/screenshots/development-44/online.png) |
-| **Player profile mockup** | **Battle in Development 44** |
-| [![Example playtime and campaign victories](docs/screenshots/development-44/profile.png)](docs/screenshots/development-44/profile.png) | [![Battle in the Bevy 0.20.1 client](docs/screenshots/development-44/battle.png)](docs/screenshots/development-44/battle.png) |
-
-Development 44 also updates campaign turn handling, transport orders, LAN country selection, combat targeting and regiment movement. The renderer now uses Bevy 0.20.1. See the [changes in this build](research/development44/changes.txt).
+See the [changes in this build](research/development45/changes.txt) and the [history of every build](https://playopenallies.com/history).
 
 ## Screenshots
 
 | | |
 |:---:|:---:|
-| ![The main menu backdrop](docs/screenshots/main-menu.jpg) | ![The original Custom game setup screen](docs/screenshots/custom-setup.jpg) |
-| The main menu backdrop (the menu and the logos are cropped out) | The original Custom game setup screen |
-| ![The original random map options](docs/screenshots/random-map.jpg) | ![Active battle outside Agrinion](docs/screenshots/battle.jpg) |
-| The random map generator with the original options | Active combat outside Agrinion with opposing banners and flattened ground pads |
-| ![A selected regiment in Agrinion with 3D portrait and HUD](docs/screenshots/selection.jpg) | ![Corps HQ and entrenched Division HQs](docs/screenshots/banners.jpg) |
-| A selected regiment with 3D portrait, unit panel, and crisp minimap | Corps HQ, bunkers, and entrenched Infantry Division HQs on Southern Europe |
-| ![OpenAllies Scenario Editor](docs/screenshots/editor.jpg) | ![OpenAllies Launcher](docs/screenshots/launcher.jpg) |
-| Scenario Editor with Terrain, Height, Water, Actors, Triggers, and Named Areas | [OpenAllies launcher](docs/releases.md) with guided setup, release notices and signed updates |
+| ![The Modern main menu over a parade ground](docs/screenshots/main-menu.gif) | ![US infantry and tanks attack German positions in a meadow](docs/screenshots/battle.gif) |
+| The Modern main menu | US infantry and tanks attack in the Modern interface |
+| ![One battle, with a line sweeping between the Legacy and Modern looks](docs/screenshots/modern-legacy.gif) | ![Transport planes drop paratroopers over Crete at night](docs/screenshots/campaign.gif) |
+| The same battle in Legacy and Modern | Campaign: paratroopers drop over Crete |
+| ![Headquarters trucks unpack into buildings next to a Corps HQ](docs/screenshots/banners.gif) | ![Four regiments selected with a box and sent to a new position](docs/screenshots/selection.gif) |
+| Division trucks unpack beside the Corps HQ | Selecting four regiments and giving them an order |
+| ![The score screen with line charts for four commanders](docs/screenshots/scoring.gif) | ![Setting up a 3-against-3 Battle of Stalingrad](docs/screenshots/custom-setup.gif) |
+| Scores of four commanders after a battle | Setting up a custom battle |
+| ![Painting sand and raising a ridge in the scenario editor](docs/screenshots/editor.gif) | ![The World War II map of Europe, Asia and Africa with armies](docs/screenshots/ww2-map.gif) |
+| Painting and raising land in the scenario editor | The World War II map |
 
 ---
 
 ## Contents
 
-- [Download Development 44](#download-development-44)
+- [Download Development 45](#download-development-45)
 - [Goals](#goals)
 - [How it is built](#how-it-is-built)
 - [Project status](#project-status)
@@ -89,7 +89,7 @@ Development 44 also updates campaign turn handling, transport orders, LAN countr
 |---|---|
 | **Faithful** | The same rules, numbers and behaviour as the original: combat, movement, AI, economy, maps and the interface work as `AA.exe` does. |
 | **Original assets** | Art, audio, video, maps and rules data are read from your installed game. |
-| **Desktop platforms** | [Test builds](#download-development-44) for Windows, macOS and Linux on x64 and ARM64. |
+| **Desktop platforms** | [Test builds](#download-development-45) for Windows, macOS and Linux on x64 and ARM64. |
 | **64-bit and fast** | No 32-bit address-space ceiling. The exact ports cost more than the earlier approximations: 150 real regiments take about 5 ms a tick and 2,000 moving men 23 to 45 ms, against the game's 62.5 ms tick. |
 | **No engine limits** | Fixed-size engine arrays, pools and caps become growable. Gameplay rules, like configured unit caps, keep their original defaults. |
 | **Byte for byte** | The target is a game that matches the original exactly. Systems move onto exact ports of the original code one by one, staying playable throughout, and recorded games of the original prove how far each has come. |
@@ -99,8 +99,8 @@ Development 44 also updates campaign turn handling, transport orders, LAN countr
 Each system is written from the original game's code and data:
 
 - **Read the original.** The game's functions are studied from its code and translated exactly into the `aa-*` crates of this workspace, each proven against the original code running in the [Unicorn](https://www.unicorn-engine.org/) emulator.
-- **Run on the ports.** The playable game (`aa-play`) moves onto those exact ports system by system, and is playable at every step. Every number comes from the original rules files; nothing the original does not have is added. Original addresses are cited in the code.
-- **Use the original look.** The original menus and HUD are built from the original layout files by the ported UI engine (`aa-ui`) and drawn in Bevy. Models, animations, terrain transitions and textures are the original files.
+- **Run on the ports.** The playable game (`aa-play`) moves onto those exact ports system by system, and is playable at every step. Every number comes from the original rules files. Original addresses are cited in the code.
+- **Keep the original look, add a modern one.** In Legacy mode the original menus and HUD are built from the original layout files by the ported UI engine (`aa-ui`) and drawn in Bevy. Models, animations, terrain transitions and textures are the original files.
 - **Compare with the original.** Behaviour is checked against the running original game: screenshots, unit speeds, damage, recruit times, AI timelines. The strictest test is a recorded film of the original: its checkpoints show exactly where the two games first differ.
 
 The rules for the exact ports are in [`docs/NATIVE-PORT-RULES.md`](docs/NATIVE-PORT-RULES.md).
@@ -132,12 +132,12 @@ Legend: ✅ working, 🚧 in progress, ⏳ not started.
 | Sound and music | ✅ | Battle sounds with Fog-of-War gating, unit and Corps HQ general voices, building sold/siege/repair/error sounds, menu music, win/loss end music and live Options volume preview |
 | Films: watching | 🚧 | The full film screens: list, viewing any side, speed, end of film, scoring and replay. Most films drift from what really happened partway through: see [Matching the original](#matching-the-original) |
 | Films: recording | ✅ | Battles record films in the original's format, and the original game can open them |
-| Campaign missions | 🚧 | All 26 maps ran for 60 simulated seconds each with the scripted general abilities loaded. Automated playthroughs completed all eight Tutorial 1 objectives and reached victory in Battle of the Bulge. Full campaign playthroughs are still being verified. |
+| Campaign missions | 🚧 | All 26 maps load and run with scripted general abilities. Automated play with normal player orders wins 10 of the 26 (Tutorials 1 & 2, El Alamein Allies/Axis, Stalingrad Allies, Saint-Lô, Battle of the Bulge, Crete, Kursk Axis, and Normandy Axis), and the others still need checking. Airborne drops and skippable movies work. |
 | World War II | 🚧 | The strategic map, buying armies with purchase hover tooltips, fighting battles and returning to the map, saves, politics, hotkeys and map cursors. The original's own saved campaigns load too |
 | Multiplayer | 🚧 | LAN, Join Direct and Internet lobbies with automatic device sign-in. Host and guest countries and generals carry through to launch. Includes map transfer, lobby and battle chat, location flares, and connection status. Tested on one PC. No host migration or battle launches with the 2004 client |
 | Saved games | 🚧 | Single-player Custom battles save and resume in OpenAllies .oab format. Load through Custom or the in-game menu. Restoration replays orders and checks the resulting state. Full import and export of the original .RSG battle saves remain unfinished |
 | Editor | 🚧 | Open an existing scenario, paint land, sculpt heights (Raise, Lower, Plateau, Smooth, Add Noise), edit water levels/waterbeds/water bodies, move/rotate/clone/delete start locations and props with live chunked hillshaded preview, unified multi-layer Undo/Redo, and verified `.RMP` save for Custom games. Trigger editing remains unfinished |
-| Windows, macOS and Linux | 🚧 | Development 44 offers x64 and ARM64 downloads for all three systems. Gameplay testing across platforms is ongoing. |
+| Windows, macOS and Linux | 🚧 | Development 45 offers x64 and ARM64 downloads for all three systems. Gameplay testing across platforms is ongoing. |
 
 Each system lists the behaviours still to be compared with the original game; dated progress notes live in [`HANDOFF.txt`](HANDOFF.txt) and [`docs/`](docs/).
 
@@ -176,6 +176,9 @@ The first differing checkpoint moved from tick 3,995 to 5,712 on Comrades, 4,675
 | 9 Dec 2026 | Development 28 | **Exact native selection, hover, placement & waypoint parity**: full footprint-sized building `FocusedSquare` and unit `FocusedCircle` ground decals, removed `SelectedSquare` on selected buildings and green corners on selected banners, restored `FocusedCircle` on hovered trucks/units, fixed box selection to ignore buildings and deployed HQs when troops are inside the box, made unpack previews solid opaque, added 3D waving follow flags (`WaypointMoveActor.nif`) and 3D crossed rifles (`WaypointAttackActor.nif`) above target banners, fixed attack cursor & red target flash on enemy regiments; Berlin 2v2 unchanged at `266 / 266` |
 | 12 Dec 2026 | Development 38–41 | **Expanded 16.1 (`1.0.5.16`) target**: matched all three Expanded 16.1 battle traces (`LastFilm_0` 134/134, `LastFilm_1` 57/57, extended 15,353 ticks) with 100% matching random draws; terrain pool, ground shadows, breakable trees, audio manager, group movement, HUD/minimap/zone borders, and stock film compatibility |
 | 15 Dec 2026 | Development 42 | **Combat parity, Expanded 16.1 visual/menu/FPS fidelity & Scenario Editor sculpting**: weapon enchantments/paralyze stun, group wakeups, airborne transport HQ attachments, heal stance refresh (`Comrades` `395 → 421 / 951`, `Berlin combat` `356 → 363 / 1,187`); non-sRGB textures, snow-free 3D portraits, blue captured-city flags, `-99.2%` scenario menu diff, `253.5 → 265–278 FPS` (`-50%` frame spikes); full Scenario Editor height sculpting, water editing & actor/prop tools with unified Undo/Redo |
+| 19 Dec 2026 | Development 43 | First downloads for Windows, macOS and Linux on x64 and ARM64; new launcher with signed updates; trigger and named-area editing |
+| 20 Dec 2026 | Development 44 | Setup from the original 2004 game folder; player profile; Internet games with an automatic device ID, checked between Windows and Linux on one PC |
+| 25 Dec 2026 | Development 45 | Modern interface, camera and graphics beside Legacy; all three Expanded 16.1 recordings still match every checkpoint (`134 / 134`, `57 / 57`, `249 / 249`) and every random draw; automated play wins `10 / 26` campaign missions |
 
 #### Before and after: Development 41 → Development 42 (15 December 2026)
 
@@ -290,7 +293,7 @@ Both programs compile with Epic Online Services by default. Source builds need t
 `aa-bevy` has its own Cargo workspace and lockfile so the game can update its graphics dependencies independently of the launcher and the older wgpu client. The rest of the workspace builds with `cargo build --release`.
 
 > [!NOTE]
-> If you just want to play, [download the launcher and game together](#download-development-44). The launcher guides you through preparing your local game files.
+> If you just want to play, [download the launcher and game together](#download-development-45). The launcher guides you through preparing your local game files.
 
 Run the game logic tests (the real-data tests need `AA_GAME_ROOT` pointing at your installed game):
 
@@ -311,10 +314,9 @@ HANDOFF.txt  running continuation log for developers
 
 1. Find the original behaviour in the game's code and data, and cite the native addresses.
 2. Follow the original's steps, rules and order; take every number from the original data.
-3. Never add features or interface elements the original does not have.
-4. List what still has to be compared with the running original.
-5. Never commit files taken from the original game.
-6. Agree to the [Contributor Agreement](CLA.md): the project's owner owns accepted contributions and can relicense them.
+3. List what still has to be compared with the running original.
+4. Never commit files taken from the original game.
+5. Agree to the [Contributor Agreement](CLA.md): the project's owner owns accepted contributions and can relicense them.
 
 ## License
 
