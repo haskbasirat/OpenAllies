@@ -419,6 +419,7 @@ pub fn fill_waypoints(
             }
         }
     }
+    let out = once(out);
     if marks.marks != out {
         marks.marks = out;
     }
@@ -427,6 +428,19 @@ pub fn fill_waypoints(
     {
         ol.lines = lines_out;
     }
+}
+
+/// Several units with one order show one mark. The original has a copy for each
+/// unit, but its models all follow the game's clock (0x43CCA0), so the copies lie
+/// exactly on each other; ours begin to turn when they are made.
+fn once(marks: Vec<WaypointMark>) -> Vec<WaypointMark> {
+    let mut out: Vec<WaypointMark> = Vec::with_capacity(marks.len());
+    for m in marks {
+        if !out.iter().any(|o| o.vfx_ids == m.vfx_ids && o.at.distance_squared(m.at) < 1e-2) {
+            out.push(m);
+        }
+    }
+    out
 }
 
 /// Requests nobody drained this frame (no battle view) are dropped so they
@@ -441,6 +455,13 @@ pub fn drop_stale(mut marks: ResMut<PointVfx>) {
 mod tests {
     use super::*;
     use aa_play::Command;
+
+    #[test]
+    fn units_with_one_target_show_one_mark() {
+        let mark = |ids: &str, x: f32| WaypointMark { vfx_ids: ids.into(), at: Vec3::new(x, 2.0, 3.0) };
+        let four = vec![mark("waypoint_attack_actor", 1.0), mark("waypoint_attack_actor", 1.0), mark("waypoint_move_actor", 1.0), mark("waypoint_attack_actor", 9.0), mark("waypoint_attack_actor", 1.0)];
+        assert_eq!(once(four), vec![mark("waypoint_attack_actor", 1.0), mark("waypoint_move_actor", 1.0), mark("waypoint_attack_actor", 9.0)]);
+    }
 
     #[test]
     fn later_queued_order_clears_stale_pending_move_flag_while_paused() {

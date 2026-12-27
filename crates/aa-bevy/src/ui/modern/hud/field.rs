@@ -154,6 +154,22 @@ fn plain_name(name: &str) -> String {
     if out.is_empty() { name.to_string() } else { out.join(" ") }
 }
 
+/// "Behavior<setx=100>Aggressive" as "Behavior: Aggressive", without empty lines.
+fn formation_words(tip: &str) -> String {
+    let line = |l: &str| match l.split_once("<setx=").and_then(|(a, b)| Some((a, b.split_once('>')?.1))) {
+        Some((what, how)) => format!("{what}: {how}"),
+        None => l.to_string(),
+    };
+    tip.split('\n').filter(|l| !l.is_empty()).map(line).collect::<Vec<_>>().join("\n")
+}
+
+/// A name for the head of the panel: "Regiment" goes before anything else does.
+fn title_for(name: &str, room: usize) -> String {
+    let short = name.split_whitespace().filter(|w| !matches!(*w, "Regiment" | "Division")).collect::<Vec<_>>().join(" ");
+    let fits = |n: &str| !n.is_empty() && n.chars().count() <= room;
+    if fits(name) { name.to_string() } else if fits(&short) { short } else { name_for(name, room) }
+}
+
 /// The longest form of a name that fits `room` letters.
 fn name_for(name: &str, room: usize) -> String {
     let fits = |n: &String| n.chars().count() <= room;
@@ -760,7 +776,7 @@ impl Hud<'_> {
     }
 
     /// The name, whose it is, what it is doing, and its rank.
-    fn title(&self, c: &mut ChildSpawnerCommands, u: &ModernUnitSnapshot) {
+    fn title(&self, c: &mut ChildSpawnerCommands, u: &ModernUnitSnapshot, wide: f32) {
         let s = self.s;
         let (name, owner, ink) = resolve_unit_header(self.b, self.front, Some(u));
         let kingdom = self.b.selection.first().and_then(|&u| match u {
@@ -769,8 +785,11 @@ impl Hud<'_> {
         });
         let Telling { rank, hungry: oos, state: status, .. } = tell(self.b, Some(u));
         c.spawn(Node { height: s.px(34.0), width: Val::Percent(100.0), overflow: Overflow::clip_x(), ..self.row(12.0) }).with_children(|r| {
-            self.say(r, name, self.disp(27.0), look::LINEN);
-            if kingdom != Some(self.b.local) {
+            // What it is doing and its rank keep their places beside a long name.
+            let foreign = kingdom != Some(self.b.local);
+            let rest = 150.0 + if foreign { owner.chars().count() as f32 * 9.5 + 12.0 } else { 0.0 };
+            self.say(r, title_for(&name, ((wide - rest) / 13.0) as usize), self.disp(27.0), look::LINEN);
+            if foreign {
                 self.say(r, owner, self.bold(17.0), ink);
             }
             r.spawn(Node { flex_grow: 1.0, ..default() });
@@ -820,7 +839,7 @@ impl Hud<'_> {
         let left = 174.0;
         let wide = edge - side - 26.0 - left;
         m.spawn(Node { flex_direction: FlexDirection::Column, ..self.at(left, 12.0, wide, 146.0) }).with_children(|c| {
-            self.title(c, u);
+            self.title(c, u, wide);
             c.spawn(Node { width: Val::Percent(100.0), height: s.px(74.0), margin: UiRect::top(s.px(3.0)), ..default() }).with_children(|b| match kind {
                 SelectionBodyKind::RegimentSquad => self.men(b, u, wide),
                 SelectionBodyKind::DivisionHqGrid => self.attached(b, u, wide),
@@ -977,6 +996,11 @@ impl Hud<'_> {
     fn facts(&self, c: &mut ChildSpawnerCommands, u: &ModernUnitSnapshot) {
         let s = self.s;
         let oos = tell(self.b, Some(u)).hungry;
+        // An enemy's supply stays their secret.
+        let known = self.b.selection.first().is_some_and(|&u| match u {
+            Unit::Org(o) => self.b.world.orgs.get(o as usize).is_some_and(|x| self.b.knows_supply(Some(x.kingdom))),
+            Unit::Actor(a) => self.b.world.actor(a).is_some_and(|x| self.b.knows_supply(x.kingdom)),
+        });
         c.spawn(Node { height: s.px(30.0), width: Val::Percent(100.0), margin: UiRect::top(s.px(5.0)), overflow: Overflow::clip_x(), ..self.row(14.0) }).with_children(|r| {
             let pair = |r: &mut ChildSpawnerCommands, title: &str, body: String, draw: &mut dyn FnMut(&mut ChildSpawnerCommands)| {
                 r.spawn((theme::interactive_btn(), Node { flex_shrink: 0.0, ..self.row(6.0) }, HudTooltipSource { title: title.into(), body })).with_children(|x| draw(x));
@@ -1011,7 +1035,7 @@ impl Hud<'_> {
                     self.icon(x, "c_nocrate", 25.0, Color::WHITE);
                     self.say(x, "Out of supply", self.bold(17.0), look::WARN);
                 });
-            } else if !u.slots.is_empty() {
+            } else if !u.slots.is_empty() && known {
                 pair(r, "In supply", "It gets ammunition, fuel and replacements.".into(), &mut |x| {
                     self.icon(x, "c_crate", 24.0, Color::WHITE);
                     if u.attack_stats.len() + self.prop_handles.iter().take(4).flatten().count() < 3 {
@@ -1062,7 +1086,7 @@ impl Hud<'_> {
                 let what = if minis.iter().all(|g| g.org_id.is_some()) { "regiments" } else { "selected" };
                 self.say(r, format!("{total} {what}"), self.disp(27.0), look::LINEN);
                 r.spawn(Node { flex_grow: 1.0, ..default() });
-                let hungry = minis.iter().filter(|g| g.org_id.is_some_and(|o| self.b.world.books.org(o).is_some_and(|x| x.out_of_supply))).count();
+                let hungry = minis.iter().filter_map(|g| self.b.world.orgs.get(g.org_id? as usize)).filter(|o| self.b.knows_supply(Some(o.kingdom)) && self.b.world.books.org(o.id).is_some_and(|x| x.out_of_supply)).count();
                 if hungry > 0 {
                     self.icon(r, "c_nocrate", 25.0, Color::WHITE);
                     self.say(r, format!("{hungry} out of supply"), self.bold(17.0), look::WARN);
@@ -1179,7 +1203,7 @@ impl Hud<'_> {
                     look::lamp(self.art, f.selected),
                     Node { width: s.px(64.0), height: s.px(52.0), align_items: AlignItems::Center, justify_content: JustifyContent::Center, ..default() },
                     HudButtonAction::GameAction(GameAction::SetFormation(f.id)),
-                    HudTooltipSource { title: theme::strip_legacy_markup(&f.name), body: "Formation for the selected regiments.".into() },
+                    HudTooltipSource { title: theme::strip_legacy_markup(&f.name), body: formation_words(&f.tip) },
                 ))
                 .with_children(|b| self.icon(b, ["f_form_line", "f_form_wedge", "f_form_column"][kind], 33.0, if f.selected { look::LINEN } else { look::DIM }));
             }
@@ -1522,6 +1546,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_long_name_leaves_room_for_the_state() {
+        assert_eq!(title_for("2nd Airborne Infantry Regiment", 25), "2nd Airborne Infantry");
+        assert_eq!(title_for("1st Infantry Regiment", 25), "1st Infantry Regiment");
+        assert_eq!(formation_words("Behavior<setx=100>Passive\n\n<Color=0,1,0>+25% to Maximum Speed<RC>"), "Behavior: Passive\n<Color=0,1,0>+25% to Maximum Speed<RC>");
+    }
+
+    #[test]
     fn names_fit_an_order_cell() {
         assert_eq!(short_name("Infantry Division HQ"), "Infantry");
         assert_eq!(short_name("Heavy Tank Regiment"), "Heavy Tank");
@@ -1546,7 +1577,7 @@ mod tests {
 
     #[test]
     fn three_formations_never_share_a_sign() {
-        let f = |name: &str| crate::ui::hud::ModernFormationSlot { id: 0, name: name.into(), icon: String::new(), selected: false };
+        let f = |name: &str| crate::ui::hud::ModernFormationSlot { id: 0, name: name.into(), tip: String::new(), icon: String::new(), selected: false };
         assert_eq!(distinct_formation_kinds(&[f("Aggressive"), f("Defensive"), f("March Column")]), [1, 0, 2]);
         let mut same = distinct_formation_kinds(&[f("Line"), f("Line"), f("Line")]);
         same.sort();

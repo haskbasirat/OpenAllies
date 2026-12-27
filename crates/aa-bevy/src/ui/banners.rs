@@ -232,8 +232,6 @@ pub struct FlagSpot {
     pub org: u32,
     /// The middle of the original banner, in render space.
     pub at: Vec3,
-    /// The original banner's side, in metres.
-    pub size: f32,
     /// The texture of its headquarters' badge.
     pub badge: Option<String>,
 }
@@ -1078,7 +1076,7 @@ pub fn update(
     sel: Res<Selecting>,
     time: Res<Time>,
     flash: Res<super::objectives::ViewFlash>,
-    cameras: Query<(&GlobalTransform, &NativeCamera, Option<&Frustum>)>,
+    cameras: Query<(&GlobalTransform, &NativeCamera, Option<&Frustum>, &Camera)>,
     sun: Option<Res<crate::look::SceneSun>>,
     views: Query<(&ActorView, &GlobalTransform)>,
     (mut images, mut materials, mut meshes): (
@@ -1109,10 +1107,12 @@ pub fn update(
         art.dots_quad_mesh = None;
         art.dots_banner_mesh = None;
     }
-    let Ok((cam, camera, frustum)) = cameras.single() else { return };
+    let Ok((cam, camera, frustum, lens)) = cameras.single() else { return };
     let cam_pos = cam.translation();
     let cam_rot = cam.compute_transform().rotation;
     let up = cam_rot * Vec3::Y;
+    // How much of the window's height a metre takes at a point, by its distance.
+    let (ahead, reach) = (cam_rot * Vec3::NEG_Z, lens.clip_from_view().y_axis.y * 0.5);
     let ambient = sun.map(|s| s.current(Some(&b))).map_or([1.; 3], |s| s.ambient.map(|x| x * s.dimmer));
     let w = &b.world;
     // Keep the cache bounded during a scripted change of sunlight.
@@ -1273,8 +1273,12 @@ pub fn update(
         let banner_pivot = pos + banner_dummy;
         let bb_rot = billboard_always_face(banner_pivot, cam_pos, up, cam_rot);
         let center = banner_pivot + bb_rot * banner_local;
-        // The Modern flag is a little larger than the original banner.
-        placed.push((o.id, center, size * if art.modern { 0.68 } else { 0.5 }));
+        let half = if art.modern {
+            super::modern::flags::half_metres(reach / (center - cam_pos).dot(ahead).max(0.1))
+        } else {
+            size * 0.5
+        };
+        placed.push((o.id, center, half));
         let in_frustum = frustum.is_none_or(|f| {
             f.intersects_sphere(&Sphere { center: center.into(), radius: cull_radius }, true)
         });
@@ -1287,7 +1291,7 @@ pub fn update(
                 };
                 art.layer_by_id(data, badge);
                 let badge = art.layer_paths.get(badge as usize).cloned();
-                flags.push(FlagSpot { org: o.id, at: center, size, badge });
+                flags.push(FlagSpot { org: o.id, at: center, badge });
             }
             continue;
         }
@@ -1298,7 +1302,7 @@ pub fn update(
             continue;
         }
         let rout = flash_on && combat.is_some_and(|c| c.routing.is_some());
-        let out_of_supply = w.books.org(o.id).is_some_and(|s| s.out_of_supply);
+        let out_of_supply = b.knows_supply(Some(o.kingdom)) && w.books.org(o.id).is_some_and(|s| s.out_of_supply);
         let bleeding = flash_on && w.books.kingdom(o.kingdom).is_some_and(|s| s.shortage_ratio > 0.0);
         let entrenched = combat.is_some_and(|c| c.entrenched);
         let engaged = combat.is_some_and(|c| c.engaging());

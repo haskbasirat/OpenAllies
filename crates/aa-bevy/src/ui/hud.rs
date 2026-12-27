@@ -169,6 +169,8 @@ pub struct ModernActionSlot {
 pub struct ModernFormationSlot {
     pub id: usize,
     pub name: String,
+    /// What it gives and what it costs, as the original's tip has it.
+    pub tip: String,
     pub icon: String,
     pub selected: bool,
 }
@@ -288,6 +290,9 @@ struct FormationInfo {
     icon: String,
     /// The formation's property icon (shown in the unit panel).
     property_icon: Option<String>,
+    aggressive: bool,
+    /// What its property changes.
+    modifiers: Vec<aa_play::data::Modifier>,
 }
 
 /// Team commands (Data/Game/team_commands.tgi) for the team page.
@@ -429,7 +434,7 @@ pub struct GameHud {
     pub debug_tint: Option<[f32; 3]>,
     /// Only the hovered action needs its requirements and price formatted.
     slot_tip: Option<(String, String)>,
-    formation_tips: Vec<String>,
+    formation_tips: Vec<(String, String)>,
     page: ActionPage,
     /// A submenu belongs to the selection that opened it.
     page_selection: Vec<Unit>,
@@ -591,10 +596,28 @@ fn load_formations(ui: &mut Ui) -> std::collections::HashMap<String, FormationIn
                 .into_iter()
                 .find_map(|p| p.get("icon").map(|s| s.trim_matches('"').to_string()))
                 .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"));
-            out.insert(ids.to_ascii_lowercase(), FormationInfo { name: n.get("name").unwrap_or_default().trim_matches('"').to_string(), icon, property_icon });
+            let modifiers = n.children_named("Property").into_iter().flat_map(|p| p.children_named("Modifier")).filter_map(formation_modifier).collect();
+            out.insert(ids.to_ascii_lowercase(), FormationInfo {
+                name: n.get("name").unwrap_or_default().trim_matches('"').to_string(),
+                icon,
+                property_icon,
+                aggressive: n.get("aggressive").is_some_and(|v| v.trim().eq_ignore_ascii_case("true")),
+                modifiers,
+            });
         }
     }
     out
+}
+
+/// A formation's `[Modifier template=AddModifier / MultiplyModifier]`.
+fn formation_modifier(n: &super::datafile::Node) -> Option<aa_play::data::Modifier> {
+    let template = n.attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case("template"))?.1.to_ascii_uppercase();
+    Some(aa_play::data::Modifier {
+        kind: template.strip_suffix("MODIFIER")?.to_string(),
+        attribute: Some(n.get("attribute")?.trim().to_string()),
+        amount: n.get("amount")?.trim().trim_start_matches('+').parse().ok()?,
+        ..Default::default()
+    })
 }
 
 /// The property and research buttons share a data source. Read each file
@@ -1312,33 +1335,23 @@ impl GameHud {
             view.economy().as_ref(),
             view.economic_impact().as_ref(),
         );
+        let slots = |list: &[aa_ui::hud::Formation]| -> Vec<ModernFormationSlot> {
+            let slot = |f: &aa_ui::hud::Formation| {
+                let (name, tip) = view.formation_tip(ui, f.id as usize);
+                ModernFormationSlot { id: f.id as usize, name, tip, icon: f.texture.clone(), selected: f.selected }
+            };
+            list.iter().map(slot).collect()
+        };
         self.modern_formations = match &selection {
-            HudSelection::Company(c) => c
-                .formations
-                .iter()
-                .map(|f| ModernFormationSlot {
-                    id: f.id as usize,
-                    name: view.formation_name(f.id as usize),
-                    icon: f.texture.clone(),
-                    selected: f.selected,
-                })
-                .collect(),
-            HudSelection::Group(g) => g
-                .formations
-                .iter()
-                .map(|f| ModernFormationSlot {
-                    id: f.id as usize,
-                    name: view.formation_name(f.id as usize),
-                    icon: f.texture.clone(),
-                    selected: f.selected,
-                })
-                .collect(),
+            HudSelection::Company(c) => slots(&c.formations),
+            HudSelection::Group(g) => slots(&g.formations),
             _ => Vec::new(),
         };
-        (self.formation_tips, self.formation_widget) = match &selection {
-            HudSelection::Company(c) => (c.formations.iter().map(|f| view.formation_name(f.id as usize)).collect(), Some("CompanyFormationButtons")),
-            HudSelection::Group(g) => (g.formations.iter().map(|f| view.formation_name(f.id as usize)).collect(), Some("GroupFormationButtons")),
-            _ => (Vec::new(), None),
+        self.formation_tips = self.modern_formations.iter().map(|f| (f.name.clone(), f.tip.clone())).collect();
+        self.formation_widget = match &selection {
+            HudSelection::Company(_) => Some("CompanyFormationButtons"),
+            HudSelection::Group(_) => Some("GroupFormationButtons"),
+            _ => None,
         };
         self.hud.update_prepared(ui, &view, selection, buttons);
         let shortage = b.world.books.kingdom(b.local).is_some_and(|k| k.shortage_ratio > 0.0);
@@ -2244,7 +2257,7 @@ impl GameHud {
         }
         if path.contains("FormationButtons/FormationButton") {
             let i = index("FormationButtons/FormationButton")?;
-            return self.formation_tips.get(i).map(|n| (String::new(), n.clone()));
+            return self.formation_tips.get(i).cloned();
         }
         // the general ability items (0x6081B0)
         if let Some(i) = super::abilities::item_index(path) {
@@ -2434,7 +2447,8 @@ fn display_state<'a>(states: impl IntoIterator<Item = &'a str>, defs: &std::coll
     best.map(|(_, state)| state)
 }
 
-fn unit_state(w: &World, unit: Unit) -> Option<&'static str> {
+/// `supply` false: whoever asks may not know that it is out of supply.
+fn unit_state(w: &World, unit: Unit, supply: bool) -> Option<&'static str> {
     use aa_play::orders::mask::{state_bits, state_names};
     // Reuse the command mask's Mind and production states, including walks
     // to a work site, guard sub-states and the active queue head.
@@ -2458,7 +2472,8 @@ fn unit_state(w: &World, unit: Unit) -> Option<&'static str> {
             })
         }
     };
-    let states = states.filter(|s| extra != Some("disabled") || !matches!(*s, "structure_unpacking" | "structure_packing" | "mind_unpacking"));
+    let states = states.filter(|s| extra != Some("disabled") || !matches!(*s, "structure_unpacking" | "structure_packing" | "mind_unpacking"))
+        .filter(|s| supply || *s != "out_of_supply");
     display_state(states.chain(extra), &w.data.actor_states)
 }
 
@@ -2541,6 +2556,13 @@ fn attachment_health(w: &World, org: &aa_play::Organization) -> f32 {
         }
     }
     if count == 0 { 0.0 } else { total / count as f32 }
+}
+
+/// A regiment's health for the Modern panel: all of its men, as `0x62D9D0`
+/// counts them for a division. The leader's alone says nothing once they fell.
+fn strength(slots: &[aa_ui::hud::LayoutSlot]) -> Option<f32> {
+    let men: Vec<_> = slots.iter().filter_map(|s| s.unit.as_ref()).collect();
+    (!men.is_empty()).then(|| men.iter().map(|u| if u.replenishing { 0.0 } else { u.health }).sum::<f32>() / men.len() as f32)
 }
 
 fn shows_production(w: &World, local: aa_play::KingdomId, actor: &aa_play::Actor) -> bool {
@@ -2847,7 +2869,7 @@ fn modern_unit_from_selection(selection: &HudSelection) -> Option<ModernUnitSnap
             name: c.name.clone(),
             owner_name: c.owner.as_ref().map(|o| o.name.clone()).unwrap_or_default(),
             owner_color: c.owner.as_ref().map(|o| o.kingdom_color).unwrap_or([0.85, 0.72, 0.36]),
-            health_frac: c.health.clamp(0.0, 1.0),
+            health_frac: strength(&c.slots).unwrap_or(c.health).clamp(0.0, 1.0),
             morale_frac: c.morale.0.clamp(0.0, 1.0),
             morale_max: c.maxima.morale,
             supply_frac: c.supply.map(|v| v.clamp(0.0, 1.0)),
@@ -3068,7 +3090,13 @@ impl View<'_> {
         v
     }
     fn state_text(&self, unit: Unit) -> Option<String> {
-        unit_state(self.world()?, unit).map(|s| self.name(&format!("#actor_states_{s}_name")))
+        let w = self.world()?;
+        let kingdom = match unit {
+            Unit::Org(o) => w.orgs.get(o as usize).map(|x| x.kingdom),
+            Unit::Actor(a) => w.actor(a).and_then(|x| x.kingdom),
+        };
+        let supply = self.battle.is_none_or(|b| b.knows_supply(kingdom));
+        unit_state(w, unit, supply).map(|s| self.name(&format!("#actor_states_{s}_name")))
     }
     fn display_name(&self, def: aa_play::DefId, organization: Option<aa_play::OrgId>) -> String {
         let Some(w) = self.world() else { return String::new() };
@@ -3353,7 +3381,7 @@ impl View<'_> {
             morale,
             attack_efficiency,
             // a supply relay's stockpile (SupplyComponent +18 / stockpile_max)
-            supply: (def.supply_relay && def.supply_stockpile_max > 0.0)
+            supply: (def.supply_relay && def.supply_stockpile_max > 0.0 && self.battle.is_none_or(|b| b.knows_supply(a.kingdom)))
                 .then(|| (w.books.actor(a.id).map_or(0.0, |s| s.supply_stock) / def.supply_stockpile_max).clamp(0.0, 1.0)),
             economy: Some(self.econ_of(a.def)),
             state: self.state_text(Unit::Actor(a.id)),
@@ -3450,21 +3478,25 @@ impl View<'_> {
             (p, a)
         })
     }
-    /// The formation's display name (layout formation index).
-    fn formation_name(&self, index: usize) -> String {
-        let Some((b, w)) = self.battle.zip(self.world()) else { return String::new() };
+    /// The formation buttons' tip (`0x6276C0`, layout formation index): the
+    /// name, "Behavior" with aggressive or passive (`0x63EA00`), and the
+    /// property's modifier lines after a blank line (`0x63BFD0`).
+    fn formation_tip(&self, ui: &Ui, index: usize) -> (String, String) {
+        let Some((b, w)) = self.battle.zip(self.world()) else { return Default::default() };
         let org = b.selection.iter().find_map(|u| match u {
             Unit::Org(o) => w.orgs.get(*o as usize),
             _ => None,
         });
-        let Some(f) = org.and_then(|o| w.data.def(o.def).formations.get(index)) else { return String::new() };
-        let name = self.formations.get(&f.id.to_ascii_lowercase()).map(|i| i.name.clone()).unwrap_or_else(|| f.id.clone());
-        let text = self.name(&name);
-        // template_game_FormationButton_ToolTip|s = "%s"
-        match self.ui_strings {
-            Some(s) => s.resolve("#template_game_FormationButton_ToolTip|s").replacen("%s", &text, 1),
-            None => text,
+        let Some(f) = org.and_then(|o| w.data.def(o.def).formations.get(index)) else { return Default::default() };
+        let Some(info) = self.formations.get(&f.id.to_ascii_lowercase()) else { return (f.id.clone(), String::new()) };
+        let behavior = if info.aggressive { "#ui_tooltip_behavior_aggressive" } else { "#ui_tooltip_behavior_passive" };
+        let mut text = format!("{}<setx={}>{}", ui.strings.resolve("#ui_tooltip_item_title_behavior"), tooltip_tab_x(ui), ui.strings.resolve(behavior));
+        let lines: Vec<String> = info.modifiers.iter().filter_map(|m| super::modifiers::describe(ui, &w.data, self.resources, m, false)).collect();
+        if !lines.is_empty() {
+            text.push_str("\n\n");
+            text.push_str(&lines.join("\n"));
         }
+        (self.name(&info.name), text)
     }
     /// The observer panel, `0x5F7E50`: binoculars tinted with the kingdom's
     /// colour (`0x5F7150`, `SelectObservingKingdom <i>`) for up to 10 kingdoms
@@ -4735,7 +4767,7 @@ mod hotkey_tests {
         let defs = [
             ("mind_resting", 4), ("mind_moving", 8), ("mind_building", 8), ("disabled", 4),
             ("construction", 10), ("structure_packing", 14), ("structure_unpacking", 14),
-            ("structure_recruiting", 8), ("structure_researching", 8), ("active_construction", 2),
+            ("structure_recruiting", 8), ("structure_researching", 8), ("active_construction", 2), ("out_of_supply", 6),
         ].into_iter().map(|(id, priority)| (id.to_string(), ActorStateDef { priority, ..Default::default() })).collect();
         let state = |n| display_state(state_names(n), &defs);
         let idle = 1u64 << 12;
@@ -4754,14 +4786,20 @@ mod hotkey_tests {
         let id = world.spawn_actor(0, None, Default::default(), 0.0);
         let unit = Unit::Actor(id);
         world.books.actor_mut(id).constructing = true;
-        assert_eq!(unit_state(&world, unit), Some("construction"));
+        assert_eq!(unit_state(&world, unit, true), Some("construction"));
         world.books.actor_mut(id).constructing = false;
         world.books.actor_mut(id).queue.items.push(Default::default());
-        assert_eq!(unit_state(&world, unit), Some("structure_recruiting"));
+        assert_eq!(unit_state(&world, unit, true), Some("structure_recruiting"));
         world.books.actor_mut(id).queue.items[0].research = Some("tech".into());
-        assert_eq!(unit_state(&world, unit), Some("structure_researching"));
+        assert_eq!(unit_state(&world, unit, true), Some("structure_researching"));
         world.books.actor_mut(id).disabled = true;
-        assert_eq!(unit_state(&world, unit), Some("disabled"));
+        assert_eq!(unit_state(&world, unit, true), Some("disabled"));
+        // out of supply is said of the own side only
+        world.books.actor_mut(id).disabled = false;
+        world.books.actor_mut(id).queue.items.clear();
+        world.books.actor_mut(id).out_of_supply = true;
+        assert_eq!(unit_state(&world, unit, true), Some("out_of_supply"));
+        assert_eq!(unit_state(&world, unit, false), Some("mind_resting"));
     }
 
     #[test]
@@ -4805,15 +4843,26 @@ mod hotkey_tests {
     }
 
     #[test]
+    fn formations_know_what_they_give_and_cost() {
+        let mut ui = Ui::new(aa_ui::fs::DataRoot::workspace_default(), aa_ui::layout::Screen { width: 1280, height: 720 });
+        let all = load_formations(&mut ui);
+        let of = |id: &str| (all[id].aggressive, all[id].modifiers.iter().map(|m| (m.kind.clone(), m.attribute.clone().unwrap(), m.amount)).collect::<Vec<_>>());
+        let times = |attribute: &str, amount| ("MULTIPLY".to_string(), attribute.to_string(), amount);
+        assert_eq!(of("regiment_aggressive"), (true, vec![times("SPEED_MAX", -0.25)]));
+        assert_eq!(of("regiment_defensive"), (true, vec![times("ATTACK_EFFICIENCY_DESIRED", -0.25)]));
+        assert_eq!(of("regiment_column"), (false, vec![times("SPEED_MAX", 0.25), times("ATTACK_EFFICIENCY_DESIRED", -0.5)]));
+    }
+
+    #[test]
     fn formation_tips_follow_the_button_index_in_both_panels() {
         let mut ui = Ui::new(aa_ui::fs::DataRoot::workspace_default(), aa_ui::layout::Screen { width: 1280, height: 720 });
         let mut hud = GameHud::show(&mut ui, None);
-        hud.formation_tips = vec!["First".into(), "Second".into(), "Third".into()];
+        hud.formation_tips = ["First", "Second", "Third"].map(|n| (n.to_string(), String::new())).to_vec();
         for panel in ["CompanyDisplay/FormationButtons", "GroupDisplay/GroupFormationButtons"] {
             let path = format!("Root/Game/ControlPanel/ObjectDisplay/{panel}/FormationButton");
-            assert_eq!(hud.tooltip(&path).unwrap().1, "First");
-            assert_eq!(hud.tooltip(&format!("{path}#1")).unwrap().1, "Second");
-            assert_eq!(hud.tooltip(&format!("{path}#2/FormationButtonDecal")).unwrap().1, "Third");
+            assert_eq!(hud.tooltip(&path).unwrap().0, "First");
+            assert_eq!(hud.tooltip(&format!("{path}#1")).unwrap().0, "Second");
+            assert_eq!(hud.tooltip(&format!("{path}#2/FormationButtonDecal")).unwrap().0, "Third");
             assert!(hud.tooltip(&format!("{path}#3")).is_none());
         }
     }
@@ -4918,7 +4967,7 @@ mod hotkey_tests {
         hud.slot_native[3] = Some("ActorCommand stop".into());
         hud.slot_enabled[3] = true;
         hud.formation_widget = Some("CompanyFormationButtons");
-        hud.formation_tips = vec!["Line".into(), "Wedge".into(), "Column".into()];
+        hud.formation_tips = ["Line", "Wedge", "Column"].map(|n| (n.to_string(), String::new())).to_vec();
 
         // Default (wasd_pan_active = false): classic A (Attack), S (Stop), W (Formation 1) work.
         assert!(!hud.wasd_pan_active());
@@ -5088,7 +5137,7 @@ mod hotkey_tests {
         }));
         let csnap = modern_unit_from_selection(&company).expect("company snapshot");
         assert!(!csnap.is_group);
-        assert_eq!(csnap.health_frac, 0.72);
+        assert!((csnap.health_frac - (0.72 + 10.0 * 0.9) / 11.0).abs() < 1e-5, "the whole regiment, not its leader");
         assert_eq!(csnap.slots.len(), 11, "the leader and all 10 soldiers must be kept without truncation");
         assert!(csnap.group_minis.is_empty());
     }

@@ -802,7 +802,7 @@ mod tests {
     #[test]
     fn a_light_goes_on_from_the_page_before() {
         let mut world = World::new();
-        let mut lamp = |world: &mut World, words: &str, on: bool, a: f32| {
+        let lamp = |world: &mut World, words: &str, on: bool, a: f32| {
             let t = world.spawn((Text::new(words), Warm { rest: Color::WHITE, hot: Color::WHITE }, TextColor(Color::WHITE.with_alpha(a)))).id();
             world.spawn((Node::default(), Lamp { on, flash: false }, ImageNode { color: Color::WHITE.with_alpha(a), ..default() })).add_child(t).id()
         };

@@ -137,6 +137,13 @@ impl Battle {
         (self.local != NO_KINGDOM).then_some(self.local)
     }
 
+    /// Whether the player may be told how `kingdom` is supplied: their own side
+    /// and its allies. A viewer without a side sees everybody's.
+    pub fn knows_supply(&self, kingdom: Option<KingdomId>) -> bool {
+        let Some(own) = self.view_kingdom() else { return true };
+        matches!(aa_play::setup::relation(&self.world, Some(own), kingdom), aa_play::books::SELF | aa_play::books::FRIEND)
+    }
+
     /// `0x5C0E90`: the observer's view kingdom; none while Session+0x168 is
     /// set (`FilmPlayer::view_locked`, the film header's +0x3C string).
     pub fn set_view_kingdom(&mut self, kingdom: Option<KingdomId>) {
@@ -418,6 +425,34 @@ pub struct ObjectAnimations(pub std::collections::HashMap<aa_play::ActorId, (Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the own side and its allies tell how they are supplied; a viewer of a
+    /// whole film is told of everybody.
+    #[test]
+    fn an_enemys_supply_stays_secret() {
+        let mut world = World::empty(Default::default(), Default::default(), 3);
+        for (id, team) in [(0, 0), (1, 0), (2, 1)] {
+            world.kingdoms.push(aa_play::Kingdom {
+                id,
+                team,
+                name: String::new(),
+                nation: String::new(),
+                color: [0; 3],
+                controller: aa_play::Controller::Human,
+                stockpile: Default::default(),
+                income: Default::default(),
+                unit_limit: 0.0,
+                units_used: 0.0,
+                defeated: false,
+                independent: false,
+            });
+        }
+        let mut b = Battle::new(world, 0);
+        let known = |b: &Battle| [Some(0), Some(1), Some(2), None].map(|k| b.knows_supply(k));
+        assert_eq!(known(&b), [true, true, false, false]);
+        b.local = NO_KINGDOM;
+        assert_eq!(known(&b), [true; 4]);
+    }
 
     /// 0x76F530 from 100% in a film ([O] 71, 50, 35, 25, 18 going down; 141,
     /// 200 going up), and the two ends of the film range.

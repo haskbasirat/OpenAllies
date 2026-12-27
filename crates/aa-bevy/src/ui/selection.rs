@@ -439,7 +439,7 @@ pub fn update(
         // 0x4591BD..0x459284: a supply relay shows VFXSupplyStockpileBar when
         // selected OR out of supply.
         let out_of_supply = w.books.actor(id).is_some_and(|s| s.out_of_supply);
-        if def.supply_relay && def.supply_stockpile_max > 0.0 && (selected_actor || out_of_supply) && !shown_supply.contains(&id) {
+        if def.supply_relay && def.supply_stockpile_max > 0.0 && (selected_actor || out_of_supply) && b.knows_supply(a.kingdom) && !shown_supply.contains(&id) {
             shown_supply.push(id);
             let stock = w.books.actor(id).map_or(0.0, |s| s.supply_stock);
             if modern {

@@ -4,7 +4,12 @@ New pages for the campaign, World War II, custom battles, multiplayer, films, se
 The original's menu film plays behind the main menu.
 Cities show their names, and the minimap marks each one with a flag in its owner's colour.
 A new launcher in the same style, with setup, updates, version history and multiplayer help. Play opens the game on its main menu.
-W, A, S and D can move the Legacy camera as well as the Modern one. Turn this on in Settings.
+W, A, S and D move the Legacy camera as well as the Modern one. You can switch this off in Settings.
+Pointing at a formation shows what it gives and what it costs, as in the original, in both looks.
+Flags over your regiments are smaller, and get smaller still when you zoom out, so you can see the camps below them.
+A new switch in Settings hides the lines and circles that Modern draws for orders and selected regiments.
+Several regiments attacking one target show one cross instead of one for each regiment.
+You no longer see whether an enemy is out of supply.
 Changing the resolution no longer closes the game, and the list shows only sizes your screen can display.
 The battle interface size setting works, and pointing at an enemy no longer changes the cursor when no order is chosen.
 Movies stay in time with their sound, and gunfire and smoke stay visible when the camera is zoomed out.

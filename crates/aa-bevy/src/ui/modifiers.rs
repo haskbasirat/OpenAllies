@@ -20,8 +20,7 @@
 //!   non-zero resource as glyph and "%+g" (a limited resource "%.0f" of
 //!   its absolute value), no separator, uncoloured.
 //! Enchantment immunity, ability effect, periodic damage / heal and reverse
-//! ability modifiers, ADD TERRAIN_SPEED_CAP and MULTIPLY ATTACK_EFFICIENCY_*
-//! are not used by Axis & Allies' properties and give no line here.
+//! ability modifiers and ADD TERRAIN_SPEED_CAP are not used by Axis & Allies' properties and give no line here.
 use aa_play::data::Modifier;
 use aa_ui::ui::Ui;
 
@@ -175,10 +174,11 @@ pub fn describe(ui: &Ui, data: &aa_play::GameData, resources: &[aa_ui::hud::HudR
                 5 => "#modifier_desc_multiply_structure_cost|f",
                 6 => "#modifier_desc_multiply_health|f",
                 7 => "#modifier_desc_multiply_control_range|f",
-                // ATTACK_EFFICIENCY_ACTUAL / _DESIRED choose between four
-                // keys by the actor's current efficiency (0x500461): not
-                // used by the Axis & Allies properties
-                8 | 9 => return None,
+                // ATTACK_EFFICIENCY_ACTUAL / _DESIRED (0x500461, the
+                // formations) choose between four keys; the two that name the
+                // current efficiency need an actor, and these tips have none
+                8 | 9 if v == 0.0 => "#modifier_desc_multiply_attack_efficiency_actual",
+                8 | 9 => "#modifier_desc_multiply_attack_efficiency|f",
                 10 => "#modifier_desc_multiply_recruit_cost|f",
                 _ => "#modifier_desc_multiply_recharge_time|f",
             };
@@ -234,4 +234,19 @@ fn damage_glyph(ui: &Ui, data: &aa_play::GameData, index: usize) -> Option<Strin
         .find(|n| n.get("IDS").is_some_and(|i| i.eq_ignore_ascii_case(ids)))
         .and_then(|n| n.get("glyph").map(|g| g.trim().to_ascii_lowercase()))?;
     ui.strings.glyphs.get(glyph.as_str()).copied().map(String::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attack_efficiency_says_what_a_formation_costs() {
+        let ui = Ui::new(aa_ui::fs::DataRoot::workspace_default(), aa_ui::layout::Screen { width: 1280, height: 720 });
+        let m = |attribute: &str, amount| Modifier { kind: "MULTIPLY".into(), attribute: Some(attribute.into()), amount, ..Default::default() };
+        let say = |m: &Modifier| crate::ui::modern::theme::strip_legacy_markup(&describe(&ui, &Default::default(), &[], m, false).unwrap());
+        assert_eq!(say(&m("ATTACK_EFFICIENCY_DESIRED", -0.5)), "-50% to Attack Efficiency");
+        assert_eq!(say(&m("ATTACK_EFFICIENCY_DESIRED", 0.0)), "100% Attack Efficiency");
+        assert_eq!(say(&m("SPEED_MAX", 0.25)), "+25% to Maximum Speed");
+    }
 }

@@ -372,6 +372,7 @@ pub enum SettingsAction {
     ToggleCameraPov,
     ToggleWasdCameraPan,
     ToggleMenuFilm,
+    ToggleGroundMarks,
     ToggleGraphics,
     ToggleUi,
     ToggleLegacyAspect,
@@ -563,6 +564,7 @@ fn hash_settings_sig(
     settings.camera_pov.hash(&mut h);
     settings.wasd_camera_pan.hash(&mut h);
     settings.menu_film.hash(&mut h);
+    settings.ground_marks.hash(&mut h);
     settings.graphics.hash(&mut h);
     settings.ui.hash(&mut h);
     settings.legacy_hud_aspect.hash(&mut h);
@@ -920,6 +922,10 @@ pub fn handle_settings_interactions(
                 }
                 SettingsAction::ToggleMenuFilm => {
                     settings.menu_film = !settings.menu_film;
+                    dirty_visual = true;
+                }
+                SettingsAction::ToggleGroundMarks => {
+                    settings.ground_marks = !settings.ground_marks;
                     dirty_visual = true;
                 }
                 SettingsAction::ToggleGraphics => {
@@ -1409,6 +1415,7 @@ fn columns(tab: SettingsTab, s: &VisualSettings, front: &Front, largest: f32) ->
                         Row::Choice("Legacy aspect", List::LegacyHudAspect),
                     ]),
                     ("On the battlefield", vec![
+                        Row::Switch { name: "Order lines and circles", on: s.ground_marks, action: Do::ToggleGroundMarks, idle: !s.ui.is_modern() },
                         switch("Damage numbers", on("ViewShowDamage"), Do::ToggleDamageNumbers),
                         switch("Supply border", on("ViewShowZoneFriendlySupply"), Do::ToggleSupplyBorder),
                         switch("Elapsed game time", on("ViewShowElapsedGameTime"), Do::ToggleElapsedTime),
@@ -1851,8 +1858,8 @@ mod tests {
             }
         }
         assert!(seen.values().all(|n| *n == 1), "{seen:?}");
-        // 53 switches, 9 lists (the three styles stand above), 15 sliders and the LAN name.
-        assert_eq!(seen.len(), 53 + 9 + 15 + 1, "{seen:?}");
+        // 54 switches, 9 lists (the three styles stand above), 15 sliders and the LAN name.
+        assert_eq!(seen.len(), 54 + 9 + 15 + 1, "{seen:?}");
     }
 
     #[test]

@@ -247,6 +247,18 @@ impl Sewing {
     }
 }
 
+/// A flag's size for the height of one metre on the screen, as a part of the window
+/// (0.0242 where the camera stands at first).
+fn near_size(metre: f32) -> f32 {
+    (0.85 * (metre / 0.0242).max(0.0).powf(0.3)).clamp(0.6, 0.95)
+}
+
+/// Half a flag's side in metres at that distance, for the pointer.
+pub fn half_metres(metre: f32) -> f32 {
+    let metre = metre.max(1e-5);
+    HEART.x.max(HEART.y) / 1080.0 * near_size(metre) / metre
+}
+
 /// The way an order leads over the ground: a dashed line and a ring at its end.
 fn way(m: &mut Sewing, line: Cell, path: &[Vec2], ring: &[Vec2], s: f32, color: Color, a: f32) {
     let dark = ink(look::shade(0.45).with_alpha(look::shade(0.45).alpha() * a));
@@ -510,9 +522,10 @@ fn sync_flags(
     for spot in &banners.flags {
         let Some(org) = w.orgs.get(spot.org as usize).filter(|o| o.alive) else { continue };
         let Ok(p) = camera.world_to_viewport_with_depth(cam, spot.at) else { continue };
-        // As large as the approved drawing where the camera looks, a little smaller far away.
-        let half = camera.clip_from_view().y_axis.y * view.y * 0.5 / p.z.max(0.1);
-        let near = (spot.size * half / (0.0583 * view.y)).clamp(0.72, 1.12);
+        // The original's banner grows as the camera draws back, which hides a camp behind
+        // its flag. Ours gets smaller with the ground below it, but slower, to stay readable.
+        let metre = camera.clip_from_view().y_axis.y * view.y * 0.5 / p.z.max(0.1);
+        let near = near_size(metre / view.y);
         let s = scale * near;
         if p.x < -140.0 * s || p.y < -140.0 * s || p.x > view.x + 140.0 * s || p.y > view.y + 140.0 * s {
             continue;
@@ -522,7 +535,7 @@ fn sync_flags(
         if combat.is_some_and(|c| c.routing.is_some()) && blink {
             signs.push("c_retreat");
         }
-        if w.books.org(org.id).is_some_and(|s| s.out_of_supply) {
+        if b.knows_supply(Some(org.kingdom)) && w.books.org(org.id).is_some_and(|s| s.out_of_supply) {
             signs.push("c_nocrate");
         }
         if combat.is_some_and(|c| c.engaging()) {
@@ -588,7 +601,9 @@ fn sync_flags(
     let dpr = camera.target_scaling_factor().unwrap_or(1.0);
     // The way of an order shows for a moment when it is given or its regiment chosen.
     let old = std::mem::take(&mut flags.ways);
-    for l in orders.iter().flat_map(|o| &o.lines) {
+    let marked = settings.as_ref().is_none_or(|s| s.ground_marks);
+    let mut ringed: Vec<Vec2> = Vec::new();
+    for l in orders.iter().filter(|_| marked).flat_map(|o| &o.lines) {
         let known = old.iter().filter(|(to, kind, _)| *kind == l.kind && to.distance(l.to) < 4.0).map(|x| x.2).reduce(f32::min);
         let born = known.unwrap_or(now);
         flags.ways.push((l.to, l.kind, born));
@@ -608,7 +623,10 @@ fn sync_flags(
         // As wide on the ground as the drawing's ring is on the screen.
         let metre = screen(to + Vec2::X * 0.5).map_or(1.0, |p| p.distance(end) * 2.0).max(screen(to + Vec2::Y * 0.5).map_or(1.0, |p| p.distance(end) * 2.0)).max(1.0);
         let r = (30.0 * scale / metre).min(4.0);
-        let ring: Vec<Vec2> = (0..=28).filter_map(|i| screen(to + Vec2::from_angle(i as f32 / 28.0 * std::f32::consts::TAU) * r)).collect();
+        // Several regiments on their way to one target share its ring.
+        let first = !ringed.iter().any(|p| p.distance_squared(to) < 0.01);
+        ringed.push(to);
+        let ring: Vec<Vec2> = (0..=28).filter(|_| first).filter_map(|i| screen(to + Vec2::from_angle(i as f32 / 28.0 * std::f32::consts::TAU) * r)).collect();
         let color = match l.kind {
             OrderLineKind::Move => Color::srgb_u8(0xD9, 0xFF, 0x9E),
             OrderLineKind::Attack => Color::srgb_u8(0xFF, 0x8A, 0x6E),
@@ -705,7 +723,7 @@ fn sync_rings(
     mut commands: Commands,
     mut flags: ResMut<Flags>,
     banners: Res<BannerArt>,
-    (battle, sel): (Option<Res<Battle>>, Res<crate::input::Selecting>),
+    (battle, sel, settings): (Option<Res<Battle>>, Res<crate::input::Selecting>, Option<Res<VisualSettings>>),
     time: Res<Time>,
     views: Query<(&crate::battle_view::ActorView, &Transform), Without<RingMark>>,
     (drawn_ground, terrain): (Option<Res<crate::camera::Ground>>, Option<Res<crate::scene::TerrainQuality>>),
@@ -723,7 +741,8 @@ fn sync_rings(
     }
     let w = &b.world;
     let mut want: Vec<(u32, Vec3)> = Vec::new();
-    if banners.modern && !b.selection.is_empty() {
+    let marked = banners.modern && settings.is_none_or(|s| s.ground_marks);
+    if marked && !b.selection.is_empty() {
         let mut at: HashMap<u32, Vec2> = HashMap::new();
         let chosen: Vec<&aa_play::Organization> = b
             .selection
@@ -749,7 +768,7 @@ fn sync_rings(
         }
     }
     // How far the operation in hand reaches, where the pointer is.
-    let aim = banners.modern.then_some(()).and_then(|_| {
+    let aim = marked.then_some(()).and_then(|_| {
         let Some(TargetOrder::Ability(i)) = sel.armed else { return None };
         let v = aa_play::special_ops::view(w, b.local, i)?;
         let r = v.area.max(v.volley_area);
@@ -844,6 +863,16 @@ fn sync_rings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flags_get_smaller_with_the_ground_but_slower() {
+        let sizes: Vec<f32> = [0.7, 1.0, 1.5, 2.1].iter().map(|zoom| near_size(0.0242 / zoom)).collect();
+        assert!(sizes.windows(2).all(|w| w[1] < w[0]), "{sizes:?}");
+        assert!((sizes[1] - 0.85).abs() < 1e-3 && sizes[3] > 0.6);
+        // the pointer finds a flag where it is drawn: half its side on the screen
+        let half = half_metres(0.0242) * 0.0242 * 1080.0;
+        assert!((half - HEART.x * 0.85).abs() < 0.01, "{half}");
+    }
 
     #[test]
     fn every_picture_of_a_flag_is_on_the_sheet() {

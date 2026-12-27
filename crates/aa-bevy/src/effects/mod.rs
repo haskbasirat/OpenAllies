@@ -1630,6 +1630,8 @@ struct Frame<'a> {
     drawn: &'a [(u64, Transform)],
     drawn_gen: u64,
     local: u32,
+    /// Whose supply the player may know, by kingdom (`Battle::knows_supply`).
+    supply_told: Vec<bool>,
 }
 
 impl Frame<'_> {
@@ -3216,6 +3218,10 @@ impl FxState {
             if relevant != 0
                 && let Some(fx) = fx
             {
+                // An enemy's building does not turn dull when its supply is cut: that is not
+                // for the player to know.
+                let told = a.kingdom.is_none_or(|k| frame.supply_told.get(k as usize).copied().unwrap_or(true));
+                let relevant = if told { relevant } else { relevant & !(1 << 7) };
                 let cur_mask = eval_state_mask(frame.world, a, relevant);
                 let prev_mask = self.actor_state_mask[i];
                 if cur_mask != prev_mask {
@@ -4318,6 +4324,7 @@ fn run(
         drawn: drawn_map,
         drawn_gen: dgen,
         local: battle.local,
+        supply_told: battle.world.kingdoms.iter().map(|k| battle.knows_supply(Some(k.id))).collect(),
     };
     let _ = frame.local;
     // Object animations of removed actors are forgotten on simulation changes.

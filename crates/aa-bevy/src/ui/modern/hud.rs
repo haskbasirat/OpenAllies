@@ -716,7 +716,7 @@ fn tell(b: &Battle, unit_snap: Option<&ModernUnitSnapshot>) -> Telling {
             if let Some(org) = w.orgs.get(id as usize) {
                 let combat = aa_play::combat::org_state(w, id);
                 rank = combat.map_or(0, |c| c.level.min(3) as u8);
-                hungry = w.books.org(id).is_some_and(|s| s.out_of_supply);
+                hungry = b.knows_supply(Some(org.kingdom)) && w.books.org(id).is_some_and(|s| s.out_of_supply);
                 morale = combat.filter(|c| c.initialized && c.morale_max > 0.0).map_or(1.0, |c| (org.morale / c.morale_max).clamp(0.0, 1.0));
                 state = if combat.is_some_and(|c| c.engaging()) {
                     "In combat"
@@ -847,6 +847,18 @@ const CARD: f32 = 386.0;
 /// A line of a hint card that begins with this is said louder than the rest.
 const LOUD: char = '\u{1}';
 
+/// The colour of a line the original writes in green for a gain or red for a
+/// loss, in the colours of this interface.
+fn tone(line: &str) -> Option<Color> {
+    let (color, rest) = line.strip_prefix("<Color=")?.split_once('>')?;
+    if !rest.trim_end().ends_with("<RC>") {
+        return None;
+    }
+    let mut c = color.split(',').map(|v| v.trim().parse::<f32>().unwrap_or(0.0));
+    let (r, g) = (c.next()?, c.next()?);
+    if g > r + 0.2 { Some(look::GOOD) } else if r > g + 0.2 { Some(look::BAD) } else { None }
+}
+
 /// The card beside the pointer. It grows away from the nearer screen edges.
 #[allow(clippy::too_many_arguments)]
 fn update_tooltip(
@@ -956,7 +968,7 @@ fn update_tooltip(
                 c.spawn(Node { height: s.px(3.0), ..default() });
                 continue;
             }
-            let ink = TextColor(Color::srgb_u8(0xDD, 0xD3, 0xBF));
+            let ink = TextColor(tone(line).unwrap_or(Color::srgb_u8(0xDD, 0xD3, 0xBF)));
             // Plain words wrap inside the card; a line with little pictures in
             // it is set word by word.
             if let [Ok(words)] = spans.as_slice() {
