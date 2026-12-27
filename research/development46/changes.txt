@@ -7,7 +7,7 @@ A new launcher in the same style, with setup, updates, version history and multi
 W, A, S and D move the Legacy camera as well as the Modern one. You can switch this off in Settings.
 Pointing at a formation shows what it gives and what it costs, as in the original, in both looks.
 Flags over your regiments are smaller, and get smaller still when you zoom out, so you can see the camps below them.
-A new switch in Settings hides the lines and circles that Modern draws for orders and selected regiments.
+The lines and circles that Modern drew for orders and selected regiments are off now. A new switch in Settings turns them on.
 Several regiments attacking one target show one cross instead of one for each regiment.
 You no longer see whether an enemy is out of supply.
 Changing the resolution no longer closes the game, and the list shows only sizes your screen can display.

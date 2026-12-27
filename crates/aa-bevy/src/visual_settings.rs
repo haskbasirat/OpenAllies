@@ -329,8 +329,9 @@ pub struct VisualSettings {
     #[serde(default = "default_true")]
     pub menu_film: bool,
     /// What the Modern look lays on the ground: the way of an order, the circle
-    /// round a selected regiment, and how far a general's power reaches.
-    #[serde(default = "default_true")]
+    /// round a selected regiment, and how far a general's power reaches. The
+    /// original shows none of it, so it is off until the player turns it on.
+    #[serde(default)]
     pub ground_marks: bool,
     /// Aspect-ratio framing used when `ui == StyleMode::Legacy`.
     pub legacy_hud_aspect: LegacyHudAspect,
@@ -375,7 +376,7 @@ impl Default for VisualSettings {
             ui: StyleMode::Modern,
             wasd_camera_pan: true,
             menu_film: true,
-            ground_marks: true,
+            ground_marks: false,
             legacy_hud_aspect: LegacyHudAspect::Unstretched4x3,
             ui_scale: 1.0,
             modern_fov_deg: 40.0,
@@ -811,7 +812,7 @@ mod tests {
         s.camera_pov = StyleMode::Legacy;
         s.ui = StyleMode::Legacy;
         s.wasd_camera_pan = false;
-        s.ground_marks = false;
+        s.ground_marks = true;
         s.legacy_hud_aspect = LegacyHudAspect::ClassicStretched;
         s.modern_fov_deg = 48.0;
         s.ui_scale = 1.25;
@@ -834,7 +835,7 @@ mod tests {
         assert!(compat.all_modern());
         assert_eq!(compat.visual_design, StyleMode::Legacy);
         assert!(!compat.modern_visual_design());
-        assert!(compat.wasd_camera_pan && compat.ground_marks);
+        assert!(compat.wasd_camera_pan && !compat.ground_marks);
 
         // Out-of-range values clamp safely.
         let mut dirty = s.clone();
