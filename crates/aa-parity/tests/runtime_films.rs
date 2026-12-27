@@ -131,10 +131,10 @@ fn supplied_current_films_reach_their_last_record() {
             57,
         ),
     ];
+    // AA_CURRENT_FILMS: a folder with copies of them, for when the profile has moved on.
+    let films = std::env::var_os("AA_CURRENT_FILMS").map_or_else(|| game.join("Profile/data/Films"), PathBuf::from);
     for (n, (sha, records, checks)) in fixtures.into_iter().enumerate() {
-        let path = game
-            .join("Profile/data/Films")
-            .join(format!("LastFilm_{n}.RFM"));
+        let path = films.join(format!("LastFilm_{n}.RFM"));
         let data = FilmData::for_film(&root, &path);
         assert!(!data.force_playback);
         assert!(data.definition_overlay().is_none());

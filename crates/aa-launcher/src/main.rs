@@ -210,7 +210,7 @@ fn run_headless_setup(args: &HeadlessSetupArgs) -> ExitCode {
 fn run_gui(opts: GuiLaunchOptions, update_problem: Option<String>) -> ExitCode {
     let (win_w, win_h) = match &opts.screenshot {
         Some(sc) => (sc.width, sc.height),
-        None => (1160.0, 760.0),
+        None => (1200.0, 720.0),
     };
 
     let native_options = eframe::NativeOptions {

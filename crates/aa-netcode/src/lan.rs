@@ -1098,7 +1098,9 @@ impl LanNode {
             let s = &self.st.session;
             let humans = s.players.iter().filter(|p| !p.ai && !p.film).count();
             let string = |u: &[u16]| String::from_utf16_lossy(u);
-            let map = s.launch.random_map.as_deref().map_or_else(|| string(&s.launch.file), string);
+            // The random map chosen first stays in the launch when a map file
+            // takes its place; a random map clears the file.
+            let map = if s.launch.file.is_empty() { s.launch.random_map.as_deref().map_or_else(String::new, string) } else { string(&s.launch.file) };
             let port = self.st.udp.local_addr()?.port();
             let keys = [
                 ("hostname", string(&s.options.name)),

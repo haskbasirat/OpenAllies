@@ -27,6 +27,7 @@ use aa_mapworld::saved_components::SavedComponent;
 use aa_mapworld::saved_world::{self, MindDecoder, SavedThing};
 use aa_mapworld::{MapArchive, WorldInventory};
 use aa_mind::construct::Kind;
+use aa_numeric::math;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -111,7 +112,7 @@ pub(crate) fn extra_placed(entry: &SavedEntry) -> crate::map::PlacedThing {
     let p = &entry.thing.record;
     let position = p.thing.position_bits.map(f32::from_bits);
     let facing = p.thing.facing_bits.map(f32::from_bits);
-    let yaw = if facing[0] != 0.0 || facing[1] != 0.0 { facing[1].atan2(facing[0]) } else { -std::f32::consts::FRAC_PI_2 };
+    let yaw = if facing[0] != 0.0 || facing[1] != 0.0 { math::atan2(facing[1], facing[0]) } else { -std::f32::consts::FRAC_PI_2 };
     let scale = p.object.as_ref().map(|o| f32::from_bits(o.scale_multiplier_bits)).filter(|s| s.is_finite() && *s > 0.0).unwrap_or(1.0);
     crate::map::PlacedThing {
         thing_id: String::from_utf16_lossy(&p.thing_id_utf16),
@@ -194,6 +195,8 @@ const STATE_UNDER_SIEGE: u32 = 1 << 20;
 const STATE_CONSTRUCTION: u32 = 1 << 21;
 const STATE_DEAD: u32 = 1 << 23;
 const STATE_FALLING: u32 = 1 << 24;
+/// An in-place pack under way (building folding back into its truck).
+const STATE_PACKING: u32 = 1 << 25;
 /// An in-place unpack under way (`crate::zones` `unpacking`; bit 27 once it ends).
 const STATE_UNPACKING: u32 = 1 << 26;
 const STATE_MIND_EXHAUSTED: u32 = 1 << 5;
@@ -421,12 +424,24 @@ pub fn restore(
             flight.group_b = (saved_air.groups[1] != 0).then_some(aa_movement::aircraft::GroupKey(saved_air.groups[1]));
             flight.group_c = (saved_air.groups[2] != 0).then_some(aa_movement::aircraft::GroupKey(saved_air.groups[2]));
             let ab = world.books.actor_mut(a);
+            let mana = thing
+                .components
+                .iter()
+                .find_map(|(_, c)| match c {
+                    SavedComponent::Performer(p) => {
+                        let m = (f64::from(f32::from_bits(p.multiplier_20)) * f64::from(d.mana_max)) as f32;
+                        (m.is_finite() && m >= 0.0).then_some(m)
+                    }
+                    _ => None,
+                })
+                .unwrap_or(d.mana_max);
+            let flags = thing.record.thing.serialized_flags;
             ab.aircraft = Some(crate::books::AircraftBooks {
                 flight,
-                hidden: false,
-                denizen: false,
+                hidden: flags & (1 << 30) != 0,
+                denizen: flags & (1 << 2) != 0,
                 scale: map.placed[index].scale,
-                mana: d.mana_max,
+                mana,
             });
             ab.flight_mover = Some(crate::combat::air::flight::Mover {
                 speed: d.speed_max * f32::from_bits(saved_air.speed_fraction_bits),
@@ -502,7 +517,9 @@ pub fn restore(
                 }
             }
             let slots = d.slots.len();
-            world.books.org_mut(o).progress = vec![0.0; slots];
+            let ob = world.books.org_mut(o);
+            ob.progress = vec![0.0; slots];
+            ob.out_of_supply = state & STATE_OUT_OF_SUPPLY != 0;
         } else {
             world.ids.request_placed(index);
             world.ids.restore_scope = true;
@@ -550,6 +567,24 @@ pub fn restore(
     }
     if let Some(mut e) = crate::fog::take_engine(&mut world) {
         e.sync_registered(&world);
+        // Restore v7 per-tile explored_mask from TERRAIN chunk when present and non-empty.
+        if let Ok(tc) = archive.decode_chunk("TERRAIN", 1 << 30)
+            && let Ok(terrain) = aa_mapworld::terrain::TerrainChunk::decode(&tc)
+            && terrain.version == 7
+            && terrain.tiles.len() == e.map.tiles.len()
+        {
+            let mut explored_tiles = 0usize;
+            for (dst, src) in e.map.tiles.iter_mut().zip(terrain.tiles.iter()) {
+                let mask = u32::from(src.explored_mask());
+                if mask != 0 {
+                    dst.fog = (dst.fog & !0xFFFF) | mask;
+                    explored_tiles += 1;
+                }
+            }
+            if explored_tiles > 0 {
+                notes.push(format!("restored explored fog mask on {explored_tiles} terrain tiles"));
+            }
+        }
         // Restore saved per-kingdom fog memories (`GObject` sightings, 0x4EC7A0).
         let mut memories_restored = 0usize;
         for (&index, &k) in &kept {
@@ -601,8 +636,32 @@ pub fn restore(
         }
     }
 
-    // The economy as it stands; 0x4F1E10's statistics start over (see the notes).
+    // Restore DenizenComponent (slot 10) inventories and DENIZEN_GROUPS sorties.
+    let (denizen_bases, denizen_groups) = restore_denizens(&mut world, &archive, &things, &kept);
+    if denizen_bases > 0 || denizen_groups > 0 {
+        notes.push(format!(
+            "restored {denizen_bases} denizen bases (slot 10) and {denizen_groups} in-flight denizen groups (DENIZEN_GROUPS)"
+        ));
+    }
+
+    // Restore component-1 (ProjectileComponent v4) in-flight projectiles into `world.combat.projectiles`.
+    let projectiles_restored = restore_projectiles(&mut world, &things);
+    if projectiles_restored > 0 {
+        notes.push(format!(
+            "restored {projectiles_restored} in-flight projectiles from native component-1 records"
+        ));
+    }
+
+    // Restore kingdom statistics (`GKingdom +0x32C/+0x334/+0x338/+0x340`) when present,
+    // falling back to zeroed start_world statistics when absent.
     crate::statistics::start_world(&mut world);
+    let (stats_kingdoms, recruit_items) = restore_kingdom_statistics(&mut world, &order, &map, &slot_kingdom);
+    if stats_kingdoms > 0 {
+        notes.push(format!("restored kingdom statistics/snapshots for {stats_kingdoms} kingdoms"));
+    }
+    if recruit_items > 0 {
+        notes.push(format!("parsed {recruit_items} saved kingdom recruitment list items (GKingdom +0x220)"));
+    }
     crate::economy::refresh(&mut world);
     // 0058a470: restored Structure queue items hold their saved `current_upkeep`
     // in the kingdom's consumption (`0x4E48C0`).
@@ -663,19 +722,19 @@ pub fn restore(
     ));
     for (count, what) in [
         (aircraft, "aircraft restored from saved AircraftComponent (Mind bytecode 51C3C0 not yet hosted natively)"),
-        (projectiles, "projectiles in flight (native component 1 payload not yet decoded)"),
+        (projectiles.saturating_sub(projectiles_restored), "projectiles in flight (unrecognized component 1 layout)"),
         (trailers, "trailers (aa-play draws none)"),
         (dead, "corpses"),
         (unknown, "things of definitions this data lacks"),
-        (partial, "records read in part"),
+        (partial.saturating_sub(projectiles_restored), "records read in part"),
     ] {
         if count > 0 {
             notes.push(format!("note: {count} {what}"));
         }
     }
     notes.push(
-        "not restored from native-only RSG without AA_STATE: packing a building into a truck, \
-         kingdom statistics, the AI's state, recruit lists, GGroups, denizen groups in flight"
+        "not restored from native-only RSG without AA_STATE: the AI's state, GGroups, \
+         and multi-segment aircraft paths"
             .to_owned(),
     );
     Ok(Restored { world, notes })
@@ -713,7 +772,8 @@ pub fn restore_live(
         kingdoms,
         actors,
         orgs,
-        books,
+        mut books,
+        group_offset_bits,
         doodad_breakable,
         combat,
         fog,
@@ -739,6 +799,11 @@ pub fn restore_live(
     world.kingdoms = kingdoms;
     world.actors = actors;
     world.orgs = orgs;
+    for (id, bits) in group_offset_bits {
+        if let Some(m) = books.groups.get_mut(&id) {
+            m.offset = bits.map(f32::from_bits);
+        }
+    }
     world.books = books;
     for (idx, w) in doodad_breakable {
         world.books.doodad_breakable.insert(idx, crate::doodad::BreakableWords::from_saved(w));
@@ -781,6 +846,7 @@ pub fn restore_live(
             engage: o.engage.into_iter().map(|(t, priority)| crate::combat::EngageTarget { target: target(t), priority }).collect(),
             explicit: o.explicit.map(target),
             kill_is_move: o.kill_is_move,
+            resumed_kill_is_move: o.resumed_kill_is_move,
             move_is_kill: o.move_is_kill,
             saved_order: o.saved_order,
             auto_order: o.auto_order,
@@ -1880,7 +1946,8 @@ fn apply_actor(world: &mut World, a: u32, thing: &SavedThing, _index: usize, _no
     // -> 0x4CEF10), which aa-play applies from the kingdom's own list.
     let of_kingdom: Vec<String> = kingdom.and_then(|k| world.books.kingdom(k)).map_or_else(Vec::new, |b| b.technologies.clone());
     // MobileDeployment +14 is the absolute completion time (0x5757C0).
-    // A saved in-place unpack already owns the building and its GTID.
+    // A saved in-place unpack already owns the building and its GTID; a saved
+    // pack folds the building back into its `packs_to` mobile truck definition.
     let deploy = if state & STATE_UNPACKING != 0 {
         thing.components.iter().find_map(|(_, c)| {
             let SavedComponent::MobileDeployment { word_14: Some(end), .. } = c else { return None };
@@ -1888,9 +1955,23 @@ fn apply_actor(world: &mut World, a: u32, thing: &SavedThing, _index: usize, _no
             let started = done_at - world.data.def(def).unpacking_length;
             Some(crate::books::Deployment { kind: crate::books::DeployKind::Unpacking, into: def, started, done_at })
         })
-    } else { None };
+    } else if state & STATE_PACKING != 0 {
+        thing.components.iter().find_map(|(_, c)| {
+            let SavedComponent::MobileDeployment { word_14: Some(end), .. } = c else { return None };
+            let done_at = f32::from_bits(*end);
+            let d = world.data.def(def);
+            let started = done_at - d.packing_length;
+            let into = d.packs_to.unwrap_or(def);
+            Some(crate::books::Deployment { kind: crate::books::DeployKind::Packing, into, started, done_at })
+        })
+    } else {
+        None
+    };
     if let Some(d) = &deploy {
-        actor.activity = crate::world::Activity::Unpacking;
+        actor.activity = match d.kind {
+            crate::books::DeployKind::Unpacking => crate::world::Activity::Unpacking,
+            crate::books::DeployKind::Packing => crate::world::Activity::Packing,
+        };
         actor.activity_since = d.started;
     }
     let books = world.books.actor_mut(a);
@@ -2017,4 +2098,451 @@ fn restore_lists(
         let queue = aa_world::queues::restoration::SavedQueue { id, kind, current: q.current, buckets };
         crate::scheduler::restore_saved_list(world, queue, on_queue_zero);
     }
+}
+
+/// Decoded prefix of `DenizenComponent` (slot 10, `0x56C320`), tolerating trailing
+/// command references without failing.
+struct SavedDenizenData {
+    sally: bool,
+    escort: bool,
+    occupants: Vec<[u32; 2]>,
+    last_release: f32,
+    runway_gtids: Vec<u32>,
+}
+
+/// Locate slot 10 inside `thing.record.opaque_tail` by measuring the preceding
+/// components in native load order (`15, 0..10`), then decode the Denizen prefix.
+fn decode_saved_denizen(thing: &SavedThing, world_version: u32) -> Option<SavedDenizenData> {
+    let tail = thing.tail.as_ref()?;
+    if tail.saved_components_mask & (1 << 10) == 0 {
+        return None;
+    }
+    let raw = &thing.record.opaque_tail;
+    let mut offset = 8usize; // default_components_mask + saved_components_mask
+    let mut comps = thing.components.iter().peekable();
+    for slot in crate::saved_write::component_order() {
+        if tail.saved_components_mask & (1 << slot) == 0 {
+            continue;
+        }
+        if slot == 10 {
+            break;
+        }
+        if matches!(slot, 4 | 7 | 23 | 24) {
+            return None;
+        }
+        let (s, c) = comps.next()?;
+        if *s != slot {
+            return None;
+        }
+        let mut measure = crate::saved_write::Out::default();
+        match c {
+            SavedComponent::Properties(p) => measure.properties(p, &thing.properties).ok()?,
+            SavedComponent::Element { .. } => measure.element(c, &thing.element_history, world_version).ok()?,
+            SavedComponent::Structure(st) => measure.structure_over(st, &thing.queue, raw.get(offset..)).ok()?,
+            _ => measure.component(c)?,
+        }
+        offset = offset.checked_add(measure.0.len())?;
+    }
+    let bytes = raw.get(offset..)?;
+    let mut at = 0usize;
+    let word = |at: &mut usize| -> Option<u32> {
+        let end = at.checked_add(4)?;
+        let w = u32::from_le_bytes(bytes.get(*at..end)?.try_into().ok()?);
+        *at = end;
+        Some(w)
+    };
+    let byte = |at: &mut usize| -> Option<u8> {
+        let b = *bytes.get(*at)?;
+        *at += 1;
+        Some(b)
+    };
+    let up_ver = word(&mut at)?;
+    if up_ver > 1 {
+        return None;
+    }
+    if up_ver >= 1 {
+        let _ = word(&mut at)?;
+    }
+    let version = word(&mut at)?;
+    if version > 4 {
+        return None;
+    }
+    let sally = if version >= 1 { byte(&mut at)? != 0 } else { false };
+    let escort = if version >= 2 { byte(&mut at)? != 0 } else { false };
+    let mut occupants = Vec::new();
+    if version >= 3 {
+        let count = (word(&mut at)? as i32).max(0) as usize;
+        for _ in 0..count.min(256) {
+            occupants.push([word(&mut at)?, word(&mut at)?]);
+        }
+    }
+    let last_release = if version >= 4 { f32::from_bits(word(&mut at)?) } else { 0.0 };
+    let mut runway_gtids = Vec::new();
+    if version >= 3 {
+        let count = (word(&mut at)? as i32).max(0) as usize;
+        for _ in 0..count.min(256) {
+            runway_gtids.push(word(&mut at)?);
+        }
+    }
+    Some(SavedDenizenData { sally, escort, occupants, last_release, runway_gtids })
+}
+
+/// Restore airfield/carrier `DenizenComponent` (slot 10) inventories and deployed
+/// `DENIZEN_GROUPS` aircraft sorties (`0x56A2A0`) into `world.books`.
+fn restore_denizens(
+    world: &mut World,
+    archive: &MapArchive,
+    things: &SavedThings,
+    kept: &BTreeMap<usize, Kept>,
+) -> (usize, usize) {
+    let mut bases = 0usize;
+    let data = world.data.clone();
+    for (&index, &k) in kept {
+        let Kept::Actor(a) = k else { continue };
+        let def = world.actors[a as usize].def;
+        let Some(dd) = data.def(def).denizen.as_ref() else { continue };
+        let thing = &things.entries[index].thing;
+        let Some(saved) = decode_saved_denizen(thing, crate::saved_write::GWORLD_VERSION) else {
+            continue;
+        };
+        let mut slots: Vec<crate::books::DenizenSlot> = dd
+            .slots
+            .iter()
+            .map(|&sdef| crate::books::DenizenSlot {
+                def: sdef,
+                occupant: None,
+                health: data.def(sdef).health,
+                worker: false,
+                defensive: false,
+            })
+            .collect();
+        for (slot, &[occ_gtid, mult_bits]) in slots.iter_mut().zip(saved.occupants.iter()) {
+            slot.occupant = (occ_gtid != 0).then(|| match world.ids.thing(occ_gtid) {
+                Some(crate::ids::Thing::Actor(occ)) => Some(occ),
+                _ => None,
+            }).flatten();
+            let mult = f32::from_bits(mult_bits);
+            if mult.is_finite() && mult >= 0.0 {
+                slot.health = (f64::from(data.def(slot.def).health) * f64::from(mult)) as f32;
+            }
+        }
+        let runway: Vec<u32> = saved
+            .runway_gtids
+            .iter()
+            .rev()
+            .filter_map(|&gtid| match world.ids.thing(gtid) {
+                Some(crate::ids::Thing::Actor(occ)) => Some(occ),
+                _ => None,
+            })
+            .collect();
+        let behaviors = dd.organization_behaviors.iter().fold(0u32, |b, &x| b | x)
+            | dd.groups.iter().fold(0u32, |b, g| b | g.behavior);
+        world.books.actor_mut(a).denizen = Some(crate::books::DenizenBooks {
+            slots,
+            sally: saved.sally,
+            escort: saved.escort,
+            runway,
+            last_release: saved.last_release,
+            behaviors,
+            ready: 0,
+            value: 0.0,
+            value_max: 0.0,
+            missions: Vec::new(),
+        });
+        bases += 1;
+    }
+
+    let mut groups_restored = 0usize;
+    if let Ok(chunk) = archive.decode_chunk("DENIZEN_GROUPS", 1 << 30)
+        && let Some(dg) = crate::saved_write::DenizenGroupsChunk::decode(&chunk.bytes)
+    {
+        for g in dg.groups {
+            let base = match world.ids.thing(g.base_gtid) {
+                Some(crate::ids::Thing::Actor(b)) => Some(b),
+                _ => None,
+            };
+            let members: Vec<u32> = g
+                .members
+                .iter()
+                .filter_map(|&gtid| match world.ids.thing(gtid) {
+                    Some(crate::ids::Thing::Actor(a)) => Some(a),
+                    _ => None,
+                })
+                .collect();
+            let Some(base_actor) = base else {
+                continue;
+            };
+            let group_idx = data
+                .def(world.actors[base_actor as usize].def)
+                .denizen
+                .as_ref()
+                .and_then(|dd| dd.groups.iter().position(|grp| grp.behavior & g.mode != 0))
+                .unwrap_or(0);
+            let order = if g.mode == crate::denizen::AIR_ESCORT && g.linked_group != 0 {
+                crate::books::AirOrder::Escort(g.linked_group)
+            } else if g.mode == crate::denizen::AIR_RECON {
+                crate::books::AirOrder::Recon(glam::Vec2::ZERO)
+            } else {
+                crate::books::AirOrder::AttackPoint(glam::Vec2::ZERO)
+            };
+            let escort = (g.linked_group != 0 && g.mode != crate::denizen::AIR_ESCORT).then_some(g.linked_group);
+            let refs = 1u32 + members.len() as u32;
+            for &m in &members {
+                if let Some(air) = world.books.actor_mut(m).aircraft.as_mut() {
+                    air.denizen = true;
+                }
+            }
+            world.books.groups.insert(
+                g.id,
+                crate::books::Mission {
+                    id: g.id,
+                    base: base_actor,
+                    refs,
+                    members,
+                    group: group_idx,
+                    offset: g.offset_bits.map(f32::from_bits),
+                    mode: g.mode,
+                    order,
+                    escort,
+                },
+            );
+            world.books.next_group = world.books.next_group.max(g.id.saturating_add(1));
+            if let Some(db) = world.books.actor_mut(base_actor).denizen.as_mut()
+                && !db.missions.contains(&g.id)
+            {
+                db.missions.push(g.id);
+            }
+            groups_restored += 1;
+        }
+    }
+    (bases, groups_restored)
+}
+
+/// Restore saved kingdom statistics (`GKingdom +0x32C/+0x334/+0x338/+0x340`) from
+/// `KingdomPayload::ai` and count saved recruitment items from `KingdomPayload::recruitment`.
+fn restore_kingdom_statistics(
+    world: &mut World,
+    order: &[&KingdomRecord],
+    map: &GameMap,
+    slot_kingdom: &[Option<KingdomId>],
+) -> (usize, usize) {
+    let data = world.data.clone();
+    let resources = data.resources.len();
+    let mut restored = 0usize;
+    let mut recruit_items = 0usize;
+    for (k, record) in order.iter().enumerate() {
+        let k = k as KingdomId;
+        if let Some(rec) = record.payload.recruitment.as_ref() {
+            recruit_items += rec.items.len();
+        }
+        let Some(ai) = record.payload.ai.as_ref() else { continue };
+        let kb = world.books.kingdom_mut(k, resources);
+        let stats = &mut kb.statistics;
+        stats.timer = ai.word_334;
+        if let Some(active) = stats.objects.active.as_mut() {
+            for (dst, &bits) in active.production.iter_mut().zip(ai.strategic.words.iter().take(10)) {
+                *dst = aa_economy::F32Bits(bits);
+            }
+            if ai.strategic.words.len() >= 10 {
+                for (dst, &bits) in active.scores.iter_mut().zip(ai.strategic.words[10..].iter()) {
+                    *dst = aa_economy::F32Bits(bits);
+                }
+            }
+        }
+        stats.snapshots.clear();
+        for entry in &ai.entries.values {
+            let production: Vec<f32> = entry.state.words.iter().take(10).map(|&w| f32::from_bits(w)).collect();
+            let scores: Vec<f32> = if entry.state.words.len() >= 10 {
+                entry.state.words[10..].iter().map(|&w| f32::from_bits(w)).collect()
+            } else {
+                Vec::new()
+            };
+            let rates: Vec<f32> = entry.words_10c.iter().take(10).map(|&w| f32::from_bits(w)).collect();
+            let word_134 = entry.words_10c.get(10).map_or(0.0, |&w| f32::from_bits(w));
+            let derived: Vec<f32> = entry.words_10c.get(11..).map_or_else(Vec::new, |s| s.iter().map(|&w| f32::from_bits(w)).collect());
+            stats.snapshots.push(crate::statistics::Snapshot {
+                production,
+                scores,
+                rates,
+                word_134,
+                derived,
+            });
+        }
+        if let Some(tactical) = ai.tactical.as_ref()
+            && let Some(relations) = stats.objects.relations.as_mut()
+        {
+            for (slot, group) in tactical.definition_groups.iter().enumerate() {
+                if let Some(rel) = relations.entries.get_mut(slot) {
+                    rel.values.clear();
+                    rel.maximum = aa_economy::F32Bits::ZERO;
+                    rel.leader = None;
+                    for rw in &group.values {
+                        let def_id = utf16(&rw.reference_utf16);
+                        if let Some(def) = data.find(&def_id) {
+                            let key = def + 1;
+                            let val = aa_economy::F32Bits(rw.word);
+                            rel.values.insert(key, val);
+                            if f32::from_bits(rw.word) > f32::from_bits(rel.maximum.0) {
+                                rel.maximum = val;
+                                rel.leader = Some(key);
+                            }
+                        }
+                    }
+                }
+            }
+            for (slot, group) in tactical.handle_groups.iter().enumerate() {
+                if let Some(rel) = relations.entries.get_mut(5 + slot) {
+                    rel.values.clear();
+                    rel.maximum = aa_economy::F32Bits::ZERO;
+                    rel.leader = None;
+                    for &[gtid, val_bits] in &group.values {
+                        if let Some(map_slot) = map.slots.iter().position(|s| s.serialized_id == Some(gtid))
+                            && let Some(other_k) = slot_kingdom.get(map_slot).copied().flatten()
+                        {
+                            let key = other_k + 1;
+                            let val = aa_economy::F32Bits(val_bits);
+                            rel.values.insert(key, val);
+                            if f32::from_bits(val_bits) > f32::from_bits(rel.maximum.0) {
+                                rel.maximum = val;
+                                rel.leader = Some(key);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        restored += 1;
+    }
+    (restored, recruit_items)
+}
+
+/// Decoded native component-1 (`ProjectileComponent` version 4) payload verified
+/// against real `.RSG` grenade/projectile records:
+/// `Updatable(v1, id)`, `version(4)`, `shooter_gtid`, `target_gtid`, `target_pos[3]`,
+/// `origin_pos[3]`, `ability_id(utf16)`, `speed`, `remaining`, `duration`, `launched_at`,
+/// `event_kind`.
+struct SavedProjectileData {
+    shooter_gtid: u32,
+    target_gtid: u32,
+    target_pos: [f32; 3],
+    origin_pos: [f32; 3],
+    ability_id: String,
+    remaining: f32,
+    launched_at: f32,
+    event_kind: u32,
+}
+
+fn decode_component_1_projectile(thing: &SavedThing) -> Option<SavedProjectileData> {
+    let bytes = &thing.record.opaque_tail;
+    if bytes.len() < 8 {
+        return None;
+    }
+    let word = |at: &mut usize| -> Option<u32> {
+        let end = at.checked_add(4)?;
+        let w = u32::from_le_bytes(bytes.get(*at..end)?.try_into().ok()?);
+        *at = end;
+        Some(w)
+    };
+    let mut at = 0usize;
+    let _default_mask = word(&mut at)?;
+    let saved_mask = word(&mut at)?;
+    if saved_mask & (1 << 1) == 0 {
+        return None;
+    }
+    // Component load order puts slot 15 (Construction) and slot 0 (Body) before slot 1;
+    // real projectiles only set slots 1 and 22 (`0x0040_0002`), so skip only if neither 15 nor 0 is set.
+    if saved_mask & ((1 << 15) | (1 << 0)) != 0 {
+        return None;
+    }
+    let up_ver = word(&mut at)?;
+    if up_ver > 1 {
+        return None;
+    }
+    if up_ver >= 1 {
+        let _up_id = word(&mut at)?;
+    }
+    let version = word(&mut at)?;
+    if version != 4 {
+        return None;
+    }
+    let shooter_gtid = word(&mut at)?;
+    let target_gtid = word(&mut at)?;
+    let target_pos = [
+        f32::from_bits(word(&mut at)?),
+        f32::from_bits(word(&mut at)?),
+        f32::from_bits(word(&mut at)?),
+    ];
+    let origin_pos = [
+        f32::from_bits(word(&mut at)?),
+        f32::from_bits(word(&mut at)?),
+        f32::from_bits(word(&mut at)?),
+    ];
+    let n = u16::from_le_bytes(bytes.get(at..at.checked_add(2)?)?.try_into().ok()?) as usize;
+    at += 2;
+    let raw_str = bytes.get(at..at.checked_add(n.checked_mul(2)?)?)?;
+    at += n * 2;
+    let units: Vec<u16> = raw_str.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+    let ability_id = utf16(&units);
+    let _speed = f32::from_bits(word(&mut at)?);
+    let remaining = f32::from_bits(word(&mut at)?);
+    let _duration = f32::from_bits(word(&mut at)?);
+    let launched_at = f32::from_bits(word(&mut at)?);
+    let event_kind = word(&mut at)?;
+    if !remaining.is_finite() || !launched_at.is_finite() {
+        return None;
+    }
+    Some(SavedProjectileData {
+        shooter_gtid,
+        target_gtid,
+        target_pos,
+        origin_pos,
+        ability_id,
+        remaining,
+        launched_at,
+        event_kind,
+    })
+}
+
+/// Restore in-flight component-1 projectiles into `world.combat.projectiles`.
+fn restore_projectiles(world: &mut World, things: &SavedThings) -> usize {
+    let mut restored = 0usize;
+    for (index, entry) in things.entries.iter().enumerate() {
+        if entry.organization.is_some() {
+            continue;
+        }
+        let thing = &entry.thing;
+        let Some(proj) = decode_component_1_projectile(thing) else {
+            continue;
+        };
+        let Some(crate::ids::Thing::Actor(shooter)) = world.ids.thing(proj.shooter_gtid) else {
+            continue;
+        };
+        let target = match world.ids.thing(proj.target_gtid) {
+            Some(crate::ids::Thing::Actor(t)) => Some(t),
+            _ => None,
+        };
+        let shooter_def = world.actors[shooter as usize].def;
+        let weapon = world
+            .data
+            .def(shooter_def)
+            .weapons
+            .iter()
+            .position(|w| w.name.eq_ignore_ascii_case(&proj.ability_id))
+            .unwrap_or(0);
+        let launched_tick = (proj.launched_at.max(0.0) * 16.0).round() as u32;
+        let gtid = world.ids.placed(index);
+        world.combat.projectiles.push(crate::combat::Projectile {
+            event_kind: proj.event_kind,
+            shooter,
+            weapon,
+            target,
+            origin: glam::Vec2::new(proj.origin_pos[0], proj.origin_pos[1]),
+            launched_tick,
+            point: glam::Vec2::new(proj.target_pos[0], proj.target_pos[1]),
+            remaining: proj.remaining.max(0.0),
+            thing: gtid,
+        });
+        restored += 1;
+    }
+    restored
 }

@@ -45,6 +45,7 @@
 //! tick, so only what one tick (or eight, after tick 1200) gets wrong remains.
 use crate::native_trace::{NativeActor, NativeTick, NativeTrace, NativeZone, getter_group};
 use crate::replay::{Pairing, thing_definition};
+use aa_numeric::math;
 use aa_play::World;
 use aa_play::ids::Thing;
 use serde::Serialize;
@@ -194,7 +195,7 @@ pub fn force(world: &mut World, native: &NativeTick, forcing: Forcing, pairing: 
                     actor.pos.x = f32::from_bits(n.pos[0]);
                     actor.pos.y = f32::from_bits(n.pos[1]);
                     actor.pos.z = f32::from_bits(n.pos[2]);
-                    actor.facing = f32::from_bits(n.dir[1]).atan2(f32::from_bits(n.dir[0]));
+                    actor.facing = math::atan2(f32::from_bits(n.dir[1]), f32::from_bits(n.dir[0]));
                 }
                 if forcing.health
                     && let Some(h) = n.health
@@ -818,7 +819,7 @@ fn compare_thing(c: &mut Collector, gtid: u32, n: &NativeActor, thing: Thing, wo
                     actor.pos.z.to_bits(),
                 );
             }
-            let native_angle = f32::from_bits(n.dir[1]).atan2(f32::from_bits(n.dir[0]));
+            let native_angle = math::atan2(f32::from_bits(n.dir[1]), f32::from_bits(n.dir[0]));
             let mut d = (native_angle - actor.facing).abs() % std::f32::consts::TAU;
             if d > std::f32::consts::PI {
                 d = std::f32::consts::TAU - d;

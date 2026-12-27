@@ -15,7 +15,7 @@ use crate::scheduler::{DEFERRED, EVERY_TICK, Owner};
 use crate::world::{ActorId, World};
 use aa_body::F32;
 use aa_combat::performer::{self as port, Actor, Animation, Context, Start};
-use aa_numeric::Precision;
+use aa_numeric::{Precision, math};
 
 const PC: Precision = Precision::Double53;
 /// Component slot of the PerformerComponent (`aa-rules` COMPONENTS bit 5).
@@ -259,7 +259,7 @@ impl port::World for Host<'_> {
     /// `0x4EEBE0`.
     fn face_direction(&mut self, owner: u32, direction: [F32; 2]) -> aa_combat::Result<()> {
         let (x, y) = (f32::from_bits(direction[0].0), f32::from_bits(direction[1].0));
-        self.world.actors[owner as usize].facing = y.atan2(x);
+        self.world.actors[owner as usize].facing = math::atan2(y, x);
         Ok(())
     }
     /// `0x57ED2C`: `GWorld + 0xE0` (begin of current tick).

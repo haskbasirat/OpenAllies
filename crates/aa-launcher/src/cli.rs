@@ -33,21 +33,6 @@ impl Page {
             _ => None,
         }
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Play => "Home",
-            Self::Updates => "Updates",
-            Self::Editor => "Scenario editor",
-            Self::Settings => "Settings",
-            Self::Online => "Multiplayer",
-            Self::Friends => "Friends",
-            Self::Profile => "Player profile",
-            Self::Files => "Game files",
-            Self::About => "About",
-            Self::Setup => "Setup",
-        }
-    }
 }
 
 /// Arguments for `--apply-update`.

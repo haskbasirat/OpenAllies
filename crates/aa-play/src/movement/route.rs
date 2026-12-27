@@ -19,7 +19,7 @@ use aa_navigation::search::{self, SearchGrid};
 use aa_navigation::topology::{GridLayout, StaticTile, Topology};
 use aa_navigation::topology_builder::{StaticGrid, StaticMapParameters, build};
 use aa_navigation::{OwnedPath, cost, endpoint, materialize, solver};
-use aa_numeric::Precision;
+use aa_numeric::{Precision, math};
 use aa_spatial::gworld_placement as gp;
 use aa_spatial::index::{ActorKey, SpatialIndex};
 use aa_spatial::index_world::CollisionView;
@@ -77,14 +77,14 @@ impl Regions {
 /// `0x7ACB00` on the map's tile flags, what `0x5925E0` runs for a generated map.
 fn static_analysis(world: &World) -> Option<Topology> {
     let m = &world.map;
-    let shift = m.cell_size.log2();
+    let shift = math::log2(m.cell_size);
     if m.width == 0 || m.height == 0 || m.flags.len() != (m.width * m.height) as usize || shift.fract() != 0.0 || shift < 0.0 {
         return None;
     }
     let rule = |name: &str, shipped: f32| world.data.rule_ci(name).filter(|v| v.is_finite()).unwrap_or(shipped);
     // 7AA180: trunc(floor(width * pow((W + H) * 0.5 / base, exp) + 0.5)).
     let mean = (f64::from(m.width) + f64::from(m.height)) * 0.5 / f64::from(rule("StaticMapBaseMapWidth", 64.0));
-    let max_width = (mean.powf(f64::from(rule("StaticMapMaxRectangleWidthExp", f32::from_bits(0x3eaa_a64c)))) * f64::from(rule("StaticMapMaxRectangleWidth", 64.0)) + 0.5).floor() as i32;
+    let max_width = (math::powf(mean, f64::from(rule("StaticMapMaxRectangleWidthExp", f32::from_bits(0x3eaa_a64c)))) * f64::from(rule("StaticMapMaxRectangleWidth", 64.0)) + 0.5).floor() as i32;
     let params = StaticMapParameters {
         starting_square_size: rule("StaticMapStartingSquareSize", 10.0) as i32,
         use_fast_square_reduction: rule("StaticMapUseFastSquareReduction", 1.0) != 0.0,
@@ -470,6 +470,7 @@ impl region::World for Host<'_, '_> {
 /// tile solver takes those.
 pub(super) fn solve(ms: &mut MovementState, world: &World, query: PreparedQuery, start: [u32; 2], goal: [u32; 2], option_word: u32, max_speed: f32, penalty: f32, path: &mut OwnedPath) -> Option<i32> {
     let mut boxed = ms.space.take()?;
+    boxed.flush_all_dirty();
     let mut regions = ms.regions.take();
     if regions.is_none() {
         regions = Regions::of(world);
@@ -546,6 +547,7 @@ impl gp::NearestPlacementWorld for Host<'_, '_> {
 pub(super) fn nearest_placement(ms: &mut MovementState, world: &World, actor: ActorId, point: &mut [u32; 2], radius_bits: u32) -> Option<bool> {
     let query = query_of(ms, world, actor, None, 0)?;
     let mut boxed = ms.space.take()?;
+    boxed.flush_all_dirty();
     let mut regions = ms.regions.take();
     if regions.is_none() {
         regions = Regions::of(world);
@@ -581,9 +583,9 @@ pub(super) fn nearest_placement(ms: &mut MovementState, world: &World, actor: Ac
 
 /// The descriptor `0x51EA20` and `0x5336B0` hand to Solve: `0x554350(actor, 0)`.
 pub(super) fn query_of(ms: &mut MovementState, world: &World, actor: ActorId, ignore: Option<ActorKey>, word28: u32) -> Option<PreparedQuery> {
-    let s = ms.space.take()?;
+    let mut s = ms.space.take()?;
     let policy = Policy { ms: &*ms, world };
-    let query = space::query_for(&s, &policy, actor, false);
+    let query = space::query_for(&mut s, &policy, actor, false);
     ms.space = Some(s);
     let mut query = query?;
     query.required_actor_flags |= NO_MOVER_FLAG;
@@ -621,7 +623,7 @@ fn local_goal_uses_islands_even_when_both_tiles_are_clear() {
     let mut space = Space::new(&world).unwrap();
     space.add_new(&ms, &world);
     let mut policy = Policy { ms: &ms, world: &world };
-    let mut query = space::query_for(&space, &policy, actor, false).unwrap();
+    let mut query = space::query_for(&mut space, &policy, actor, false).unwrap();
     for (x, mask, expected) in [(15.0, 0x100, gp::Verdict::Clear), (17.0, 0x100, gp::Verdict::RegionChange), (17.0, 0, gp::Verdict::Clear)] {
         query.descriptor.mask = mask;
         query.set_position(&space.index, bits2(Vec2::new(x, 11.0)), &policy).unwrap();

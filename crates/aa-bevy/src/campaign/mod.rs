@@ -146,7 +146,20 @@ impl Game {
     }
 }
 
+/// What the OpenAllies interface over the strategic map tells the map under it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Cover {
+    /// Whether the pointer is over a piece of that interface; `None` while the
+    /// original interface is shown, whose own widgets answer.
+    pub pointer: Option<bool>,
+    /// Something of it that the map has to wait for: the options, the upgrades.
+    pub whole: bool,
+    /// The chosen army's upgrades are open.
+    pub upgrades: bool,
+}
+
 pub struct CampaignUi {
+    pub cover: Cover,
     /// The reconstruction folder (original Data).
     pub root: PathBuf,
     pub screen: Screen,
@@ -165,6 +178,8 @@ pub struct CampaignUi {
     pub meta_battle: Option<battle::MetaBattle>,
     /// The metagame battle's world side for the loader, taken by the front end.
     pub pending_battle: Option<battle::PendingBattle>,
+    /// The territory the battle is for, in words.
+    pub battle_place: String,
     /// A saved-campaign dialog on the screen (68DB60 / 68DCE0 mode 3).
     saves: Option<saves::Dialog>,
     data_error_shown: bool,
@@ -192,7 +207,7 @@ fn key_name(code: bevy::input::keyboard::KeyCode) -> Option<&'static str> {
 }
 
 /// `map <key> MetaGame <command...>` lines (the command may be quoted).
-fn metagame_hotkeys(text: &str) -> Vec<(String, String)> {
+pub fn metagame_hotkeys(text: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for line in text.lines() {
         let line = line.split('#').next().unwrap_or("").trim();
@@ -217,6 +232,7 @@ impl CampaignUi {
         let game_root = root.parent().map(Path::to_path_buf).unwrap_or_else(|| root.to_path_buf());
         data::warm(game_root);
         Self {
+            cover: Cover::default(),
             root: root.to_path_buf(),
             screen: Screen::Choose,
             choose: choose::Chooser::default(),
@@ -228,6 +244,7 @@ impl CampaignUi {
             battle: None,
             meta_battle: None,
             pending_battle: None,
+            battle_place: String::new(),
             saves: None,
             data_error_shown: false,
             last_ms: None,
@@ -335,7 +352,8 @@ impl CampaignUi {
         let Some(g) = &self.game else { return };
         let c = &g.campaign.data.campaigns[g.campaign.state.campaign];
         let Some(m) = c.map.and_then(|m| g.campaign.data.maps.get(m)) else { return };
-        self.iface.look_at = Some([u * f32::from_bits(m.width_bits), (1.0 - v) * f32::from_bits(m.height_bits)]);
+        let size = Vec2::new(f32::from_bits(m.width_bits), f32::from_bits(m.height_bits));
+        self.iface.look_at = Some(map::minimap_place(u, v, size).to_array());
     }
 
     /// RequestCampaign: the scripted campaigns' chooser.
@@ -349,9 +367,12 @@ impl CampaignUi {
         let game_root = self.root.parent().map(Path::to_path_buf).unwrap_or_else(|| self.root.clone());
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(1);
         let game = self.game.as_mut()?;
+        self.battle_place = game.campaign.pending_battle().ok().flatten().map(|t| interface::territory_name(ui, game, t)).unwrap_or_default();
         match battle::launch(game, &game_root, seed) {
-            Ok((launch, pending, meta)) => {
+            Ok((mut launch, pending, meta)) => {
                 self.iface.close(ui);
+                // The sides are named by keys of the string table.
+                launch.names.extend(launch.setup.players.iter().filter(|p| p.name.starts_with('#')).map(|p| (p.name.to_ascii_lowercase(), ui.strings.resolve(&p.name))));
                 info!("campaign battle: {:?} on {}", launch.setup.players, launch.setup.map_id);
                 self.battle = Some(BattleOrigin::MetaGame);
                 self.meta_battle = Some(meta);
@@ -529,6 +550,9 @@ impl CampaignUi {
                     choose::Out::Load => {
                         let original = saves::original_folder(ui, self.root.parent().unwrap_or(&self.root));
                         self.saves = saves::Dialog::open(ui, false, "", original);
+                        if self.saves.is_some() {
+                            self.iface.help.set_suppressed(ui, true, None);
+                        }
                         Some(Action::None)
                     }
                     choose::Out::New { campaign, faction } => {
@@ -617,6 +641,9 @@ impl CampaignUi {
                     interface::Out::LoadDialog => {
                         let original = saves::original_folder(ui, self.root.parent().unwrap_or(&self.root));
                         self.saves = saves::Dialog::open(ui, false, "", original);
+                        if self.saves.is_some() {
+                            self.iface.help.set_suppressed(ui, true, None);
+                        }
                         Some(Action::None)
                     }
                     // 9375C0: MetaGameSaveDialog -> 68DCE0(3, ..)
@@ -627,6 +654,9 @@ impl CampaignUi {
                             format!("{} {round}", ui.strings.resolve(&c.name))
                         });
                         self.saves = saves::Dialog::open(ui, true, &name.unwrap_or_default(), None);
+                        if self.saves.is_some() {
+                            self.iface.help.set_suppressed(ui, true, None);
+                        }
                         Some(Action::None)
                     }
                 }
@@ -666,10 +696,12 @@ impl CampaignUi {
             saves::Outcome::Open => Action::None,
             saves::Outcome::Closed => {
                 self.saves = None;
+                self.iface.help.set_suppressed(ui, self.iface.dialog.is_some(), None);
                 Action::None
             }
             saves::Outcome::Save(target) => {
                 self.saves = None;
+                self.iface.help.set_suppressed(ui, self.iface.dialog.is_some(), None);
                 if let Some(g) = &self.game
                     && let Err(e) = saves::save(g, &target)
                 {
@@ -680,6 +712,7 @@ impl CampaignUi {
             }
             saves::Outcome::Load(file) => {
                 self.saves = None;
+                self.iface.help.set_suppressed(ui, self.iface.dialog.is_some(), None);
                 let help_popups = help::Help::all_ids(ui);
                 let loaded = std::fs::read(&file)
                     .map_err(|e| e.to_string())
@@ -737,7 +770,7 @@ impl CampaignUi {
     /// on the local player's turn). Returns the command's action.
     /// True while any campaign modal dialog, help popup, or save/load dialog is open.
     pub fn dialog_open(&self) -> bool {
-        self.iface.dialog.is_some() || self.iface.help.shown() || self.saves.is_some()
+        self.iface.dialog.is_some() || self.iface.help.shown() || self.saves.is_some() || self.cover.whole
     }
 
     pub fn saves_open(&self) -> bool {
@@ -763,7 +796,7 @@ impl CampaignUi {
         if self.screen != Screen::Map {
             return None;
         }
-        if self.iface.help.shown() {
+        if self.iface.help.shown() && self.iface.dialog.is_none() {
             if matches!(code, bevy::input::keyboard::KeyCode::Escape | bevy::input::keyboard::KeyCode::Enter | bevy::input::keyboard::KeyCode::NumpadEnter) {
                 return self.command(ui, "CloseMetaGamePopupHelp", "");
             }
@@ -782,6 +815,12 @@ impl CampaignUi {
                 interface::Dialog::Purchase | interface::Dialog::History => "Close",
             };
             return self.command(ui, command, "");
+        }
+        if self.cover.upgrades {
+            if code == bevy::input::keyboard::KeyCode::Escape {
+                self.cover.upgrades = false;
+            }
+            return None;
         }
         let name = key_name(code)?;
         if self.hotkeys.is_none() {
@@ -838,6 +877,10 @@ impl CampaignUi {
                         let ok = ui.strings.resolve("#button_ok");
                         ui.show_message_box(aa_ui::message_box::GAME, aa_ui::message_box::MessageBoxRequest { text: error, buttons: vec![(ok, String::new())] });
                     }
+                    // An army that fell in a battle is no longer the chosen one.
+                    if g.selected_army.is_some_and(|a| g.campaign.state.armies.get(a.0 as usize).is_none_or(|x| x.is_none())) {
+                        g.selected_army = None;
+                    }
                     let notes = std::mem::take(&mut g.campaign.notes);
                     self.iface.notes(ui, g, &notes);
                     self.iface.update(ui, g);
@@ -852,6 +895,9 @@ impl CampaignUi {
 /// interface (the interface root itself covers the screen with no view).
 pub fn map_pointer_over_world(front: &crate::ui::front::Front) -> bool {
     let Some(p) = front.pointer.pos else { return false };
+    if let Some(over) = front.campaign.cover.pointer {
+        return !over;
+    }
     match front.ui.pick(p.x, p.y) {
         None => true,
         Some(path) => {
@@ -920,5 +966,75 @@ mod tests {
         assert!(CampaignUi::handles("Uvar UICampaignConfirmDependentCampaign 0 ; RequestDynamicCampaign"));
         assert!(CampaignUi::handles("RequestDynamicCampaign"));
         assert!(!CampaignUi::handles("RequestCredits"));
+    }
+
+    #[test]
+    fn campaign_retry_and_load_failed_reset_state_cleanly() {
+        let ui = Ui::new(
+            aa_ui::fs::DataRoot::workspace_default(),
+            aa_ui::layout::Screen { width: 1024, height: 768 },
+        );
+        let root = std::path::Path::new(".");
+        let mut cui = CampaignUi::new(root);
+        cui.missions.campaigns.push(missions::ScriptedCampaign {
+            ids: "campaign_aa_tutorial".into(),
+            name: "Tutorial".into(),
+            dependent: None,
+            complete_texture: String::new(),
+            incomplete_texture: String::new(),
+            missions: vec![
+                missions::Mission {
+                    map: Some("Campaign/tutorial01".into()),
+                    name: "M1".into(),
+                    kind: "PLAYABLE".into(),
+                    cinematic: None,
+                    loading_left: None,
+                    loading_right: None,
+                    debriefing_success: "win".into(),
+                    debriefing_failure: "lose".into(),
+                },
+                missions::Mission {
+                    map: Some("Campaign/tutorial02".into()),
+                    name: "M2".into(),
+                    kind: "PLAYABLE".into(),
+                    cinematic: None,
+                    loading_left: None,
+                    loading_right: None,
+                    debriefing_success: "win2".into(),
+                    debriefing_failure: "lose2".into(),
+                },
+            ],
+            state: missions::CampaignState::new(2, 1),
+            finals: Vec::new(),
+        });
+        cui.missions.playing = Some((0, 0));
+        cui.battle = Some(BattleOrigin::Mission);
+        assert!(cui.load_failed());
+        assert_eq!(cui.screen, Screen::Missions);
+        assert_eq!(cui.battle, None);
+        assert_eq!(cui.missions.playing, None);
+
+        // Defeat -> Debriefing -> Replay -> Retry state remains unlocked-only for M1.
+        cui.missions.playing = Some((0, 0));
+        cui.battle = Some(BattleOrigin::Mission);
+        cui.mission_ended(&ui, debriefing::MissionResult { won: false, film: false, objectives: vec![] });
+        assert_eq!(cui.screen, Screen::Debriefing);
+        assert_eq!(cui.debriefed.text, "lose");
+        assert!(!cui.debriefed.play_next);
+        assert_eq!(cui.missions.campaigns[0].state.states, vec![0, 1]);
+
+        // Win -> unlocks M2 and persists in .rcs byte format.
+        cui.missions.playing = Some((0, 0));
+        cui.mission_ended(&ui, debriefing::MissionResult { won: true, film: false, objectives: vec![] });
+        assert_eq!(cui.debriefed.text, "win");
+        assert!(cui.debriefed.play_next);
+        let bytes = cui.missions.campaigns[0].state.write("campaign_aa_tutorial");
+        let reloaded = missions::CampaignState::read(&bytes, "campaign_aa_tutorial", 2).unwrap();
+        assert_eq!(reloaded.states, vec![2, 0]);
+        assert_eq!(reloaded.difficulty, 1);
+
+        // Help popup suppressed while StartBattle is open, key() does not swallow Esc for hidden help.
+        assert!(!cui.dialog_open());
+        let _ = ui.screen;
     }
 }

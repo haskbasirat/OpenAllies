@@ -41,11 +41,15 @@ pub struct PlacedRecord {
     pub ground_offset: f32,
     pub deleted: bool,
     pub is_new: bool,
+    /// Optional edited `ThingState::name` override (used for trigger `mi_actor_named`).
+    pub name_override: Option<String>,
     /// Optional edited/created `GArea` (class 6) payload override.
     pub area_override: Option<AreaPlacementOverride>,
-    /// Byte offsets inside `raw` for `serialized_id`, `position_bits`, `facing_bits`,
-    /// `ObjectState`, and `opaque_tail`.
+    /// Byte offsets inside `raw` for `serialized_id`, `ThingState::name`, `position_bits`,
+    /// `facing_bits`, `ObjectState`, and `opaque_tail`.
     id_offset: usize,
+    name_offset: usize,
+    name_end_offset: usize,
     pos_offset: usize,
     facing_offset: usize,
     object_offset: usize,
@@ -100,9 +104,13 @@ impl PlacedRecord {
     }
 
     pub fn current_thing_name(&self) -> &str {
-        self.area_override
-            .as_ref()
-            .map_or(self.thing_name.as_str(), |ov| ov.thing_name.as_str())
+        if let Some(ov) = &self.area_override {
+            ov.thing_name.as_str()
+        } else if let Some(name) = &self.name_override {
+            name.as_str()
+        } else {
+            self.thing_name.as_str()
+        }
     }
 
     pub fn opaque_tail(&self) -> &[u8] {
@@ -139,6 +147,7 @@ impl PlacedRecord {
             self.deleted
                 || self.position_bits != self.original_position_bits
                 || self.facing_bits != self.original_facing_bits
+                || self.name_override.is_some()
                 || self.area_override.is_some()
         }
     }
@@ -175,6 +184,22 @@ impl PlacedRecord {
             out.extend_from_slice(&ov.tail.encode(world_version));
             return out;
         }
+        if let Some(new_name) = &self.name_override {
+            let mut out = Vec::with_capacity(self.raw.len() + new_name.len() * 2 + 4);
+            out.extend_from_slice(&self.raw[..self.name_offset]);
+            out[self.id_offset..self.id_offset + 4]
+                .copy_from_slice(&self.serialized_id.to_le_bytes());
+            push_utf16_str(&mut out, new_name);
+            out.extend_from_slice(&self.raw[self.name_end_offset..self.pos_offset]);
+            for w in pos {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            for w in self.facing_bits {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            out.extend_from_slice(&self.raw[self.facing_offset + 12..]);
+            return out;
+        }
         let mut bytes = self.raw.clone();
         bytes[self.id_offset..self.id_offset + 4]
             .copy_from_slice(&self.serialized_id.to_le_bytes());
@@ -196,6 +221,7 @@ pub struct PlacementState {
     pub position_bits: [u32; 3],
     pub facing_bits: [u32; 3],
     pub deleted: bool,
+    pub name_override: Option<String>,
     pub area_override: Option<AreaPlacementOverride>,
 }
 
@@ -238,7 +264,8 @@ impl ActorsLayer {
             let id_len = 2 + p.thing_id_utf16.len() * 2;
             let id_offset = id_len + 4;
             let name_offset = id_offset + 4 + 4;
-            let pos_offset = name_offset + 2 + p.thing.name_utf16.len() * 2 + 4;
+            let name_end_offset = name_offset + 2 + p.thing.name_utf16.len() * 2;
+            let pos_offset = name_end_offset + 4;
             let facing_offset = pos_offset + 12;
             let object_offset =
                 facing_offset + 12 + 4 + if p.thing.version == 1 { 4 } else { 0 };
@@ -278,8 +305,11 @@ impl ActorsLayer {
                 ground_offset: pos[2] - ground,
                 deleted: false,
                 is_new: false,
+                name_override: None,
                 area_override: None,
                 id_offset,
+                name_offset,
+                name_end_offset,
                 pos_offset,
                 facing_offset,
                 object_offset,
@@ -320,6 +350,7 @@ impl ActorsLayer {
             position_bits: r.position_bits,
             facing_bits: r.facing_bits,
             deleted: r.deleted,
+            name_override: r.name_override.clone(),
             area_override: r.area_override.clone(),
         })
     }
@@ -368,6 +399,7 @@ impl ActorsLayer {
             position_bits: r.position_bits,
             facing_bits: r.facing_bits,
             deleted: r.deleted,
+            name_override: r.name_override.clone(),
             area_override: r.area_override.clone(),
         };
         if prev == *state {
@@ -376,9 +408,45 @@ impl ActorsLayer {
         r.position_bits = state.position_bits;
         r.facing_bits = state.facing_bits;
         r.deleted = state.deleted;
+        r.name_override = state.name_override.clone();
         r.area_override = state.area_override.clone();
         *state = prev;
         true
+    }
+
+    /// Assign or clear `ThingState::name` on a placed object/actor (used by triggers
+    /// referencing named actors via `mi_actor_named`).
+    pub fn rename_placement(
+        &mut self,
+        index: usize,
+        new_name: &str,
+    ) -> Result<Option<(usize, PlacementState)>, String> {
+        let rec = self
+            .records
+            .get_mut(index)
+            .ok_or_else(|| format!("Placement index {index} out of bounds"))?;
+        if rec.deleted {
+            return Err("Cannot rename a deleted placement".into());
+        }
+        let trimmed = new_name.trim();
+        if rec.current_thing_name() == trimmed {
+            return Ok(None);
+        }
+        let prev = PlacementState {
+            position_bits: rec.position_bits,
+            facing_bits: rec.facing_bits,
+            deleted: rec.deleted,
+            name_override: rec.name_override.clone(),
+            area_override: rec.area_override.clone(),
+        };
+        if let Some(ov) = rec.area_override.as_mut() {
+            ov.thing_name = trimmed.to_owned();
+        } else if !rec.is_new && trimmed == rec.thing_name {
+            rec.name_override = None;
+        } else {
+            rec.name_override = Some(trimmed.to_owned());
+        }
+        Ok(Some((index, prev)))
     }
 
     /// Move a placement (and its paired `placeholder_corpsunpacked` if it is a
@@ -406,6 +474,7 @@ impl ActorsLayer {
                 position_bits: rec.position_bits,
                 facing_bits: rec.facing_bits,
                 deleted: rec.deleted,
+                name_override: rec.name_override.clone(),
                 area_override: rec.area_override.clone(),
             };
             let next_pos = [
@@ -431,6 +500,7 @@ impl ActorsLayer {
             position_bits: rec.position_bits,
             facing_bits: rec.facing_bits,
             deleted: rec.deleted,
+            name_override: rec.name_override.clone(),
             area_override: rec.area_override.clone(),
         };
         let next_facing = [yaw.cos().to_bits(), yaw.sin().to_bits(), 0.0f32.to_bits()];
@@ -451,6 +521,7 @@ impl ActorsLayer {
             position_bits: rec.position_bits,
             facing_bits: rec.facing_bits,
             deleted: rec.deleted,
+            name_override: rec.name_override.clone(),
             area_override: rec.area_override.clone(),
         };
         rec.deleted = true;
@@ -499,8 +570,11 @@ impl ActorsLayer {
             ground_offset: template.ground_offset,
             deleted: false,
             is_new: true,
+            name_override: None,
             area_override: None,
             id_offset: template.id_offset,
+            name_offset: template.name_offset,
+            name_end_offset: template.name_end_offset,
             pos_offset: template.pos_offset,
             facing_offset: template.facing_offset,
             object_offset: template.object_offset,
@@ -517,6 +591,7 @@ impl ActorsLayer {
                 position_bits: pos_bits,
                 facing_bits,
                 deleted: true,
+                name_override: None,
                 area_override: None,
             },
         ))
@@ -677,8 +752,11 @@ impl ActorsLayer {
             ground_offset: 0.0,
             deleted: false,
             is_new: true,
+            name_override: None,
             area_override: Some(ov.clone()),
             id_offset: 0,
+            name_offset: 0,
+            name_end_offset: 0,
             pos_offset: 0,
             facing_offset: 0,
             object_offset: 0,
@@ -695,6 +773,7 @@ impl ActorsLayer {
                 position_bits: pos_bits,
                 facing_bits,
                 deleted: true,
+                name_override: None,
                 area_override: Some(ov),
             },
         ))
@@ -723,6 +802,7 @@ impl ActorsLayer {
             position_bits: rec.position_bits,
             facing_bits: rec.facing_bits,
             deleted: rec.deleted,
+            name_override: rec.name_override.clone(),
             area_override: rec.area_override.clone(),
         };
         tail.shape_words = shape_words;
@@ -768,6 +848,7 @@ impl ActorsLayer {
             position_bits: rec.position_bits,
             facing_bits: rec.facing_bits,
             deleted: rec.deleted,
+            name_override: rec.name_override.clone(),
             area_override: rec.area_override.clone(),
         };
         tail.area_version = 2;
@@ -801,6 +882,7 @@ impl ActorsLayer {
             position_bits: rec.position_bits,
             facing_bits: rec.facing_bits,
             deleted: rec.deleted,
+            name_override: rec.name_override.clone(),
             area_override: rec.area_override.clone(),
         };
         rec.deleted = true;

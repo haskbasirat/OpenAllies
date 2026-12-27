@@ -1,5 +1,6 @@
 //! Finite dyadic x87 arithmetic, with explicit significand precision and
 //! round-to-nearest/ties-to-even. No host floating-point operations are used.
+//! [`math`] stands apart: ordinary floats with the same bits on every system.
 //!
 //! Extracted from the independently reviewed aa-economy binary.rs; that frozen
 //! crate is unchanged. This version adds exact rational division, binary64
@@ -462,5 +463,6 @@ impl Binary {
 
 pub mod crt_pow;
 pub mod fast;
+pub mod math;
 pub mod pc53;
 pub use fast::Fast;

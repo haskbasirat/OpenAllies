@@ -84,6 +84,265 @@ pub fn aspect_fit_size(video_w: u32, video_h: u32, viewport_w: f32, viewport_h: 
     }
 }
 
+/// Result of advancing [`AvSyncClock`] by one presentation tick.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AvSyncStep {
+    /// Clamped 0-based video frame index to present.
+    pub frame_index: usize,
+    /// Synchronized video presentation timestamp in seconds.
+    pub video_pts_secs: f64,
+    /// Signed drift (`video_pts - audio_pts`) measured before clamping (`0.0` when audio PTS is absent).
+    pub drift_secs: f64,
+    /// True if drift exceeded `max_drift_secs` and was clamped back to audio PTS.
+    pub clamped: bool,
+    /// True once playback reached or passed the final frame.
+    pub finished: bool,
+}
+
+/// Video-to-audio synchronization clock with hitch and drift clamping.
+///
+/// Tracks wall-clock delta with a per-frame step ceiling (`max_step_secs`) so main-thread
+/// hitches do not catapult video frames past audio, and locks video PTS against the active
+/// audio playback clock within `max_drift_secs` (slewing gently for minor skew and snapping
+/// cleanly when drift exceeds the threshold).
+#[derive(Clone, Debug)]
+pub struct AvSyncClock {
+    fps: f64,
+    frame_count: usize,
+    once: bool,
+    max_drift_secs: f64,
+    max_step_secs: f64,
+    video_clock_secs: f64,
+    last_wall_secs: Option<f64>,
+    finished: bool,
+}
+
+impl AvSyncClock {
+    /// Default drift threshold before clamping video PTS back to audio PTS (80 ms, ~2 frames at 24 fps).
+    pub const DEFAULT_MAX_DRIFT_SECS: f64 = 0.08;
+    /// Default wall-clock step ceiling per update (100 ms) to prevent large skips after hitches.
+    pub const DEFAULT_MAX_STEP_SECS: f64 = 0.10;
+
+    pub fn new(fps: f32, frame_count: usize, once: bool) -> Self {
+        Self {
+            fps: (fps as f64).max(1e-3),
+            frame_count,
+            once,
+            max_drift_secs: Self::DEFAULT_MAX_DRIFT_SECS,
+            max_step_secs: Self::DEFAULT_MAX_STEP_SECS,
+            video_clock_secs: 0.0,
+            last_wall_secs: None,
+            finished: frame_count == 0,
+        }
+    }
+
+    /// Override the A/V drift clamping threshold in seconds.
+    pub fn with_max_drift(mut self, max_drift_secs: f64) -> Self {
+        self.max_drift_secs = max_drift_secs.max(1e-3);
+        self
+    }
+
+    /// Override the maximum single-tick wall-clock step in seconds.
+    pub fn with_max_step(mut self, max_step_secs: f64) -> Self {
+        self.max_step_secs = max_step_secs.max(1e-3);
+        self
+    }
+
+    /// Reset playback back to PTS 0.0 (e.g. when looping to the next clip).
+    pub fn reset(&mut self, fps: f32, frame_count: usize, once: bool) {
+        self.fps = (fps as f64).max(1e-3);
+        self.frame_count = frame_count;
+        self.once = once;
+        self.video_clock_secs = 0.0;
+        self.last_wall_secs = None;
+        self.finished = frame_count == 0;
+    }
+
+    /// Nominal presentation timestamp of `frame_index` in seconds.
+    pub fn frame_pts_secs(frame_index: usize, fps: f64) -> f64 {
+        if fps <= 0.0 { 0.0 } else { frame_index as f64 / fps }
+    }
+
+    /// Total duration of the configured clip in seconds.
+    pub fn duration_secs(&self) -> f64 {
+        Self::frame_pts_secs(self.frame_count, self.fps)
+    }
+
+    /// Current synchronized video PTS in seconds.
+    pub fn video_pts_secs(&self) -> f64 {
+        self.video_clock_secs
+    }
+
+    /// True once a `once`-mode clip reached its final frame.
+    pub fn finished(&self) -> bool {
+        self.finished
+    }
+
+    /// Advance the clock to `wall_secs`, optionally locking against the authoritative
+    /// `audio_pts_secs` elapsed playback position of the accompanying soundtrack.
+    pub fn advance(&mut self, wall_secs: f64, audio_pts_secs: Option<f64>) -> AvSyncStep {
+        if self.frame_count == 0 {
+            self.finished = true;
+            return AvSyncStep {
+                frame_index: 0,
+                video_pts_secs: 0.0,
+                drift_secs: 0.0,
+                clamped: false,
+                finished: true,
+            };
+        }
+        let dt = match self.last_wall_secs {
+            None => 0.0,
+            Some(prev) => (wall_secs - prev).clamp(0.0, self.max_step_secs),
+        };
+        self.last_wall_secs = Some(wall_secs);
+        self.video_clock_secs = (self.video_clock_secs + dt).max(0.0);
+
+        let mut drift_secs = 0.0;
+        let mut clamped = false;
+        if let Some(audio_pts) = audio_pts_secs.filter(|t| t.is_finite() && *t >= 0.0) {
+            drift_secs = self.video_clock_secs - audio_pts;
+            if drift_secs.abs() > self.max_drift_secs {
+                self.video_clock_secs = audio_pts;
+                clamped = true;
+            } else if drift_secs.abs() > 0.015 {
+                self.video_clock_secs -= drift_secs * 0.25;
+            }
+        }
+
+        let raw_index = (self.video_clock_secs * self.fps + 1e-6).floor().max(0.0) as usize;
+        let frame_index = if raw_index >= self.frame_count {
+            if self.once {
+                self.finished = true;
+                self.frame_count - 1
+            } else {
+                let dur = self.duration_secs().max(1e-6);
+                self.video_clock_secs %= dur;
+                raw_index % self.frame_count
+            }
+        } else {
+            raw_index
+        };
+
+        AvSyncStep {
+            frame_index,
+            video_pts_secs: self.video_clock_secs,
+            drift_secs,
+            clamped,
+            finished: self.finished,
+        }
+    }
+}
+
+/// One timed subtitle entry synchronized against cutscene/speech PTS.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubtitleCue {
+    pub start_secs: f64,
+    pub end_secs: f64,
+    pub text: String,
+    pub portrait_ids: Option<String>,
+}
+
+/// Authored subtitle cue input before automatic duration resolution.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubtitleSpec {
+    /// Authored duration in seconds; `<= 0.0` automatically derives duration from audio length
+    /// proportionally to text character count (matching `template_audio.tgi`).
+    pub duration_secs: f64,
+    pub text: String,
+    pub portrait_ids: Option<String>,
+}
+
+/// Ordered, non-overlapping subtitle timeline synced to audio/video PTS.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SubtitleTrack {
+    pub cues: Vec<SubtitleCue>,
+}
+
+impl SubtitleTrack {
+    /// Resolve authored `[Subtitle]` specs against the authoritative audio duration.
+    ///
+    /// Specs with `duration_secs > 0.0` keep their authored spans; specs with
+    /// `duration_secs <= 0.0` split the remaining audio duration proportionally by character
+    /// count (at least 1 weight per cue so short lines remain readable).
+    pub fn build(specs: &[SubtitleSpec], audio_duration_secs: f64) -> Self {
+        let total = audio_duration_secs.max(0.0);
+        let explicit_sum: f64 = specs
+            .iter()
+            .filter(|s| s.duration_secs > 0.0)
+            .map(|s| s.duration_secs)
+            .sum();
+        let remaining = (total - explicit_sum).max(0.0);
+        let auto_weights: Vec<usize> = specs
+            .iter()
+            .map(|s| {
+                if s.duration_secs > 0.0 {
+                    0
+                } else {
+                    s.text.trim().chars().count().max(1)
+                }
+            })
+            .collect();
+        let total_auto_weight: usize = auto_weights.iter().sum();
+
+        let mut cursor = 0.0;
+        let mut cues = Vec::with_capacity(specs.len());
+        for (spec, weight) in specs.iter().zip(auto_weights) {
+            let dur = if spec.duration_secs > 0.0 {
+                spec.duration_secs
+            } else if total_auto_weight > 0 && remaining > 0.0 {
+                remaining * (weight as f64 / total_auto_weight as f64)
+            } else {
+                (weight as f64 * 0.06).clamp(1.5, 6.0)
+            };
+            let start = cursor;
+            let end = start + dur;
+            cursor = end;
+            cues.push(SubtitleCue {
+                start_secs: start,
+                end_secs: end,
+                text: spec.text.clone(),
+                portrait_ids: spec.portrait_ids.clone(),
+            });
+        }
+        Self { cues }
+    }
+
+    /// Return the subtitle cue active at `pts_secs` (`start <= pts < end`).
+    pub fn active_at(&self, pts_secs: f64) -> Option<&SubtitleCue> {
+        if !pts_secs.is_finite() || pts_secs < 0.0 {
+            return None;
+        }
+        self.cues
+            .iter()
+            .find(|c| pts_secs >= c.start_secs && pts_secs < c.end_secs)
+    }
+
+    /// Total spanned duration in seconds.
+    pub fn total_duration_secs(&self) -> f64 {
+        self.cues.last().map_or(0.0, |c| c.end_secs)
+    }
+}
+
+/// Summary of an audio/video PTS alignment audit over a `.bik` stream.
+#[derive(Clone, Debug)]
+pub struct AvAlignmentReport {
+    pub frame_count: usize,
+    pub fps: f32,
+    pub video_duration_secs: f64,
+    pub audio_duration_secs: f64,
+    /// Absolute difference between final audio duration and video duration.
+    pub end_delta_secs: f64,
+    /// Maximum signed `(cumulative_audio_pts - video_pts)` across frames (pre-buffering lead).
+    pub max_audio_lead_secs: f64,
+    /// Maximum signed `(video_pts - cumulative_audio_pts)` across frames (audio lag).
+    pub max_audio_lag_secs: f64,
+    /// Audio sample count decoded.
+    pub total_audio_samples: usize,
+    /// Root-mean-square energy of the decoded audio track.
+    pub audio_rms: f64,
+}
+
 /// Decoded full audio track as interleaved `f32` PCM samples normalized to `[-1.0, 1.0]`.
 #[derive(Clone, Debug)]
 pub struct DecodedAudio {
@@ -323,6 +582,85 @@ impl<R: Read + Seek> BinkStream<R> {
             samples,
         })
     }
+
+    /// Audit audio/video timestamp alignment across every frame of `track` without full RGBA
+    /// conversion of intermediate frames.
+    pub fn audit_av_alignment(&mut self, track: usize) -> Result<AvAlignmentReport> {
+        let info = self
+            .reader
+            .header()
+            .tracks
+            .get(track)
+            .cloned()
+            .ok_or_else(|| BinkError::InvalidFrame(format!("audio track {track} out of range")))?;
+        let mut decoder = BinkAudioDecoder::new(&info)?;
+        let mut buf = Vec::new();
+        let mut frame_pcm = Vec::new();
+        let fps = self.fps();
+        let fps_f64 = (fps as f64).max(1e-3);
+        let total_frames = self.frame_count();
+        let ch = info.channels.max(1) as f64;
+        let sr = info.sample_rate.max(1) as f64;
+
+        let mut total_samples: usize = 0;
+        let mut sum_sq: f64 = 0.0;
+        let mut max_audio_lead_secs = 0.0f64;
+        let mut max_audio_lag_secs = 0.0f64;
+        let mut prev_audio_pts = 0.0f64;
+
+        for idx in 0..total_frames {
+            self.reader.read_frame(idx as u32, &mut buf)?;
+            let (records, _) = self.reader.split_frame(&buf)?;
+            frame_pcm.clear();
+            if let Some(rec) = records.get(track)
+                && !rec.is_empty()
+            {
+                decoder.decode_record_f32_append(rec, &mut frame_pcm)?;
+                for &s in &frame_pcm {
+                    if !s.is_finite() || !(-1.0..=1.0).contains(&s) {
+                        return Err(BinkError::Decode(format!(
+                            "non-finite or out-of-range audio sample {s} at frame {idx}"
+                        )));
+                    }
+                    sum_sq += (s as f64) * (s as f64);
+                }
+                total_samples += frame_pcm.len();
+            }
+            let audio_pts = total_samples as f64 / (ch * sr);
+            if audio_pts + 1e-9 < prev_audio_pts {
+                return Err(BinkError::Decode(format!(
+                    "non-monotonic audio PTS at frame {idx}: {audio_pts} < {prev_audio_pts}"
+                )));
+            }
+            prev_audio_pts = audio_pts;
+            let video_pts = AvSyncClock::frame_pts_secs(idx + 1, fps_f64);
+            let lead = audio_pts - video_pts;
+            if lead > max_audio_lead_secs {
+                max_audio_lead_secs = lead;
+            }
+            if -lead > max_audio_lag_secs {
+                max_audio_lag_secs = -lead;
+            }
+        }
+        let video_duration_secs = AvSyncClock::frame_pts_secs(total_frames, fps_f64);
+        let audio_duration_secs = total_samples as f64 / (ch * sr);
+        let audio_rms = if total_samples == 0 {
+            0.0
+        } else {
+            (sum_sq / total_samples as f64).sqrt()
+        };
+        Ok(AvAlignmentReport {
+            frame_count: total_frames,
+            fps,
+            video_duration_secs,
+            audio_duration_secs,
+            end_delta_secs: (audio_duration_secs - video_duration_secs).abs(),
+            max_audio_lead_secs,
+            max_audio_lag_secs,
+            total_audio_samples: total_samples,
+            audio_rms,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -345,5 +683,68 @@ mod tests {
 
         // Zero dimensions fall back safely to viewport.
         assert_eq!(aspect_fit_size(0, 384, 800.0, 600.0), [800.0, 600.0]);
+    }
+
+    #[test]
+    fn av_sync_clock_clamps_hitches_and_locks_drift_to_audio_pts() {
+        let mut clock = AvSyncClock::new(24.0, 240, true)
+            .with_max_drift(0.08)
+            .with_max_step(0.10);
+
+        let s0 = clock.advance(100.0, Some(0.0));
+        assert_eq!(s0.frame_index, 0);
+        assert!(!s0.clamped);
+        assert!(!s0.finished);
+
+        let mut wall = 100.0;
+        let mut audio = 0.0;
+        for _ in 0..60 {
+            wall += 1.0 / 60.0;
+            audio += 1.0 / 60.0;
+            let step = clock.advance(wall, Some(audio));
+            assert!(!step.clamped);
+            assert!((step.video_pts_secs - audio).abs() < 0.02);
+        }
+        assert_eq!(clock.advance(wall, Some(audio)).frame_index, 24);
+
+        // Simulate a 2.5-second main-thread hitch while audio stayed at 1.05s.
+        wall += 2.5;
+        audio = 1.05;
+        let after_hitch = clock.advance(wall, Some(audio));
+        assert!((after_hitch.video_pts_secs - audio).abs() < 0.06);
+
+        // Simulate severe audio jump ahead by 1.5s: clamps immediately to audio PTS.
+        wall += 1.0 / 60.0;
+        audio = 2.60;
+        let resynced = clock.advance(wall, Some(audio));
+        assert!(resynced.clamped);
+        assert!((resynced.video_pts_secs - audio).abs() < 1e-6);
+        assert_eq!(resynced.frame_index, (2.60 * 24.0_f64).floor() as usize);
+
+        // Reaching end marks `once` clip finished and clamps at last frame.
+        let end = clock.advance(wall + 0.05, Some(10.5));
+        assert!(end.finished);
+        assert_eq!(end.frame_index, 239);
+    }
+
+    #[test]
+    fn subtitle_track_auto_assigns_durations_and_tracks_active_cue_by_pts() {
+        let specs = [
+            SubtitleSpec { duration_secs: 2.0, text: "Briefing intro.".into(), portrait_ids: Some("eisenhower".into()) },
+            SubtitleSpec { duration_secs: 0.0, text: "Ten chars!".into(), portrait_ids: None },
+            SubtitleSpec { duration_secs: 0.0, text: "Twenty characters!!!".into(), portrait_ids: None },
+        ];
+        let track = SubtitleTrack::build(&specs, 8.0);
+        assert_eq!(track.cues.len(), 3);
+        assert!((track.cues[0].start_secs - 0.0).abs() < 1e-6 && (track.cues[0].end_secs - 2.0).abs() < 1e-6);
+        assert!((track.cues[1].start_secs - 2.0).abs() < 1e-6 && (track.cues[1].end_secs - 4.0).abs() < 1e-6);
+        assert!((track.cues[2].start_secs - 4.0).abs() < 1e-6 && (track.cues[2].end_secs - 8.0).abs() < 1e-6);
+        assert!((track.total_duration_secs() - 8.0).abs() < 1e-6);
+
+        assert_eq!(track.active_at(0.5).map(|c| c.text.as_str()), Some("Briefing intro."));
+        assert_eq!(track.active_at(2.5).map(|c| c.text.as_str()), Some("Ten chars!"));
+        assert_eq!(track.active_at(6.0).map(|c| c.text.as_str()), Some("Twenty characters!!!"));
+        assert_eq!(track.active_at(8.0), None);
+        assert_eq!(track.active_at(-0.1), None);
     }
 }

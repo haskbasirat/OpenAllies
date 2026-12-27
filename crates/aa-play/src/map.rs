@@ -14,6 +14,7 @@
 //! - speed caps: TerrainData+38 (`native_terrain_variation_speeds`);
 //! - placed things, owners and kingdom/team slots: DYNAMIC_THINGS, KINGDOMS,
 //!   TEAMS and MAP_HEADER via `aa_mapworld::WorldInventory::decode`.
+use aa_numeric::math;
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
 
@@ -886,7 +887,7 @@ fn assemble(map_id: &str, bytes: Vec<u8>, data: &crate::data::GameData, drawn: O
         }
         let position = p.thing.position_bits.map(f32::from_bits);
         let facing = p.thing.facing_bits.map(f32::from_bits);
-        let yaw = if facing[0] != 0.0 || facing[1] != 0.0 { facing[1].atan2(facing[0]) } else { -std::f32::consts::FRAC_PI_2 };
+        let yaw = if facing[0] != 0.0 || facing[1] != 0.0 { math::atan2(facing[1], facing[0]) } else { -std::f32::consts::FRAC_PI_2 };
         let scale = p.object.as_ref().map(|o| f32::from_bits(o.scale_multiplier_bits)).filter(|s| s.is_finite() && *s > 0.0).unwrap_or(1.0);
         placed.push(PlacedThing {
             thing_id: utf16(&p.thing_id_utf16),

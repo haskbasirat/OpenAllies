@@ -90,6 +90,7 @@ pub(super) struct Endpoint<'a, 'p, 'q> {
 }
 impl aa_navigation::endpoint::World for Endpoint<'_, '_, '_> {
     fn acceptable(&mut self, _: [u32; 2], candidate: [u32; 2]) -> aa_navigation::endpoint::Result<bool> {
+        self.space.flush_all_dirty();
         let fail = |e: aa_spatial::Error| aa_navigation::endpoint::Error::World(e.to_string());
         let (x, y) = (f32::from_bits(candidate[0]), f32::from_bits(candidate[1]));
         let extent = self.space.geometry.extent_bits;
@@ -160,6 +161,10 @@ pub(super) struct Uai<'u, 'w> {
     pub arena: &'u aa_mind::Arena,
     pub index: &'u mut SpatialIndex,
     pub geometry: &'u QueryGeometry,
+    pub tracked: &'u mut [space::Tracked],
+    pub trailers: &'u [space::TrailerTracked],
+    pub cell: f64,
+    pub dims: [i32; 2],
     pub after: element::After,
 }
 
@@ -206,6 +211,31 @@ impl LowPathWorld for Uai<'_, '_> {
     /// `0x553BA0`.
     fn first_hit(&mut self, context: &CollisionContext) -> low_path::Result<SpatialHit> {
         let query = query_from_context(context);
+        let source = query.descriptor.source_actor.unwrap_or(0);
+        let p = space::placed(&query.placement);
+        let r = space::bounding(&query);
+        if query.required_actor_flags & (1 << 10) != 0 && !query.descriptor.ignore_all {
+            let (ms, world) = self.host.parts_ref();
+            if space::surely_clear_with_exclusions(
+                self.index,
+                self.tracked,
+                self.trailers,
+                self.cell,
+                self.dims,
+                ms,
+                world,
+                p,
+                r,
+                query.descriptor.mask,
+                query.required_actor_flags,
+                source,
+                query.descriptor.ignore_actor,
+                query.descriptor.ignore_moving,
+            ) {
+                return Ok(SpatialHit { kind: 0, reference: 0 });
+            }
+        }
+        space::flush_tiles(self.index, self.tracked, self.cell, self.dims, p, r, source, query.descriptor.ignore_actor);
         let geometry = self.geometry;
         let (index, mut policy) = self.policy_parts();
         let hit = query::first_hit(index, geometry, &query, &mut policy).map_err(low)?;
@@ -214,6 +244,34 @@ impl LowPathWorld for Uai<'_, '_> {
     /// `0x553CE0`.
     fn sweep(&mut self, context: &CollisionContext, goal: [u32; 2]) -> low_path::Result<SpatialHit> {
         let mut query = query_from_context(context);
+        let source = query.descriptor.source_actor.unwrap_or(0);
+        let (a, b) = (space::placed(&query.placement), [f64::from(f32::from_bits(goal[0])), f64::from(f32::from_bits(goal[1]))]);
+        let mid = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+        let rad = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt() * 0.5 + space::bounding(&query);
+        if query.required_actor_flags & (1 << 10) != 0 && !query.descriptor.ignore_all {
+            let (ms, world) = self.host.parts_ref();
+            // `aa_spatial::sweep::corridor` runs with `ignore_moving = false`, so the
+            // conservative fast-path must NOT ignore moving actors here.
+            if space::surely_clear_with_exclusions(
+                self.index,
+                self.tracked,
+                self.trailers,
+                self.cell,
+                self.dims,
+                ms,
+                world,
+                mid,
+                rad,
+                query.descriptor.mask,
+                query.required_actor_flags,
+                source,
+                query.descriptor.ignore_actor,
+                false,
+            ) {
+                return Ok(SpatialHit { kind: 0, reference: 0 });
+            }
+        }
+        space::flush_tiles(self.index, self.tracked, self.cell, self.dims, mid, rad, source, query.descriptor.ignore_actor);
         let geometry = self.geometry;
         let (index, mut policy) = self.policy_parts();
         let hit = aa_spatial::sweep::sweep(index, geometry, &mut query, goal, &mut policy).map_err(low)?;
@@ -222,6 +280,17 @@ impl LowPathWorld for Uai<'_, '_> {
     /// `0x4F3C40`: check the source and destination islands before first hit.
     fn placement_result(&mut self, _: Option<Object>, context: &CollisionContext) -> low_path::Result<u32> {
         let query = query_from_context(context);
+        let source = query.descriptor.source_actor.unwrap_or(0);
+        space::flush_tiles(
+            self.index,
+            self.tracked,
+            self.cell,
+            self.dims,
+            space::placed(&query.placement),
+            space::bounding(&query),
+            source,
+            query.descriptor.ignore_actor,
+        );
         let geometry = self.geometry;
         let (index, mut policy) = self.policy_parts();
         Ok(route::local_placement(index, geometry, &mut policy, &query).map_err(low)?.code())
@@ -246,6 +315,12 @@ impl LowPathWorld for Uai<'_, '_> {
         collision::excluded(actor.0, &mut descriptor, &mut CollisionView { index, policy: &mut policy }).map_err(low)
     }
     fn actor_pose(&mut self, actor: Object) -> low_path::Result<ActorPose> {
+        if actor.0 != 0 && actor.0 < space::TRAILER_KEY
+            && let Some(t) = self.tracked.get(space::key_actor(actor.0) as usize)
+            && t.registered
+        {
+            return Ok(ActorPose { position_bits: [t.position[0], t.position[1]], facing_bits: t.facing });
+        }
         let m = self.index.member(actor.0).map_err(low)?;
         Ok(ActorPose { position_bits: m.actor.position, facing_bits: m.actor.facing })
     }
@@ -260,8 +335,46 @@ impl LowPathWorld for Uai<'_, '_> {
     /// `0x4D67F0`.
     fn refresh_overlaps(&mut self, source: Object) -> low_path::Result<()> {
         let id = self.id(source);
+        let trailers = self.trailers;
+        let cell = self.cell;
+        let dims = self.dims;
         let (ms, world) = self.host.parts_mut();
         let now = world.clock.begin.0;
+        let now_f = f32::from_bits(now);
+        if let Some(tr) = self.tracked.get(id as usize).copied()
+            && tr.registered
+        {
+            const BLOCKING: u32 = 1 << 10;
+            const NO_MOVER: u32 = 1 << 29;
+            if tr.flags & (NO_MOVER | BLOCKING) != BLOCKING {
+                return Ok(());
+            }
+            let all_finite = now_f.is_finite()
+                && ms.actors[id as usize].overlaps.iter().all(|e| f32::from_bits(e.expiry_bits).is_finite());
+            if all_finite {
+                ms.actors[id as usize].overlaps.retain(|e| now_f < f32::from_bits(e.expiry_bits));
+                let pos = [f64::from(f32::from_bits(tr.position[0])), f64::from(f32::from_bits(tr.position[1]))];
+                if space::surely_clear_with_exclusions(self.index, self.tracked, trailers, cell, dims, &*ms, &*world, pos, tr.blocking_bound, 0, BLOCKING, source.0, None, false) {
+                    return Ok(());
+                }
+                space::flush_tiles(self.index, self.tracked, cell, dims, pos, tr.blocking_bound, source.0, None);
+                let mut entries = ms.actors[id as usize].overlaps.clone();
+                let geometry = self.geometry;
+                let res = {
+                    let mut policy = space::Policy { ms: &*ms, world: &*world };
+                    aa_spatial::overlaps::refresh_overlaps(self.index, geometry, source.0, &mut entries, now, &mut |_, _| Ok(true), &mut policy)
+                };
+                ms.actors[id as usize].overlaps = entries;
+                res.map_err(low)?;
+                return Ok(());
+            }
+        }
+        if let Some(tr) = self.tracked.get(id as usize).copied()
+            && tr.registered
+        {
+            let pos = [f64::from(f32::from_bits(tr.position[0])), f64::from(f32::from_bits(tr.position[1]))];
+            space::flush_tiles(self.index, self.tracked, cell, dims, pos, tr.blocking_bound, source.0, None);
+        }
         let mut entries = std::mem::take(&mut ms.actors[id as usize].overlaps);
         if !entries.is_empty()
             && let Ok(now_bin) = Binary::from_f32_bits(now)
@@ -286,6 +399,7 @@ impl ContinuationWorld for Uai<'_, '_> {
     fn collision_context(&mut self, _: &mut MoveState) -> low_path::Result<CollisionContext> {
         self.host.set_go_site_low();
         let id = self.host.actor_id();
+        space::flush_actor(self.index, self.tracked, id);
         let (index, policy) = self.policy_parts();
         let query = aa_spatial::actor_context::prepare(index, space::actor_key(id), false, &policy).map_err(low)?;
         Ok(context_from_query(&query))

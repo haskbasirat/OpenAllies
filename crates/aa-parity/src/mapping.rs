@@ -23,9 +23,8 @@
 //!
 //! Command semantics of the 0x61EBA0 fields used here come from aa-runtime
 //! `element_move_command.rs` (word = target +0x10, position, auxiliary,
-//! scalar = speed). Two choices are inferred: the unpack facing (taken
-//! from `auxiliary` as a direction) and `attack_move: false` for every
-//! move. They are marked where used.
+//! scalar = speed). Unpack orders with no direction use the native -Y
+//! default. The mapping still infers `attack_move: false` for each move.
 //!
 //! A command names the thing selected, not the thing that acts on it. The
 //! delivery 0x4D9B60 (`KKC_GActorCommand::Process`) gives it to the selected
@@ -60,8 +59,10 @@
 //! (0x4D1350).
 use crate::decree::Decree;
 use crate::film::FilmDecree;
+use aa_numeric::math;
 use aa_orders::commands::CommandWire;
 use aa_orders::payload::Field;
+use aa_play::deploy::unpack_facing;
 use aa_play::orders::ActorOrder;
 use aa_play::{AbilityTarget, ActorId, Command, DefId, KingdomId, OrgId, Unit};
 use glam::Vec2;
@@ -726,7 +727,7 @@ impl Mapper {
                 let Some(def) = wire.object.and_then(|o| ids.definition(o)) else {
                     return unresolved("construct object definition");
                 };
-                let facing = f32::from_bits(wire.auxiliary[1]).atan2(f32::from_bits(wire.auxiliary[0]));
+                let facing = math::atan2(f32::from_bits(wire.auxiliary[1]), f32::from_bits(wire.auxiliary[0]));
                 vec![Command::Construct { kingdom, units, def, at: point(wire.position), facing }]
             }
             "stop" => vec![Command::Stop { kingdom, units }],
@@ -750,7 +751,7 @@ impl Mapper {
             "disband" => vec![Command::Disband { kingdom, units }],
             // 0x4DF840 -> 0x4DE7F0: a member without the command takes a Move there.
             "unpack" if self.grouped && has(2) => {
-                let facing = f32::from_bits(wire.auxiliary[1]).atan2(f32::from_bits(wire.auxiliary[0]));
+                let facing = unpack_facing(aux);
                 vec![order(units, ActorOrder::Unpack { at: point(wire.position), facing })]
             }
             "unpack" => {
@@ -758,16 +759,7 @@ impl Mapper {
                 if trucks.is_empty() || !has(2) {
                     return unresolved("unpack truck actors and position");
                 }
-                // Facing from the auxiliary direction words (inferred). The
-                // Berlin film's unpacks carry none (flags 0x44): 0x575C80 then
-                // hands the zero words to the creation record, and every
-                // building it unpacks is axis_locked (0x4F3640; the sampler
-                // shows direction (0, -1)), which `deploy::placement`
-                // overrides. `atan2(0, 0)` = 0 is a stand-in for a zero
-                // direction: a building that is not axis_locked would need the
-                // zero-direction rule of 0x4F3640 / 0x4F9C10, not measured.
-                let facing =
-                    f32::from_bits(wire.auxiliary[1]).atan2(f32::from_bits(wire.auxiliary[0]));
+                let facing = unpack_facing(aux);
                 let at = point(wire.position);
                 trucks
                     .into_iter()
@@ -1377,9 +1369,12 @@ mod tests {
             Command::Deploy {
                 kingdom: 1,
                 truck: 41,
+                facing,
                 ..
-            }
+            } if facing == -std::f32::consts::FRAC_PI_2
         ));
+        assert_eq!(unpack_facing(Some(Vec2::ZERO)), -std::f32::consts::FRAC_PI_2);
+        assert_eq!(unpack_facing(Some(Vec2::X)), 0.0);
     }
 
     /// A recruit selected on an HQ regiment reaches its leader's structure,

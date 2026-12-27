@@ -13,6 +13,7 @@ mod native;
 use crate::books::{Queue, QueueItem};
 use crate::data::{DefClass, DefId, ResourceKind};
 use crate::world::{ActorId, Command, Event, KingdomId, Order, OrgId, Organization, RecruitParameters, World};
+use aa_numeric::math;
 use glam::Vec2;
 
 /// Native 0x4FAD28 / 0x578250 rotation of a local offset (X right, Y forward)
@@ -30,7 +31,7 @@ fn deployment_points(origin: Vec2, direction: Vec2, creation: [f32; 2], deployme
 }
 
 fn angle_of(v: Vec2) -> Option<f32> {
-    (v.length_squared() > 1e-8).then(|| v.y.atan2(v.x))
+    (v.length_squared() > 1e-8).then(|| math::atan2(v.y, v.x))
 }
 
 /// Create one actor standing on the ground at `pos` (books entry included).
@@ -271,7 +272,7 @@ pub(crate) fn open_position(world: &mut World, def: DefId, point: Vec2, from: Ve
             if spot_open(world, def, base + offset, true) {
                 return base + offset;
             }
-            let (s, c) = (-std::f32::consts::FRAC_PI_4).sin_cos();
+            let (s, c) = math::sin_cos(-std::f32::consts::FRAC_PI_4);
             offset = Vec2::new(offset.x * c - offset.y * s, offset.x * s + offset.y * c);
         }
     }

@@ -27,6 +27,18 @@ pub struct Variant {
     pub alpha_test: bool,
     pub wrap_u: bool,
     pub wrap_v: bool,
+    pub finish: Finish,
+}
+
+/// What the Modern screens want of an original picture.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum Finish {
+    #[default]
+    None,
+    /// Smooth at any size.
+    Smooth,
+    /// The same, without the black it stands on.
+    CutOut,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -192,6 +204,9 @@ impl UiTextures {
                 p[3] = if p[3] > 0 { 255 } else { 0 };
             }
         }
+        if key.variant.finish == Finish::CutOut {
+            cut_out(&mut rgba);
+        }
         Some((rgba.width(), rgba.height(), rgba.into_raw()))
     }
 
@@ -229,7 +244,10 @@ impl UiTextures {
             *state = if let Some((w, h, data)) = decoded {
                 redraw |= matches!(state, TextureState::Waiting { in_draw_list: true });
                 upload_bytes += data.len();
-                let image = images.add(make_image(w, h, data, key.variant, false));
+                let image = images.add(match key.variant.finish {
+                    Finish::None => make_image(w, h, data, key.variant, false),
+                    _ => super::modern::look::with_mips(image::RgbaImage::from_raw(w, h, data).expect("a decoded picture fills its size")),
+                });
                 TextureState::Ready(Entry { image, size: [w,h] })
             } else {
                 if self.missing_logged.insert(key.path.clone()) {
@@ -253,6 +271,27 @@ impl UiTextures {
                 .or_else(|_| self.warm.get_mut().expect("menu artwork queue").try_recv()) else { break };
             self.request(key, false);
         }
+    }
+}
+
+/// Clears the black round a figure: only what can be reached from the rim, so
+/// a dark boot or barrel keeps its own.
+fn cut_out(img: &mut image::RgbaImage) {
+    let (w, h) = img.dimensions();
+    let black = |p: &image::Rgba<u8>| p[3] == 0 || p.0[..3].iter().all(|&c| c <= 12);
+    let mut seen = vec![false; (w * h) as usize];
+    let mut todo: Vec<(u32, u32)> = (0..w).flat_map(|x| [(x, 0), (x, h - 1)]).chain((0..h).flat_map(|y| [(0, y), (w - 1, y)])).collect();
+    while let Some((x, y)) = todo.pop() {
+        let at = (y * w + x) as usize;
+        if seen[at] || !black(img.get_pixel(x, y)) {
+            continue;
+        }
+        seen[at] = true;
+        img.get_pixel_mut(x, y).0 = [0; 4];
+        if x > 0 { todo.push((x - 1, y)); }
+        if y > 0 { todo.push((x, y - 1)); }
+        if x + 1 < w { todo.push((x + 1, y)); }
+        if y + 1 < h { todo.push((x, y + 1)); }
     }
 }
 
@@ -311,6 +350,20 @@ mod tests {
         for dir in [base, converted, loose, temp.join("assets/original"), temp.join("assets/converted"), temp.join("assets"), temp] {
             std::fs::remove_dir(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn a_figure_loses_the_black_round_it_but_keeps_its_own() {
+        // . black, # brown: the hole in the middle belongs to the figure.
+        let rows = [".....", ".###.", ".#.#.", ".###.", "....."];
+        let mut img = image::RgbaImage::from_fn(5, 5, |x, y| {
+            image::Rgba(if rows[y as usize].as_bytes()[x as usize] == b'#' { [90, 60, 30, 255] } else { [4, 3, 2, 255] })
+        });
+        cut_out(&mut img);
+        assert_eq!(img.get_pixel(0, 0)[3], 0);
+        assert_eq!(img.get_pixel(4, 2)[3], 0);
+        assert_eq!(img.get_pixel(2, 2).0, [4, 3, 2, 255]);
+        assert_eq!(img.get_pixel(1, 1).0, [90, 60, 30, 255]);
     }
 
     #[test]

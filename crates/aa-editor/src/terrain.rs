@@ -8,6 +8,9 @@ use crate::{
         self, BrushShape, DirtyRect, HeightBrush, HeightLayer, SHARED_WATER_AREA, WaterDepthBrush,
     },
     map_file::{ChunkSource, canonical_insert_index, stale_flag_bits, write_map},
+    scenario::{
+        MapHeaderSummary, ScenarioValidation, SunPreset, SunSnapshot, SunState, validate_scenario,
+    },
     triggers::{
         AreaInfo, AreaShape, CameraInfo, ComparisonOp, ConditionMode, ElementSection, KingdomInfo,
         LocalizationMode, MapStringsLayer, NamedThingInfo, ObjectiveInfo, ParameterValue,
@@ -148,6 +151,8 @@ pub struct EditDelta {
     pub triggers: Option<TriggerLayerSnapshot>,
     /// Pre-edit `UPDATABLES` snapshot (swapped symmetrically on area add/delete).
     pub updatables: Option<UpdatablesSnapshot>,
+    /// Pre-edit `SUN` lighting snapshot (swapped symmetrically on undo/redo).
+    pub sun: Option<SunSnapshot>,
 }
 
 impl EditDelta {
@@ -160,6 +165,7 @@ impl EditDelta {
             && self.placements.is_empty()
             && self.triggers.is_none()
             && self.updatables.is_none()
+            && self.sun.is_none()
     }
 
     /// Merge another stamp's delta into this stroke, keeping only the earliest
@@ -176,6 +182,9 @@ impl EditDelta {
         }
         if self.updatables.is_none() {
             self.updatables = other.updatables;
+        }
+        if self.sun.is_none() {
+            self.sun = other.sun;
         }
     }
 }
@@ -212,7 +221,9 @@ pub struct Document {
     triggers_chunk: Option<usize>,
     mapstrings_chunk: Option<usize>,
     updatables_chunk: Option<usize>,
+    sun_chunk: Option<usize>,
     world_extents_bits: [u32; 2],
+    header_summary: MapHeaderSummary,
     tile_offset: usize,
     suffix_offset: usize,
     stride: usize,
@@ -234,6 +245,7 @@ pub struct Document {
     actors: Option<ActorsLayer>,
     triggers: TriggersLayer,
     updatables: Option<UpdatablesLayer>,
+    sun: Option<SunState>,
     objectives: Vec<ObjectiveInfo>,
     kingdoms: Vec<KingdomInfo>,
 }
@@ -277,6 +289,7 @@ impl Document {
         let require_chunk = |name: &str| find_chunk(name).ok_or_else(|| format!("Missing {name}"));
 
         let header = MapHeader::decode(&chunks[require_chunk("MAP_HEADER")?]).map_err(err)?;
+        let header_summary = MapHeaderSummary::from_header(&header);
         let world_extents_bits = header.creator.world_extents_bits;
         let terrain = require_chunk("TERRAIN")?;
         let t = TerrainChunk::decode(&chunks[terrain]).map_err(err)?;
@@ -322,6 +335,8 @@ impl Document {
         let triggers_chunk = find_chunk("TRIGGERS");
         let mapstrings_chunk = find_chunk("MAPSTRINGS");
         let updatables_chunk = find_chunk("UPDATABLES");
+        let sun_chunk = find_chunk("SUN");
+        let sun = sun_chunk.and_then(|idx| SunState::decode(&chunks[idx].bytes).ok());
         let world_version = find_chunk("GWORLD")
             .and_then(|idx| chunks[idx].bytes.get(..4))
             .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
@@ -359,7 +374,9 @@ impl Document {
             triggers_chunk,
             mapstrings_chunk,
             updatables_chunk,
+            sun_chunk,
             world_extents_bits,
+            header_summary,
             tile_offset: t.tile_data_offset,
             suffix_offset: t.suffix_offset,
             stride: t.serialized_stride as usize,
@@ -381,6 +398,7 @@ impl Document {
             actors: None,
             triggers,
             updatables,
+            sun,
             objectives,
             kingdoms,
         };
@@ -500,6 +518,48 @@ impl Document {
         self.triggers.timers()
     }
 
+    /// Scenario-level metadata parsed from `MAP_HEADER`.
+    pub fn header_summary(&self) -> &MapHeaderSummary {
+        &self.header_summary
+    }
+
+    /// Editable `SUN` lighting state (`Day` / `Dawn` / `Dusk` / `Night` or custom RGB).
+    pub fn sun(&self) -> Option<&SunState> {
+        self.sun.as_ref()
+    }
+
+    /// Apply a time-of-day sun preset to the scenario's `SUN` chunk (unified Undo/Redo).
+    pub fn set_sun_preset(&mut self, preset: SunPreset) -> Result<EditDelta, String> {
+        let sun = self
+            .sun
+            .as_mut()
+            .ok_or_else(|| "Scenario has no SUN lighting chunk".to_owned())?;
+        let prev = sun.apply_preset(preset);
+        Ok(EditDelta {
+            sun: prev,
+            ..Default::default()
+        })
+    }
+
+    /// Run comprehensive scenario integrity checks across start locations, named
+    /// areas, triggers, and map strings.
+    pub fn validate(&self) -> ScenarioValidation {
+        let areas = self.areas();
+        let cameras = self.cameras();
+        validate_scenario(
+            self.width,
+            self.height,
+            self.tile_size(),
+            self.world_extents(),
+            &self.cells,
+            &self.variation_info,
+            self.actors.as_ref(),
+            &areas,
+            &cameras,
+            &self.triggers,
+        )
+    }
+
     /// Total count of active differences across all layers (0 iff the map is
     /// restored to its exact original state).
     pub fn changes(&self) -> usize {
@@ -514,6 +574,7 @@ impl Document {
                     .as_ref()
                     .is_some_and(UpdatablesLayer::is_dirty),
             )
+            + usize::from(self.sun.as_ref().is_some_and(SunState::is_dirty))
     }
 
     pub fn terrain_changes(&self) -> usize {
@@ -594,6 +655,11 @@ impl Document {
                 for w in r.facing_bits {
                     mix(&mut h, u64::from(w));
                 }
+                if let Some(name) = &r.name_override {
+                    for b in name.bytes() {
+                        mix(&mut h, u64::from(b));
+                    }
+                }
                 if let Some(ov) = &r.area_override {
                     for b in ov.thing_id.bytes().chain(ov.thing_name.bytes()) {
                         mix(&mut h, u64::from(b));
@@ -608,6 +674,9 @@ impl Document {
             }
         }
         self.triggers.mix_fingerprint(&mut h);
+        if let Some(sun) = &self.sun {
+            sun.mix_fingerprint(&mut h);
+        }
         h
     }
 
@@ -1364,6 +1433,20 @@ impl Document {
         }
     }
 
+    /// Assign or clear `ThingState::name` on a placed object/actor (for trigger
+    /// targeting via `mi_actor_named`).
+    pub fn rename_placement(&mut self, index: usize, new_name: &str) -> Result<EditDelta, String> {
+        let actors = self
+            .actors
+            .as_mut()
+            .ok_or_else(|| "Scenario has no placement layer".to_owned())?;
+        let changed = actors.rename_placement(index, new_name)?;
+        Ok(EditDelta {
+            placements: changed.into_iter().collect(),
+            ..Default::default()
+        })
+    }
+
     /// Delete a deletable placed object/doodad.
     pub fn delete_placement(&mut self, index: usize) -> EditDelta {
         let placements = self
@@ -1960,6 +2043,9 @@ impl Document {
         if let (Some(u), Some(snap)) = (self.updatables.as_mut(), delta.updatables.as_mut()) {
             u.swap_snapshot(snap);
         }
+        if let (Some(sun), Some(snap)) = (self.sun.as_mut(), delta.sun.as_mut()) {
+            sun.swap_snapshot(snap);
+        }
 
         let expanded_tile = tile_dirty.map(|d| DirtyRect {
             x0: d.x0.saturating_sub(1),
@@ -2041,6 +2127,11 @@ impl Document {
             .as_ref()
             .filter(|u| u.is_dirty())
             .map(UpdatablesLayer::encode);
+        let sun_bytes = self
+            .sun
+            .as_ref()
+            .filter(|s| s.is_dirty())
+            .map(SunState::encode);
 
         let mut sources: Vec<_> = self
             .chunks
@@ -2081,6 +2172,10 @@ impl Document {
                     buf
                 } else if self.updatables_chunk == Some(i)
                     && let Some(buf) = updatables_bytes.as_deref()
+                {
+                    buf
+                } else if self.sun_chunk == Some(i)
+                    && let Some(buf) = sun_bytes.as_deref()
                 {
                     buf
                 } else {
@@ -2192,6 +2287,13 @@ impl Document {
         if updatables_bytes.is_some() {
             let chunk = archive.decode_chunk("UPDATABLES", MAX_DECODED).map_err(err)?;
             let _ = UpdatablesLayer::decode(&chunk.bytes, self.world_version)?;
+        }
+        if sun_bytes.is_some() {
+            let chunk = archive.decode_chunk("SUN", MAX_DECODED).map_err(err)?;
+            let decoded = SunState::decode(&chunk.bytes)?;
+            if decoded.encode() != sun_bytes.as_deref().unwrap() {
+                return Err("SUN lighting verification failed".into());
+            }
         }
         Ok(bytes)
     }

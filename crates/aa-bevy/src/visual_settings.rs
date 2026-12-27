@@ -321,9 +321,13 @@ pub struct VisualSettings {
     pub visual_design: StyleMode,
     /// Modern remastered widescreen UI vs Legacy `.tgi` UI.
     pub ui: StyleMode,
-    /// Enable smooth WASD camera panning in Modern camera POV (default `true`).
+    /// W A S D move the camera, the modern and the legacy one (default `true`).
     #[serde(default = "default_true")]
     pub wasd_camera_pan: bool,
+    /// The original's film of the five nations plays behind the Modern main menu;
+    /// without it a painting stands there.
+    #[serde(default = "default_true")]
+    pub menu_film: bool,
     /// Aspect-ratio framing used when `ui == StyleMode::Legacy`.
     pub legacy_hud_aspect: LegacyHudAspect,
     /// Modern UI scaling factor (`0.75..=1.50`, default `1.0`).
@@ -366,6 +370,7 @@ impl Default for VisualSettings {
             visual_design: StyleMode::Legacy,
             ui: StyleMode::Modern,
             wasd_camera_pan: true,
+            menu_film: true,
             legacy_hud_aspect: LegacyHudAspect::Unstretched4x3,
             ui_scale: 1.0,
             modern_fov_deg: 40.0,
@@ -539,6 +544,7 @@ impl VisualSettings {
     /// - `AA_STYLE_GRAPHICS=modern|legacy`
     /// - `AA_STYLE_UI=modern|legacy`
     /// - `AA_WASD_PAN=1|0|true|false|on|off`
+    /// - `AA_MENU_FILM=1|0`
     /// - `AA_LEGACY_HUD_ASPECT=unstretched4x3|classicstretched`
     /// - `AA_GRAPHICS_PRESET=low|medium|high|ultra`
     /// - `AA_AA_MODE=off|fxaa|smaa|msaa4x`
@@ -568,6 +574,9 @@ impl VisualSettings {
         if let Some(v) = get("AA_WASD_PAN").and_then(|v| parse_bool_env(&v)) {
             self.wasd_camera_pan = v;
         }
+        if let Some(v) = get("AA_MENU_FILM").and_then(|v| parse_bool_env(&v)) {
+            self.menu_film = v;
+        }
         if let Some(v) = get("AA_LEGACY_HUD_ASPECT").and_then(|v| LegacyHudAspect::parse_env(&v)) {
             self.legacy_hud_aspect = v;
         }
@@ -596,7 +605,7 @@ impl VisualSettings {
 
     #[inline]
     pub const fn wasd_pan_active(&self) -> bool {
-        self.modern_camera() && self.wasd_camera_pan
+        self.wasd_camera_pan
     }
 
     #[inline]
@@ -773,14 +782,15 @@ mod tests {
     }
 
     #[test]
-    fn wasd_pan_active_requires_modern_camera_and_toggle() {
+    fn wasd_pan_follows_its_switch_with_both_cameras() {
         let mut s = VisualSettings::default();
         assert!(s.wasd_pan_active());
         s.wasd_camera_pan = false;
         assert!(!s.wasd_pan_active());
-        s.wasd_camera_pan = true;
         s.camera_pov = StyleMode::Legacy;
         assert!(!s.wasd_pan_active());
+        s.wasd_camera_pan = true;
+        assert!(s.wasd_pan_active());
     }
 
     #[test]

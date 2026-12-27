@@ -15,6 +15,7 @@
 //! RMC terrain brush and one "Objects" slider per shown actor/doodad group,
 //! stored like the native KKC_RMCSettings (0x505EA0: m_terrain_weights,
 //! m_object_counts, m_num_heroes).
+use aa_numeric::math;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -291,7 +292,7 @@ impl RandomMapData {
                 thing_id: p.thing_id.clone(),
                 model: None,
                 position: p.position,
-                yaw: p.facing[0].atan2(-p.facing[1]),
+                yaw: math::atan2(p.facing[0], -p.facing[1]),
                 scale: p.scale,
             })
             .collect();

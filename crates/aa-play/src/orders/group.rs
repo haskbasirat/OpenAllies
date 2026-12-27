@@ -35,7 +35,7 @@ use crate::combat::TargetRef;
 use crate::ids::Gtid;
 use crate::scheduler::Owner;
 use crate::world::{AbilityTarget, Command, KingdomId, Order, Unit, World};
-use aa_numeric::Precision;
+use aa_numeric::{Precision, math};
 use aa_rules::native::actor_command::PREDEFINED_ACTOR_COMMANDS as COMMANDS;
 use aa_spatial::tile_walk::{TileGrid, TileWalk};
 use glam::Vec2;
@@ -353,7 +353,7 @@ impl Group {
     /// and back along the line to the point to the first tile in the zone.
     fn offset_at(&self, world: &World, entry: &Entry, point: Vec2) -> Vec2 {
         let extent = [world.map.width as f32 * world.map.cell_size, world.map.height as f32 * world.map.cell_size];
-        let grid = TileGrid { width: world.map.width as i32, height: world.map.height as i32, coordinate_shift: world.map.cell_size.log2() as u32, cell_size_bits: world.map.cell_size.to_bits() };
+        let grid = TileGrid { width: world.map.width as i32, height: world.map.height as i32, coordinate_shift: math::log2(world.map.cell_size) as u32, cell_size_bits: world.map.cell_size.to_bits() };
         let zone = self.zone.as_ref();
         offset_kernel(entry.offset, self.facing, point, extent, grid, zone.is_some(), |p| zone.is_some_and(|z| z.contains(&world.map, p)))
     }

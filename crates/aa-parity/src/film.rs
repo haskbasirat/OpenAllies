@@ -404,6 +404,66 @@ pub fn film_version_check(header: &MapHeader, version: &str, build: f32) -> Film
     }
 }
 
+/// Compatibility classification for older recordings (such as stock `1.0.5.0`)
+/// against a newer `1.0.5.*` release (such as Expanded `1.0.5.16`) that share
+/// the same TGCK v2 container, header layout, build (`4129.7`), and 9-bit order
+/// descriptor framing, while differing in definition registry counts / balance data.
+///
+/// Strict native validation remains [`film_version_check`] (unchanged).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub enum FilmVersionCompat {
+    /// Exact version and build match (strict `film_version_check == Accepted`).
+    Exact,
+    /// Same `1.0.5.*` binary frame layout and build (`4129.7`), different data
+    /// release (`film != target`). Safe to decode and replay when paired with its
+    /// matching definition set (e.g. stock `1.0.5.0` data via `open_viewer_film`)
+    /// or explicit compatibility playback (`FilmData::force_playback`).
+    CompatibleLegacy { film: String, target: String },
+    /// Incompatible version family.
+    WrongVersion { film: String },
+    /// Incompatible engine build.
+    WrongBuild { film: f32 },
+}
+
+/// Returns true when two dotted version strings share the `1.0.5.*` binary film
+/// wire family (same `major.minor.patch`, numeric 4th component).
+pub fn same_film_wire_family(a: &str, b: &str) -> bool {
+    fn parse4(s: &str) -> Option<[u32; 4]> {
+        let mut it = s.trim().split('.');
+        let p = [
+            it.next()?.parse().ok()?,
+            it.next()?.parse().ok()?,
+            it.next()?.parse().ok()?,
+            it.next()?.parse().ok()?,
+        ];
+        it.next().is_none().then_some(p)
+    }
+    match (parse4(a), parse4(b)) {
+        (Some(x), Some(y)) => x[0] == 1 && x[1] == 0 && x[2] == 5 && x[..3] == y[..3],
+        _ => false,
+    }
+}
+
+/// Classify a film header against `(target_version, build)` without weakening
+/// strict [`film_version_check`].
+pub fn film_version_compat(header: &MapHeader, target_version: &str, build: f32) -> FilmVersionCompat {
+    let film_build = f32::from_bits(header.word_50);
+    if film_build != build {
+        return FilmVersionCompat::WrongBuild { film: film_build };
+    }
+    let film_version = text(&header.string_58);
+    if film_version == target_version {
+        FilmVersionCompat::Exact
+    } else if same_film_wire_family(&film_version, target_version) {
+        FilmVersionCompat::CompatibleLegacy {
+            film: film_version,
+            target: target_version.to_owned(),
+        }
+    } else {
+        FilmVersionCompat::WrongVersion { film: film_version }
+    }
+}
+
 impl Film {
     pub fn read(path: &std::path::Path, registries: &Registries) -> Result<Self> {
         let bytes = std::fs::read(path).map_err(|source| Error::Io {
@@ -539,5 +599,201 @@ impl Film {
             descriptor,
             id::SET_PLAYER | id::SIM_SYNC_VALUE | id::SYNC_VALUE | id::VERSION_ACK
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aa_mapworld::header::{WorldCreator, WorldParameters, WorldRules};
+
+    fn dummy_header(version: &str, build: f32) -> MapHeader {
+        MapHeader {
+            source: SourceIdentity::of(&[]),
+            version: 7,
+            rules: WorldRules {
+                version: 4,
+                mode: 3,
+                game_type: Vec::new(),
+                rules: Vec::new(),
+            },
+            parameters: WorldParameters {
+                version: 1,
+                teams: Vec::new(),
+                kingdoms: Vec::new(),
+            },
+            words_0c_10: [0, 0],
+            name_key: Vec::new(),
+            description_key: Vec::new(),
+            display_extents_bits: None,
+            word_50: build.to_bits(),
+            word_54: 0,
+            string_58: version.encode_utf16().collect(),
+            string_5c: "A&A".encode_utf16().collect(),
+            string_60: Vec::new(),
+            byte_64: 0,
+            string_38: Vec::new(),
+            string_3c: Vec::new(),
+            word_40: None,
+            words_18_1c: [0, 0],
+            entries: Vec::new(),
+            creator_offset: 0,
+            creator: WorldCreator {
+                class_name: Vec::new(),
+                version: 0,
+                rules: WorldRules {
+                    version: 4,
+                    mode: 0,
+                    game_type: Vec::new(),
+                    rules: Vec::new(),
+                },
+                parameters: WorldParameters {
+                    version: 1,
+                    teams: Vec::new(),
+                    kingdoms: Vec::new(),
+                },
+                world_extents_bits: [0, 0],
+                biome: Vec::new(),
+                weather: Vec::new(),
+                rng_seed: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn strict_check_and_legacy_wire_compat_distinguish_1_0_5_0() {
+        let h_16 = dummy_header("1.0.5.16", 4129.7);
+        let h_0 = dummy_header("1.0.5.0", 4129.7);
+        let h_bad_ver = dummy_header("1.0.4.0", 4129.7);
+        let h_bad_build = dummy_header("1.0.5.0", 4100.0);
+
+        // Strict native check stays unchanged: rejects 1.0.5.0 against 1.0.5.16.
+        assert_eq!(film_version_check(&h_16, "1.0.5.16", 4129.7), FilmVersionCheck::Accepted);
+        assert_eq!(
+            film_version_check(&h_0, "1.0.5.16", 4129.7),
+            FilmVersionCheck::WrongVersion { film: "1.0.5.0".into() }
+        );
+        assert_eq!(
+            film_version_check(&h_bad_build, "1.0.5.0", 4129.7),
+            FilmVersionCheck::WrongBuild { film: 4100.0 }
+        );
+
+        // Compatibility classifier distinguishes 1.0.5.0 same-wire-family vs incompatible versions/builds.
+        assert_eq!(film_version_compat(&h_16, "1.0.5.16", 4129.7), FilmVersionCompat::Exact);
+        assert_eq!(
+            film_version_compat(&h_0, "1.0.5.16", 4129.7),
+            FilmVersionCompat::CompatibleLegacy {
+                film: "1.0.5.0".into(),
+                target: "1.0.5.16".into(),
+            }
+        );
+        assert_eq!(
+            film_version_compat(&h_bad_ver, "1.0.5.16", 4129.7),
+            FilmVersionCompat::WrongVersion { film: "1.0.4.0".into() }
+        );
+        assert_eq!(
+            film_version_compat(&h_bad_build, "1.0.5.16", 4129.7),
+            FilmVersionCompat::WrongBuild { film: 4100.0 }
+        );
+        assert!(same_film_wire_family("1.0.5.0", "1.0.5.16"));
+        assert!(same_film_wire_family("1.0.5.14", "1.0.5.16"));
+        assert!(!same_film_wire_family("1.0.4.0", "1.0.5.16"));
+        assert!(!same_film_wire_family("1.0.5", "1.0.5.16"));
+    }
+
+    #[cfg(feature = "play")]
+    #[test]
+    #[ignore = "probes all 21 1.0.5.0 films from qa-output/dev44-replays/current-16-1.json"]
+    fn probe_1_0_5_0_films_compatibility() {
+        use crate::playback::{FILM_BUILD, FilmData, SyncMode, open_film, open_viewer_film};
+        use std::path::{Path, PathBuf};
+
+        let report = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../qa-output/dev44-replays/current-16-1.json");
+        if !report.is_file() {
+            eprintln!("report missing: {}", report.display());
+            return;
+        }
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let mut total = 0usize;
+        let mut wire_compat = 0usize;
+        let mut viewer_opened = 0usize;
+        let mut viewer_all_ckpts_matched = 0usize;
+        let mut viewer_ckpts_matched = 0u64;
+        let mut viewer_ckpts_checked = 0u64;
+        let mut forced_opened = 0usize;
+        let mut forced_all_ckpts_matched = 0usize;
+        let mut forced_ckpts_matched = 0u64;
+        let mut forced_ckpts_checked = 0u64;
+
+        for case in json["current_16_1"]["cases"].as_array().unwrap() {
+            let reason = case["reason"].as_str().unwrap_or("");
+            if !reason.contains("WrongVersion") {
+                continue;
+            }
+            total += 1;
+            let label = case["label"].as_str().unwrap_or("");
+            let path = PathBuf::from(case["film_path"].as_str().unwrap());
+            let head = read_header(std::fs::read(&path).unwrap()).unwrap();
+            let compat = film_version_compat(&head.header.map_header, "1.0.5.16", FILM_BUILD);
+            if matches!(compat, FilmVersionCompat::CompatibleLegacy { .. }) {
+                wire_compat += 1;
+            }
+            let data = FilmData::for_film(&root, &path);
+            let viewer_res = open_viewer_film(&path, &data, SyncMode::Report).map(|(mut w, mut p)| {
+                let n = p.film_ticks();
+                for _ in 0..n {
+                    p.step(&mut w);
+                }
+                p.stats().clone()
+            });
+            let mut forced_data = data.clone();
+            forced_data.force_playback = true;
+            let forced_res = open_film(&path, &forced_data, SyncMode::Report).map(|(mut w, mut p)| {
+                let n = p.film_ticks();
+                for _ in 0..n {
+                    p.step(&mut w);
+                }
+                p.stats().clone()
+            });
+
+            let v_str = match &viewer_res {
+                Ok(s) => {
+                    viewer_opened += 1;
+                    viewer_ckpts_matched += s.checkpoints_matched;
+                    viewer_ckpts_checked += s.checkpoints_checked;
+                    if s.checkpoints_matched == s.checkpoints_checked && s.checkpoints_checked > 0 {
+                        viewer_all_ckpts_matched += 1;
+                    }
+                    format!(
+                        "OK {}/{} (first={:?})",
+                        s.checkpoints_matched, s.checkpoints_checked, s.first_mismatch
+                    )
+                }
+                Err(e) => format!("ERR({e:?})"),
+            };
+            let f_str = match &forced_res {
+                Ok(s) => {
+                    forced_opened += 1;
+                    forced_ckpts_matched += s.checkpoints_matched;
+                    forced_ckpts_checked += s.checkpoints_checked;
+                    if s.checkpoints_matched == s.checkpoints_checked && s.checkpoints_checked > 0 {
+                        forced_all_ckpts_matched += 1;
+                    }
+                    format!(
+                        "OK {}/{} (first={:?})",
+                        s.checkpoints_matched, s.checkpoints_checked, s.first_mismatch
+                    )
+                }
+                Err(e) => format!("ERR({e:?})"),
+            };
+            eprintln!("{label:52} | viewer(stock 1.0.5.0): {v_str:34} | forced(1.0.5.16): {f_str}");
+        }
+        eprintln!(
+            "TOTAL={total} wire_compat={wire_compat}/{total} | viewer_stock: opened={viewer_opened}/{total}, full_pass={viewer_all_ckpts_matched}/{total}, ckpts={viewer_ckpts_matched}/{viewer_ckpts_checked} | forced_16_1: opened={forced_opened}/{total}, full_pass={forced_all_ckpts_matched}/{total}, ckpts={forced_ckpts_matched}/{forced_ckpts_checked}"
+        );
+        assert_eq!(wire_compat, total);
     }
 }

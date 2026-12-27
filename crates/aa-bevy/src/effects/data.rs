@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 
 const PC: Precision = Precision::Double53;
 /// Bump when the extracted layout changes.
-const CACHE_VERSION: &str = "aa-bevy-fx-15";
+const CACHE_VERSION: &str = "aa-bevy-fx-16";
 
 /// One FX system command (template_fx.tgi `FXC` and its specialisations).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -275,6 +275,18 @@ pub struct VfxDef {
     pub extrusion: Option<ExtrusionDef>,
 }
 
+/// Authored `[Subtitle]` entry inside an `AudioCutscene` / speech definition (`template_audio.tgi`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SubtitleDef {
+    /// Display duration in seconds (`0.0` = auto-calculate from audio length by character proportion).
+    pub duration: f32,
+    /// Localized string key or literal subtitle text.
+    pub text: String,
+    /// Optional portrait IDS shown beside the subtitle.
+    #[serde(default)]
+    pub portrait_ids: Option<String>,
+}
+
 /// An Audio definition as 46C3A0 LoadData stores it (template_audio.tgi).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AudioDef {
@@ -301,6 +313,12 @@ pub struct AudioDef {
     pub delay_ms: [f32; 2],
     pub pitch_adjust: [f32; 2],
     pub volume_adjust: f32,
+    /// Optional lip-sync / authored speech duration (`ldf_length` in `template_audio.tgi`).
+    #[serde(default)]
+    pub ldf_length: f32,
+    /// Authored `[Subtitle]` cues for campaign cutscenes & speech.
+    #[serde(default)]
+    pub subtitles: Vec<SubtitleDef>,
 }
 
 /// An audio doodad (Doodads/Audio): RANDOM object animation PlaySFX, and the
@@ -746,6 +764,22 @@ fn audio_def(node: &ResolvedNode<'_>, ids: &str) -> AudioDef {
         v.split([',', ' ', '\t']).filter(|t| !t.is_empty()).map(|t| relative(&folder, t)).collect()
     };
     let fl = |name: &str, names: &[&str]| text(node, name).map_or(0, |v| flags(names, &v));
+    let subtitles: Vec<SubtitleDef> = node
+        .children("Subtitle")
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|sub| {
+            let line = text(&sub, "text")?;
+            if line.trim().is_empty() {
+                return None;
+            }
+            Some(SubtitleDef {
+                duration: num(&sub, "duration").unwrap_or(0.0).max(0.0),
+                text: line,
+                portrait_ids: text(&sub, "portrait_IDS").filter(|s| !s.trim().is_empty()),
+            })
+        })
+        .collect();
     AudioDef {
         ids: ids.to_ascii_lowercase(),
         category: text(node, "category").map_or(-1, |c| ordinal(&CATEGORY, &c)),
@@ -763,6 +797,8 @@ fn audio_def(node: &ResolvedNode<'_>, ids: &str) -> AudioDef {
         delay_ms: p2(node, "delay_ms", [0.0; 2]),
         pitch_adjust: p2(node, "pitch_adjust", [0.0; 2]),
         volume_adjust: num(node, "volume_adjust").unwrap_or(0.0),
+        ldf_length: num(node, "ldf_length").unwrap_or(0.0).max(0.0),
+        subtitles,
     }
 }
 

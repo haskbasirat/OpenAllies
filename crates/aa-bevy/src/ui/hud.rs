@@ -487,7 +487,7 @@ pub struct GameHud {
     /// The modifier flags of this frame's keys (alt 0x10, shift 0x20,
     /// ctrl 0x40).
     key_modifiers: u32,
-    /// When true, Modern WASD camera panning owns unmodified W/A/S/D keys so
+    /// When true, WASD camera panning owns unmodified W/A/S/D keys so
     /// panning never fires Attack (A), Stop (S), or other unmodified WASD hotkeys.
     wasd_pan_active: bool,
     /// Each action slot's command as the original's button carries it
@@ -1090,6 +1090,35 @@ impl GameHud {
         g
     }
 
+    /// Transition action sub-page while clearing stale hover, tooltip, and
+    /// cached HUD button state so switching or cancelling HQ submenus never
+    /// leaves stale buttons, tooltips, or economy previews behind.
+    fn set_page(&mut self, page: ActionPage) {
+        if self.page != page {
+            self.page = page;
+            self.hovered = None;
+            self.slot_tip = None;
+            self.inputs = None;
+        }
+    }
+
+    fn structure_submenu_valid(b: &Battle, id: aa_play::ActorId) -> bool {
+        selected_structure(b) == Some(id)
+            && b.world.actor(id).is_some_and(|a| {
+                a.alive
+                    && !a.removed
+                    && a.kingdom == Some(b.local)
+                    && !matches!(
+                        a.activity,
+                        aa_play::Activity::Packing
+                            | aa_play::Activity::Unpacking
+                            | aa_play::Activity::Dying
+                            | aa_play::Activity::Dead
+                    )
+                    && !b.world.books.actor(id).is_some_and(|bk| bk.constructing)
+            })
+    }
+
     /// Per-frame update from the battle.
     pub fn update(&mut self, ui: &mut Ui, b: &Battle) {
         self.dialogs.poll(ui);
@@ -1097,9 +1126,31 @@ impl GameHud {
         // team page, must rebuild the new selection's normal command grid.
         if self.page_selection != b.selection || (self.page == ActionPage::Team && !crate::net::game::has_human_ally(b)) {
             self.page_selection.clone_from(&b.selection);
-            self.page = ActionPage::Main;
+            self.set_page(ActionPage::Main);
             self.hovered = None;
+            self.slot_tip = None;
             self.inputs = None;
+        }
+        // Validate any open HQ/building or construct sub-page BEFORE checking
+        // the `HudInputs` cache so packing, dying, captured, or empty-builder
+        // transitions reset to `Main` immediately with zero stale buttons.
+        if let ActionPage::Recruit(id) | ActionPage::RecruitLocation(id) | ActionPage::Research(id) = self.page
+            && !Self::structure_submenu_valid(b, id)
+        {
+            self.set_page(ActionPage::Main);
+        }
+        if self.page == ActionPage::Construct {
+            let orgs: Vec<&aa_play::Organization> = b
+                .selection
+                .iter()
+                .filter_map(|u| match u {
+                    Unit::Org(o) => b.world.orgs.get(*o as usize).filter(|o| o.alive && o.kingdom == b.local),
+                    _ => None,
+                })
+                .collect();
+            if construct_list(&b.world, &orgs).is_empty() {
+                self.set_page(ActionPage::Main);
+            }
         }
         self.observing = b.local_kingdom().is_none();
         self.in_film = b.in_film();
@@ -1148,27 +1199,6 @@ impl GameHud {
         self.inputs = Some(inputs);
         if self.observing {
             self.observer_list = observer_kingdoms(&b.world, self.observer_page).0;
-        }
-        // a recruit or research page whose building left the selection
-        // closes
-        if let ActionPage::Recruit(id) | ActionPage::RecruitLocation(id) | ActionPage::Research(id) = self.page {
-            if selected_structure(b) != Some(id) || b.world.actor(id).is_none() {
-                self.page = ActionPage::Main;
-            }
-        }
-        // the construct page closes without a builder in the selection
-        if self.page == ActionPage::Construct {
-            let orgs: Vec<&aa_play::Organization> = b
-                .selection
-                .iter()
-                .filter_map(|u| match u {
-                    Unit::Org(o) => b.world.orgs.get(*o as usize).filter(|o| o.alive && o.kingdom == b.local),
-                    _ => None,
-                })
-                .collect();
-            if construct_list(&b.world, &orgs).is_empty() {
-                self.page = ActionPage::Main;
-            }
         }
         self.game_over = b.world.winner.is_some();
         self.last_hq = selected_hq(b);
@@ -1583,7 +1613,7 @@ impl GameHud {
             return Some(vec![GameAction::CancelTarget]);
         }
         if self.page != ActionPage::Main {
-            self.page = ActionPage::Main;
+            self.set_page(ActionPage::Main);
             return Some(Vec::new());
         }
         if self.panels.close_any(ui) {
@@ -1739,20 +1769,21 @@ impl GameHud {
         let arg2 = it.next().and_then(|s| s.parse::<u32>().ok());
         match verb {
             "recruit_page" => {
-                self.page = ActionPage::Recruit(arg?);
+                self.set_page(ActionPage::Recruit(arg?));
                 None
             }
             "recruit_location_page" => {
-                self.page = ActionPage::RecruitLocation(arg?);
+                self.set_page(ActionPage::RecruitLocation(arg?));
                 None
             }
             "recruit_at" => Some(GameAction::Target(TargetOrder::RecruitAt(arg?, arg2?))),
             "recruit_back" => {
-                self.page = ActionPage::Main;
-                None
+                let cancel_armed = matches!(self.page, ActionPage::RecruitLocation(_) | ActionPage::Construct);
+                self.set_page(ActionPage::Main);
+                cancel_armed.then_some(GameAction::CancelTarget)
             }
             "research_page" => {
-                self.page = ActionPage::Research(arg?);
+                self.set_page(ActionPage::Research(arg?));
                 None
             }
             // A purchase returns the selected building to its normal buttons
@@ -1761,7 +1792,7 @@ impl GameHud {
             // the map click, and cancelling a queue entry is a separate action.
             "recruit" | "research" => {
                 let (building, item) = (arg?, arg2?);
-                self.page = ActionPage::Main;
+                self.set_page(ActionPage::Main);
                 Some(if verb == "recruit" {
                     GameAction::Recruit { building, def: item }
                 } else {
@@ -1778,7 +1809,7 @@ impl GameHud {
             "bombard" => Some(GameAction::Target(TargetOrder::Bombard)),
             "repair" => Some(GameAction::Target(TargetOrder::Repair)),
             "construct_page" => {
-                self.page = ActionPage::Construct;
+                self.set_page(ActionPage::Construct);
                 None
             }
             "construct" => Some(GameAction::Target(TargetOrder::Construct(arg?))),
@@ -1803,15 +1834,20 @@ impl GameHud {
             "command_all" => Some(GameAction::CommandAll { building: arg? }),
             "disband" => Some(GameAction::Disband),
             "team_page" => {
-                self.page = ActionPage::Team;
+                self.set_page(ActionPage::Team);
                 None
             }
             "team_command" => Some(GameAction::Target(TargetOrder::TeamFlare(self.team_commands.get(arg? as usize)?.flare()?))),
             "team_back" => {
-                self.page = ActionPage::Main;
+                self.set_page(ActionPage::Main);
                 Some(GameAction::CancelTarget)
             }
-            "command_cancel" => Some(GameAction::CancelTarget),
+            "command_cancel" => {
+                if matches!(self.page, ActionPage::RecruitLocation(_) | ActionPage::Construct | ActionPage::Team) {
+                    self.set_page(ActionPage::Main);
+                }
+                Some(GameAction::CancelTarget)
+            }
             _ => None,
         }
     }
@@ -1905,6 +1941,20 @@ impl GameHud {
 
     pub fn ability_tips(&self) -> &[(String, String)] {
         &self.ability_tips
+    }
+
+    /// The objectives, technology, message log and politics displays.
+    /// A technology's picture and the text key that explains it.
+    pub fn research_look(&self, property: &str) -> Option<(String, String)> {
+        self.research_art.get(&property.to_ascii_lowercase()).map(|a| (a.icon.clone(), a.description.clone()))
+    }
+
+    pub fn panels(&self) -> &super::panels::Panels {
+        &self.panels
+    }
+
+    pub fn toggle_panel(&mut self, ui: &mut Ui, panel: super::panels::Panel) {
+        self.panels.toggle_alone(ui, panel);
     }
 
     /// Read-only view of the live 1..10 control groups mirrored from `input::Selecting`.
@@ -2016,7 +2066,7 @@ impl GameHud {
         self.key_modifiers = if ctrl { key_flag::CTRL } else { 0 } | if shift { key_flag::SHIFT } else { 0 } | if alt { key_flag::ALT } else { 0 };
     }
 
-    /// Sync whether Modern WASD camera panning currently owns unmodified `W`/`A`/`S`/`D` keys.
+    /// Sync whether WASD camera panning currently owns unmodified `W`/`A`/`S`/`D` keys.
     pub fn set_wasd_pan_active(&mut self, active: bool) {
         if self.wasd_pan_active != active {
             self.wasd_pan_active = active;
@@ -2024,7 +2074,7 @@ impl GameHud {
         }
     }
 
-    /// Returns true while Modern WASD camera panning suppresses unmodified `W`/`A`/`S`/`D` hotkeys.
+    /// Returns true while WASD camera panning suppresses unmodified `W`/`A`/`S`/`D` hotkeys.
     pub fn wasd_pan_active(&self) -> bool {
         self.wasd_pan_active
     }
@@ -2171,7 +2221,7 @@ impl GameHud {
     /// `0x5F5300` releases the page command).
     pub fn set_placing(&mut self, placing: Option<(aa_play::DefId, bool)>) {
         if placing.is_some_and(|(_, construct)| construct) && self.page == ActionPage::Construct {
-            self.page = ActionPage::Main;
+            self.set_page(ActionPage::Main);
         }
         self.placing = placing;
     }
@@ -2453,7 +2503,7 @@ fn actor_values(w: &World, a: &aa_play::Actor, strings: Option<&aa_ui::resources
     DisplayValues { attack, defense }
 }
 
-fn body_maximum(w: &World, a: &aa_play::Actor) -> f32 {
+pub(crate) fn body_maximum(w: &World, a: &aa_play::Actor) -> f32 {
     w.combat.actor(a.id)
         .filter(|c| c.initialized && c.max_health > 0.0)
         .map_or_else(|| aa_play::production::max_health(w, a.kingdom, a.def), |c| c.max_health)
@@ -2787,7 +2837,7 @@ fn compute_modern_economy_impact(
 }
 
 /// Build the read-only Modern HUD snapshot from a resolved `HudSelection`.
-/// Keeps every non-leader squad member (never truncated) for `Company` selections
+/// Keeps every squad member (never truncated), the leader first, for `Company` selections
 /// and every mini-card with per-person health bars for `Group` selections.
 fn modern_unit_from_selection(selection: &HudSelection) -> Option<ModernUnitSnapshot> {
     let mut modern_impact_fn_marker = ();
@@ -2806,10 +2856,11 @@ fn modern_unit_from_selection(selection: &HudSelection) -> Option<ModernUnitSnap
             economy: c.economy.clone().unwrap_or_default(),
             slots: c
                 .slots
-                .iter()
-                .enumerate()
-                .filter(|&(i, _)| i as i32 != c.leader_slot)
-                .filter_map(|(_, s)| {
+                .get(c.leader_slot.max(0) as usize)
+                .filter(|_| c.leader_slot >= 0)
+                .into_iter()
+                .chain(c.slots.iter().enumerate().filter(|&(i, _)| i as i32 != c.leader_slot).map(|(_, s)| s))
+                .filter_map(|s| {
                     let u = s.unit.as_ref()?;
                     Some(ModernUnitSlot {
                         texture: u.texture.clone(),
@@ -5038,7 +5089,111 @@ mod hotkey_tests {
         let csnap = modern_unit_from_selection(&company).expect("company snapshot");
         assert!(!csnap.is_group);
         assert_eq!(csnap.health_frac, 0.72);
-        assert_eq!(csnap.slots.len(), 10, "all 10 non-leader soldiers must be kept without truncation");
+        assert_eq!(csnap.slots.len(), 11, "the leader and all 10 soldiers must be kept without truncation");
         assert!(csnap.group_minis.is_empty());
+    }
+
+    #[test]
+    fn hq_submenus_reset_cleanly_on_purchase_cancel_selection_switch_and_pack() {
+        let data_root = aa_ui::fs::DataRoot::workspace_default();
+        if !data_root.root().is_dir() {
+            return;
+        }
+        let mut gdata = aa_play::GameData::default();
+        // Def 0: recruitable regiment; Def 1: air-dropped regiment; Def 2: HQ building
+        gdata.defs.push(aa_play::Def { id: "reg_inf".into(), name: "Infantry".into(), ..Default::default() });
+        gdata.defs.push(aa_play::Def { id: "reg_para".into(), name: "Paratroopers".into(), transport_actor: Some("c47".into()), ..Default::default() });
+        gdata.defs.push(aa_play::Def {
+            id: "hq_inf".into(),
+            name: "Infantry HQ".into(),
+            class: Some(DefClass::Building),
+            recruits: vec![0, 1],
+            packs_to: Some(0),
+            ..Default::default()
+        });
+        gdata.defs.push(aa_play::Def {
+            id: "rifleman".into(),
+            name: "Rifleman".into(),
+            class: Some(DefClass::Member),
+            ..Default::default()
+        });
+        let mut world = World::empty(std::sync::Arc::new(gdata), Default::default(), 1);
+        let hq = world.spawn_actor(2, Some(0), [10.0, 10.0, 0.0].into(), 0.0);
+        let soldier = world.spawn_actor(3, Some(0), [20.0, 10.0, 0.0].into(), 0.0);
+        let mut b = Battle::new(world, 0);
+        b.selection = vec![Unit::Actor(hq)];
+
+        let mut ui = Ui::new(data_root, aa_ui::layout::Screen { width: 1280, height: 720 });
+        let mut hud = GameHud::show(&mut ui, Some(&b));
+        hud.update(&mut ui, &b);
+        assert_eq!(hud.page, ActionPage::Main);
+        assert_eq!(hud.modern_page_label, "ORDERS");
+
+        // 1. Open Recruit submenu -> hover a button -> recruit item -> returns to Main with cleared hover/tip.
+        assert_eq!(hud.command(&mut ui, &format!("AAPlay recruit_page {hq}")), Some(Vec::new()));
+        assert_eq!(hud.page, ActionPage::Recruit(hq));
+        hud.hovered = Some(0);
+        hud.slot_tip = Some(("Infantry".into(), "Recruit".into()));
+        hud.update(&mut ui, &b);
+        assert_eq!(hud.modern_page_label, "RECRUIT");
+        assert_eq!(
+            hud.command(&mut ui, &format!("AAPlay recruit {hq} 0")),
+            Some(vec![GameAction::Recruit { building: hq, def: 0 }])
+        );
+        assert_eq!(hud.page, ActionPage::Main);
+        assert!(hud.hovered.is_none() && hud.slot_tip.is_none());
+
+        // 2. Open Deploy (RecruitLocation) submenu -> arm recruit_at -> recruit_back cancels target & returns to Main.
+        assert_eq!(hud.command(&mut ui, &format!("AAPlay recruit_location_page {hq}")), Some(Vec::new()));
+        assert_eq!(hud.page, ActionPage::RecruitLocation(hq));
+        assert_eq!(
+            hud.command(&mut ui, &format!("AAPlay recruit_at {hq} 1")),
+            Some(vec![GameAction::Target(TargetOrder::RecruitAt(hq, 1))])
+        );
+        assert_eq!(
+            hud.command(&mut ui, "AAPlay recruit_back"),
+            Some(vec![GameAction::CancelTarget])
+        );
+        assert_eq!(hud.page, ActionPage::Main);
+
+        // 3. Open Deploy submenu -> command_cancel cancels target & returns to Main cleanly.
+        assert_eq!(hud.command(&mut ui, &format!("AAPlay recruit_location_page {hq}")), Some(Vec::new()));
+        assert_eq!(
+            hud.command(&mut ui, "AAPlay command_cancel"),
+            Some(vec![GameAction::CancelTarget])
+        );
+        assert_eq!(hud.page, ActionPage::Main);
+
+        // 4. Open Research submenu -> switch selection to soldier -> immediately resets to Main with zero stale buttons.
+        assert_eq!(hud.command(&mut ui, &format!("AAPlay research_page {hq}")), Some(Vec::new()));
+        hud.hovered = Some(1);
+        hud.slot_tip = Some(("Upgrade".into(), "Desc".into()));
+        b.selection = vec![Unit::Actor(soldier)];
+        hud.update(&mut ui, &b);
+        assert_eq!(hud.page, ActionPage::Main);
+        assert_eq!(hud.modern_page_label, "ORDERS");
+        assert!(hud.hovered.is_none() && hud.slot_tip.is_none());
+
+        // 5. Select HQ -> open Recruit submenu -> HQ starts packing -> immediately resets to Main even with same selection!
+        b.selection = vec![Unit::Actor(hq)];
+        hud.update(&mut ui, &b);
+        assert_eq!(hud.command(&mut ui, &format!("AAPlay recruit_page {hq}")), Some(Vec::new()));
+        hud.update(&mut ui, &b);
+        assert_eq!(hud.page, ActionPage::Recruit(hq));
+        b.world.actors[hq as usize].activity = aa_play::Activity::Packing;
+        hud.update(&mut ui, &b);
+        assert_eq!(hud.page, ActionPage::Main);
+        assert_eq!(hud.modern_page_label, "ORDERS");
+
+        // 6. Escape priority: armed cancels first, second Escape exits submenu cleanly.
+        b.world.actors[hq as usize].activity = aa_play::Activity::Idle;
+        hud.update(&mut ui, &b);
+        assert_eq!(hud.command(&mut ui, &format!("AAPlay recruit_page {hq}")), Some(Vec::new()));
+        hud.hovered = Some(0);
+        assert_eq!(hud.handle_escape(&mut ui, true), Some(vec![GameAction::CancelTarget]));
+        assert_eq!(hud.page, ActionPage::Recruit(hq));
+        assert_eq!(hud.handle_escape(&mut ui, false), Some(Vec::new()));
+        assert_eq!(hud.page, ActionPage::Main);
+        assert!(hud.hovered.is_none());
     }
 }

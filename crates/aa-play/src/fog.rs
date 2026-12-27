@@ -341,8 +341,11 @@ const ELEMENT_SLOT: u8 = 8;
 /// Put the engine back after [`take_engine`], and run what it asked of the
 /// world while it was out.
 pub fn put_engine(world: &mut World, engine: Engine) {
+    let needs_settle = !world.fog.blocks_attached || engine.has_pending_work();
     world.fog.engine = Some(engine);
-    settle(world);
+    if needs_settle {
+        settle(world);
+    }
 }
 
 /// The world start's `0x4F6B50` once the zones stand, then what the zone engine
@@ -410,10 +413,27 @@ pub(crate) fn member_created(world: &mut World, a: ActorId) {
     }
 }
 
+/// Read-only check that `key_moved(world, key)` is a no-op (tile and listed
+/// footprint unchanged and city blocks already attached).
+#[inline]
+pub(crate) fn key_moved_unchanged(world: &World, key: crate::zones::Key) -> bool {
+    world.fog.blocks_attached
+        && world.fog.engine.as_ref().is_some_and(|e| e.fits(world) && e.key_unchanged(world, key))
+}
+
 /// Synchronous `0x4EB820 -> 0x4D6350` on a position commit (`0x4EE5C0 ->
 /// 0x4D0EE0`): update this actor or organization's tile and fire any zone
 /// entries before the element notifies its org or later Queue-0 movers step.
 pub fn key_moved(world: &mut World, key: crate::zones::Key) {
+    if key_moved_unchanged(world, key) {
+        if let crate::zones::Key::Actor(id) = key
+            && let Some(e) = world.fog.engine.as_mut()
+        {
+            let a = &world.actors[id as usize];
+            e.set_actor_pose(id, [a.pos.x.to_bits(), a.pos.y.to_bits(), a.facing.to_bits()]);
+        }
+        return;
+    }
     if let Some(mut e) = take_engine(world) {
         e.observe_key(world, key);
         put_engine(world, e);
@@ -489,13 +509,14 @@ pub fn tick(world: &mut World) {
         st.prepare(world);
     }
     let enabled = st.enabled();
+    let mut supply_tiles_changed = false;
     if let Some(e) = st.engine.as_mut() {
         e.observe(world);
         if enabled {
             e.detection_tick(world);
             forget_gone(e, world);
         }
-        e.refresh_supply_tiles();
+        supply_tiles_changed = e.refresh_supply_tiles();
         let changes = e.parts.fog_changes;
         st.stats.tile_ops = changes.wrapping_sub(st.seen_changes) as u32;
         if changes != st.seen_changes {
@@ -509,9 +530,14 @@ pub fn tick(world: &mut World) {
     st.stats.last_us = us;
     st.stats.max_us = st.stats.max_us.max(us);
     st.stats.ticks += 1;
+    let needs_settle = !st.blocks_attached || st.engine.as_ref().is_some_and(Engine::has_pending_work);
     world.fog = st;
-    settle(world);
-    crate::supply::publish_zone_tiles(world);
+    if needs_settle {
+        settle(world);
+    }
+    if supply_tiles_changed || world.books.zone_tiles.len() != world.books.zones.len() {
+        crate::supply::publish_zone_tiles(world);
+    }
 }
 
 /// Ghosts of actors destroyed while remembered go once their spot is seen
@@ -519,25 +545,22 @@ pub fn tick(world: &mut World) {
 fn forget_gone(e: &mut Engine, world: &World) {
     let g = e.parts.geometry;
     let tile = f32::from_bits(g.tile_size_bits);
+    let mut gone: Vec<ActorId> = Vec::new();
     for k in 0..e.parts.memory.len() {
         if e.parts.memory[k].is_empty() {
             continue;
         }
         let shared = e.parts.kingdoms.get(k).map_or(0, |x| x.shared_mask);
-        let gone: Vec<ActorId> = e.parts.memory[k]
-            .iter()
-            .filter(|(id, m)| {
+        gone.clear();
+        for (id, m) in &e.parts.memory[k] {
+            if world.actors.get(*id as usize).is_none_or(|a| a.removed) {
                 let (x, y) = ((m.pos.x / tile).floor() as i32, (m.pos.y / tile).floor() as i32);
-                world.actors.get(**id as usize).is_none_or(|a| a.removed)
-                    && x >= 0
-                    && y >= 0
-                    && x < g.width
-                    && y < g.height
-                    && e.tile_fog((y * g.width + x) as usize) & shared & VISIBLE_ALL != 0
-            })
-            .map(|(id, _)| *id)
-            .collect();
-        for id in gone {
+                if x >= 0 && y >= 0 && x < g.width && y < g.height && e.tile_fog((y * g.width + x) as usize) & shared & VISIBLE_ALL != 0 {
+                    gone.push(*id);
+                }
+            }
+        }
+        for &id in &gone {
             e.parts.memory[k].remove(&id);
         }
     }

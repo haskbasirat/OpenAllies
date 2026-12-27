@@ -17,6 +17,7 @@ eos = ["dep:aa-eos"]
 release-gallery = []
 
 [dependencies]
+aa-bink = { path = "../aa-bink" }
 aa-eos = { path = "../aa-eos", optional = true }
 aa-rules = { path = "../aa-rules" }
 aa-setup = { path = "../aa-setup" }

@@ -9,6 +9,8 @@ description = "Explicit finite x87-significand arithmetic for instruction-backed
 
 [dependencies]
 serde.workspace = true
+# Pinned: its results are part of what two players must agree on (`math`).
+libm = "=0.2.16"
 num-bigint = "0.4"
 num-traits = "0.2"
 thiserror.workspace = true

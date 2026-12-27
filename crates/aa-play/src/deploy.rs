@@ -18,6 +18,7 @@ use crate::scheduler::{DEFERRED, Owner};
 use crate::world::{Activity, ActorId, Command, Event, Order, World};
 use aa_actors::actor_creation::Result as InitResult;
 use aa_actors::component_virtuals::{MobileInitWorld, init_mobile_deployment};
+use aa_numeric::math;
 use glam::Vec2;
 
 fn live(world: &World, a: ActorId) -> bool {
@@ -94,6 +95,25 @@ pub fn placement(world: &World, building: DefId, at: Vec2, facing: f32) -> (Vec2
 
 /// `0x530960`'s default: an order with no direction words hands (0, -1) to its state.
 const NO_DIRECTION: Vec2 = Vec2::new(0.0, -1.0);
+
+/// Unpack orders without a direction use the same -Y vector as axis-locked
+/// buildings. An explicit direction along +X, on the other hand, has yaw 0.
+pub fn unpack_facing(direction: Option<Vec2>) -> f32 {
+    match direction {
+        Some(d) if d != Vec2::ZERO => math::atan2(d.y, d.x),
+        _ => -std::f32::consts::FRAC_PI_2,
+    }
+}
+
+/// Preserve the exact cardinal vector for the default unpack direction.
+/// cos(-pi/2) rounded through f32 tilts an edge into a touching neighbour.
+pub fn placement_direction(axis_locked: bool, facing: f32) -> Vec2 {
+    if axis_locked || facing == -std::f32::consts::FRAC_PI_2 {
+        NO_DIRECTION
+    } else {
+        crate::formation::facing_vector(facing)
+    }
+}
 /// The native x87 precision of the simulation thread.
 const PC: aa_numeric::Precision = aa_numeric::Precision::Double53;
 /// The Thing +8 flags the unpack query requires of a thing (descriptor +0x38): `0x4F3640`
@@ -329,9 +349,7 @@ fn replacing_query(world: &World, building: DefId, at: Vec2, facing: Vec2, ignor
             blocking: shape_of(od.blocking_words),
             soft: shape_of(od.soft_shape),
             position: bits(position),
-            // an axis_locked thing stands on the exact (0, -1), which its angle
-            // cannot hold (ground::facing_words).
-            facing: bits(if od.axis_locked { NO_DIRECTION } else { crate::formation::facing_vector(a.facing) }),
+            facing: bits(placement_direction(od.axis_locked, a.facing)),
         };
         if listed_in_the_way(&placed, query, &thing) {
             return Err("another building is in the way".into());
@@ -509,7 +527,7 @@ pub fn tick(world: &mut World) {
                     let (p, f) = (b.pos.truncate(), b.facing);
                     let pos = p + crate::production::rotate(truck_def.packed_position_offset, f);
                     let dir = crate::production::rotate(truck_def.packed_orientation, f);
-                    let facing = if dir.length_squared() > 1e-8 { dir.y.atan2(dir.x) } else { f };
+                    let facing = if dir.length_squared() > 1e-8 { math::atan2(dir.y, dir.x) } else { f };
                     world.books.actor_mut(a).deploy = None;
                     let truck = replace(world, a, d.into, pos, facing);
                     world.books.notices.push(Notice::Packed { truck });
@@ -530,7 +548,7 @@ pub(crate) fn can_unpack_now(world: &World, a: ActorId) -> bool {
     let Some(building) = world.data.def(actor.def).unpacks_to else { return false };
     let at = actor.pos.truncate() - Vec2::from(world.data.def(actor.def).packed_position_offset);
     let (at, facing) = placement(world, building, at, facing);
-    let words = if world.data.def(building).axis_locked { NO_DIRECTION } else { crate::formation::facing_vector(facing) };
+    let words = placement_direction(world.data.def(building).axis_locked, facing);
     spot_clear_facing(world, building, at, words, Some(a)).is_ok()
 }
 
@@ -555,8 +573,7 @@ pub fn unpack_now(world: &mut World, a: ActorId) {
     // state's Enter drove it to the order's point, as near as the map lets it).
     let at = actor.pos.truncate() - Vec2::from(world.data.def(actor.def).packed_position_offset);
     let (at, facing) = placement(world, building, at, facing);
-    // An axis_locked building stands at (0, -1), the words of an order with no direction.
-    let words = if world.data.def(building).axis_locked { NO_DIRECTION } else { crate::formation::facing_vector(facing) };
+    let words = placement_direction(world.data.def(building).axis_locked, facing);
     if let Err(reason) = spot_clear_facing(world, building, at, words, Some(a)) {
         if org.is_none() {
             world.actors[a as usize].order = Order::Idle;
@@ -599,6 +616,20 @@ mod tests {
     /// A 6 m square HQ padded by the shipped 2 m: x and y 45..55, facing (0, -1).
     fn hq() -> Placement {
         Placement { shape: pad_shape(rect(6.0, 6.0), UNPACK_REQUIRED, 2.0), facing: words(0.0, -1.0), position: words(50.0, 50.0) }
+    }
+
+    #[test]
+    fn default_direction_allows_contact_but_not_overlap_at_the_padded_edge() {
+        let facing = placement_direction(false, -std::f32::consts::FRAC_PI_2);
+        let airfield = Placement {
+            shape: pad_shape(rect(12.0, 12.0), UNPACK_REQUIRED, 2.0),
+            facing: words(facing.x, facing.y),
+            position: words(65.0, 112.0),
+        };
+        let neighbour = |x| thing(rect(10.0, 10.0), x, 111.0, [0.0, -1.0]);
+        assert!(!listed_in_the_way(&airfield, None, &neighbour(52.0)));
+        assert!(listed_in_the_way(&airfield, None, &neighbour(52.1)));
+        assert_eq!(placement_direction(false, 0.0), Vec2::X);
     }
 
     #[test]

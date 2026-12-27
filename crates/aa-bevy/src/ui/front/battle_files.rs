@@ -2,6 +2,7 @@
 use super::{AppState, Battle, Front, Launch, LoadProgress, Page};
 use crate::scene::ResumeTask;
 use crate::ui::abilities::PendingGenerals;
+use crate::ui::custom::{self, SavedGameChoice};
 use crate::ui::dialogs::{FILM_EDIT, FILM_FD, FILM_LIST, FILM_ROOT, FilmDialog};
 use aa_parity::battle_save::{self, BattleSave};
 use aa_ui::ui::Ui;
@@ -10,6 +11,32 @@ use bevy::prelude::*;
 use std::path::{Path, PathBuf};
 
 const EXT: &str = "oab";
+
+#[derive(Clone, Debug)]
+enum SaveEntry {
+    Oab { name: String, path: PathBuf },
+    Rsg { name: String, choice: SavedGameChoice, read_only: bool },
+}
+
+impl SaveEntry {
+    fn name(&self) -> &str {
+        match self {
+            Self::Oab { name, .. } | Self::Rsg { name, .. } => name,
+        }
+    }
+    fn display(&self) -> String {
+        match self {
+            Self::Oab { name, .. } => name.clone(),
+            Self::Rsg { name, .. } => format!("{name} [RSG]"),
+        }
+    }
+    fn path(&self) -> &Path {
+        match self {
+            Self::Oab { path, .. } => path,
+            Self::Rsg { choice, .. } => &choice.path,
+        }
+    }
+}
 
 fn save_name(text: &str) -> Result<String> {
     let text = text.trim();
@@ -45,14 +72,33 @@ fn file_list(folder: &Path) -> Result<Vec<String>> {
     Ok(rows.into_iter().map(|(_, name)| name).collect())
 }
 
-fn map_name(launch: &battle_save::Launch) -> &str {
-    launch.random.as_ref().map_or(&launch.setup.map_id, |r| &r.rmc)
+/// The map's name in words: a random map's own is a key of the string table.
+fn map_name(launch: &battle_save::Launch, ui: &Ui) -> String {
+    match &launch.random {
+        Some(r) => map_title(&format!("#{}_name", r.rmc), ui).unwrap_or_else(|| r.rmc.clone()),
+        // A map file says its own name: "(2v2)Berlin" is the Fall of Berlin.
+        None => crate::ui::gamedata::read_map(&ui.store.root, &format!("Maps/{}.RMP", launch.setup.map_id))
+            .and_then(|m| map_title(&m.name, ui))
+            .unwrap_or_else(|| launch.setup.map_id.clone()),
+    }
 }
+
+/// What a key says, unless the table does not have it.
+fn map_title(key: &str, ui: &Ui) -> Option<String> {
+    let words = if key.starts_with('#') { ui.strings.resolve(key) } else { key.to_owned() };
+    (!words.trim().is_empty() && !words.starts_with('#')).then_some(words)
+}
+
+/// The original's own saves (.RSG) are read, but choosing one starts a new battle
+/// on its map with its players instead of going on with the saved one. They stay
+/// out of the list until the saved battle itself comes back.
+const LISTS_ORIGINAL_SAVES: bool = false;
 
 pub(super) struct Dialog {
     saving: bool,
     folder: PathBuf,
-    rows: Vec<String>,
+    rows: Vec<SaveEntry>,
+    selected: Option<usize>,
     name: String,
     confirming: Option<PathBuf>,
     loading: Option<ResumeTask>,
@@ -76,17 +122,36 @@ impl Drop for Dialog {
 }
 
 impl Dialog {
-    fn new(save_from: Option<&Battle>) -> Result<Self> {
+    fn new(ui: &Ui, data: &crate::ui::gamedata::GameData, game_root: &Path, save_from: Option<&Battle>) -> Result<Self> {
         let folder = crate::session::own_profile().context("No local profile folder")?.join("data/Battles");
-        let rows = file_list(&folder)?;
+        let oab_names = file_list(&folder)?;
+        let mut rows: Vec<SaveEntry> = oab_names
+            .into_iter()
+            .map(|name| {
+                let path = folder.join(format!("{name}.{EXT}"));
+                SaveEntry::Oab { name, path }
+            })
+            .collect();
+        if LISTS_ORIGINAL_SAVES && save_from.is_none() {
+            let dirs = custom::saved_game_dirs(ui, game_root);
+            for rsg in custom::scan_saved_games(ui, data, &dirs) {
+                rows.push(SaveEntry::Rsg {
+                    name: rsg.text,
+                    choice: rsg.choice,
+                    read_only: rsg.read_only,
+                });
+            }
+        }
+        let selected = (!rows.is_empty()).then_some(0);
         let name = if let Some(b) = save_from {
             let [lo, hi] = aa_parity::recording::filetime_now();
             let time = aa_parity::playback::film_time_text((u64::from(hi) << 32) | u64::from(lo));
-            format!("{} {time}", b.world.map.name).chars().map(|c| if crate::film_record::film_name_char(c) { c } else { '_' }).collect()
+            let map = map_title(&b.world.map.name, ui).unwrap_or_else(|| b.world.map.name.clone());
+            format!("{map} {time}").chars().map(|c| if crate::film_record::film_name_char(c) { c } else { '_' }).collect()
         } else {
-            rows.first().cloned().unwrap_or_default()
+            rows.first().map(|r| r.name().to_owned()).unwrap_or_default()
         };
-        Ok(Self { saving: save_from.is_some(), folder, rows, name, confirming: None, loading: None, writing: None })
+        Ok(Self { saving: save_from.is_some(), folder, rows, selected, name, confirming: None, loading: None, writing: None })
     }
 
     pub(super) fn mount(&self, ui: &mut Ui) {
@@ -94,12 +159,18 @@ impl Dialog {
         ui.with_widget(&format!("{FILM_ROOT}/DeleteButton"), |w| w.set_visible(false));
         ui.listbox_clear(FILM_LIST);
         for (i, row) in self.rows.iter().enumerate() {
-            ui.listbox_add(FILM_LIST, row, &i.to_string());
+            ui.listbox_add(FILM_LIST, &row.display(), &i.to_string());
         }
-        if let Some(i) = self.rows.iter().position(|row| row == &self.name) {
+        if let Some(i) = self.selected.or_else(|| self.rows.iter().position(|row| row.name() == self.name)) {
             ui.listbox_select(FILM_LIST, i, false);
         }
         self.preview(ui);
+    }
+
+    fn selected_entry(&self) -> Option<&SaveEntry> {
+        self.selected
+            .and_then(|i| self.rows.get(i))
+            .or_else(|| self.rows.iter().find(|r| r.name() == self.name))
     }
 
     fn preview(&self, ui: &mut Ui) {
@@ -108,22 +179,25 @@ impl Dialog {
             "Saving battle…".to_owned()
         } else if self.loading.is_some() {
             "Restoring battle…".to_owned()
-        } else if self.name.is_empty() {
+        } else if self.name.is_empty() && self.selected_entry().is_none() {
             "No saved custom battles yet.".to_owned()
-        } else if self.rows.contains(&self.name) {
-            match BattleSave::read(&self.folder.join(format!("{}.{EXT}", self.name))) {
-                Ok(s) => {
-                    let seconds = s.tick / 16;
-                    format!(
-                        "{}\n{}\n{}:{:02}:{:02}",
-                        map_name(&s.launch),
-                        s.launch.setup.players[s.local as usize].name,
-                        seconds / 3600,
-                        seconds / 60 % 60,
-                        seconds % 60
-                    )
-                }
-                Err(e) => format!("Cannot read this battle.\n{e}"),
+        } else if let Some(entry) = self.selected_entry() {
+            match entry {
+                SaveEntry::Oab { path, .. } => match BattleSave::read(path) {
+                    Ok(s) => {
+                        let seconds = s.tick / 16;
+                        format!(
+                            "{}\n{}\n{}:{:02}:{:02}",
+                            map_name(&s.launch, ui),
+                            s.launch.setup.players[s.local as usize].name,
+                            seconds / 3600,
+                            seconds / 60 % 60,
+                            seconds % 60
+                        )
+                    }
+                    Err(e) => format!("Cannot read this battle.\n{e}"),
+                },
+                SaveEntry::Rsg { choice, .. } => custom::saved_game_preview_text(ui, choice),
             }
         } else {
             "Save this custom battle under a new name or select an existing save.".to_owned()
@@ -143,16 +217,29 @@ impl Dialog {
         ui.layout();
     }
 
-    fn commit(&mut self, f: &mut Front, battle: Option<&Battle>, confirmed: bool) -> Result<()> {
+    fn commit(&mut self, f: &mut Front, battle: Option<&Battle>, confirmed: bool) -> Result<bool> {
+        let entry = if !self.saving { self.selected_entry().cloned() } else { None };
+        if let Some(SaveEntry::Rsg { choice, .. }) = entry {
+            if f.page == Page::Staging {
+                f.ui.disconnect(FILM_ROOT);
+                f.custom.select_saved_game(&mut f.ui, choice);
+                return Ok(true);
+            }
+            anyhow::bail!("Open this .RSG save from Custom Staging -> Saved Game.");
+        }
         let path = if confirmed {
             self.confirming.take().context("No pending confirmation")?
         } else {
             if self.saving {
                 self.name = save_name(&f.ui.editbox_text(FILM_EDIT).unwrap_or_default())?;
             } else {
-                ensure!(self.rows.contains(&self.name), "Select a saved battle first.");
+                ensure!(self.selected_entry().is_some(), "Select a saved battle first.");
             }
-            let path = self.folder.join(format!("{}.{EXT}", self.name));
+            let path = if self.saving {
+                self.folder.join(format!("{}.{EXT}", self.name))
+            } else {
+                self.selected_entry().map(|e| e.path().to_path_buf()).context("Select a saved battle first.")?
+            };
             if (self.saving && path.try_exists()?) || (!self.saving && f.page == Page::Game) {
                 let prompt = if self.saving {
                     f.ui.strings.resolve("#ui_file_dialog_file_overwrite|s").replacen("%s", &self.name, 1)
@@ -163,14 +250,14 @@ impl Dialog {
                 let ok = f.ui.strings.resolve("#button_ok");
                 let cancel = f.ui.strings.resolve("#button_cancel");
                 f.ask(&prompt, vec![(ok, "ConfirmBattleFile".into()), (cancel, String::new())]);
-                return Ok(());
+                return Ok(false);
             }
             path
         };
         if !self.saving {
             self.loading = Some(ResumeTask::begin(path)?);
             self.preview(&mut f.ui);
-            return Ok(());
+            return Ok(false);
         }
         ensure!(f.can_save_battle(battle), "This battle cannot be saved.");
         let b = battle.context("No running battle")?;
@@ -190,7 +277,7 @@ impl Dialog {
         let worker = battle_save::save_async(path.clone(), launch, &b.world, recorder, b.local, &b.pending)?;
         self.writing = Some(PendingSave { worker, path, tick: b.world.clock.tick });
         self.preview(&mut f.ui);
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -211,7 +298,9 @@ impl Front {
                 "GameSaveDialog" | "GameLoadDialog" if self.can_save_battle(battle) => {}
                 _ => return false,
             }
-            match Dialog::new(battle.filter(|_| command == "GameSaveDialog")) {
+            let game_root = self.root.parent().map(Path::to_path_buf).unwrap_or_else(|| self.root.clone());
+            let data = self.custom.game_data(&self.ui);
+            match Dialog::new(&self.ui, &data, &game_root, battle.filter(|_| command == "GameSaveDialog")) {
                 Ok(files) => {
                     files.mount(&mut self.ui);
                     self.battle_files = Some(files);
@@ -237,20 +326,26 @@ impl Front {
         if files.loading.is_none() {
             if command == "EditBoxChanged" && files.saving {
                 files.name = self.ui.editbox_text(FILM_EDIT).unwrap_or_default();
+                files.selected = files.rows.iter().position(|r| r.name() == files.name);
             }
             let double = command.starts_with("SelectFromDouble ");
             if double || command.starts_with("Select ") {
-                if let Some(name) =
-                    command.split_once(' ').and_then(|(_, i)| i.trim_matches('"').parse::<usize>().ok()).and_then(|i| files.rows.get(i))
+                if let Some((i, entry)) = command
+                    .split_once(' ')
+                    .and_then(|(_, s)| s.trim_matches('"').parse::<usize>().ok())
+                    .and_then(|i| files.rows.get(i).map(|e| (i, e)))
                 {
-                    files.name = name.clone();
+                    files.selected = Some(i);
+                    files.name = entry.name().to_owned();
                     files.preview(&mut self.ui);
                 }
             }
-            if (double || matches!(command, "Commit" | "ConfirmBattleFile"))
-                && let Err(e) = files.commit(self, battle, command == "ConfirmBattleFile")
-            {
-                self.message(&format!("{e:#}"));
+            if double || matches!(command, "Commit" | "ConfirmBattleFile") {
+                match files.commit(self, battle, command == "ConfirmBattleFile") {
+                    Ok(true) => return true,
+                    Ok(false) => {}
+                    Err(e) => self.message(&format!("{e:#}")),
+                }
             }
         }
         self.battle_files = Some(files);
@@ -293,7 +388,7 @@ impl Front {
         }
         let nation =
             l.setup.players.iter().find(|p| matches!(p.controller, aa_play::Controller::Human)).map(|p| p.nation.clone()).unwrap_or_default();
-        self.resumed_caption = Some((map_name(&l).into(), nation));
+        self.resumed_caption = Some((map_name(&l, &self.ui), nation));
         self.starting_experience = l.starting_experience.unwrap_or_default();
         self.kingdom_names = l.kingdom_names.clone();
         self.last_launch = Some(Launch {
@@ -307,6 +402,10 @@ impl Front {
             difficulty: l.difficulty,
             sun: l.sun_rule,
         });
+        if let Some(launch) = self.last_launch.take() {
+            self.seat_players(&launch);
+            self.last_launch = Some(launch);
+        }
         self.clear_message_log();
         self.session_film = None;
         self.film_from_menu = false;
@@ -345,8 +444,16 @@ mod tests {
         let mut hud = crate::ui::hud::GameHud::show(&mut ui, None);
         hud.battle_files_enabled = true;
         hud.open_menu(&mut ui);
-        let mut files =
-            Dialog { saving: true, name: "Berlin".into(), rows: Vec::new(), folder: PathBuf::new(), confirming: None, loading: None, writing: None };
+        let mut files = Dialog {
+            saving: true,
+            name: "Berlin".into(),
+            rows: Vec::new(),
+            selected: None,
+            folder: PathBuf::new(),
+            confirming: None,
+            loading: None,
+            writing: None,
+        };
         files.mount(&mut ui);
         assert_eq!(ui.editbox_text(FILM_EDIT).as_deref(), Some("Berlin"));
         let select = format!("{FILM_FD}/SelectButton");
@@ -372,5 +479,51 @@ mod tests {
         assert_eq!(ui.widget(&select).unwrap().flags & wf::ENABLED, 0);
         ui.disconnect(FILM_ROOT);
         assert!(ui.widget("Root/GameMenuDialog/ButtonLoad").is_some());
+    }
+
+    #[test]
+    fn battle_files_dialog_previews_rsg_saved_games_alongside_oab() {
+        use aa_ui::ve::VeKind;
+        let data = aa_ui::fs::DataRoot::workspace_default();
+        if !data.root().is_dir() {
+            return;
+        }
+        let mut ui = Ui::new(data, aa_ui::layout::Screen { width: 1280, height: 800 });
+        let choice = SavedGameChoice {
+            path: PathBuf::from("Southern Europe.RSG"),
+            name: "Southern Europe".into(),
+            source_map: "rmc_southerneurope".into(),
+            file: "Southern Europe.RSG".into(),
+            time: "3:00:00 PM 10/25/2026".into(),
+            size: (384, 384),
+            tick: 1600,
+            seed: 42,
+            kingdoms: vec![("Player".into(), [0.2, 0.4, 0.9], "usa".into(), false)],
+        };
+        let files = Dialog {
+            saving: false,
+            folder: PathBuf::new(),
+            rows: vec![SaveEntry::Rsg {
+                name: "Southern Europe".into(),
+                choice,
+                read_only: true,
+            }],
+            selected: Some(0),
+            name: "Southern Europe".into(),
+            confirming: None,
+            loading: None,
+            writing: None,
+        };
+        files.mount(&mut ui);
+        let entries = ui.listbox_entries(FILM_LIST);
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].text.contains("[RSG]"), "{}", entries[0].text);
+        let preview_path = format!("{FILM_FD}/MapPreviewPanel/MapPreviewViewport/ItemPanel/MapPreviewLabel");
+        let VeKind::Label(label) = &ui.widget(&preview_path).unwrap().sub_ve.as_ref().unwrap().kind else {
+            panic!("expected MapPreviewLabel");
+        };
+        assert!(label.text.contains("Southern Europe"), "{}", label.text);
+        assert!(label.text.contains("tick 1600"), "{}", label.text);
+        ui.disconnect(FILM_ROOT);
     }
 }

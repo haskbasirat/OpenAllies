@@ -20,6 +20,7 @@
 use crate::books::{ConstructRefusal, Notice};
 use crate::data::DefId;
 use crate::world::{ActorId, Event, KingdomId, World};
+use aa_numeric::math;
 use aa_production::construction::{BuildActorWorld, BuildParams, BuildRules, Construction, PlacementMessages};
 use glam::Vec2;
 
@@ -169,7 +170,7 @@ impl BuildActorWorld for Host<'_> {
         let def = params.definition;
         let at = Vec2::new(f32::from_bits(params.location[0]), f32::from_bits(params.location[1]));
         let dir = Vec2::new(f32::from_bits(params.facing[0]), f32::from_bits(params.facing[1]));
-        let facing = if dir.length_squared() > 1e-12 { dir.y.atan2(dir.x) } else { 0.0 };
+        let facing = if dir.length_squared() > 1e-12 { math::atan2(dir.y, dir.x) } else { 0.0 };
         if crate::deploy::spot_clear(self.world, def, at, None).is_err() {
             return Ok(None);
         }
@@ -188,7 +189,7 @@ impl BuildActorWorld for Host<'_> {
 /// refusal is a `Notice::ConstructRefused`).
 pub fn build_actor(world: &mut World, builder: ActorId, def: DefId, at: Vec2, facing: f32) -> Option<ActorId> {
     let location = [at.x.to_bits(), at.y.to_bits()];
-    let dir = [facing.cos().to_bits(), facing.sin().to_bits()];
+    let dir = [math::cos(facing).to_bits(), math::sin(facing).to_bits()];
     let mut host = Host { world, builder, created: None };
     match aa_production::construction::build_actor(def, location, dir, 0, &mut host) {
         Ok(Some(_)) => host.created,

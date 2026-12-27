@@ -308,7 +308,11 @@ fn find_land_spot(w: &World, near: Vec2) -> Option<Vec2> {
     None
 }
 
-fn find_deploy_spot(w: &World, truck: ActorId, building_def: u32, anchor: Vec2) -> Option<Vec2> {
+fn find_deploy_spot(w: &World, truck: ActorId, building_def: u32, anchor: Vec2) -> Option<(Vec2, f32)> {
+    find_deploy_spot_diag(w, truck, building_def, anchor).ok()
+}
+
+fn find_deploy_spot_diag(w: &World, truck: ActorId, building_def: u32, anchor: Vec2) -> Result<(Vec2, f32), (usize, usize, usize, usize)> {
     let facings = [
         (Vec2::new(0.0, -1.0), -std::f32::consts::FRAC_PI_2),
         (Vec2::new(1.0, 0.0), 0.0),
@@ -318,7 +322,6 @@ fn find_deploy_spot(w: &World, truck: ActorId, building_def: u32, anchor: Vec2) 
     let is_water = |p: Vec2| {
         let flags = w.map.cell_flags(p);
         ((flags & aa_play::map::TERRAIN_TYPE_MASK) >> aa_play::map::TERRAIN_TYPE_SHIFT) != 0
-            || (flags & aa_play::map::NOT_LAND_PASSABLE) != 0
     };
     let same_land = |from: Vec2, to: Vec2| {
         let dist = from.distance(to);
@@ -334,39 +337,54 @@ fn find_deploy_spot(w: &World, truck: ActorId, building_def: u32, anchor: Vec2) 
     let truck_pos = w.actor(truck).map(|a| a.pos.truncate()).unwrap_or(anchor);
     // Try anchor first, then expanding rings on the SAME landmass (never jump across water).
     let mut rings = vec![anchor];
-    for r in [8.0f32, 14.0, 20.0, 28.0, 36.0, 48.0, 64.0] {
+    for r in [8.0f32, 14.0, 20.0, 28.0, 36.0, 48.0, 64.0, 80.0, 96.0] {
         let steps = if r <= 20.0 { 12 } else { 16 };
         for i in 0..steps {
             let ang = (i as f32 / steps as f32) * std::f32::consts::TAU;
             rings.push(anchor + Vec2::new(ang.cos() * r, ang.sin() * r));
         }
     }
-    for cand in rings {
+    let (mut n_out, mut n_water, mut n_ground, mut n_bld) = (0usize, 0usize, 0usize, 0usize);
+    for cand in &rings {
+        let cand = *cand;
         if cand.x < 4.0
             || cand.y < 4.0
             || cand.x >= w.map.world_extents[0] - 4.0
             || cand.y >= w.map.world_extents[1] - 4.0
         {
+            n_out += 1;
             continue;
         }
         if !same_land(truck_pos, cand) {
+            n_water += 1;
             continue;
         }
         let (snapped, _) = aa_play::deploy::placement(w, building_def, cand, -std::f32::consts::FRAC_PI_2);
-        if aa_play::deploy::spot_clear_facing(w, building_def, snapped, facings[0].0, Some(truck)).is_ok() {
-            return Some(snapped);
+        match aa_play::deploy::spot_clear_facing(w, building_def, snapped, facings[0].0, Some(truck)) {
+            Ok(()) => return Ok((snapped, facings[0].1)),
+            Err(e) if e.contains("outside") => n_out += 1,
+            Err(e) if e.contains("ground") => n_ground += 1,
+            Err(_) => n_bld += 1,
         }
     }
-    for cand in [anchor] {
-        if !same_land(truck_pos, cand) { continue; }
+    for cand in &rings {
+        let cand = *cand;
+        if cand.x < 4.0
+            || cand.y < 4.0
+            || cand.x >= w.map.world_extents[0] - 4.0
+            || cand.y >= w.map.world_extents[1] - 4.0
+            || !same_land(truck_pos, cand)
+        {
+            continue;
+        }
         for &(fvec, fang) in &facings[1..] {
             let (snapped, _) = aa_play::deploy::placement(w, building_def, cand, fang);
             if aa_play::deploy::spot_clear_facing(w, building_def, snapped, fvec, Some(truck)).is_ok() {
-                return Some(snapped);
+                return Ok((snapped, fang));
             }
         }
     }
-    None
+    Err((n_out, n_water, n_ground, n_bld))
 }
 
 fn same_team(w: &World, a: Option<KingdomId>, b: KingdomId) -> bool {
@@ -1064,17 +1082,33 @@ fn run_mission(map_id: &str, strat: Strategy) -> (World, KingdomId, MissionRepor
                 } else {
                     tpos
                 };
-                if let Some(spot) = find_deploy_spot(&w, truck, bdef, anchor) {
-                    last_deploy_try.insert(truck, w.time);
-                    if std::env::var_os("AA_DBG").is_some() {
-                        eprintln!("  DEPLOY T={:.0} truck={truck} ({}) -> {:?} anchor={anchor:?}", w.time, w.data.def(w.actors[truck as usize].def).id, spot);
+                match find_deploy_spot_diag(&w, truck, bdef, anchor) {
+                    Ok((spot, facing)) => {
+                        last_deploy_try.insert(truck, w.time);
+                        if std::env::var_os("AA_DBG").is_some() {
+                            eprintln!("  DEPLOY T={:.0} truck={truck} ({}) -> {:?} anchor={anchor:?}", w.time, w.data.def(w.actors[truck as usize].def).id, spot);
+                        }
+                        pending.push(Command::Deploy {
+                            kingdom: k,
+                            truck,
+                            at: spot,
+                            facing,
+                        });
                     }
-                    pending.push(Command::Deploy {
-                        kingdom: k,
-                        truck,
-                        at: spot,
-                        facing: -std::f32::consts::FRAC_PI_2,
-                    });
+                    Err((n_out, n_water, n_ground, n_bld)) if std::env::var_os("AA_DBG").is_some() => {
+                        last_deploy_try.insert(truck, w.time);
+                        let a = &w.actors[truck as usize];
+                        eprintln!(
+                            "  DEPLOY_NONE T={:.0} truck={truck} ({}) pos=({:.1},{:.1}) ord={:?} bdef={} reasons=(out={n_out},water={n_water},ground={n_ground},bld={n_bld})",
+                            w.time,
+                            w.data.def(a.def).id,
+                            a.pos.x,
+                            a.pos.y,
+                            a.order,
+                            w.data.def(bdef).id
+                        );
+                    }
+                    Err(_) => {}
                 }
             }
         }
@@ -1104,7 +1138,7 @@ fn run_mission(map_id: &str, strat: Strategy) -> (World, KingdomId, MissionRepor
                     Some((o.id, b, w.actors[b as usize].pos.truncate()))
                 });
                 if let Some((org, builder, anchor)) = builder_org
-                    && let Some(spot) = find_deploy_spot(&w, builder, def, anchor)
+                    && let Some((spot, facing)) = find_deploy_spot(&w, builder, def, anchor)
                 {
                     last_construct_try = w.time;
                     building_org = Some((org, w.time));
@@ -1121,7 +1155,7 @@ fn run_mission(map_id: &str, strat: Strategy) -> (World, KingdomId, MissionRepor
                         units: vec![Unit::Org(org)],
                         def,
                         at: spot,
-                        facing: -std::f32::consts::FRAC_PI_2,
+                        facing,
                     });
                     break 'construct;
                 }
@@ -2322,6 +2356,64 @@ fn batch5_axis12_hawaii() {
 // ===========================================================================
 // Scripted Defeat Verification (standing down lets enemy win)
 // ===========================================================================
+
+#[test]
+#[ignore]
+fn smoke_all_26_missions() {
+    let missions = [
+        ("Campaign/tutorial01", Strategy { max_seconds: 180, macro_play: false, ..Default::default() }),
+        ("Campaign/tutorial02", Strategy { max_seconds: 180, macro_play: false, ..Default::default() }),
+        ("Campaign/allies01_el_alamein", Strategy { max_seconds: 180, ..Default::default() }),
+        ("Campaign/allies02_guadalcanal", Strategy { max_seconds: 180, ..Default::default() }),
+        ("Campaign/allies03_stalingrad", Strategy { max_seconds: 180, ..Default::default() }),
+        ("Campaign/allies04_kursk", Strategy { max_seconds: 180, ..Default::default() }),
+        ("Campaign/allies05_monte_cassino", Strategy { max_seconds: 180, ..Default::default() }),
+        ("Campaign/allies06_normandy", Strategy { max_seconds: 180, ..Default::default() }),
+        ("Campaign/allies07_saint_lo", Strategy { max_seconds: 180, ..Default::default() }),
+        ("Campaign/allies08_market_garden", Strategy { max_seconds: 180, ..Default::default() }),
+        ("Campaign/allies09_battle_of_the_bulge", Strategy { max_seconds: 180, macro_play: false, active_play: false, ..Default::default() }),
+        ("Campaign/allies10_berlin", Strategy { max_seconds: 180, ..Default::default() }),
+        ("Campaign/allies11_iwo_jima", Strategy { max_seconds: 180, ..Default::default() }),
+        ("Campaign/allies12_okinawa", Strategy { max_seconds: 180, ..Default::default() }),
+        ("Campaign/axis01_crete", Strategy { max_seconds: 180, airborne_only: true, ..Default::default() }),
+        ("Campaign/axis02_el_alamein", Strategy { max_seconds: 180, ..Default::default() }),
+        ("Campaign/axis03_suez_canal", Strategy { max_seconds: 180, escort_area: Some("0x2702"), ..Default::default() }),
+        ("Campaign/axis04_stalingrad", Strategy { max_seconds: 180, ..Default::default() }),
+        ("Campaign/axis05_australia", Strategy { max_seconds: 180, airborne_only: true, ..Default::default() }),
+        ("Campaign/axis06_kursk", Strategy { max_seconds: 180, classic_fast_macro: true, ..Default::default() }),
+        ("Campaign/axis07_normandy", Strategy { max_seconds: 180, defend_only: true, ..Default::default() }),
+        ("Campaign/axis08_sealion", Strategy { max_seconds: 180, airborne_only: true, ..Default::default() }),
+        ("Campaign/axis09_burma", Strategy { max_seconds: 180, classic_fast_macro: true, ..Default::default() }),
+        ("Campaign/axis10_moscow", Strategy { max_seconds: 180, ..Default::default() }),
+        ("Campaign/axis11_midway", Strategy { max_seconds: 180, airborne_only: true, ..Default::default() }),
+        ("Campaign/axis12_hawaii", Strategy { max_seconds: 180, ..Default::default() }),
+    ];
+    let mut bad = Vec::new();
+    for (map_id, strat) in missions {
+        let (_w, _k, r) = run_mission(map_id, strat);
+        let ok = r.notes.is_empty() && r.triggers_total > 0;
+        eprintln!(
+            "SMOKE {:<36} {} wall={:.1}s game={:.0}s result={} triggers={}/{} obj={} transports={} abilities={} banners={} cutscenes={} notes={}",
+            map_id,
+            if ok { "OK" } else { "FAIL" },
+            r.elapsed_wall_s,
+            r.game_s,
+            r.result,
+            r.triggers_off,
+            r.triggers_total,
+            r.objectives.len(),
+            r.transports,
+            r.abilities,
+            r.banners,
+            r.cutscenes,
+            r.notes.len()
+        );
+        if !ok {
+            bad.push((map_id, r.notes));
+        }
+    }
+    assert!(bad.is_empty(), "smoke failures: {bad:?}");
+}
 
 #[test]
 #[ignore]

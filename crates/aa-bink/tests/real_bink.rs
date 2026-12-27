@@ -117,3 +117,82 @@ fn streaming_av_decodes_campaign_frames_past_600_without_full_buffering() {
     assert!(rgba.chunks_exact(4).any(|p| p[0] > 16 || p[1] > 16 || p[2] > 16));
     assert!(audio.len() > 100_000);
 }
+
+#[test]
+fn all_installed_campaign_intro_and_metagame_binks_decode_with_aligned_av_timestamps() {
+    let Some(video_dir) = original_video_dir() else {
+        eprintln!("skipping full Bink audit: no local extracted Video directory");
+        return;
+    };
+    let original_root = video_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|p| p.to_path_buf());
+
+    let mut biks = Vec::new();
+    let mut collect = |dir: PathBuf| {
+        let mut stack = vec![dir];
+        while let Some(d) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&d) else { continue };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("bik")) {
+                    biks.push(p);
+                }
+            }
+        }
+    };
+    collect(video_dir.clone());
+    if let Some(root) = original_root {
+        let metagame_vid = root.join("Video_En");
+        if metagame_vid.is_dir() {
+            collect(metagame_vid);
+        }
+    }
+    biks.sort();
+    assert!(!biks.is_empty(), "expected installed .bik files under {}", video_dir.display());
+
+    let mut checked = 0usize;
+    let mut with_audio = 0usize;
+    let mut worst_end_delta = 0.0f64;
+    let mut rgba = Vec::new();
+    for path in &biks {
+        let label = path.file_name().and_then(|n| n.to_str()).unwrap_or("?");
+        let mut stream = BinkStream::open(path).unwrap_or_else(|e| panic!("{label}: open failed: {e}"));
+        let hdr = stream.header().clone();
+        assert!(hdr.width > 0 && hdr.height > 0 && hdr.frame_count > 0 && hdr.fps() > 0.0, "{label}: invalid header {hdr:?}");
+
+        // Verify first and midpoint video frame decode cleanly.
+        let (w0, h0) = stream.decode_frame_at(0, &mut rgba).unwrap_or_else(|e| panic!("{label}: frame 0 failed: {e}"));
+        assert_eq!((w0, h0), (hdr.width, hdr.height), "{label}");
+        let mid = (hdr.frame_count as usize / 2).min(hdr.frame_count as usize - 1);
+        if mid > 0 {
+            let (wm, hm) = stream.decode_frame_at(mid, &mut rgba).unwrap_or_else(|e| panic!("{label}: frame {mid} failed: {e}"));
+            assert_eq!((wm, hm), (hdr.width, hdr.height), "{label}");
+        }
+
+        // Verify audio decode and A/V timestamp alignment for every track-0 audio clip.
+        if !hdr.tracks.is_empty() {
+            let report = stream
+                .audit_av_alignment(0)
+                .unwrap_or_else(|e| panic!("{label}: audio/video audit failed: {e}"));
+            assert!(report.total_audio_samples > 0, "{label}: empty audio track");
+            assert!(
+                report.end_delta_secs < 1.5,
+                "{label}: audio duration ({:.3}s) vs video duration ({:.3}s) diverged by {:.3}s",
+                report.audio_duration_secs,
+                report.video_duration_secs,
+                report.end_delta_secs
+            );
+            worst_end_delta = worst_end_delta.max(report.end_delta_secs);
+            with_audio += 1;
+        }
+        checked += 1;
+    }
+    eprintln!(
+        "aa-bink full audit: {checked} .bik files decoded cleanly ({with_audio} with audio, max A/V end-duration delta {worst_end_delta:.3}s)"
+    );
+    assert!(checked >= 15, "expected at least 15 installed .bik files, checked {checked}");
+}

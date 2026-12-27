@@ -30,7 +30,7 @@ use bevy::input::ButtonState;
 use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::input::mouse::MouseWheel;
 use bevy::prelude::*;
-use bevy::window::PrimaryWindow;
+use bevy::window::{Monitor, OnMonitor, PrimaryMonitor, PrimaryWindow};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -88,6 +88,22 @@ struct Launch {
 /// Windows default double-click time (GetDoubleClickTime 500 ms); AA.exe
 /// leaves the test to Windows (CS_DBLCLKS, 0x6FB2DD).
 const DOUBLE_CLICK_MS: u64 = 500;
+
+/// Who plays in the battle being loaded, for the loading page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Seat {
+    pub name: String,
+    /// "usa", "gbr", "rus", "ger", "jpn".
+    pub nation: String,
+    pub team: u32,
+    pub color: [u8; 3],
+    /// The computer's level, none for a person.
+    pub computer: Option<u8>,
+    /// The general, none while it is left to chance.
+    pub faction: Option<String>,
+    /// Which of the map's starts.
+    pub start: usize,
+}
 
 #[derive(Resource)]
 pub struct Front {
@@ -155,6 +171,11 @@ pub struct Front {
     last_launch: Option<Launch>,
     battle_files: Option<battle_files::Dialog>,
     resumed_caption: Option<(String, String)>,
+    /// The players of the battle being loaded and its map file, for the loading page.
+    pub seats: Vec<Seat>,
+    pub loading_map: Option<String>,
+    /// How the running or last battle stands, for the score page's headline.
+    pub aftermath: Option<super::modern::pages::score::Aftermath>,
     /// The options dialog's nickname (profile+0x2C, default_lan_name).
     lan_name: Option<String>,
     /// UI sounds of this frame (`UiEvent::Sound`: a button's `set_sound` /
@@ -212,6 +233,8 @@ pub struct Front {
     pending_resolution: Option<(i32, i32)>,
     /// Last observed primary window physical size `(width, height)`.
     last_window_size: (i32, i32),
+    /// The size of the screen the window stands on, once it is known.
+    screen_size: Option<(i32, i32)>,
     /// Active network connection type (`56K`, `DSL`, `T1-LAN` / original connection IDS).
     network_connection: String,
     /// Cached hotkey configuration options `(ids, localized display label)`.
@@ -340,6 +363,7 @@ impl Front {
             volume_preview: None,
             pending_resolution: None,
             last_window_size,
+            screen_size: None,
             network_connection,
             hotkey_configs_cache,
             updater: Default::default(),
@@ -374,6 +398,9 @@ impl Front {
             last_launch: None,
             battle_files: None,
             resumed_caption: None,
+            seats: Vec::new(),
+            loading_map: None,
+            aftermath: None,
             lan_name,
             sounds: Vec::new(),
             campaign: crate::campaign::CampaignUi::new(root),
@@ -450,6 +477,8 @@ impl Front {
             }
         });
         self.film_load = Some(slot);
+        self.seats.clear();
+        self.loading_map = None;
         self.clear_message_log();
         self.loading_finished = false;
         self.result_shown = false;
@@ -570,6 +599,21 @@ impl Front {
         self.scoring_defs.get_or_insert_with(|| scoring::Defs::load(&root))
     }
 
+    /// The score page's tabs and columns, once it has been opened.
+    pub fn scoring_defs(&self) -> Option<&scoring::Defs> {
+        self.scoring_defs.as_ref()
+    }
+
+    /// Whether the last battle can start once more from the score page: a film,
+    /// a mission or a battle of one's own, but no battle on the network, none of
+    /// World War II and none that began with a saved one.
+    pub fn can_replay(&self) -> bool {
+        if self.aftermath.as_ref().is_some_and(|a| a.networked) || self.campaign.battle == Some(crate::campaign::BattleOrigin::MetaGame) {
+            return false;
+        }
+        self.custom.film().is_some() || self.score_data.as_ref().is_some_and(|d| d.kind == 0) || (self.resumed_caption.is_none() && self.last_launch.is_some())
+    }
+
     pub fn loading_finished(&self) -> bool {
         self.loading_finished
     }
@@ -647,6 +691,60 @@ impl Front {
         }
     }
 
+    /// Tell the loading page who plays, and on which map.
+    fn seat_players(&mut self, launch: &Launch) {
+        self.seats = launch
+            .setup
+            .players
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| !matches!(p.controller, aa_play::Controller::Independent))
+            .map(|(i, p)| Seat {
+                name: p.name.clone(),
+                nation: p.nation.clone(),
+                team: p.team,
+                color: p.color,
+                computer: match p.controller {
+                    aa_play::Controller::Computer(level) => Some(level),
+                    _ => None,
+                },
+                faction: launch.generals.factions.iter().find(|(p, _)| *p == i).and_then(|(_, g)| g.clone()),
+                start: p.start,
+            })
+            .collect();
+        self.loading_map = launch.random.is_none().then(|| format!("Maps/{}.RMP", launch.setup.map_id));
+    }
+
+    /// A general's and a nation's name, and a computer's level, as the game
+    /// calls them.
+    pub fn general_name(&self, faction: &str) -> String {
+        let named = self.custom.faction_name(faction).map(|k| self.ui.strings.resolve(k)).filter(|n| !n.is_empty() && !n.starts_with('#'));
+        named.unwrap_or_else(|| {
+            let id = faction.rsplit('_').next().unwrap_or(faction);
+            id.chars().take(1).flat_map(char::to_uppercase).chain(id.chars().skip(1)).collect()
+        })
+    }
+
+    pub fn nation_name(&self, nation: &str) -> String {
+        match nation.to_ascii_lowercase().as_str() {
+            "usa" => "United States".into(),
+            "gbr" => "United Kingdom".into(),
+            "rus" => "Soviet Union".into(),
+            "ger" => "Germany".into(),
+            "jpn" => "Japan".into(),
+            other => self.custom.nation_name(other).map(|k| self.ui.strings.resolve(k)).unwrap_or_else(|| other.to_ascii_uppercase()),
+        }
+    }
+
+    pub fn computer_level(&self, level: u8) -> String {
+        // Their own names are pictures of a rank.
+        match self.custom.handicap_id(level as usize).and_then(|id| id.rsplit('_').next()) {
+            Some("medium") => "standard".into(),
+            Some(id) => id.to_lowercase(),
+            None => ["easy", "standard", "hard"][level.min(2) as usize].into(),
+        }
+    }
+
     pub fn message_box(&self) -> Option<&aa_ui::message_box::MessageBoxRequest> {
         self.ui.message_box.as_ref()
     }
@@ -689,6 +787,11 @@ impl Front {
 
     pub fn is_editor_open(&self) -> bool {
         self.editor.is_some()
+    }
+
+    /// The editor's page as it has laid it out for the modern look.
+    pub fn editor_sheet(&self) -> Option<&super::editor::Sheet> {
+        self.editor.as_ref()?.sheet()
     }
 
     pub fn is_battle_files_open(&self) -> bool {
@@ -765,6 +868,11 @@ impl Front {
                 )
             }
         })
+    }
+
+    /// Those of the `usual` sizes that fit the screen the window stands on.
+    pub fn sizes_on_screen(&self, usual: &[(i32, i32)]) -> Vec<(i32, i32)> {
+        sizes_that_fit(usual, self.screen_size)
     }
 
     /// Queue a physical window resolution change and persist `ResolutionX`/`ResolutionY` UVars.
@@ -973,15 +1081,8 @@ impl Front {
         // +0x2C, the defaults 0x41E160: Format(default_lan_name))
         let nickname = self.lan_name.clone().unwrap_or_else(|| self.ui.strings.resolve("#default_lan_name"));
         if let Some(o) = &mut self.options {
-            let mut modes = vec![
-                (1024, 768, 32),
-                (1280, 720, 32),
-                (1280, 1024, 32),
-                (1600, 900, 32),
-                (1920, 1080, 32),
-                (2560, 1440, 32),
-                (3840, 2160, 32),
-            ];
+            let usual = [(1024, 768), (1280, 720), (1280, 1024), (1600, 900), (1920, 1080), (2560, 1440), (3840, 2160)];
+            let mut modes: Vec<_> = sizes_that_fit(&usual, self.screen_size).into_iter().map(|(w, h)| (w, h, 32)).collect();
             if !modes.iter().any(|&(w, h, _)| w == size.0 && h == size.1) {
                 modes.push((size.0, size.1, 32));
                 modes.sort_by_key(|&(w, h, _)| (w, h));
@@ -1958,6 +2059,7 @@ fn film_launch(world: &aa_play::World, player: &FilmPlayer) -> Option<Launch> {
 /// and show the loading screen.
 fn start(f: &mut Front, commands: &mut Commands, next: &mut NextState<AppState>, launch: Launch) {
     f.resumed_caption = None;
+    f.seat_players(&launch);
     // Moving to another seat in custom setup changes the local kingdom.
     // Follow it in the live match, subsequent saves and the score-screen replay.
     if !f.lan.active() && f.campaign.battle.is_none() && f.custom.film().is_none()
@@ -2067,6 +2169,18 @@ fn ui_key(code: KeyCode) -> Option<(UiKey, &'static str)> {
     })
 }
 
+/// The `usual` sizes that fit a screen, and that screen's own size if it is none
+/// of them. All of them while the screen is not known.
+fn sizes_that_fit(usual: &[(i32, i32)], screen: Option<(i32, i32)>) -> Vec<(i32, i32)> {
+    let Some(screen) = screen else { return usual.to_vec() };
+    let mut sizes: Vec<_> = usual.iter().copied().filter(|&(w, h)| w <= screen.0 && h <= screen.1).collect();
+    if !sizes.contains(&screen) {
+        sizes.push(screen);
+        sizes.sort_unstable();
+    }
+    sizes
+}
+
 /// The per-frame front end: input, commands, page builds, the draw list.
 #[allow(clippy::too_many_arguments)]
 /// Logs a UI frame that took long (a main-thread stall the player feels).
@@ -2084,7 +2198,11 @@ impl Drop for SlowFrame {
 pub fn frame(
     mut front: ResMut<Front>,
     mut draw: ResMut<super::render::UiDraw>,
-    mut windows: Query<&mut Window, With<PrimaryWindow>>,
+    (mut windows, mut resized, monitors): (
+        Query<(Entity, &mut Window, Option<&OnMonitor>), With<PrimaryWindow>>,
+        MessageWriter<bevy::window::WindowResized>,
+        Query<(Entity, &Monitor, Has<PrimaryMonitor>)>,
+    ),
     (buttons, keys): (Res<ButtonInput<MouseButton>>, Res<ButtonInput<KeyCode>>),
     time: Res<Time>,
     mut wheel: MessageReader<MouseWheel>,
@@ -2101,9 +2219,20 @@ pub fn frame(
         Option<ResMut<super::modern::ModernUiState>>,
     ),
 ) {
-    let Ok(mut window) = windows.single_mut() else { return };
+    let Ok((window_id, mut window, on_monitor)) = windows.single_mut() else { return };
+    // The screen the window stands on; until that is known, the main one.
+    let screen = monitors
+        .iter()
+        .max_by_key(|&(id, _, main)| (on_monitor.is_some_and(|m| m.0 == id), main))
+        .map(|(_, m, _)| (m.physical_width as i32, m.physical_height as i32));
+    if front.screen_size != screen {
+        front.screen_size = screen;
+    }
     if let Some((rw, rh)) = front.pending_resolution.take() {
         window.resolution.set_physical_resolution(rw.max(640) as u32, rh.max(480) as u32);
+        // The cameras learn of it in this same frame. Without it they draw one
+        // more at the old size, which the new window cannot take: the game ends.
+        resized.write(bevy::window::WindowResized { window: window_id, width: window.width(), height: window.height() });
     }
     let size = (window.physical_width().max(1) as i32, window.physical_height().max(1) as i32);
     let visual = visual_settings.as_deref().cloned().unwrap_or_default();
@@ -2193,6 +2322,8 @@ pub fn frame(
         .as_deref()
         .is_some_and(|ms| ms.pointer_over_modern_ui || ms.settings_open);
     let fullscreen_ui = modern_covers
+        // The editor lays itself out over the whole window in both looks.
+        || f.editor.is_some()
         || (visual.modern_ui() && f.page == Page::Game && f.ui.render_level == 0x14);
     let ui_size = if fullscreen_ui { size } else { legacy_vp.ui_size };
     draw.hide_legacy_batches = modern_covers;
@@ -2255,6 +2386,7 @@ pub fn frame(
         draw.list_gen = draw.list_gen.wrapping_add(1);
         draw.has_overlays = true;
         f.last_published = None;
+        editor.set_modern(visual.modern_ui());
         if !editor.frame(&mut f.ui, &mut draw.list, size, &input, f.left_held, &typed, ctrl) {
             f.editor = None;
             f.last_press = None;
@@ -3235,6 +3367,17 @@ mod tests {
         }
         ui.set_screen(resized);
         assert!(!Arc::ptr_eq(&metrics, &ui.ui_fonts()));
+    }
+
+    #[test]
+    fn only_sizes_the_screen_can_show_are_offered() {
+        let usual = [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)];
+        assert_eq!(super::sizes_that_fit(&usual, Some((2560, 1440))), usual[..3]);
+        assert_eq!(super::sizes_that_fit(&usual, Some((3840, 2160))), usual);
+        // A screen of an unusual size is offered as it is.
+        assert_eq!(super::sizes_that_fit(&usual, Some((1920, 1200))), [(1280, 720), (1920, 1080), (1920, 1200)]);
+        assert_eq!(super::sizes_that_fit(&usual, Some((1024, 600))), [(1024, 600)]);
+        assert_eq!(super::sizes_that_fit(&usual, None), usual);
     }
 
     #[test]

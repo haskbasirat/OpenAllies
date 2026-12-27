@@ -41,7 +41,7 @@ const DROP_ROWS: usize = 7;
 /// Rows of the area list in the right column.
 const AREA_ROWS: usize = 6;
 
-const SECTIONS: [ElementSection; 3] =
+pub(super) const SECTIONS: [ElementSection; 3] =
     [ElementSection::Events, ElementSection::Conditions, ElementSection::Actions];
 
 /// `layer_triggers.tgi` widgets and their authored rectangles (used when the
@@ -186,7 +186,7 @@ pub(super) struct TriggerArt {
     colors: [Rgba; 6],
     elements: Vec<ElementText>,
     /// Opcodes of each kind sorted by display name (drop-down order).
-    sorted: [Vec<u32>; 3],
+    pub sorted: [Vec<u32>; 3],
 }
 
 fn parse_color(v: Option<&str>, fallback: Rgba) -> Rgba {
@@ -565,17 +565,17 @@ impl Widgets<'_> {
 
 /// One entry of an open drop-down.
 #[derive(Clone, Debug)]
-enum Choice {
+pub(super) enum Choice {
     Opcode(u32),
     Param(usize),
     Typed(TypedParamValue),
 }
 
 #[derive(Clone, Debug)]
-struct Item {
-    label: String,
-    choice: Choice,
-    selected: bool,
+pub(super) struct Item {
+    pub label: String,
+    pub choice: Choice,
+    pub selected: bool,
 }
 
 fn compare_key(op: ComparisonOp) -> &'static str {
@@ -589,7 +589,7 @@ fn compare_key(op: ComparisonOp) -> &'static str {
     }
 }
 
-fn section_index(section: ElementSection) -> usize {
+pub(super) fn section_index(section: ElementSection) -> usize {
     match section {
         ElementSection::Events => 0,
         ElementSection::Conditions => 1,
@@ -597,11 +597,11 @@ fn section_index(section: ElementSection) -> usize {
     }
 }
 
-fn arg_index(p: &TriggerParameter) -> u32 {
+pub(super) fn arg_index(p: &TriggerParameter) -> u32 {
     p.argument_spec().map_or(0, |a| a.index)
 }
 
-fn fmt_num(v: f32) -> String {
+pub(super) fn fmt_num(v: f32) -> String {
     if v.fract() == 0.0 && v.abs() < 1e7 { format!("{v:.0}") } else { format!("{v:.2}") }
 }
 
@@ -627,7 +627,7 @@ impl Canvas {
     }
 
     /// The original `TriggerElementParameter::GetAsString` text of a parameter.
-    fn param_text(&self, ta: &TriggerArt, p: &TriggerParameter) -> String {
+    pub(super) fn param_text(&self, ta: &TriggerArt, p: &TriggerParameter) -> String {
         let strings = Some(self.doc.triggers().map_strings());
         match p.as_typed() {
             Some(TypedParamValue::Int(v)) => v.to_string(),
@@ -688,7 +688,7 @@ impl Canvas {
     }
 
     /// The raw value an edit box starts with.
-    fn param_edit_value(&self, p: &TriggerParameter) -> String {
+    pub(super) fn param_edit_value(&self, p: &TriggerParameter) -> String {
         match p.as_typed() {
             Some(TypedParamValue::Int(v)) => v.to_string(),
             Some(TypedParamValue::Float(v)) => fmt_num(v),
@@ -757,7 +757,7 @@ impl Canvas {
     }
 
     /// TEPDropDown entries of a parameter.
-    fn param_choices(&self, ta: &TriggerArt, e: &TriggerElement, pi: usize) -> Vec<Item> {
+    pub(super) fn param_choices(&self, ta: &TriggerArt, e: &TriggerElement, pi: usize) -> Vec<Item> {
         let Some(p) = e.parameters.get(pi) else { return Vec::new() };
         let arg = arg_index(p);
         let allowed = tr::allowed_items_for(arg, e.opcode, pi);
@@ -941,7 +941,7 @@ impl Canvas {
         Ok(if changed { "Updated (Ctrl+Z to undo).".into() } else { String::new() })
     }
 
-    fn apply(&mut self, result: Result<EditDelta, String>, ok: &str, status: &mut String) -> bool {
+    pub(super) fn apply(&mut self, result: Result<EditDelta, String>, ok: &str, status: &mut String) -> bool {
         match result {
             Ok(d) => {
                 let changed = !d.is_empty();
@@ -958,7 +958,7 @@ impl Canvas {
         }
     }
 
-    fn center_on_world(&mut self, x: f32, y: f32) {
+    pub(super) fn center_on_world(&mut self, x: f32, y: f32) {
         let cell = self.doc.tile_size().max(1.0);
         if self.zoom < 2 {
             self.zoom = 2;
@@ -968,7 +968,7 @@ impl Canvas {
     }
 
     /// Clamp the trigger panel selection after edits, undo or redo.
-    fn clamp_trigger_selection(&mut self) {
+    pub(super) fn clamp_trigger_selection(&mut self) {
         let n = self.doc.triggers().triggers().len();
         let st = &mut self.trig;
         st.selected = match st.selected {
@@ -1000,7 +1000,7 @@ impl Canvas {
         }
     }
 
-    fn select_trigger(&mut self, ti: usize) {
+    pub(super) fn select_trigger(&mut self, ti: usize) {
         self.trig.selected = Some(ti);
         self.trig.element = None;
         self.trig.element_first = 0;
@@ -1091,7 +1091,7 @@ impl Canvas {
         Some(status)
     }
 
-    fn delete_selected_area(&mut self, status: &mut String) {
+    pub(super) fn delete_selected_area(&mut self, status: &mut String) {
         let Some(sel) = self.selected_area else { return };
         let force = self.area_force_delete == Some(sel);
         match self.doc.delete_area(sel, force) {
@@ -1164,22 +1164,7 @@ impl Canvas {
             let thick = if selected { 3. } else { 2. };
             let (fx, fy) = (a.yaw.cos(), a.yaw.sin());
             let (cx, cy) = (a.position[0], a.position[1]);
-            let pts: Vec<(f32, f32)> = match a.shape {
-                AreaShape::Circle { radius } => (0..=48)
-                    .map(|i| {
-                        let t = i as f32 / 48. * std::f32::consts::TAU;
-                        to_screen(cx + radius * t.cos(), cy + radius * t.sin())
-                    })
-                    .collect(),
-                AreaShape::Box { width, height } => {
-                    let (hx, hy) = (width * 0.5, height * 0.5);
-                    [(-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy), (-hx, -hy)]
-                        .into_iter()
-                        .map(|(lx, ly)| to_screen(cx + lx * fy + ly * fx, cy - lx * fx + ly * fy))
-                        .collect()
-                }
-                AreaShape::Raw(_) => vec![to_screen(cx, cy)],
-            };
+            let pts = area_outline(&a, to_screen);
             for w in pts.windows(2) {
                 dotted(list, bounds, w[0], w[1], color, thick);
             }
@@ -1226,18 +1211,18 @@ impl Canvas {
         }
     }
 
-    fn current_param(&self) -> Option<(usize, ElementSection, usize, usize)> {
+    pub(super) fn current_param(&self) -> Option<(usize, ElementSection, usize, usize)> {
         let (ti, (sec, ei)) = self.trig.selected.zip(self.trig.element)?;
         Some((ti, sec, ei, self.trig.param))
     }
 
-    fn current_param_value(&self) -> Option<TypedParamValue> {
+    pub(super) fn current_param_value(&self) -> Option<TypedParamValue> {
         let (ti, sec, ei, pi) = self.current_param()?;
         self.doc.triggers().trigger_at(ti)?.elements(sec).get(ei)?.parameters.get(pi)?.as_typed()
     }
 
     /// A map click requested by a Select button.
-    fn resolve_pick(&mut self, kind: PickKind, wx: f32, wy: f32, status: &mut String) {
+    pub(super) fn resolve_pick(&mut self, kind: PickKind, wx: f32, wy: f32, status: &mut String) {
         let Some((ti, sec, ei, pi)) = self.current_param() else { return };
         let value = match kind {
             PickKind::Location => Some(TypedParamValue::Location([wx, wy, self.doc.ground_height_at_world(wx, wy)])),
@@ -1275,6 +1260,28 @@ impl Canvas {
     }
 }
 
+/// The corners of an area's outline on the screen, the first one again at the end.
+pub(super) fn area_outline(a: &AreaInfo, to_screen: &dyn Fn(f32, f32) -> (f32, f32)) -> Vec<(f32, f32)> {
+    let (fx, fy) = (a.yaw.cos(), a.yaw.sin());
+    let (cx, cy) = (a.position[0], a.position[1]);
+    match a.shape {
+        AreaShape::Circle { radius } => (0..=48)
+            .map(|i| {
+                let t = i as f32 / 48. * std::f32::consts::TAU;
+                to_screen(cx + radius * t.cos(), cy + radius * t.sin())
+            })
+            .collect(),
+        AreaShape::Box { width, height } => {
+            let (hx, hy) = (width * 0.5, height * 0.5);
+            [(-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy), (-hx, -hy)]
+                .into_iter()
+                .map(|(lx, ly)| to_screen(cx + lx * fy + ly * fx, cy - lx * fx + ly * fy))
+                .collect()
+        }
+        AreaShape::Raw(_) => vec![to_screen(cx, cy)],
+    }
+}
+
 fn area_contains(a: &AreaInfo, wx: f32, wy: f32) -> bool {
     let (dx, dy) = (wx - a.position[0], wy - a.position[1]);
     match a.shape {
@@ -1297,7 +1304,7 @@ fn area_size(a: &AreaInfo) -> f32 {
     }
 }
 
-fn dotted(list: &mut DrawList, bounds: Rect, a: (f32, f32), b: (f32, f32), color: Rgba, thick: f32) {
+pub(super) fn dotted(list: &mut DrawList, bounds: Rect, a: (f32, f32), b: (f32, f32), color: Rgba, thick: f32) {
     let len = (b.0 - a.0).hypot(b.1 - a.1);
     let steps = (len / 2.).ceil().clamp(1., 2000.) as usize;
     let h = thick * 0.5;
@@ -1833,24 +1840,68 @@ pub(super) fn trigger_panel(
     }
 }
 
-/// Lines of the right column on the Triggers layer: counts, variables, timers.
-pub(super) fn trigger_summary(ui: &mut Ui, list: &mut DrawList, px: Px, c: &Canvas) {
-    let t = c.doc.triggers();
-    let timers = c.doc.timers().len();
-    let active = t.triggers().iter().filter(|t| t.is_enabled()).count();
+/// Lines of the right column on the Triggers layer: counts, variables, timers,
+/// validation summary, and quick Copy/Negate authoring buttons.
+pub(super) fn trigger_summary(
+    ui: &mut Ui,
+    list: &mut DrawList,
+    px: Px,
+    input: &PointerInput,
+    c: &mut Canvas,
+    status: &mut String,
+) {
+    let wd = Widgets { input, blocked: None, s: px.s };
+    let (n_trigs, active, vars_text, timers, areas_len) = {
+        let t = c.doc.triggers();
+        let active = t.triggers().iter().filter(|t| t.is_enabled()).count();
+        let vars: Vec<String> = t.variables().iter().map(|v| format!("{} = {}", v.name(), fmt_num(v.value()))).collect();
+        let vars = if vars.is_empty() { "No variables".to_owned() } else { vars.join(", ") };
+        (t.triggers().len(), active, vars, c.doc.timers().len(), c.doc.areas().len())
+    };
     label(
         ui,
         list,
-        px.area(684., 250., 312., 22.),
-        &format!("{} triggers ({active} active)  |  {} areas  |  {timers} timers", t.triggers().len(), c.doc.areas().len()),
+        px.area(684., 246., 312., 20.),
+        &format!("{n_trigs} triggers ({active} active)  |  {areas_len} areas  |  {timers} timers"),
         "small",
         GOLD,
     );
-    let vars: Vec<String> = t.variables().iter().map(|v| format!("{} = {}", v.name(), fmt_num(v.value()))).collect();
-    let vars = if vars.is_empty() { "No variables".to_owned() } else { vars.join(", ") };
-    let shown = ui.ellipsis_text("small", &vars, 306. * px.s).1;
-    label(ui, list, px.area(684., 274., 312., 22.), &shown, "small", CREAM);
-    label(ui, list, px.area(684., 298., 312., 22.), "[ ] move  |  N negate  |  Ctrl+D copy  |  Del", "small", CREAM);
+    let shown = ui.ellipsis_text("small", &vars_text, 306. * px.s).1;
+    label(ui, list, px.area(684., 268., 312., 20.), &shown, "small", CREAM);
+
+    let can_copy = c.trig.selected.is_some();
+    let can_negate = matches!(c.trig.element, Some((ElementSection::Conditions, _)));
+    if wd.button(ui, list, px.area(684., 292., 96., 24.), "Copy Trig", false, can_copy)
+        && let Some(ti) = c.trig.selected
+    {
+        match c.doc.duplicate_trigger(ti) {
+            Ok((ni, d)) => {
+                c.commit_instant_delta(d, None);
+                c.select_trigger(ni);
+                *status = "Duplicated the trigger (Ctrl+Z to undo).".into();
+            }
+            Err(e) => *status = e,
+        }
+    }
+    if wd.button(ui, list, px.area(786., 292., 96., 24.), "Negate (N)", false, can_negate)
+        && let Some((ti, (ElementSection::Conditions, ei))) = c.trig.selected.zip(c.trig.element)
+    {
+        match c.doc.invert_trigger_condition(ti, ei) {
+            Ok((true, d)) => {
+                c.commit_instant_delta(d, None);
+                *status = "Condition negated (Ctrl+Z to undo).".into();
+            }
+            Ok((false, _)) => *status = "This condition has no negated form.".into(),
+            Err(e) => *status = e,
+        }
+    }
+    let val = c.doc.validate();
+    let (vtxt, vcol) = if val.is_valid() {
+        (format!("OK ({}w)", val.warning_count()), MINT)
+    } else {
+        (format!("{} ERR", val.error_count()), CORAL)
+    };
+    label(ui, list, px.area(888., 292., 108., 24.), &vtxt, "small", vcol);
 }
 
 // ---------------------------------------------------------------------------

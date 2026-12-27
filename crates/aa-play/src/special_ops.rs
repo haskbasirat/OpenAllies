@@ -38,6 +38,7 @@ use crate::combat;
 use crate::data::{DefClass, DefId, GameData};
 use crate::world::{AbilityTarget, ActorId, Command, Event, KingdomId, OrgId, World};
 use crate::DT;
+use aa_numeric::math;
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -1207,7 +1208,7 @@ fn build_islands(world: &World, key: usize) -> Islands {
     let m = &world.map;
     let extent = map_extent(world);
     let mut out = Islands { key, width: m.width, height: m.height, extent, ..Default::default() };
-    let shift = m.cell_size.log2();
+    let shift = math::log2(m.cell_size);
     if m.width == 0 || m.height == 0 || m.flags.len() != (m.width * m.height) as usize || shift.fract() != 0.0 || shift < 0.0 {
         return out;
     }
@@ -1215,7 +1216,7 @@ fn build_islands(world: &World, key: usize) -> Islands {
     let rule = |name: &str, shipped: f32| world.data.rule_ci(name).filter(|v| v.is_finite()).unwrap_or(shipped);
     // 7AA180: trunc(floor(width * pow((W + H) * 0.5 / base, exp) + 0.5)).
     let mean = (f64::from(m.width) + f64::from(m.height)) * 0.5 / f64::from(rule("StaticMapBaseMapWidth", 64.0));
-    let max_width = (mean.powf(f64::from(rule("StaticMapMaxRectangleWidthExp", f32::from_bits(0x3eaa_a64c)))) * f64::from(rule("StaticMapMaxRectangleWidth", 12.0)) + 0.5).floor() as i32;
+    let max_width = (math::powf(mean, f64::from(rule("StaticMapMaxRectangleWidthExp", f32::from_bits(0x3eaa_a64c)))) * f64::from(rule("StaticMapMaxRectangleWidth", 12.0)) + 0.5).floor() as i32;
     let params = StaticMapParameters {
         starting_square_size: rule("StaticMapStartingSquareSize", 10.0) as i32,
         use_fast_square_reduction: rule("StaticMapUseFastSquareReduction", 1.0) != 0.0,

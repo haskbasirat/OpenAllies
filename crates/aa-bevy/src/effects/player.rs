@@ -4,7 +4,7 @@
 //! wgpu client's vfx/player.rs (same simulation); the camera-facing corner
 //! maths of its particles.wgsl is done here on the CPU.
 use super::nif::{Emitter, NifEffect, Sprite, color_at, step};
-use super::render::{Quad, View};
+use super::render::{self, Quad, View};
 use bevy::math::{Mat3, Mat4, Quat, Vec3, Vec4};
 
 /// Native NIF (x, y, z) -> render (x, z, -y).
@@ -544,6 +544,22 @@ impl Player {
         }
     }
 
+    /// The axes of a billboard at `anchor`: to the camera, or for bb mode 1 with
+    /// the node's Y vertical turned about the upright.
+    fn facing(&self, wb: &Mat4, mode: u8, anchor: Vec3, view: &View) -> (Vec3, Vec3, Vec3) {
+        if mode == 1 {
+            let y = self.transform.transform_vector3(wb.y_axis.truncate()).normalize_or_zero();
+            if y.y.abs() > 0.5 {
+                let mut h = view.eye - anchor;
+                h.y = 0.0;
+                let back = if h.length_squared() > 1e-6 { h.normalize() } else { view.back };
+                let right = Vec3::Y.cross(back);
+                return if y.y < 0.0 { (-right, -Vec3::Y, back) } else { (right, Vec3::Y, back) };
+            }
+        }
+        (view.right, view.up, view.back)
+    }
+
     fn render_sprite(&self, sprite: &Sprite, view: &View, out: &mut Vec<Quad>, limit: usize) {
         let fx = self.fx;
         let t = self.age.max(0.0);
@@ -586,43 +602,51 @@ impl Player {
             tex = flip.frames[f];
         }
         let layer = if tex >= 0 { tex as u16 } else { self.white };
-        // nearest billboard ancestor (including the node itself)
-        let mut bb = None;
+        // The billboards the sprite stands in (the node itself included), nearest first.
+        let mut boards = [(0usize, 0u8); 4];
+        let mut count = 0;
         if sprite.post.is_none() {
             let mut i = node as i32;
-            while i >= 0 {
+            while i >= 0 && count < boards.len() {
                 let n = &fx.nodes[i as usize];
                 if let Some(mode) = n.bb {
-                    bb = Some((i as usize, mode));
-                    break;
+                    boards[count] = (i as usize, mode);
+                    count += 1;
                 }
                 i = n.p;
             }
         }
-        match bb {
-            Some((b, mode)) => {
-                let wb = self.world[b];
-                if wb.determinant().abs() < 1e-12 {
+        let boards = &boards[..count];
+        match boards.first() {
+            Some(&(b, mode)) => {
+                if boards.iter().any(|&(b, _)| self.world[b].determinant().abs() < 1e-12) {
                     return;
                 }
+                let wb = self.world[b];
                 let rel = wb.inverse() * self.world[node];
                 let scale = wb.x_axis.truncate().length() * self.scale;
-                let anchor = self.transform.transform_point3(wb.w_axis.truncate());
-                // Camera-facing basis, or the up-axis billboard (bb mode 1
-                // with the node's Y vertical).
-                let (mut right, mut up, mut back) = (view.right, view.up, view.back);
-                let mut flip = false;
-                if mode == 1 {
-                    let y = self.transform.transform_vector3(wb.y_axis.truncate()).normalize_or_zero();
-                    if y.y.abs() > 0.5 {
-                        flip = y.y < 0.0;
-                        let mut h = view.eye - anchor;
-                        h.y = 0.0;
-                        back = if h.length_squared() > 1e-6 { h.normalize() } else { view.back };
-                        up = Vec3::Y;
-                        right = up.cross(back);
-                    }
+                // A billboard inside another one is carried round as the outer one turns.
+                let (outer, _) = boards[count - 1];
+                let place = self.transform.transform_point3(self.world[outer].w_axis.truncate());
+                let mut anchor = place;
+                for pair in boards.windows(2).rev() {
+                    let ((inner, _), (outer, mode)) = (pair[0], pair[1]);
+                    let wo = self.world[outer];
+                    let (right, up, back) = self.facing(&wo, mode, anchor, view);
+                    let p = wo.inverse().transform_point3(self.world[inner].w_axis.truncate()) * wo.x_axis.truncate().length() * self.scale;
+                    anchor += right * p.x + up * p.y + back * p.z;
                 }
+                // The atomic bomb's flash is a plain white sheet, 135 m wide and 81 m before the
+                // bomb: the whole screen in the original's far and narrow view. The Modern camera
+                // stands nearer than that, so there the flash is laid over the screen.
+                if tex < 0 && view.is_wide() && sprite.quads.iter().any(|q| sheet_width(q, &rel) * scale > FLASH_WIDTH) {
+                    let color = color * Vec4::new(1.0, 1.0, 1.0, view.flash_strength(place));
+                    if color.w > 0.003 && out.len() < limit {
+                        out.push(Quad { corners: [place; 4], uv: [[0.0; 2]; 4], color: color.to_array(), layer: render::FLASH_LAYER, blend, vertex_lit: false, continues_system: false });
+                    }
+                    return;
+                }
+                let (right, up, back) = self.facing(&wb, mode, anchor, view);
                 for q in &sprite.quads {
                     if out.len() >= limit || q.len() < 20 {
                         return;
@@ -631,8 +655,7 @@ impl Player {
                     let mut uv = [[0.0; 2]; 4];
                     for c in 0..4 {
                         let p = rel.transform_point3(Vec3::new(q[c * 5], q[c * 5 + 1], q[c * 5 + 2])) * scale;
-                        let (x, y) = if flip { (-p.x, -p.y) } else { (p.x, p.y) };
-                        corners[c] = anchor + right * x + up * y + back * p.z;
+                        corners[c] = anchor + right * p.x + up * p.y + back * p.z;
                         uv[c] = [q[c * 5 + 3], q[c * 5 + 4]];
                     }
                     out.push(Quad { corners, uv, color: color.to_array(), layer, blend, vertex_lit: false, continues_system: false });
@@ -659,6 +682,18 @@ impl Player {
             }
         }
     }
+}
+
+/// An untextured sheet wider than this (metres) is a flash meant for the whole screen.
+const FLASH_WIDTH: f32 = 100.0;
+
+/// The length of a sprite quad's first side.
+fn sheet_width(q: &[f32], to: &Mat4) -> f32 {
+    if q.len() < 20 {
+        return 0.0;
+    }
+    let corner = |c: usize| to.transform_point3(Vec3::new(q[c * 5], q[c * 5 + 1], q[c * 5 + 2]));
+    corner(0).distance(corner(1))
 }
 
 /// The nodes emission and sprites read (with their ancestors).
@@ -764,6 +799,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_flash_in_two_billboards_stands_before_the_bomb_and_fills_the_modern_view() {
+        // the atomic bomb's flash: a 120 m sheet, 80 m before the bomb in the outer billboard
+        let fx: NifEffect = serde_json::from_str(r#"{
+            "duration": 1, "emitters": [],
+            "nodes": [
+                {"p":-1, "t":[0,0,10], "q":[0.7071068,0,0,0.7071068], "s":1, "bb":0},
+                {"p":0, "t":[0,0,80], "q":[0,0,0.7071068,0.7071068], "s":1, "bb":0},
+                {"p":1, "t":[0,0,0], "q":[0,0,0,1], "s":40}
+            ],
+            "sprites": [{"node":2, "blended":true, "quads":[[-1.5,-1.5,0,0,0, 1.5,-1.5,0,1,0, -1.5,1.5,0,0,1, 1.5,1.5,0,1,1]]}]
+        }"#).unwrap();
+        let bomb = Vec3::new(30.0, 0.0, -50.0);
+        let player = Player::new(Box::leak(Box::new(fx)), Mat4::from_translation(bomb), 1.0, f32::INFINITY, 19, 0);
+        let turn = Quat::from_euler(bevy::math::EulerRot::YXZ, 0.7, -0.6, 0.0);
+        let mut view = View { right: turn * Vec3::X, up: turn * Vec3::Y, back: turn * Vec3::Z, ..Default::default() };
+        let drawn = |view: &View| {
+            let mut quads = Vec::new();
+            player.render(view, &mut quads, 10);
+            (render::take_flash(&mut quads), quads)
+        };
+        // the original's far view: the sheet itself, 80 m nearer to the camera than the bomb
+        let place = bomb + Vec3::Y * 10.0;
+        view.eye = place + view.back * 155.0;
+        let (flash, quads) = drawn(&view);
+        assert_eq!((flash, quads.len()), (0.0, 1));
+        let sheet = quads[0].corners;
+        assert!(((sheet[0] + sheet[3]) * 0.5).distance(place + view.back * 80.0) < 1e-3);
+        assert!((sheet[0].distance(sheet[1]) - 120.0).abs() < 1e-3);
+        // the Modern view, nearer than the sheet: the whole screen instead
+        view.eye = place + view.back * 57.0;
+        view.tan_half_y = 0.36;
+        let (flash, quads) = drawn(&view);
+        assert_eq!((flash, quads.len()), (1.0, 0));
     }
 
     #[test]

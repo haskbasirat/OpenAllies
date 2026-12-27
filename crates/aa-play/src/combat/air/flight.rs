@@ -45,7 +45,7 @@ use aa_movement::aircraft::{
 use aa_movement::falling::{self, FallingState, FallingWorld, MapBounds};
 use aa_movement::mover::MoverLimits;
 use aa_movement::{ActorMotion, MoverState};
-use aa_numeric::{Binary, Precision};
+use aa_numeric::{Binary, Precision, math};
 use glam::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
@@ -89,7 +89,7 @@ pub fn flies(world: &World, a: ActorId) -> bool {
 /// flag +8 bit 0 (removed) asks the Mover's +0x44 (0x6A71F0: false).
 pub(crate) fn registered(world: &mut World, a: ActorId) {
     let facing = world.actors[a as usize].facing;
-    let mut mover = Mover { speed: 0.0, facing: [facing.cos(), facing.sin(), 0.0], requested: 0.0, outside_map: false, failed: None };
+    let mut mover = Mover { speed: 0.0, facing: [math::cos(facing), math::sin(facing), 0.0], requested: 0.0, outside_map: false, failed: None };
     let requested = if mover.requested < LEAST_REQUESTED { LEAST_REQUESTED } else { mover.requested };
     let falling = world.books.actor(a).is_some_and(|b| b.fall.is_some());
     let removed = world.actors[a as usize].removed;
@@ -118,6 +118,15 @@ pub fn fly_to(world: &mut World, a: ActorId, point: Vec3, direction: Option<Vec3
 /// mission retained by the Mind. Transports use a different flight host.
 pub(super) fn join_formation(world: &mut World, a: ActorId, group: Option<u32>) -> bool {
     with_unit(world, a, |unit, host| aircraft::join_formation(unit, host, group.map(GroupKey))).is_some()
+}
+
+/// 0x55F160(group, leading): join `group` and follow the `leading` mission
+/// group (used by `aai_escort` via `516DD0`).
+pub(super) fn follow_group(world: &mut World, a: ActorId, group: Option<u32>, leading: Option<u32>) -> bool {
+    with_unit(world, a, |unit, host| {
+        aa_movement::aircraft_follow::follow_group(unit, host, group.map(GroupKey), leading.map(GroupKey))
+    })
+    .is_some()
 }
 
 pub(super) fn following_leader(world: &mut World, a: ActorId) -> bool {
@@ -436,7 +445,7 @@ impl FallingWorld for Commit<'_> {
     /// updates the spatial shape with bit 26 and runs 0x50C270.
     fn set_facing(&mut self, facing: [f32; 3], actor: &mut ActorMotion) -> aa_movement::Result<()> {
         actor.facing = facing;
-        self.world.actors[self.a as usize].facing = facing[1].atan2(facing[0]);
+        self.world.actors[self.a as usize].facing = math::atan2(facing[1], facing[0]);
         Ok(())
     }
     fn actor_state(&mut self, _: u32, _: bool, _: &mut ActorMotion) -> aa_movement::Result<()> {

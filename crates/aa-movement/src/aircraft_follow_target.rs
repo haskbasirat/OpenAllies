@@ -23,7 +23,7 @@
 //!    forced, `516BA0(binary32(X), C, object)` re-targets the state (the
 //!    object passed is the GTID's slot again, null on a generation mismatch).
 use crate::Result;
-use aa_numeric::{Binary, Precision};
+use aa_numeric::{Binary, Fast, Precision};
 use std::cmp::Ordering;
 
 /// The reads and calls of `518A30`, in native order.
@@ -57,12 +57,19 @@ pub trait FollowTargetWorld {
     fn retarget(&mut self, xy: [u32; 2]) -> Result<()>;
 }
 
-fn b(bits: u32) -> Result<Binary> {
-    Ok(Binary::from_f32_bits(bits)?)
+#[inline]
+fn b(bits: u32) -> Result<Fast> {
+    Ok(Fast::from_f32_bits(bits)?)
 }
 
-fn stored(value: &Binary) -> Result<Binary> {
+#[inline]
+fn stored(value: &Fast) -> Result<Fast> {
     b(value.store_f32()?)
+}
+
+#[inline]
+fn fb(value: Binary) -> Result<Fast> {
+    crate::mover::from_binary(&value)
 }
 
 /// `fucomp`-style equality of two binary32 words (+0 equals -0; a NaN is
@@ -90,8 +97,8 @@ pub fn follow_target<W: FollowTargetWorld + ?Sized>(
     let dy = b(oy)?.sub(&b(cy)?, p)?;
     let dx = b(ox)?.sub(&b(bx)?, p)?;
     let distance = stored(&dx.mul(&dx, p)?.add(&dy.mul(&dy, p)?, p)?.sqrt(p)?)?;
-    let after_owner = stored(&distance.sub(&world.owner_radius()?, p)?)?;
-    let gap_unstored = after_owner.sub(&world.object_radius(object)?, p)?;
+    let after_owner = stored(&distance.sub(&fb(world.owner_radius()?)?, p)?)?;
+    let gap_unstored = after_owner.sub(&fb(world.object_radius(object)?)?, p)?;
     let gap = stored(&gap_unstored)?;
     if gap_unstored.compare(&b(0)?) == Ordering::Less && !force {
         return Ok(object);
@@ -101,7 +108,7 @@ pub fn follow_target<W: FollowTargetWorld + ?Sized>(
     let x = if equal(speed_bits, 0) {
         b(bx)?
     } else {
-        let v = world.owner_speed()?;
+        let v = fb(world.owner_speed()?)?;
         let speed = b(speed_bits)?;
         let [h2c, h30] = world.object_heading(object)?;
         let lead_y = stored(&speed.mul(&b(h30)?, p)?.mul(&gap, p)?)?;

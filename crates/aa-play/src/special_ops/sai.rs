@@ -33,6 +33,7 @@
 use super::*;
 use crate::ai::SaiRng;
 use crate::ai::value::Val;
+use aa_numeric::math;
 
 #[derive(Clone, Debug, Default)]
 pub struct SaiState {
@@ -203,7 +204,7 @@ impl Eval<'_> {
         let Some(r) = self.region(at) else { return Some(0.0) };
         let f = &pc.enemy_influence;
         let (_, _, hostile) = self.influence(r);
-        let v = if hostile as f32 != 0.0 { hostile.powf(f64::from(f.exponent)) } else { 0.0 };
+        let v = if hostile as f32 != 0.0 { math::powf(hostile, f64::from(f.exponent)) } else { 0.0 };
         bounded(f, v * f64::from(f.multiplier)).map(|v| v as f32)
     }
 
@@ -219,9 +220,9 @@ impl Eval<'_> {
         let mine = if f.count_owned_only { owned } else { friendly };
         let ratio = if hostile != 0.0 { (mine / hostile) as f32 } else { (mine * f64::from(f32::from_bits(0x4479_ffff))) as f32 };
         let shaped = if ratio > 1.0 {
-            f64::from(ratio).powf(f64::from(f.exponent_over_one))
+            math::powf(f64::from(ratio), f64::from(f.exponent_over_one))
         } else if ratio != 0.0 {
-            f64::from(ratio).powf(f64::from(f.exponent_under_one))
+            math::powf(f64::from(ratio), f64::from(f.exponent_under_one))
         } else {
             0.0
         };

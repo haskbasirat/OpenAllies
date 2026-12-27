@@ -29,6 +29,7 @@
 //! the stores the original makes to binary32 locals are kept.
 use super::grid::World;
 use super::rng::Rng;
+use aa_numeric::math;
 use aa_navigation::search::{NativeQueue, QueueEntry};
 
 /// 0x53CDF0: the open list holds 0x1F9C entries (push fails when full).
@@ -250,8 +251,8 @@ pub(super) fn direction_table() -> &'static [[f32; 2]] {
         (0..0x800)
             .map(|i| {
                 let a = (f64::from(i) * tau / 2048.0) as f32;
-                let c = f64::from(a).cos() as f32;
-                let s = f64::from(a).sin() as f32;
+                let c = math::cos(f64::from(a)) as f32;
+                let s = math::sin(f64::from(a)) as f32;
                 normalized([c, s])
             })
             .collect()

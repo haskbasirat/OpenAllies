@@ -22,6 +22,7 @@ use crate::data::{BreakableDef, DefId};
 use crate::scheduler::{DEFERRED, Owner};
 use crate::trace::{native_unit_f64, sites};
 use crate::world::{ActorId, World};
+use aa_numeric::math;
 use aa_spatial::geometry::TileRect;
 use glam::Vec2;
 
@@ -217,7 +218,7 @@ pub fn impact(world: &mut World, center: Vec2, impulse: f32, radius: f32) {
                 if impulse < b.break_impulse {
                     continue;
                 }
-                let direction = (pos - center).try_normalize().unwrap_or_else(|| Vec2::from_angle(p.yaw));
+                let direction = (pos - center).try_normalize().unwrap_or_else(|| Vec2::from(math::direction(p.yaw)));
                 hits.push((index, b, direction));
             }
         }
@@ -414,12 +415,10 @@ pub fn breakable_step(words: BreakableWords, now: f32, d: &crate::data::Breakabl
 /// (0x4D7960 -> 0x4EE8E0). Organizations are things in the tile lists too, with
 /// their own 4CEDE0 (`crate::movement::org_moving`).
 fn disturbed(world: &World, at: [f32; 2], radius: f32) -> bool {
-    let within = |p: glam::Vec2, soft: f32| {
-        let reach = f64::from(soft) + f64::from(radius);
-        let dx = f64::from(p.x - at[0]);
-        let dy = f64::from(p.y) - f64::from(at[1]);
-        reach * reach >= dy * dy + dx * dx
-    };
+    // 0x558280 only visits things listed on the query tiles. A long
+    // vehicle's bounding circle can reach grass across a tile boundary
+    // even though its oriented footprint occupies none of those tiles.
+    let area = crate::combat::AbilityArea::new(world, at.into(), radius);
     let actor = |a: &crate::world::Actor| {
         let d = world.data.def(a.def);
         // 0x5583F8 -> 0x4EE700 + 0x4D04B0: hidden/off-map aircraft are unlisted.
@@ -427,11 +426,12 @@ fn disturbed(world: &World, at: [f32; 2], radius: f32) -> bool {
             .books
             .actor(a.id)
             .is_some_and(|b| b.aircraft.as_ref().is_some_and(|x| x.hidden) || b.flight_mover.as_ref().is_some_and(|m| m.outside_map));
-        a.alive && !a.removed && listed && d.targetable && crate::movement::actor_moving(world, a.id) && within(a.pos.truncate(), d.soft_radius)
+        a.alive && !a.removed && listed && d.targetable && crate::movement::actor_moving(world, a.id)
+            && area.contains_actor(world, a.id)
     };
     let org = |o: &crate::world::Organization| {
         let d = world.data.def(o.def);
-        o.alive && d.targetable && within(o.anchor, d.soft_radius) && crate::movement::org_moving(world, o.id)
+        o.alive && d.targetable && crate::movement::org_moving(world, o.id) && area.contains(d, o.anchor, o.heading)
     };
     world.actors.iter().any(actor) || world.orgs.iter().any(org)
 }

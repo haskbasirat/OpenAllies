@@ -1,23 +1,14 @@
-//! AAA Tactile Remaster Military Radio Console Options / Settings Screen.
+//! The options screen: how the game looks (modern, legacy or a mix) along the
+//! top, and under it five pages of settings, the original's own and OpenAllies'.
 //!
-//! 100% faithful to Original Axis & Allies (`crates/aa-ui/src/options.rs` &
-//! `names1-options-speed.png`) 5-tab order and panel organization:
-//! 1. **GAMEPLAY** (`icon_wrench`, DEFAULT FIRST TAB):
-//!    `MESSAGE LOG` | `CAMERA` (+ Modern Camera POV, WASD Pan, Vertical FOV) | `GAME` (+ All Modern / All Legacy)
-//!    `UI` (+ User Interface, Legacy HUD Aspect, UI Scale) | `NOTIFICATIONS` | `AUXILIARIES` (+ Clamp Mouse)
-//! 2. **VIDEO** (`icon_monitor`):
-//!    `BASIC — RESOLUTION & DISPLAY` (`Resolution`, `Graphics Preset`, `Graphics Engine`, `Window Mode`, `FPS Limit`, `V-Sync`, `Brightness`)
-//!    `ADVANCED` (ALL 9 original `video_page` UVars) | `MODERN GRAPHICS` (AA, Shadows, SSAO, Bloom, Night Lights, SSR, Atmosphere)
-//! 3. **AUDIO** (`icon_speaker`):
-//!    `VOLUME` (`Main`, `FX`, `Speech`, `Music`) | `SOUNDS` (`Unit Acknowledgement`, `Chat Sounds`) + Live Output Bus Levels
-//! 4. **NETWORK** (`icon_chat`):
-//!    `INTERNET` (`Connection`, `Report Game in Progress`) | `LAN` (`LAN Nickname`)
-//!    `CHAT` (`AFK Time`, `Buddy`, `Chat`, `AFK`, `Player Join / Leave`) | `GAME BROWSER` (6 filters + `Refresh Time`)
-//! 5. **WORLD WAR II** (`icon_globe`):
-//!    `MESSAGE FILTERS` (`Generic`, `Movement`, `Purchases`, `Battles`) | `WORLD WAR II OPTIONS` (all 7 MetaGame toggles)
+//! What a page holds is said once, in [`columns`]; the drawing below only lays
+//! it out. A change counts at once. OK keeps it, Cancel goes back to what was
+//! when the screen was opened.
 
-use super::art::{self, RemasterArt};
-use super::theme::{self, ModernFonts};
+use super::kit::{self, Kit};
+use super::look::{self, FieldArt};
+use super::motion::{self, How};
+use super::theme::{ModernFonts, interactive_btn};
 use super::{ModernUiBlocksWorld, ModernUiState};
 use crate::ui::front::Front;
 use crate::visual_settings::{
@@ -25,55 +16,12 @@ use crate::visual_settings::{
     MODERN_FOV_RANGE_DEG, StyleMode, UI_SCALE_RANGE, VisualSettings, WindowDisplayMode,
 };
 use bevy::prelude::*;
-use bevy::sprite::{BorderRect, SliceScaleMode, TextureSlicer};
+use bevy::ui::FocusPolicy;
 use bevy::ui::widget::NodeImageMode;
 use bevy::window::PrimaryWindow;
 use std::collections::BTreeMap;
 
-// Field-radio olive-gunmetal, antique brass, and amber indicator lamp tokens.
-const TEXT_IVORY: Color = Color::srgb(0.955, 0.922, 0.835);
-const TEXT_IVORY_BRIGHT: Color = Color::srgb(1.0, 0.968, 0.865);
-const TEXT_WARM_SUB: Color = Color::srgb(0.815, 0.775, 0.665);
-const TEXT_WARM_MUTED: Color = Color::srgb(0.635, 0.620, 0.560);
-const ROW_BORDER_STEEL: Color = Color::srgba(0.450, 0.480, 0.425, 0.34);
-
-/// Full-screen WWII field-radio switchboard (scales smoothly to fill any viewport edge-to-edge).
-const RADIO_CHASSIS_W: f32 = 1360.0;
-const RADIO_CHASSIS_H: f32 = 820.0;
-
-fn compute_settings_scale(vp_w: f32, vp_h: f32) -> f32 {
-    (vp_w / RADIO_CHASSIS_W)
-        .min(vp_h / RADIO_CHASSIS_H)
-        .clamp(0.72, 1.25)
-}
-
-const RADIO_CASE_OUTER: Color = Color::srgb(0.102, 0.118, 0.088);
-const RADIO_PLATE_BG: Color = Color::srgba(0.145, 0.165, 0.128, 0.98);
-const RADIO_CONDUIT_BG: Color = Color::srgb(0.036, 0.042, 0.035);
-const RADIO_WIRE_CRIMSON: Color = Color::srgba(0.680, 0.210, 0.160, 0.90);
-const RADIO_WIRE_STEEL: Color = Color::srgba(0.540, 0.565, 0.520, 0.72);
-const RADIO_TOGGLE_BAR_BG: Color = Color::srgb(0.052, 0.062, 0.056);
-const RADIO_TOGGLE_BAR_HOVER: Color = Color::srgb(0.108, 0.122, 0.104);
-const RADIO_TOGGLE_BAR_PRESS: Color = Color::srgb(0.172, 0.150, 0.096);
-const RADIO_DROPDOWN_BG: Color = Color::srgb(0.088, 0.078, 0.058);
-const RADIO_DROPDOWN_BG_HOVER: Color = Color::srgb(0.165, 0.138, 0.092);
-const RADIO_DROPDOWN_POPUP_BG: Color = Color::srgba(0.065, 0.074, 0.058, 0.99);
-const RADIO_DROPDOWN_ITEM_HOVER: Color = Color::srgba(0.245, 0.202, 0.118, 0.98);
-const RADIO_DROPDOWN_ITEM_SELECTED: Color = Color::srgba(0.165, 0.145, 0.092, 0.96);
-const RADIO_TOGGLE_BORDER: Color = Color::srgb(0.635, 0.640, 0.585);
-const RADIO_SWITCH_HOUSING: Color = Color::srgb(0.415, 0.432, 0.402);
-const RADIO_AMBER_GLOW: Color = Color::srgb(0.965, 0.635, 0.175);
-const RADIO_AMBER_CORE: Color = Color::srgb(1.000, 0.900, 0.580);
-const RADIO_BULB_OFF: Color = Color::srgb(0.160, 0.155, 0.138);
-const RADIO_READOUT_BG: Color = Color::srgb(0.165, 0.136, 0.100);
-const RADIO_DOCK_BG: Color = Color::srgb(0.118, 0.142, 0.102);
-
-const TINT_NORMAL: Color = Color::WHITE;
-const TINT_HOVER_LIT: Color = Color::srgb(1.10, 1.07, 1.00);
-const TINT_PRESSED: Color = Color::srgb(0.84, 0.80, 0.72);
-const TINT_SUBTLE_DIM: Color = Color::srgba(0.94, 0.92, 0.88, 0.96);
-
-/// Standard widescreen resolutions offered by the Video Resolution cycler.
+/// The usual screen sizes; Video offers those that fit the player's screen.
 const RESOLUTION_MODES: [(i32, i32); 6] = [
     (1280, 720),
     (1366, 768),
@@ -83,73 +31,11 @@ const RESOLUTION_MODES: [(i32, i32); 6] = [
     (3840, 2160),
 ];
 
-/// Network connection tiers offered by the Network Internet cycler.
+/// The connections offered under Network.
 const CONNECTION_TIERS: [&str; 3] = ["56K", "DSL", "T1-LAN"];
 
-const fn text_shadow_crisp() -> TextShadow {
-    TextShadow {
-        offset: Vec2::new(0.0, 1.5),
-        color: Color::srgba(0.0, 0.0, 0.0, 0.88),
-    }
-}
-
-const fn text_shadow_soft() -> TextShadow {
-    TextShadow {
-        offset: Vec2::new(0.0, 1.0),
-        color: Color::srgba(0.0, 0.0, 0.0, 0.80),
-    }
-}
-
-fn sliced_image(
-    images: &Assets<Image>,
-    handle: &Handle<Image>,
-    frac_x: f32,
-    frac_y: f32,
-    max_corner_scale: f32,
-) -> ImageNode {
-    let (w, h) = images
-        .get(handle)
-        .map(|img| (img.width().max(16) as f32, img.height().max(16) as f32))
-        .unwrap_or((256.0, 256.0));
-    let bx = (w * frac_x).clamp(6.0, w * 0.42);
-    let by = (h * frac_y).clamp(6.0, h * 0.42);
-    ImageNode {
-        image: handle.clone(),
-        image_mode: NodeImageMode::Sliced(TextureSlicer {
-            border: BorderRect::axes(bx, by),
-            center_scale_mode: SliceScaleMode::Stretch,
-            sides_scale_mode: SliceScaleMode::Stretch,
-            max_corner_scale,
-        }),
-        ..default()
-    }
-}
-
-/// Authentic WWII weathered olive-drab military steel 9-sliced plate (`olive_steel_panel.png`).
-fn olive_steel_plate(art: &RemasterArt, max_corner_scale: f32) -> ImageNode {
-    ImageNode {
-        image: art.olive_steel_panel.clone(),
-        image_mode: NodeImageMode::Sliced(TextureSlicer {
-            border: BorderRect::all(art::OLIVE_STEEL_SLICE_PX),
-            center_scale_mode: SliceScaleMode::Stretch,
-            sides_scale_mode: SliceScaleMode::Stretch,
-            max_corner_scale,
-        }),
-        ..default()
-    }
-}
-
-fn pill_plate(images: &Assets<Image>, art: &RemasterArt, max_corner_scale: f32) -> ImageNode {
-    sliced_image(images, &art.pill_bar, 0.155, 0.35, max_corner_scale)
-}
-
-fn plaque_plate(images: &Assets<Image>, handle: &Handle<Image>, max_corner_scale: f32) -> ImageNode {
-    sliced_image(images, handle, 0.12, 0.36, max_corner_scale)
-}
-
-fn slot_plate(images: &Assets<Image>, handle: &Handle<Image>, max_corner_scale: f32) -> ImageNode {
-    sliced_image(images, handle, 0.21, 0.21, max_corner_scale)
-}
+/// How finely the original's shadows are drawn (`RenderLODShadows`).
+const SHADOW_STEPS: [&str; 4] = ["None", "Low", "Medium", "High"];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SettingsTab {
@@ -162,7 +48,7 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    /// Exact 5 left-rail round brushed-brass dials matching Original Axis & Allies (`options.rs` & `names1-options-speed.png`).
+    /// The original's five pages, in its order.
     pub const ALL: [Self; 5] = [
         Self::Gameplay,
         Self::Video,
@@ -173,31 +59,15 @@ impl SettingsTab {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Gameplay => "GAMEPLAY",
-            Self::Video => "VIDEO",
-            Self::Audio => "AUDIO",
-            Self::Network => "NETWORK",
-            Self::WorldWarII => "WORLD WAR II",
+            Self::Gameplay => "Gameplay",
+            Self::Video => "Video",
+            Self::Audio => "Audio",
+            Self::Network => "Network",
+            Self::WorldWarII => "World War II",
         }
     }
 
-    /// Real matching etched icon for each of the 5 original left round brass dials:
-    /// 1. GAMEPLAY     -> Mechanic Wrench (`icon_wrench`)
-    /// 2. VIDEO        -> Display Monitor (`icon_monitor`)
-    /// 3. AUDIO        -> Military Loudspeaker (`icon_speaker`)
-    /// 4. NETWORK      -> Network / Chat (`icon_chat`)
-    /// 5. WORLD WAR II -> Strategic Globe (`icon_globe`)
-    fn icon(self, art: &RemasterArt) -> Handle<Image> {
-        match self {
-            Self::Gameplay => art.icon_wrench.clone(),
-            Self::Video => art.icon_monitor.clone(),
-            Self::Audio => art.icon_speaker.clone(),
-            Self::Network => art.icon_chat.clone(),
-            Self::WorldWarII => art.icon_globe.clone(),
-        }
-    }
-
-    /// Parse a tab name from environment variables (`AA_OPEN_SETTINGS` / `AA_SETTINGS_TAB`) or Legacy tab names.
+    /// A page by its name in `AA_OPEN_SETTINGS` / `AA_SETTINGS_TAB` or in the original.
     pub fn parse_env(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "gameplay" | "game" => Some(Self::Gameplay),
@@ -210,20 +80,9 @@ impl SettingsTab {
             _ => None,
         }
     }
-
-    #[cfg(test)]
-    const fn icon_name(self) -> &'static str {
-        match self {
-            Self::Gameplay => "icon_wrench",
-            Self::Video => "icon_monitor",
-            Self::Audio => "icon_speaker",
-            Self::Network => "icon_chat",
-            Self::WorldWarII => "icon_globe",
-        }
-    }
 }
 
-/// All interactive Settings dropdown selectors (replacing legacy `< >` arrow cyclers).
+/// The settings chosen from a list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SettingsDropdownId {
     UiMode,
@@ -237,6 +96,7 @@ pub enum SettingsDropdownId {
     WindowMode,
     FpsLimit,
     AntiAliasing,
+    Shadows,
     Connection,
 }
 
@@ -273,12 +133,12 @@ fn settings_dropdown_options(
             let cur_ids = front.hotkey_config();
             let configs = front.hotkey_configs();
             if configs.is_empty() {
-                vec![DropdownChoice { label: "STANDARD".into(), selected: true }]
+                vec![DropdownChoice { label: "Standard".into(), selected: true }]
             } else {
                 configs
                     .iter()
                     .map(|(ids, name)| DropdownChoice {
-                        label: name.to_ascii_uppercase(),
+                        label: name.clone(),
                         selected: ids.eq_ignore_ascii_case(&cur_ids),
                     })
                     .collect()
@@ -286,7 +146,7 @@ fn settings_dropdown_options(
         }
         SettingsDropdownId::LegacyHudAspect => vec![
             DropdownChoice {
-                label: "4:3 Unstretched".into(),
+                label: "Unstretched 4:3".into(),
                 selected: settings.legacy_hud_aspect == LegacyHudAspect::Unstretched4x3,
             },
             DropdownChoice {
@@ -296,11 +156,12 @@ fn settings_dropdown_options(
         ],
         SettingsDropdownId::Resolution => {
             let cur = front.current_resolution();
-            RESOLUTION_MODES
-                .iter()
-                .map(|&(w, h)| DropdownChoice {
-                    label: format!("{w}×{h}"),
-                    selected: (w, h) == cur,
+            front
+                .sizes_on_screen(&RESOLUTION_MODES)
+                .into_iter()
+                .map(|size| DropdownChoice {
+                    label: size_words(size),
+                    selected: size == cur,
                 })
                 .collect()
         }
@@ -312,14 +173,14 @@ fn settings_dropdown_options(
         ]
         .into_iter()
         .map(|p| DropdownChoice {
-            label: p.label().to_ascii_uppercase(),
+            label: p.label().into(),
             selected: settings.graphics_preset == p,
         })
         .collect(),
         SettingsDropdownId::WindowMode => [
-            (WindowDisplayMode::Windowed, "WINDOWED"),
-            (WindowDisplayMode::BorderlessFullscreen, "BORDERLESS"),
-            (WindowDisplayMode::Fullscreen, "FULLSCREEN"),
+            (WindowDisplayMode::Windowed, "Windowed"),
+            (WindowDisplayMode::BorderlessFullscreen, "Borderless"),
+            (WindowDisplayMode::Fullscreen, "Fullscreen"),
         ]
         .into_iter()
         .map(|(m, lbl)| DropdownChoice {
@@ -330,21 +191,21 @@ fn settings_dropdown_options(
         SettingsDropdownId::FpsLimit => FPS_LIMIT_STEPS
             .into_iter()
             .map(|fps| DropdownChoice {
-                label: if fps == 0 {
-                    "UNCAPPED".into()
-                } else {
-                    format!("{fps} FPS")
-                },
+                label: fps_words(fps),
                 selected: settings.fps_limit == fps,
             })
             .collect(),
         SettingsDropdownId::AntiAliasing => [AaMode::Off, AaMode::Fxaa, AaMode::Smaa, AaMode::Msaa4x]
             .into_iter()
             .map(|m| DropdownChoice {
-                label: m.label().to_ascii_uppercase(),
+                label: m.label().into(),
                 selected: settings.aa_mode == m,
             })
             .collect(),
+        SettingsDropdownId::Shadows => {
+            let cur = front.ui.uvars.get_i32("RenderLODShadows").clamp(0, 3) as usize;
+            SHADOW_STEPS.iter().enumerate().map(|(i, name)| DropdownChoice { label: (*name).into(), selected: i == cur }).collect()
+        }
         SettingsDropdownId::Connection => {
             let cur = front.network_connection();
             CONNECTION_TIERS
@@ -355,6 +216,24 @@ fn settings_dropdown_options(
                 })
                 .collect()
         }
+    }
+}
+
+fn size_words((w, h): (i32, i32)) -> String {
+    format!("{w} × {h}")
+}
+
+fn fps_words(fps: u32) -> String {
+    if fps == 0 { "Uncapped".into() } else { fps.to_string() }
+}
+
+/// The value a list stands at, also when it is none of the list's own.
+fn chosen_words(id: SettingsDropdownId, settings: &VisualSettings, front: &Front) -> String {
+    match id {
+        SettingsDropdownId::Resolution => size_words(front.current_resolution()),
+        SettingsDropdownId::FpsLimit => fps_words(settings.fps_limit),
+        SettingsDropdownId::Connection => front.network_connection().to_ascii_uppercase(),
+        _ => settings_dropdown_options(id, settings, front).into_iter().find(|o| o.selected).map_or_else(|| "Standard".into(), |o| o.label),
     }
 }
 
@@ -448,7 +327,7 @@ fn apply_settings_dropdown_choice(
             false
         }
         SettingsDropdownId::Resolution => {
-            if let Some(&(w, h)) = RESOLUTION_MODES.get(idx) {
+            if let Some(&(w, h)) = front.sizes_on_screen(&RESOLUTION_MODES).get(idx) {
                 front.request_resolution(w, h);
             }
             false
@@ -468,6 +347,12 @@ fn apply_settings_dropdown_choice(
                 false
             }
         }
+        SettingsDropdownId::Shadows => {
+            if idx < SHADOW_STEPS.len() {
+                front.ui.uvars.set_i32("RenderLODShadows", idx as i32);
+            }
+            false
+        }
         SettingsDropdownId::Connection => {
             if let Some(&tier) = CONNECTION_TIERS.get(idx) {
                 front.set_network_connection(tier);
@@ -481,15 +366,16 @@ fn apply_settings_dropdown_choice(
 #[derive(Component, Clone, Copy, Debug)]
 pub enum SettingsAction {
     SelectTab(SettingsTab),
-    // Quick style presets & core 3 Modern/Legacy toggles (Camera POV, Graphics, UI) + Legacy Aspect
+    // Style
     AllModern,
     AllLegacy,
     ToggleCameraPov,
     ToggleWasdCameraPan,
+    ToggleMenuFilm,
     ToggleGraphics,
     ToggleUi,
     ToggleLegacyAspect,
-    // Gameplay: UVars
+    // Gameplay
     ToggleCameraRotate,
     ToggleTooltips,
     ToggleConfirmDialogs,
@@ -503,9 +389,8 @@ pub enum SettingsAction {
     ToggleSupplyBorder,
     ToggleElapsedTime,
     ToggleClampMouse,
-    // Video: Basic & Display
+    // Video
     ToggleVsync,
-    // Video: Original Advanced UVars
     ToggleFootsteps,
     ToggleTerrainHighQuality,
     ToggleDoubleDensityTerrain,
@@ -513,17 +398,16 @@ pub enum SettingsAction {
     ToggleUnitFog,
     ToggleHighQualityTextures,
     ToggleDecals,
-    // Video: Modern Graphics FX
     ToggleDynamicShadows,
     ToggleSsao,
     ToggleBloom,
     ToggleNightLights,
     ToggleRayTracing,
     ToggleAtmosphere,
-    // Audio: Sounds UVars
+    // Audio
     ToggleUnitAck,
     ToggleEventChatSound,
-    // Network: Internet, Chat, Game Browser
+    // Network
     ToggleReportGameInProgress,
     ToggleMsgFilterBuddy,
     ToggleMsgFilterChat,
@@ -535,7 +419,7 @@ pub enum SettingsAction {
     ToggleBrowserInProgress,
     ToggleBrowserDiffLanguage,
     ToggleBrowserAutoRefresh,
-    // World War II (MetaGame)
+    // World War II
     ToggleMgFilterGeneric,
     ToggleMgFilterMovement,
     ToggleMgFilterPurchases,
@@ -547,7 +431,7 @@ pub enum SettingsAction {
     ToggleMgFastAi,
     ToggleMgComputerQuickBattle,
     ToggleMgPurchaseConfirm,
-    // Sliders & Dialog Footer
+    /// One small step of a slider, up or down.
     StepSlider(SliderKind, f32),
     ResetAll,
     Close,
@@ -566,15 +450,6 @@ pub struct SettingsDropdownDismiss;
 #[derive(Component)]
 pub struct SettingsDropdownPopupRoot;
 
-#[derive(Component, Clone, Copy, Debug)]
-pub enum SettingsBtnVisual {
-    Dial { active: bool },
-    Plaque { active: bool },
-    Round,
-    RadioToggle,
-    DropdownItem { selected: bool },
-}
-
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SliderKind {
     MessageLogFade,
@@ -585,7 +460,6 @@ pub enum SliderKind {
     GameSpeed,
     UiScale,
     Brightness,
-    ShadowsLod,
     Particles,
     AudioMain,
     AudioFx,
@@ -595,11 +469,28 @@ pub enum SliderKind {
     NetworkRefreshTime,
 }
 
+/// The track of a slider, the node to drag.
 #[derive(Component, Clone, Copy, Debug)]
 pub struct SliderTrack {
     pub kind: SliderKind,
-    pub disabled: bool,
 }
+
+/// A slider's whole row, and the two small arrows that step it: they show while
+/// the pointer is on the row.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct SliderRow(SliderKind);
+
+#[derive(Component, Clone, Copy, Debug)]
+pub struct SliderSteps(SliderKind);
+
+/// A picture to click for a whole style, and whether that is the style now.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct StyleCard {
+    on: bool,
+}
+
+#[derive(Component)]
+pub struct StylePicture;
 
 #[derive(Component)]
 pub struct SettingsOverlayRoot;
@@ -610,36 +501,43 @@ pub struct SettingsUiRefs {
     dropdown_root: Option<Entity>,
     open_dropdown: Option<(SettingsDropdownId, Rect)>,
     dragging_slider: Option<SliderKind>,
+    /// The slider whose row the pointer is on.
+    pointed_slider: Option<SliderKind>,
+    /// The style cards' pictures: modern and legacy, each clear and dulled.
+    pictures: Option<[[Handle<Image>; 2]; 2]>,
+    /// The battle's panels at the chosen size, while that is being moved.
+    sample_root: Option<(Entity, u64)>,
+    sample_wanted: bool,
+    sample_until: f64,
     last_overlay_sig: Option<u64>,
     last_dropdown_sig: Option<u64>,
-    /// Snapshots taken when opening Settings so `CANCEL` reverts all unsaved edits cleanly.
+    /// How everything stood when the screen was opened: Cancel goes back to it.
     open_snapshot: Option<VisualSettings>,
     open_uvars_snapshot: Option<BTreeMap<String, String>>,
     open_conn_snapshot: Option<String>,
     open_speed_snapshot: Option<f32>,
 }
 
-/// Normalized `[0.0, 1.0]` slider fraction from a horizontal cursor position and track geometry.
-/// Clamps smoothly past either track edge so drags always reach exact `0.0` and `1.0`.
+/// Whether the pointer is on a slider. At either end half of its handle lies
+/// beyond the track (7 of [`TRACK`]): that half counts too.
+fn on_slider(pointer: Vec2, middle: Vec2, size: Vec2) -> bool {
+    let off = (pointer - middle).abs();
+    off.x <= size.x * (0.5 + 6.5 / TRACK) && off.y <= size.y * 0.5
+}
+
+/// How far along its track a slider is dragged, 0 to 1. Past either end it stays
+/// at that end, so a drag always reaches the least and the most.
 fn slider_drag_fraction(cursor_x: f32, center_x: f32, track_width: f32) -> f32 {
     let left = center_x - track_width * 0.5;
     ((cursor_x - left) / track_width.max(1.0)).clamp(0.0, 1.0)
 }
 
-/// Exact thumb horizontal placement `(left_percent, margin_left_px)` for a slider track.
-/// Flush at `0px` when `frac = 0.0` and flush at `track_w - thumb_w` when `frac = 1.0`,
-/// preventing the active fill bar from peeking past the right edge of the thumb.
-fn slider_thumb_placement(frac: f32, thumb_w: f32) -> (f32, f32) {
-    let f = frac.clamp(0.0, 1.0);
-    (f * 100.0, -thumb_w * f)
-}
-
-/// Integer percentage readout for a battle speed exponent (`-2.0..=2.0` -> `25..=400`).
+/// The battle's speed in percent from its exponent (-2 to 2: 25 to 400).
 fn game_speed_pct(exp: f32) -> i32 {
     ((2f64.powf(exp as f64)) * 100.0 + 0.5).floor() as i32
 }
 
-/// Applies `Front::open_modern_settings` requests from Legacy/Modern menus.
+/// Opens the screen when a menu of either style has asked for it.
 pub fn handle_settings_hotkeys_and_open(
     mut front: ResMut<Front>,
     mut state: ResMut<ModernUiState>,
@@ -653,7 +551,6 @@ pub fn handle_settings_hotkeys_and_open(
 fn hash_settings_sig(
     settings: &VisualSettings,
     tab: SettingsTab,
-    open_dd: Option<SettingsDropdownId>,
     vp_bucket: (u32, u32),
     saved_flash: bool,
     front: &Front,
@@ -661,11 +558,11 @@ fn hash_settings_sig(
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     tab.hash(&mut h);
-    open_dd.hash(&mut h);
     vp_bucket.hash(&mut h);
     saved_flash.hash(&mut h);
     settings.camera_pov.hash(&mut h);
     settings.wasd_camera_pan.hash(&mut h);
+    settings.menu_film.hash(&mut h);
     settings.graphics.hash(&mut h);
     settings.ui.hash(&mut h);
     settings.legacy_hud_aspect.hash(&mut h);
@@ -686,6 +583,7 @@ fn hash_settings_sig(
     settings.clamp_mouse.hash(&mut h);
 
     front.current_resolution().hash(&mut h);
+    front.sizes_on_screen(&RESOLUTION_MODES).hash(&mut h);
     front.hotkey_config().hash(&mut h);
     front.lan_nickname().hash(&mut h);
     front.network_connection().hash(&mut h);
@@ -777,132 +675,111 @@ pub fn sync_settings_ui(
     settings: Option<Res<VisualSettings>>,
     front: Res<Front>,
     fonts: Option<Res<ModernFonts>>,
-    art: Option<Res<RemasterArt>>,
-    images: Res<Assets<Image>>,
+    art: Option<Res<FieldArt>>,
+    mut images: ResMut<Assets<Image>>,
     ui_scale: Res<UiScale>,
     windows: Query<&Window, With<PrimaryWindow>>,
     time: Res<Time>,
 ) {
     let (Some(settings), Some(fonts), Some(art)) = (settings, fonts, art) else { return };
 
-    let scale_div = ui_scale.0.max(0.25);
-    let (vp_w, vp_h) = windows
-        .single()
-        .map(|w| (w.width().max(1.0) / scale_div, w.height().max(1.0) / scale_div))
-        .unwrap_or((1920.0, 1080.0));
-    let ds = compute_settings_scale(vp_w, vp_h);
-    let vp_bucket = ((vp_w / 16.0).round() as u32, (vp_h / 16.0).round() as u32);
+    if !state.settings_open {
+        if let Some(old) = refs.overlay_root.take() {
+            motion::close(&mut commands, old, 0.24);
+            refs.dragging_slider = None;
+            refs.pointed_slider = None;
+            refs.last_overlay_sig = None;
+            refs.open_snapshot = None;
+            refs.open_uvars_snapshot = None;
+            refs.open_conn_snapshot = None;
+            refs.open_speed_snapshot = None;
+        }
+        if let Some(old) = refs.dropdown_root.take() {
+            motion::leave(&mut commands, old, 0.1);
+        }
+        if let Some((old, _)) = refs.sample_root.take() {
+            motion::leave(&mut commands, old, 0.12);
+        }
+        refs.sample_wanted = false;
+        refs.last_dropdown_sig = None;
+        refs.open_dropdown = None;
+        if state.settings_dropdown_open {
+            state.settings_dropdown_open = false;
+        }
+        return;
+    }
 
-    // Respect Escape clearing `state.settings_dropdown_open` in `front.rs`.
+    // Escape has shut the open list (`front`).
     if refs.open_dropdown.is_some() && !state.settings_dropdown_open {
         refs.open_dropdown = None;
     }
-
-    let open_dd_id = refs.open_dropdown.map(|(id, _)| id);
-
-    // 1) Full Military Radio Console Settings overlay (available via F10 or Modern Options).
-    if state.settings_open {
-        state.settings_dropdown_open = refs.open_dropdown.is_some();
-        if refs.open_snapshot.is_none() {
-            refs.open_snapshot = Some(settings.clone());
-            refs.open_uvars_snapshot = Some(front.ui.uvars.overrides());
-            refs.open_conn_snapshot = Some(front.network_connection().to_string());
-            refs.open_speed_snapshot = front.battle_speed_info().map(|(_, _, cur)| cur);
-        }
-        let saved_flash = time.elapsed_secs_f64() < state.saved_flash_until;
-        let sig = hash_settings_sig(&settings, state.settings_tab, open_dd_id, vp_bucket, saved_flash, &front);
-        if refs.overlay_root.is_none() || refs.last_overlay_sig != Some(sig) {
-            if let Some(old) = refs.overlay_root.take() {
-                commands.entity(old).despawn();
-            }
-            let root = spawn_settings_overlay(
-                &mut commands,
-                &fonts,
-                &art,
-                &images,
-                &settings,
-                &front,
-                state.settings_tab,
-                open_dd_id,
-                ds,
-                saved_flash,
-            );
-            refs.overlay_root = Some(root);
-            refs.last_overlay_sig = Some(sig);
-        }
-    } else if let Some(old) = refs.overlay_root.take() {
-        commands.entity(old).despawn();
-        refs.dragging_slider = None;
-        refs.last_overlay_sig = None;
-        refs.open_snapshot = None;
-        refs.open_uvars_snapshot = None;
-        refs.open_conn_snapshot = None;
-        refs.open_speed_snapshot = None;
+    if refs.open_snapshot.is_none() {
+        refs.open_snapshot = Some(settings.clone());
+        refs.open_uvars_snapshot = Some(front.ui.uvars.overrides());
+        refs.open_conn_snapshot = Some(front.network_connection().to_string());
+        refs.open_speed_snapshot = front.battle_speed_info().map(|(_, _, cur)| cur);
     }
 
-    // 2) Top-layer floating dropdown menu for Modern Settings.
-    if state.settings_open {
-        state.settings_dropdown_open = refs.open_dropdown.is_some();
-        if let Some((dd_id, rect)) = refs.open_dropdown {
-            let popup_sig = hash_settings_sig(
-                &settings,
-                state.settings_tab,
-                open_dd_id,
-                vp_bucket,
-                false,
-                &front,
-            );
-            let dd_sig = {
-                use std::hash::{Hash, Hasher};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                popup_sig.hash(&mut h);
-                dd_id.hash(&mut h);
-                (
-                    rect.min.x.round() as i32,
-                    rect.min.y.round() as i32,
-                    rect.max.x.round() as i32,
-                    rect.max.y.round() as i32,
-                )
-                    .hash(&mut h);
-                h.finish()
-            };
-            if refs.dropdown_root.is_none() || refs.last_dropdown_sig != Some(dd_sig) {
-                if let Some(old) = refs.dropdown_root.take() {
-                    commands.entity(old).despawn();
-                }
-                let popup = spawn_settings_dropdown_popup(
-                    &mut commands,
-                    &fonts,
-                    &art,
-                    &settings,
-                    &front,
-                    dd_id,
-                    rect,
-                    vp_w,
-                    vp_h,
-                    ds,
-                );
-                refs.dropdown_root = Some(popup);
-                refs.last_dropdown_sig = Some(dd_sig);
+    let scale = ui_scale.0.max(0.25);
+    let window = windows.single().map(|w| Vec2::new(w.width().max(1.0), w.height().max(1.0)) / scale).unwrap_or(Vec2::new(1920.0, 1080.0));
+    let k = Kit::page(window, &fonts, &art);
+    let saved = time.elapsed_secs_f64() < state.saved_flash_until;
+    let sig = hash_settings_sig(&settings, state.settings_tab, ((window.x * 0.25) as u32, (window.y * 0.25) as u32), saved, &front);
+    if refs.overlay_root.is_none() || refs.last_overlay_sig != Some(sig) {
+        let old = refs.overlay_root.take();
+        let pictures = refs.pictures.get_or_insert_with(|| style_pictures(&mut images)).clone();
+        let new = spawn_page(&mut commands, &k, &settings, &front, state.settings_tab, &pictures, saved);
+        match old {
+            Some(old) => motion::redraw(&mut commands, old, new),
+            None => motion::cover(&mut commands, new),
+        }
+        refs.overlay_root = Some(new);
+        refs.last_overlay_sig = Some(sig);
+    }
+
+    // The battle's panels at the chosen size: while it is dragged and a little
+    // longer, or as long as the pointer stays on its row.
+    let now = time.elapsed_secs_f64();
+    if refs.dragging_slider == Some(SliderKind::UiScale) {
+        (refs.sample_wanted, refs.sample_until) = (true, now + 1.2);
+    }
+    refs.sample_wanted &= state.settings_tab == SettingsTab::Gameplay && (now < refs.sample_until || refs.pointed_slider == Some(SliderKind::UiScale));
+    if refs.sample_wanted {
+        let sig = (u64::from(window.x.to_bits()) << 32) | u64::from(window.y.to_bits());
+        if refs.sample_root.is_none_or(|(_, was)| was != sig) {
+            let new = super::hud::sample::spawn(&mut commands, &Kit::new(window, scale, &fonts, &art), 160);
+            match refs.sample_root.replace((new, sig)) {
+                Some((old, _)) => motion::redraw(&mut commands, old, new),
+                None => motion::open(&mut commands, new, 0.0, 0.0),
             }
-        } else if let Some(old) = refs.dropdown_root.take() {
-            commands.entity(old).despawn();
-            refs.last_dropdown_sig = None;
         }
-    } else {
-        if let Some(old) = refs.dropdown_root.take() {
-            commands.entity(old).despawn();
-            refs.last_dropdown_sig = None;
+    } else if let Some((old, _)) = refs.sample_root.take() {
+        motion::leave(&mut commands, old, 0.2);
+    }
+
+    // The open list lies over the page, at the value it belongs to.
+    let list = refs.open_dropdown.map(|(id, at)| {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (sig, id, at.min.x as i32, at.min.y as i32, at.max.x as i32, at.max.y as i32).hash(&mut h);
+        (h.finish(), id, at)
+    });
+    if refs.last_dropdown_sig != list.map(|(sig, ..)| sig) {
+        let old = refs.dropdown_root.take();
+        refs.dropdown_root = list.map(|(_, id, at)| spawn_list(&mut commands, &k, id, at, settings_dropdown_options(id, &settings, &front)));
+        match (old, refs.dropdown_root) {
+            (Some(old), Some(new)) => motion::redraw(&mut commands, old, new),
+            (Some(old), None) => motion::leave(&mut commands, old, 0.1),
+            (None, Some(new)) => motion::open(&mut commands, new, 0.0, -10.0),
+            (None, None) => {}
         }
-        refs.open_dropdown = None;
-        state.settings_dropdown_open = false;
+        refs.last_dropdown_sig = list.map(|(sig, ..)| sig);
     }
 }
 
 #[allow(deprecated, clippy::too_many_arguments)]
 pub fn handle_settings_interactions(
     settings: Option<ResMut<VisualSettings>>,
-    art: Option<Res<RemasterArt>>,
     mut refs: ResMut<SettingsUiRefs>,
     mut state: ResMut<ModernUiState>,
     mut front: ResMut<Front>,
@@ -910,44 +787,47 @@ pub fn handle_settings_interactions(
     ui_scale: Res<UiScale>,
     buttons: Res<ButtonInput<MouseButton>>,
     windows: Query<&Window, With<PrimaryWindow>>,
-    mut action_q: Query<
-        (&Interaction, &SettingsAction, &SettingsBtnVisual, Option<&mut ImageNode>, Option<&mut BackgroundColor>),
-        (
-            Changed<Interaction>,
-            Without<SettingsDropdownTrigger>,
-            Without<SettingsDropdownOption>,
-            Without<SettingsDropdownDismiss>,
-        ),
-    >,
-    mut trigger_q: Query<
-        (&Interaction, &SettingsDropdownTrigger, &ComputedNode, &UiGlobalTransform, Option<&mut BackgroundColor>),
-        (
-            Changed<Interaction>,
-            Without<SettingsAction>,
-            Without<SettingsDropdownOption>,
-            Without<SettingsDropdownDismiss>,
-        ),
-    >,
-    mut option_q: Query<
-        (&Interaction, &SettingsDropdownOption, &SettingsBtnVisual, Option<&mut BackgroundColor>),
-        (
-            Changed<Interaction>,
-            Without<SettingsAction>,
-            Without<SettingsDropdownTrigger>,
-            Without<SettingsDropdownDismiss>,
-        ),
-    >,
+    action_q: Query<(&Interaction, &SettingsAction), Changed<Interaction>>,
+    trigger_q: Query<(&Interaction, &SettingsDropdownTrigger, &ComputedNode, &UiGlobalTransform), Changed<Interaction>>,
+    option_q: Query<(&Interaction, &SettingsDropdownOption), Changed<Interaction>>,
     dismiss_q: Query<&Interaction, (With<SettingsDropdownDismiss>, Changed<Interaction>)>,
     slider_q: Query<(&SliderTrack, &ComputedNode, &UiGlobalTransform, &InheritedVisibility)>,
+    row_q: Query<(&SliderRow, &ComputedNode, &UiGlobalTransform)>,
+    mut steps_q: Query<(&SliderSteps, &mut Visibility)>,
+    (card_q, mut picture_q): (Query<(&Interaction, &StyleCard)>, Query<(&ChildOf, &mut ImageNode), With<StylePicture>>),
 ) {
     let Some(mut settings) = settings else { return };
     let mut dirty_visual = false;
+    let largest = windows.single().map_or(UI_SCALE_RANGE.1, |w| look::Scale::largest(Vec2::new(w.width(), w.height())));
 
     if !state.settings_open || refs.open_dropdown.is_some() || !buttons.pressed(MouseButton::Left) {
         refs.dragging_slider = None;
     }
 
-    // 1) Click-outside transparent backdrop dismisses any open dropdown menu.
+    // What only lights up: the style pictures, and the arrows of the slider under
+    // the pointer. A row just drawn anew has no place yet: what showed stays.
+    for (up, mut img) in &mut picture_q {
+        let Ok((at, card)) = card_q.get(up.parent()) else { continue };
+        let k = match at {
+            _ if card.on => 1.0,
+            Interaction::None => 0.62,
+            Interaction::Hovered => 0.85,
+            Interaction::Pressed => 0.5,
+        };
+        let want = Color::srgb(k, k, k);
+        if img.color != want {
+            img.color = want;
+        }
+    }
+    let pointer = windows.single().ok().and_then(|w| w.physical_cursor_position());
+    if !row_q.iter().any(|(_, node, _)| node.is_empty()) {
+        refs.pointed_slider = pointer.filter(|_| refs.open_dropdown.is_none()).and_then(|c| row_q.iter().find(|(_, node, tf)| node.contains_point(**tf, c)).map(|(row, ..)| row.0));
+    }
+    for (steps, mut seen) in &mut steps_q {
+        seen.set_if_neq(if refs.pointed_slider == Some(steps.0) { Visibility::Inherited } else { Visibility::Hidden });
+    }
+
+    // A click beside the open list shuts it.
     if refs.open_dropdown.is_some()
         && dismiss_q.iter().any(|i| *i == Interaction::Pressed)
     {
@@ -957,11 +837,8 @@ pub fn handle_settings_interactions(
         return;
     }
 
-    // 2) Dropdown option click applies the chosen value and closes the popup.
-    for (interaction, opt, visual, bg) in &mut option_q {
-        if let Some(art) = art.as_deref() {
-            apply_settings_btn_visual(*visual, *interaction, art, None, bg);
-        }
+    // A row of the list: take it and shut the list.
+    for (interaction, opt) in &option_q {
         if *interaction == Interaction::Pressed {
             super::play_ui_sound(&mut front, super::UI_SFX_DROPDOWN);
             if apply_settings_dropdown_choice(opt.0, opt.1, &mut settings, &mut front) {
@@ -976,23 +853,11 @@ pub fn handle_settings_interactions(
         }
     }
 
-    // 3) Dropdown trigger click toggles floating popup anchored directly to trigger rect.
+    // A value with an arrow opens its list, or shuts it.
     let win_scale = windows.single().map(|w| w.scale_factor()).unwrap_or(1.0);
     let px_to_logical = 1.0 / (ui_scale.0.max(0.25) * win_scale.max(0.25));
-    for (interaction, trigger, comp, tf, bg) in &mut trigger_q {
+    for (interaction, trigger, comp, tf) in &trigger_q {
         let is_open = refs.open_dropdown.is_some_and(|(id, _)| id == trigger.0);
-        if let Some(mut bg) = bg {
-            *bg = BackgroundColor(match *interaction {
-                Interaction::Hovered | Interaction::Pressed => RADIO_DROPDOWN_BG_HOVER,
-                Interaction::None => {
-                    if is_open {
-                        RADIO_DROPDOWN_BG_HOVER
-                    } else {
-                        RADIO_DROPDOWN_BG
-                    }
-                }
-            });
-        }
         if *interaction == Interaction::Pressed {
             super::play_ui_sound(&mut front, super::UI_SFX_DROPDOWN);
             let center = tf.translation * px_to_logical;
@@ -1010,11 +875,8 @@ pub fn handle_settings_interactions(
         }
     }
 
-    // 4) Standard Settings buttons & toggles (skip button presses while actively dragging a slider).
-    for (interaction, action, visual, img, bg) in &mut action_q {
-        if let Some(art) = art.as_deref() {
-            apply_settings_btn_visual(*visual, *interaction, art, img, bg);
-        }
+    // Everything else, but not while a slider is held.
+    for (interaction, action) in &action_q {
         if *interaction == Interaction::Pressed && refs.dragging_slider.is_none() {
             let sfx = match *action {
                 SettingsAction::SelectTab(_) => super::UI_SFX_RADIO,
@@ -1056,6 +918,10 @@ pub fn handle_settings_interactions(
                     settings.wasd_camera_pan = !settings.wasd_camera_pan;
                     dirty_visual = true;
                 }
+                SettingsAction::ToggleMenuFilm => {
+                    settings.menu_film = !settings.menu_film;
+                    dirty_visual = true;
+                }
                 SettingsAction::ToggleGraphics => {
                     settings.graphics.toggle();
                     dirty_visual = true;
@@ -1086,12 +952,11 @@ pub fn handle_settings_interactions(
                     settings.clamp_mouse = !settings.clamp_mouse;
                     dirty_visual = true;
                 }
-                // Video: Basic & Display
+                // Video
                 SettingsAction::ToggleVsync => {
                     settings.vsync = !settings.vsync;
                     dirty_visual = true;
                 }
-                // Video: Original Advanced UVars
                 SettingsAction::ToggleFootsteps => toggle_uvar(&mut front, "RenderDrawFootsteps"),
                 SettingsAction::ToggleTerrainHighQuality => toggle_uvar(&mut front, "TerrainExtraQuality"),
                 SettingsAction::ToggleDoubleDensityTerrain => {
@@ -1102,7 +967,6 @@ pub fn handle_settings_interactions(
                 SettingsAction::ToggleUnitFog => toggle_uvar(&mut front, "UnitFogSimplified"),
                 SettingsAction::ToggleHighQualityTextures => toggle_uvar(&mut front, "RendererUseHighQualityTextures"),
                 SettingsAction::ToggleDecals => toggle_uvar(&mut front, "PerformanceDisableDecals"),
-                // Video: Modern Graphics FX
                 SettingsAction::ToggleDynamicShadows => {
                     settings.dynamic_shadows = !settings.dynamic_shadows;
                     dirty_visual = true;
@@ -1142,7 +1006,7 @@ pub fn handle_settings_interactions(
                 SettingsAction::ToggleBrowserInProgress => toggle_uvar(&mut front, "NetworkFilterPlayingGames"),
                 SettingsAction::ToggleBrowserDiffLanguage => toggle_uvar(&mut front, "NetworkFilterSameLanguage"),
                 SettingsAction::ToggleBrowserAutoRefresh => toggle_uvar(&mut front, "NetworkAutoRefresh"),
-                // World War II (MetaGame)
+                // World War II
                 SettingsAction::ToggleMgFilterGeneric => toggle_uvar(&mut front, "UIMessageFilterMetaGameGeneric"),
                 SettingsAction::ToggleMgFilterMovement => toggle_uvar(&mut front, "UIMessageFilterMetaGameMovement"),
                 SettingsAction::ToggleMgFilterPurchases => toggle_uvar(&mut front, "UIMessageFilterMetaGamePurchases"),
@@ -1154,9 +1018,12 @@ pub fn handle_settings_interactions(
                 SettingsAction::ToggleMgFastAi => toggle_uvar(&mut front, "MetaGameUIFastMGAI"),
                 SettingsAction::ToggleMgComputerQuickBattle => toggle_uvar(&mut front, "MetaGameUIComputerQuickBattle"),
                 SettingsAction::ToggleMgPurchaseConfirm => toggle_uvar(&mut front, "MetaGameUIPurchaseConfirm"),
-                // Sliders & Footer
+                // A slider's steps, and the buttons below
                 SettingsAction::StepSlider(kind, delta) => {
-                    step_slider(&mut settings, &mut front, kind, delta);
+                    step_slider(&mut settings, &mut front, kind, delta, largest);
+                    if kind == SliderKind::UiScale {
+                        (refs.sample_wanted, refs.sample_until) = (true, time.elapsed_secs_f64() + 1.2);
+                    }
                     dirty_visual = true;
                 }
                 SettingsAction::ResetAll => {
@@ -1191,6 +1058,13 @@ pub fn handle_settings_interactions(
                     }
                     if let Some(uv_prev) = refs.open_uvars_snapshot.take() {
                         front.restore_uvar_snapshot(&uv_prev);
+                        // Going back sets the camera to 100% on its way: give it the
+                        // zoom it had. One never set (0.5) opens at 100% as it is.
+                        let zoom = uv_prev.get("CameraScaleZoom").and_then(|v| v.parse::<f32>().ok()).unwrap_or(front.ui.uvars.default_f32("CameraScaleZoom"));
+                        if zoom > 0.55 {
+                            front.request_camera_zoom(zoom);
+                        }
+                        front.ui.uvars.set_f32("CameraScaleZoom", zoom);
                         front.volume_preview = None;
                     }
                     if let Some(conn_prev) = refs.open_conn_snapshot.take() {
@@ -1208,17 +1082,16 @@ pub fn handle_settings_interactions(
         }
     }
 
-    // Interactive click-and-drag along any Settings slider track (disabled while a dropdown is open).
-    // Capture the active slider on press so dragging off the track edge still smoothly clamps to 0.0 / 1.0.
+    // The slider the button went down on follows the pointer until the button is
+    // up, also beyond its ends. Not while a list is open.
     if state.settings_open
         && refs.open_dropdown.is_none()
         && buttons.pressed(MouseButton::Left)
-        && let Ok(window) = windows.single()
-        && let Some(cursor) = window.physical_cursor_position()
+        && let Some(cursor) = pointer
     {
         if refs.dragging_slider.is_none() && buttons.just_pressed(MouseButton::Left) {
             for (track, node, tf, vis) in &slider_q {
-                if track.disabled || !vis.get() || node.is_empty() || !node.contains_point(*tf, cursor) {
+                if !vis.get() || node.is_empty() || !on_slider(cursor, tf.translation, node.size()) {
                     continue;
                 }
                 refs.dragging_slider = Some(track.kind);
@@ -1231,12 +1104,8 @@ pub fn handle_settings_interactions(
                 if track.kind != active_kind || !vis.get() || node.is_empty() {
                     continue;
                 }
-                if track.disabled {
-                    refs.dragging_slider = None;
-                    break;
-                }
                 let t = slider_drag_fraction(cursor.x, tf.translation.x, node.size().x);
-                apply_slider_fraction(&mut settings, &mut front, active_kind, t);
+                apply_slider_fraction(&mut settings, &mut front, active_kind, t, largest);
                 dirty_visual = true;
                 break;
             }
@@ -1245,103 +1114,6 @@ pub fn handle_settings_interactions(
 
     if dirty_visual {
         settings.sanitize();
-    }
-}
-
-#[allow(deprecated)]
-fn apply_settings_btn_visual(
-    visual: SettingsBtnVisual,
-    interaction: Interaction,
-    art: &RemasterArt,
-    img: Option<Mut<ImageNode>>,
-    bg: Option<Mut<BackgroundColor>>,
-) {
-    match visual {
-        SettingsBtnVisual::Dial { active } => {
-            if let Some(mut img) = img {
-                match interaction {
-                    Interaction::Hovered => {
-                        img.image = art.round_btn_hover.clone();
-                        img.color = TINT_HOVER_LIT;
-                    }
-                    Interaction::Pressed => {
-                        img.image = art.round_btn_hover.clone();
-                        img.color = TINT_PRESSED;
-                    }
-                    Interaction::None => {
-                        img.image = if active {
-                            art.round_btn_hover.clone()
-                        } else {
-                            art.round_btn_normal.clone()
-                        };
-                        img.color = TINT_NORMAL;
-                    }
-                }
-            }
-        }
-        SettingsBtnVisual::Plaque { active } => {
-            if let Some(mut img) = img {
-                match interaction {
-                    Interaction::Hovered => {
-                        img.image = art.btn_plaque_hover.clone();
-                        img.color = if active { TINT_HOVER_LIT } else { TINT_NORMAL };
-                    }
-                    Interaction::Pressed => {
-                        img.image = art.btn_plaque_hover.clone();
-                        img.color = TINT_PRESSED;
-                    }
-                    Interaction::None => {
-                        img.image = if active {
-                            art.btn_plaque_hover.clone()
-                        } else {
-                            art.btn_plaque_normal.clone()
-                        };
-                        img.color = if active { TINT_NORMAL } else { TINT_SUBTLE_DIM };
-                    }
-                }
-            }
-        }
-        SettingsBtnVisual::Round => {
-            if let Some(mut img) = img {
-                match interaction {
-                    Interaction::Hovered => {
-                        img.image = art.round_btn_hover.clone();
-                        img.color = TINT_HOVER_LIT;
-                    }
-                    Interaction::Pressed => {
-                        img.image = art.round_btn_hover.clone();
-                        img.color = TINT_PRESSED;
-                    }
-                    Interaction::None => {
-                        img.image = art.round_btn_normal.clone();
-                        img.color = TINT_NORMAL;
-                    }
-                }
-            }
-        }
-        SettingsBtnVisual::RadioToggle => {
-            if let Some(mut bg) = bg {
-                *bg = BackgroundColor(match interaction {
-                    Interaction::Hovered => RADIO_TOGGLE_BAR_HOVER,
-                    Interaction::Pressed => RADIO_TOGGLE_BAR_PRESS,
-                    Interaction::None => RADIO_TOGGLE_BAR_BG,
-                });
-            }
-        }
-        SettingsBtnVisual::DropdownItem { selected } => {
-            if let Some(mut bg) = bg {
-                *bg = BackgroundColor(match interaction {
-                    Interaction::Hovered | Interaction::Pressed => RADIO_DROPDOWN_ITEM_HOVER,
-                    Interaction::None => {
-                        if selected {
-                            RADIO_DROPDOWN_ITEM_SELECTED
-                        } else {
-                            Color::NONE
-                        }
-                    }
-                });
-            }
-        }
     }
 }
 
@@ -1375,7 +1147,8 @@ fn refresh_range_step(front: &Front) -> (f32, f32, f32) {
     (lo, hi, step)
 }
 
-fn step_slider(settings: &mut VisualSettings, front: &mut Front, kind: SliderKind, delta: f32) {
+/// `largest` is the largest interface size this window has room for.
+fn step_slider(settings: &mut VisualSettings, front: &mut Front, kind: SliderKind, delta: f32, largest: f32) {
     match kind {
         SliderKind::MessageLogFade => {
             let (lo, hi) = front.ui.uvars.range("UIMessageLogFadeTime").unwrap_or((1.0, 20000.0));
@@ -1414,17 +1187,12 @@ fn step_slider(settings: &mut VisualSettings, front: &mut Front, kind: SliderKin
             }
         }
         SliderKind::UiScale => {
-            settings.ui_scale = ((settings.ui_scale + delta * 0.05) * 20.0).round() / 20.0;
-            settings.ui_scale = settings.ui_scale.clamp(UI_SCALE_RANGE.0, UI_SCALE_RANGE.1);
+            settings.ui_scale = ((settings.ui_scale.min(largest) + delta * 0.05) * 20.0).round() / 20.0;
+            settings.ui_scale = settings.ui_scale.clamp(UI_SCALE_RANGE.0, largest);
         }
         SliderKind::Brightness => {
             settings.brightness = (settings.brightness + delta * 0.05)
                 .clamp(BRIGHTNESS_RANGE.0, BRIGHTNESS_RANGE.1);
-        }
-        SliderKind::ShadowsLod => {
-            let cur = front.ui.uvars.get_i32("RenderLODShadows");
-            let next = (cur + delta.signum() as i32).clamp(0, 3);
-            front.ui.uvars.set_i32("RenderLODShadows", next);
         }
         SliderKind::Particles => {
             let cur = front.ui.uvars.get_f32("ParticleGeneratePCG");
@@ -1464,7 +1232,7 @@ fn step_slider(settings: &mut VisualSettings, front: &mut Front, kind: SliderKin
     }
 }
 
-fn apply_visual_slider(settings: &mut VisualSettings, kind: SliderKind, t: f32) -> bool {
+fn apply_visual_slider(settings: &mut VisualSettings, kind: SliderKind, t: f32, largest: f32) -> bool {
     let t = t.clamp(0.0, 1.0);
     match kind {
         SliderKind::ModernFov => {
@@ -1478,7 +1246,7 @@ fn apply_visual_slider(settings: &mut VisualSettings, kind: SliderKind, t: f32) 
             true
         }
         SliderKind::UiScale => {
-            let raw = UI_SCALE_RANGE.0 + t * (UI_SCALE_RANGE.1 - UI_SCALE_RANGE.0);
+            let raw = UI_SCALE_RANGE.0 + t * (largest - UI_SCALE_RANGE.0);
             settings.ui_scale = (raw * 20.0).round() / 20.0;
             true
         }
@@ -1486,8 +1254,8 @@ fn apply_visual_slider(settings: &mut VisualSettings, kind: SliderKind, t: f32) 
     }
 }
 
-fn apply_slider_fraction(settings: &mut VisualSettings, front: &mut Front, kind: SliderKind, t: f32) {
-    if apply_visual_slider(settings, kind, t) {
+fn apply_slider_fraction(settings: &mut VisualSettings, front: &mut Front, kind: SliderKind, t: f32, largest: f32) {
+    if apply_visual_slider(settings, kind, t, largest) {
         return;
     }
     let t = t.clamp(0.0, 1.0);
@@ -1514,9 +1282,6 @@ fn apply_slider_fraction(settings: &mut VisualSettings, front: &mut Front, kind:
                 front.set_battle_speed(lo + t * (hi - lo));
             }
         }
-        SliderKind::ShadowsLod => {
-            front.ui.uvars.set_i32("RenderLODShadows", (t * 3.0).round() as i32);
-        }
         SliderKind::Particles => {
             let snapped = (t * 20.0).round() / 20.0;
             front.ui.uvars.set_f32("ParticleGeneratePCG", snapped);
@@ -1542,2516 +1307,482 @@ fn apply_slider_fraction(settings: &mut VisualSettings, front: &mut Front, kind:
 }
 
 // ---------------------------------------------------------------------------
-// Military Field-Radio Console Settings Builder (Original A&A 5-Tab Order)
+// What stands on the pages
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
-fn spawn_settings_overlay(
-    commands: &mut Commands,
-    fonts: &ModernFonts,
-    art: &RemasterArt,
-    images: &Assets<Image>,
-    settings: &VisualSettings,
-    front: &Front,
-    active_tab: SettingsTab,
-    open_dd_id: Option<SettingsDropdownId>,
-    ds: f32,
-    saved_flash: bool,
-) -> Entity {
-    let sc = |v: f32| (v * ds).round();
-    let root = commands
-        .spawn((
-            Node {
-                position_type: PositionType::Absolute,
-                left: Val::Px(0.0),
-                top: Val::Px(0.0),
-                width: Val::Percent(100.0),
-                height: Val::Percent(100.0),
-                padding: UiRect::all(Val::Px(0.0)),
-                justify_content: JustifyContent::Center,
-                align_items: AlignItems::Center,
-                ..default()
-            },
-            BackgroundColor(RADIO_CASE_OUTER),
-            GlobalZIndex(150),
-            SettingsOverlayRoot,
-            ModernUiBlocksWorld,
-        ))
-        .id();
+/// One line of a page.
+#[derive(Clone, Debug)]
+enum Row {
+    Switch {
+        name: &'static str,
+        on: bool,
+        action: SettingsAction,
+        /// It can be set, but does nothing as the others stand.
+        idle: bool,
+    },
+    Choice(&'static str, SettingsDropdownId),
+    Slider {
+        name: &'static str,
+        kind: SliderKind,
+        frac: f32,
+        value: String,
+        /// It cannot be set now.
+        off: bool,
+    },
+    /// A value that is changed elsewhere.
+    Value(&'static str, String),
+    Note(&'static str),
+}
 
-    commands.entity(root).with_children(|scrim| {
-        // Full-page WWII Olive-Gunmetal Field-Radio Switchboard (edge-to-edge, matching original Options).
-        scrim
-            .spawn((
-                Node {
-                    width: Val::Percent(100.0),
-                    height: Val::Percent(100.0),
-                    flex_direction: FlexDirection::Row,
-                    padding: UiRect::all(Val::Px(sc(8.0).max(5.0))),
-                    border: UiRect::all(Val::Px(sc(3.0).max(2.0))),
-                    border_radius: BorderRadius::all(Val::Px(0.0)),
-                    overflow: Overflow::clip(),
-                    ..default()
-                },
-                BackgroundColor(RADIO_CASE_OUTER),
-                theme::bevel_steel(),
-            ))
-            .with_children(|chassis| {
-                // --- 1) LEFT VERTICAL DIAL RAIL (exact names1-options-speed.png order!) ---
-                chassis
-                    .spawn((
-                        Node {
-                            width: Val::Px(sc(132.0).max(96.0)),
-                            height: Val::Percent(100.0),
-                            flex_shrink: 0.0,
-                            ..default()
+/// Rows under one heading.
+type Group = (&'static str, Vec<Row>);
+
+/// A number with at most one decimal, and none when that is a nought.
+fn short(v: f32) -> String {
+    let t = format!("{v:.1}");
+    t.strip_suffix(".0").map(str::to_string).unwrap_or(t)
+}
+
+/// The three columns of a page. `largest` is the largest interface size this
+/// window has room for.
+fn columns(tab: SettingsTab, s: &VisualSettings, front: &Front, largest: f32) -> [Vec<Group>; 3] {
+    use SettingsAction as Do;
+    use SettingsDropdownId as List;
+    let uv = &front.ui.uvars;
+    let on = |key: &str| uv.get_bool(key);
+    let switch = |name, on, action| Row::Switch { name, on, action, idle: false };
+    let slider = |name, kind, frac: f32, value| Row::Slider { name, kind, frac: frac.clamp(0.0, 1.0), value, off: false };
+    let share = |v: f32, (lo, hi): (f32, f32)| (v - lo) / (hi - lo).max(1e-3);
+    let percent = |v: f32| format!("{:.0}%", v * 100.0);
+
+    match tab {
+        SettingsTab::Gameplay => {
+            let fade = uv.get_i32("UIMessageLogFadeTime") as f32;
+            let lines = uv.get_i32("UIMessageLogMaximumLines") as f32;
+            let scroll = share(uv.get_f32("CameraScrollSpeedMax"), uv.range("CameraScrollSpeedMax").unwrap_or((1.0, 30.0))).clamp(0.0, 1.0);
+            let zooms = (crate::camera::ZOOM_MIN, crate::camera::ZOOM_MAX);
+            let zoom = uv.get_f32("CameraScaleZoom").clamp(zooms.0, zooms.1);
+            // Only a battle has a speed.
+            let speed = front.battle_speed_info();
+            let (speed_at, speed_pct) = speed.map_or((0.5, 100), |(lo, hi, cur)| (share(cur, (lo, hi)).clamp(0.0, 1.0), game_speed_pct(cur)));
+            [
+                vec![
+                    ("Message log", vec![
+                        slider("Message log fade", SliderKind::MessageLogFade, share(fade, uv.range("UIMessageLogFadeTime").unwrap_or((1.0, 20000.0))), format!("{} s", short(fade / 1000.0))),
+                        slider("Maximum message lines", SliderKind::MessageLogMaxLines, share(lines, uv.range("UIMessageLogMaximumLines").unwrap_or((1.0, 15.0))), format!("{lines:.0}")),
+                    ]),
+                    ("Interface", vec![
+                        // The menus always fill the window; the original's panels have a size of their own.
+                        Row::Slider {
+                            name: "Battle interface size",
+                            kind: SliderKind::UiScale,
+                            frac: share(s.ui_scale.min(largest), (UI_SCALE_RANGE.0, largest)),
+                            value: percent(s.ui_scale.min(largest)),
+                            off: !s.ui.is_modern(),
                         },
-                        olive_steel_plate(art, 0.44 * ds),
-                    ))
-                    .with_children(|rail_outer| {
-                        rail_outer
-                            .spawn(Node {
-                                width: Val::Percent(100.0),
-                                height: Val::Percent(100.0),
-                                flex_direction: FlexDirection::Column,
-                                align_items: AlignItems::Center,
-                                justify_content: JustifyContent::SpaceBetween,
-                                padding: UiRect::axes(Val::Px(sc(7.0).max(4.0)), Val::Px(sc(10.0).max(6.0))),
-                                ..default()
-                            })
-                            .with_children(|rail| {
-                                // Top WWII Signal Corps Insignia Plate
-                                rail.spawn((
-                                    Node {
-                                        width: Val::Px(sc(102.0).max(74.0)),
-                                        height: Val::Px(sc(54.0).max(38.0)),
-                                        justify_content: JustifyContent::Center,
-                                        align_items: AlignItems::Center,
-                                        border: UiRect::all(Val::Px(1.5)),
-                                        border_radius: BorderRadius::all(Val::Px(3.0)),
-                                        ..default()
-                                    },
-                                    BackgroundColor(Color::srgba(0.068, 0.080, 0.064, 0.94)),
-                                    BorderColor::all(theme::BRONZE_RIM),
-                                ))
-                                .with_children(|emb| {
-                                    emb.spawn((
-                                        Node { width: Val::Px(sc(38.0).max(26.0)), height: Val::Px(sc(38.0).max(26.0)), ..default() },
-                                        ImageNode::new(art.star_medallion.clone()),
-                                    ));
-                                });
+                        switch("Camera rotation", on("CameraRotate"), Do::ToggleCameraRotate),
+                        switch("Tooltips", on("UIToolTipsShow"), Do::ToggleTooltips),
+                        switch("Confirmation dialogs", on("UIMessageBoxConfirmation"), Do::ToggleConfirmDialogs),
+                        switch("Auto-place structures", on("UIStructureAutoPlacement"), Do::ToggleStructureAutoPlace),
+                        switch("Names", on("ViewShowVFXObjectName"), Do::ToggleVfxNames),
+                        switch("Film behind the main menu", s.menu_film, Do::ToggleMenuFilm),
+                    ]),
+                ],
+                vec![
+                    ("Camera", vec![
+                        slider("Scroll speed", SliderKind::CameraScroll, scroll, percent(scroll)),
+                        slider("Zoom", SliderKind::CameraZoom, share(zoom, zooms), percent(zoom)),
+                        slider("Vertical field of view", SliderKind::ModernFov, share(s.modern_fov_deg, MODERN_FOV_RANGE_DEG), format!("{}°", short(s.modern_fov_deg))),
+                        switch("WASD camera pan", s.wasd_camera_pan, Do::ToggleWasdCameraPan),
+                    ]),
+                    ("Notifications", vec![
+                        switch("Engagement", on("UIEventFilterEngagement"), Do::ToggleEventEngagement),
+                        Row::Switch { name: "Engagement, sound only", on: !on("UIEventFilterEngagementMessages"), action: Do::ToggleEventEngagementAudioOnly, idle: !on("UIEventFilterEngagement") },
+                        switch("Production", on("UIEventFilterProduction"), Do::ToggleEventProduction),
+                        switch("Siege", on("UIEventFilterSiege"), Do::ToggleEventSiege),
+                    ]),
+                ],
+                vec![
+                    ("Game", vec![
+                        Row::Slider { name: "Game speed", kind: SliderKind::GameSpeed, frac: speed_at, value: format!("{speed_pct}%"), off: speed.is_none() },
+                        Row::Choice("Hotkeys", List::Hotkeys),
+                        Row::Choice("Legacy aspect", List::LegacyHudAspect),
+                    ]),
+                    ("On the battlefield", vec![
+                        switch("Damage numbers", on("ViewShowDamage"), Do::ToggleDamageNumbers),
+                        switch("Supply border", on("ViewShowZoneFriendlySupply"), Do::ToggleSupplyBorder),
+                        switch("Elapsed game time", on("ViewShowElapsedGameTime"), Do::ToggleElapsedTime),
+                        switch("Clamp mouse", s.clamp_mouse, Do::ToggleClampMouse),
+                    ]),
+                ],
+            ]
+        }
+        SettingsTab::Video => {
+            let particles = uv.get_f32("ParticleGeneratePCG").clamp(0.0, 1.0);
+            [
+                vec![("Display", vec![
+                    // Only a window has a size to choose: fullscreen always fills the screen.
+                    if s.window_mode == WindowDisplayMode::Windowed {
+                        Row::Choice("Resolution", List::Resolution)
+                    } else {
+                        Row::Value("Resolution", size_words(front.current_resolution()))
+                    },
+                    Row::Choice("Window mode", List::WindowMode),
+                    Row::Choice("FPS limit", List::FpsLimit),
+                    switch("V-Sync", s.vsync, Do::ToggleVsync),
+                    slider("Brightness", SliderKind::Brightness, share(s.brightness, BRIGHTNESS_RANGE), percent(s.brightness)),
+                    Row::Choice("Graphics preset", List::GraphicsPreset),
+                ])],
+                vec![("Modern graphics", vec![
+                    Row::Choice("Anti-aliasing", List::AntiAliasing),
+                    switch("Dynamic soft shadows", s.dynamic_shadows, Do::ToggleDynamicShadows),
+                    switch("Ambient occlusion (SSAO)", s.ssao, Do::ToggleSsao),
+                    switch("HDR physical bloom", s.bloom, Do::ToggleBloom),
+                    switch("Night lights and headlights", s.night_lights, Do::ToggleNightLights),
+                    switch("Reflections (SSR)", s.ray_tracing_reflections, Do::ToggleRayTracing),
+                    switch("Volumetric atmosphere", s.volumetric_atmosphere, Do::ToggleAtmosphere),
+                ])],
+                vec![("Advanced", vec![
+                    switch("Footsteps", on("RenderDrawFootsteps"), Do::ToggleFootsteps),
+                    switch("High quality terrain", on("TerrainExtraQuality"), Do::ToggleTerrainHighQuality),
+                    switch("Double density terrain", uv.get_i32("TerrainQuadSize") == 1, Do::ToggleDoubleDensityTerrain),
+                    switch("Trilinear filtering", on("TerrainTrilinearFilter"), Do::ToggleTrilinearFiltering),
+                    Row::Choice("Shadows", List::Shadows),
+                    slider("Particles", SliderKind::Particles, particles, percent(particles)),
+                    switch("Unit fog", !on("UnitFogSimplified"), Do::ToggleUnitFog),
+                    switch("High quality textures", on("RendererUseHighQualityTextures"), Do::ToggleHighQualityTextures),
+                    switch("Decals", !on("PerformanceDisableDecals"), Do::ToggleDecals),
+                ])],
+            ]
+        }
+        SettingsTab::Audio => {
+            let volume = |name, kind, key: &str| {
+                let v = uv.get_f32(key).clamp(0.0, 1.0);
+                slider(name, kind, v, percent(v))
+            };
+            [
+                vec![("Volume", vec![
+                    volume("Main volume", SliderKind::AudioMain, "AudioMainVolume"),
+                    volume("Effects volume", SliderKind::AudioFx, "Audio2DVolume"),
+                    volume("Speech volume", SliderKind::AudioSpeech, "AudioSpeechVolume"),
+                    volume("Music volume", SliderKind::AudioMusic, "AudioMusicVolume"),
+                ])],
+                vec![("Sounds", vec![
+                    switch("Unit acknowledgement", on("UnitAcknowledgement"), Do::ToggleUnitAck),
+                    switch("Chat sounds", on("UIEventFilterChatSound"), Do::ToggleEventChatSound),
+                ])],
+                vec![],
+            ]
+        }
+        SettingsTab::Network => {
+            let (afk_lo, afk_hi, _) = afk_range_step(front);
+            let afk = (uv.get_i32("AFKTime") as f32).clamp(afk_lo, afk_hi);
+            let (new_lo, new_hi, _) = refresh_range_step(front);
+            let refresh = (uv.get_i32("NetworkRefreshTime") as f32).clamp(new_lo, new_hi);
+            let auto = on("NetworkAutoRefresh");
+            [
+                vec![
+                    ("Internet", vec![
+                        Row::Choice("Connection", List::Connection),
+                        switch("Report game in progress", on("NetworkReportGameInProgress"), Do::ToggleReportGameInProgress),
+                    ]),
+                    ("LAN", vec![Row::Value("LAN nickname", front.lan_nickname()), Row::Note("You change it in the LAN lobby.")]),
+                ],
+                vec![("Chat", vec![
+                    slider("AFK time", SliderKind::NetworkAfkTime, share(afk, (afk_lo, afk_hi)), format!("{afk:.0} s")),
+                    switch("Buddy", on("UIMessageFilterBuddy"), Do::ToggleMsgFilterBuddy),
+                    switch("Chat", on("UIMessageFilterChat"), Do::ToggleMsgFilterChat),
+                    switch("AFK", on("UIMessageFilterAFK"), Do::ToggleMsgFilterAfk),
+                    switch("Player join and leave", on("UIMessageFilterPlayerJoinLeave"), Do::ToggleMsgFilterJoinLeave),
+                ])],
+                // The original's settings say what to hide, these what to show.
+                vec![("Show in the game browser", vec![
+                    switch("Different version", !on("NetworkFilterSameVersion"), Do::ToggleBrowserDiffVersion),
+                    switch("Different group room", !on("NetworkFilterSameGroupRoom"), Do::ToggleBrowserDiffGroupRoom),
+                    switch("Full games", !on("NetworkFilterFullGames"), Do::ToggleBrowserFullGames),
+                    switch("Games in progress", !on("NetworkFilterPlayingGames"), Do::ToggleBrowserInProgress),
+                    switch("Different language", !on("NetworkFilterSameLanguage"), Do::ToggleBrowserDiffLanguage),
+                    switch("Auto refresh", auto, Do::ToggleBrowserAutoRefresh),
+                    Row::Slider { name: "Refresh time", kind: SliderKind::NetworkRefreshTime, frac: share(refresh, (new_lo, new_hi)).clamp(0.0, 1.0), value: format!("{refresh:.0} s"), off: !auto },
+                ])],
+            ]
+        }
+        SettingsTab::WorldWarII => [
+            vec![("Message filters", vec![
+                switch("Generic", on("UIMessageFilterMetaGameGeneric"), Do::ToggleMgFilterGeneric),
+                switch("Movement", on("UIMessageFilterMetaGameMovement"), Do::ToggleMgFilterMovement),
+                switch("Purchases", on("UIMessageFilterMetaGamePurchases"), Do::ToggleMgFilterPurchases),
+                switch("Battles", on("UIMessageFilterMetaGameBattles"), Do::ToggleMgFilterBattles),
+                Row::Note("All of this page is for the World War II campaign."),
+            ])],
+            vec![("Strategic map", vec![
+                switch("Show movement", on("MetaGameViewShowVFXMovement"), Do::ToggleMgShowMovement),
+                switch("Show object names", on("MetaGameViewShowVFXObjectName"), Do::ToggleMgShowObjectNames),
+                switch("Show movement arrows", on("MetaGameViewShowVFXArrows"), Do::ToggleMgShowArrows),
+                switch("UI help popups", on("MetaGameUIShowHelpPopup"), Do::ToggleMgHelpPopups),
+            ])],
+            vec![("Turns", vec![
+                switch("Fast strategic AI", on("MetaGameUIFastMGAI"), Do::ToggleMgFastAi),
+                switch("Computer quick battle", on("MetaGameUIComputerQuickBattle"), Do::ToggleMgComputerQuickBattle),
+                switch("Purchase confirmation", on("MetaGameUIPurchaseConfirm"), Do::ToggleMgPurchaseConfirm),
+            ])],
+        ],
+    }
+}
 
-                                // 5 Stacked ROUND Brushed-Brass Tab Dials (GAMEPLAY -> VIDEO -> AUDIO -> NETWORK -> WORLD WAR II)
-                                let dial_sz = sc(64.0).max(44.0);
-                                let dial_icon_sz = sc(30.0).max(20.0);
-                                rail.spawn(Node {
-                                    width: Val::Percent(100.0),
-                                    flex_grow: 1.0,
-                                    flex_direction: FlexDirection::Column,
-                                    justify_content: JustifyContent::SpaceEvenly,
-                                    align_items: AlignItems::Center,
-                                    padding: UiRect::vertical(Val::Px(sc(4.0).max(2.0))),
-                                    ..default()
-                                })
-                                .with_children(|dials| {
-                                    for tab in SettingsTab::ALL {
-                                        let is_active = tab == active_tab;
-                                        let dial_tex = if is_active {
-                                            art.round_btn_hover.clone()
-                                        } else {
-                                            art.round_btn_normal.clone()
-                                        };
-                                        let icon_tint = if is_active {
-                                            TEXT_IVORY_BRIGHT
-                                        } else {
-                                            TEXT_WARM_SUB
-                                        };
-                                        dials
-                                            .spawn(Node {
-                                                flex_direction: FlexDirection::Column,
-                                                align_items: AlignItems::Center,
-                                                row_gap: Val::Px(2.0),
-                                                ..default()
-                                            })
-                                            .with_children(|slot| {
-                                                slot.spawn((
-                                                    theme::interactive_btn(),
-                                                    Node {
-                                                        width: Val::Px(dial_sz),
-                                                        height: Val::Px(dial_sz),
-                                                        justify_content: JustifyContent::Center,
-                                                        align_items: AlignItems::Center,
-                                                        ..default()
-                                                    },
-                                                    ImageNode::new(dial_tex).with_mode(NodeImageMode::Stretch),
-                                                    SettingsBtnVisual::Dial { active: is_active },
-                                                    SettingsAction::SelectTab(tab),
-                                                ))
-                                                .with_children(|btn| {
-                                                    btn.spawn((
-                                                        Node { width: Val::Px(dial_icon_sz), height: Val::Px(dial_icon_sz), ..default() },
-                                                        ImageNode::new(tab.icon(art)).with_color(icon_tint),
-                                                    ));
-                                                });
-                                                slot.spawn((
-                                                    Text::new(tab.label()),
-                                                    fonts.heading((9.5 * ds).max(7.8)),
-                                                    TextLayout::new(Justify::Center, LineBreak::NoWrap),
-                                                    TextColor(if is_active { theme::GOLD_BRIGHT } else { TEXT_WARM_SUB }),
-                                                    text_shadow_soft(),
-                                                ));
-                                            });
-                                    }
-                                });
+// ---------------------------------------------------------------------------
+// The drawing
+// ---------------------------------------------------------------------------
 
-                                // Bottom Geometric Perforated Field-Radio Speaker Grille
-                                rail.spawn((
-                                    Node {
-                                        width: Val::Px(sc(102.0).max(74.0)),
-                                        height: Val::Px(sc(86.0).max(58.0)),
-                                        flex_direction: FlexDirection::Column,
-                                        justify_content: JustifyContent::SpaceBetween,
-                                        align_items: AlignItems::Center,
-                                        padding: UiRect::axes(Val::Px(sc(9.0).max(6.0)), Val::Px(sc(7.0).max(5.0))),
-                                        border: UiRect::all(Val::Px(1.5)),
-                                        border_radius: BorderRadius::all(Val::Px(3.0)),
-                                        ..default()
-                                    },
-                                    BackgroundColor(Color::srgba(0.060, 0.072, 0.056, 0.94)),
-                                    BorderColor::all(theme::BORDER_STEEL),
-                                ))
-                                .with_children(|spk| {
-                                    spk.spawn(Node {
-                                        width: Val::Percent(100.0),
-                                        flex_grow: 1.0,
-                                        flex_direction: FlexDirection::Column,
-                                        justify_content: JustifyContent::SpaceEvenly,
-                                        align_items: AlignItems::Center,
-                                        ..default()
-                                    })
-                                    .with_children(|grid| {
-                                        for r in 0..4 {
-                                            grid.spawn(Node {
-                                                width: Val::Percent(100.0),
-                                                flex_direction: FlexDirection::Row,
-                                                justify_content: JustifyContent::SpaceEvenly,
-                                                ..default()
-                                            })
-                                            .with_children(|row| {
-                                                for c in 0..5 {
-                                                    let wire_glint = (r == 2 && c == 3) || (r == 1 && c == 1);
-                                                    let hole_sz = sc(8.5).max(5.5);
-                                                    row.spawn((
-                                                        Node {
-                                                            width: Val::Px(hole_sz),
-                                                            height: Val::Px(hole_sz),
-                                                            border_radius: BorderRadius::all(Val::Px(2.0)),
-                                                            border: UiRect::all(Val::Px(0.8)),
-                                                            ..default()
-                                                        },
-                                                        BackgroundColor(if wire_glint {
-                                                            Color::srgb(0.28, 0.09, 0.07)
-                                                        } else if (r + c) % 2 == 0 {
-                                                            Color::srgb(0.025, 0.030, 0.026)
-                                                        } else {
-                                                            Color::srgb(0.052, 0.060, 0.050)
-                                                        }),
-                                                        BorderColor::all(theme::BORDER_STEEL),
-                                                    ));
-                                                }
-                                            });
-                                        }
-                                    });
-                                    spk.spawn((
-                                        Text::new("OPENALLIES"),
-                                        fonts.mono((8.0 * ds).max(6.8)),
-                                        TextColor(theme::GOLD_BRASS),
-                                    ));
-                                });
-                            });
-                    });
+/// A row's height, a heading's with the space under it, and the space over a
+/// second heading.
+const ROW: f32 = 46.0;
+const HEADING: f32 = 50.0;
+const APART: f32 = 22.0;
+/// Where the columns stand, and how wide they are.
+const COLUMNS_TOP: f32 = 326.0;
+const COLUMN: f32 = 434.0;
+const COLUMN_STEP: f32 = 530.0;
+/// A slider's track and the figure beside it.
+const TRACK: f32 = 136.0;
+const FIGURE: f32 = 66.0;
 
-                // --- 2) VERTICAL BRAIDED CONDUIT SEAM ---
-                chassis
-                    .spawn((
-                        Node {
-                            width: Val::Px(sc(10.0).max(6.0)),
-                            height: Val::Percent(100.0),
-                            flex_shrink: 0.0,
-                            flex_direction: FlexDirection::Row,
-                            justify_content: JustifyContent::Center,
-                            align_items: AlignItems::Center,
-                            column_gap: Val::Px(2.0),
-                            ..default()
-                        },
-                        BackgroundColor(RADIO_CONDUIT_BG),
-                    ))
-                    .with_children(|wire| {
-                        wire.spawn((
-                            Node { width: Val::Px(2.5), height: Val::Percent(98.0), ..default() },
-                            BackgroundColor(RADIO_WIRE_CRIMSON),
-                        ));
-                        wire.spawn((
-                            Node { width: Val::Px(1.5), height: Val::Percent(98.0), ..default() },
-                            BackgroundColor(RADIO_WIRE_STEEL),
-                        ));
-                    });
+/// The two styles as a battle shows them, each clear and dulled.
+fn style_pictures(images: &mut Assets<Image>) -> [[Handle<Image>; 2]; 2] {
+    [include_bytes!("art/scene/style_modern.jpg").as_slice(), include_bytes!("art/scene/style_legacy.jpg")].map(|bytes| {
+        let clear = image::load_from_memory(bytes).expect("an embedded picture decodes").to_rgba8();
+        let mut dull = clear.clone();
+        for p in dull.pixels_mut() {
+            let grey = 0.2126 * f32::from(p[0]) + 0.7152 * f32::from(p[1]) + 0.0722 * f32::from(p[2]);
+            for c in &mut p.0[..3] {
+                *c = (grey + (f32::from(*c) - grey) * 0.7) as u8;
+            }
+        }
+        [images.add(look::with_mips(clear)), images.add(look::with_mips(dull))]
+    })
+}
 
-                // --- 3) RIGHT MODULAR MULTI-COLUMN OLIVE-STEEL SWITCHBOARD BAY ---
-                chassis
-                    .spawn((
-                        Node {
-                            flex_grow: 1.0,
-                            min_width: Val::Px(0.0),
-                            height: Val::Percent(100.0),
-                            flex_direction: FlexDirection::Column,
-                            padding: UiRect::new(
-                                Val::Px(sc(9.0).max(6.0)),
-                                Val::Px(sc(6.0).max(4.0)),
-                                Val::Px(sc(4.0).max(3.0)),
-                                Val::Px(sc(2.0).max(2.0)),
-                            ),
-                            row_gap: Val::Px(sc(6.0).max(4.0)),
-                            min_height: Val::Px(0.0),
-                            ..default()
-                        },
-                        BackgroundColor(RADIO_PLATE_BG),
-                    ))
-                    .with_children(|bay| {
-                        // ALWAYS-VISIBLE TOP STYLE MODE STRIP (UI / GRAPHICS / CAMERA dropdowns + ALL MODERN / ALL LEGACY)
-                        spawn_style_mode_strip(bay, fonts, art, images, settings, open_dd_id, ds);
-
-                        // Modular Riveted Olive-Steel Switchboard Body
-                        bay.spawn(Node {
-                            width: Val::Percent(100.0),
-                            flex_grow: 1.0,
-                            flex_direction: FlexDirection::Column,
-                            row_gap: Val::Px(sc(5.0).max(3.0)),
-                            min_height: Val::Px(0.0),
-                            ..default()
-                        })
-                        .with_children(|content| {
-                            build_radio_tab_contents(content, fonts, art, images, settings, front, active_tab, open_dd_id, ds);
-                        });
-
-                        // --- BOTTOM-RIGHT 3-BUTTON RIVETED BRONZE DOCK (DEFAULTS | OK | CANCEL) ---
-                        bay.spawn(Node {
-                            width: Val::Percent(100.0),
-                            height: Val::Px(sc(48.0).max(36.0)),
-                            flex_shrink: 0.0,
-                            flex_direction: FlexDirection::Row,
-                            justify_content: JustifyContent::SpaceBetween,
-                            align_items: AlignItems::FlexEnd,
-                            ..default()
-                        })
-                        .with_children(|foot| {
-                            // Bottom-Left: Active Mode Badge + Saved Lamp
-                            foot.spawn(Node {
-                                flex_grow: 1.0,
-                                padding: UiRect::new(Val::Px(4.0), Val::Px(10.0), Val::Px(0.0), Val::Px(sc(8.0).max(4.0))),
-                                flex_direction: FlexDirection::Row,
-                                align_items: AlignItems::Center,
-                                column_gap: Val::Px(sc(10.0).max(6.0)),
-                                ..default()
-                            })
-                            .with_children(|status| {
-                                let mode_badge = if settings.all_modern() {
-                                    "FULL MODERN REMASTER  •  LIVE APPLY"
-                                } else if settings.all_legacy() {
-                                    "AUTHENTIC 2004 LEGACY  •  LIVE APPLY"
-                                } else {
-                                    "CUSTOM MODERN / LEGACY MIX  •  LIVE APPLY"
-                                };
-                                status.spawn((
-                                    Text::new(mode_badge),
-                                    fonts.mono((10.5 * ds).max(8.2)),
-                                    TextColor(theme::GOLD_BRIGHT),
-                                    text_shadow_soft(),
-                                ));
-                                if saved_flash {
-                                    status
-                                        .spawn((
-                                            Node {
-                                                height: Val::Px(sc(22.0).max(18.0)),
-                                                justify_content: JustifyContent::Center,
-                                                align_items: AlignItems::Center,
-                                                ..default()
-                                            },
-                                            pill_plate(images, art, 0.26 * ds),
-                                        ))
-                                        .with_children(|b| {
-                                            b.spawn(Node {
-                                                padding: UiRect::horizontal(Val::Px(10.0)),
-                                                justify_content: JustifyContent::Center,
-                                                align_items: AlignItems::Center,
-                                                ..default()
-                                            })
-                                            .with_children(|inner| {
-                                                inner.spawn((
-                                                    Text::new("SAVED"),
-                                                    fonts.mono((9.5 * ds).max(8.0)),
-                                                    TextColor(theme::INCOME_GREEN),
-                                                ));
-                                            });
-                                        });
-                                }
-                            });
-
-                            // Bottom-Right Raised Olive-Steel Dock: DEFAULTS | OK | CANCEL
-                            foot.spawn((
-                                Node {
-                                    width: Val::Percent(56.0),
-                                    height: Val::Px(sc(44.0).max(34.0)),
-                                    padding: UiRect::axes(Val::Px(sc(10.0).max(6.0)), Val::Px(sc(4.0).max(3.0))),
-                                    flex_direction: FlexDirection::Row,
-                                    align_items: AlignItems::Center,
-                                    column_gap: Val::Px(sc(9.0).max(5.0)),
-                                    border: UiRect::new(Val::Px(2.0), Val::Px(2.0), Val::Px(3.0), Val::Px(0.0)),
-                                    ..default()
-                                },
-                                BackgroundColor(RADIO_DOCK_BG),
-                                theme::bevel_steel(),
-                                theme::panel_shadow(),
-                            ))
-                            .with_children(|dock| {
-                                spawn_dock_plaque(dock, fonts, art, images, "DEFAULTS", SettingsAction::ResetAll, false, ds);
-                                spawn_dock_plaque(dock, fonts, art, images, "OK", SettingsAction::Close, true, ds);
-                                spawn_dock_plaque(dock, fonts, art, images, "CANCEL", SettingsAction::Cancel, false, ds);
-                            });
-                        });
-                    });
+fn spawn_page(commands: &mut Commands, k: &Kit, s: &VisualSettings, front: &Front, tab: SettingsTab, pictures: &[[Handle<Image>; 2]; 2], saved: bool) -> Entity {
+    let root = k.root(commands, 150, SettingsOverlayRoot);
+    commands.entity(root).with_children(|p| {
+        k.scene(p, "options", false);
+        k.stage(p, |p| {
+            let middle = |n: Node| Node { align_items: AlignItems::Center, ..n };
+            p.spawn(middle(k.at(96.0, 128.0, 200.0, 27.0))).with_children(|h| {
+                k.say(h, "Style", k.disp(27.0), look::LINEN);
             });
-    });
+            for (i, (words, on, action)) in [("All modern", s.all_modern(), SettingsAction::AllModern), ("All legacy", s.all_legacy(), SettingsAction::AllLegacy)].into_iter().enumerate() {
+                style_card(k, p, 330.0 + 262.0 * i as f32, words, on, &pictures[i], action);
+            }
+            p.spawn(Node { flex_direction: FlexDirection::Column, ..k.at(894.0, 108.0, 520.0, 170.0) }).with_children(|b| {
+                for (name, id) in [("Interface", SettingsDropdownId::UiMode), ("Graphics", SettingsDropdownId::GraphicsMode), ("Camera", SettingsDropdownId::CameraPov)] {
+                    draw_row(k, b, s, front, Row::Choice(name, id));
+                }
+                draw_row(k, b, s, front, Row::Note("Mix them as you like."));
+            });
 
+            for (i, t) in SettingsTab::ALL.into_iter().enumerate() {
+                let on = t == tab;
+                p.spawn((
+                    interactive_btn(),
+                    Node { position_type: PositionType::Absolute, left: k.px(74.0), top: k.px(336.0 + 60.0 * i as f32), height: k.px(60.0), padding: UiRect::horizontal(k.px(22.0)), align_items: AlignItems::Center, ..default() },
+                    SettingsAction::SelectTab(t),
+                ))
+                .with_children(|b| {
+                    k.glow(b, on, 26.0, 12.0);
+                    k.warm(b, t.label(), k.disp(31.0), if on { look::LINEN } else { look::DIM }, look::LINEN);
+                });
+            }
+
+            let whole = Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() };
+            let at = SettingsTab::ALL.iter().position(|t| *t == tab).unwrap_or(0);
+            p.spawn((whole, k.part("columns", at, (0, at), How::Rows), FocusPolicy::Pass)).with_children(|p| for (i, groups) in columns(tab, s, front, look::Scale::largest(k.window * s.ui_scale)).into_iter().enumerate() {
+                p.spawn(Node { flex_direction: FlexDirection::Column, ..k.at(330.0 + COLUMN_STEP * i as f32, COLUMNS_TOP, COLUMN, 646.0) }).with_children(|c| {
+                    for (g, (heading, rows)) in groups.into_iter().enumerate() {
+                        c.spawn(Node { height: k.px(44.0), margin: UiRect::new(Val::ZERO, Val::ZERO, if g > 0 { k.px(APART) } else { Val::ZERO }, k.px(HEADING - 44.0)), flex_shrink: 0.0, ..k.row(0.0) }).with_children(|h| {
+                            k.say(h, heading, k.disp(25.0), look::WEB);
+                        });
+                        for row in rows {
+                            draw_row(k, c, s, front, row);
+                        }
+                    }
+                });
+            });
+        });
+        k.top_bar(p, "Options", |_| {});
+        k.foot(p, kit::FOOT, |f| {
+            f.spawn(Node { margin: UiRect::left(k.px(-18.0)), ..k.row(20.0) }).with_children(|l| {
+                k.words(l, "Defaults", 25.0, true, SettingsAction::ResetAll);
+                if saved {
+                    l.spawn(k.row(10.0)).with_children(|n| {
+                        k.icon(n, "f_check", 20.0, look::GOOD);
+                        k.say(n, "Saved", k.text(20.0), look::GOOD);
+                    });
+                }
+            });
+            k.spring(f);
+            k.words(f, "Cancel", 25.0, true, SettingsAction::Cancel);
+            k.strap(f, "OK", 220.0, true, SettingsAction::Close);
+        });
+    });
     root
 }
 
-/// Always-visible top olive-steel riveted bar so `User Interface (Modern / Legacy)`,
-/// `Graphics`, `Camera`, `All Modern`, and `All Legacy` are never hidden or clipped.
-#[allow(clippy::too_many_arguments)]
-fn spawn_style_mode_strip(
-    parent: &mut ChildSpawnerCommands,
-    fonts: &ModernFonts,
-    art: &RemasterArt,
-    images: &Assets<Image>,
-    s: &VisualSettings,
-    open_dd_id: Option<SettingsDropdownId>,
-    ds: f32,
-) {
-    let sc = |v: f32| (v * ds).round();
-    let strip_h = sc(38.0).max(30.0);
-
-    parent
-        .spawn((
-            Node {
-                width: Val::Percent(100.0),
-                height: Val::Px(strip_h),
-                flex_shrink: 0.0,
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::Center,
-                justify_content: JustifyContent::SpaceBetween,
-                padding: UiRect::horizontal(Val::Px(sc(10.0).max(6.0))),
-                column_gap: Val::Px(sc(8.0).max(5.0)),
-                border: UiRect::all(Val::Px(1.5)),
-                border_radius: BorderRadius::all(Val::Px(3.0)),
-                ..default()
-            },
-            BackgroundColor(Color::srgba(0.088, 0.104, 0.078, 0.98)),
-            BorderColor::all(theme::BRONZE_RIM),
-        ))
-        .with_children(|strip| {
-            // Left: Gold badge + 3 core Style dropdowns
-            strip
-                .spawn(Node {
-                    flex_grow: 1.0,
-                    min_width: Val::Px(0.0),
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::Center,
-                    column_gap: Val::Px(sc(10.0).max(5.0)),
-                    ..default()
-                })
-                .with_children(|left| {
-                    left.spawn(Node {
-                        flex_direction: FlexDirection::Row,
-                        align_items: AlignItems::Center,
-                        column_gap: Val::Px(5.0),
-                        flex_shrink: 0.0,
-                        ..default()
-                    })
-                    .with_children(|lbl| {
-                        lbl.spawn((
-                            Node { width: Val::Px(sc(16.0).max(12.0)), height: Val::Px(sc(16.0).max(12.0)), ..default() },
-                            ImageNode::new(art.star_medallion.clone()),
-                        ));
-                        lbl.spawn((
-                            Text::new("STYLE"),
-                            fonts.heading((11.5 * ds).max(9.0)),
-                            TextColor(theme::GOLD_BRIGHT),
-                            text_shadow_soft(),
-                        ));
-                    });
-
-                    let ui_val = if s.ui.is_modern() { "Modern" } else { "Legacy" };
-                    let gfx_val = if s.graphics.is_modern() { "Modern HDR/PBR" } else { "Legacy D3D9" };
-                    let cam_val = if s.camera_pov.is_modern() { "Modern 3D" } else { "Legacy 2004" };
-
-                    spawn_style_strip_dropdown(
-                        left,
-                        fonts,
-                        art,
-                        "UI",
-                        ui_val,
-                        SettingsDropdownId::UiMode,
-                        open_dd_id == Some(SettingsDropdownId::UiMode),
-                        sc(104.0).max(80.0),
-                        ds,
-                    );
-                    spawn_style_strip_dropdown(
-                        left,
-                        fonts,
-                        art,
-                        "GRAPHICS",
-                        gfx_val,
-                        SettingsDropdownId::GraphicsMode,
-                        open_dd_id == Some(SettingsDropdownId::GraphicsMode),
-                        sc(142.0).max(106.0),
-                        ds,
-                    );
-                    spawn_style_strip_dropdown(
-                        left,
-                        fonts,
-                        art,
-                        "CAMERA",
-                        cam_val,
-                        SettingsDropdownId::CameraPov,
-                        open_dd_id == Some(SettingsDropdownId::CameraPov),
-                        sc(120.0).max(90.0),
-                        ds,
-                    );
-                });
-
-            // Right: Compact riveted ALL MODERN / ALL LEGACY quick preset plaques
-            strip
-                .spawn(Node {
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::Center,
-                    column_gap: Val::Px(sc(6.0).max(4.0)),
-                    flex_shrink: 0.0,
-                    ..default()
-                })
-                .with_children(|presets| {
-                    spawn_style_preset_plaque(
-                        presets,
-                        fonts,
-                        art,
-                        images,
-                        "ALL MODERN",
-                        SettingsAction::AllModern,
-                        s.all_modern(),
-                        ds,
-                    );
-                    spawn_style_preset_plaque(
-                        presets,
-                        fonts,
-                        art,
-                        images,
-                        "ALL LEGACY",
-                        SettingsAction::AllLegacy,
-                        s.all_legacy(),
-                        ds,
-                    );
-                });
-        });
+/// A whole style to choose by its picture.
+fn style_card(k: &Kit, p: &mut ChildSpawnerCommands, left: f32, words: &str, on: bool, [clear, dull]: &[Handle<Image>; 2], action: SettingsAction) {
+    p.spawn((interactive_btn(), Node { flex_direction: FlexDirection::Column, row_gap: k.px(9.0), ..k.at(left, 112.0, 236.0, 176.0) }, StyleCard { on }, action)).with_children(|c| {
+        let mut picture = c.spawn((
+            ImageNode { image: if on { clear } else { dull }.clone(), color: if on { Color::WHITE } else { Color::srgb(0.62, 0.62, 0.62) }, image_mode: NodeImageMode::Stretch, ..default() },
+            Node { width: k.px(236.0), height: k.px(133.0), flex_shrink: 0.0, ..default() },
+            StylePicture,
+            FocusPolicy::Pass,
+        ));
+        if on {
+            let light = |color, spread, blur| ShadowStyle { color, x_offset: Val::ZERO, y_offset: Val::ZERO, spread_radius: spread, blur_radius: blur };
+            picture.insert((
+                Outline { width: k.px(3.0), offset: Val::ZERO, color: Color::srgb_u8(0xFF, 0xE9, 0xBF) },
+                BoxShadow(vec![light(Color::srgba_u8(0xFF, 0xE2, 0xAA, 11), Val::ZERO, k.px(18.0))]),
+            ));
+        } else {
+            picture.insert(Outline { width: Val::Px(1.0), offset: Val::ZERO, color: look::light(0.24) });
+        }
+        k.warm(c, words, k.disp(24.0), if on { kit::BRIGHT } else { look::DIM }, kit::BRIGHT);
+    });
 }
 
-#[allow(clippy::too_many_arguments)]
-fn spawn_style_strip_dropdown(
-    parent: &mut ChildSpawnerCommands,
-    fonts: &ModernFonts,
-    art: &RemasterArt,
-    label: &str,
-    value: &str,
-    id: SettingsDropdownId,
-    open: bool,
-    box_w: f32,
-    ds: f32,
-) {
-    let h = (24.0 * ds).round().max(20.0);
-    parent
-        .spawn(Node {
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::Center,
-            column_gap: Val::Px((5.0 * ds).round().max(3.0)),
-            flex_shrink: 0.0,
-            ..default()
-        })
-        .with_children(|grp| {
-            grp.spawn((
-                Text::new(label),
-                fonts.mono((9.8 * ds).max(8.0)),
-                TextColor(TEXT_WARM_SUB),
-            ));
-            grp.spawn((
-                theme::interactive_btn(),
-                Node {
-                    width: Val::Px(box_w),
-                    height: Val::Px(h),
-                    flex_direction: FlexDirection::Row,
-                    justify_content: JustifyContent::SpaceBetween,
-                    align_items: AlignItems::Center,
-                    padding: UiRect::left(Val::Px((7.0 * ds).round().max(5.0))),
-                    border: UiRect::all(Val::Px(1.2)),
-                    border_radius: BorderRadius::all(Val::Px(2.5)),
-                    overflow: Overflow::clip(),
-                    ..default()
-                },
-                BackgroundColor(if open { RADIO_DROPDOWN_BG_HOVER } else { RADIO_DROPDOWN_BG }),
-                BorderColor::all(if open { theme::GOLD_BRIGHT } else { theme::BRONZE_RIM }),
-                SettingsDropdownTrigger(id),
-            ))
-            .with_children(|trig| {
-                trig.spawn((
-                    Text::new(value),
-                    fonts.mono((9.8 * ds).max(7.8)),
-                    TextLayout::new(Justify::Left, LineBreak::NoWrap),
-                    TextColor(theme::GOLD_BRIGHT),
-                    text_shadow_soft(),
-                ));
-                trig.spawn((
-                    Node {
-                        width: Val::Px(h - 2.0),
-                        height: Val::Percent(100.0),
-                        flex_shrink: 0.0,
-                        justify_content: JustifyContent::Center,
-                        align_items: AlignItems::Center,
-                        border: UiRect::left(Val::Px(1.0)),
-                        ..default()
-                    },
-                    BackgroundColor(Color::srgba(0.145, 0.125, 0.088, 0.94)),
-                    BorderColor::all(theme::BRONZE_RIM),
-                ))
-                .with_children(|cap| {
-                    let caret_sz = (12.0 * ds).round().max(9.0);
-                    cap.spawn((
-                        Node { width: Val::Px(caret_sz), height: Val::Px(caret_sz), ..default() },
-                        ImageNode::new(art.dropdown_caret.clone()),
-                        UiTransform::from_rotation(if open { Rot2::PI } else { Rot2::IDENTITY }),
-                    ));
+fn draw_row(k: &Kit, p: &mut ChildSpawnerCommands, s: &VisualSettings, front: &Front, row: Row) {
+    let node = Node { width: Val::Percent(100.0), height: k.px(ROW), flex_shrink: 0.0, justify_content: JustifyContent::SpaceBetween, ..k.row(4.0) };
+    match row {
+        Row::Switch { name, on, action, idle } => {
+            // The name does the same as the switch.
+            p.spawn((interactive_btn(), node, action)).with_children(|r| {
+                k.warm(r, name, k.text(20.0), if idle { look::OFF } else { look::DIM }, look::LINEN);
+                k.switch(r, on, action);
+            });
+        }
+        Row::Choice(name, id) => k.rule(p, name, ROW, |r| {
+            k.choice(r, chosen_words(id, s, front), k.bold(20.0), 12.4, SettingsDropdownTrigger(id));
+        }),
+        Row::Slider { name, kind, frac, value, off } => {
+            p.spawn((node, SliderRow(kind))).with_children(|r| {
+                k.say(r, name, k.text(20.0), if off { look::OFF } else { look::DIM });
+                r.spawn(Node { flex_shrink: 0.0, ..k.row(14.0) }).with_children(|v| {
+                    if off {
+                        still_slider(k, v, frac);
+                    } else {
+                        k.slider(v, frac, TRACK, SliderTrack { kind });
+                    }
+                    v.spawn(Node { width: k.px(FIGURE), height: k.px(ROW), justify_content: JustifyContent::FlexEnd, ..k.row(0.0) }).with_children(|v| {
+                        k.say(v, value, k.bold(20.0), if off { look::OFF } else { look::LINEN });
+                        if !off {
+                            slider_steps(k, v, kind);
+                        }
+                    });
                 });
             });
-        });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_style_preset_plaque(
-    parent: &mut ChildSpawnerCommands,
-    fonts: &ModernFonts,
-    art: &RemasterArt,
-    images: &Assets<Image>,
-    label: &str,
-    action: SettingsAction,
-    active: bool,
-    ds: f32,
-) {
-    let tex = if active { &art.btn_plaque_hover } else { &art.btn_plaque_normal };
-    let h = (26.0 * ds).round().max(21.0);
-    parent
-        .spawn((
-            theme::interactive_btn(),
-            Node {
-                height: Val::Px(h),
-                justify_content: JustifyContent::Center,
-                align_items: AlignItems::Center,
-                ..default()
-            },
-            plaque_plate(images, tex, 0.22 * ds)
-                .with_color(if active { TINT_NORMAL } else { TINT_SUBTLE_DIM }),
-            SettingsBtnVisual::Plaque { active },
-            action,
-        ))
-        .with_children(|b| {
-            b.spawn(Node {
-                padding: UiRect::horizontal(Val::Px((11.0 * ds).round().max(7.0))),
-                height: Val::Percent(100.0),
-                flex_direction: FlexDirection::Row,
-                justify_content: JustifyContent::Center,
-                align_items: AlignItems::Center,
-                column_gap: Val::Px(4.0),
-                ..default()
-            })
-            .with_children(|inner| {
-                if active {
-                    inner.spawn((
-                        Node { width: Val::Px((11.0 * ds).round().max(9.0)), height: Val::Px((11.0 * ds).round().max(9.0)), ..default() },
-                        ImageNode::new(art.star_medallion.clone()),
-                    ));
-                }
-                inner.spawn((
-                    Text::new(label),
-                    fonts.heading((10.0 * ds).max(8.0)),
-                    TextLayout::new(Justify::Center, LineBreak::NoWrap),
-                    TextColor(if active { TEXT_IVORY_BRIGHT } else { TEXT_IVORY }),
-                    text_shadow_soft(),
-                ));
+        }
+        Row::Value(name, value) => k.rule(p, name, ROW, |r| {
+            k.say(r, value, k.bold(20.0), look::LINEN);
+        }),
+        Row::Note(words) => {
+            p.spawn(Node { margin: UiRect::top(k.px(4.0)), ..default() }).with_children(|n| {
+                k.prose(n, words, 18.0, look::DIM, COLUMN);
             });
-        });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_dock_plaque(
-    parent: &mut ChildSpawnerCommands,
-    fonts: &ModernFonts,
-    art: &RemasterArt,
-    images: &Assets<Image>,
-    label: &str,
-    action: SettingsAction,
-    featured: bool,
-    ds: f32,
-) {
-    let tex = if featured { &art.btn_plaque_hover } else { &art.btn_plaque_normal };
-    parent
-        .spawn((
-            theme::interactive_btn(),
-            Node {
-                flex_grow: 1.0,
-                flex_basis: Val::Px(0.0),
-                height: Val::Px((34.0 * ds).round().max(26.0)),
-                justify_content: JustifyContent::Center,
-                align_items: AlignItems::Center,
-                ..default()
-            },
-            plaque_plate(images, tex, 0.30 * ds),
-            SettingsBtnVisual::Plaque { active: featured },
-            action,
-        ))
-        .with_children(|b| {
-            b.spawn(Node {
-                width: Val::Percent(100.0),
-                height: Val::Percent(100.0),
-                padding: UiRect::horizontal(Val::Px((14.0 * ds).round().max(8.0))),
-                justify_content: JustifyContent::Center,
-                align_items: AlignItems::Center,
-                ..default()
-            })
-            .with_children(|inner| {
-                inner.spawn((
-                    Text::new(label),
-                    fonts.heading((13.0 * ds).max(10.0)),
-                    TextLayout::new(Justify::Center, LineBreak::NoWrap),
-                    TextColor(TEXT_IVORY_BRIGHT),
-                    text_shadow_crisp(),
-                ));
-            });
-        });
-}
-
-fn spawn_horizontal_conduit(parent: &mut ChildSpawnerCommands, ds: f32) {
-    parent
-        .spawn((
-            Node {
-                width: Val::Percent(100.0),
-                height: Val::Px((7.0 * ds).round().max(4.0)),
-                flex_shrink: 0.0,
-                flex_direction: FlexDirection::Column,
-                justify_content: JustifyContent::Center,
-                align_items: AlignItems::Center,
-                row_gap: Val::Px(1.5),
-                ..default()
-            },
-            BackgroundColor(RADIO_CONDUIT_BG),
-        ))
-        .with_children(|c| {
-            c.spawn((
-                Node { width: Val::Percent(99.0), height: Val::Px(1.5), ..default() },
-                BackgroundColor(RADIO_WIRE_STEEL),
-            ));
-            c.spawn((
-                Node { width: Val::Percent(99.0), height: Val::Px(1.5), ..default() },
-                BackgroundColor(RADIO_WIRE_CRIMSON),
-            ));
-        });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_radio_subpanel_aligned(
-    parent: &mut ChildSpawnerCommands,
-    fonts: &ModernFonts,
-    art: &RemasterArt,
-    images: &Assets<Image>,
-    title: &str,
-    justify: JustifyContent,
-    row_gap_px: f32,
-    ds: f32,
-    populate: impl FnOnce(&mut ChildSpawnerCommands),
-) {
-    let sc = |v: f32| (v * ds).round();
-    parent
-        .spawn((
-            Node {
-                flex_grow: 1.0,
-                flex_basis: Val::Px(0.0),
-                height: Val::Percent(100.0),
-                min_height: Val::Px(0.0),
-                ..default()
-            },
-            olive_steel_plate(art, (0.50 * ds).max(0.32)),
-            theme::panel_shadow(),
-        ))
-        .with_children(|frame| {
-            frame
-                .spawn(Node {
-                    width: Val::Percent(100.0),
-                    height: Val::Percent(100.0),
-                    flex_direction: FlexDirection::Column,
-                    padding: UiRect::new(
-                        Val::Px(sc(14.0).max(9.0)),
-                        Val::Px(sc(14.0).max(9.0)),
-                        Val::Px(sc(9.0).max(6.0)),
-                        Val::Px(sc(9.0).max(6.0)),
-                    ),
-                    row_gap: Val::Px(sc(4.0).max(2.0)),
-                    overflow: Overflow::clip_y(),
-                    ..default()
-                })
-                .with_children(|panel| {
-                    // Centered Engraved Bronze Title Nameplate
-                    panel
-                        .spawn((
-                            Node {
-                                width: Val::Percent(76.0),
-                                height: Val::Px(sc(24.0).max(19.0)),
-                                flex_shrink: 0.0,
-                                align_self: AlignSelf::Center,
-                                justify_content: JustifyContent::Center,
-                                align_items: AlignItems::Center,
-                                margin: UiRect::bottom(Val::Px(sc(2.0).max(1.0))),
-                                ..default()
-                            },
-                            pill_plate(images, art, (0.28 * ds).max(0.20)),
-                        ))
-                        .with_children(|np| {
-                            np.spawn((
-                                Text::new(title),
-                                fonts.heading((11.5 * ds).max(9.0)),
-                                TextLayout::new(Justify::Center, LineBreak::NoWrap),
-                                TextColor(TEXT_IVORY_BRIGHT),
-                                text_shadow_crisp(),
-                            ));
-                        });
-
-                    // Interior switchboard control stack
-                    panel
-                        .spawn(Node {
-                            width: Val::Percent(100.0),
-                            flex_grow: 1.0,
-                            flex_direction: FlexDirection::Column,
-                            justify_content: justify,
-                            row_gap: Val::Px((row_gap_px * ds).round().max(2.0)),
-                            min_height: Val::Px(0.0),
-                            ..default()
-                        })
-                        .with_children(populate);
-                });
-        });
-}
-
-fn spawn_radio_subpanel(
-    parent: &mut ChildSpawnerCommands,
-    fonts: &ModernFonts,
-    art: &RemasterArt,
-    images: &Assets<Image>,
-    title: &str,
-    ds: f32,
-    populate: impl FnOnce(&mut ChildSpawnerCommands),
-) {
-    spawn_radio_subpanel_aligned(
-        parent,
-        fonts,
-        art,
-        images,
-        title,
-        JustifyContent::SpaceEvenly,
-        4.0,
-        ds,
-        populate,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_radio_tab_contents(
-    parent: &mut ChildSpawnerCommands,
-    fonts: &ModernFonts,
-    art: &RemasterArt,
-    images: &Assets<Image>,
-    s: &VisualSettings,
-    front: &Front,
-    tab: SettingsTab,
-    open_dd_id: Option<SettingsDropdownId>,
-    ds: f32,
-) {
-    let uv = &front.ui.uvars;
-
-    match tab {
-        // =====================================================================
-        // TAB 1: GAMEPLAY (Exact names1-options-speed.png 3x2 Modular Switchboard!)
-        // =====================================================================
-        SettingsTab::Gameplay => {
-            // Top Row (42% height): MESSAGE LOG | CAMERA | GAME
-            parent
-                .spawn(Node {
-                    width: Val::Percent(100.0),
-                    height: Val::Percent(42.0),
-                    flex_direction: FlexDirection::Row,
-                    column_gap: Val::Px((8.0 * ds).round().max(5.0)),
-                    min_height: Val::Px(0.0),
-                    ..default()
-                })
-                .with_children(|row| {
-                    // Col 1 — MESSAGE LOG
-                    spawn_radio_subpanel(row, fonts, art, images, "MESSAGE LOG", ds, |p| {
-                        let (flo, fhi) = uv.range("UIMessageLogFadeTime").unwrap_or((1.0, 20000.0));
-                        let fade_ms = uv.get_i32("UIMessageLogFadeTime") as f32;
-                        let fade_frac = ((fade_ms - flo) / (fhi - flo).max(1.0)).clamp(0.0, 1.0);
-                        let fade_readout = if fade_ms >= 1000.0 {
-                            format!("{:.1}s", fade_ms / 1000.0)
-                        } else {
-                            format!("{}ms", fade_ms.round() as i32)
-                        };
-                        spawn_radio_slider(
-                            p,
-                            fonts,
-                            art,
-                            "MESSAGE LOG FADE",
-                            SliderKind::MessageLogFade,
-                            fade_frac,
-                            "Fast",
-                            "Slow",
-                            fade_readout,
-                            false,
-                            false,
-                            ds,
-                        );
-
-                        let (llo, lhi) = uv.range("UIMessageLogMaximumLines").unwrap_or((1.0, 15.0));
-                        let lines_v = uv.get_i32("UIMessageLogMaximumLines") as f32;
-                        let lines_frac = ((lines_v - llo) / (lhi - llo).max(1.0)).clamp(0.0, 1.0);
-                        spawn_radio_slider(
-                            p,
-                            fonts,
-                            art,
-                            "MAXIMUM MESSAGE LINES",
-                            SliderKind::MessageLogMaxLines,
-                            lines_frac,
-                            "1",
-                            "15",
-                            format!("{}", lines_v.round() as i32),
-                            false,
-                            false,
-                            ds,
-                        );
-                    });
-
-                    // Col 2 — CAMERA (Original Scroll Speed & Camera Zoom + WASD Pan & Vertical FOV; Camera POV lives in top Style strip)
-                    spawn_radio_subpanel_aligned(
-                        row,
-                        fonts,
-                        art,
-                        images,
-                        "CAMERA",
-                        JustifyContent::SpaceEvenly,
-                        3.0,
-                        ds,
-                        |p| {
-                            let (slo, shi) = uv.range("CameraScrollSpeedMax").unwrap_or((1.0, 30.0));
-                            let sc = uv.get_f32("CameraScrollSpeedMax");
-                            let sc_frac = ((sc - slo) / (shi - slo).max(1.0)).clamp(0.0, 1.0);
-                            spawn_radio_slider(
-                                p,
-                                fonts,
-                                art,
-                                "CAMERA SCROLL SPEED",
-                                SliderKind::CameraScroll,
-                                sc_frac,
-                                "Slow",
-                                "Fast",
-                                format!("{:.0}%", sc_frac * 100.0),
-                                true,
-                                false,
-                                ds,
-                            );
-
-                            let zlo = crate::camera::ZOOM_MIN;
-                            let zhi = crate::camera::ZOOM_MAX;
-                            let zoom = uv.get_f32("CameraScaleZoom").clamp(zlo, zhi);
-                            let zoom_frac = ((zoom - zlo) / (zhi - zlo).max(0.01)).clamp(0.0, 1.0);
-                            spawn_radio_slider(
-                                p,
-                                fonts,
-                                art,
-                                "CAMERA ZOOM",
-                                SliderKind::CameraZoom,
-                                zoom_frac,
-                                "In",
-                                "Out",
-                                format!("{:.0}%", zoom * 100.0),
-                                true,
-                                false,
-                                ds,
-                            );
-
-                            spawn_radio_toggle_bar(
-                                p,
-                                fonts,
-                                "WASD Camera Pan",
-                                s.wasd_camera_pan,
-                                if s.wasd_camera_pan { "ON" } else { "OFF" }.into(),
-                                SettingsAction::ToggleWasdCameraPan,
-                                ToggleStyle::Compact,
-                                ds,
-                            );
-
-                            let fov_frac = (s.modern_fov_deg - MODERN_FOV_RANGE_DEG.0)
-                                / (MODERN_FOV_RANGE_DEG.1 - MODERN_FOV_RANGE_DEG.0);
-                            spawn_radio_slider(
-                                p,
-                                fonts,
-                                art,
-                                "MODERN VERTICAL FOV",
-                                SliderKind::ModernFov,
-                                fov_frac,
-                                "In",
-                                "Out",
-                                format!("{:.1}°", s.modern_fov_deg),
-                                true,
-                                false,
-                                ds,
-                            );
-                        },
-                    );
-
-                    // Col 3 — GAME (Exact original Game Speed & Hotkeys dropdown; All Modern / All Legacy live in top Style strip)
-                    spawn_radio_subpanel(row, fonts, art, images, "GAME", ds, |p| {
-                        let (spd_frac, spd_pct, spd_disabled) = match front.battle_speed_info() {
-                            Some((lo, hi, cur)) => {
-                                let frac = ((cur - lo) / (hi - lo).max(0.01)).clamp(0.0, 1.0);
-                                let pct = game_speed_pct(cur);
-                                (frac, pct, false)
-                            }
-                            None => (0.5, 100, true),
-                        };
-                        spawn_radio_slider(
-                            p,
-                            fonts,
-                            art,
-                            "GAME SPEED",
-                            SliderKind::GameSpeed,
-                            spd_frac,
-                            "25%",
-                            "400%",
-                            format!("{spd_pct}%"),
-                            false,
-                            spd_disabled,
-                            ds,
-                        );
-
-                        let hk_ids = front.hotkey_config();
-                        let hk_label = front
-                            .hotkey_configs()
-                            .iter()
-                            .find(|(ids, _)| ids.eq_ignore_ascii_case(&hk_ids))
-                            .map(|(_, name)| name.to_ascii_uppercase())
-                            .unwrap_or_else(|| "STANDARD".to_string());
-                        spawn_radio_dropdown(
-                            p,
-                            fonts,
-                            art,
-                            "Hotkeys",
-                            hk_label,
-                            SettingsDropdownId::Hotkeys,
-                            open_dd_id == Some(SettingsDropdownId::Hotkeys),
-                            true,
-                            false,
-                            ds,
-                        );
-                    });
-                });
-
-            spawn_horizontal_conduit(parent, ds);
-
-            // Bottom Row (58% height): UI | NOTIFICATIONS | AUXILIARIES
-            parent
-                .spawn(Node {
-                    width: Val::Percent(100.0),
-                    flex_grow: 1.0,
-                    flex_direction: FlexDirection::Row,
-                    column_gap: Val::Px((8.0 * ds).round().max(5.0)),
-                    min_height: Val::Px(0.0),
-                    ..default()
-                })
-                .with_children(|row| {
-                    // Col 1 — UI (5 original toggles + Legacy HUD Aspect dropdown + UI Scale slider; User Interface lives in top Style strip)
-                    spawn_radio_subpanel_aligned(
-                        row,
-                        fonts,
-                        art,
-                        images,
-                        "UI",
-                        JustifyContent::SpaceEvenly,
-                        3.0,
-                        ds,
-                        |p| {
-                            spawn_compact_bool_toggle(p, fonts, "Camera Rotation", uv.get_bool("CameraRotate"), SettingsAction::ToggleCameraRotate, ds);
-                            spawn_compact_bool_toggle(p, fonts, "Tooltips", uv.get_bool("UIToolTipsShow"), SettingsAction::ToggleTooltips, ds);
-                            spawn_compact_bool_toggle(p, fonts, "Confirmation Dialogs", uv.get_bool("UIMessageBoxConfirmation"), SettingsAction::ToggleConfirmDialogs, ds);
-                            spawn_compact_bool_toggle(p, fonts, "Auto-Place Structures", uv.get_bool("UIStructureAutoPlacement"), SettingsAction::ToggleStructureAutoPlace, ds);
-                            spawn_compact_bool_toggle(p, fonts, "Names", uv.get_bool("ViewShowVFXObjectName"), SettingsAction::ToggleVfxNames, ds);
-                            let aspect_lbl = if s.legacy_hud_aspect == LegacyHudAspect::Unstretched4x3 {
-                                "4:3 Unstretched"
-                            } else {
-                                "Widescreen Stretch"
-                            };
-                            spawn_radio_dropdown(
-                                p,
-                                fonts,
-                                art,
-                                "Legacy Aspect",
-                                aspect_lbl.to_string(),
-                                SettingsDropdownId::LegacyHudAspect,
-                                open_dd_id == Some(SettingsDropdownId::LegacyHudAspect),
-                                s.legacy_hud_aspect == LegacyHudAspect::Unstretched4x3,
-                                true,
-                                ds,
-                            );
-                            let ui_frac = (s.ui_scale - UI_SCALE_RANGE.0) / (UI_SCALE_RANGE.1 - UI_SCALE_RANGE.0);
-                            spawn_radio_slider(
-                                p,
-                                fonts,
-                                art,
-                                "UI SCALE",
-                                SliderKind::UiScale,
-                                ui_frac,
-                                "75%",
-                                "150%",
-                                format!("{:.0}%", s.ui_scale * 100.0),
-                                true,
-                                false,
-                                ds,
-                            );
-                        },
-                    );
-
-                    // Col 2 — NOTIFICATIONS (exact original order: Engagement, Audio Only [indented], Production, Siege)
-                    spawn_radio_subpanel_aligned(
-                        row,
-                        fonts,
-                        art,
-                        images,
-                        "NOTIFICATIONS",
-                        JustifyContent::FlexStart,
-                        8.0,
-                        ds,
-                        |p| {
-                            let engagement_on = uv.get_bool("UIEventFilterEngagement");
-                            spawn_bool_radio_toggle(p, fonts, "Engagement", engagement_on, SettingsAction::ToggleEventEngagement, ds);
-                            spawn_radio_toggle_bar(
-                                p,
-                                fonts,
-                                "Audio Only",
-                                !uv.get_bool("UIEventFilterEngagementMessages"),
-                                if !uv.get_bool("UIEventFilterEngagementMessages") { "ON" } else { "OFF" }.into(),
-                                SettingsAction::ToggleEventEngagementAudioOnly,
-                                if engagement_on {
-                                    ToggleStyle::Indented
-                                } else {
-                                    ToggleStyle::IndentedMuted
-                                },
-                                ds,
-                            );
-                            spawn_bool_radio_toggle(p, fonts, "Production", uv.get_bool("UIEventFilterProduction"), SettingsAction::ToggleEventProduction, ds);
-                            spawn_bool_radio_toggle(p, fonts, "Siege", uv.get_bool("UIEventFilterSiege"), SettingsAction::ToggleEventSiege, ds);
-                        },
-                    );
-
-                    // Col 3 — AUXILIARIES (exact original order + Clamp Mouse)
-                    spawn_radio_subpanel_aligned(
-                        row,
-                        fonts,
-                        art,
-                        images,
-                        "AUXILIARIES",
-                        JustifyContent::FlexStart,
-                        8.0,
-                        ds,
-                        |p| {
-                            spawn_bool_radio_toggle(p, fonts, "Damage Numbers", uv.get_bool("ViewShowDamage"), SettingsAction::ToggleDamageNumbers, ds);
-                            spawn_bool_radio_toggle(p, fonts, "Supply Border", uv.get_bool("ViewShowZoneFriendlySupply"), SettingsAction::ToggleSupplyBorder, ds);
-                            spawn_bool_radio_toggle(p, fonts, "Elapsed Game Time", uv.get_bool("ViewShowElapsedGameTime"), SettingsAction::ToggleElapsedTime, ds);
-                            spawn_bool_radio_toggle(p, fonts, "Clamp Mouse", s.clamp_mouse, SettingsAction::ToggleClampMouse, ds);
-                        },
-                    );
-                });
-        }
-
-        // =====================================================================
-        // TAB 2: VIDEO (Exact original video_page Basic + 9 Advanced UVars + Modern Graphics!)
-        // =====================================================================
-        SettingsTab::Video => {
-            // Top Row (29% height): BASIC — RESOLUTION & DISPLAY (full-width 2-column sub-panel)
-            parent
-                .spawn(Node {
-                    width: Val::Percent(100.0),
-                    height: Val::Percent(29.0),
-                    flex_direction: FlexDirection::Row,
-                    min_height: Val::Px(0.0),
-                    ..default()
-                })
-                .with_children(|row| {
-                    spawn_radio_subpanel(row, fonts, art, images, "BASIC  —  RESOLUTION & DISPLAY", ds, |p| {
-                        p.spawn(Node {
-                            width: Val::Percent(100.0),
-                            flex_grow: 1.0,
-                            flex_direction: FlexDirection::Row,
-                            column_gap: Val::Px((14.0 * ds).round().max(8.0)),
-                            align_items: AlignItems::Stretch,
-                            ..default()
-                        })
-                        .with_children(|cols| {
-                            // Left column: Resolution dropdown, Graphics Preset dropdown, V-Sync toggle (Graphics Engine lives in top Style strip)
-                            cols.spawn(Node {
-                                flex_grow: 1.0,
-                                flex_basis: Val::Px(0.0),
-                                flex_direction: FlexDirection::Column,
-                                justify_content: JustifyContent::SpaceEvenly,
-                                row_gap: Val::Px((4.0 * ds).round().max(2.0)),
-                                ..default()
-                            })
-                            .with_children(|left| {
-                                let (rw, rh) = front.current_resolution();
-                                spawn_radio_dropdown(
-                                    left,
-                                    fonts,
-                                    art,
-                                    "Resolution",
-                                    format!("{rw}×{rh}"),
-                                    SettingsDropdownId::Resolution,
-                                    open_dd_id == Some(SettingsDropdownId::Resolution),
-                                    true,
-                                    true,
-                                    ds,
-                                );
-                                spawn_radio_dropdown(
-                                    left,
-                                    fonts,
-                                    art,
-                                    "Graphics Preset",
-                                    s.graphics_preset.label().to_ascii_uppercase(),
-                                    SettingsDropdownId::GraphicsPreset,
-                                    open_dd_id == Some(SettingsDropdownId::GraphicsPreset),
-                                    s.graphics_preset >= GraphicsPreset::High,
-                                    true,
-                                    ds,
-                                );
-                                spawn_compact_bool_toggle(left, fonts, "V-Sync", s.vsync, SettingsAction::ToggleVsync, ds);
-                            });
-
-                            // Right column: Window Mode dropdown, FPS Limit dropdown, Brightness slider
-                            cols.spawn(Node {
-                                flex_grow: 1.0,
-                                flex_basis: Val::Px(0.0),
-                                flex_direction: FlexDirection::Column,
-                                justify_content: JustifyContent::SpaceEvenly,
-                                row_gap: Val::Px((4.0 * ds).round().max(2.0)),
-                                ..default()
-                            })
-                            .with_children(|right| {
-                                let wm_short = match s.window_mode {
-                                    WindowDisplayMode::Windowed => "WINDOWED",
-                                    WindowDisplayMode::BorderlessFullscreen => "BORDERLESS",
-                                    WindowDisplayMode::Fullscreen => "FULLSCREEN",
-                                };
-                                spawn_radio_dropdown(
-                                    right,
-                                    fonts,
-                                    art,
-                                    "Window Mode",
-                                    wm_short.to_string(),
-                                    SettingsDropdownId::WindowMode,
-                                    open_dd_id == Some(SettingsDropdownId::WindowMode),
-                                    s.window_mode != WindowDisplayMode::Windowed,
-                                    true,
-                                    ds,
-                                );
-                                let fps_label = if s.fps_limit == 0 {
-                                    "UNCAPPED".to_string()
-                                } else {
-                                    format!("{} FPS", s.fps_limit)
-                                };
-                                spawn_radio_dropdown(
-                                    right,
-                                    fonts,
-                                    art,
-                                    "FPS Limit",
-                                    fps_label,
-                                    SettingsDropdownId::FpsLimit,
-                                    open_dd_id == Some(SettingsDropdownId::FpsLimit),
-                                    s.fps_limit == 0,
-                                    true,
-                                    ds,
-                                );
-                                let br_frac = (s.brightness - BRIGHTNESS_RANGE.0)
-                                    / (BRIGHTNESS_RANGE.1 - BRIGHTNESS_RANGE.0);
-                                spawn_radio_slider(
-                                    right,
-                                    fonts,
-                                    art,
-                                    "BRIGHTNESS",
-                                    SliderKind::Brightness,
-                                    br_frac,
-                                    "Dark",
-                                    "Bright",
-                                    format!("{:.0}%", s.brightness * 100.0),
-                                    true,
-                                    false,
-                                    ds,
-                                );
-                            });
-                        });
-                    });
-                });
-
-            spawn_horizontal_conduit(parent, ds);
-
-            // Bottom Row (71% height): ADVANCED (ALL 9 original UVars) | MODERN GRAPHICS (all 7 new FX)
-            parent
-                .spawn(Node {
-                    width: Val::Percent(100.0),
-                    flex_grow: 1.0,
-                    flex_direction: FlexDirection::Row,
-                    column_gap: Val::Px((8.0 * ds).round().max(5.0)),
-                    min_height: Val::Px(0.0),
-                    ..default()
-                })
-                .with_children(|row| {
-                    // Left — ADVANCED (exact original video_page() order: all 9 UVars!)
-                    spawn_radio_subpanel_aligned(
-                        row,
-                        fonts,
-                        art,
-                        images,
-                        "ADVANCED",
-                        JustifyContent::SpaceEvenly,
-                        2.5,
-                        ds,
-                        |p| {
-                            spawn_compact_bool_toggle(p, fonts, "Footsteps", uv.get_bool("RenderDrawFootsteps"), SettingsAction::ToggleFootsteps, ds);
-                            spawn_compact_bool_toggle(p, fonts, "High Quality Terrain", uv.get_bool("TerrainExtraQuality"), SettingsAction::ToggleTerrainHighQuality, ds);
-                            spawn_compact_bool_toggle(p, fonts, "Double Density Terrain", uv.get_i32("TerrainQuadSize") == 1, SettingsAction::ToggleDoubleDensityTerrain, ds);
-                            spawn_compact_bool_toggle(p, fonts, "Trilinear Filtering", uv.get_bool("TerrainTrilinearFilter"), SettingsAction::ToggleTrilinearFiltering, ds);
-
-                            let lod = uv.get_i32("RenderLODShadows").clamp(0, 3);
-                            let lod_label = match lod {
-                                0 => "NONE",
-                                1 => "LOW",
-                                2 => "MED",
-                                _ => "HIGH",
-                            };
-                            spawn_radio_slider(
-                                p,
-                                fonts,
-                                art,
-                                "SHADOWS LOD",
-                                SliderKind::ShadowsLod,
-                                (lod as f32) / 3.0,
-                                "None",
-                                "High",
-                                lod_label.to_string(),
-                                true,
-                                false,
-                                ds,
-                            );
-
-                            let pcg = uv.get_f32("ParticleGeneratePCG").clamp(0.0, 1.0);
-                            spawn_radio_slider(
-                                p,
-                                fonts,
-                                art,
-                                "PARTICLES",
-                                SliderKind::Particles,
-                                pcg,
-                                "None",
-                                "Full",
-                                format!("{:.0}%", (pcg * 100.0).round()),
-                                true,
-                                false,
-                                ds,
-                            );
-
-                            spawn_compact_bool_toggle(p, fonts, "Unit Fog", !uv.get_bool("UnitFogSimplified"), SettingsAction::ToggleUnitFog, ds);
-                            spawn_compact_bool_toggle(p, fonts, "High Quality Textures", uv.get_bool("RendererUseHighQualityTextures"), SettingsAction::ToggleHighQualityTextures, ds);
-                            spawn_compact_bool_toggle(p, fonts, "Decals", !uv.get_bool("PerformanceDisableDecals"), SettingsAction::ToggleDecals, ds);
-                        },
-                    );
-
-                    // Right — MODERN GRAPHICS (all 7 Modern HDR/PBR features)
-                    spawn_radio_subpanel_aligned(
-                        row,
-                        fonts,
-                        art,
-                        images,
-                        "MODERN GRAPHICS",
-                        JustifyContent::SpaceEvenly,
-                        5.0,
-                        ds,
-                        |p| {
-                            spawn_radio_dropdown(
-                                p,
-                                fonts,
-                                art,
-                                "Anti-Aliasing",
-                                s.aa_mode.label().to_ascii_uppercase(),
-                                SettingsDropdownId::AntiAliasing,
-                                open_dd_id == Some(SettingsDropdownId::AntiAliasing),
-                                s.aa_mode != AaMode::Off,
-                                false,
-                                ds,
-                            );
-                            spawn_bool_radio_toggle(p, fonts, "Dynamic Soft Shadows", s.dynamic_shadows, SettingsAction::ToggleDynamicShadows, ds);
-                            spawn_bool_radio_toggle(p, fonts, "SSAO (Ambient Occlusion)", s.ssao, SettingsAction::ToggleSsao, ds);
-                            spawn_bool_radio_toggle(p, fonts, "HDR Physical Bloom", s.bloom, SettingsAction::ToggleBloom, ds);
-                            spawn_bool_radio_toggle(p, fonts, "Night Lights & Headlights", s.night_lights, SettingsAction::ToggleNightLights, ds);
-                            spawn_bool_radio_toggle(p, fonts, "Reflections (SSR)", s.ray_tracing_reflections, SettingsAction::ToggleRayTracing, ds);
-                            spawn_bool_radio_toggle(p, fonts, "Volumetric Atmosphere", s.volumetric_atmosphere, SettingsAction::ToggleAtmosphere, ds);
-                        },
-                    );
-                });
-        }
-
-        // =====================================================================
-        // TAB 3: AUDIO (Exact original audio_page order: VOLUME Left | SOUNDS Right)
-        // =====================================================================
-        SettingsTab::Audio => {
-            let main_v = uv.get_f32("AudioMainVolume").clamp(0.0, 1.0);
-            let fx_v = uv.get_f32("Audio2DVolume").clamp(0.0, 1.0);
-            let sp_v = uv.get_f32("AudioSpeechVolume").clamp(0.0, 1.0);
-            let mu_v = uv.get_f32("AudioMusicVolume").clamp(0.0, 1.0);
-
-            parent
-                .spawn(Node {
-                    width: Val::Percent(100.0),
-                    flex_grow: 1.0,
-                    flex_direction: FlexDirection::Row,
-                    column_gap: Val::Px((8.0 * ds).round().max(5.0)),
-                    min_height: Val::Px(0.0),
-                    ..default()
-                })
-                .with_children(|cols| {
-                    // Left — VOLUME (exact original 4-slider stack!)
-                    spawn_radio_subpanel(cols, fonts, art, images, "VOLUME", ds, |p| {
-                        spawn_radio_slider(p, fonts, art, "MAIN VOLUME", SliderKind::AudioMain, main_v, "0%", "100%", format!("{:.0}%", main_v * 100.0), false, false, ds);
-                        spawn_radio_slider(p, fonts, art, "FX VOLUME", SliderKind::AudioFx, fx_v, "0%", "100%", format!("{:.0}%", fx_v * 100.0), false, false, ds);
-                        spawn_radio_slider(p, fonts, art, "SPEECH VOLUME", SliderKind::AudioSpeech, sp_v, "0%", "100%", format!("{:.0}%", sp_v * 100.0), false, false, ds);
-                        spawn_radio_slider(p, fonts, art, "MUSIC VOLUME", SliderKind::AudioMusic, mu_v, "0%", "100%", format!("{:.0}%", mu_v * 100.0), false, false, ds);
-                    });
-
-                    // Right column: Top SOUNDS (original 2 toggles) + Bottom FIELD RADIO BUS LEVELS (read-only VU meters)
-                    cols.spawn(Node {
-                        flex_grow: 1.0,
-                        flex_basis: Val::Px(0.0),
-                        height: Val::Percent(100.0),
-                        flex_direction: FlexDirection::Column,
-                        row_gap: Val::Px((6.0 * ds).round().max(4.0)),
-                        min_height: Val::Px(0.0),
-                        ..default()
-                    })
-                    .with_children(|right| {
-                        right
-                            .spawn(Node {
-                                width: Val::Percent(100.0),
-                                height: Val::Percent(44.0),
-                                ..default()
-                            })
-                            .with_children(|top| {
-                                spawn_radio_subpanel_aligned(
-                                    top,
-                                    fonts,
-                                    art,
-                                    images,
-                                    "SOUNDS",
-                                    JustifyContent::FlexStart,
-                                    10.0,
-                                    ds,
-                                    |p| {
-                                        spawn_bool_radio_toggle(p, fonts, "Unit Acknowledgement", uv.get_bool("UnitAcknowledgement"), SettingsAction::ToggleUnitAck, ds);
-                                        spawn_bool_radio_toggle(p, fonts, "Chat Sounds", uv.get_bool("UIEventFilterChatSound"), SettingsAction::ToggleEventChatSound, ds);
-                                    },
-                                );
-                            });
-
-                        spawn_horizontal_conduit(right, ds);
-
-                        right
-                            .spawn(Node {
-                                width: Val::Percent(100.0),
-                                flex_grow: 1.0,
-                                min_height: Val::Px(0.0),
-                                ..default()
-                            })
-                            .with_children(|bot| {
-                                spawn_radio_subpanel(bot, fonts, art, images, "FIELD RADIO OUTPUT LEVELS", ds, |p| {
-                                    for (name, level) in [
-                                        ("MAIN OUTPUT BUS", main_v),
-                                        ("FX & WEAPONS BUS", fx_v),
-                                        ("SPEECH CHANNEL", sp_v),
-                                        ("MUSIC SCORE BUS", mu_v),
-                                    ] {
-                                        spawn_audio_meter_row(p, fonts, name, level, ds);
-                                    }
-                                });
-                            });
-                    });
-                });
-        }
-
-        // =====================================================================
-        // TAB 4: NETWORK (All 4 original network_page panels RESTORED!)
-        // =====================================================================
-        SettingsTab::Network => {
-            // Top Row (30% height): INTERNET | LAN
-            parent
-                .spawn(Node {
-                    width: Val::Percent(100.0),
-                    height: Val::Percent(30.0),
-                    flex_direction: FlexDirection::Row,
-                    column_gap: Val::Px((8.0 * ds).round().max(5.0)),
-                    min_height: Val::Px(0.0),
-                    ..default()
-                })
-                .with_children(|row| {
-                    // Top-Left — INTERNET
-                    spawn_radio_subpanel(row, fonts, art, images, "INTERNET", ds, |p| {
-                        spawn_radio_dropdown(
-                            p,
-                            fonts,
-                            art,
-                            "Connection",
-                            front.network_connection().to_ascii_uppercase(),
-                            SettingsDropdownId::Connection,
-                            open_dd_id == Some(SettingsDropdownId::Connection),
-                            true,
-                            false,
-                            ds,
-                        );
-                        spawn_bool_radio_toggle(
-                            p,
-                            fonts,
-                            "Report Game in Progress",
-                            uv.get_bool("NetworkReportGameInProgress"),
-                            SettingsAction::ToggleReportGameInProgress,
-                            ds,
-                        );
-                    });
-
-                    // Top-Right — LAN
-                    spawn_radio_subpanel(row, fonts, art, images, "LAN", ds, |p| {
-                        let nick = front.lan_nickname();
-                        p.spawn((
-                            Node {
-                                width: Val::Percent(100.0),
-                                height: Val::Px((32.0 * ds).round().max(24.0)),
-                                flex_direction: FlexDirection::Row,
-                                justify_content: JustifyContent::SpaceBetween,
-                                align_items: AlignItems::Center,
-                                padding: UiRect::horizontal(Val::Px(10.0)),
-                                border: UiRect::all(Val::Px(1.5)),
-                                border_radius: BorderRadius::all(Val::Px(3.0)),
-                                ..default()
-                            },
-                            BackgroundColor(RADIO_TOGGLE_BAR_BG),
-                            BorderColor::all(RADIO_TOGGLE_BORDER),
-                        ))
-                        .with_children(|r| {
-                            r.spawn((Text::new("LAN Nickname"), fonts.label((11.5 * ds).max(9.0)), TextColor(TEXT_IVORY)));
-                            r.spawn((
-                                Node {
-                                    min_width: Val::Px((164.0 * ds).round().max(110.0)),
-                                    height: Val::Px((22.0 * ds).round().max(18.0)),
-                                    padding: UiRect::horizontal(Val::Px(10.0)),
-                                    justify_content: JustifyContent::Center,
-                                    align_items: AlignItems::Center,
-                                    border: UiRect::all(Val::Px(1.0)),
-                                    ..default()
-                                },
-                                BackgroundColor(RADIO_READOUT_BG),
-                                BorderColor::all(theme::BRONZE_RIM),
-                            ))
-                            .with_children(|v| {
-                                v.spawn((
-                                    Text::new(nick),
-                                    fonts.mono((11.0 * ds).max(9.0)),
-                                    TextColor(theme::GOLD_BRIGHT),
-                                    text_shadow_soft(),
-                                ));
-                            });
-                        });
-
-                        p.spawn((
-                            Node {
-                                width: Val::Percent(100.0),
-                                padding: UiRect::axes(Val::Px(10.0), Val::Px((6.0 * ds).round().max(4.0))),
-                                border: UiRect::left(Val::Px(3.0)),
-                                ..default()
-                            },
-                            BackgroundColor(Color::srgba(0.045, 0.055, 0.046, 0.82)),
-                            BorderColor::all(theme::GOLD_BRASS),
-                        ))
-                        .with_children(|note| {
-                            note.spawn((
-                                Text::new("Active LAN & Skirmish profile callsign (editable in LAN Lobby)."),
-                                fonts.body((10.5 * ds).max(8.5)),
-                                TextColor(TEXT_WARM_SUB),
-                            ));
-                        });
-                    });
-                });
-
-            spawn_horizontal_conduit(parent, ds);
-
-            // Bottom Row (70% height): CHAT | GAME BROWSER
-            parent
-                .spawn(Node {
-                    width: Val::Percent(100.0),
-                    flex_grow: 1.0,
-                    flex_direction: FlexDirection::Row,
-                    column_gap: Val::Px((8.0 * ds).round().max(5.0)),
-                    min_height: Val::Px(0.0),
-                    ..default()
-                })
-                .with_children(|row| {
-                    // Bottom-Left — CHAT
-                    spawn_radio_subpanel_aligned(
-                        row,
-                        fonts,
-                        art,
-                        images,
-                        "CHAT",
-                        JustifyContent::SpaceEvenly,
-                        5.0,
-                        ds,
-                        |p| {
-                            let (alo, ahi, _) = afk_range_step(front);
-                            let afk_v = (uv.get_i32("AFKTime") as f32).clamp(alo, ahi);
-                            let afk_frac = ((afk_v - alo) / (ahi - alo).max(1.0)).clamp(0.0, 1.0);
-                            spawn_radio_slider(
-                                p,
-                                fonts,
-                                art,
-                                "AFK TIME",
-                                SliderKind::NetworkAfkTime,
-                                afk_frac,
-                                &format!("{}", alo as i32),
-                                &format!("{}", ahi as i32),
-                                format!("{}s", afk_v.round() as i32),
-                                false,
-                                false,
-                                ds,
-                            );
-                            spawn_bool_radio_toggle(p, fonts, "Buddy", uv.get_bool("UIMessageFilterBuddy"), SettingsAction::ToggleMsgFilterBuddy, ds);
-                            spawn_bool_radio_toggle(p, fonts, "Chat", uv.get_bool("UIMessageFilterChat"), SettingsAction::ToggleMsgFilterChat, ds);
-                            spawn_bool_radio_toggle(p, fonts, "AFK", uv.get_bool("UIMessageFilterAFK"), SettingsAction::ToggleMsgFilterAfk, ds);
-                            spawn_bool_radio_toggle(p, fonts, "Player Join / Leave", uv.get_bool("UIMessageFilterPlayerJoinLeave"), SettingsAction::ToggleMsgFilterJoinLeave, ds);
-                        },
-                    );
-
-                    // Bottom-Right — GAME BROWSER
-                    spawn_radio_subpanel_aligned(
-                        row,
-                        fonts,
-                        art,
-                        images,
-                        "GAME BROWSER",
-                        JustifyContent::SpaceEvenly,
-                        3.5,
-                        ds,
-                        |p| {
-                            spawn_compact_bool_toggle(p, fonts, "Different Version", !uv.get_bool("NetworkFilterSameVersion"), SettingsAction::ToggleBrowserDiffVersion, ds);
-                            spawn_compact_bool_toggle(p, fonts, "Different Group Room", !uv.get_bool("NetworkFilterSameGroupRoom"), SettingsAction::ToggleBrowserDiffGroupRoom, ds);
-                            spawn_compact_bool_toggle(p, fonts, "Full Games", !uv.get_bool("NetworkFilterFullGames"), SettingsAction::ToggleBrowserFullGames, ds);
-                            spawn_compact_bool_toggle(p, fonts, "Games in Progress", !uv.get_bool("NetworkFilterPlayingGames"), SettingsAction::ToggleBrowserInProgress, ds);
-                            spawn_compact_bool_toggle(p, fonts, "Different Language", !uv.get_bool("NetworkFilterSameLanguage"), SettingsAction::ToggleBrowserDiffLanguage, ds);
-                            let auto_refresh = uv.get_bool("NetworkAutoRefresh");
-                            spawn_compact_bool_toggle(p, fonts, "Auto Refresh", auto_refresh, SettingsAction::ToggleBrowserAutoRefresh, ds);
-
-                            let (rlo, rhi, _) = refresh_range_step(front);
-                            let ref_v = (uv.get_i32("NetworkRefreshTime") as f32).clamp(rlo, rhi);
-                            let ref_frac = ((ref_v - rlo) / (rhi - rlo).max(1.0)).clamp(0.0, 1.0);
-                            spawn_radio_slider(
-                                p,
-                                fonts,
-                                art,
-                                "REFRESH TIME",
-                                SliderKind::NetworkRefreshTime,
-                                ref_frac,
-                                &format!("{}", rlo as i32),
-                                &format!("{}", rhi as i32),
-                                format!("{}s", ref_v.round() as i32),
-                                true,
-                                !auto_refresh,
-                                ds,
-                            );
-                        },
-                    );
-                });
-        }
-
-        // =====================================================================
-        // TAB 5: WORLD WAR II (All original metagame_page panels RESTORED!)
-        // =====================================================================
-        SettingsTab::WorldWarII => {
-            parent
-                .spawn(Node {
-                    width: Val::Percent(100.0),
-                    flex_grow: 1.0,
-                    flex_direction: FlexDirection::Row,
-                    column_gap: Val::Px((8.0 * ds).round().max(5.0)),
-                    min_height: Val::Px(0.0),
-                    ..default()
-                })
-                .with_children(|cols| {
-                    // Left — MESSAGE FILTERS (all 4 original MetaGame message filter toggles)
-                    spawn_radio_subpanel_aligned(
-                        cols,
-                        fonts,
-                        art,
-                        images,
-                        "MESSAGE FILTERS",
-                        JustifyContent::FlexStart,
-                        10.0,
-                        ds,
-                        |p| {
-                            spawn_bool_radio_toggle(p, fonts, "Generic", uv.get_bool("UIMessageFilterMetaGameGeneric"), SettingsAction::ToggleMgFilterGeneric, ds);
-                            spawn_bool_radio_toggle(p, fonts, "Movement", uv.get_bool("UIMessageFilterMetaGameMovement"), SettingsAction::ToggleMgFilterMovement, ds);
-                            spawn_bool_radio_toggle(p, fonts, "Purchases", uv.get_bool("UIMessageFilterMetaGamePurchases"), SettingsAction::ToggleMgFilterPurchases, ds);
-                            spawn_bool_radio_toggle(p, fonts, "Battles", uv.get_bool("UIMessageFilterMetaGameBattles"), SettingsAction::ToggleMgFilterBattles, ds);
-
-                            p.spawn((
-                                Node {
-                                    width: Val::Percent(100.0),
-                                    margin: UiRect::top(Val::Px((12.0 * ds).round().max(6.0))),
-                                    padding: UiRect::axes(Val::Px(12.0), Val::Px((9.0 * ds).round().max(5.0))),
-                                    border: UiRect::left(Val::Px(3.0)),
-                                    ..default()
-                                },
-                                BackgroundColor(Color::srgba(0.045, 0.055, 0.046, 0.82)),
-                                BorderColor::all(theme::GOLD_BRASS),
-                            ))
-                            .with_children(|note| {
-                                note.spawn((
-                                    Text::new("Controls event ticker notifications and strategic map overlays during the World War II global campaign."),
-                                    fonts.body((11.0 * ds).max(8.8)),
-                                    TextColor(TEXT_WARM_SUB),
-                                ));
-                            });
-                        },
-                    );
-
-                    // Right — WORLD WAR II OPTIONS (all 7 original MetaGame options toggles)
-                    spawn_radio_subpanel_aligned(
-                        cols,
-                        fonts,
-                        art,
-                        images,
-                        "WORLD WAR II OPTIONS",
-                        JustifyContent::FlexStart,
-                        9.0,
-                        ds,
-                        |p| {
-                            spawn_bool_radio_toggle(p, fonts, "Show Movement", uv.get_bool("MetaGameViewShowVFXMovement"), SettingsAction::ToggleMgShowMovement, ds);
-                            spawn_bool_radio_toggle(p, fonts, "Show Object Names", uv.get_bool("MetaGameViewShowVFXObjectName"), SettingsAction::ToggleMgShowObjectNames, ds);
-                            spawn_bool_radio_toggle(p, fonts, "Show Movement Arrows", uv.get_bool("MetaGameViewShowVFXArrows"), SettingsAction::ToggleMgShowArrows, ds);
-                            spawn_bool_radio_toggle(p, fonts, "UI Help Popups", uv.get_bool("MetaGameUIShowHelpPopup"), SettingsAction::ToggleMgHelpPopups, ds);
-                            spawn_bool_radio_toggle(p, fonts, "Fast Strategic AI", uv.get_bool("MetaGameUIFastMGAI"), SettingsAction::ToggleMgFastAi, ds);
-                            spawn_bool_radio_toggle(p, fonts, "Computer Quick Battle", uv.get_bool("MetaGameUIComputerQuickBattle"), SettingsAction::ToggleMgComputerQuickBattle, ds);
-                            spawn_bool_radio_toggle(p, fonts, "Purchase Confirmation", uv.get_bool("MetaGameUIPurchaseConfirm"), SettingsAction::ToggleMgPurchaseConfirm, ds);
-                        },
-                    );
-                });
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ToggleStyle {
-    Standard,
-    Compact,
-    Indented,
-    IndentedMuted,
+/// A slider that cannot be moved now.
+fn still_slider(k: &Kit, p: &mut ChildSpawnerCommands, frac: f32) {
+    p.spawn(Node { width: k.px(TRACK), height: k.px(30.0), flex_shrink: 0.0, ..default() }).with_children(|t| {
+        let mut piece = |left: Val, top: f32, width: Val, height: f32, back: f32, color: Color| {
+            t.spawn((Node { position_type: PositionType::Absolute, left, top: k.px(top), width, height: k.px(height), margin: UiRect::left(k.px(-back)), ..default() }, BackgroundColor(color)));
+        };
+        piece(Val::ZERO, 12.0, Val::Percent(100.0), 6.0, 0.0, Color::srgb_u8(0x2F, 0x29, 0x21));
+        piece(Val::ZERO, 12.0, Val::Percent(frac * 100.0), 6.0, 0.0, Color::srgb_u8(0x7B, 0x70, 0x57));
+        piece(Val::Percent(frac * 100.0), 0.0, k.px(14.0), 30.0, 7.0, Color::srgb_u8(0x90, 0x8A, 0x80));
+    });
 }
 
-fn spawn_bool_radio_toggle(
-    parent: &mut ChildSpawnerCommands,
-    fonts: &ModernFonts,
-    label: &str,
-    on: bool,
-    action: SettingsAction,
-    ds: f32,
-) {
-    spawn_radio_toggle_bar(
-        parent,
-        fonts,
-        label,
-        on,
-        if on { "ON" } else { "OFF" }.into(),
-        action,
-        ToggleStyle::Standard,
-        ds,
-    );
-}
-
-fn spawn_compact_bool_toggle(
-    parent: &mut ChildSpawnerCommands,
-    fonts: &ModernFonts,
-    label: &str,
-    on: bool,
-    action: SettingsAction,
-    ds: f32,
-) {
-    spawn_radio_toggle_bar(
-        parent,
-        fonts,
-        label,
-        on,
-        if on { "ON" } else { "OFF" }.into(),
-        action,
-        ToggleStyle::Compact,
-        ds,
-    );
-}
-
-/// Iconic Axis & Allies illuminated amber-dot mechanical toggle bar (`names1-options-speed.png`).
-#[allow(clippy::too_many_arguments)]
-fn spawn_radio_toggle_bar(
-    parent: &mut ChildSpawnerCommands,
-    fonts: &ModernFonts,
-    label: &str,
-    lit: bool,
-    value_tag: String,
-    action: SettingsAction,
-    style: ToggleStyle,
-    ds: f32,
-) {
-    let compact = style == ToggleStyle::Compact;
-    let indented = matches!(style, ToggleStyle::Indented | ToggleStyle::IndentedMuted);
-    let muted = style == ToggleStyle::IndentedMuted;
-    let h = ((if compact { 24.5 } else { 29.0 }) * ds).round().max(19.0);
-    let housing_h = ((if compact { 17.5 } else { 20.5 }) * ds).round().max(14.0);
-    let bulb_sz = ((if compact { 10.5 } else { 12.5 }) * ds).max(8.5);
-    let font_sz = ((if compact { 10.8 } else { 11.4 }) * ds).max(8.6);
-
-    parent
-        .spawn((
-            theme::interactive_btn(),
-            Node {
-                width: if indented { Val::Percent(92.0) } else { Val::Percent(100.0) },
-                align_self: if indented { AlignSelf::FlexEnd } else { AlignSelf::Stretch },
-                height: Val::Px(h),
-                flex_shrink: 0.0,
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::Center,
-                padding: UiRect::new(Val::Px(4.0), Val::Px(8.0), Val::Px(0.0), Val::Px(0.0)),
-                border: UiRect::all(Val::Px(1.3)),
-                border_radius: BorderRadius::all(Val::Px(3.0)),
-                ..default()
-            },
-            BackgroundColor(RADIO_TOGGLE_BAR_BG),
-            BorderColor::all(if muted { ROW_BORDER_STEEL } else { RADIO_TOGGLE_BORDER }),
-            SettingsBtnVisual::RadioToggle,
-            action,
-        ))
-        .with_children(|bar| {
-            // Left Mechanical Switch Housing: lever stud + illuminated amber/dark glass lens
-            bar.spawn((
-                Node {
-                    width: Val::Px((38.0 * ds).round().max(28.0)),
-                    height: Val::Px(housing_h),
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::Center,
-                    justify_content: JustifyContent::SpaceEvenly,
-                    padding: UiRect::horizontal(Val::Px(2.0)),
-                    border_radius: BorderRadius::all(Val::Px(2.0)),
-                    border: UiRect::all(Val::Px(1.0)),
-                    ..default()
-                },
-                BackgroundColor(RADIO_SWITCH_HOUSING),
-                BorderColor::all(theme::BORDER_DARK),
-            ))
-            .with_children(|sw| {
-                // Steel Toggle Lever Cap
-                let stud_sz = (8.5 * ds).max(6.0);
-                sw.spawn((
-                    Node {
-                        width: Val::Px(stud_sz),
-                        height: Val::Px(stud_sz),
-                        border_radius: BorderRadius::MAX,
-                        border: UiRect::all(Val::Px(1.0)),
-                        ..default()
-                    },
-                    BackgroundColor(if lit && !muted {
-                        Color::srgb(0.84, 0.85, 0.82)
-                    } else {
-                        Color::srgb(0.55, 0.56, 0.54)
-                    }),
-                    BorderColor::all(theme::BORDER_DARK),
-                ));
-
-                // Indicator Bulb (Warm Amber Filament Glow when ON, Dark Glass Lens when OFF)
-                if lit && !muted {
-                    sw.spawn((
-                        Node {
-                            width: Val::Px(bulb_sz),
-                            height: Val::Px(bulb_sz),
-                            border_radius: BorderRadius::MAX,
-                            border: UiRect::all(Val::Px(1.0)),
-                            justify_content: JustifyContent::Center,
-                            align_items: AlignItems::Center,
-                            ..default()
-                        },
-                        BackgroundColor(RADIO_AMBER_GLOW),
-                        BorderColor::all(Color::srgb(0.45, 0.25, 0.08)),
-                        BoxShadow::new(
-                            Color::srgba(0.98, 0.65, 0.16, 0.72),
-                            Val::Px(0.0),
-                            Val::Px(0.0),
-                            Val::Px(2.0),
-                            Val::Px(4.0),
-                        ),
-                    ))
-                    .with_children(|lamp| {
-                        lamp.spawn((
-                            Node {
-                                width: Val::Px((bulb_sz * 0.36).max(3.0)),
-                                height: Val::Px((bulb_sz * 0.36).max(3.0)),
-                                border_radius: BorderRadius::MAX,
-                                ..default()
-                            },
-                            BackgroundColor(RADIO_AMBER_CORE),
-                        ));
-                    });
-                } else {
-                    sw.spawn((
-                        Node {
-                            width: Val::Px(bulb_sz),
-                            height: Val::Px(bulb_sz),
-                            border_radius: BorderRadius::MAX,
-                            border: UiRect::all(Val::Px(1.0)),
-                            ..default()
-                        },
-                        BackgroundColor(RADIO_BULB_OFF),
-                        BorderColor::all(theme::BORDER_DARK),
-                    ));
+/// The two arrows between a slider and its figure, one small step up or down.
+fn slider_steps(k: &Kit, p: &mut ChildSpawnerCommands, kind: SliderKind) {
+    p.spawn((
+        Node { position_type: PositionType::Absolute, left: k.px(-8.0), top: Val::ZERO, width: k.px(19.0), height: k.px(ROW), justify_content: JustifyContent::Center, ..k.column(2.0) },
+        SliderSteps(kind),
+        Visibility::Hidden,
+    ))
+    .with_children(|c| {
+        for step in [1.0, -1.0] {
+            c.spawn((look::lamp(k.art, false), Node { width: k.px(19.0), height: k.px(17.0), align_items: AlignItems::Center, justify_content: JustifyContent::Center, ..default() }, SettingsAction::StepSlider(kind, step))).with_children(|b| {
+                let mut arrow = b.spawn(look::icon(k.art, k.s, "f_down", 11.0, look::WEB));
+                if step > 0.0 {
+                    arrow.insert(UiTransform::from_rotation(Rot2::PI));
                 }
             });
-
-            // Label
-            bar.spawn(Node {
-                flex_grow: 1.0,
-                margin: UiRect::left(Val::Px((7.0 * ds).round().max(4.0))),
-                overflow: Overflow::clip_x(),
-                ..default()
-            })
-            .with_children(|txt| {
-                txt.spawn((
-                    Text::new(label),
-                    fonts.label(font_sz),
-                    TextLayout::new(Justify::Left, LineBreak::NoWrap),
-                    TextColor(if muted {
-                        TEXT_WARM_MUTED
-                    } else if lit {
-                        TEXT_IVORY_BRIGHT
-                    } else {
-                        TEXT_WARM_SUB
-                    }),
-                    text_shadow_soft(),
-                ));
-            });
-
-            // Right Status Tag
-            bar.spawn((
-                Text::new(value_tag),
-                fonts.mono(((if compact { 9.2 } else { 9.8 }) * ds).max(7.6)),
-                TextLayout::new(Justify::Right, LineBreak::NoWrap),
-                TextColor(if muted {
-                    TEXT_WARM_MUTED
-                } else if lit {
-                    theme::GOLD_BRIGHT
-                } else {
-                    TEXT_WARM_MUTED
-                }),
-                text_shadow_soft(),
-            ));
-        });
-}
-
-/// Authentic Axis & Allies recessed bronze dropdown trigger with right-side golden caret cap.
-#[allow(clippy::too_many_arguments)]
-fn spawn_radio_dropdown(
-    parent: &mut ChildSpawnerCommands,
-    fonts: &ModernFonts,
-    art: &RemasterArt,
-    label: &str,
-    value: String,
-    id: SettingsDropdownId,
-    open: bool,
-    highlighted: bool,
-    compact: bool,
-    ds: f32,
-) {
-    let h = ((if compact { 25.5 } else { 29.0 }) * ds).round().max(20.0);
-    let box_h = ((if compact { 20.0 } else { 22.0 }) * ds).round().max(16.0);
-    let box_w = (152.0 * ds).round().max(112.0);
-    parent
-        .spawn((
-            Node {
-                width: Val::Percent(100.0),
-                height: Val::Px(h),
-                flex_shrink: 0.0,
-                flex_direction: FlexDirection::Row,
-                justify_content: JustifyContent::SpaceBetween,
-                align_items: AlignItems::Center,
-                padding: UiRect::horizontal(Val::Px((7.0 * ds).round().max(5.0))),
-                column_gap: Val::Px(6.0),
-                border: UiRect::all(Val::Px(1.3)),
-                border_radius: BorderRadius::all(Val::Px(3.0)),
-                ..default()
-            },
-            BackgroundColor(RADIO_TOGGLE_BAR_BG),
-            BorderColor::all(RADIO_TOGGLE_BORDER),
-        ))
-        .with_children(|row| {
-            row.spawn((
-                Text::new(label),
-                fonts.label(((if compact { 10.6 } else { 11.2 }) * ds).max(8.5)),
-                TextLayout::new(Justify::Left, LineBreak::NoWrap),
-                TextColor(TEXT_IVORY),
-            ));
-            row.spawn((
-                theme::interactive_btn(),
-                Node {
-                    width: Val::Px(box_w),
-                    height: Val::Px(box_h),
-                    flex_shrink: 0.0,
-                    flex_direction: FlexDirection::Row,
-                    justify_content: JustifyContent::SpaceBetween,
-                    align_items: AlignItems::Center,
-                    padding: UiRect::left(Val::Px((7.0 * ds).round().max(5.0))),
-                    border: UiRect::all(Val::Px(1.2)),
-                    border_radius: BorderRadius::all(Val::Px(2.0)),
-                    overflow: Overflow::clip(),
-                    ..default()
-                },
-                BackgroundColor(if open { RADIO_DROPDOWN_BG_HOVER } else { RADIO_DROPDOWN_BG }),
-                BorderColor::all(if open { theme::GOLD_BRIGHT } else { theme::BRONZE_RIM }),
-                SettingsDropdownTrigger(id),
-            ))
-            .with_children(|trig| {
-                trig.spawn(Node {
-                    flex_grow: 1.0,
-                    overflow: Overflow::clip_x(),
-                    padding: UiRect::right(Val::Px(4.0)),
-                    ..default()
-                })
-                .with_children(|txt| {
-                    txt.spawn((
-                        Text::new(value),
-                        fonts.mono(((if compact { 9.5 } else { 10.0 }) * ds).max(7.6)),
-                        TextLayout::new(Justify::Left, LineBreak::NoWrap),
-                        TextColor(if highlighted { theme::GOLD_BRIGHT } else { TEXT_IVORY }),
-                        text_shadow_soft(),
-                    ));
-                });
-                trig.spawn((
-                    Node {
-                        width: Val::Px(box_h - 2.0),
-                        height: Val::Percent(100.0),
-                        flex_shrink: 0.0,
-                        justify_content: JustifyContent::Center,
-                        align_items: AlignItems::Center,
-                        border: UiRect::left(Val::Px(1.0)),
-                        ..default()
-                    },
-                    BackgroundColor(Color::srgba(0.145, 0.125, 0.088, 0.94)),
-                    BorderColor::all(theme::BRONZE_RIM),
-                ))
-                .with_children(|cap| {
-                    let caret_sz = (12.0 * ds).round().max(9.0);
-                    cap.spawn((
-                        Node { width: Val::Px(caret_sz), height: Val::Px(caret_sz), ..default() },
-                        ImageNode::new(art.dropdown_caret.clone()),
-                        UiTransform::from_rotation(if open { Rot2::PI } else { Rot2::IDENTITY }),
-                    ));
-                });
-            });
-        });
-}
-
-/// Top-layer unclipped floating dropdown menu popup (`GlobalZIndex(220)`).
-#[allow(clippy::too_many_arguments)]
-fn spawn_settings_dropdown_popup(
-    commands: &mut Commands,
-    fonts: &ModernFonts,
-    _art: &RemasterArt,
-    settings: &VisualSettings,
-    front: &Front,
-    id: SettingsDropdownId,
-    trigger_rect: Rect,
-    vp_w: f32,
-    vp_h: f32,
-    ds: f32,
-) -> Entity {
-    let options = settings_dropdown_options(id, settings, front);
-    let row_h = (27.0 * ds).round().max(22.0);
-    let popup_w = trigger_rect.width().max((160.0 * ds).round());
-    let max_popup_h = (vp_h - 24.0).min(360.0);
-    let content_h = options.len() as f32 * row_h;
-    let popup_h = (content_h + 8.0).min(max_popup_h);
-    let visible_h = (popup_h - 8.0).max(row_h);
-    let max_scroll = (content_h - visible_h).max(0.0);
-    let selected_idx = options.iter().position(|o| o.selected).unwrap_or(0);
-    let init_scroll = if max_scroll > 0.5 {
-        let sel_top = selected_idx as f32 * row_h;
-        if sel_top + row_h > visible_h {
-            (sel_top - (visible_h - row_h) * 0.5).clamp(0.0, max_scroll)
-        } else {
-            0.0
         }
-    } else {
-        0.0
-    };
-    let track_h = (visible_h - 2.0).max(16.0);
-    let thumb_h = if max_scroll > 0.5 {
-        ((visible_h / content_h) * track_h).clamp(24.0, track_h)
-    } else {
-        track_h
-    };
+    });
+}
 
-    let below_y = trigger_rect.max.y + 2.0;
-    let top = if below_y + popup_h > vp_h - 12.0 {
-        (trigger_rect.min.y - popup_h - 2.0).max(12.0)
-    } else {
-        below_y
-    };
-    let left = trigger_rect.min.x.clamp(8.0, (vp_w - popup_w - 8.0).max(8.0));
+/// The open list, at the value it belongs to (`at`).
+fn spawn_list(commands: &mut Commands, k: &Kit, id: SettingsDropdownId, at: Rect, options: Vec<DropdownChoice>) -> Entity {
+    let (unit, count) = (k.s.0, options.len().max(1) as f32);
+    let (row, rim) = (ROW * unit, 8.0 * unit);
+    let wide = (250.0 * unit).max(at.width() + 36.0 * unit);
+    let want = count * row + 2.0 * rim;
+    let (below, above) = (k.window.y - at.max.y - 14.0, at.min.y - 14.0);
+    let up = below < want && above > below;
+    let tall = want.min(if up { above } else { below });
+    let seen = tall - 2.0 * rim;
+    let most = (count * row - seen).max(0.0);
+    // The chosen row is to be seen when the list opens.
+    let chosen = options.iter().position(|o| o.selected).unwrap_or(0) as f32;
+    let from = if (chosen + 1.0) * row > seen { (chosen * row - (seen - row) * 0.5).clamp(0.0, most) } else { 0.0 };
 
     let root = commands
         .spawn((
-            Node {
-                position_type: PositionType::Absolute,
-                left: Val::Px(0.0),
-                top: Val::Px(0.0),
-                width: Val::Percent(100.0),
-                height: Val::Percent(100.0),
-                ..default()
-            },
+            Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() },
             GlobalZIndex(220),
             SettingsDropdownPopupRoot,
             ModernUiBlocksWorld,
         ))
         .id();
-
-    commands.entity(root).with_children(|layer| {
-        // Full-screen transparent dismiss backdrop preventing click-through to underlying controls.
-        layer.spawn((
-            theme::interactive_btn(),
-            Node {
-                position_type: PositionType::Absolute,
-                left: Val::Px(0.0),
-                top: Val::Px(0.0),
-                width: Val::Percent(100.0),
-                height: Val::Percent(100.0),
-                ..default()
-            },
-            ZIndex(1),
-            BackgroundColor(Color::NONE),
-            SettingsDropdownDismiss,
-        ));
-
-        // Floating bronze-rimmed option list card with visible scrollbar when overflowing.
-        layer
-            .spawn((
-                Node {
-                    position_type: PositionType::Absolute,
-                    left: Val::Px(left),
-                    top: Val::Px(top),
-                    width: Val::Px(popup_w),
-                    height: Val::Px(popup_h),
-                    padding: UiRect::all(Val::Px(3.0)),
-                    flex_direction: FlexDirection::Row,
-                    column_gap: Val::Px(2.0),
-                    border: UiRect::all(Val::Px(1.5)),
-                    border_radius: BorderRadius::all(Val::Px(3.0)),
-                    overflow: Overflow::clip(),
-                    ..default()
-                },
-                ZIndex(2),
-                BackgroundColor(RADIO_DROPDOWN_POPUP_BG),
-                BorderColor::all(theme::GOLD_BRIGHT),
-                theme::panel_shadow(),
-            ))
-            .with_children(|card| {
-                let mut list_ent = card.spawn((
-                    Node {
-                        flex_grow: 1.0,
-                        height: Val::Percent(100.0),
-                        flex_direction: FlexDirection::Column,
-                        overflow: Overflow::scroll_y(),
-                        ..default()
-                    },
-                    ScrollPosition(Vec2::new(0.0, init_scroll)),
-                ));
-                list_ent.with_children(|list| {
-                    for (idx, choice) in options.into_iter().enumerate() {
-                        list.spawn((
-                            theme::interactive_btn(),
-                            Node {
-                                width: Val::Percent(100.0),
-                                height: Val::Px(row_h),
-                                flex_shrink: 0.0,
-                                flex_direction: FlexDirection::Row,
-                                align_items: AlignItems::Center,
-                                padding: UiRect::horizontal(Val::Px(8.0)),
-                                column_gap: Val::Px(6.0),
-                                border: UiRect::left(Val::Px(if choice.selected { 3.0 } else { 0.0 })),
-                                ..default()
-                            },
-                            BackgroundColor(if choice.selected {
-                                RADIO_DROPDOWN_ITEM_SELECTED
-                            } else {
-                                Color::NONE
-                            }),
-                            BorderColor::all(theme::GOLD_BRIGHT),
-                            SettingsBtnVisual::DropdownItem { selected: choice.selected },
-                            SettingsDropdownOption(id, idx),
-                        ))
-                        .with_children(|item| {
-                            item.spawn((
-                                Text::new(choice.label),
-                                fonts.mono((10.2 * ds).max(8.2)),
-                                TextLayout::new(Justify::Left, LineBreak::NoWrap),
-                                TextColor(if choice.selected {
-                                    theme::GOLD_BRIGHT
-                                } else {
-                                    TEXT_IVORY_BRIGHT
-                                }),
-                                text_shadow_soft(),
-                            ));
+    commands.entity(root).with_children(|p| {
+        // A click beside the list shuts it.
+        p.spawn((interactive_btn(), Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() }, SettingsDropdownDismiss));
+        let node = Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px((at.min.x - 18.0 * unit).clamp(8.0, (k.window.x - wide - 8.0).max(8.0))),
+            top: Val::Px(if up { at.min.y - tall - 6.0 } else { at.max.y + 6.0 }),
+            width: Val::Px(wide),
+            height: Val::Px(tall),
+            padding: UiRect::vertical(Val::Px(rim)),
+            border_radius: BorderRadius::all(k.px(3.0)),
+            flex_direction: FlexDirection::Column,
+            ..default()
+        };
+        p.spawn((k.sheet(250.0), interactive_btn())).insert(node).with_children(|l| {
+            let list = l
+                .spawn((Node { width: Val::Percent(100.0), height: Val::Percent(100.0), flex_direction: FlexDirection::Column, overflow: Overflow::scroll_y(), ..default() }, ScrollPosition(Vec2::new(0.0, from))))
+                .with_children(|l| {
+                    for (i, o) in options.into_iter().enumerate() {
+                        k.line(l, ROW, o.selected, SettingsDropdownOption(id, i), |r| {
+                            k.line_words(r, o.label, o.selected);
                         });
                     }
+                })
+                .id();
+            let mut thumb = None;
+            let thumb_h = (seen / (count * row) * seen).clamp(24.0_f32.min(seen), seen);
+            if most > 0.5 {
+                l.spawn((Node { position_type: PositionType::Absolute, right: k.px(5.0), top: Val::Px(rim), width: k.px(6.0), height: Val::Px(seen), ..default() }, BackgroundColor(look::TROUGH))).with_children(|t| {
+                    let top = super::dropdown_thumb_top(from, most, seen, thumb_h);
+                    thumb = Some(t.spawn((Node { position_type: PositionType::Absolute, top: Val::Px(top), width: Val::Percent(100.0), height: Val::Px(thumb_h), ..default() }, BackgroundColor(look::WEB), super::DropdownScrollThumb)).id());
                 });
-                let list_id = list_ent.id();
-                let mut thumb_entity = None;
-                if max_scroll > 0.5 {
-                    let thumb_top = super::dropdown_thumb_top(init_scroll, max_scroll, track_h, thumb_h);
-                    card.spawn((
-                        Node {
-                            width: Val::Px(8.0),
-                            height: Val::Px(track_h),
-                            flex_shrink: 0.0,
-                            border_radius: BorderRadius::all(Val::Px(3.0)),
-                            ..default()
-                        },
-                        BackgroundColor(Color::srgba(0.035, 0.042, 0.032, 0.94)),
-                    ))
-                    .with_children(|track| {
-                        let te = track
-                            .spawn((
-                                Node {
-                                    position_type: PositionType::Absolute,
-                                    left: Val::Px(1.0),
-                                    right: Val::Px(1.0),
-                                    top: Val::Px(thumb_top),
-                                    height: Val::Px(thumb_h),
-                                    border_radius: BorderRadius::all(Val::Px(3.0)),
-                                    ..default()
-                                },
-                                BackgroundColor(theme::GOLD_BRASS),
-                                super::DropdownScrollThumb,
-                            ))
-                            .id();
-                        thumb_entity = Some(te);
-                    });
-                }
-                card.commands().entity(list_id).insert(super::DropdownScrollList {
-                    max_scroll,
-                    track_h,
-                    thumb_h,
-                    thumb_entity,
-                });
-            });
+            }
+            l.commands().entity(list).insert(super::DropdownScrollList { max_scroll: most, track_h: seen, thumb_h, thumb_entity: thumb });
+        });
     });
-
     root
-}
-
-fn spawn_round_ctl_btn(
-    parent: &mut ChildSpawnerCommands,
-    fonts: &ModernFonts,
-    art: &RemasterArt,
-    glyph: &str,
-    action: SettingsAction,
-    size_px: f32,
-    disabled: bool,
-) {
-    let mut e = parent.spawn((
-        Node {
-            width: Val::Px(size_px),
-            height: Val::Px(size_px),
-            justify_content: JustifyContent::Center,
-            align_items: AlignItems::Center,
-            ..default()
-        },
-        ImageNode::new(art.round_btn_normal.clone())
-            .with_mode(NodeImageMode::Stretch)
-            .with_color(if disabled {
-                Color::srgba(0.60, 0.60, 0.58, 0.80)
-            } else {
-                TINT_NORMAL
-            }),
-    ));
-    if !disabled {
-        e.insert((theme::interactive_btn(), SettingsBtnVisual::Round, action));
-    }
-    e.with_children(|b| {
-        b.spawn((
-            Text::new(glyph),
-            fonts.mono(10.5),
-            TextColor(if disabled { TEXT_WARM_MUTED } else { TEXT_IVORY_BRIGHT }),
-            text_shadow_soft(),
-        ));
-    });
-}
-
-/// Iconic Axis & Allies horizontal metallic radio slider with top title bar and recessed bronze readout.
-#[allow(clippy::too_many_arguments)]
-fn spawn_radio_slider(
-    parent: &mut ChildSpawnerCommands,
-    fonts: &ModernFonts,
-    art: &RemasterArt,
-    title: &str,
-    kind: SliderKind,
-    frac: f32,
-    min_label: &str,
-    max_label: &str,
-    readout: String,
-    compact: bool,
-    disabled: bool,
-    ds: f32,
-) {
-    let frac = frac.clamp(0.0, 1.0);
-    let title_h = ((if compact { 17.0 } else { 20.5 }) * ds).round().max(14.0);
-    let track_h = ((if compact { 17.5 } else { 21.0 }) * ds).round().max(14.0);
-    let btn_sz = ((if compact { 16.0 } else { 18.0 }) * ds).round().max(13.0);
-    let thumb_w = (8.5 * ds).max(6.5);
-    let thumb_h = ((if compact { 15.0 } else { 17.5 }) * ds).round().max(12.0);
-    let (thumb_left_pct, thumb_margin_left) = slider_thumb_placement(frac, thumb_w);
-
-    parent
-        .spawn(Node {
-            width: Val::Percent(100.0),
-            flex_shrink: 0.0,
-            flex_direction: FlexDirection::Column,
-            align_items: AlignItems::Center,
-            row_gap: Val::Px((if compact { 1.5 } else { 3.0 }) * ds),
-            margin: UiRect::vertical(Val::Px((if compact { 0.5 } else { 1.0 }) * ds)),
-            ..default()
-        })
-        .with_children(|wrap| {
-            // Centered Dark Title Bar
-            wrap.spawn((
-                Node {
-                    width: Val::Percent(94.0),
-                    height: Val::Px(title_h),
-                    justify_content: JustifyContent::Center,
-                    align_items: AlignItems::Center,
-                    border: UiRect::all(Val::Px(1.1)),
-                    border_radius: BorderRadius::all(Val::Px(2.0)),
-                    ..default()
-                },
-                BackgroundColor(RADIO_TOGGLE_BAR_BG),
-                BorderColor::all(if disabled { ROW_BORDER_STEEL } else { RADIO_TOGGLE_BORDER }),
-            ))
-            .with_children(|tb| {
-                tb.spawn((
-                    Text::new(title),
-                    fonts.label(((if compact { 9.8 } else { 10.6 }) * ds).max(7.6)),
-                    TextLayout::new(Justify::Center, LineBreak::NoWrap),
-                    TextColor(if disabled { TEXT_WARM_MUTED } else { TEXT_IVORY_BRIGHT }),
-                    text_shadow_soft(),
-                ));
-            });
-
-            // Slider Track Row (Min | - | Recessed Track + Vertical Steel Thumb | + | Max | Readout)
-            wrap.spawn(Node {
-                width: Val::Percent(98.0),
-                height: Val::Px(track_h),
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::Center,
-                column_gap: Val::Px((4.5 * ds).max(3.0)),
-                ..default()
-            })
-            .with_children(|row| {
-                row.spawn((
-                    Text::new(min_label),
-                    fonts.mono(((if compact { 8.8 } else { 9.2 }) * ds).max(7.2)),
-                    TextColor(if disabled { TEXT_WARM_MUTED } else { TEXT_WARM_SUB }),
-                ));
-                spawn_round_ctl_btn(row, fonts, art, "-", SettingsAction::StepSlider(kind, -1.0), btn_sz, disabled);
-
-                // Interactive Click/Drag Recessed Metallic Slot
-                row.spawn((
-                    Node {
-                        flex_grow: 1.0,
-                        height: Val::Px(thumb_h),
-                        align_items: AlignItems::Center,
-                        position_type: PositionType::Relative,
-                        ..default()
-                    },
-                    SliderTrack { kind, disabled },
-                ))
-                .with_children(|tr| {
-                    tr.spawn((
-                        Node {
-                            width: Val::Percent(100.0),
-                            height: Val::Px((5.0 * ds).max(3.5)),
-                            border_radius: BorderRadius::all(Val::Px(2.0)),
-                            border: UiRect::all(Val::Px(1.0)),
-                            ..default()
-                        },
-                        BackgroundColor(Color::srgb(0.038, 0.042, 0.045)),
-                        BorderColor::all(theme::BORDER_STEEL),
-                    ));
-                    tr.spawn((
-                        Node {
-                            position_type: PositionType::Absolute,
-                            left: Val::Px(0.0),
-                            width: Val::Percent(frac * 100.0),
-                            height: Val::Px((5.0 * ds).max(3.5)),
-                            border_radius: BorderRadius::all(Val::Px(2.0)),
-                            ..default()
-                        },
-                        BackgroundColor(if disabled { RADIO_SWITCH_HOUSING } else { theme::GOLD_BRASS }),
-                    ));
-                    tr.spawn((
-                        Node {
-                            position_type: PositionType::Absolute,
-                            left: Val::Percent(thumb_left_pct),
-                            margin: UiRect::left(Val::Px(thumb_margin_left)),
-                            width: Val::Px(thumb_w),
-                            height: Val::Px(thumb_h),
-                            justify_content: JustifyContent::Center,
-                            align_items: AlignItems::Center,
-                            border_radius: BorderRadius::all(Val::Px(2.0)),
-                            border: UiRect::all(Val::Px(1.2)),
-                            ..default()
-                        },
-                        BackgroundColor(Color::srgb(0.28, 0.30, 0.32)),
-                        BorderColor::all(if disabled { TEXT_WARM_MUTED } else { TEXT_IVORY }),
-                    ))
-                    .with_children(|thumb| {
-                        thumb.spawn((
-                            Node { width: Val::Px(2.0), height: Val::Px((thumb_h - 6.0).max(4.0)), ..default() },
-                            BackgroundColor(if disabled { TEXT_WARM_MUTED } else { theme::GOLD_BRIGHT }),
-                        ));
-                    });
-                });
-
-                spawn_round_ctl_btn(row, fonts, art, "+", SettingsAction::StepSlider(kind, 1.0), btn_sz, disabled);
-                row.spawn((
-                    Text::new(max_label),
-                    fonts.mono(((if compact { 8.8 } else { 9.2 }) * ds).max(7.2)),
-                    TextColor(if disabled { TEXT_WARM_MUTED } else { TEXT_WARM_SUB }),
-                ));
-
-                // Recessed Bronze Numeric Readout Box
-                row.spawn((
-                    Node {
-                        width: Val::Px((46.0 * ds).round().max(36.0)),
-                        height: Val::Px(((if compact { 17.0 } else { 19.5 }) * ds).round().max(14.0)),
-                        justify_content: JustifyContent::Center,
-                        align_items: AlignItems::Center,
-                        border: UiRect::all(Val::Px(1.0)),
-                        ..default()
-                    },
-                    BackgroundColor(RADIO_READOUT_BG),
-                    BorderColor::all(if disabled { ROW_BORDER_STEEL } else { theme::BRONZE_RIM }),
-                ))
-                .with_children(|num| {
-                    num.spawn((
-                        Text::new(readout),
-                        fonts.mono(((if compact { 9.2 } else { 10.0 }) * ds).max(7.5)),
-                        TextLayout::new(Justify::Center, LineBreak::NoWrap),
-                        TextColor(if disabled { TEXT_WARM_MUTED } else { TEXT_IVORY_BRIGHT }),
-                    ));
-                });
-            });
-        });
-}
-
-fn spawn_audio_meter_row(
-    parent: &mut ChildSpawnerCommands,
-    fonts: &ModernFonts,
-    name: &str,
-    level: f32,
-    ds: f32,
-) {
-    let pct = (level.clamp(0.0, 1.0) * 100.0).round();
-    parent
-        .spawn((
-            Node {
-                width: Val::Percent(100.0),
-                height: Val::Px((30.0 * ds).round().max(22.0)),
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::Center,
-                padding: UiRect::horizontal(Val::Px(10.0)),
-                column_gap: Val::Px(10.0),
-                border: UiRect::all(Val::Px(1.0)),
-                ..default()
-            },
-            BackgroundColor(RADIO_TOGGLE_BAR_BG),
-            BorderColor::all(ROW_BORDER_STEEL),
-        ))
-        .with_children(|r| {
-            r.spawn(Node { width: Val::Px((140.0 * ds).round().max(96.0)), ..default() })
-                .with_children(|lbl| {
-                    lbl.spawn((Text::new(name), fonts.mono((9.8 * ds).max(7.8)), TextColor(TEXT_IVORY)));
-                });
-            r.spawn((
-                Node {
-                    flex_grow: 1.0,
-                    height: Val::Px((9.0 * ds).max(6.0)),
-                    border: UiRect::all(Val::Px(1.0)),
-                    ..default()
-                },
-                BackgroundColor(Color::srgb(0.032, 0.038, 0.034)),
-                BorderColor::all(theme::BORDER_STEEL),
-            ))
-            .with_children(|bar| {
-                bar.spawn((
-                    Node {
-                        width: Val::Percent(pct),
-                        height: Val::Percent(100.0),
-                        ..default()
-                    },
-                    BackgroundColor(if pct > 5.0 { RADIO_AMBER_GLOW } else { RADIO_BULB_OFF }),
-                ));
-            });
-            r.spawn(Node {
-                width: Val::Px((38.0 * ds).round().max(30.0)),
-                justify_content: JustifyContent::FlexEnd,
-                ..default()
-            })
-            .with_children(|val| {
-                val.spawn((Text::new(format!("{pct:.0}%")), fonts.mono((10.0 * ds).max(8.0)), TextColor(theme::GOLD_BRIGHT)));
-            });
-        });
 }
 
 #[cfg(test)]
@@ -4059,21 +1790,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_handle_at_the_end_can_be_taken_by_its_outer_half() {
+        let (middle, size) = (Vec2::new(500.0, 40.0), Vec2::new(TRACK, 30.0));
+        for x in [500.0, 500.0 + TRACK * 0.5 + 6.0, 500.0 - TRACK * 0.5 - 6.0] {
+            assert!(on_slider(Vec2::new(x, 50.0), middle, size), "{x}");
+        }
+        assert!(!on_slider(Vec2::new(500.0 + TRACK * 0.5 + 9.0, 40.0), middle, size));
+        assert!(!on_slider(Vec2::new(500.0, 57.0), middle, size));
+    }
+
+    #[test]
     fn settings_tabs_match_exact_original_five_tab_order() {
         assert_eq!(SettingsTab::ALL.len(), 5);
         assert_eq!(SettingsTab::default(), SettingsTab::Gameplay);
         assert_eq!(SettingsTab::ALL[0], SettingsTab::Gameplay);
         let labels: Vec<&str> = SettingsTab::ALL.iter().map(|t| t.label()).collect();
-        assert_eq!(labels, vec!["GAMEPLAY", "VIDEO", "AUDIO", "NETWORK", "WORLD WAR II"]);
-    }
-
-    #[test]
-    fn settings_tabs_map_to_authentic_original_etched_dial_icons() {
-        let icons: Vec<&str> = SettingsTab::ALL.iter().map(|t| t.icon_name()).collect();
-        assert_eq!(
-            icons,
-            vec!["icon_wrench", "icon_monitor", "icon_speaker", "icon_chat", "icon_globe"]
-        );
+        assert_eq!(labels, vec!["Gameplay", "Video", "Audio", "Network", "World War II"]);
     }
 
     #[test]
@@ -4087,74 +1819,64 @@ mod tests {
         assert_eq!(SettingsTab::parse_env("unknown"), None);
     }
 
-    #[test]
-    fn radio_chassis_fits_all_five_tabs_without_clipping_or_full_screen_void() {
-        assert!((1260.0..=1400.0).contains(&RADIO_CHASSIS_W));
-        assert!((760.0..=860.0).contains(&RADIO_CHASSIS_H));
+    /// Every page, with the settings as they are when the game is new.
+    fn pages() -> Vec<(SettingsTab, [Vec<Group>; 3])> {
+        let dir = std::env::temp_dir().join(format!("openallies_options_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let tex = crate::ui::tex::UiTextures::new(&dir, aa_ui::fs::DataRoot::expanded(&dir));
+        let front = Front::new(&dir, tex.prefetch.clone(), None);
+        let s = VisualSettings::default();
+        let all = SettingsTab::ALL.into_iter().map(|t| (t, columns(t, &s, &front, UI_SCALE_RANGE.1))).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        all
+    }
+
+    fn is_note(r: &Row) -> bool {
+        matches!(r, Row::Note(_))
     }
 
     #[test]
-    fn gameplay_tab_controls_are_strictly_unique_with_zero_duplicates() {
-        let style_strip_and_gameplay_controls = [
-            // TOP ALWAYS-VISIBLE STYLE STRIP
-            "UserInterface",
-            "GraphicsMode",
-            "CameraPov",
-            "AllModernAllLegacy",
-            // MESSAGE LOG
-            "UIMessageLogFadeTime",
-            "UIMessageLogMaximumLines",
-            // CAMERA
-            "CameraScrollSpeedMax",
-            "CameraScaleZoom",
-            "WasdCameraPan",
-            "ModernFov",
-            // GAME
-            "GameSpeed",
-            "HotkeyConfiguration",
-            // UI
-            "CameraRotate",
-            "UIToolTipsShow",
-            "UIMessageBoxConfirmation",
-            "UIStructureAutoPlacement",
-            "ViewShowVFXObjectName",
-            "LegacyHudAspect",
-            "UiScale",
-            // NOTIFICATIONS
-            "UIEventFilterEngagement",
-            "UIEventFilterEngagementMessages",
-            "UIEventFilterProduction",
-            "UIEventFilterSiege",
-            // AUXILIARIES
-            "ViewShowDamage",
-            "ViewShowZoneFriendlySupply",
-            "ViewShowElapsedGameTime",
-            "ClampMouse",
-        ];
-        let unique: std::collections::HashSet<&str> = style_strip_and_gameplay_controls.iter().copied().collect();
-        assert_eq!(unique.len(), style_strip_and_gameplay_controls.len(), "Style strip + Gameplay tab must have zero duplicate controls");
-    }
-
-    #[test]
-    fn responsive_scale_fits_all_controls_without_clipping_at_1920_1600_1280_and_1024() {
-        for (vp_w, vp_h) in [(1920.0, 1080.0), (1600.0, 900.0), (1280.0, 720.0), (1024.0, 768.0)] {
-            let ds = compute_settings_scale(vp_w, vp_h);
-            assert!(ds >= 0.72 && ds <= 1.25, "scale out of bounds at {vp_w}x{vp_h}: {ds}");
-            assert!((RADIO_CHASSIS_W * ds) <= vp_w + 1.0 || ds <= 0.73, "chassis overflows width at {vp_w}x{vp_h}");
-            assert!((RADIO_CHASSIS_H * ds) <= vp_h + 1.0 || ds <= 0.73, "chassis overflows height at {vp_w}x{vp_h}");
-
-            // Check that the UI subpanel (tallest Gameplay bottom card: 7 controls) fits cleanly inside 58% of body height.
-            let body_h = vp_h - (38.0 * ds).max(30.0) - (48.0 * ds).max(36.0) - 36.0;
-            let bottom_row_h = body_h * 0.58;
-            let ui_inner_h = bottom_row_h - (24.0 * ds).max(19.0) - (18.0 * ds).max(12.0);
-            let ui_controls_h = 5.0 * (24.5 * ds).max(19.0)
-                + (25.5 * ds).max(20.0)
-                + ((17.0 * ds).max(14.0) + (17.5 * ds).max(14.0) + 2.0 * ds);
-            assert!(
-                ui_controls_h <= ui_inner_h + 10.0,
-                "UI subpanel cramped at {vp_w}x{vp_h} (ds={ds:.2}): controls={ui_controls_h:.1} inner={ui_inner_h:.1}"
-            );
+    fn every_setting_stands_on_the_pages_once() {
+        let mut seen = std::collections::BTreeMap::<String, u32>::new();
+        for (_, columns) in pages() {
+            for row in columns.into_iter().flatten().flat_map(|(_, rows)| rows) {
+                let id = match row {
+                    Row::Switch { action, .. } => format!("{action:?}"),
+                    Row::Choice(_, id) => format!("{id:?}"),
+                    Row::Slider { kind, .. } => format!("{kind:?}"),
+                    Row::Value(name, _) => name.to_string(),
+                    Row::Note(_) => continue,
+                };
+                *seen.entry(id).or_default() += 1;
+            }
         }
+        assert!(seen.values().all(|n| *n == 1), "{seen:?}");
+        // 53 switches, 9 lists (the three styles stand above), 15 sliders and the LAN name.
+        assert_eq!(seen.len(), 53 + 9 + 15 + 1, "{seen:?}");
+    }
+
+    #[test]
+    fn every_page_fits_between_the_style_and_the_buttons() {
+        for (tab, columns) in pages() {
+            for column in columns {
+                let mut y = COLUMNS_TOP;
+                for (i, (_, rows)) in column.iter().enumerate() {
+                    y += HEADING + if i > 0 { APART } else { 0.0 };
+                    y += rows.iter().map(|r| if is_note(r) { 60.0 } else { ROW }).sum::<f32>();
+                }
+                assert!(y <= 1080.0 - kit::FOOT, "{tab:?} reaches {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn figures_are_short() {
+        assert_eq!(short(10.0), "10");
+        assert_eq!(short(40.5), "40.5");
+        assert_eq!(short(0.001), "0");
+        assert_eq!(size_words((1920, 1080)), "1920 × 1080");
+        assert_eq!(fps_words(0), "Uncapped");
+        assert_eq!(fps_words(144), "144");
     }
 
     #[test]
@@ -4190,41 +1912,33 @@ mod tests {
     }
 
     #[test]
-    fn video_advanced_contains_all_nine_original_uvars() {
-        let video_advanced = [
-            "RenderDrawFootsteps",
-            "TerrainExtraQuality",
-            "TerrainQuadSize",
-            "TerrainTrilinearFilter",
-            "RenderLODShadows",
-            "ParticleGeneratePCG",
-            "UnitFogSimplified",
-            "RendererUseHighQualityTextures",
-            "PerformanceDisableDecals",
-        ];
-        assert_eq!(video_advanced.len(), 9);
-        let unique: std::collections::HashSet<&str> = video_advanced.iter().copied().collect();
-        assert_eq!(unique.len(), 9);
+    fn video_advanced_holds_all_nine_of_the_original() {
+        let (_, [_, _, third]) = pages().swap_remove(1);
+        assert_eq!(third[0].0, "Advanced");
+        assert_eq!(third[0].1.len(), 9);
     }
 
     #[test]
     fn slider_fraction_clamps_visual_settings_ranges() {
         let mut s = VisualSettings::default();
-        assert!(apply_visual_slider(&mut s, SliderKind::ModernFov, 0.0));
+        assert!(apply_visual_slider(&mut s, SliderKind::ModernFov, 0.0, UI_SCALE_RANGE.1));
         assert_eq!(s.modern_fov_deg, MODERN_FOV_RANGE_DEG.0);
-        assert!(apply_visual_slider(&mut s, SliderKind::ModernFov, 1.0));
+        assert!(apply_visual_slider(&mut s, SliderKind::ModernFov, 1.0, UI_SCALE_RANGE.1));
         assert_eq!(s.modern_fov_deg, MODERN_FOV_RANGE_DEG.1);
-        assert!(apply_visual_slider(&mut s, SliderKind::UiScale, 0.0));
+        assert!(apply_visual_slider(&mut s, SliderKind::UiScale, 0.0, UI_SCALE_RANGE.1));
         assert_eq!(s.ui_scale, UI_SCALE_RANGE.0);
-        assert!(apply_visual_slider(&mut s, SliderKind::UiScale, 0.5));
+        assert!(apply_visual_slider(&mut s, SliderKind::UiScale, 0.5, UI_SCALE_RANGE.1));
         assert!((s.ui_scale - 1.125).abs() <= 0.05);
-        assert!(apply_visual_slider(&mut s, SliderKind::UiScale, 1.0));
+        assert!(apply_visual_slider(&mut s, SliderKind::UiScale, 1.0, UI_SCALE_RANGE.1));
         assert_eq!(s.ui_scale, UI_SCALE_RANGE.1);
-        assert!(apply_visual_slider(&mut s, SliderKind::Brightness, -0.5));
+        // The slider ends at what the window has room for.
+        assert!(apply_visual_slider(&mut s, SliderKind::UiScale, 1.0, 1.25));
+        assert_eq!(s.ui_scale, 1.25);
+        assert!(apply_visual_slider(&mut s, SliderKind::Brightness, -0.5, UI_SCALE_RANGE.1));
         assert_eq!(s.brightness, BRIGHTNESS_RANGE.0);
-        assert!(apply_visual_slider(&mut s, SliderKind::Brightness, 2.0));
+        assert!(apply_visual_slider(&mut s, SliderKind::Brightness, 2.0, UI_SCALE_RANGE.1));
         assert_eq!(s.brightness, BRIGHTNESS_RANGE.1);
-        assert!(!apply_visual_slider(&mut s, SliderKind::AudioMain, 0.5));
+        assert!(!apply_visual_slider(&mut s, SliderKind::AudioMain, 0.5, UI_SCALE_RANGE.1));
     }
 
     #[test]
@@ -4239,31 +1953,6 @@ mod tests {
         // Zero-width safety (never NaN)
         assert_eq!(slider_drag_fraction(10.0, 0.0, 0.0), 1.0);
         assert_eq!(slider_drag_fraction(-10.0, 0.0, 0.0), 0.0);
-    }
-
-    #[test]
-    fn slider_thumb_placement_stays_flush_at_zero_and_one() {
-        let track_w = 220.0;
-        let thumb_w = 8.5;
-
-        let (left0, margin0) = slider_thumb_placement(0.0, thumb_w);
-        assert_eq!(left0, 0.0);
-        assert_eq!(margin0, 0.0);
-        assert!((left0 / 100.0 * track_w + margin0 - 0.0).abs() < 1e-5);
-
-        let (left_mid, margin_mid) = slider_thumb_placement(0.5, thumb_w);
-        let mid_x = left_mid / 100.0 * track_w + margin_mid;
-        assert!(((mid_x + thumb_w * 0.5) - track_w * 0.5).abs() < 1e-5);
-
-        let (left1, margin1) = slider_thumb_placement(1.0, thumb_w);
-        assert_eq!(left1, 100.0);
-        assert_eq!(margin1, -thumb_w);
-        let right_edge = left1 / 100.0 * track_w + margin1 + thumb_w;
-        assert!((right_edge - track_w).abs() < 1e-5);
-
-        // Out-of-range inputs clamp cleanly
-        assert_eq!(slider_thumb_placement(-0.3, thumb_w), (0.0, 0.0));
-        assert_eq!(slider_thumb_placement(1.4, thumb_w), (100.0, -thumb_w));
     }
 
     #[test]

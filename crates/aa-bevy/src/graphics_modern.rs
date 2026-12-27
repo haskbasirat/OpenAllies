@@ -642,7 +642,16 @@ fn clear_modern_battle_state(
     mut statics: ResMut<StaticMapLights>,
     mut flashes: ResMut<DynamicCombatLights>,
     mut water_geo: ResMut<ModernWaterGeometry>,
+    mut scene_data: ResMut<ModernSceneData>,
+    mut buffers: ResMut<Assets<ShaderBuffer>>,
 ) {
+    // The battle's haze and lights are not for what is drawn after it: the
+    // World War II campaign's map uses the same materials.
+    scene_data.gpu = ModernSceneGpu::default();
+    if let Some(mut buf) = buffers.get_mut(crate::look::CLOUD_OFFSET.id()) {
+        buf.clear();
+        buf.extend_from_slice(&scene_data.gpu.to_u32_words());
+    }
     statics.scanned = false;
     statics.anchors.clear();
     flashes.flashes.clear();

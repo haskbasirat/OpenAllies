@@ -184,9 +184,9 @@ class ReleasePackages(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "online-device"):
                     publish.main(args + flags)
             self.dist = self.root / "next-build"
-            arm = self.stage(package.PLATFORMS["linux-arm64"], build=45)
+            arm = self.stage(package.PLATFORMS["linux-arm64"], build=46)
             with self.assertRaisesRegex(SystemExit, "online-device"):
-                publish.main(["--build", "45", "--version", "0.45.0", "--note", "Test",
+                publish.main(["--build", "46", "--version", "0.46.0", "--note", "Test",
                               "--archive", f"linux-arm64={arm}", "--output-dir", str(output)])
             signing.assert_not_called()
         self.assertFalse(output.exists())

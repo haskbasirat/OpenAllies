@@ -21,7 +21,8 @@
 //!
 //! A rendition, not yet exact: the actor lists hold organizations in the
 //! order of the view, the goals' actor lists come from `goals`, and `7B5970`
-//! (the bombarders' targets) is reduced to the nearest target in reach.
+//! (the bombarders' targets) uses threat/value-weighted scoring with range,
+//! splash density, friendly-fire avoidance, and anti-overkill spread.
 use super::data::{AiData, RECOVER};
 use super::goals::{Assignment, Ctx, Key};
 use super::regions::{Influence, Regions};
@@ -30,6 +31,7 @@ use super::{Bound, Player, SaiRng, enqueue};
 use crate::combat::TargetRef;
 use crate::orders::ActorOrder;
 use crate::world::{ActorId, Command, Order, OrgId, Unit};
+use aa_numeric::math;
 use glam::Vec2;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
@@ -125,7 +127,7 @@ fn recover_point(c: &Ctx<'_, '_>, o: &OrgView, goal_region: Option<u32>, rng: &m
         for _ in 0..candidates.max(0) {
             let angle = rng.unit() * std::f32::consts::TAU;
             let distance = rng.unit() * z.supply_range * 0.9;
-            let p = z.pos + Vec2::new(angle.cos(), angle.sin()) * distance;
+            let p = z.pos + Vec2::new(math::cos(angle), math::sin(angle)) * distance;
             if p == o.pos || !c.land(p) {
                 continue;
             }
@@ -508,23 +510,32 @@ fn defend_think(c: &Ctx<'_, '_>, player: &mut Player, region: u32, actors: &[usi
 
 /// `7B8AC0` after the UNPACK goals, over the player's records (+60, list +24): a
 /// record alive in the attack state (+30 kind 0) whose target handle (+4) is no
-/// longer valid (its generation changed or its slot is empty) loses the target,
-/// and keeps the kind. Under a DEFEND_REGION goal (+10, virtual +4 is 2) the
-/// record takes a new holding state instead (`7A1070(1)`, `7A0FC0`), whose region
-/// (+8) is the attack state's. A handle stays valid until the thing leaves the
-/// world (`crate::ids::sweep`), not when it dies. The null handle of an attack
-/// state without a target (`7A1070(0)`, the attack goals' execution) is never
-/// valid: slot 0 is reserved and holds nothing.
+/// longer valid (its generation changed, its slot is empty, the target is dead/
+/// removed, or it is no longer hostile — e.g. a freshly captured city/structure)
+/// loses the target, and keeps the kind. Under a DEFEND_REGION goal (+10,
+/// virtual +4 is 2) the record takes a new holding state instead (`7A1070(1)`,
+/// `7A0FC0`), whose region (+8) is the attack state's.
 fn stale_targets(c: &Ctx<'_, '_>, player: &mut Player) {
-    let ids = &c.view.world.ids;
+    let w = c.view.world;
+    let me = c.view.kingdom;
+    let ids = &w.ids;
     let assigned = &player.memory.assigned;
     for (o, s) in player.rai.states.iter_mut() {
         if s.kind != StateKind::Attack {
             continue;
         }
         let valid = s.target.is_some_and(|target| match target {
-            Unit::Actor(a) => ids.actor(a).is_some(),
-            Unit::Org(x) => ids.org(x).is_some(),
+            Unit::Actor(a) => {
+                ids.actor(a).is_some()
+                    && w.actors.get(a as usize).is_some_and(|x| x.alive && !x.removed)
+                    && crate::orders::hostile_to(w, me, a)
+            }
+            Unit::Org(x) => {
+                ids.org(x).is_some()
+                    && w.orgs.get(x as usize).is_some_and(|g| g.alive && !g.members.is_empty())
+                    && crate::ids::target_actor(w, target)
+                        .is_some_and(|rep| crate::orders::hostile_to(w, me, rep))
+            }
         });
         if valid {
             continue;
@@ -537,12 +548,123 @@ fn stale_targets(c: &Ctx<'_, '_>, player: &mut Player) {
     }
 }
 
+/// Inspect a bombarder organization's active bombard weapon parameters:
+/// `(min_range, max_range, splash_area)`.
+fn bombard_profile(c: &Ctx<'_, '_>, o: &OrgView) -> Option<(f32, f32, f32)> {
+    let w = c.view.world;
+    w.orgs
+        .get(o.id as usize)?
+        .members
+        .iter()
+        .filter_map(|&m| w.actor(m).filter(|a| a.alive))
+        .find_map(|a| {
+            c.def(a.def)
+                .weapons
+                .iter()
+                .find(|x| !x.defender && x.flags & crate::special_ops::FLAG_BOMBARD != 0 && x.range > 0.0)
+                .map(|x| (x.min_range.max(0.0), x.range, x.area.max(0.0)))
+        })
+}
+
+/// `7B5970` threat/value-weighted target score for an artillery/bombarder unit.
+/// Prefers high-value engaged threats, explicit attack targets, and clustered
+/// hostiles within splash radius while avoiding friendly-fire splash and
+/// spreading fire across targets.
+#[allow(clippy::too_many_arguments)]
+fn score_bombard_target(
+    c: &Ctx<'_, '_>,
+    shooter_pos: Vec2,
+    h: &Hostile,
+    hostile: &[Hostile],
+    explicit_target: Option<Unit>,
+    max_range: f32,
+    splash: f32,
+) -> f32 {
+    let base_value = h.cv.max(1.0);
+    let engaged_mult = if h.engaged {
+        1.35
+    } else if c.ego.bombard_unengaged_target_multiplier > 0.0 {
+        c.ego.bombard_unengaged_target_multiplier.clamp(0.25, 1.0)
+    } else {
+        0.75
+    };
+    let explicit_mult = if explicit_target == Some(h.thing) { 1.5 } else { 1.0 };
+
+    let mut cluster_bonus = 0.0f32;
+    let mut friendly_penalty = 0.0f32;
+    if splash > 0.0 {
+        let r2 = splash * splash;
+        for other in hostile {
+            if other.thing != h.thing && other.pos.distance_squared(h.pos) <= r2 {
+                cluster_bonus += other.cv.max(1.0) * 0.4;
+            }
+        }
+        for ally in c.view.orgs.iter().filter(|o| c.view.allied[o.owner]) {
+            if ally.pos.distance_squared(h.pos) <= r2 {
+                friendly_penalty += ally.cv.max(1.0) * 0.8;
+            }
+        }
+    }
+
+    let raw = (base_value + cluster_bonus) * engaged_mult * explicit_mult;
+    let safety = if friendly_penalty > 0.0 {
+        (1.0 - friendly_penalty / (raw + friendly_penalty)).clamp(0.1, 1.0)
+    } else {
+        1.0
+    };
+    let spread = 1.0 + h.assigned / base_value.max(10.0);
+    let dist = shooter_pos.distance(h.pos);
+    let range_factor = 1.0 + 0.15 * (1.0 - (dist / max_range.max(1.0)).clamp(0.0, 1.0));
+    (raw * safety / spread) * range_factor
+}
+
+/// `7B5970`: pick the highest-scoring hostile target within `[min_range, max_range]`
+/// for bombarder `ov`, considering both the goal's explicit target and all nearby
+/// hostiles. Returns the chosen index into `candidates`.
+fn pick_bombard_target(
+    c: &Ctx<'_, '_>,
+    ov: &OrgView,
+    candidates: &[Hostile],
+    explicit_target: Option<Unit>,
+) -> Option<usize> {
+    let (min_range, max_range, splash) = bombard_profile(c, ov)?;
+    let min_sq = min_range * min_range;
+    let max_sq = max_range * max_range;
+    let mut best: Option<(usize, f32, f32, ActorId)> = None;
+    for (idx, h) in candidates.iter().enumerate() {
+        if h.city {
+            continue;
+        }
+        let d2 = h.pos.distance_squared(ov.pos);
+        if d2 > max_sq || (min_range > 0.0 && d2 < min_sq) {
+            continue;
+        }
+        let score = score_bombard_target(c, ov.pos, h, candidates, explicit_target, max_range, splash);
+        let better = match best {
+            None => true,
+            Some((_, bs, bd2, ba)) => {
+                if (score - bs).abs() > 1e-4 {
+                    score > bs
+                } else if (d2 - bd2).abs() > 1e-4 {
+                    d2 < bd2
+                } else {
+                    h.actor < ba
+                }
+            }
+        };
+        if better {
+            best = Some((idx, score, d2, h.actor));
+        }
+    }
+    best.map(|(idx, _, _, _)| idx)
+}
+
 /// `7B7D30`: an attack goal's actors that are not waiting for an order or
 /// recovering: with an attacker (`432ED0`, `4CFE90`), or within attack_distance
 /// of the goal's region, or a bombarder (`7A22A0`). The target thing itself first
 /// (up to max advantage), then the hostile things around the region, up to min and
-/// max; bombarders fire at what is in reach (`7B5970`). A settlement target comes
-/// last, as a move onto it.
+/// max; bombarders fire at the highest threat/value-scored target in reach
+/// (`7B5970`). A settlement target comes last, as a move onto it.
 fn attack_think(c: &Ctx<'_, '_>, player: &mut Player, a: &Assignment, actors: &[usize], commands: &mut Vec<Command>) {
     let r = &c.ego.reactive;
     let w = c.view.world;
@@ -583,32 +705,25 @@ fn attack_think(c: &Ctx<'_, '_>, player: &mut Player, a: &Assignment, actors: &[
         assign(c, player, &mut hostile, &mut near, r.min_attack_advantage, commands);
         assign(c, player, &mut hostile, &mut near, r.max_attack_advantage, commands);
     }
-    for o in bombarders {
-        let ov = &c.view.orgs[o];
-        let reach = super::goals::bombard_range(c, ov);
-        if reach <= 0.0 {
-            continue;
+    if !bombarders.is_empty() {
+        // Ensure an explicit non-city goal target is always in the bombarder candidate pool.
+        let explicit_unit = target.filter(|_| !city).map(|(thing, _)| thing);
+        if let Some((thing, actor)) = target.filter(|_| !city)
+            && !hostile.iter().any(|h| h.thing == thing)
+        {
+            let (cv, engaged) = match thing {
+                Unit::Org(o) => c.view.orgs.iter().find(|x| x.id == o).map_or((0.0, false), |x| (x.cv, x.engaged)),
+                Unit::Actor(b) => c.view.buildings.iter().find(|x| x.id == b).map_or((0.0, false), |x| (x.cv, false)),
+            };
+            hostile.push(Hostile { thing, actor, pos: w.actors[actor as usize].pos.truncate(), cv, city: false, engaged, assigned: 0.0 });
         }
-        let reach_sq = reach * reach;
-        // Prefer the goal's explicit non-city target when it is within bombard range,
-        // otherwise fall back to the nearest hostile within range.
-        let explicit = target
-            .filter(|_| !city)
-            .map(|(thing, actor)| (thing, actor, w.actors[actor as usize].pos.truncate()))
-            .filter(|&(_, _, pos)| pos.distance_squared(ov.pos) <= reach_sq);
-        let best = explicit.or_else(|| {
-            hostile
-                .iter()
-                .filter(|h| h.pos.distance_squared(ov.pos) <= reach_sq)
-                .min_by(|x, y| {
-                    x.pos
-                        .distance_squared(ov.pos)
-                        .partial_cmp(&y.pos.distance_squared(ov.pos))
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .map(|h| (h.thing, h.actor, h.pos))
-        });
-        if let Some((b_thing, b_actor, _)) = best {
+        for o in bombarders {
+            let ov = &c.view.orgs[o];
+            let Some(chosen) = pick_bombard_target(c, ov, &hostile, explicit_unit) else {
+                continue;
+            };
+            let (b_thing, b_actor) = (hostile[chosen].thing, hostile[chosen].actor);
+            hostile[chosen].assigned += ov.cv.max(1.0);
             if player.rai.states.get(&ov.id).is_some_and(|s| s.kind == StateKind::Attack && s.target == Some(b_thing)) {
                 continue;
             }
@@ -708,15 +823,24 @@ pub fn think(view: &View<'_>, bound: &Bound, data: &AiData, regions: &Regions, i
             defend_think(&c, player, *region, actors, &mut commands);
         } else if matches!(key, Key::Attack(_)) {
             attack_think(&c, player, a, actors, &mut commands);
+        } else if let Key::Unpack(truck) = key {
+            // 7B8800 (UNPACK): living escorts assigned to an unpack goal
+            // (excluding the truck's own organization and recovering units)
+            // defend the unpack region through 7B7750.
+            let truck_org = view.world.actors.get(*truck as usize).and_then(|x| x.org);
+            let escorts: Vec<usize> = actors
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    let ov = &c.view.orgs[i];
+                    Some(ov.id) != truck_org && !player.rai.recovering(ov.id)
+                })
+                .collect();
+            if !escorts.is_empty() {
+                defend_think(&c, player, a.region, &escorts, &mut commands);
+            }
         }
     }
-    // 7B8540 (CONSTRUCT, goal +50) and 7B8800 (UNPACK, goal +4C, set by the
-    // UNPACK virtual +74 7CB3F0 when it takes an actor out of the recover state):
-    // with that byte set, 7A5E10 runs on the goal's living actors and the pass
-    // ends when none stays; then the living ones, less the builder (7C13F0) or
-    // the unpacking actor (+3C) and those in the recover state, hold the goal's
-    // region (virtual +20) through 7B7750. Not played: aa-play has no CONSTRUCT
-    // goal, and an UNPACK goal holds only its truck, its key.
     stale_targets(&c, player);
     // 7B6810 over every record (+2C) is not played. The things a record's thing
     // and its attached things shell (7AE950 over their +128) each get an
@@ -731,4 +855,211 @@ pub fn think(view: &View<'_>, bound: &Bound, data: &AiData, regions: &Regions, i
     formations(&c, player, &mut commands);
     let profile = &data.profiles[player.profile];
     enqueue(player, data, c.now, r.reaction_time, profile.max_rai_commands, commands);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai::data::{Ego, Profile};
+    use crate::ai::regions::{Regions, StaticSvars};
+    use crate::ai::view::{self, View};
+    use crate::data::{Def, DefClass, GameData, Weapon};
+    use crate::map::GameMap;
+    use crate::world::{Organization, World};
+    use std::sync::Arc;
+
+    fn test_world_and_ai() -> (World, Regions, Influence, AiData, Bound, Player) {
+        let arty_def = Def {
+            id: "arty".into(),
+            class: Some(DefClass::Member),
+            health: 100.0,
+            weapons: vec![Weapon {
+                id: "shell".into(),
+                damage: 50.0,
+                range: 50.0,
+                min_range: 10.0,
+                area: 6.0,
+                recharge: 3.0,
+                flags: crate::special_ops::FLAG_BOMBARD | (1 << 5),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let inf_def = Def {
+            id: "inf".into(),
+            class: Some(DefClass::Member),
+            health: 100.0,
+            targetable: true,
+            destructible: true,
+            weapons: vec![Weapon { id: "rifle".into(), damage: 10.0, range: 12.0, recharge: 1.0, ..Default::default() }],
+            ..Default::default()
+        };
+        let reg_arty = Def {
+            id: "reg_arty".into(),
+            class: Some(DefClass::Organization),
+            slots: vec![(0, [0.0, 0.0])],
+            ..Default::default()
+        };
+        let reg_inf = Def {
+            id: "reg_inf".into(),
+            class: Some(DefClass::Organization),
+            slots: vec![(1, [0.0, 0.0])],
+            ..Default::default()
+        };
+        let data = GameData {
+            defs: vec![arty_def, inf_def, reg_arty, reg_inf],
+            ..Default::default()
+        };
+        let map = GameMap {
+            width: 64,
+            height: 64,
+            cell_size: 2.0,
+            world_extents: [128.0, 128.0],
+            heights: vec![0.0; 65 * 65],
+            flags: vec![0; 64 * 64],
+            speed_limit: vec![crate::map::NO_SPEED_LIMIT; 64 * 64],
+            ..Default::default()
+        };
+        let mut world = World::empty(Arc::new(data), Arc::new(map), 2);
+        for (id, team) in [(0u32, 0u32), (1, 1)] {
+            world.kingdoms.push(crate::world::Kingdom {
+                id,
+                name: format!("k{id}"),
+                nation: "usa".into(),
+                team,
+                color: [255, 255, 255],
+                controller: crate::world::Controller::Computer(1),
+                stockpile: crate::data::Resources::default(),
+                income: crate::data::Resources::default(),
+                unit_limit: 100.0,
+                units_used: 0.0,
+                defeated: false,
+                independent: false,
+            });
+        }
+        let mut st = std::mem::take(&mut world.combat);
+        st.prepare(&mut world);
+        world.combat = st;
+        let regions = Regions::build(&world.map, StaticSvars::default());
+        let inf = Influence::default();
+        let mut ego = Ego::default();
+        ego.bombard_unengaged_target_multiplier = 0.5;
+        ego.reactive.attack_distance = 4;
+        ego.reactive.min_attack_advantage = 0.5;
+        ego.reactive.max_attack_advantage = 2.0;
+        let ai_data = AiData {
+            egos: vec![ego],
+            profiles: vec![Profile { max_rai_commands: 10, ..Default::default() }],
+            ..Default::default()
+        };
+        let (cv, props) = view::tables(&world.data);
+        let bound = Bound { cv, props };
+        let player = Player { kingdom: 0, index: 0, profile: 0, ego: 0, ..Default::default() };
+        (world, regions, inf, ai_data, bound, player)
+    }
+
+    fn spawn_org(world: &mut World, org_def: u32, member_def: u32, kingdom: u32, pos: Vec2) -> (OrgId, ActorId) {
+        let oid = world.orgs.len() as OrgId;
+        let member = world.spawn_actor(member_def, Some(kingdom), pos.extend(0.0), 0.0);
+        world.actors[member as usize].org = Some(oid);
+        world.actors[member as usize].slot = Some(0);
+        world.orgs.push(Organization {
+            id: oid,
+            def: org_def,
+            kingdom,
+            members: vec![member],
+            hq: None,
+            order: Order::Idle,
+            anchor: pos,
+            heading: 0.0,
+            morale: 45.0,
+            experience: 0.0,
+            alive: true,
+        });
+        world.ids.created_org(oid);
+        (oid, member)
+    }
+
+    #[test]
+    fn bombarder_scoring_prefers_high_value_engaged_targets_and_avoids_friendly_splash() {
+        let (mut world, regions, inf, ai_data, bound, _player) = test_world_and_ai();
+        let (arty_org, _) = spawn_org(&mut world, 2, 0, 0, Vec2::new(20.0, 20.0));
+        // Enemy 0: inside min_range (<10m) — must be skipped!
+        let (too_close_org, too_close_a) = spawn_org(&mut world, 3, 1, 1, Vec2::new(25.0, 20.0));
+        // Enemy 1: close (20m), low CV, unengaged straggler.
+        let (cheap_org, cheap_a) = spawn_org(&mut world, 3, 1, 1, Vec2::new(40.0, 20.0));
+        // Enemy 2: farther (35m), high CV, engaged threat — should win!
+        let (heavy_org, heavy_a) = spawn_org(&mut world, 3, 1, 1, Vec2::new(55.0, 20.0));
+        // Enemy 3: high CV but right next to our allied regiment (friendly splash risk).
+        let (danger_org, danger_a) = spawn_org(&mut world, 3, 1, 1, Vec2::new(45.0, 40.0));
+        let (_ally_org, _) = spawn_org(&mut world, 3, 1, 0, Vec2::new(46.0, 40.0));
+
+        let view = View::build(&world, &bound, 0);
+        let c = Ctx { view: &view, bound: &bound, ego: &ai_data.egos[0], regions: &regions, inf: &inf, now: 0.0 };
+        let arty_view = view.orgs.iter().find(|o| o.id == arty_org).unwrap();
+        let mut candidates = vec![
+            Hostile { thing: Unit::Org(too_close_org), actor: too_close_a, pos: Vec2::new(25.0, 20.0), cv: 500.0, city: false, engaged: true, assigned: 0.0 },
+            Hostile { thing: Unit::Org(cheap_org), actor: cheap_a, pos: Vec2::new(40.0, 20.0), cv: 15.0, city: false, engaged: false, assigned: 0.0 },
+            Hostile { thing: Unit::Org(heavy_org), actor: heavy_a, pos: Vec2::new(55.0, 20.0), cv: 120.0, city: false, engaged: true, assigned: 0.0 },
+            Hostile { thing: Unit::Org(danger_org), actor: danger_a, pos: Vec2::new(45.0, 40.0), cv: 120.0, city: false, engaged: true, assigned: 0.0 },
+        ];
+        // Heavy engaged threat beats both too-close (illegal min_range), cheap nearer straggler, and friendly-splash target.
+        let picked = pick_bombard_target(&c, arty_view, &candidates, None).expect("must pick a valid target");
+        assert_eq!(candidates[picked].thing, Unit::Org(heavy_org));
+
+        // Once heavy_org is heavily assigned, a second bombarder spreads fire if another clear threat exists.
+        candidates[picked].assigned = 2000.0;
+        let second = pick_bombard_target(&c, arty_view, &candidates, None).expect("second target");
+        assert_ne!(candidates[second].thing, Unit::Org(too_close_org));
+    }
+
+    #[test]
+    fn stale_targets_clears_dead_and_captured_targets_and_restores_defend() {
+        let (mut world, regions, inf, ai_data, bound, mut player) = test_world_and_ai();
+        let (def_org, _) = spawn_org(&mut world, 3, 1, 0, Vec2::new(20.0, 20.0));
+        let (atk_org, _) = spawn_org(&mut world, 3, 1, 0, Vec2::new(24.0, 20.0));
+        let (dead_enemy_org, dead_enemy_a) = spawn_org(&mut world, 3, 1, 1, Vec2::new(40.0, 20.0));
+        let captured_bldg = world.spawn_actor(1, Some(0), glam::Vec3::new(45.0, 20.0, 0.0), 0.0); // now owned by us!
+
+        // Mark dead_enemy dead while its GTID is still registered (pre-sweep corpse).
+        world.orgs[dead_enemy_org as usize].alive = false;
+        world.actors[dead_enemy_a as usize].alive = false;
+
+        player.memory.assigned.insert(
+            def_org,
+            Assignment {
+                key: Key::Defend(0),
+                target: Vec2::new(20.0, 20.0),
+                target_actor: None,
+                thing: None,
+                region: 0,
+                since: 0.0,
+                combat: true,
+                hold: 0.0,
+            },
+        );
+        player.rai.states.insert(
+            def_org,
+            OrderState { kind: StateKind::Attack, target: Some(Unit::Org(dead_enemy_org)), region: Some(0), retreat: None },
+        );
+        player.rai.states.insert(
+            atk_org,
+            OrderState { kind: StateKind::Attack, target: Some(Unit::Actor(captured_bldg)), region: None, retreat: None },
+        );
+
+        let view = View::build(&world, &bound, 0);
+        let c = Ctx { view: &view, bound: &bound, ego: &ai_data.egos[0], regions: &regions, inf: &inf, now: 1.0 };
+        stale_targets(&c, &mut player);
+
+        // Defend-assigned org returned to Defend state with its region intact.
+        let ds = player.rai.states[&def_org];
+        assert_eq!(ds.kind, StateKind::Defend);
+        assert_eq!(ds.target, None);
+        assert_eq!(ds.region, Some(0));
+
+        // Attack-assigned org dropped the freshly captured friendly building target.
+        let as_state = player.rai.states[&atk_org];
+        assert_eq!(as_state.kind, StateKind::Attack);
+        assert_eq!(as_state.target, None);
+    }
 }

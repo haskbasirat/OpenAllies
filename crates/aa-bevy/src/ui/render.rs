@@ -496,7 +496,7 @@ impl Builder {
 /// with the alpha test off (`ui_grey.wesl`): not the ALPHATEST variant, whose
 /// alpha is 0/255.
 pub(super) fn variant(blend: Blend, address: [Address; 2], effect: u8) -> Variant {
-    Variant { alpha_test: blend != Blend::Alpha && effect < 2, wrap_u: address[0] == Address::Wrap, wrap_v: address[1] == Address::Wrap }
+    Variant { alpha_test: blend != Blend::Alpha && effect < 2, wrap_u: address[0] == Address::Wrap, wrap_v: address[1] == Address::Wrap, ..Variant::default() }
 }
 
 /// Build the meshes for this frame's draw list (only when it changed).

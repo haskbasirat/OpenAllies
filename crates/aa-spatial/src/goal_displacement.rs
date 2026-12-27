@@ -234,7 +234,7 @@ mod tests {
         // to even) to -22.0 in binary32; ref.y - pos.y = 22 - 2^-21 stays in
         // the register. With facing (1, 1) the stored x difference gives
         // along = -2^-21 (turned), the unstored one +2^-21 (kept).
-        let tiny = |e: i32| 2f32.powi(e);
+        let tiny = |e: i32| aa_numeric::math::powi(2.0, e);
         let mut w = wall(85, [22.0, tiny(-21)], [1.0, 1.0]);
         let mut candidate = bits([21.5, 22.5]);
         assert!(displace_blocked(&map(), bits([tiny(-20), 22.0]), &mut candidate, PC53, &mut w).unwrap());

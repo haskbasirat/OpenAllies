@@ -31,9 +31,9 @@ use crate::minds::{Hosted, HostedCommand, HostedKind, core_word, mind_id};
 use crate::scheduler::{Owner, THINK};
 use crate::world::{ActorId, World};
 use aa_mind::command::{self, Context, Definition};
-use aa_mind::uai_thinks::{AircraftWorld, ThinkWorld, aai_join, aai_landing, aai_queued, aai_recon, aai_takeoff, aai_transport, aircraft as off};
+use aa_mind::uai_thinks::{AircraftWorld, ThinkWorld, aai_escort, aai_guard, aai_join, aai_landing, aai_queued, aai_recon, aai_takeoff, aai_transport, aircraft as off};
 use aa_mind::{Arena, Error, MindId, Result, StateId};
-use aa_numeric::{Binary, Precision};
+use aa_numeric::{Binary, Precision, math};
 use glam::{Vec2, Vec3};
 use std::collections::BTreeMap;
 
@@ -56,6 +56,7 @@ const MOVE_FORMATION: u32 = off::MOVE + 0x48;
 const FORMATION_GROUP: u32 = 0x1d4;
 /// Predefined actor commands (aa-rules PREDEFINED_ACTOR_COMMANDS).
 const COMMAND_KILL: u32 = 0;
+const COMMAND_GUARD: u32 = 2;
 const COMMAND_MOVE: u32 = 5;
 /// Aircraft Mind command handlers (aa-mind `command::HANDLER_SLOTS`).
 const HANDLER_KILL: u32 = 0xc0;
@@ -144,7 +145,7 @@ fn with_host<R>(world: &mut World, f: impl FnOnce(&mut Arena, &mut Host<'_>) -> 
             After::Enter { aircraft, base } => enter_base(world, aircraft, base),
             After::Destroy(aircraft) => destroy(world, aircraft),
             After::DropOne(aircraft) => crate::transport::drop_one(world, aircraft),
-            After::LeaveMap(aircraft) => crate::transport::leave(world, aircraft),
+            After::LeaveMap(aircraft) => world.sched.departing_transports.push(aircraft),
         }
     }
     out
@@ -168,6 +169,7 @@ fn destroy(world: &mut World, a: ActorId) {
 fn remove(world: &mut World, a: ActorId) {
     crate::combat::remove_actor_technologies(world, a);
     release_mission(world, a);
+    crate::scheduler::release_actor(world, a);
     if let Some(x) = world.actors.get_mut(a as usize) {
         x.alive = false;
         x.removed = true;
@@ -192,6 +194,11 @@ pub(crate) fn release_mission(world: &mut World, a: ActorId) {
     if formation != 0 {
         world.books.minds.set_word(a, FORMATION_GROUP, 0);
         crate::denizen::release_group(world, formation);
+    }
+    let escorted = world.books.minds.word(a, off::ESCORT + 0x10);
+    if escorted != 0 {
+        world.books.minds.set_word(a, off::ESCORT + 0x10, 0);
+        crate::denizen::release_group(world, escorted);
     }
 }
 
@@ -248,7 +255,7 @@ impl Host<'_> {
     }
     fn heading(&self, a: ActorId) -> [u32; 2] {
         let facing = self.world.actors[a as usize].facing;
-        [b(facing.cos()), b(facing.sin())]
+        [b(math::cos(facing)), b(math::sin(facing))]
     }
     fn position3(&self, a: ActorId) -> [u32; 3] {
         let p = self.world.actors[a as usize].pos;
@@ -494,11 +501,80 @@ impl Host<'_> {
         Ok(())
     }
 
+    /// 0x516DD0(leader) on the move state: no leader clears +0x48 and leaves the
+    /// formation; with a leader sets +0x48 = 1 and follows the escorted mission
+    /// within the aircraft's own formation group (`0x55F160`).
+    fn move_escort(&mut self, arena: &mut Arena, a: ActorId, leader: Option<u32>) -> Result<()> {
+        let Some(leading) = leader else {
+            self.set_byte(a, MOVE_FORMATION, 0);
+            return self.leave_formation(a);
+        };
+        let group = self.word(arena, a, FORMATION_GROUP);
+        let joined = group != 0 && flight::follow_group(self.world, a, Some(group), Some(leading));
+        self.set_byte(a, MOVE_FORMATION, u8::from(joined));
+        if !joined {
+            self.leave_formation(a)?;
+        }
+        Ok(())
+    }
+
+    /// 0x516FD0(mode, target, formation) on Mind +0x9C (`off::GUARD`): guard
+    /// `target` (the home base).
+    fn guard_activate(&mut self, arena: &mut Arena, a: ActorId, mode: u32, target: Option<ActorId>, formation: bool) -> Result<bool> {
+        let gtid = target.map_or(0, |t| self.gtid(t));
+        self.set_word(arena, a, off::GUARD + 0x10, gtid);
+        if self.lookup(gtid).is_none() {
+            return Ok(false);
+        }
+        self.move_formation(arena, a, formation)?;
+        self.activate(arena, a, off::GUARD, mode)
+    }
+
+    /// 0x518170(mode, leader) on Mind +0xD0 (`off::ESCORT`): escort `leader`
+    /// (reference-counted mission id).
+    fn escort_activate(&mut self, arena: &mut Arena, a: ActorId, mode: u32, leader: Option<u32>) -> Result<bool> {
+        let old = {
+            let w = self.word(arena, a, off::ESCORT + 0x10);
+            (w != 0).then_some(w)
+        };
+        if old != leader {
+            if let Some(new_id) = leader {
+                crate::denizen::retain_group(self.world, new_id);
+            }
+            if let Some(old_id) = old {
+                crate::denizen::release_group(self.world, old_id);
+            }
+            self.set_word(arena, a, off::ESCORT + 0x10, leader.unwrap_or(0));
+        }
+        let current = {
+            let w = self.word(arena, a, off::ESCORT + 0x10);
+            (w != 0).then_some(w)
+        };
+        self.move_escort(arena, a, current)?;
+        self.activate(arena, a, off::ESCORT, mode)
+    }
+
     /// The current state's Think by its Mind offset.
     fn state_think(&mut self, arena: &mut Arena, a: ActorId, offset: u32) -> Result<()> {
         let state = self.state_at(a, offset)?;
         match offset {
             off::MOVE => self.move_think(arena, a),
+            off::GUARD => aai_guard::think(state, arena, self, PC).map(|_| ()),
+            off::ESCORT => {
+                // Removed actors keep their GTID in world.ids; drop a dead or
+                // removed escort target before `aai_escort::think` resolves it.
+                let cur = self.word(arena, a, off::ESCORT + 0x14);
+                if cur != 0 && self.lookup(cur).is_none_or(|t| !self.world.actor(t).is_some_and(|x| x.alive)) {
+                    self.set_word(arena, a, off::ESCORT + 0x14, 0);
+                    let attack = self.state_at(a, off::ATTACK)?;
+                    if arena.state(attack)?.status == 2 {
+                        aa_mind::World::leave(self, attack, arena)?;
+                    }
+                    let grp = self.word(arena, a, off::ESCORT + 0x10);
+                    self.move_escort(arena, a, (grp != 0).then_some(grp))?;
+                }
+                aai_escort::think(state, arena, self).map(|_| ())
+            }
             off::QUEUED => aai_queued::think(state, arena, self).map(|_| ()),
             off::TAKEOFF => aai_takeoff::think(state, arena, self, PC).map(|_| ()),
             off::RECON => aai_recon::think(state, arena, self).map(|_| ()),
@@ -550,6 +626,14 @@ impl Host<'_> {
                 self.set_byte(a, off::ATTACK + 0x14, 1);
                 aa_mind::World::schedule(self, mind, 0, 0, arena)?;
             }
+            // Guard / Escort delegate path completion to an active embedded attack state.
+            off::GUARD | off::ESCORT => {
+                let attack = self.state_at(a, off::ATTACK)?;
+                if arena.state(attack)?.status == 2 {
+                    self.set_byte(a, off::ATTACK + 0x14, 1);
+                    aa_mind::World::schedule(self, mind, 0, 0, arena)?;
+                }
+            }
             // 0x6A71D0: nothing.
             off::QUEUED => {}
             _ => return Err(fail(format!("aircraft state {offset:#x} path end is not ported"))),
@@ -557,7 +641,7 @@ impl Host<'_> {
         Ok(())
     }
 
-    /// The kill handler 0x51C340 and the move handler 0x5187D0.
+    /// The kill handler 0x51C340, move handler 0x5187D0, and guard/escort handler 0x518850.
     fn handle(&mut self, arena: &mut Arena, a: ActorId, slot: u32, cmd: &HostedCommand) -> Result<bool> {
         match slot {
             HANDLER_KILL => {
@@ -585,7 +669,40 @@ impl Host<'_> {
                 }
                 self.recon_activate(arena, a, 2, cmd.point, false)
             }
-            HANDLER_GUARD => Err(fail("0x518850 (aircraft guard) is not ported")),
+            HANDLER_GUARD => {
+                // 0x518850: guard home base (Mind +0x9C) or escort a deployed mission (Mind +0xD0).
+                if !self.def(a).has_component("PerformerComponent") || cmd.flags & 1 == 0 {
+                    return Ok(false);
+                }
+                let Some(target) = self.lookup(cmd.target) else {
+                    return Ok(false);
+                };
+                let home_gtid = self.word(arena, a, HOME);
+                let home_actor = self.lookup(home_gtid);
+                if let Some(home) = home_actor
+                    && self.gtid(home) == self.gtid(target)
+                {
+                    let guard_state = self.state_at(a, off::GUARD)?;
+                    let current = arena.mind(mind_id(a))?.stack.front().copied().flatten() == Some(guard_state);
+                    if current && self.word(arena, a, off::GUARD + 0x10) == self.gtid(target) {
+                        return Ok(false);
+                    }
+                    return self.guard_activate(arena, a, 2, Some(target), false);
+                }
+                let Some(home) = home_actor else { return Ok(false) };
+                if self.world.books.actor(home).and_then(|b| b.denizen.as_ref()).is_none() {
+                    return Ok(false);
+                }
+                let Some(mission_id) = crate::denizen::mission_of(self.world, home, target) else {
+                    return Ok(false);
+                };
+                let escort_state = self.state_at(a, off::ESCORT)?;
+                let current = arena.mind(mind_id(a))?.stack.front().copied().flatten() == Some(escort_state);
+                if current && self.word(arena, a, off::ESCORT + 0x10) == mission_id {
+                    return Ok(false);
+                }
+                self.escort_activate(arena, a, 2, Some(mission_id))
+            }
             _ => Ok(false),
         }
     }
@@ -626,11 +743,35 @@ impl aa_mind::World for Host<'_> {
         Ok(())
     }
     /// State virtual +0x1C: 0x4BDDA0 (status 0); guard 0x51C8C0 and escort
-    /// 0x517190 are not hosted yet.
+    /// 0x517190 also clear their active target / embedded attack state and
+    /// release any retained escort group.
     fn leave(&mut self, state: StateId, arena: &mut Arena) -> Result<()> {
-        let (_, offset) = self.owner(state)?;
+        let (a, offset) = self.owner(state)?;
         match offset {
-            off::GUARD | off::ESCORT => Err(fail(format!("aircraft state {offset:#x} leave is not ported"))),
+            off::GUARD => {
+                self.set_word(arena, a, off::GUARD + 0x14, 0);
+                let attack = self.state_at(a, off::ATTACK)?;
+                if arena.state(attack)?.status == 2 {
+                    arena.state_mut(attack)?.status = 0;
+                }
+                arena.state_mut(state)?.status = 0;
+                Ok(())
+            }
+            off::ESCORT => {
+                self.set_word(arena, a, off::ESCORT + 0x14, 0);
+                let attack = self.state_at(a, off::ATTACK)?;
+                if arena.state(attack)?.status == 2 {
+                    arena.state_mut(attack)?.status = 0;
+                }
+                let escorted = self.word(arena, a, off::ESCORT + 0x10);
+                if escorted != 0 {
+                    self.set_word(arena, a, off::ESCORT + 0x10, 0);
+                    crate::denizen::release_group(self.world, escorted);
+                }
+                self.leave_formation(a)?;
+                arena.state_mut(state)?.status = 0;
+                Ok(())
+            }
             _ => {
                 arena.state_mut(state)?.status = 0;
                 Ok(())
@@ -1115,6 +1256,83 @@ impl aai_join::AirJoinThinkWorld for Host<'_> {
     }
 }
 
+impl aai_guard::AttackTargetWorld for Host<'_> {
+    fn state_target(&mut self, state: StateId) -> Result<u32> {
+        let (a, o) = self.owner(state)?;
+        Ok(self.hosted.get(&a).and_then(|h| h.words.get(&(o + 0x14))).copied().unwrap_or(0))
+    }
+    fn set_state_target(&mut self, state: StateId, gtid: u32) -> Result<()> {
+        let (a, o) = self.owner(state)?;
+        if let Some(h) = self.hosted.get_mut(&a) {
+            h.words.insert(o + 0x14, gtid);
+        }
+        Ok(())
+    }
+    fn attack_word30(&mut self, mind: MindId) -> Result<u32> {
+        Ok(self.hosted.get(&mind.0).and_then(|h| h.words.get(&(off::ATTACK + 0x30))).copied().unwrap_or(0))
+    }
+    fn attack_word18(&mut self, mind: MindId) -> Result<u32> {
+        Ok(self.hosted.get(&mind.0).and_then(|h| h.words.get(&(off::ATTACK + 0x18))).copied().unwrap_or(0))
+    }
+    fn move_byte48(&mut self, mind: MindId) -> Result<u8> {
+        Ok(self.byte(mind.0, MOVE_FORMATION))
+    }
+    fn attack_activate(&mut self, mind: MindId, mode: u32, object: u32, formation: u32, arena: &mut Arena) -> Result<()> {
+        let _ = self.attack_actor(arena, mind.0, mode, Some(object), formation != 0)?;
+        Ok(())
+    }
+}
+
+impl aai_guard::AirGuardThinkWorld for Host<'_> {
+    fn guarded(&mut self, state: StateId) -> Result<u32> {
+        let (a, o) = self.owner(state)?;
+        Ok(self.hosted.get(&a).and_then(|h| h.words.get(&(o + 0x10))).copied().unwrap_or(0))
+    }
+    fn denizen_component(&mut self, object: u32) -> Result<Option<u32>> {
+        Ok(self.world.books.actor(object).and_then(|b| b.denizen.as_ref()).map(|_| object))
+    }
+    fn component_threats(&mut self, component: u32) -> Result<Vec<u32>> {
+        Ok(crate::denizen::threats(self.world, component).into_iter().map(|t| self.gtid(t)).filter(|&g| g != 0).collect())
+    }
+}
+
+impl aai_escort::EscortThinkWorld for Host<'_> {
+    fn escort_group(&mut self, state: StateId) -> Result<Option<u32>> {
+        let (a, o) = self.owner(state)?;
+        let g = self.hosted.get(&a).and_then(|h| h.words.get(&(o + 0x10))).copied().unwrap_or(0);
+        Ok((g != 0).then_some(g))
+    }
+    fn move_escort(&mut self, mind: MindId, group: Option<u32>, arena: &mut Arena) -> Result<()> {
+        Host::move_escort(self, arena, mind.0, group)
+    }
+    fn group_members(&mut self, group: u32) -> Result<Vec<u32>> {
+        Ok(crate::denizen::group_members(self.world, group).into_iter().map(|m| self.gtid(m)).filter(|&g| g != 0).collect())
+    }
+    fn recently_attacked(&mut self, object: u32) -> Result<bool> {
+        let timeout = self.world.combat.rules.as_ref().map_or(2.0, |r| r.kill_credit_timeout);
+        Ok(self
+            .world
+            .combat
+            .actor(object)
+            .and_then(|c| c.last_hit)
+            .is_some_and(|(who, at)| self.world.time - at <= timeout && self.world.actor(who).is_some_and(|x| x.alive)))
+    }
+    fn attacker_record(&mut self, object: u32) -> Result<Option<[u32; 2]>> {
+        let Some((who, _)) = self.world.combat.actor(object).and_then(|c| c.last_hit) else {
+            return Ok(Some([0, 0]));
+        };
+        let value = if self.world.combat.extras.is_some() && self.world.combat.rules.is_some() {
+            crate::combat::credit_value(self.world, who)
+        } else {
+            1.0
+        };
+        Ok(Some([self.gtid(who), b(value)]))
+    }
+    fn group_5684e0(&mut self, group: Option<u32>) -> Result<bool> {
+        Ok(group.is_none_or(|g| crate::denizen::mission_finished(self.world, g)))
+    }
+}
+
 impl aai_landing::LandingThinkWorld for Host<'_> {
     fn landing_base(&mut self, state: StateId) -> Result<u32> {
         let (a, o) = self.owner(state)?;
@@ -1229,18 +1447,44 @@ pub fn path_finished(world: &mut World, a: ActorId) {
 }
 
 /// 0x4D9B60 for the mission's command: the kill command (0x4CA330) at an
-/// actor or a point, or the move command (0x4CA760) for recon, processed by
-/// the Mind (0x52C320). The aircraft command mask (0x518720: bits 0, 2, 5)
-/// always takes them.
+/// actor or a point, the move command (0x4CA760) for recon, or the guard
+/// command (0x4DD520) for escorting a deployed mission.
 pub fn command(world: &mut World, a: ActorId, order: AirOrder) {
     let gtid = |w: &World, t: ActorId| w.ids.actor(t).map_or(0, |g| g.raw());
     let (index, target, point) = match order {
         AirOrder::AttackActor(t) => (COMMAND_KILL, Some(gtid(world, t)), None),
         AirOrder::AttackPoint(p) => (COMMAND_KILL, None, Some([b(p.x), b(p.y)])),
         AirOrder::Recon(p) => (COMMAND_MOVE, None, Some([b(p.x), b(p.y)])),
-        AirOrder::Escort(_) => return,
+        AirOrder::Escort(mission_id) => {
+            let Some(leader) = crate::denizen::group_members(world, mission_id)
+                .into_iter()
+                .find(|&m| world.actor(m).is_some_and(|x| x.alive))
+            else {
+                return;
+            };
+            (COMMAND_GUARD, Some(gtid(world, leader)), None)
+        }
     };
     let id = world.books.minds.new_command(index, target, point);
+    if let Some(c) = world.books.minds.commands.get_mut(&id) {
+        c.refs = 1;
+    }
+    with_host(world, |arena, host| {
+        let r = command::process(mind_id(a), id, arena, host, &mut Context::default());
+        command::World::release(host, id)?;
+        r.map(|_| ())
+    });
+}
+
+/// 0x4D9B60 guard command (`COMMAND_GUARD` = 2) on aircraft `a` targeting
+/// `target` (either the aircraft's home base for `AIR_DEFENSIVE` guard or an
+/// aircraft belonging to an escorted mission on its home base).
+pub fn guard_command(world: &mut World, a: ActorId, target: ActorId) {
+    let gtid = world.ids.actor(target).map_or(0, |g| g.raw());
+    if gtid == 0 {
+        return;
+    }
+    let id = world.books.minds.new_command(COMMAND_GUARD, Some(gtid), None);
     if let Some(c) = world.books.minds.commands.get_mut(&id) {
         c.refs = 1;
     }

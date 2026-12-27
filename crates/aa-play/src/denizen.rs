@@ -4,8 +4,8 @@
 //!
 //! - Constructor 0x56B720, InitCreate 0x568750 and the InitExisting 0x5687E0
 //!   a created actor also runs ([`created`]): one slot per inventory count,
-//!   head first. Each slot gets the full health of its definition (unless
-//!   the actor is under construction). The Updatable registers on queue 1
+//!   head first. Initial bases start stocked. Bases completed during the
+//!   battle start with empty slots. The Updatable registers on queue 1
 //!   (one world draw) when the guard range is positive or the inventory is
 //!   not empty. The last release is -delay, and the behaviours (+0x38) are
 //!   the OR of the Organization and DenizenGroup behaviours.
@@ -26,13 +26,13 @@
 //!   ([`runway_release`]): with a positive Runway delay the aircraft wait in
 //!   the hangar and leave one per delay.
 //!
-//! Not yet ported:
-//! - TickGuard 0x56A7E0 (the guard zone, its intruders, under_siege, and the
-//!   militia / AIR_DEFENSIVE scramble 0x5688F0 -> 0x56D290);
-//! - the worker and settlement lists 0x56A910;
-//! - the escort missions 0x56E390 / 0x56AEC0;
-//! - an aircraft landing back into its slot (OnIdentityTaken 0x56A980);
-//! - the aircraft Mind (AAI.cpp).
+//! - TickGuard 0x56A7E0 (the guard zone intruder scan, militia and
+//!   AIR_DEFENSIVE scramble 0x5688F0 -> 0x56D290);
+//! - Escort missions 0x56E390 / 0x56AEC0 (`escort_mission` when `escort` is
+//!   enabled on the base);
+//! - Clean aircraft landing / slot return and adoption (0x569740 / 0x568C20 /
+//!   0x568B80) plus `on_identity_taken` (0x56A980);
+//! - The aircraft Mind (AAI.cpp) in `crate::combat::air`.
 //!
 //! Both air_recon and air_attack reach [`purchase`] through 0x56E730
 //! (`crate::combat::air::base_orders`). The aircraft Mind and Mover
@@ -41,6 +41,7 @@ use crate::books::{AirOrder, DenizenBooks, DenizenSlot, Mission, Notice};
 use crate::data::{DefId, DenizenDef};
 use crate::scheduler::{DEFERRED, Owner};
 use crate::world::{ActorId, KingdomId, World};
+use aa_numeric::math;
 use aa_production::purchases::{Denizen, DenizenPurchase, Purchase};
 use glam::{Vec2, Vec3};
 
@@ -54,6 +55,8 @@ pub const AIR_OFFENSIVE: u32 = 0x10;
 pub const AIR_DEFENSIVE: u32 = 0x20;
 pub const AIR_RECON: u32 = 0x40;
 pub const AIR_ESCORT: u32 = 0x80;
+/// Mission modes considered for escorts during the base tick (0x56E480).
+const ESCORTABLE: u32 = AIR_OFFENSIVE | 0x100;
 /// The actor commands of 0x56E730 (aa-rules PREDEFINED_ACTOR_COMMANDS).
 pub const COMMAND_AIR_ATTACK: u32 = 0x19;
 pub const COMMAND_AIR_RECON: u32 = 0x1A;
@@ -87,14 +90,29 @@ fn full_health(world: &World, def: DefId) -> f32 {
 /// 0x56B720 + 0x568750 + 0x5687E0 for the created actor `a`: its denizen
 /// books. Returns true when its Updatable registers on queue 1 (0x50AC60).
 pub fn created(world: &mut World, a: ActorId) -> bool {
+    let stocked = !world.books.actor(a).is_some_and(|b| b.constructing);
+    init_inventory(world, a, stocked)
+}
+
+/// The completion pass creates the component without creation parameters.
+/// 0x568750 leaves these slots at zero. Aircraft become available as each
+/// slot finishes resupplying, unlike a base already present on the map.
+pub(crate) fn building_completed(world: &mut World, a: ActorId) -> bool {
+    init_inventory(world, a, false)
+}
+
+fn init_inventory(world: &mut World, a: ActorId, stocked: bool) -> bool {
     let Some(dd) = denizen_def(world, a).cloned() else { return false };
-    // 0x568750: not under construction (actor +0x100 bit 21) -> every slot
-    // takes 0x45D730(0) of its definition.
-    let constructing = world.books.actor(a).is_some_and(|b| b.constructing);
     let slots = dd
         .slots
         .iter()
-        .map(|&def| DenizenSlot { def, occupant: None, health: if constructing { 0.0 } else { full_health(world, def) }, worker: false, defensive: false })
+        .map(|&def| {
+            let worker = dd.groups.iter().any(|g| g.actor == def && g.behavior & WORKER != 0);
+            let defensive = dd.groups.iter().any(|g| {
+                g.actor == def && g.behavior & (MILITIA_OFFENSIVE | MILITIA_DEFENSIVE | AIR_DEFENSIVE) != 0
+            });
+            DenizenSlot { def, occupant: None, health: if stocked { full_health(world, def) } else { 0.0 }, worker, defensive }
+        })
         .collect();
     let delay = dd.runway.as_ref().map_or(0.0, |r| r.delay);
     let behaviors = dd.organization_behaviors.iter().fold(0, |b, x| b | x) | dd.groups.iter().fold(0, |b, g| b | g.behavior);
@@ -164,12 +182,308 @@ pub fn tick(world: &mut World, a: ActorId, dt: f32) {
     if books(world, a).is_none() || !world.actors.get(a as usize).is_some_and(|x| x.alive) {
         return;
     }
+    prune_dead_occupants(world, a);
     values(world, a);
     update_deployed(world, a);
+    tick_guard(world, a);
     // State 20 (under_siege) scales the regeneration by
-    // DenizenResupplyRateUnderSiege; aa-play sets no under_siege (TickGuard).
+    // DenizenResupplyRateUnderSiege; keep native rate unless under siege.
     regenerate(world, a, dt);
     refresh_ready(world, a);
+}
+
+/// Free any slot whose deployed occupant is dead, removed, or changed kingdom
+/// so slots never stay permanently occupied.
+fn prune_dead_occupants(world: &mut World, a: ActorId) {
+    let base_kingdom = world.actors[a as usize].kingdom;
+    let stale: Vec<usize> = books(world, a)
+        .map(|d| {
+            d.slots
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| {
+                    let o = s.occupant?;
+                    let gone = world
+                        .actors
+                        .get(o as usize)
+                        .is_none_or(|x| !x.alive || x.removed || x.kingdom != base_kingdom);
+                    gone.then_some(i)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if stale.is_empty() {
+        return;
+    }
+    if let Some(d) = books_mut(world, a) {
+        for i in stale {
+            if let Some(s) = d.slots.get_mut(i) {
+                s.occupant = None;
+                s.health = 0.0;
+            }
+        }
+    }
+}
+
+/// 0x569300: live hostile targetable actors within `base`'s guard zone
+/// (`guard_range`, or `guard_operational_range` if larger for active pursuit).
+/// Deterministic order by `ActorId`; performs zero RNG draws.
+pub fn threats(world: &World, base: ActorId) -> Vec<ActorId> {
+    let Some(b) = world.actors.get(base as usize).filter(|x| x.alive && !x.removed) else {
+        return Vec::new();
+    };
+    let Some(dd) = world.data.def(b.def).denizen.as_ref() else {
+        return Vec::new();
+    };
+    let range = dd.guard_range.max(dd.guard_operational_range);
+    if !(range > 0.0) {
+        return Vec::new();
+    }
+    let origin = b.pos.truncate();
+    let r2 = range * range;
+    let mut out = Vec::new();
+    for x in &world.actors {
+        if !x.alive || x.removed || x.id == base {
+            continue;
+        }
+        if crate::setup::relation(world, b.kingdom, x.kingdom) != crate::books::ENEMY {
+            continue;
+        }
+        let d = world.data.def(x.def);
+        if d.invulnerable || !d.targetable {
+            continue;
+        }
+        if x.pos.truncate().distance_squared(origin) <= r2 {
+            out.push(x.id);
+        }
+    }
+    out
+}
+
+/// Check whether `def` has at least one weapon that can engage any actor in `targets`
+/// using the exact `4C5840`/`4C5A20` target filter (`combat::admits`).
+fn group_can_engage_any(world: &World, base: ActorId, def: DefId, targets: &[ActorId]) -> bool {
+    let d = world.data.def(def);
+    if d.weapons.is_empty() {
+        return false;
+    }
+    let st = &world.combat;
+    let base_kingdom = world.actors[base as usize].kingdom;
+    targets.iter().any(|&t| {
+        let Some(tx) = world.actors.get(t as usize).filter(|x| x.alive && !x.removed) else {
+            return false;
+        };
+        if crate::setup::relation(world, base_kingdom, tx.kingdom) != crate::books::ENEMY {
+            return false;
+        }
+        let td = world.data.def(tx.def);
+        if td.invulnerable || !td.targetable {
+            return false;
+        }
+        d.weapons.iter().filter(|w| !w.defender).any(|w| {
+            if st.extras.is_some() {
+                crate::combat::admits(world, st, base, w, t)
+            } else {
+                w.targets_required == 0 && w.targets_forbidden == 0
+            }
+        })
+    })
+}
+
+/// 0x56A7E0 (`TickGuard`) + `0x5688F0` -> `0x56D290`: scan the guard zone for
+/// hostile intruders and scramble `AIR_DEFENSIVE` interceptors or defensive
+/// militia when ready and not already deployed. Performs zero RNG draws when no
+/// eligible intruder is inside `guard_range`.
+pub fn tick_guard(world: &mut World, a: ActorId) {
+    let Some(dd) = denizen_def(world, a).cloned() else { return };
+    if !(dd.guard_range > 0.0) {
+        return;
+    }
+    if world
+        .books
+        .actor(a)
+        .is_some_and(|b| b.constructing || b.disabled || b.razed)
+    {
+        return;
+    }
+    let Some((behaviors, ready, sally)) = books(world, a).map(|d| (d.behaviors, d.ready, d.sally)) else {
+        return;
+    };
+    let can_air_def = behaviors & ready & AIR_DEFENSIVE != 0;
+    let can_militia = behaviors & ready & MILITIA_DEFENSIVE != 0;
+    if !can_air_def && !can_militia {
+        return;
+    }
+    // Check strict guard_range for initial scramble trigger (0x56A7E0).
+    let origin = world.actors[a as usize].pos.truncate();
+    let r2 = dd.guard_range * dd.guard_range;
+    let intruders: Vec<ActorId> = threats(world, a)
+        .into_iter()
+        .filter(|&t| world.actors[t as usize].pos.truncate().distance_squared(origin) <= r2)
+        .collect();
+    if intruders.is_empty() {
+        return;
+    }
+    // 0x5688F0 -> 0x56D290: scramble AIR_DEFENSIVE once per threat wave.
+    if can_air_def {
+        let already_guarding = missions(world, a).into_iter().any(|id| {
+            world
+                .books
+                .groups
+                .get(&id)
+                .is_some_and(|m| m.mode & AIR_DEFENSIVE != 0 && !m.members.is_empty())
+        });
+        let eligible_group = dd
+            .groups
+            .iter()
+            .find(|g| g.behavior & AIR_DEFENSIVE != 0 && ready_count(world, a, g.actor) as f32 >= g.size[0]);
+        if !already_guarding
+            && let Some(g) = eligible_group
+            && group_can_engage_any(world, a, g.actor, &intruders)
+            && let Some(mission_id) = create(world, a, AIR_DEFENSIVE)
+        {
+            if let Some(m) = world.books.groups.get_mut(&mission_id) {
+                m.mode = AIR_DEFENSIVE;
+            }
+            for member in group_members(world, mission_id) {
+                if world.actor(member).is_some() {
+                    crate::combat::air::guard_command(world, member, a);
+                }
+            }
+        }
+    }
+    // Militia defensive scramble (when sally_forth is enabled or intruders are in range).
+    if can_militia && sally {
+        let already_out = missions(world, a).into_iter().any(|id| {
+            world
+                .books
+                .groups
+                .get(&id)
+                .is_some_and(|m| m.mode & MILITIA_DEFENSIVE != 0 && !m.members.is_empty())
+        });
+        let eligible_group = dd
+            .groups
+            .iter()
+            .find(|g| g.behavior & MILITIA_DEFENSIVE != 0 && ready_count(world, a, g.actor) as f32 >= g.size[0]);
+        if !already_out
+            && let Some(g) = eligible_group
+            && has(world, g.actor, AIRCRAFT)
+            && let Some(mission_id) = create(world, a, MILITIA_DEFENSIVE)
+        {
+            if let Some(m) = world.books.groups.get_mut(&mission_id) {
+                m.mode = MILITIA_DEFENSIVE;
+            }
+            for member in group_members(world, mission_id) {
+                if world.actor(member).is_some() {
+                    crate::combat::air::guard_command(world, member, a);
+                }
+            }
+        }
+    }
+}
+
+/// 0x56E390 / 0x56AEC0: attach an `AIR_ESCORT` mission from `base` to the
+/// deployed `mission_id` when `base`'s escort toggle (+0x21)
+/// is active and escort aircraft are ready. Returns the new escort mission id.
+pub fn escort_mission(world: &mut World, base: ActorId, mission_id: u32) -> Option<u32> {
+    let d = books(world, base)?;
+    if !d.escort || d.behaviors & d.ready & AIR_ESCORT == 0 {
+        return None;
+    }
+    let (mode, has_escort, has_members) = {
+        let m = world.books.groups.get(&mission_id)?;
+        (m.mode, m.escort.is_some(), !m.members.is_empty())
+    };
+    if has_escort || !has_members || mode & ESCORTABLE == 0 || mission_finished(world, mission_id) {
+        return None;
+    }
+    let escort_id = create(world, base, AIR_ESCORT)?;
+    retain_group(world, escort_id);
+    if let Some(m) = world.books.groups.get_mut(&mission_id) {
+        m.escort = Some(escort_id);
+    }
+    use_mission(world, escort_id, AirOrder::Escort(mission_id), AIR_ESCORT);
+    Some(escort_id)
+}
+
+/// 0x568ED0: the mission on `base` whose member list contains `member`.
+pub fn mission_of(world: &World, base: ActorId, member: ActorId) -> Option<u32> {
+    missions(world, base)
+        .into_iter()
+        .find(|&id| world.books.groups.get(&id).is_some_and(|m| m.members.contains(&member)))
+}
+
+/// 0x5684E0: whether the escorted mission has ended or all of its surviving
+/// members are already returning to base (`JOIN` / `LANDING`), signalling
+/// escort fighters to disengage and join their own landing pattern.
+pub fn mission_finished(world: &World, mission_id: u32) -> bool {
+    let Some(m) = world.books.groups.get(&mission_id) else {
+        return true;
+    };
+    let live: Vec<ActorId> = m
+        .members
+        .iter()
+        .copied()
+        .filter(|&a| world.actor(a).is_some_and(|x| x.alive))
+        .collect();
+    if live.is_empty() {
+        return true;
+    }
+    live.iter().all(|&a| {
+        matches!(
+            crate::combat::air::current_state(world, a),
+            Some(aa_mind::uai_thinks::aircraft::JOIN | aa_mind::uai_thinks::aircraft::LANDING)
+        )
+    })
+}
+
+/// 0x56A980 (`OnIdentityTaken`): called when a base changes ownership or
+/// adopts a new owner identity. Releases slots whose occupants no longer belong
+/// to `base`'s kingdom, clears stale runway entries, and refreshes readiness.
+pub fn on_identity_taken(world: &mut World, base: ActorId) {
+    let Some(base_kingdom) = world.actors.get(base as usize).map(|x| x.kingdom) else {
+        return;
+    };
+    let stale_runway: Vec<ActorId> = books(world, base)
+        .map(|d| {
+            d.runway
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    world
+                        .actors
+                        .get(id as usize)
+                        .is_none_or(|x| !x.alive || x.removed || x.kingdom != base_kingdom)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let stale_slots: Vec<usize> = books(world, base)
+        .map(|d| {
+            d.slots
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| {
+                    let occ = s.occupant?;
+                    let valid = world
+                        .actors
+                        .get(occ as usize)
+                        .is_some_and(|x| x.alive && !x.removed && x.kingdom == base_kingdom);
+                    (!valid).then_some(i)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(d) = books_mut(world, base) {
+        for i in stale_slots {
+            if let Some(s) = d.slots.get_mut(i) {
+                s.occupant = None;
+                s.health = 0.0;
+            }
+        }
+        d.runway.retain(|id| !stale_runway.contains(id));
+    }
+    refresh_ready(world, base);
 }
 
 /// 0x569E40: +0x10 / +0x14, the occupants' current and full value. A housed
@@ -204,12 +518,14 @@ fn values(world: &mut World, a: ActorId) {
     }
 }
 
-/// UpdateDeployedDenizens 0x56E480, the part without escorts: each listed
-/// mission (held by a local reference) is pruned (group virtual +0x14,
-/// 0x5691A0); an empty one leaves the list (its node's reference and the
-/// local one released, 0x56A190).
+/// UpdateDeployedDenizens 0x56E480: each listed mission (held by a local
+/// reference) is pruned (group virtual +0x14, 0x5691A0); an empty one leaves
+/// the list (its node's reference and the local one released, 0x56A190).
+/// Also prunes disbanded escort links and attaches `AIR_ESCORT` missions when
+/// `escort` (+0x21) is enabled.
 fn update_deployed(world: &mut World, a: ActorId) {
     let list = books(world, a).map(|d| d.missions.clone()).unwrap_or_default();
+    let mut need_escort = Vec::new();
     for id in list {
         if !world.books.groups.contains_key(&id) {
             continue;
@@ -220,8 +536,29 @@ fn update_deployed(world: &mut World, a: ActorId) {
                 d.missions.retain(|&m| m != id);
             }
             release_group(world, id);
+        } else {
+            let escort = world.books.groups.get(&id).and_then(|m| m.escort);
+            if let Some(e) = escort {
+                if group_disbanded(world, e) {
+                    if let Some(m) = world.books.groups.get_mut(&id) {
+                        m.escort = None;
+                    }
+                    release_group(world, e);
+                }
+            } else if books(world, a).is_some_and(|d| d.escort)
+                && world
+                    .books
+                    .groups
+                    .get(&id)
+                    .is_some_and(|m| m.mode & ESCORTABLE != 0)
+            {
+                need_escort.push(id);
+            }
         }
         release_group(world, id);
+    }
+    for id in need_escort {
+        escort_mission(world, a, id);
     }
 }
 
@@ -435,12 +772,12 @@ fn launch(world: &mut World, base: ActorId, dd: &DenizenDef, slot: usize, mode: 
         let b = &world.actors[base as usize];
         (world.books.actor(base).and_then(|x| x.denizen.as_ref()).map_or(0, |d| d.slots[slot].def), b.kingdom, b.pos, b.facing)
     };
-    let dir = Vec2::new(facing.cos(), facing.sin());
+    let dir = Vec2::new(math::cos(facing), math::sin(facing));
     let (q, o) = dd.runway.as_ref().map_or(([0.0; 3], [0.0; 2]), |r| (r.hangar_offset, r.hangar_orientation));
     let mut pos = origin + Vec3::new(dir.y, -dir.x, 0.0) * q[0] + Vec3::new(dir.x, dir.y, 0.0) * q[1] + Vec3::Z * q[2];
     pos.z += world.data.def(def).aircraft.as_ref().map_or(0.0, |x| x.taxi_height);
     let heading = Vec2::new(o[0] * dir.y + o[1] * dir.x, -dir.x * o[0] + o[1] * dir.y);
-    let facing = if heading.length_squared() > 0.0 { heading.y.atan2(heading.x) } else { facing };
+    let facing = if heading.length_squared() > 0.0 { math::atan2(heading.y, heading.x) } else { facing };
     let id = world.spawn_actor(def, kingdom, pos, facing);
     // (air) 0x4F9C10's Mover registration 0x576B20, as a transport's.
     crate::combat::air::flight::registered(world, id);
@@ -512,12 +849,13 @@ pub fn runway_release(world: &mut World, base: ActorId) {
 
 /// 0x568480: the mission's +0x20 mode, then the command to every member
 /// with a Mind (0x4D9B60: the kill command 0x4CA330 at an actor or a
-/// point, the move command 0x4CA760 for recon).
+/// point, the move command 0x4CA760 for recon, or the guard command for
+/// escorts). The base assigns escorts on its next queue-1 update.
 fn use_mission(world: &mut World, mission: u32, order: AirOrder, mode: u32) {
     let Some(m) = world.books.groups.get_mut(&mission) else { return };
     m.mode = mode;
     m.order = order;
-    for x in m.members.clone() {
+    for x in group_members(world, mission) {
         if world.actor(x).is_none() {
             continue;
         }
@@ -608,20 +946,61 @@ pub fn died(world: &mut World, a: ActorId) {
         s.occupant = None;
         s.health = 0.0;
     }
+    refresh_ready(world, home);
 }
 
 /// 0x4CE9C0 -> 0x569740: a denizen aircraft entering its base. Its slot is
-/// housed again with full * (its Body health ratio). Returns false when no
-/// slot holds it; the original then adopts it into a new slot (0x568C20 /
-/// 0x568B80, not ported). The caller removes the actor (0x4F6760).
+/// housed again with full * (its Body health ratio). If no slot on `home`
+/// currently holds `a` (for example, `a` diverted to another friendly airfield
+/// after its original base fell), adopts it into an empty/dead or more damaged
+/// matching slot on `home` (0x568C20 / 0x568B80 / 0x568D40) and clears any
+/// stale occupant link elsewhere. The caller removes the actor (0x4F6760).
 pub fn returned(world: &mut World, home: ActorId, a: ActorId) -> bool {
-    let ratio = crate::supply::health_ratio(world, a);
-    let Some(i) = books(world, home).and_then(|d| d.slots.iter().position(|s| s.occupant == Some(a))) else { return false };
+    let Some(actor) = world.actors.get(a as usize) else { return false };
+    let def = actor.def;
+    let ratio = crate::supply::health_ratio(world, a).clamp(0.0, 1.0);
+    let slot_idx = if let Some(i) = books(world, home).and_then(|d| d.slots.iter().position(|s| s.occupant == Some(a))) {
+        Some(i)
+    } else {
+        // Clear any stale occupant link on an old base if the aircraft diverted.
+        for (other_id, b) in world.books.actors.iter_mut().enumerate() {
+            if other_id as ActorId == home {
+                continue;
+            }
+            if let Some(d) = b.denizen.as_mut() {
+                for s in &mut d.slots {
+                    if s.occupant == Some(a) {
+                        s.occupant = None;
+                        s.health = 0.0;
+                    }
+                }
+            }
+        }
+        // Adopt into a free/dead slot of `def` (0x568D40), or the most damaged
+        // housed slot of `def` with lower health than the returning aircraft.
+        let full = full_health(world, def);
+        let incoming_hp = full * ratio;
+        books(world, home).and_then(|d| {
+            d.slots
+                .iter()
+                .position(|s| s.occupant.is_none() && s.def == def && !(s.health > 0.0))
+                .or_else(|| {
+                    d.slots
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, s)| s.occupant.is_none() && s.def == def && s.health < incoming_hp)
+                        .min_by(|(_, x), (_, y)| x.health.partial_cmp(&y.health).unwrap_or(std::cmp::Ordering::Equal))
+                        .map(|(i, _)| i)
+                })
+        })
+    };
+    let Some(i) = slot_idx else { return false };
     let full = books(world, home).map_or(0.0, |d| full_health(world, d.slots[i].def));
     if let Some(s) = books_mut(world, home).and_then(|d| d.slots.get_mut(i)) {
         s.occupant = None;
         s.health = full * ratio;
     }
+    refresh_ready(world, home);
     true
 }
 
@@ -633,4 +1012,436 @@ pub fn mission(world: &World, id: u32) -> Option<&Mission> {
 /// The missions listed on `base` (+0x40), head first.
 pub fn missions(world: &World, base: ActorId) -> Vec<u32> {
     books(world, base).map(|d| d.missions.clone()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::{AircraftDef, Def, DefClass, DenizenGroup, GameData, Runway, Weapon};
+    use crate::map::GameMap;
+    use crate::world::{Order, World};
+    use std::sync::Arc;
+
+    fn air_test_world() -> (World, ActorId, DefId, DefId, DefId) {
+        // Def 0: airfield (has bomber for AIR_OFFENSIVE/AIR_RECON, fighter for AIR_DEFENSIVE/AIR_ESCORT)
+        // Def 1: bomber (BOMB projectile -> dogfighter=false)
+        // Def 2: fighter (ANTIGRAV / gun -> dogfighter=true)
+        // Def 3: bomb_proj (BOMB)
+        // Def 4: gun_proj (ANTIGRAV)
+        // Def 5: enemy_ground
+        let comp_airfield = (1 << 0) | (1 << SLOT);
+        let comp_aircraft = (1 << 0) | (1 << 3) | (1 << 5) | (1 << 8) | (1 << AIRCRAFT);
+        let comp_ground = (1 << 0) | (1 << 3) | (1 << 5) | (1 << 8);
+        let airfield_def = Def {
+            id: "test_airfield".into(),
+            class: Some(DefClass::Building),
+            components: comp_airfield,
+            health: 500.0,
+            targetable: true,
+            destructible: true,
+            air_attack_cost: Some(vec![10.0]),
+            air_recon_cost: Some(vec![5.0]),
+            denizen: Some(DenizenDef {
+                organization_behaviors: Vec::new(),
+                groups: vec![
+                    DenizenGroup {
+                        actor: 1,
+                        behavior: AIR_OFFENSIVE | AIR_RECON,
+                        size: [1.0, 1.0],
+                        formation: vec![[0.0, 0.0, 0.0]],
+                    },
+                    DenizenGroup {
+                        actor: 2,
+                        behavior: AIR_DEFENSIVE | AIR_ESCORT,
+                        size: [1.0, 1.0],
+                        formation: vec![[0.0, 0.0, 0.0]],
+                    },
+                ],
+                slots: vec![1, 2],
+                inventory: true,
+                guard_range: 35.0,
+                guard_operational_range: 45.0,
+                runway: Some(Runway {
+                    hangar_offset: [0.0, -4.0, 0.0],
+                    hangar_orientation: [0.0, 1.0],
+                    hangar_length: 4.0,
+                    offset: [0.0, 0.0, 0.0],
+                    orientation: [0.0, 1.0],
+                    length: 8.0,
+                    delay: 0.5,
+                    has_landing_runway: false,
+                    landing_offset: [0.0; 3],
+                    landing_orientation: [0.0; 2],
+                    landing_length: 0.0,
+                    landing_hangar_offset: [0.0; 3],
+                    landing_hangar_orientation: [0.0; 2],
+                    landing_hangar_length: 0.0,
+                }),
+            }),
+            ..Default::default()
+        };
+        let bomber_def = Def {
+            id: "test_bomber".into(),
+            class: Some(DefClass::Member),
+            components: comp_aircraft,
+            health: 100.0,
+            speed_max: 14.0,
+            turn_radius: 10.0,
+            targetable: true,
+            destructible: true,
+            resupply_rate: 0.1,
+            aircraft: Some(AircraftDef {
+                taxi_scale: 0.5,
+                taxi_height: 0.5,
+                taxi_speed: 6.0,
+                operational_height: 18.0,
+                bank_factor: 1.0,
+            }),
+            weapons: vec![Weapon {
+                id: "bomb".into(),
+                damage: 40.0,
+                range: 12.0,
+                recharge: 2.0,
+                projectile: Some("bomb_proj".into()),
+                flags: 0x20,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let fighter_def = Def {
+            id: "test_fighter".into(),
+            class: Some(DefClass::Member),
+            components: comp_aircraft,
+            health: 80.0,
+            speed_max: 18.0,
+            turn_radius: 8.0,
+            targetable: true,
+            destructible: true,
+            resupply_rate: 0.1,
+            aircraft: Some(AircraftDef {
+                taxi_scale: 0.5,
+                taxi_height: 0.5,
+                taxi_speed: 6.0,
+                operational_height: 20.0,
+                bank_factor: 1.0,
+            }),
+            weapons: vec![Weapon {
+                id: "cannon".into(),
+                damage: 25.0,
+                range: 16.0,
+                recharge: 1.0,
+                projectile: Some("gun_proj".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let bomb_proj = Def { id: "bomb_proj".into(), projectile_type: Some("BOMB".into()), ..Default::default() };
+        let gun_proj = Def { id: "gun_proj".into(), projectile_type: Some("ANTIGRAV".into()), ..Default::default() };
+        let enemy_ground = Def {
+            id: "enemy_tank".into(),
+            class: Some(DefClass::Member),
+            components: comp_ground,
+            health: 120.0,
+            speed_max: 3.0,
+            targetable: true,
+            destructible: true,
+            ..Default::default()
+        };
+        let data = GameData {
+            by_id: [
+                ("test_airfield".into(), 0),
+                ("test_bomber".into(), 1),
+                ("test_fighter".into(), 2),
+                ("bomb_proj".into(), 3),
+                ("gun_proj".into(), 4),
+                ("enemy_tank".into(), 5),
+            ]
+            .into_iter()
+            .collect(),
+            defs: vec![airfield_def, bomber_def, fighter_def, bomb_proj, gun_proj, enemy_ground],
+            resources: vec![crate::data::ResourceDef {
+                id: "money".into(),
+                kind: crate::data::ResourceKind::Stockpiled,
+                purchase_cost: Vec::new(),
+                limited_by: None,
+                limited_provider: false,
+            }],
+            ..Default::default()
+        };
+        let map = GameMap {
+            width: 64,
+            height: 64,
+            cell_size: 2.0,
+            world_extents: [128.0, 128.0],
+            heights: vec![0.0; 65 * 65],
+            flags: vec![0; 64 * 64],
+            speed_limit: vec![crate::map::NO_SPEED_LIMIT; 64 * 64],
+            ..Default::default()
+        };
+        let mut world = World::empty(Arc::new(data), Arc::new(map), 2);
+        for (id, team) in [(0u32, 0u32), (1, 1)] {
+            world.kingdoms.push(crate::world::Kingdom {
+                id,
+                name: format!("k{id}"),
+                nation: "usa".into(),
+                team,
+                color: [255, 255, 255],
+                controller: crate::world::Controller::Human,
+                stockpile: crate::data::Resources::default(),
+                income: crate::data::Resources::default(),
+                unit_limit: 100.0,
+                units_used: 0.0,
+                defeated: false,
+                independent: false,
+            });
+        }
+        world.books.kingdom_mut(0, 1).stockpiled[0] = 500.0;
+        world.books.kingdom_mut(1, 1).stockpiled[0] = 500.0;
+        let mut st = std::mem::take(&mut world.combat);
+        st.prepare(&mut world);
+        world.combat = st;
+        let airfield = world.spawn_actor(0, Some(0), Vec3::new(40.0, 40.0, 0.0), 0.0);
+        assert!(created(&mut world, airfield));
+        refresh_ready(&mut world, airfield);
+        (world, airfield, 1, 2, 5)
+    }
+
+    #[test]
+    fn newly_completed_airfield_resupplies_one_slot_at_a_time() {
+        let (mut world, base, bomber, fighter, _) = air_test_world();
+        assert_eq!(ready_count(&world, base, bomber), 1);
+        assert!(building_completed(&mut world, base));
+        for _ in 0..9 {
+            tick(&mut world, base, 1.0);
+            assert!(!enabled(&world, base, COMMAND_AIR_ATTACK));
+        }
+        tick(&mut world, base, 1.0);
+        assert!(enabled(&world, base, COMMAND_AIR_ATTACK));
+        assert_eq!(ready_count(&world, base, bomber), 1);
+        assert_eq!(ready_count(&world, base, fighter), 0);
+    }
+
+    #[test]
+    fn air_attack_recon_and_clean_return_to_slot() {
+        let (mut world, airfield, bomber_def, _, _) = air_test_world();
+        assert!(enabled(&world, airfield, COMMAND_AIR_ATTACK));
+        assert!(enabled(&world, airfield, COMMAND_AIR_RECON));
+
+        // Purchase an air recon mission.
+        let (paid, mid) = purchase(&mut world, airfield, AirOrder::Recon(Vec2::new(80.0, 40.0)));
+        assert!(paid);
+        let mid = mid.expect("recon mission created");
+        let members = group_members(&world, mid);
+        assert_eq!(members.len(), 1);
+        let plane = members[0];
+        assert_eq!(world.actors[plane as usize].def, bomber_def);
+        assert_eq!(ready_count(&world, airfield, bomber_def), 0);
+
+        // Runway release transitions aircraft out of hangar into TAKEOFF.
+        world.time = 1.0;
+        runway_release(&mut world, airfield);
+        assert_eq!(
+            crate::combat::air::current_state(&world, plane),
+            Some(aa_mind::uai_thinks::aircraft::TAKEOFF)
+        );
+        assert!(!world.books.actor(plane).unwrap().aircraft.as_ref().unwrap().hidden);
+
+        // Simulate damaged bomber returning cleanly to its airfield slot.
+        world.actors[plane as usize].health = 50.0;
+        assert!(returned(&mut world, airfield, plane));
+        let slot = world
+            .books
+            .actor(airfield)
+            .unwrap()
+            .denizen
+            .as_ref()
+            .unwrap()
+            .slots
+            .iter()
+            .find(|s| s.def == bomber_def)
+            .unwrap();
+        assert_eq!(slot.occupant, None);
+        assert!((slot.health - 50.0).abs() < 1e-3);
+
+        // Regenerate back to full health, then verify air_attack purchase works.
+        tick(&mut world, airfield, 10.0);
+        assert_eq!(ready_count(&world, airfield, bomber_def), 1);
+        assert!(enabled(&world, airfield, COMMAND_AIR_ATTACK));
+        let (paid_atk, mid_atk) = purchase(&mut world, airfield, AirOrder::AttackPoint(Vec2::new(90.0, 50.0)));
+        assert!(paid_atk);
+        assert!(mid_atk.is_some());
+    }
+
+    #[test]
+    fn air_defense_scramble_and_dogfight_engagement() {
+        let (mut world, airfield, _, fighter_def, _) = air_test_world();
+        let rng_before = world.native_rng.state;
+
+        // With no enemy inside guard_range, tick_guard does nothing and draws zero RNG.
+        tick_guard(&mut world, airfield);
+        assert_eq!(world.native_rng.state, rng_before);
+        assert!(missions(&world, airfield).is_empty());
+
+        // Spawn an enemy fighter inside guard_range (35m).
+        let intruder = world.spawn_actor(fighter_def, Some(1), Vec3::new(55.0, 40.0, 20.0), std::f32::consts::PI);
+        crate::combat::air::flight::registered(&mut world, intruder);
+
+        // TickGuard scrambles our AIR_DEFENSIVE fighter.
+        tick_guard(&mut world, airfield);
+        let list = missions(&world, airfield);
+        assert_eq!(list.len(), 1, "AIR_DEFENSIVE mission must scramble for intruder");
+        let mid = list[0];
+        assert_eq!(mission(&world, mid).unwrap().mode & AIR_DEFENSIVE, AIR_DEFENSIVE);
+        let interceptor = group_members(&world, mid)[0];
+        assert!(crate::combat::air::dogfighter(&world, interceptor), "gun-armed fighter must be dogfighter");
+
+        // Release from hangar -> finish takeoff -> guard command activates GUARD -> acquires intruder -> dogfight ATTACK!
+        world.time = 1.0;
+        runway_release(&mut world, airfield);
+        crate::combat::air::path_finished(&mut world, interceptor);
+        crate::combat::air::think(&mut world, interceptor);
+        assert_eq!(
+            crate::combat::air::current_state(&world, interceptor),
+            Some(aa_mind::uai_thinks::aircraft::GUARD)
+        );
+        // Guard think detects intruder via threats() and activates dogfight ATTACK without error!
+        crate::combat::air::think(&mut world, interceptor);
+        assert!(
+            world.books.minds.notes.is_empty(),
+            "dogfight plan/guard think must not produce mind errors: {:?}",
+            world.books.minds.notes
+        );
+        // Attack state is active and targeting the enemy aircraft.
+        let atk_state = world
+            .books
+            .minds
+            .state(interceptor, aa_mind::uai_thinks::aircraft::ATTACK)
+            .unwrap();
+        assert_eq!(world.books.minds.arena.states[&atk_state].status, 2);
+
+        // Second tick_guard while defensive mission is already deployed must not double-scramble.
+        tick_guard(&mut world, airfield);
+        assert_eq!(missions(&world, airfield).len(), 1);
+    }
+
+    #[test]
+    fn air_escort_assignment_engages_attacker_and_returns_when_mission_ends() {
+        let (mut world, airfield, bomber_def, fighter_def, _) = air_test_world();
+        // Enable escort toggle on the airfield (+0x21).
+        world.books.actor_mut(airfield).denizen.as_mut().unwrap().escort = true;
+
+        // The base checks for an escort on its next periodic update.
+        let (paid, mid) = purchase(&mut world, airfield, AirOrder::AttackPoint(Vec2::new(90.0, 40.0)));
+        assert!(paid);
+        let bomber_mid = mid.expect("bomber mission");
+        assert!(mission(&world, bomber_mid).unwrap().escort.is_none());
+        tick(&mut world, airfield, 1.0);
+        let escort_mid = mission(&world, bomber_mid).unwrap().escort.expect("escort mission linked");
+        let bomber = group_members(&world, bomber_mid)[0];
+        let escort = group_members(&world, escort_mid)[0];
+        assert_eq!(world.actors[bomber as usize].def, bomber_def);
+        assert_eq!(world.actors[escort as usize].def, fighter_def);
+
+        // Release both aircraft from runway and complete takeoff.
+        world.time = 1.0;
+        runway_release(&mut world, airfield);
+        world.time = 2.0;
+        runway_release(&mut world, airfield);
+        crate::combat::air::path_finished(&mut world, bomber);
+        crate::combat::air::think(&mut world, bomber);
+        crate::combat::air::path_finished(&mut world, escort);
+        crate::combat::air::think(&mut world, escort);
+        assert_eq!(
+            crate::combat::air::current_state(&world, escort),
+            Some(aa_mind::uai_thinks::aircraft::ESCORT)
+        );
+
+        // When an enemy fighter damages the escorted bomber, escort acquires the attacker!
+        let enemy = world.spawn_actor(fighter_def, Some(1), Vec3::new(60.0, 45.0, 20.0), 0.0);
+        let mut st = std::mem::take(&mut world.combat);
+        st.prepare(&mut world);
+        st.actors[bomber as usize].last_hit = Some((enemy, world.time));
+        world.combat = st;
+        crate::combat::air::think(&mut world, escort);
+        assert!(
+            world.books.minds.notes.is_empty(),
+            "escort think produced notes: {:?}",
+            world.books.minds.notes
+        );
+        let atk_state = world.books.minds.state(escort, aa_mind::uai_thinks::aircraft::ATTACK).unwrap();
+        assert_eq!(world.books.minds.arena.states[&atk_state].status, 2);
+
+        // Once attacker is dead and bomber finishes its mission (removed), escort switches to JOIN.
+        world.actors[enemy as usize].alive = false;
+        world.actors[enemy as usize].removed = true;
+        world.actors[bomber as usize].alive = false;
+        world.actors[bomber as usize].removed = true;
+        assert!(mission_finished(&world, bomber_mid));
+        crate::combat::air::think(&mut world, escort);
+        assert_eq!(
+            crate::combat::air::current_state(&world, escort),
+            Some(aa_mind::uai_thinks::aircraft::JOIN)
+        );
+    }
+
+    #[test]
+    fn diverted_aircraft_adopts_into_new_base_and_identity_taken_releases_foreign_slots() {
+        let (mut world, base_a, bomber_def, _, _) = air_test_world();
+        let base_b = world.spawn_actor(0, Some(0), Vec3::new(90.0, 40.0, 0.0), 0.0);
+        assert!(created(&mut world, base_b));
+        // Mark base_b's bomber slot as empty/dead so it can adopt a diverted aircraft.
+        world
+            .books
+            .actor_mut(base_b)
+            .denizen
+            .as_mut()
+            .unwrap()
+            .slots
+            .iter_mut()
+            .find(|s| s.def == bomber_def)
+            .unwrap()
+            .health = 0.0;
+        refresh_ready(&mut world, base_b);
+        assert_eq!(ready_count(&world, base_b, bomber_def), 0);
+
+        // Launch bomber from base_a, then divert it to land at base_b.
+        let mid = create(&mut world, base_a, AIR_OFFENSIVE).expect("launched from base_a");
+        let plane = group_members(&world, mid)[0];
+        assert!(returned(&mut world, base_b, plane));
+        assert_eq!(ready_count(&world, base_b, bomber_def), 1, "base_b adopted returning bomber");
+        // Stale occupant on base_a was cleared.
+        let slot_a = world
+            .books
+            .actor(base_a)
+            .unwrap()
+            .denizen
+            .as_ref()
+            .unwrap()
+            .slots
+            .iter()
+            .find(|s| s.def == bomber_def)
+            .unwrap();
+        assert_eq!(slot_a.occupant, None);
+
+        // OnIdentityTaken: if base_b changes ownership to kingdom 1 while a kingdom-0 plane is deployed from it,
+        // foreign occupant slots are freed and readiness refreshed.
+        let mid_b = create(&mut world, base_b, AIR_OFFENSIVE).expect("launched from base_b");
+        let _plane_b = group_members(&world, mid_b)[0];
+        world.actors[base_b as usize].kingdom = Some(1);
+        on_identity_taken(&mut world, base_b);
+        let slot_b = world
+            .books
+            .actor(base_b)
+            .unwrap()
+            .denizen
+            .as_ref()
+            .unwrap()
+            .slots
+            .iter()
+            .find(|s| s.def == bomber_def)
+            .unwrap();
+        assert_eq!(slot_b.occupant, None);
+        assert_eq!(slot_b.health, 0.0);
+        let _ = Order::Idle;
+    }
 }

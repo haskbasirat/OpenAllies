@@ -20,9 +20,9 @@
 //! Nothing here is transactional: a callback error stops the drop at that
 //! call with the earlier writes kept, as the original would have them.
 use crate::falling::{MapBounds, clamp_to_interior};
-use crate::mover::{bin, launch_speed, store};
+use crate::mover::{bin, from_binary, launch_speed_fast, store};
 use crate::{Error, Result};
-use aa_numeric::{Binary, Precision};
+use aa_numeric::{Binary, Fast, Precision};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
@@ -314,6 +314,10 @@ pub fn rotate_offset(offset: [f32; 2], facing: [f32; 2], precision: Precision) -
 /// scaled by the extended reciprocal and stored, otherwise zeroed. Returns
 /// the extended length or +0.0.
 pub fn normalize2(vector: &mut [f32; 2], precision: Precision) -> Result<Binary> {
+    Ok(normalize2_fast(vector, precision)?.to_binary())
+}
+
+pub(crate) fn normalize2_fast(vector: &mut [f32; 2], precision: Precision) -> Result<Fast> {
     let (x, y) = (bin(vector[0])?, bin(vector[1])?);
     let length = x
         .mul(&x, precision)?
@@ -345,13 +349,23 @@ pub fn launch_carry(
     gravity: f32,
     precision: Precision,
 ) -> Result<Option<Binary>> {
+    Ok(launch_carry_fast(distance, factor, offset, gravity, precision)?.map(|v| v.to_binary()))
+}
+
+fn launch_carry_fast(
+    distance: f32,
+    factor: f32,
+    offset: f32,
+    gravity: f32,
+    precision: Precision,
+) -> Result<Option<Fast>> {
     let radicand = bin(distance)?
         .div(&bin(gravity)?, precision)?
-        .mul(&Binary::from_f32_bits(0xc000_0000)?, precision)?;
+        .mul(&Fast::from_f32_bits(0xc000_0000)?, precision)?;
     if radicand.is_negative_nonzero() {
         return Ok(None);
     }
-    launch_speed(distance, factor, offset, gravity, precision).map(Some)
+    launch_speed_fast(distance, factor, offset, gravity, precision).map(Some)
 }
 
 /// `0x58B180(distance, factor)`: without a layout the cargo's `0x577380`
@@ -377,11 +391,11 @@ pub fn lead_distance<W: TransportWorld>(
         let member = world.layout_definition(transport.layout, slot)?;
         if member != 0 {
             let offset = world.definition(member)?.field_1a4;
-            match launch_carry(distance, factor, offset, gravity, precision)? {
+            match launch_carry_fast(distance, factor, offset, gravity, precision)? {
                 None => largest = INDEFINITE_F32,
                 Some(value) => {
                     if largest == INDEFINITE_F32
-                        || Binary::from_f32_bits(largest)?.compare(&value) != Ordering::Greater
+                        || Fast::from_f32_bits(largest)?.compare(&value) != Ordering::Greater
                     {
                         largest = value.store_f32()?;
                     }
@@ -537,9 +551,9 @@ pub fn drop_one<W: DropWorld>(
             position[2] = store(&bin(position[2])?.sub(&bin(height)?, pc)?)?;
         } else {
             let radius =
-                store(&world.plane_virtual_0(plane)?.mul(&bin(MEMBER_RADIUS_SCALE)?, pc)?)?;
+                store(&from_binary(&world.plane_virtual_0(plane)?)?.mul(&bin(MEMBER_RADIUS_SCALE)?, pc)?)?;
             let mut at = xy(position);
-            normalize2(&mut facing, pc)?;
+            normalize2_fast(&mut facing, pc)?;
             if !world.place_thing(&mut at, &mut facing, definition, radius, context.svar_3c)? {
                 let name = world.definition(definition)?.name;
                 let kingdom = world.kingdom(plane)?;
@@ -564,7 +578,7 @@ pub fn drop_one<W: DropWorld>(
     let organization = resolve_organization(transport, world)?;
     if thing == world.organization_leader(organization)? {
         let organization = resolve_organization(transport, world)?;
-        let value = store(&world.organization_virtual_104(organization)?)?;
+        let value = store(&from_binary(&world.organization_virtual_104(organization)?)?)?;
         let command = MoveCommand {
             point: transport.point,
             value,
@@ -611,7 +625,7 @@ fn drop_single<W: DropWorld>(
         } else {
             let mut at = xy(view.position);
             let mut facing = xy(view.facing);
-            let radius = store(&world.plane_virtual_0(plane)?)?;
+            let radius = store(&from_binary(&world.plane_virtual_0(plane)?)?)?;
             if !world.place_thing(&mut at, &mut facing, transport.cargo, radius, context.svar_3c)? {
                 let name = world.definition(transport.cargo)?.name;
                 let kingdom = world.kingdom(plane)?;
@@ -653,10 +667,10 @@ pub fn fall_target(
     map: MapBounds,
     pc: Precision,
 ) -> Result<([f32; 2], [f32; 2])> {
-    let above = store(&bin(position[2])?.sub(ground, pc)?)?;
-    let carry = launch_carry(above, speed, field_1a4, gravity, pc)?;
+    let above = store(&bin(position[2])?.sub(&from_binary(ground)?, pc)?)?;
+    let carry = launch_carry_fast(above, speed, field_1a4, gravity, pc)?;
     let mut direction = facing;
-    normalize2(&mut direction, pc)?;
+    normalize2_fast(&mut direction, pc)?;
     let mut target;
     match carry {
         // NaN propagates through the products and sums, and the unordered
@@ -687,7 +701,7 @@ fn fall<W: DropWorld>(
     let pc = context.precision;
     let view = world.actor(thing)?;
     let (position, facing) = (view.position, view.facing);
-    let speed = store(&world.plane_virtual_18(transport.plane)?)?;
+    let speed = store(&from_binary(&world.plane_virtual_18(transport.plane)?)?)?;
     let height = world.ground_height(xy(position))?;
     let definition = world.actor(thing)?.definition;
     let field_1a4 = world.definition(definition)?.field_1a4;

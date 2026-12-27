@@ -1253,7 +1253,7 @@ impl Options {
                 "ToggleOaWasdCameraPan",
                 "WASD Camera Pan",
                 "OptionsOaChanged",
-                "Enable smooth WASD camera panning in Modern Camera POV.",
+                "Move the camera with W, A, S and D. They then give no orders.",
                 598,
                 501,
             ));

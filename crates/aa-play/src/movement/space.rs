@@ -21,7 +21,7 @@
 use super::*;
 use aa_navigation::low_path::{LowPathSolver, WindowConfig};
 use aa_navigation::search::{SearchCell, SearchGrid};
-use aa_numeric::Precision;
+use aa_numeric::{Precision, math};
 use aa_spatial::collision::{self, Descriptor, Shape};
 use aa_spatial::geometry::Placement;
 use aa_spatial::index::{Member, SpatialIndex};
@@ -49,6 +49,7 @@ const NO_MOVER: u32 = 1 << 29;
 /// keeps the point.
 pub(super) fn place_near(ms: &mut MovementState, world: &World, id: ActorId, point: &mut [u32; 2], direction: [u32; 2]) {
     let Some(mut s) = ms.space.take() else { return };
+    s.flush_all_dirty();
     let def = world.data.def(world.actors[id as usize].def);
     let large = mover_class(def) == MoverClass::Water;
     if let Ok(radius_bits) = aa_spatial::placement::wrapper_radius(def.blocking_words[1], world.map.cell_size.to_bits(), PC) {
@@ -68,6 +69,7 @@ pub(super) fn place_near(ms: &mut MovementState, world: &World, id: ActorId, poi
 /// unchanged). None: the map's things are not indexed.
 pub(super) fn place_near_definition(ms: &mut MovementState, world: &World, def: u32, point: &mut [u32; 2], direction: [u32; 2], rings: i32) -> Option<bool> {
     let mut s = ms.space.take()?;
+    s.flush_all_dirty();
     let d = world.data.def(def);
     let large = d.thing_flags & WATER != 0;
     // An arithmetic refusal of the port keeps the point, as `place_near` does.
@@ -106,6 +108,7 @@ pub(super) fn find_free_placement_raw(
 ) -> Option<bool> {
     let mut s = ms.space.take()?;
     s.sync(ms, world);
+    s.flush_all_dirty();
     let d = world.data.def(def);
     let search = aa_spatial::placement::PlacementSearch { shape: shape(d.blocking_words), radius_bits, rings, keep_direction, strict, large };
     let mut at = *point;
@@ -138,7 +141,7 @@ pub(super) fn key_actor(key: u32) -> ActorId {
 /// Keys of towed trailers in `SpatialIndex`, disjoint from actors (`1..0x4000`),
 /// scenery (`0x4000_8000..`), and organizations (`0x8000_0000..`) in both full `u32`
 /// and low-16-bit GTID slot (`SpatialIndex::register`).
-const TRAILER_KEY: u32 = 0x2000_4000;
+pub(super) const TRAILER_KEY: u32 = 0x2000_4000;
 pub(super) fn trailer_key(truck: ActorId) -> u32 {
     TRAILER_KEY + truck
 }
@@ -170,23 +173,203 @@ fn shape(words: [u32; 6]) -> Shape {
     Shape { kind: words[0], radius_bits: words[1], bounds: [words[2], words[3], words[4], words[5]] }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct Tracked {
-    registered: bool,
-    position: [u32; 3],
-    facing: [u32; 2],
-    flags: u32,
+fn shape_bound(words: [u32; 6]) -> f64 {
+    let r = f64::from(f32::from_bits(words[1]));
+    if words[0] <= 1 {
+        r
+    } else {
+        let hx = f64::from(f32::from_bits(words[2])).abs().max(f64::from(f32::from_bits(words[4])).abs());
+        let hy = f64::from(f32::from_bits(words[3])).abs().max(f64::from(f32::from_bits(words[5])).abs());
+        r.max((hx * hx + hy * hy).sqrt())
+    }
+}
+
+fn bounding_shape(s: &Shape) -> f64 {
+    let r = f64::from(f32::from_bits(s.radius_bits));
+    if s.kind <= 1 {
+        r
+    } else {
+        let hx = f64::from(f32::from_bits(s.bounds[0])).abs().max(f64::from(f32::from_bits(s.bounds[2])).abs());
+        let hy = f64::from(f32::from_bits(s.bounds[1])).abs().max(f64::from(f32::from_bits(s.bounds[3])).abs());
+        r.max((hx * hx + hy * hy).sqrt())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct TrailerTracked {
-    registered: bool,
-    position: [u32; 3],
-    facing: [u32; 2],
-    base_flags: u32,
-    flags: u32,
-    truck_hitch: [f32; 3],
-    trailer_hitch: [f32; 3],
+pub(super) struct Tracked {
+    pub registered: bool,
+    pub position: [u32; 3],
+    pub facing: [u32; 2],
+    pub flags: u32,
+    pub blocking_bound: f64,
+    pub reference: u32,
+    pub soft_shape: [u32; 6],
+    pub soft_rect: [i32; 4],
+    pub dirty_pos: bool,
+    pub dirty_facing: bool,
+}
+
+/// Exact PC53 `0x5534F0` + `0x552550` tile rectangle for shapes `kind <= 3`
+/// (point, circle, square, and arbitrarily rotated rectangle).
+/// Bit-exact with `aa_spatial::geometry::tile_rectangle` for finite coordinates in `(-1e7, 1e7)`.
+#[inline]
+fn shape_soft_rect(dims: [i32; 2], shift: u32, shape: [u32; 6], pos: [u32; 2], facing: [u32; 2]) -> Option<[i32; 4]> {
+    if dims[0] <= 0 || dims[1] <= 0 || shape[0] > 3 {
+        return None;
+    }
+    let px = f32::from_bits(pos[0]);
+    let py = f32::from_bits(pos[1]);
+    if !px.is_finite() || !py.is_finite() || px.abs() > 1.0e7 || py.abs() > 1.0e7 {
+        return None;
+    }
+    let eps = f64::from(f32::from_bits(0x38d1_b717));
+    let (rx, ry): (f64, f64) = if shape[0] <= 1 {
+        let r = f32::from_bits(shape[1]);
+        if !r.is_finite() || r.abs() > 1.0e7 {
+            return None;
+        }
+        (f64::from(r), f64::from(r))
+    } else {
+        let fx = f32::from_bits(facing[0]);
+        let fy = f32::from_bits(facing[1]);
+        let hx = f32::from_bits(shape[4]);
+        let hy = f32::from_bits(shape[5]);
+        if !fx.is_finite() || !fy.is_finite() || !hx.is_finite() || !hy.is_finite() || hx.abs() > 1.0e7 || hy.abs() > 1.0e7 {
+            return None;
+        }
+        let (fxf, fyf, hxf, hyf) = (f64::from(fx), f64::from(fy), f64::from(hx), f64::from(hy));
+        if fxf.abs() < eps {
+            (hxf, hyf)
+        } else if fyf.abs() < eps {
+            (hyf, hxf)
+        } else {
+            let x = f64::from(px);
+            let y = f64::from(py);
+            let hy_fx = f64::from((hyf * fxf) as f32);
+            let hx_neg_fx = f64::from(((-fxf) * hxf) as f32);
+            let hx_fy = fyf * hxf;
+            let hy_fy = hyf * fyf;
+            let c0x = ((x - hx_fy) - hy_fx) as f32;
+            let c0y = ((y - hx_neg_fx) - hy_fy) as f32;
+            let c1x = ((hx_fy + x) - hy_fx) as f32;
+            let c1y = ((hx_neg_fx + y) - hy_fy) as f32;
+            let c2x = ((hx_fy + x) + hy_fx) as f32;
+            let c2y = ((hx_neg_fx + y) + hy_fy) as f32;
+            let c3x = ((x - hx_fy) + hy_fx) as f32;
+            let c3y = ((y - hx_neg_fx) + hy_fy) as f32;
+            let min_x = c0x.min(c1x).min(c2x).min(c3x);
+            let max_x = c0x.max(c1x).max(c2x).max(c3x);
+            let min_y = c0y.min(c1y).min(c2y).min(c3y);
+            let max_y = c0y.max(c1y).max(c2y).max(c3y);
+            let rx_stored = ((f64::from(max_x) - f64::from(min_x)).abs() * 0.5) as f32;
+            let ry_ext = (f64::from(max_y) - f64::from(min_y)).abs() * 0.5;
+            (f64::from(rx_stored), ry_ext)
+        }
+    };
+    let shift = shift & 31;
+    let span = |p: f32, r: f64, dim: i32| -> (i32, i32) {
+        let pf = f64::from(p);
+        let low = ((pf - r).trunc() as i32) >> shift;
+        let high = if r < eps { low } else { (((pf + r) - eps).trunc() as i32) >> shift };
+        (low.clamp(0, dim - 1), high.clamp(0, dim - 1))
+    };
+    let (x0, x1) = span(px, rx, dims[0]);
+    let (y0, y1) = span(py, ry, dims[1]);
+    Some([x0, y0, x1, y1])
+}
+
+/// Push deferred position/facing updates for one ordinary actor into `SpatialIndex`.
+#[inline]
+pub(super) fn flush_actor(index: &mut SpatialIndex, tracked: &mut [Tracked], id: ActorId) {
+    let Some(t) = tracked.get_mut(id as usize) else { return };
+    if !t.registered || (!t.dirty_pos && !t.dirty_facing) {
+        return;
+    }
+    let key = actor_key(id);
+    if t.dirty_facing {
+        t.dirty_facing = false;
+        let _ = index.set_facing_fields(key, t.facing);
+    }
+    if t.dirty_pos {
+        t.dirty_pos = false;
+        let _ = index.commit_position_fields(key, t.position);
+    }
+}
+
+/// Push deferred position/facing updates for `source`, `ignore_actor`, and every actor
+/// listed on the tiles overlapping `(p, radius)` before running an exact `aa_spatial` query.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn flush_tiles(
+    index: &mut SpatialIndex,
+    tracked: &mut [Tracked],
+    cell: f64,
+    dims: [i32; 2],
+    p: [f64; 2],
+    radius: f64,
+    source: u32,
+    ignore_actor: Option<u32>,
+) {
+    if source != 0 && source < TRAILER_KEY {
+        flush_actor(index, tracked, key_actor(source));
+    }
+    if let Some(ig) = ignore_actor
+        && ig != 0
+        && ig < TRAILER_KEY
+    {
+        flush_actor(index, tracked, key_actor(ig));
+    }
+    if !p[0].is_finite() || !p[1].is_finite() || !radius.is_finite() || radius < 0.0 || dims[0] <= 0 || dims[1] <= 0 {
+        return;
+    }
+    let reach = radius + cell;
+    let x0 = (((p[0] - reach) / cell).floor() as i32).clamp(0, dims[0] - 1);
+    let y0 = (((p[1] - reach) / cell).floor() as i32).clamp(0, dims[1] - 1);
+    let x1 = (((p[0] + reach) / cell).floor() as i32).clamp(0, dims[0] - 1);
+    let y1 = (((p[1] + reach) / cell).floor() as i32).clamp(0, dims[1] - 1);
+    let mut stack = [0u32; 32];
+    let mut stack_len = 0usize;
+    let mut overflow: Vec<ActorId> = Vec::new();
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let Ok(tile) = index.tile([x, y]) else { continue };
+            let mut cursor = tile.first_node;
+            while let Some(n) = cursor {
+                let Ok(node) = index.node(n) else { break };
+                cursor = node.next;
+                let other = node.actor;
+                if other != 0 && other < TRAILER_KEY {
+                    let oid = key_actor(other);
+                    if let Some(t) = tracked.get(oid as usize)
+                        && (t.dirty_pos || t.dirty_facing)
+                    {
+                        if stack_len < stack.len() {
+                            stack[stack_len] = oid;
+                            stack_len += 1;
+                        } else {
+                            overflow.push(oid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for &oid in &stack[..stack_len] {
+        flush_actor(index, tracked, oid);
+    }
+    for oid in overflow {
+        flush_actor(index, tracked, oid);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct TrailerTracked {
+    pub registered: bool,
+    pub position: [u32; 3],
+    pub facing: [u32; 2],
+    pub base_flags: u32,
+    pub flags: u32,
+    pub truck_hitch: [f32; 3],
+    pub trailer_hitch: [f32; 3],
 }
 
 fn trailer_flags(base_flags: u32, truck_flags: u32) -> u32 {
@@ -202,15 +385,17 @@ pub(super) struct Space {
     pub solver: LowPathSolver,
     pub busy: bool,
     map: usize,
-    tracked: Vec<Tracked>,
+    pub tracked: Vec<Tracked>,
     /// Towed trailers tracked by towing truck `ActorId` (`0x4D70F2` / `0x5771B0`).
-    trailers: Vec<TrailerTracked>,
+    pub trailers: Vec<TrailerTracked>,
     /// Largest blocking reach of any registered thing, for [`Space::surely_clear`].
     largest: f64,
     /// `map.placed` indices of the objects in the lists, by key - [`SCENERY_KEY`].
     scenery: Vec<usize>,
-    cell: f64,
-    dims: [i32; 2],
+    pub cell: f64,
+    pub dims: [i32; 2],
+    shift: u32,
+    dirty_actors: Vec<ActorId>,
 }
 impl std::fmt::Debug for Space {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -276,6 +461,7 @@ pub(crate) fn org_moving_in(ms: &MovementState, world: &World, o: OrgId) -> bool
 pub(crate) fn circle_actors(ms: &mut MovementState, world: &World, at: [u32; 2], radius: u32) -> Option<Vec<ActorId>> {
     let mut s = ms.space.take()?;
     s.add_new(ms, world);
+    s.flush_all_dirty();
     let mut found = Vec::new();
     {
         let mut policy = Policy { ms: &*ms, world };
@@ -326,7 +512,44 @@ impl Space {
             scenery: Vec::new(),
             cell: f64::from(map.cell_size),
             dims: [map.width as i32, map.height as i32],
+            shift: coordinate_shift & 31,
+            dirty_actors: Vec::new(),
         }))
+    }
+
+    pub(super) fn flush_actor_id(&mut self, id: ActorId) {
+        flush_actor(&mut self.index, &mut self.tracked, id);
+    }
+
+    pub(super) fn flush_all_dirty(&mut self) {
+        if self.dirty_actors.is_empty() {
+            return;
+        }
+        for id in self.dirty_actors.drain(..) {
+            flush_actor(&mut self.index, &mut self.tracked, id);
+        }
+    }
+
+    /// Authoritative XY position bits for any index key (reading `tracked` directly for ordinary actors).
+    pub(super) fn position_of(&self, key: u32) -> Option<[u32; 2]> {
+        if key != 0 && key < TRAILER_KEY {
+            let t = self.tracked.get(key_actor(key) as usize)?;
+            if t.registered {
+                return Some([t.position[0], t.position[1]]);
+            }
+        }
+        self.index.member(key).ok().map(|m| m.actor.position)
+    }
+
+    /// Authoritative facing bits for any index key (reading `tracked` directly for ordinary actors).
+    pub(super) fn facing_of(&self, key: u32) -> Option<[u32; 2]> {
+        if key != 0 && key < TRAILER_KEY {
+            let t = self.tracked.get(key_actor(key) as usize)?;
+            if t.registered {
+                return Some(t.facing);
+            }
+        }
+        self.index.member(key).ok().map(|m| m.actor.facing)
     }
 
     /// [`Space::new`] with the map's objects in the lists.
@@ -402,6 +625,10 @@ impl Space {
             self.tracked.resize(world.actors.len(), Tracked::default());
             self.trailers.resize(world.actors.len(), TrailerTracked::default());
         }
+        if self.dirty_actors.len() > self.tracked.len().saturating_mul(2).max(256) {
+            let tracked = &self.tracked;
+            self.dirty_actors.retain(|&id| tracked.get(id as usize).is_some_and(|t| t.dirty_pos || t.dirty_facing));
+        }
         for (i, a) in world.actors.iter().enumerate() {
             let id = i as ActorId;
             let t = self.tracked[i];
@@ -451,13 +678,27 @@ impl Space {
             wall_present: false,
         };
         let reach = f64::from(f32::from_bits(def.blocking_words[1]));
+        let blocking_bound = shape_bound(def.blocking_words);
         if self.index.register(member).is_err() || self.index.refresh_membership(key, true).is_err() {
             return;
         }
         if reach > self.largest {
             self.largest = reach;
         }
-        self.tracked[id as usize] = Tracked { registered: true, position, facing, flags };
+        let soft_shape = def.soft_shape;
+        let soft_rect = shape_soft_rect(self.dims, self.shift, soft_shape, [position[0], position[1]], facing).unwrap_or([-1; 4]);
+        self.tracked[id as usize] = Tracked {
+            registered: true,
+            position,
+            facing,
+            flags,
+            blocking_bound,
+            reference: key,
+            soft_shape,
+            soft_rect,
+            dirty_pos: false,
+            dirty_facing: false,
+        };
         if let Some(tdef_id) = def.trailer.filter(|&t| t != a.def)
             && world.ids.trailer(id).is_some()
         {
@@ -584,8 +825,11 @@ impl Space {
 
     fn remove(&mut self, id: ActorId) {
         self.remove_trailer(id);
+        flush_actor(&mut self.index, &mut self.tracked, id);
         let key = actor_key(id);
         self.tracked[id as usize].registered = false;
+        self.tracked[id as usize].dirty_pos = false;
+        self.tracked[id as usize].dirty_facing = false;
         // 0x4F6760: out of the tile lists, its slot free.
         let _ = self.index.or_removal_flags(key, REMOVED);
         let _ = self.index.remove(key);
@@ -606,6 +850,8 @@ impl Space {
             let _ = self.index.set_thing_flags(key, flags);
             return;
         }
+        flush_actor(&mut self.index, &mut self.tracked, id);
+        let Some(t) = self.tracked.get_mut(id as usize) else { return };
         t.flags = flags;
         let _ = self.index.remove(key);
         let _ = self.index.set_thing_flags(key, flags);
@@ -637,74 +883,249 @@ impl Space {
 
     /// `0x4EE5C0`.
     pub(super) fn commit(&mut self, id: ActorId, position: [u32; 3]) {
-        let facing = {
+        let has_trailer = self.trailers.get(id as usize).is_some_and(|tr| tr.registered);
+        let (facing, dirty_facing) = {
             let Some(t) = self.tracked.get_mut(id as usize) else { return };
             if !t.registered {
                 return;
             }
             t.position = position;
-            t.facing
+            let defer_ok = !has_trailer
+                && (t.flags & NO_MOVER == 0)
+                && t.soft_rect[0] >= 0
+                && (t.soft_shape[0] <= 1 || !t.dirty_facing);
+            if defer_ok
+                && let Some(rect) = shape_soft_rect(self.dims, self.shift, t.soft_shape, [position[0], position[1]], t.facing)
+            {
+                if rect == t.soft_rect {
+                    if !t.dirty_pos && !t.dirty_facing {
+                        self.dirty_actors.push(id);
+                    }
+                    t.dirty_pos = true;
+                    return;
+                }
+                let df = t.dirty_facing;
+                t.soft_rect = rect;
+                t.dirty_pos = false;
+                t.dirty_facing = false;
+                (t.facing, df)
+            } else {
+                let df = t.dirty_facing;
+                t.dirty_pos = false;
+                t.dirty_facing = false;
+                t.soft_rect = shape_soft_rect(self.dims, self.shift, t.soft_shape, [position[0], position[1]], t.facing).unwrap_or([-1; 4]);
+                (t.facing, df)
+            }
         };
-        let _ = self.index.commit_position_fields(actor_key(id), position);
-        if self.trailers.get(id as usize).is_some_and(|tr| tr.registered) {
+        let key = actor_key(id);
+        if dirty_facing {
+            let _ = self.index.set_facing_fields(key, facing);
+        }
+        let _ = self.index.commit_position_fields(key, position);
+        if has_trailer {
             self.move_trailer(id, position, facing);
         }
     }
 
     /// `0x4EEBE0`.
     pub(super) fn set_facing(&mut self, id: ActorId, facing: [u32; 2]) {
-        let Some(t) = self.tracked.get_mut(id as usize) else { return };
-        if !t.registered {
-            return;
+        let has_trailer = self.trailers.get(id as usize).is_some_and(|tr| tr.registered);
+        let (pos, dirty_pos) = {
+            let Some(t) = self.tracked.get_mut(id as usize) else { return };
+            if !t.registered {
+                return;
+            }
+            t.facing = facing;
+            let defer_ok = !has_trailer
+                && (t.flags & NO_MOVER == 0)
+                && t.soft_rect[0] >= 0
+                && (t.soft_shape[0] <= 1 || !t.dirty_pos);
+            if defer_ok
+                && let Some(rect) = shape_soft_rect(self.dims, self.shift, t.soft_shape, [t.position[0], t.position[1]], facing)
+            {
+                if rect == t.soft_rect {
+                    if !t.dirty_pos && !t.dirty_facing {
+                        self.dirty_actors.push(id);
+                    }
+                    t.dirty_facing = true;
+                    return;
+                }
+                let dp = t.dirty_pos;
+                t.soft_rect = rect;
+                t.dirty_pos = false;
+                t.dirty_facing = false;
+                (t.position, dp)
+            } else {
+                let dp = t.dirty_pos;
+                t.dirty_pos = false;
+                t.dirty_facing = false;
+                t.soft_rect = shape_soft_rect(self.dims, self.shift, t.soft_shape, [t.position[0], t.position[1]], facing).unwrap_or([-1; 4]);
+                (t.position, dp)
+            }
+        };
+        let key = actor_key(id);
+        if dirty_pos {
+            let _ = self.index.commit_position_fields(key, pos);
         }
-        t.facing = facing;
-        let _ = self.index.set_facing_fields(actor_key(id), facing);
+        let _ = self.index.set_facing_fields(key, facing);
     }
 
-    /// No hit is possible for `shape` of bounding radius `radius` at `p` for a query
-    /// with tile `mask`: every tile under it has clear flags and no thing with bit 10
-    /// comes within a margin. Decided in f64 with a margin far above the x87 rounding,
-    /// so a clear answer is the port's; anything closer goes to the port.
-    pub(super) fn surely_clear(&self, p: [f64; 2], radius: f64, mask: u32, source: u32) -> bool {
-        const MARGIN: f64 = 1.0 / 64.0;
-        let reach = radius + MARGIN;
-        let cell = self.cell;
-        let (lo, hi) = ((p[0] - reach) / cell, (p[1] - reach) / cell);
-        if lo < 1.0 || hi < 1.0 {
-            return false;
-        }
-        let (x0, y0) = (lo as i32, hi as i32);
-        let (x1, y1) = (((p[0] + reach) / cell) as i32, ((p[1] + reach) / cell) as i32);
-        if x1 >= self.dims[0] - 1 || y1 >= self.dims[1] - 1 {
-            return false;
-        }
-        for y in y0..=y1 {
-            for x in x0..=x1 {
-                let Ok(tile) = self.index.tile([x, y]) else { return false };
-                if tile.flags20 & mask != 0 {
-                    return false;
+    /// Exclusion-aware conservative clear check in f64 with a 1/64 m safety margin:
+    /// answers `true` only when every covered tile is clear of `mask` and every
+    /// candidate holding `req_flags` that is not provably excluded by `0x4D5600`
+    /// (`source_excludes`) or `ignore_actor`/`ignore_moving` lies strictly outside
+    /// `reach + other_bound`. Anything closer falls through to the exact x87 port.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn surely_clear_for(
+        &self,
+        ms: &MovementState,
+        world: &World,
+        p: [f64; 2],
+        radius: f64,
+        mask: u32,
+        req_flags: u32,
+        source: u32,
+        ignore_actor: Option<u32>,
+        ignore_moving: bool,
+    ) -> bool {
+        surely_clear_with_exclusions(
+            &self.index,
+            &self.tracked,
+            &self.trailers,
+            self.cell,
+            self.dims,
+            ms,
+            world,
+            p,
+            radius,
+            mask,
+            req_flags,
+            source,
+            ignore_actor,
+            ignore_moving,
+        )
+    }
+}
+
+/// Shared implementation of [`Space::surely_clear_for`] usable both from `&Space`
+/// and from [`uai::Uai`] when `Space`'s fields are split-borrowed.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn surely_clear_with_exclusions(
+    index: &SpatialIndex,
+    tracked: &[Tracked],
+    trailers: &[TrailerTracked],
+    cell: f64,
+    dims: [i32; 2],
+    ms: &MovementState,
+    world: &World,
+    p: [f64; 2],
+    radius: f64,
+    mask: u32,
+    req_flags: u32,
+    source: u32,
+    ignore_actor: Option<u32>,
+    ignore_moving: bool,
+) -> bool {
+    const MARGIN: f64 = 1.0 / 64.0;
+    if !p[0].is_finite() || !p[1].is_finite() || !radius.is_finite() || radius < 0.0 {
+        return false;
+    }
+    let reach = radius + MARGIN;
+    let (lo_x, lo_y) = ((p[0] - reach) / cell, (p[1] - reach) / cell);
+    if lo_x < 1.0 || lo_y < 1.0 {
+        return false;
+    }
+    let (x0, y0) = (lo_x as i32, lo_y as i32);
+    let (x1, y1) = (((p[0] + reach) / cell) as i32, ((p[1] + reach) / cell) as i32);
+    if x1 >= dims[0] - 1 || y1 >= dims[1] - 1 {
+        return false;
+    }
+    // Precompute source exclusion facts (pure read-only mirrors of `Exclusion` / `0x4D5600`).
+    let (src_valid, src_overlaps, src_org_moving, src_kingdom, src_trailer) = if source != 0 && source < TRAILER_KEY {
+        let sid = key_actor(source) as usize;
+        let overlaps = ms.actors.get(sid).map_or(&[][..], |a| a.overlaps.as_slice());
+        let src_actor = world.actors.get(sid);
+        let org_moving = src_actor
+            .and_then(|a| a.org)
+            .is_some_and(|o| world.orgs.get(o as usize).is_some_and(|x| x.alive) && ms.orgs.get(o as usize).is_some_and(|x| x.order.active));
+        let kingdom = src_actor.and_then(|a| a.kingdom);
+        let own_trailer = (trailers.get(sid).is_some_and(|t| t.registered)
+            && src_actor.is_some_and(|a| world.data.def(a.def).trailer.is_some()))
+        .then(|| trailer_key(sid as ActorId));
+        (true, overlaps, org_moving, kingdom, own_trailer)
+    } else {
+        (false, &[][..], false, None, None)
+    };
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let Ok(tile) = index.tile([x, y]) else { return false };
+            if tile.flags20 & mask != 0 {
+                return false;
+            }
+            let mut cursor = tile.first_node;
+            while let Some(n) = cursor {
+                let Ok(node) = index.node(n) else { return false };
+                cursor = node.next;
+                let other = node.actor;
+                if other == source || Some(other) == ignore_actor {
+                    continue;
                 }
-                let mut cursor = tile.first_node;
-                while let Some(n) = cursor {
-                    let Ok(node) = self.index.node(n) else { return false };
-                    cursor = node.next;
-                    if node.actor == source {
-                        continue;
-                    }
-                    let Ok(m) = self.index.member(node.actor) else { return false };
-                    if m.actor.flags & BLOCKING == 0 {
-                        continue;
-                    }
-                    let (dx, dy) = (f64::from(f32::from_bits(m.actor.position[0])) - p[0], f64::from(f32::from_bits(m.actor.position[1])) - p[1]);
-                    let touch = reach + f64::from(f32::from_bits(m.blocking.radius_bits));
-                    if dx * dx + dy * dy <= touch * touch {
+                if other < TRAILER_KEY {
+                    let oid = key_actor(other) as usize;
+                    let Some(tr) = tracked.get(oid) else { return false };
+                    if !tr.registered {
                         return false;
                     }
+                    if tr.flags & req_flags != req_flags {
+                        continue;
+                    }
+                    if ignore_moving && ms.actors.get(oid).is_some_and(|a| a.mover.active) {
+                        continue;
+                    }
+                    let dx = f64::from(f32::from_bits(tr.position[0])) - p[0];
+                    let dy = f64::from(f32::from_bits(tr.position[1])) - p[1];
+                    let touch = reach + tr.blocking_bound;
+                    if dx * dx + dy * dy > touch * touch {
+                        continue;
+                    }
+                    // Candidate is close; skip only if `0x4D5600` provably excludes it.
+                    if src_valid {
+                        if !src_overlaps.is_empty() && src_overlaps.iter().any(|e| e.reference == tr.reference) {
+                            continue;
+                        }
+                        if src_org_moving
+                            && let Some(a2) = world.actors.get(oid)
+                            && let Some(o2) = a2.org
+                            && world.orgs.get(o2 as usize).is_some_and(|x| x.alive)
+                            && ms.orgs.get(o2 as usize).is_some_and(|x| x.order.active)
+                            && (a2.kingdom == src_kingdom
+                                || crate::setup::relation(world, a2.kingdom, src_kingdom) == crate::books::FRIEND)
+                        {
+                            continue;
+                        }
+                    }
+                    return false;
+                }
+                if src_valid && Some(other) == src_trailer {
+                    continue;
+                }
+                let Ok(m) = index.member(other) else { return false };
+                if m.actor.flags & req_flags != req_flags {
+                    continue;
+                }
+                let dx = f64::from(f32::from_bits(m.actor.position[0])) - p[0];
+                let dy = f64::from(f32::from_bits(m.actor.position[1])) - p[1];
+                let touch = reach + bounding_shape(&m.blocking);
+                if dx * dx + dy * dy <= touch * touch {
+                    if src_valid && !src_overlaps.is_empty() && src_overlaps.iter().any(|e| e.reference == m.reference) {
+                        continue;
+                    }
+                    return false;
                 }
             }
         }
-        true
     }
+    true
 }
 
 /// The descriptor services of the queries over the things as `MovementState` and the
@@ -884,7 +1305,7 @@ fn death_clears_targetability_before_character_blocking() {
     let hit = |w: &mut World| {
         let mut s = w.movement.space.take().unwrap();
         let mut policy = Policy { ms: &w.movement, world: w };
-        let mut q = query_for(&s, &policy, walker, false).unwrap();
+        let mut q = query_for(&mut s, &policy, walker, false).unwrap();
         q.placement.position = bits2(at.truncate());
         let result = first_hit(&mut s, &mut policy, &q);
         w.movement.space = Some(s);
@@ -962,29 +1383,36 @@ fn collision_and_formation_checks_use_directional_diplomacy() {
     }
 }
 
-/// A query's shape, what [`Space::surely_clear`] needs of it.
-fn bounding(query: &PreparedQuery) -> f64 {
-    let s = &query.placement.shape;
-    let r = f64::from(f32::from_bits(s.radius_bits));
-    if s.kind <= 1 {
-        r
-    } else {
-        // Boxes: the corner, whatever the constructor kept in the radius word.
-        let hx = f64::from(f32::from_bits(s.bounds[2]));
-        let hy = f64::from(f32::from_bits(s.bounds[3]));
-        r.max((hx * hx + hy * hy).sqrt())
-    }
+/// A query's shape, what [`Space::surely_clear_for`] needs of it.
+pub(super) fn bounding(query: &PreparedQuery) -> f64 {
+    bounding_shape(&query.placement.shape)
 }
-fn placed(p: &Placement) -> [f64; 2] {
+pub(super) fn placed(p: &Placement) -> [f64; 2] {
     [f64::from(f32::from_bits(p.position[0])), f64::from(f32::from_bits(p.position[1]))]
 }
 
-/// `0x553BA0` with the fast answer in front.
+/// `0x553BA0` with the exclusion-aware fast answer in front.
 pub(super) fn first_hit(space: &mut Space, policy: &mut Policy<'_>, query: &PreparedQuery) -> Hit {
     let source = query.descriptor.source_actor.unwrap_or(0);
-    if query.required_actor_flags & BLOCKING != 0 && !query.descriptor.ignore_all && space.surely_clear(placed(&query.placement), bounding(query), query.descriptor.mask, source) {
+    let p = placed(&query.placement);
+    let r = bounding(query);
+    if query.required_actor_flags & BLOCKING != 0
+        && !query.descriptor.ignore_all
+        && space.surely_clear_for(
+            policy.ms,
+            policy.world,
+            p,
+            r,
+            query.descriptor.mask,
+            query.required_actor_flags,
+            source,
+            query.descriptor.ignore_actor,
+            query.descriptor.ignore_moving,
+        )
+    {
         return Hit::default();
     }
+    flush_tiles(&mut space.index, &mut space.tracked, space.cell, space.dims, p, r, source, query.descriptor.ignore_actor);
     let geometry = space.geometry.clone();
     match query::first_hit(&mut space.index, &geometry, query, policy) {
         Ok(hit) => hit,
@@ -992,17 +1420,91 @@ pub(super) fn first_hit(space: &mut Space, policy: &mut Policy<'_>, query: &Prep
     }
 }
 
+/// Fast-path `0x5774A0` ground-step hit probe (`query_for(false)` + `set_position(xy)` +
+/// `first_hit`): checks `surely_clear_for` directly from `Space::tracked` before building
+/// a `PreparedQuery` or calling into `aa_spatial`'s `Binary` path.
+pub(super) fn fast_ground_hit(space: &mut Space, policy: &mut Policy<'_>, id: ActorId, xy: [u32; 2]) -> Option<[u32; 4]> {
+    if let Some(tr) = space.tracked.get(id as usize).copied()
+        && tr.registered
+        && tr.flags & ((1 << 18) | (1 << 12)) == 0
+    {
+        let px = f32::from_bits(xy[0]);
+        let py = f32::from_bits(xy[1]);
+        if px.is_finite() && py.is_finite() {
+            let req_flags = BLOCKING | if tr.flags & BLOCKING == 0 { NO_MOVER } else { 0 };
+            let mask = if tr.flags & WATER != 0 { 0x600 } else { 0x500 };
+            if space.surely_clear_for(
+                policy.ms,
+                policy.world,
+                [f64::from(px), f64::from(py)],
+                tr.blocking_bound,
+                mask,
+                req_flags,
+                actor_key(id),
+                None,
+                false,
+            ) {
+                return None;
+            }
+        }
+    }
+    let mut q = query_for(space, policy, id, false)?;
+    q.set_position(&space.index, xy, policy).ok()?;
+    let hit = first_hit(space, policy, &q);
+    hit.blocked().then(|| words(&hit))
+}
+
+/// Fast-path static-only probe for organization banner interpolation (`0x57C080`,
+/// `PreparedQuery::for_actor(leader, true, 0x400)`): returns `Some(false)` when provably
+/// clear of static blockers and blocked tiles, or `None` to fall back to the exact query.
+pub(super) fn fast_static_clear(space: &Space, ms: &MovementState, world: &World, leader: ActorId, at: Vec2) -> bool {
+    if let Some(tr) = space.tracked.get(leader as usize)
+        && tr.registered
+        && tr.flags & ((1 << 18) | (1 << 12)) == 0
+        && at.is_finite()
+    {
+        let req_flags = BLOCKING | NO_MOVER;
+        let mask = (if tr.flags & WATER != 0 { 0x600 } else { 0x500 }) | 0x400;
+        return space.surely_clear_for(
+            ms,
+            world,
+            [f64::from(at.x), f64::from(at.y)],
+            tr.blocking_bound,
+            mask,
+            req_flags,
+            actor_key(leader),
+            None,
+            false,
+        );
+    }
+    false
+}
+
 /// `0x553CE0`.
 pub(super) fn sweep_to(space: &mut Space, policy: &mut Policy<'_>, query: &mut PreparedQuery, goal: [u32; 2]) -> Hit {
     let source = query.descriptor.source_actor.unwrap_or(0);
+    let (a, b) = (placed(&query.placement), [f64::from(f32::from_bits(goal[0])), f64::from(f32::from_bits(goal[1]))]);
+    let mid = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+    let rad = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt() * 0.5 + bounding(query);
     if query.required_actor_flags & BLOCKING != 0 && !query.descriptor.ignore_all {
-        // The circle around the whole corridor.
-        let (a, b) = (placed(&query.placement), [f64::from(f32::from_bits(goal[0])), f64::from(f32::from_bits(goal[1]))]);
-        let half = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt() * 0.5;
-        if space.surely_clear([(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5], half + bounding(query), query.descriptor.mask, source) {
+        // The circle around the whole corridor. Note: `aa_spatial::sweep::corridor`
+        // tests the continuation rectangle with `ignore_moving = false`, so the
+        // conservative fast-path must NOT ignore moving actors here.
+        if space.surely_clear_for(
+            policy.ms,
+            policy.world,
+            mid,
+            rad,
+            query.descriptor.mask,
+            query.required_actor_flags,
+            source,
+            query.descriptor.ignore_actor,
+            false,
+        ) {
             return Hit::default();
         }
     }
+    flush_tiles(&mut space.index, &mut space.tracked, space.cell, space.dims, mid, rad, source, query.descriptor.ignore_actor);
     let geometry = space.geometry.clone();
     match sweep::sweep(&mut space.index, &geometry, query, goal, policy) {
         Ok(hit) => hit,
@@ -1014,6 +1516,7 @@ pub(super) fn sweep_to(space: &mut Space, policy: &mut Policy<'_>, query: &mut P
 /// line `0x553FA0` back from the point to `from`, static things only, then `0x554B30` around
 /// what it found, every blocking thing. No clear place on the rings keeps the line's.
 pub(super) fn open_line_then_radius(space: &mut Space, policy: &mut Policy<'_>, def: u32, point: [u32; 2], facing: [u32; 2], from: [u32; 2], radius_bits: u32) -> [u32; 2] {
+    space.flush_all_dirty();
     let d = policy.world.data.def(def);
     let (shape_of, radius_word, water) = (shape(d.blocking_words), d.blocking_words[1], d.thing_flags & WATER != 0);
     let mut at = open_line_553fa0(space, policy, shape_of.clone(), radius_word, water, point, facing, from);
@@ -1029,6 +1532,7 @@ pub(super) fn open_line_then_radius(space: &mut Space, policy: &mut Policy<'_>, 
 /// `0x554B30(point, facing, definition of `id`, radius, strict, 0)`: the point, or the first
 /// clear place on the rings of radius / step around it from the facing.
 pub(super) fn open_radius(space: &mut Space, policy: &mut Policy<'_>, id: ActorId, point: [u32; 2], facing: [u32; 2], radius_bits: u32, strict: bool) -> Option<[u32; 2]> {
+    space.flush_all_dirty();
     let d = policy.world.data.def(policy.world.actors[id as usize].def);
     let (shape_of, radius_word, water) = (shape(d.blocking_words), d.blocking_words[1], d.thing_flags & WATER != 0);
     let (mut at, mut direction) = (point, facing);
@@ -1093,6 +1597,7 @@ fn open_line_553fa0(space: &mut Space, policy: &mut Policy<'_>, shape_of: Shape,
 /// object stand aside: what is left is outside the map (3) and `0x4F0A70` -> `0x553BA0`
 /// with no source: every blocking thing counts, the actor's own regiment and itself too.
 pub(super) fn creation_clear(space: &mut Space, policy: &mut Policy<'_>, id: ActorId, at: [u32; 2], facing: [u32; 2]) -> Option<bool> {
+    space.flush_all_dirty();
     let def = policy.world.data.def(policy.world.actors[id as usize].def);
     let mut q = query_for(space, policy, id, false)?;
     q.descriptor.source_actor = None;
@@ -1107,7 +1612,8 @@ pub(super) fn creation_clear(space: &mut Space, policy: &mut Policy<'_>, id: Act
 }
 
 /// `0x554350(actor, strict)`.
-pub(super) fn query_for(space: &Space, policy: &Policy<'_>, id: ActorId, strict: bool) -> Option<PreparedQuery> {
+pub(super) fn query_for(space: &mut Space, policy: &Policy<'_>, id: ActorId, strict: bool) -> Option<PreparedQuery> {
+    flush_actor(&mut space.index, &mut space.tracked, id);
     aa_spatial::actor_context::prepare(&space.index, actor_key(id), strict, policy).ok()
 }
 
@@ -1119,6 +1625,7 @@ pub(super) fn query_for(space: &Space, policy: &Policy<'_>, id: ActorId, strict:
 /// could only show in a last bit, and only after the first direction is blocked.
 pub(super) fn overlap_point(ms: &mut MovementState, world: &World, id: ActorId) -> Option<[u32; 2]> {
     let mut s = ms.space.take()?;
+    s.flush_all_dirty();
     let other = loop {
         let Some(first) = ms.actors[id as usize].overlaps.first().map(|e| e.reference) else { break None };
         match s.index.resolve_reference(first) {
@@ -1149,13 +1656,13 @@ pub(super) fn overlap_point(ms: &mut MovementState, world: &World, id: ActorId) 
         let radius = other_radius + f32::from_bits(world.data.def(world.actors[id as usize].def).soft_shape[1]);
         let radius = f64::from(radius);
         let mut policy = Policy { ms: &*ms, world };
-        let mut query = query_for(&s, &policy, id, false)?;
+        let mut query = query_for(&mut s, &policy, id, false)?;
         for turn in 0..8 {
             let (tx, ty) = if turn == 0 {
                 (x, y)
             } else {
                 let angle = f64::from(turn) * f64::from(0.785_398_2f32);
-                let (sin, cos) = angle.sin_cos();
+                let (sin, cos) = math::sin_cos(angle);
                 (f64::from((cos * x - sin * y) as f32), f64::from((cos * y + sin * x) as f32))
             };
             let point = [((tx * radius + f64::from(it.x)) as f32).to_bits(), ((f64::from(it.y) + radius * ty) as f32).to_bits()];
@@ -1179,17 +1686,35 @@ pub(super) fn source_excludes(space: &Space, ms: &MovementState, world: &World, 
 
 /// `0x4D67F0` over [`ActorMove::overlaps`].
 pub(super) fn refresh_overlaps(space: &mut Space, ms: &mut MovementState, world: &World, id: ActorId) {
-    // The list is empty and no thing's shape comes near: the query finds nothing and
-    // the port changes nothing, so this answers without its x87 arithmetic.
-    if ms.actors[id as usize].overlaps.is_empty() {
-        let policy = Policy { ms: &*ms, world };
-        if let Some(query) = query_for(space, &policy, id, false)
-            && space.surely_clear(placed(&query.placement), bounding(&query), 0, actor_key(id))
-        {
+    let now = world.clock.begin.0;
+    let now_f = f32::from_bits(now);
+    if let Some(tr) = space.tracked.get(id as usize).copied()
+        && tr.registered
+    {
+        // `0x4D67F0`: bit29 set or bit10 clear returns without touching the list.
+        if tr.flags & (NO_MOVER | BLOCKING) != BLOCKING {
+            return;
+        }
+        let all_finite = now_f.is_finite()
+            && ms.actors[id as usize].overlaps.iter().all(|e| f32::from_bits(e.expiry_bits).is_finite());
+        if all_finite {
+            ms.actors[id as usize].overlaps.retain(|e| now_f < f32::from_bits(e.expiry_bits));
+            let pos = [f64::from(f32::from_bits(tr.position[0])), f64::from(f32::from_bits(tr.position[1]))];
+            if space.surely_clear_for(ms, world, pos, tr.blocking_bound, 0, BLOCKING, actor_key(id), None, false) {
+                return;
+            }
+            flush_tiles(&mut space.index, &mut space.tracked, space.cell, space.dims, pos, tr.blocking_bound, actor_key(id), None);
+            let mut entries = ms.actors[id as usize].overlaps.clone();
+            let geometry = space.geometry.clone();
+            {
+                let mut policy = Policy { ms, world };
+                let _ = overlaps::refresh_overlaps(&mut space.index, &geometry, actor_key(id), &mut entries, now, &mut |_, _| Ok(true), &mut policy);
+            }
+            ms.actors[id as usize].overlaps = entries;
             return;
         }
     }
-    let now = world.clock.begin.0;
+    space.flush_all_dirty();
     let mut entries = std::mem::take(&mut ms.actors[id as usize].overlaps);
     // 0x4D6839..0x4D68AB: native prunes expired entries from [actor+0x110] in place
     // before calling 0x555620, so unexpired timed ignores stay visible to 0x4D5600

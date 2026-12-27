@@ -117,6 +117,16 @@ const EMIT_BUDGET: usize = 6_000;
 /// `never_discard_temporary`).
 const DISCARD_DISTANCE: f32 = 220.0;
 
+/// Maximum world distance from camera `focus` at which temporary gunfire,
+/// smoke, and explosion effects are created and drawn across near, mid, and
+/// max zoom-out (both Legacy 15 deg and Modern 32..55 deg cameras).
+pub(crate) fn effect_reach(view: &View, focus: Vec3) -> f32 {
+    if view.eye == Vec3::ZERO && focus != Vec3::ZERO {
+        return DISCARD_DISTANCE;
+    }
+    (view.eye.distance(focus) * 2.0_f32.max(view.tan_half_y * 6.0) + 30.0).max(DISCARD_DISTANCE)
+}
+
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EffectsSet;
 
@@ -1360,6 +1370,8 @@ pub struct FxState {
     particle_sun: Option<crate::look::SceneSun>,
     /// Whether `quads_mesh` was already written empty on the previous frame.
     quads_empty: bool,
+    /// How white the whole screen is (the atomic bomb's flash in the Modern view).
+    pub flash: f32,
     /// The CREATE_VFX each StopVFX of a WhenEnter / WhenLeave pair acts on
     /// (StopVFX +0x3C) and that command's AT index, by the StopVFX's identity.
     stop_target: HashMap<usize, (usize, u8)>,
@@ -1550,6 +1562,7 @@ fn poll_loading(
         cloud_maps: crate::look::GroundMaps::default(),
         particle_sun: None,
         quads_empty: true,
+        flash: 0.0,
         stop_target: HashMap::new(),
         copy_of: None,
         born: 0,
@@ -2084,7 +2097,7 @@ impl FxState {
         }
         let Some((mut placement, attach, position_only)) = self.resolve(fxc, &ctx, frame) else { return };
         let pos = placement.w_axis.truncate();
-        if !def.permanent && !def.critical && pos.distance(self.focus) > DISCARD_DISTANCE {
+        if !def.permanent && !def.critical && pos.distance(self.focus) > effect_reach(&self.view, self.focus) {
             return;
         }
         let translation = Vec3::from(fxc.translation);
@@ -3532,7 +3545,7 @@ impl FxState {
         // distant off-screen combat across a 16-player map never burns CPU/EMIT_BUDGET.
         let is_night = crate::look::is_night();
         let focus = self.focus;
-        let sim_reach = self.view.eye.distance(focus) * 2.0 + 110.0;
+        let sim_reach = effect_reach(&self.view, focus) + 80.0;
         let sim_reach_sq = sim_reach * sim_reach;
         let mut chains = Vec::new();
         let mut budget = EMIT_BUDGET;
@@ -3811,7 +3824,7 @@ impl FxState {
         let pos_visible = |p: Vec3| -> bool {
             aa_play::fog::point_view(&battle.world, viewer, Vec2::new(p.x, -p.z)) == aa_play::fog::TileView::Visible
         };
-        let reach = (view.eye.distance(self.focus) * 2.0_f32.max(view.tan_half_y * 6.0) + 30.0).max(DISCARD_DISTANCE);
+        let reach = effect_reach(&view, self.focus);
         let reach_sq = reach * reach;
         let focus = self.focus;
         let mut quads = std::mem::take(&mut self.quads);
@@ -3981,10 +3994,12 @@ impl FxState {
             if !pos_visible(head) && !pos_visible(tail) {
                 continue;
             }
-            // About 1.5 pixels wide, like a line primitive.
-            let width = view.eye.distance(head) * view.pixel * 1.5;
+            // About 1.5 pixels wide, like a line primitive (with a small floor so
+            // close/low-res views never vanish below visibility).
+            let width = (view.eye.distance(head) * view.pixel * 1.5).max(0.06);
             quads.push(Quad::streak(&view, tail, head, width, t.color, self.white, 1));
         }
+        self.flash = render::take_flash(&mut quads);
         if let Some(sun) = self.particle_sun.as_ref() {
             light_particles(&mut quads, sun, view.back);
         }
@@ -4161,17 +4176,22 @@ fn lit_mesh(mesh: &mut Mesh, mut pos: Vec<[f32; 3]>, mut normals: Vec<[f32; 3]>,
 
 /// The armed general ability's target_location_vfx under the cursor
 /// (GameUIStates `621B20`: only an ability with an area, 2 x area wide);
-/// FxState::update_cursor draws it.
+/// FxState::update_cursor draws it. The modern interface has a circle of its
+/// own there (ui/modern/flags.rs).
 fn target_cursor(
     state: Option<ResMut<FxState>>,
     battle: Option<Res<Battle>>,
     selecting: Option<Res<crate::input::Selecting>>,
     front: Option<Res<crate::ui::front::Front>>,
+    settings: Option<Res<crate::visual_settings::VisualSettings>>,
     windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
     cameras: Query<(&Camera, &GlobalTransform), With<crate::camera::NativeCamera>>,
 ) {
     let (Some(mut state), Some(battle)) = (state, battle) else { return };
     let want = (|| {
+        if settings.as_ref().is_some_and(|s| s.modern_ui()) {
+            return None;
+        }
         let index = match &selecting.as_ref()?.armed {
             Some(crate::ui::hud::TargetOrder::Ability(i)) => *i,
             _ => return None,
@@ -4895,5 +4915,29 @@ mod state_stop_tests {
                 assert!(resumed.iter().all(|&id| matches!(id, "smoke_oil" | "rising_flame")));
             }
         }
+    }
+
+    #[test]
+    fn effect_reach_scales_across_near_mid_and_max_zoom_without_cutoff() {
+        let focus = Vec3::new(150.0, 4.0, -150.0);
+        // Uninitialized eye falls back to DISCARD_DISTANCE.
+        let uninit = View { eye: Vec3::ZERO, ..View::default() };
+        assert_eq!(effect_reach(&uninit, focus), DISCARD_DISTANCE);
+
+        // Legacy near (zoom 0.7 -> ~109 m), mid (1.0 -> ~156 m), max (2.1 -> ~327 m).
+        let legacy_tan = (crate::camera::FOV_DEG.to_radians() * 0.5).tan();
+        let near = effect_reach(&View { eye: focus + Vec3::new(0.0, 70.0, 83.0), tan_half_y: legacy_tan, ..View::default() }, focus);
+        let mid = effect_reach(&View { eye: focus + Vec3::new(0.0, 100.0, 119.0), tan_half_y: legacy_tan, ..View::default() }, focus);
+        let max_leg = effect_reach(&View { eye: focus + Vec3::new(0.0, 210.0, 250.0), tan_half_y: legacy_tan, ..View::default() }, focus);
+        assert!(near >= DISCARD_DISTANCE);
+        assert!(mid >= near);
+        // At Legacy max zoom (2.1), upper viewport ground lies ~370 m from focus:
+        // gunfire/smoke/explosions spawned there must never be discarded at 220 m!
+        assert!(max_leg > 400.0, "Legacy max zoom reach {max_leg} too small for visible upper viewport");
+
+        // Modern wide-FOV max zoom (zoom 2.35, 55 deg FOV -> eye ~105 m, tan_half_y ~0.52):
+        let modern_tan = (55.0_f32.to_radians() * 0.5).tan();
+        let max_mod = effect_reach(&View { eye: focus + Vec3::new(0.0, 70.0, 78.0), tan_half_y: modern_tan, ..View::default() }, focus);
+        assert!(max_mod > 300.0, "Modern max zoom reach {max_mod} too small for wide-FOV upper viewport");
     }
 }

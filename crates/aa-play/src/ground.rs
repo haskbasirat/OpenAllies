@@ -17,7 +17,7 @@ use crate::data::Def;
 use crate::map::NativeTerrain;
 use crate::mapgen::height::{Brush, HeightGrid, Map, brush_placed};
 use crate::world::{ActorId, World};
-use aa_numeric::Precision;
+use aa_numeric::{Precision, math};
 use aa_spatial::collision::Shape;
 use aa_spatial::geometry::Placement;
 use std::sync::Arc;
@@ -90,8 +90,7 @@ fn facing_words(def: &Def, facing: f32) -> [u32; 2] {
     if def.axis_locked {
         return FACING_DEFAULT;
     }
-    let dir = glam::Vec2::from_angle(facing);
-    [dir.x.to_bits(), dir.y.to_bits()]
+    math::direction(facing).map(f32::to_bits)
 }
 
 /// The test of 0x4EB500 for a thing of this definition: 0x4EE700 (blocking, static, its

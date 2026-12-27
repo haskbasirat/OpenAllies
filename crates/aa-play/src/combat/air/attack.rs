@@ -3,16 +3,16 @@
 //! exact port) with its helpers, and the ability pick 0x51A260 that arms
 //! the release MoveTick flies (flight +0x94..+0xA4).
 //!
-//! Ported for a bomber (Mind+0x1D0 clear: every ability drops a projectile,
-//! 0x517C60): 0x51A920 follows the target object (0x51A670 -> 0x518A30).
-//! The dog-fight branches of 0x51A920 (Mind+0x1D0 set: phases 0..4 with
-//! 0x516B30 turns) are not ported yet.
+//! Ported for both bombers (Mind+0x1D0 clear: every ability drops a projectile,
+//! 0x517C60) and dog-fighters (Mind+0x1D0 set: air-to-air pursuit and ground
+//! strafe phases 0..4 with 0x516B30 breakaway/re-align turns).
 //!
 //! Compare against the original: the ability values are aa-play's (range,
 //! recharge left, mana); 0x4C8F20 is reduced to its target filter, range,
 //! mana (7) and recharge (8) outcomes for these abilities.
 use super::*;
 use aa_mind::uai_thinks::aai_attack;
+use aa_numeric::math;
 
 /// [9FBDB8] 0.5, [9FD47C] -0.5, [A326B8] 1.75, [A326BC] 0.9.
 const HALF: f32 = 0.5;
@@ -160,7 +160,8 @@ impl Host<'_> {
 
     /// 0x51A920, the attack plan: +0x14 clears; with a live +0x18 the old
     /// point is kept (+0x3C / +0x40); a bomber follows the target object
-    /// (0x51A670); the cruise (flight +0x18 / +0x80) is +0x38.
+    /// (0x51A670); a dog-fighter (Mind+0x1D0 set) pursues enemy aircraft in 3D
+    /// or flies ground-strafe phases 0..4 (approach, dive, breakaway, re-align).
     pub(super) fn plan(&mut self, arena: &mut Arena, a: ActorId) -> Result<()> {
         self.set_byte(a, off::ATTACK + 0x14, 0);
         let Some(t) = self.attack_target(arena, a) else { return Ok(()) };
@@ -169,7 +170,72 @@ impl Host<'_> {
         self.set_attack(arena, a, 0x40, py);
         let cruise = self.attack_word(arena, a, 0x38);
         if self.byte(a, 0x1d0) != 0 {
-            return Err(fail("0x51A920 dog-fight branches (Mind+0x1D0 set) are not ported"));
+            let target_is_air = self.def(t).has_component("AircraftComponent");
+            if target_is_air {
+                // Mode 2 (air-to-air dogfight): pursue target aircraft and match altitude.
+                let tp = self.world.actors[t as usize].pos;
+                self.set_attack(arena, a, 0x24, b(tp.x));
+                self.set_attack(arena, a, 0x28, b(tp.y));
+                self.set_attack(arena, a, 0x2c, b(tp.z));
+                self.follow_object(arena, a, t)?;
+                let ground = self.world.map.height_at(tp.truncate());
+                let target_alt = (tp.z - ground).max(f(cruise) * HALF);
+                let fl = self.flight_mut(a)?;
+                fl.set_word(0x18, b(target_alt));
+                fl.set_word(0x80, b(target_alt));
+                return Ok(());
+            }
+            // Mode 1 (dogfighter strafing ground target): phases 0..4.
+            let phase = self.attack_word(arena, a, 0x30);
+            let tp = self.world.actors[t as usize].pos;
+            let me = self.world.actors[a as usize].pos;
+            let cruise_val = f(cruise);
+            let backoff = (self.def(a).turn_radius * BACKOFF).max(16.0);
+            match phase {
+                1 => {
+                    // Diving strafe run toward target.
+                    self.set_attack(arena, a, 0x24, b(tp.x));
+                    self.set_attack(arena, a, 0x28, b(tp.y));
+                    self.set_attack(arena, a, 0x2c, b(self.world.map.height_at(tp.truncate())));
+                    self.move_goal(arena, a, b(tp.x), b(tp.y), None)?;
+                    let dive = b(cruise_val * MINUS_HALF);
+                    let fl = self.flight_mut(a)?;
+                    fl.set_word(0x18, dive);
+                    fl.set_word(0x80, dive);
+                }
+                2 => {
+                    // Breakaway pull-up past the target along current heading.
+                    let [hx, hy] = self.heading(a).map(f);
+                    let dir = Vec2::new(hx, hy).normalize_or_zero();
+                    let dir = if dir == Vec2::ZERO { Vec2::X } else { dir };
+                    let break_pt = self.clamp_to_map(me.truncate() + dir * backoff);
+                    self.move_goal(arena, a, b(break_pt.x), b(break_pt.y), None)?;
+                    let fl = self.flight_mut(a)?;
+                    fl.set_word(0x18, cruise);
+                    fl.set_word(0x80, cruise);
+                }
+                3 => {
+                    // Turn-around re-alignment leg perpendicular to target vector.
+                    let away = (me.truncate() - tp.truncate()).normalize_or_zero();
+                    let side = if away == Vec2::ZERO { Vec2::Y } else { Vec2::new(-away.y, away.x) };
+                    let turn_pt = self.clamp_to_map(tp.truncate() + (away + side).normalize_or_zero() * backoff);
+                    self.move_goal(arena, a, b(turn_pt.x), b(turn_pt.y), None)?;
+                    let fl = self.flight_mut(a)?;
+                    fl.set_word(0x18, cruise);
+                    fl.set_word(0x80, cruise);
+                }
+                _ => {
+                    // Phase 0 / 4: approach target at cruise altitude.
+                    self.set_attack(arena, a, 0x24, b(tp.x));
+                    self.set_attack(arena, a, 0x28, b(tp.y));
+                    self.set_attack(arena, a, 0x2c, b(self.world.map.height_at(tp.truncate())));
+                    self.follow_object(arena, a, t)?;
+                    let fl = self.flight_mut(a)?;
+                    fl.set_word(0x18, cruise);
+                    fl.set_word(0x80, cruise);
+                }
+            }
+            return Ok(());
         }
         self.follow_object(arena, a, t)?;
         let fl = self.flight_mut(a)?;
@@ -221,7 +287,7 @@ impl Host<'_> {
         let facing = self.world.actors[t as usize].facing;
         let (lead_x, lead_y) = if ts != 0.0 {
             let own = self.speed_now(a);
-            (ts * facing.cos() * gap * (1.0 / own) + tp.x, tp.y + ts * facing.sin() * gap * (1.0 / own))
+            (ts * math::cos(facing) * gap * (1.0 / own) + tp.x, tp.y + ts * math::sin(facing) * gap * (1.0 / own))
         } else {
             (tp.x, tp.y)
         };
@@ -245,8 +311,8 @@ impl Host<'_> {
         let time = if speed > 0.0 { (dy * dy + dx * dx).sqrt() / speed } else { 0.0 };
         let ts = self.speed_now(t);
         let facing = self.world.actors[t as usize].facing;
-        let px = ts * facing.cos() * time + tp.x;
-        let py = ts * facing.sin() * time + tp.y;
+        let px = ts * math::cos(facing) * time + tp.x;
+        let py = ts * math::sin(facing) * time + tp.y;
         self.set_attack(arena, a, 0x24, b(px));
         self.set_attack(arena, a, 0x28, b(py));
         self.set_attack(arena, a, 0x2c, 0);

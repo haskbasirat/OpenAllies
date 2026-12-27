@@ -24,5 +24,6 @@ pub use aa_formats::zlib_deflate as deflate;
 pub mod actors;
 pub mod height;
 pub mod map_file;
+pub mod scenario;
 pub mod terrain;
 pub mod triggers;

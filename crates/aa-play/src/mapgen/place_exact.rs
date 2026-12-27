@@ -22,6 +22,7 @@ use super::{Balance, GroupDef, Marker, Object, Placement, ThingEvent, ThingWhat,
 use aa_spatial::collision::Shape;
 use aa_spatial::geometry::Placement as Where;
 use crate::map::GeneratedName;
+use aa_numeric::math;
 
 /// 0x4F4A20 first tests the drawn index. A collision restarts the search
 /// at zero in this NameList. Exhaustion reuses the draw without a reroll.
@@ -803,7 +804,7 @@ impl Placement<'_> {
         } else if factor == 2.0 {
             f64::from(s) * f64::from(s)
         } else {
-            f64::from(s).powf(f64::from(factor))
+            math::powf(f64::from(s), f64::from(factor))
         }
     }
 

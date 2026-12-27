@@ -426,7 +426,7 @@ impl GameData {
 }
 
 /// The map's own text table (Data/Maps/<title>.TGI `[Text]`).
-fn map_strings(data: &DataRoot, path: &str) -> HashMap<String, String> {
+pub(crate) fn map_strings(data: &DataRoot, path: &str) -> HashMap<String, String> {
     let tgi = match path.rsplit_once('.') {
         Some((stem, _)) => format!("{stem}.TGI"),
         None => format!("{path}.TGI"),

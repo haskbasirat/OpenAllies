@@ -104,7 +104,7 @@ pub struct GhostModel {
 pub fn problem_facing(world: &aa_play::World, truck: Option<ActorId>, building: DefId, at: Vec2, facing: f32) -> Option<String> {
     let clear = match truck {
         Some(_) => {
-            let words = if world.data.def(building).axis_locked { Vec2::new(0.0, -1.0) } else { aa_play::formation::facing_vector(facing) };
+            let words = aa_play::deploy::placement_direction(world.data.def(building).axis_locked, facing);
             aa_play::deploy::ghost_spot_clear(world, building, at, words, truck)
         }
         None => aa_play::deploy::spot_clear(world, building, at, truck),

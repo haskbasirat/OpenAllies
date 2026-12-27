@@ -214,8 +214,9 @@ pub fn loading_refresh(ui: &mut Ui, info: &LoadingInfo) {
     let base = "LoadingScreen";
     for (child, text) in [("MapNameLabel", &info.map_name), ("MapDescriptionLabel", &info.map_description)] {
         let path = format!("{base}/{child}");
-        ui.with_widget(&path, |w| w.set_visible(!info.hide_map_labels));
-        if !info.hide_map_labels {
+        let visible = !info.hide_map_labels && !(child == "MapDescriptionLabel" && text.trim().is_empty());
+        ui.with_widget(&path, |w| w.set_visible(visible));
+        if visible {
             ui.set_label(&path, text);
         }
     }
@@ -414,4 +415,61 @@ pub fn game_quit(ui: &mut Ui) {
 pub fn main_menu_quit(ui: &mut Ui) {
     main_menu(ui);
     quit_confirm(ui, false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::DataRoot;
+    use crate::layout::Screen;
+
+    #[test]
+    fn loading_refresh_hides_empty_map_description_border_over_left_artwork() {
+        let root = DataRoot::workspace_default();
+        if !root.root().is_dir() {
+            return;
+        }
+        let mut ui = Ui::new(root, Screen { width: 1280, height: 720 });
+        loading_screen(&mut ui, false);
+        let visible = |ui: &Ui, path: &str| ui.widget(path).is_some_and(|w| w.flags & 1 != 0);
+
+        let mut info = LoadingInfo {
+            map_name: "Tutorial 1".into(),
+            map_description: String::new(),
+            hide_map_labels: false,
+            kind: 0,
+            mission_textures: None,
+            local_player: true,
+            nation: Some("USA".into()),
+            status: "Loading...".into(),
+        };
+        loading_refresh(&mut ui, &info);
+        assert!(visible(&ui, "Root/LoadingScreen/MapNameLabel"));
+        assert!(
+            !visible(&ui, "Root/LoadingScreen/MapDescriptionLabel"),
+            "empty MapDescriptionLabel must stay hidden so its gold frame does not overlap LoadingTextureLeft"
+        );
+        let left = ui.widget("Root/LoadingScreen/LoadingTextureLeft").unwrap();
+        let right = ui.widget("Root/LoadingScreen/LoadingTextureRight").unwrap();
+        assert_ne!(left.flags & 1, 0);
+        assert_ne!(right.flags & 1, 0);
+        assert!((left.root.outer.rect.l - 0.0).abs() < 1e-3);
+        assert!(
+            (left.root.outer.rect.r - right.root.outer.rect.l).abs() <= 1.0,
+            "left/right artwork should meet cleanly: {:?} vs {:?}",
+            left.root.outer.rect,
+            right.root.outer.rect
+        );
+
+        // Non-empty skirmish description remains visible.
+        info.map_description = "Battle for Berlin.".into();
+        loading_refresh(&mut ui, &info);
+        assert!(visible(&ui, "Root/LoadingScreen/MapDescriptionLabel"));
+
+        // Explicit hide_map_labels hides both labels.
+        info.hide_map_labels = true;
+        loading_refresh(&mut ui, &info);
+        assert!(!visible(&ui, "Root/LoadingScreen/MapNameLabel"));
+        assert!(!visible(&ui, "Root/LoadingScreen/MapDescriptionLabel"));
+    }
 }

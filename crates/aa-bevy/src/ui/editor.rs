@@ -10,9 +10,17 @@
 //! - Placed actor & start location moving, rotating, deleting, and static prop
 //!   cloning with automatic ground-height snapping
 //! - Unified multi-layer Undo / Redo and `.RMP` validation & saving
+//!
+//! In the modern interface style the page around the map is laid out by
+//! `editor/modern_ui.rs` and drawn by `modern/pages/editor.rs`; tools, keys,
+//! history and saving are the same.
 mod art;
+mod modern_ui;
+mod sheet;
 mod surface;
 mod triggers_ui;
+
+pub use self::sheet::{Brush, Face, Ink, Piece, Sheet, Side};
 
 use self::{
     art::{EditorArt, Rgba},
@@ -36,6 +44,7 @@ use aa_ui::{
 };
 use bevy::prelude::{KeyCode, Vec2};
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -211,6 +220,8 @@ struct Canvas {
     zoom: usize,
     origin: (usize, usize),
     hover_tile: Option<(usize, usize)>,
+    /// The game's names of the placed things, by their ids in lower case.
+    names: HashMap<String, String>,
 }
 
 impl Canvas {
@@ -282,6 +293,20 @@ impl Canvas {
             .map(|a| a.clone_templates())
             .unwrap_or_default();
 
+        let mut ids: Vec<String> = doc
+            .actors()
+            .map(|a| a.records().iter().map(|r| r.thing_id.to_ascii_lowercase()).collect())
+            .unwrap_or_default();
+        ids.sort_unstable();
+        ids.dedup();
+        let names = ids
+            .into_iter()
+            .filter_map(|id| {
+                let name = ui.strings.resolve(&data.def(data.find(&id)?).name);
+                (!name.trim().is_empty()).then_some((id, name))
+            })
+            .collect();
+
         let mut canvas = Self {
             doc,
             surface,
@@ -332,6 +357,7 @@ impl Canvas {
             zoom: 1,
             origin: (0, 0),
             hover_tile: None,
+            names,
         };
         canvas.select(brush);
         Ok(canvas)
@@ -716,6 +742,17 @@ impl Canvas {
         best.map(|(_, _, idx)| idx)
     }
 
+    /// Where the map lies within `bounds`: as large as fits, in the middle.
+    fn area_in(&self, bounds: Rect) -> Rect {
+        let (w, h) = self.doc.dimensions();
+        let unit = (bounds.width() / w as f32).min(bounds.height() / h as f32);
+        let left = bounds.l + (bounds.width() - w as f32 * unit) * 0.5;
+        let top = bounds.t + (bounds.height() - h as f32 * unit) * 0.5;
+        Rect::new(left, top, left + w as f32 * unit, top + h as f32 * unit)
+    }
+
+    /// The map: what the pointer does to it, and its picture. `marks` adds the
+    /// frame, the placed things and the brush of the legacy look.
     fn canvas(
         &mut self,
         list: &mut DrawList,
@@ -723,13 +760,12 @@ impl Canvas {
         mouse: &PointerInput,
         held: bool,
         status: &mut String,
+        marks: bool,
     ) {
-        let (w, h) = self.doc.dimensions();
+        let (w, _) = self.doc.dimensions();
         let cell_size = self.doc.tile_size();
-        let unit = (bounds.width() / w as f32).min(bounds.height() / h as f32);
-        let left = bounds.l + (bounds.width() - w as f32 * unit) * 0.5;
-        let top = bounds.t + (bounds.height() - h as f32 * unit) * 0.5;
-        let area = Rect::new(left, top, left + w as f32 * unit, top + h as f32 * unit);
+        let area = self.area_in(bounds);
+        let (left, top) = (area.l, area.t);
         let hover = |view: (usize, usize), origin: (usize, usize)| {
             mouse.pos.filter(|p| area.contains(p.x, p.y)).map(|p| {
                 let fx = ((p.x - left) / area.width() * view.0 as f32).clamp(0.0, view.0 as f32 - 0.001);
@@ -864,12 +900,17 @@ impl Canvas {
             )
         };
 
-        rect(list, inset(area, -2.), FRAME);
+        if marks {
+            rect(list, inset(area, -2.), FRAME);
+        }
         let hl_area = (self.tab == EditorTab::Water || self.view_mode == ViewMode::Water)
             .then_some(self.selected_water_area)
             .flatten();
         self.surface
             .draw(list, self.view_mode, area, self.origin, view, hl_area, &self.doc);
+        if !marks {
+            return;
+        }
 
         // Draw placed actors & start locations.
         let show_actors = self.tab == EditorTab::Actors;
@@ -1000,6 +1041,8 @@ enum Action {
     Map(usize),
     Tab(EditorTab),
     CycleView,
+    CycleSun,
+    ValidateScenario,
     TerrainMode(TerrainMode),
     WaterMode(WaterMode),
     WaterAreaStep(bool),
@@ -1043,6 +1086,8 @@ pub struct Editor {
     status: String,
     confirm: Option<Action>,
     painted_at: Option<((i32, i32), Option<Vec2>)>,
+    /// The modern interface style, and what its page holds besides.
+    modern: modern_ui::Modern,
 }
 
 impl Editor {
@@ -1060,6 +1105,7 @@ impl Editor {
             status: String::new(),
             confirm: None,
             painted_at: None,
+            modern: modern_ui::Modern::default(),
         };
         state.load(ui, 0);
         state
@@ -1114,6 +1160,10 @@ impl Editor {
         if !c.dirty() {
             return Err("Make an edit before saving a new scenario.".into());
         }
+        let validation = c.doc.validate();
+        if let Some(first_err) = validation.errors().next() {
+            return Err(format!("Cannot save ({}): {}", first_err.category, first_err.message));
+        }
         let folder = gamedata::work_depot()
             .ok_or("No profile directory")?
             .join("Maps");
@@ -1126,7 +1176,16 @@ impl Editor {
         }
         save_as(&folder, &self.title, &bytes)?;
         c.saved_fingerprint = Some(c.doc.state_fingerprint());
-        self.status = format!("Saved {}. Choose it in Custom Game / Scenario Map.", self.title);
+        let warnings = validation.warning_count();
+        self.status = if warnings == 0 {
+            format!("Saved {}. Choose it in Custom Game / Scenario Map.", self.title)
+        } else {
+            format!(
+                "Saved {} ({warnings} warning{}). Choose it in Custom Game / Scenario Map.",
+                self.title,
+                if warnings == 1 { "" } else { "s" }
+            )
+        };
         bevy::log::info!(
             "Editor saved {}.RMP ({} total edits: {} terrain, {} height, {} actors, {} triggers, {} areas)",
             self.title,
@@ -1188,6 +1247,42 @@ impl Editor {
                         Action::CycleView => {
                             c.view_mode = c.view_mode.next();
                             self.status = format!("Switched viewport to {}.", c.view_mode.label());
+                        }
+                        Action::CycleSun => {
+                            if let Some(sun) = c.doc.sun() {
+                                let next = sun.preset_guess().next();
+                                match c.doc.set_sun_preset(next) {
+                                    Ok(d) => {
+                                        c.commit_instant_delta(d, None);
+                                        self.status = format!(
+                                            "Scenario lighting set to {} (Ctrl+Z to undo).",
+                                            next.label()
+                                        );
+                                    }
+                                    Err(e) => self.status = e,
+                                }
+                            } else {
+                                self.status = "This map has no SUN lighting chunk.".into();
+                            }
+                        }
+                        Action::ValidateScenario => {
+                            let report = c.doc.validate();
+                            if let Some(first) = report.errors().next().or_else(|| report.warnings().next()) {
+                                self.status = format!(
+                                    "{} First [{}]: {}",
+                                    report.summary(),
+                                    first.category,
+                                    first.message
+                                );
+                            } else {
+                                self.status = format!(
+                                    "{} Biome: {} | Starts: {} | Triggers: {}",
+                                    report.summary(),
+                                    c.doc.header_summary().biome,
+                                    c.doc.start_locations().len(),
+                                    c.doc.triggers().triggers().len()
+                                );
+                            }
                         }
                         Action::TerrainMode(mode) => {
                             c.finish_stroke();
@@ -1400,6 +1495,126 @@ impl Editor {
         true
     }
 
+    /// What a key does: typed into the open field, a layer's own key, or an
+    /// action, which is returned.
+    fn key(&mut self, key: KeyCode, text: Option<&str>, ctrl: bool) -> Option<Action> {
+        // A focused trigger / area field takes every key.
+        if let Some(c) = self.canvas.as_mut()
+            && let Some(edit) = c.text_edit.as_mut()
+        {
+            match edit.key(key, text, ctrl) {
+                Some(true) => {
+                    let edit = c.text_edit.take().expect("focused field");
+                    match c.commit_text(edit) {
+                        Ok(msg) if !msg.is_empty() => self.status = msg,
+                        Ok(_) => {}
+                        Err(e) => self.status = e,
+                    }
+                }
+                Some(false) => c.text_edit = None,
+                None => {}
+            }
+            return None;
+        }
+        if !self.editing
+            && let Some(c) = self.canvas.as_mut()
+        {
+            if key == KeyCode::Escape && (c.trig.open.is_some() || c.trig.pick.is_some()) {
+                c.trig.open = None;
+                c.trig.pick = None;
+                return None;
+            }
+            if matches!(c.tab, EditorTab::Triggers | EditorTab::Areas)
+                && let Some(msg) = c.layer_key(key, ctrl)
+            {
+                if !msg.is_empty() {
+                    self.status = msg;
+                }
+                return None;
+            }
+        }
+        match key {
+            KeyCode::Escape if self.editing => {
+                self.editing = false;
+                None
+            }
+            KeyCode::Escape => Some(Action::Exit),
+            KeyCode::Enter | KeyCode::NumpadEnter => Some(Action::Save),
+            KeyCode::KeyS if ctrl => Some(Action::Save),
+            KeyCode::KeyZ if ctrl => Some(Action::Undo),
+            KeyCode::KeyY if ctrl => Some(Action::Redo),
+            _ if self.editing => {
+                if ctrl && key == KeyCode::KeyA {
+                    self.replace = true;
+                } else if key == KeyCode::Backspace {
+                    if self.replace {
+                        self.title.clear();
+                    } else {
+                        self.title.pop();
+                    }
+                    self.replace = false;
+                } else if let Some(t) = text {
+                    for ch in t
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                    {
+                        if self.replace {
+                            self.title.clear();
+                            self.replace = false;
+                        }
+                        if self.title.len() < 32 {
+                            self.title.push(ch);
+                        }
+                    }
+                }
+                None
+            }
+            KeyCode::ArrowLeft if !self.maps.is_empty() => {
+                Some(Action::Map((self.current + self.maps.len() - 1) % self.maps.len()))
+            }
+            KeyCode::ArrowRight if !self.maps.is_empty() => {
+                Some(Action::Map((self.current + 1) % self.maps.len()))
+            }
+            KeyCode::PageDown => Some(Action::Page(true)),
+            KeyCode::PageUp => Some(Action::Page(false)),
+            KeyCode::KeyV => Some(Action::CycleView),
+            KeyCode::KeyL => Some(Action::CycleSun),
+            KeyCode::Digit1 => Some(Action::TerrainMode(TerrainMode::Paint)),
+            KeyCode::Digit2 => Some(Action::TerrainMode(TerrainMode::Raise)),
+            KeyCode::Digit3 => Some(Action::TerrainMode(TerrainMode::Lower)),
+            KeyCode::Digit4 => Some(Action::TerrainMode(TerrainMode::Plateau)),
+            KeyCode::Digit5 => Some(Action::TerrainMode(TerrainMode::Smooth)),
+            KeyCode::KeyQ => Some(Action::RotateActor(false)),
+            KeyCode::KeyE => Some(Action::RotateActor(true)),
+            KeyCode::Delete => Some(Action::DeleteActor),
+            KeyCode::KeyW => {
+                if let Some(c) = self.canvas.as_mut() {
+                    c.pan(0, 1);
+                }
+                None
+            }
+            KeyCode::KeyS => {
+                if let Some(c) = self.canvas.as_mut() {
+                    c.pan(0, -1);
+                }
+                None
+            }
+            KeyCode::KeyA => {
+                if let Some(c) = self.canvas.as_mut() {
+                    c.pan(-1, 0);
+                }
+                None
+            }
+            KeyCode::KeyD => {
+                if let Some(c) = self.canvas.as_mut() {
+                    c.pan(1, 0);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn frame(
         &mut self,
@@ -1411,6 +1626,9 @@ impl Editor {
         keys: &[(KeyCode, Option<String>)],
         ctrl: bool,
     ) -> bool {
+        if self.modern.on {
+            return self.modern_frame(ui, list, size, input, held, keys, ctrl);
+        }
         // Keep the last draw list while idle.
         if self.painted_at == Some((size, input.pos))
             && keys.is_empty()
@@ -1424,121 +1642,7 @@ impl Editor {
         }
         self.painted_at = None;
         for (key, text) in keys {
-            // A focused trigger / area field takes every key.
-            if let Some(c) = self.canvas.as_mut()
-                && let Some(edit) = c.text_edit.as_mut()
-            {
-                match edit.key(*key, text.as_deref(), ctrl) {
-                    Some(true) => {
-                        let edit = c.text_edit.take().expect("focused field");
-                        match c.commit_text(edit) {
-                            Ok(msg) if !msg.is_empty() => self.status = msg,
-                            Ok(_) => {}
-                            Err(e) => self.status = e,
-                        }
-                    }
-                    Some(false) => c.text_edit = None,
-                    None => {}
-                }
-                continue;
-            }
-            if !self.editing
-                && let Some(c) = self.canvas.as_mut()
-            {
-                if *key == KeyCode::Escape && (c.trig.open.is_some() || c.trig.pick.is_some()) {
-                    c.trig.open = None;
-                    c.trig.pick = None;
-                    continue;
-                }
-                if matches!(c.tab, EditorTab::Triggers | EditorTab::Areas)
-                    && let Some(msg) = c.layer_key(*key, ctrl)
-                {
-                    if !msg.is_empty() {
-                        self.status = msg;
-                    }
-                    continue;
-                }
-            }
-            let action = match key {
-                KeyCode::Escape if self.editing => {
-                    self.editing = false;
-                    None
-                }
-                KeyCode::Escape => Some(Action::Exit),
-                KeyCode::Enter | KeyCode::NumpadEnter => Some(Action::Save),
-                KeyCode::KeyS if ctrl => Some(Action::Save),
-                KeyCode::KeyZ if ctrl => Some(Action::Undo),
-                KeyCode::KeyY if ctrl => Some(Action::Redo),
-                _ if self.editing => {
-                    if ctrl && *key == KeyCode::KeyA {
-                        self.replace = true;
-                    } else if *key == KeyCode::Backspace {
-                        if self.replace {
-                            self.title.clear();
-                        } else {
-                            self.title.pop();
-                        }
-                        self.replace = false;
-                    } else if let Some(t) = text {
-                        for ch in t
-                            .chars()
-                            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-                        {
-                            if self.replace {
-                                self.title.clear();
-                                self.replace = false;
-                            }
-                            if self.title.len() < 32 {
-                                self.title.push(ch);
-                            }
-                        }
-                    }
-                    None
-                }
-                KeyCode::ArrowLeft if !self.maps.is_empty() => {
-                    Some(Action::Map((self.current + self.maps.len() - 1) % self.maps.len()))
-                }
-                KeyCode::ArrowRight if !self.maps.is_empty() => {
-                    Some(Action::Map((self.current + 1) % self.maps.len()))
-                }
-                KeyCode::PageDown => Some(Action::Page(true)),
-                KeyCode::PageUp => Some(Action::Page(false)),
-                KeyCode::KeyV => Some(Action::CycleView),
-                KeyCode::Digit1 => Some(Action::TerrainMode(TerrainMode::Paint)),
-                KeyCode::Digit2 => Some(Action::TerrainMode(TerrainMode::Raise)),
-                KeyCode::Digit3 => Some(Action::TerrainMode(TerrainMode::Lower)),
-                KeyCode::Digit4 => Some(Action::TerrainMode(TerrainMode::Plateau)),
-                KeyCode::Digit5 => Some(Action::TerrainMode(TerrainMode::Smooth)),
-                KeyCode::KeyQ => Some(Action::RotateActor(false)),
-                KeyCode::KeyE => Some(Action::RotateActor(true)),
-                KeyCode::Delete => Some(Action::DeleteActor),
-                KeyCode::KeyW => {
-                    if let Some(c) = self.canvas.as_mut() {
-                        c.pan(0, 1);
-                    }
-                    None
-                }
-                KeyCode::KeyS => {
-                    if let Some(c) = self.canvas.as_mut() {
-                        c.pan(0, -1);
-                    }
-                    None
-                }
-                KeyCode::KeyA => {
-                    if let Some(c) = self.canvas.as_mut() {
-                        c.pan(-1, 0);
-                    }
-                    None
-                }
-                KeyCode::KeyD => {
-                    if let Some(c) = self.canvas.as_mut() {
-                        c.pan(1, 0);
-                    }
-                    None
-                }
-                _ => None,
-            };
-            if let Some(a) = action
+            if let Some(a) = self.key(*key, text.as_deref(), ctrl)
                 && !self.action(ui, a)
             {
                 return false;
@@ -1685,18 +1789,44 @@ impl Editor {
         button(
             ui,
             list,
-            area(624., 18., 130., 31.),
+            area(624., 18., 102., 31.),
             view_label,
             Action::CycleView,
             false,
             has_canvas,
         );
+        let sun_label = self
+            .canvas
+            .as_ref()
+            .and_then(|c| c.doc.sun())
+            .map_or("Sun: -".to_owned(), |s| format!("Sun: {}", s.preset_guess().label()));
+        button(
+            ui,
+            list,
+            area(730., 18., 86., 31.),
+            &sun_label,
+            Action::CycleSun,
+            false,
+            self.canvas.as_ref().is_some_and(|c| c.doc.sun().is_some()),
+        );
+        let check_label = self.canvas.as_ref().map_or("Check", |c| {
+            if c.doc.validate().is_valid() { "Check" } else { "Check!" }
+        });
+        button(
+            ui,
+            list,
+            area(820., 18., 66., 31.),
+            check_label,
+            Action::ValidateScenario,
+            false,
+            has_canvas,
+        );
         let back = if self.confirm == Some(Action::Exit) {
-            "Discard and exit"
+            "Discard"
         } else {
             strings.get("exit_editor").unwrap_or("Exit Editor")
         };
-        button(ui, list, area(762., 18., 234., 31.), back, Action::Exit, false, true);
+        button(ui, list, area(890., 18., 106., 31.), back, Action::Exit, false, true);
 
         if let Some(c) = &mut self.canvas {
             let bounds = if c.tab == EditorTab::Triggers {
@@ -1707,7 +1837,7 @@ impl Editor {
             if input.left_pressed && input.pos.is_some_and(|p| bounds.contains(p.x, p.y)) {
                 self.confirm = None;
             }
-            c.canvas(list, bounds, input, held, &mut self.status);
+            c.canvas(list, bounds, input, held, &mut self.status, true);
 
             // Live telemetry strip below the viewport.
             let dims = c.doc.dimensions();
@@ -1756,7 +1886,7 @@ impl Editor {
             // Right panel tab-specific controls (`y = 82..392`, or `82..476` for Actors).
             match c.tab {
                 EditorTab::Triggers => {
-                    triggers_ui::trigger_summary(ui, list, px, c);
+                    triggers_ui::trigger_summary(ui, list, px, input, c, &mut self.status);
                     triggers_ui::trigger_panel(
                         ui,
                         list,

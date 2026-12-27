@@ -47,8 +47,31 @@ const TAG_POLITICS: u64 = 9300;
 /// >= 1000 ms).
 const REFRESH_SECONDS: f32 = 1.0;
 
+/// One of the four displays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Panel {
+    Objectives,
+    Technology,
+    Log,
+    Politics,
+}
+
+impl Panel {
+    /// Its console command and its control panel button.
+    pub fn names(self) -> (&'static str, &'static str) {
+        match self {
+            Panel::Objectives => ("ObjectivesDisplayToggle", "ButtonObjectives"),
+            Panel::Technology => ("TechnologyDisplayToggle", "ButtonTechnology"),
+            Panel::Log => ("MessageLogToggle", "ButtonMessageLog"),
+            Panel::Politics => ("PoliticsDisplayToggle", "ButtonPolitics"),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Panels {
+    /// The display opened last.
+    latest: Option<Panel>,
     objectives: bool,
     technology: bool,
     log: bool,
@@ -107,6 +130,42 @@ fn rel(path: &str) -> &str {
 }
 
 impl Panels {
+    fn is_open(&self, panel: Panel) -> bool {
+        match panel {
+            Panel::Objectives => self.objectives,
+            Panel::Technology => self.technology,
+            Panel::Log => self.log,
+            Panel::Politics => self.politics,
+        }
+    }
+
+    /// The one display the Modern battle screen shows: the last one opened.
+    pub fn shown(&self) -> Option<Panel> {
+        self.latest
+            .into_iter()
+            .chain([Panel::Objectives, Panel::Technology, Panel::Log, Panel::Politics])
+            .find(|p| self.is_open(*p))
+    }
+
+    /// `(text, required, state)`, as the objectives display lists them.
+    pub fn objectives(&self) -> &[(String, bool, u8)] {
+        &self.shown_objectives
+    }
+
+    /// The technologies the display lists, by property.
+    pub fn technologies(&self) -> &[String] {
+        &self.shown_technologies
+    }
+
+    /// Open `panel` alone, or close it.
+    pub fn toggle_alone(&mut self, ui: &mut Ui, panel: Panel) {
+        let open = !(self.shown() == Some(panel));
+        self.close_any(ui);
+        if open {
+            self.command(ui, panel.names().0);
+        }
+    }
+
     /// Close any open side panel (`Esc` priority before opening GameMenuDialog).
     pub fn close_any(&mut self, ui: &mut Ui) -> bool {
         let mut closed = false;
@@ -131,6 +190,10 @@ impl Panels {
 
     /// The display toggles and close commands. `true` = handled.
     pub fn command(&mut self, ui: &mut Ui, cmd: &str) -> bool {
+        self.latest = [Panel::Objectives, Panel::Technology, Panel::Log, Panel::Politics]
+            .into_iter()
+            .find(|p| p.names().0 == cmd)
+            .or(self.latest);
         match cmd {
             "ObjectivesDisplayToggle" => self.set_objectives(ui, !self.objectives),
             "ObjectivesDisplayClose" => self.set_objectives(ui, false),

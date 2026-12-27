@@ -14,7 +14,7 @@
 //! Geometry is aa-spatial's exact shape code at PC53.
 use super::data::{RmgData, ThingDef};
 use super::grid::World;
-use aa_numeric::Precision;
+use aa_numeric::{Precision, math};
 use aa_spatial::collision::{self, Grid, Shape};
 use aa_spatial::geometry::{self, Placement};
 
@@ -136,7 +136,7 @@ impl Space {
         let layout = GridLayout { width: self.grid.dimensions[0], height: self.grid.dimensions[1], coordinate_shift: self.grid.coordinate_shift, extent_bits: self.extent_bits };
         // 0x7AA180: trunc(floor(width * pow((W + H) * 0.5 / base, exp) + 0.5)).
         let mean = (f64::from(self.grid.dimensions[0]) + f64::from(self.grid.dimensions[1])) * 0.5 / f64::from(sv.static_base_width as f32);
-        let width = (mean.powf(f64::from(sv.static_width_exp)) * f64::from(sv.static_max_width as f32) + 0.5).floor() as i32;
+        let width = (math::powf(mean, f64::from(sv.static_width_exp)) * f64::from(sv.static_max_width as f32) + 0.5).floor() as i32;
         let params = StaticMapParameters {
             starting_square_size: sv.static_square,
             use_fast_square_reduction: sv.static_fast,

@@ -32,6 +32,8 @@ pub struct LauncherSettings {
     pub vsync: bool,
     /// Configured reference game installation folder path.
     pub game_root: Option<String>,
+    /// What the launcher shows behind its home page; the film when not set.
+    pub backdrop: Option<String>,
     lines: Vec<Line>,
 }
 
@@ -44,6 +46,7 @@ impl Default for LauncherSettings {
             window_size: None,
             vsync: false,
             game_root: None,
+            backdrop: None,
             lines: Vec::new(),
         }
     }
@@ -147,7 +150,7 @@ impl LauncherSettings {
         }
 
         // Emit any known keys not already present in the preserved order.
-        let ordered_known: [(&str, Option<String>); 6] = [
+        let ordered_known: [(&str, Option<String>); 7] = [
             ("check_updates", Some(bool_str(self.check_updates))),
             ("last_check", self.last_check.clone().filter(|s| !s.is_empty())),
             (
@@ -160,6 +163,7 @@ impl LauncherSettings {
             ),
             ("vsync", Some(bool_str(self.vsync))),
             ("game_root", self.game_root.clone().filter(|s| !s.is_empty())),
+            ("backdrop", self.backdrop.clone().filter(|s| !s.is_empty())),
         ];
 
         for (key, value) in ordered_known {
@@ -271,6 +275,9 @@ impl LauncherSettings {
             "game_root" => {
                 self.game_root = (!value.is_empty()).then(|| value.to_string());
             }
+            "backdrop" => {
+                self.backdrop = (!value.is_empty()).then(|| value.to_string());
+            }
             _ => {}
         }
     }
@@ -284,6 +291,7 @@ impl LauncherSettings {
             "window_size" => Some(self.window_size.clone().filter(|s| !s.is_empty())),
             "vsync" => Some(Some(bool_str(self.vsync))),
             "game_root" => Some(self.game_root.clone().filter(|s| !s.is_empty())),
+            "backdrop" => Some(self.backdrop.clone().filter(|s| !s.is_empty())),
             _ => None,
         }
     }

@@ -619,4 +619,79 @@ mod tests {
         assert!(promoted.asset_usage.contains(RenderAssetUsages::MAIN_WORLD));
         assert!(matches!(promoted.indices(), Some(Indices::U32(v)) if v.as_slice() == [0, 0, 0]));
     }
+
+    #[test]
+    fn breakable_and_cleared_trees_never_leak_changes_through_fog_of_war() {
+        let mut map = aa_play::GameMap {
+            width: 8,
+            height: 8,
+            cell_size: 4.0,
+            flags: vec![0; 64],
+            cell_variation: vec![0; 64],
+            variations: vec!["grass".into()],
+            ..Default::default()
+        };
+        map.placed.push(aa_play::map::PlacedThing {
+            thing_id: "tree_oak".into(),
+            position: [12.0, 12.0, 0.0],
+            yaw: 0.0,
+            owner_slot: None,
+            facing: [1.0, 0.0, 0.0],
+            scale: 1.0,
+            variant: -1,
+            serialized_id: 1,
+            properties: Vec::new(),
+            class_code: 9,
+            breakable: None,
+            load_fails: false,
+            saved_city: false,
+            saved_city_blocks: Vec::new(),
+            saved_block_of: 0,
+            organization: None,
+            member_of: None,
+            mind: None,
+            components: Vec::new(),
+            current_component: None,
+        });
+        let mut gdata = aa_play::GameData::default();
+        gdata.defs.push(aa_play::Def {
+            id: "scout".into(),
+            detection_range: 16.0,
+            ..Default::default()
+        });
+        let mut world = aa_play::World::empty(std::sync::Arc::new(gdata), std::sync::Arc::new(map), 1);
+        world.kingdoms.push(aa_play::Kingdom {
+            id: 0,
+            name: "Player 1".into(),
+            nation: "USA".into(),
+            team: 0,
+            color: [0, 0, 255],
+            controller: aa_play::Controller::Human,
+            stockpile: [0.0; 3],
+            income: [0.0; 3],
+            unit_limit: 100.0,
+            units_used: 0.0,
+            defeated: false,
+            independent: false,
+        });
+        aa_play::fog::set_mode(&mut world, aa_play::fog::FogMode::Full);
+        aa_play::fog::ensure(&mut world);
+        assert!(!scenery_visible(&world, Some(0), 0), "tile (3,3) must start hidden under FULL fog");
+
+        // Enemy clears tree pid=0 under unexplored fog of war.
+        world.books.cleared_doodads.push(0);
+        let mut mem = Memory::default();
+        mem.observe(&world, Some(0), 0.0);
+        assert!(!mem.contains(0), "tree cleared under fog must stay standing in viewer memory");
+        assert!(mem.newly_cleared.is_empty());
+
+        // Move/spawn a friendly scout at tile (3,3) -> tile is revealed by the live fog engine ->
+        // tree removal is observed cleanly with no popping/leaking before reveal.
+        world.spawn_actor(0, Some(0), Vec3::new(12.0, 12.0, 0.0), 0.0);
+        aa_play::fog::tick(&mut world);
+        assert!(scenery_visible(&world, Some(0), 0), "scout must reveal tile (3,3)");
+        mem.observe(&world, Some(0), 0.0);
+        assert!(mem.contains(0), "tree clearance must take effect once revealed");
+        assert_eq!(mem.newly_cleared, vec![0]);
+    }
 }

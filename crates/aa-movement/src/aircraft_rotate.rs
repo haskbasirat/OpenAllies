@@ -15,7 +15,7 @@
 //! The input is read completely before the output is written, so `out` may
 //! alias `in`.
 use crate::{Error, Result};
-use aa_numeric::{Binary, Precision};
+use aa_numeric::{Fast as Binary, Precision};
 
 fn b(bits: u32) -> Result<Binary> {
     Ok(Binary::from_f32_bits(bits)?)

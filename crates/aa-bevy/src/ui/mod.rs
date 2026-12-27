@@ -95,6 +95,8 @@ impl Plugin for UiPlugin {
             .add_plugins(modern::ModernUiPlugin)
             .add_systems(Last, (quit, long_frames, order_marks::drop_stale))
             .add_systems(Update, (script::run, front::frame, game_event_fx, minimap_update, portrait::update, names::place, render::update_camera, render::paint).chain())
+            .init_resource::<portrait::gallery::Gallery>()
+            .add_systems(Update, portrait::gallery::update)
             .add_systems(Update, selection::cursor.after(render::paint).after(crate::input::battle_input))
             .add_systems(
                 Update,
@@ -129,6 +131,7 @@ impl Plugin for UiPlugin {
             );
         if let Some(s) = script::Script::from_env() {
             app.insert_resource(s);
+            app.add_systems(PreUpdate, script::mouse.after(bevy::input::InputSystems).before(bevy::ui::UiSystems::Focus));
         }
     }
 }
@@ -278,6 +281,8 @@ fn minimap_update(
     mut images: ResMut<Assets<Image>>,
     windows: Query<&bevy::window::Window, With<bevy::window::PrimaryWindow>>,
     cameras: Query<(&Camera, &GlobalTransform), With<crate::camera::NativeCamera>>,
+    settings: Option<Res<crate::visual_settings::VisualSettings>>,
+    modern_state: Res<modern::ModernUiState>,
 ) {
     let _profile = crate::frame_profile::span(crate::frame_profile::MAP);
     // the strategic map's minimap is campaign/map.rs's
@@ -294,7 +299,11 @@ fn minimap_update(
         _ => None,
     }).unwrap_or(aa_ui::layout::Rect::new(0.0, 0.0, 172.0, 172.0));
     let show_supply = front.ui.uvars.get_bool("ViewShowZoneFriendlySupply");
-    art.terrain(&front.ui.store.root, &b, &mut images, minimap::target_pixels(&front.ui), show_supply);
+    let side = settings
+        .filter(|s| modern::modern_replaces_legacy(s, &front, &modern_state))
+        .zip(windows.single().ok())
+        .map(|(s, w)| modern::hud::map_pixels(w, s.ui_scale));
+    art.terrain(&front.ui.store.root, &b, &mut images, side.unwrap_or_else(|| minimap::target_pixels(&front.ui)), show_supply, side.is_some());
     // 0x42EFEA..0x42F0BE: raycast each of the 4 frustum corners individually
     // against the 3D terrain heightfield (`RTerrain::IntersectRay` 0x71D840).
     let view = (|| {

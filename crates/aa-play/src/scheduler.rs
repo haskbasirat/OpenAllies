@@ -149,6 +149,8 @@ const SLOTS: u8 = 32;
 /// The world's queues (`World::sched`).
 pub struct Scheduler {
     pub queues: Queues,
+    /// Transports reaching the map edge during the periodic mover pass.
+    pub(crate) departing_transports: Vec<ActorId>,
     /// Kingdoms already on queue 0 (restored or admitted).
     kingdoms: std::collections::BTreeSet<KingdomId>,
     /// Queue errors (none expected; kept for diagnostics, at most 64).
@@ -168,7 +170,7 @@ impl Scheduler {
     pub fn new() -> Self {
         let plan = ClockPlan::from_tick_rate(16f32.to_bits(), PRECISION).expect("the stock tick rate");
         let queues = plan.initialize_queues(plan.new_clock(), PRECISION).expect("the stock world queues");
-        Self { queues, kingdoms: Default::default(), notes: Vec::new() }
+        Self { queues, departing_transports: Vec::new(), kingdoms: Default::default(), notes: Vec::new() }
     }
     fn note(&mut self, what: &str, e: impl std::fmt::Display) {
         if self.notes.len() < 64 {
@@ -537,6 +539,14 @@ pub fn run_queue(world: &mut World, id: u8) {
     }
     if let Err(e) = world.sched.queues.end_update(dispatch) {
         world.sched.note("end update", e);
+    }
+    if id == EVERY_TICK {
+        // Releasing a transport from inside its own MoveTick would also
+        // skip the next mover. In the 16.1 film both adjacent planes fly
+        // on the departing plane's final tick, and it is gone by tick end.
+        for a in std::mem::take(&mut world.sched.departing_transports) {
+            crate::transport::leave(world, a);
+        }
     }
 }
 

@@ -54,6 +54,8 @@ mod route;
 pub use route::navigation_counts;
 /// The element Move's collision results on the exact ports (census M5).
 mod uai;
+#[cfg(test)]
+mod multi_unit_tests;
 
 // Native binary32 constants.
 /// 1e-4 (0x38D1B717).
@@ -562,26 +564,264 @@ fn footprint(def: &Def, pos: Vec2, facing: f32, map: &crate::map::GameMap) -> Op
     Some([x0, y0, x1, y1])
 }
 
-/// SPEED_MAX technology factor per (kingdom, definition), refreshed every
-/// tick: 0x576C70 sets the Mover maximum speed to the definition speed times
-/// the modifier product (`production::multiply_factor`, 502A70).
+/// Identity of the immutable [`GameData`] tables cached in [`SpeedCache`].
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct DefCacheKey {
+    data_ptr: usize,
+    defs_len: usize,
+    actor_states_len: usize,
+    properties_len: usize,
+    formation_modifiers_len: usize,
+    rules_len: usize,
+}
+impl DefCacheKey {
+    fn of(data: &GameData) -> Self {
+        Self {
+            data_ptr: (data as *const GameData) as usize,
+            defs_len: data.defs.len(),
+            actor_states_len: data.actor_states.len(),
+            properties_len: data.properties.len(),
+            formation_modifiers_len: data.formation_modifiers.len(),
+            rules_len: data.rules.len(),
+        }
+    }
+}
+
+/// Precomputed per-definition movement speed and flag metadata derived solely
+/// from [`GameData`] (eliminating per-tick string/HashMap scans).
+#[derive(Clone, Default, Debug)]
+struct DefSpeedCache {
+    mind_engaged_speed: f32,
+    targeted_speed: f32,
+    has_stance_speed: bool,
+    stance_speeds: Vec<f32>,
+    formation_speeds: Vec<f32>,
+    broken_formation_speed: f32,
+    own_trailblazing: bool,
+    org_has_trailblazing_prop: bool,
+}
+
+fn is_speed_max_mul(m: &crate::data::Modifier) -> bool {
+    m.kind == "MULTIPLY" && m.attribute.as_deref().is_some_and(|a| a.eq_ignore_ascii_case("SPEED_MAX"))
+}
+
+fn is_trailblazing_flag(m: &crate::data::Modifier) -> bool {
+    m.kind == "FLAG" && m.flag.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("TRAILBLAZING"))
+}
+
+fn state_property_speed_from_data(data: &GameData, def: &Def, state_id: &str) -> f32 {
+    let Some(state) = data.actor_states.get(state_id) else {
+        return 0.0;
+    };
+    state
+        .properties
+        .iter()
+        .filter_map(|p| data.property(p))
+        .filter(|p| {
+            p.required_properties
+                .iter()
+                .all(|r| def.properties.iter().any(|q| q.eq_ignore_ascii_case(r)))
+        })
+        .flat_map(|p| p.modifiers.iter())
+        .filter(|m| is_speed_max_mul(m))
+        .map(|m| m.amount)
+        .sum()
+}
+
+fn kingdom_tech_sig(kb: &crate::books::KingdomBooks) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        *h ^= 0xff;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for t in &kb.technologies {
+        mix(&mut h, t.as_bytes());
+    }
+    if let Some(hd) = &kb.handicap {
+        mix(&mut h, b"H:");
+        mix(&mut h, hd.as_bytes());
+    }
+    h
+}
+
+/// SPEED_MAX technology factor per (kingdom, definition, tech signature) plus
+/// precomputed per-definition speed/flag metadata derived from `GameData`.
+/// 0x576C70 sets the Mover maximum speed to the definition speed times the
+/// modifier product (`production::multiply_factor`, 502A70).
 #[derive(Default, Debug)]
 struct SpeedCache {
-    tick: u64,
-    factors: std::collections::HashMap<(Option<KingdomId>, crate::data::DefId), f32>,
-    formations: std::collections::HashMap<(crate::data::DefId, usize), f32>,
+    data_key: DefCacheKey,
+    rules: Option<MoveRules>,
+    clamp_multiply: f32,
+    any_speed_max_property: bool,
+    any_trailblazing_property: bool,
+    trailblazing_props: Vec<String>,
+    defs: Vec<DefSpeedCache>,
+    factors: std::collections::HashMap<(KingdomId, crate::data::DefId, u64), f32>,
     /// Between 57CBA0 linking a recruit and 5784C0 applying shared properties.
     joining: Option<ActorId>,
 }
+impl SpeedCache {
+    fn matches_data(&self, data: &GameData) -> bool {
+        self.data_key.data_ptr != 0 && self.data_key == DefCacheKey::of(data)
+    }
+    fn ensure_data(&mut self, data: &GameData) {
+        let key = DefCacheKey::of(data);
+        if self.data_key == key && self.rules.is_some() {
+            return;
+        }
+        self.data_key = key;
+        self.rules = Some(MoveRules::from_data(data));
+        self.clamp_multiply = data.rule_ci("ModifierAttributeClampMultiply").unwrap_or(0.05);
+        self.factors.clear();
+        let mut any_speed_max = false;
+        let mut trail_props = Vec::new();
+        for (name, prop) in &data.properties {
+            if !any_speed_max && prop.modifiers.iter().any(is_speed_max_mul) {
+                any_speed_max = true;
+            }
+            if prop.modifiers.iter().any(is_trailblazing_flag) {
+                trail_props.push(name.clone());
+            }
+        }
+        self.any_speed_max_property = any_speed_max;
+        self.any_trailblazing_property = !trail_props.is_empty();
+        self.trailblazing_props = trail_props;
+        self.defs.clear();
+        self.defs.reserve(data.defs.len());
+        let prop_of = |name: &String| data.properties.get(name).or_else(|| data.property(name));
+        for def in &data.defs {
+            let mind_engaged_speed = state_property_speed_from_data(data, def, "mind_engaged");
+            let targeted_speed = state_property_speed_from_data(data, def, "targeted");
+            let mut has_stance_speed = false;
+            let stance_speeds: Vec<f32> = def
+                .stances
+                .iter()
+                .map(|s| {
+                    let v: f32 = s
+                        .property
+                        .as_deref()
+                        .and_then(|p| data.property(p))
+                        .map_or(0.0, |p| p.modifiers.iter().filter(|m| is_speed_max_mul(m)).map(|m| m.amount).sum());
+                    if v != 0.0 {
+                        has_stance_speed = true;
+                    }
+                    v
+                })
+                .collect();
+            let formation_speeds: Vec<f32> = def
+                .formations
+                .iter()
+                .map(|f| {
+                    data.formation_modifiers
+                        .get(&f.id.to_ascii_lowercase())
+                        .map_or(0.0, |list| list.iter().filter(|m| is_speed_max_mul(m)).map(|m| m.amount).sum())
+                })
+                .collect();
+            let broken_formation_speed: f32 = def
+                .layout
+                .as_ref()
+                .and_then(|l| data.formation_modifiers.get(&crate::data::broken_key(l)))
+                .map_or(0.0, |list| list.iter().filter(|m| is_speed_max_mul(m)).map(|m| m.amount).sum());
+            let own_trailblazing = self.any_trailblazing_property
+                && def.properties.iter().filter_map(prop_of).any(|p| {
+                    p.modifiers.iter().any(is_trailblazing_flag)
+                        && p.required_properties.iter().all(|r| def.properties.iter().any(|q| q.eq_ignore_ascii_case(r)))
+                });
+            let org_has_trailblazing_prop = self.any_trailblazing_property
+                && def.properties.iter().filter_map(prop_of).any(|p| p.modifiers.iter().any(is_trailblazing_flag));
+            self.defs.push(DefSpeedCache {
+                mind_engaged_speed,
+                targeted_speed,
+                has_stance_speed,
+                stance_speeds,
+                formation_speeds,
+                broken_formation_speed,
+                own_trailblazing,
+                org_has_trailblazing_prop,
+            });
+        }
+    }
+    fn rules_of(&mut self, data: &GameData) -> MoveRules {
+        self.ensure_data(data);
+        self.rules.expect("ensured")
+    }
+    fn is_trailblazing_prop(&self, name: &str) -> bool {
+        self.trailblazing_props.iter().any(|p| p.eq_ignore_ascii_case(name))
+    }
+}
+
 /// Mover +0x28: the actor's maximum speed with its technology modifiers.
 fn max_speed(cache: &mut SpeedCache, world: &World, id: ActorId) -> f32 {
     let properties = if cache.joining == Some(id) { MemberProperties::Detached } else { MemberProperties::All };
     max_speed_with(cache, world, id, properties)
 }
 
+/// Read-only fast path for [`max_speed`] using an existing [`MovementState::speeds`]
+/// cache without mutating or allocating a temporary [`SpeedCache`].
+fn max_speed_ro(ms: &MovementState, world: &World, id: ActorId) -> f32 {
+    let a = &world.actors[id as usize];
+    let def = world.data.def(a.def);
+    if def.speed_max <= 0.0 {
+        return 0.0;
+    }
+    let properties = if ms.speeds.joining == Some(id) { MemberProperties::Detached } else { MemberProperties::All };
+    if !ms.speeds.matches_data(&world.data) {
+        let mut tmp = SpeedCache { joining: ms.speeds.joining, ..Default::default() };
+        return max_speed_with(&mut tmp, world, id, properties);
+    }
+    let cache = &ms.speeds;
+    let dc = &cache.defs[a.def as usize];
+    let factor = match a.kingdom {
+        None => 1.0,
+        Some(k) => {
+            if !cache.any_speed_max_property {
+                1.0f32.max(cache.clamp_multiply)
+            } else {
+                match world.books.kingdom(k) {
+                    None => 1.0f32.max(cache.clamp_multiply),
+                    Some(kb) if kb.technologies.is_empty() && kb.handicap.is_none() => 1.0f32.max(cache.clamp_multiply),
+                    Some(kb) => {
+                        let sig = kingdom_tech_sig(kb);
+                        cache
+                            .factors
+                            .get(&(k, a.def, sig))
+                            .copied()
+                            .unwrap_or_else(|| crate::production::multiply_factor(world, k, &def.properties, "SPEED_MAX"))
+                    }
+                }
+            }
+        }
+    };
+    let enchanted = crate::special_ops::mods(world, id).map_or(0.0, |m| m.speed);
+    let stance = if dc.has_stance_speed {
+        stance_index(world, id).and_then(|i| dc.stance_speeds.get(i).copied()).unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let formed_mod = if matches!(properties, MemberProperties::All | MemberProperties::LeavingEngage) {
+        formation_speed_cached(cache, world, id)
+    } else {
+        0.0
+    };
+    let state = if properties == MemberProperties::Detached {
+        0.0
+    } else {
+        actor_state_speed_cached(dc, world, id, properties == MemberProperties::LeavingEngage)
+    };
+    if enchanted != 0.0 || stance != 0.0 || formed_mod != 0.0 || state != 0.0 {
+        return def.speed_max * (factor + enchanted + stance + formed_mod + state).max(cache.clamp_multiply);
+    }
+    def.speed_max * factor
+}
+
 /// Mover +28 at a combat value refresh, including current stance and formation.
 pub(crate) fn actor_max_speed(world: &World, id: ActorId) -> f32 {
-    max_speed(&mut SpeedCache::default(), world, id)
+    max_speed_ro(&world.movement, world, id)
 }
 
 /// Read a command's speed separately from the displacement accumulated this
@@ -639,23 +879,41 @@ fn max_speed_with(cache: &mut SpeedCache, world: &World, id: ActorId, properties
     if def.speed_max <= 0.0 {
         return 0.0;
     }
-    if cache.tick != world.tick {
-        cache.factors.clear();
-        cache.tick = world.tick;
-    }
-    let factor = *cache.factors.entry((a.kingdom, a.def)).or_insert_with(|| match a.kingdom {
-        Some(k) => crate::production::multiply_factor(world, k, &def.properties, "SPEED_MAX"),
+    cache.ensure_data(&world.data);
+    let factor = match a.kingdom {
         None => 1.0,
-    });
+        Some(k) => {
+            if !cache.any_speed_max_property {
+                1.0f32.max(cache.clamp_multiply)
+            } else {
+                match world.books.kingdom(k) {
+                    None => 1.0f32.max(cache.clamp_multiply),
+                    Some(kb) if kb.technologies.is_empty() && kb.handicap.is_none() => 1.0f32.max(cache.clamp_multiply),
+                    Some(kb) => {
+                        let sig = kingdom_tech_sig(kb);
+                        *cache
+                            .factors
+                            .entry((k, a.def, sig))
+                            .or_insert_with(|| crate::production::multiply_factor(world, k, &def.properties, "SPEED_MAX"))
+                    }
+                }
+            }
+        }
+    };
+    let dc = &cache.defs[a.def as usize];
     // (combat owner) the actor's enchantments' SPEED_MAX amounts join the
     // same 502A70 sum (special operations: Blitzkrieg, Forced March...)
     let enchanted = crate::special_ops::mods(world, id).map_or(0.0, |m| m.speed);
     // The active stance's property (infantry_kneel -20%, infantry_prone -60%).
-    let stance = stance_speed_amount(world, id);
+    let stance = if dc.has_stance_speed {
+        stance_index(world, id).and_then(|i| dc.stance_speeds.get(i).copied()).unwrap_or(0.0)
+    } else {
+        0.0
+    };
     // The organization's formation property (0x57BF50 -> 0x4CEF10), which
     // reaches the member's 0x45D6F0 through its organization.
     let formed_mod = if matches!(properties, MemberProperties::All | MemberProperties::LeavingEngage) {
-        formation_speed_amount(cache, world, id)
+        formation_speed_cached(cache, world, id)
     } else {
         0.0
     };
@@ -663,37 +921,28 @@ fn max_speed_with(cache: &mut SpeedCache, world: &World, id: ActorId, properties
     let state = if properties == MemberProperties::Detached {
         0.0
     } else {
-        actor_state_speed_amount(world, id, properties == MemberProperties::LeavingEngage)
+        actor_state_speed_cached(dc, world, id, properties == MemberProperties::LeavingEngage)
     };
     if enchanted != 0.0 || stance != 0.0 || formed_mod != 0.0 || state != 0.0 {
-        let clamp = world.data.rule_ci("ModifierAttributeClampMultiply").unwrap_or(0.05);
-        return def.speed_max * (factor + enchanted + stance + formed_mod + state).max(clamp);
+        return def.speed_max * (factor + enchanted + stance + formed_mod + state).max(cache.clamp_multiply);
     }
     def.speed_max * factor
 }
 
 /// SPEED_MAX MULTIPLY amount of the formation of the actor's organization,
-/// by (organization definition, formation index): the data never changes.
-fn formation_speed_amount(cache: &mut SpeedCache, world: &World, id: ActorId) -> f32 {
+/// read in O(1) from `SpeedCache::defs`.
+fn formation_speed_cached(cache: &SpeedCache, world: &World, id: ActorId) -> f32 {
     let Some(org) = world.actors[id as usize].org else {
         return 0.0;
     };
     let Some(o) = world.orgs.get(org as usize) else {
         return 0.0;
     };
-    // No formation: the layout's BrokenProperty (0x57BF50 with +0x74 null).
-    let index = crate::player_orders::formation(world, org);
-    *cache.formations.entry((o.def, index.unwrap_or(usize::MAX))).or_insert_with(|| {
-        let def = world.data.def(o.def);
-        let list = match index {
-            Some(index) => def.formations.get(index).and_then(|f| world.data.formation_modifiers.get(&f.id.to_ascii_lowercase())),
-            None => def.layout.as_ref().and_then(|l| world.data.formation_modifiers.get(&crate::data::broken_key(l))),
-        };
-        let Some(list) = list else {
-            return 0.0;
-        };
-        list.iter().filter(|m| m.kind == "MULTIPLY" && m.attribute.as_deref().is_some_and(|a| a.eq_ignore_ascii_case("SPEED_MAX"))).map(|m| m.amount).sum()
-    })
+    let odc = &cache.defs[o.def as usize];
+    match crate::player_orders::formation(world, org) {
+        Some(index) => odc.formation_speeds.get(index).copied().unwrap_or(0.0),
+        None => odc.broken_formation_speed,
+    }
 }
 
 /// Element Kill and Engage both publish actor state 4 (0x7C53E0).
@@ -711,41 +960,24 @@ pub(crate) fn actor_mind_engaged(world: &World, id: ActorId) -> bool {
         .map_or(actor.combat.target.is_some(), |o| o.mind_engaged())
 }
 
-fn state_property_speed(world: &World, def: &crate::data::Def, state_id: &str) -> f32 {
-    let Some(state) = world.data.actor_states.get(state_id) else {
+fn actor_state_speed_cached(dc: &DefSpeedCache, world: &World, id: ActorId, leaving_engage: bool) -> f32 {
+    if dc.mind_engaged_speed == 0.0 && dc.targeted_speed == 0.0 {
         return 0.0;
-    };
-    state
-        .properties
-        .iter()
-        .filter_map(|p| world.data.property(p))
-        .filter(|p| {
-            p.required_properties
-                .iter()
-                .all(|r| def.properties.iter().any(|q| q.eq_ignore_ascii_case(r)))
-        })
-        .flat_map(|p| p.modifiers.iter())
-        .filter(|m| m.kind == "MULTIPLY" && m.attribute.as_deref().is_some_and(|a| a.eq_ignore_ascii_case("SPEED_MAX")))
-        .map(|m| m.amount)
-        .sum()
-}
-
-fn actor_state_speed_amount(world: &World, id: ActorId, leaving_engage: bool) -> f32 {
+    }
     let Some(actor) = world.actors.get(id as usize) else {
         return 0.0;
     };
-    let def = world.data.def(actor.def);
     let mut amount = 0.0;
     // The regiment's SharedProperty passes to its members (0x5787F0),
     // including those whose own Engage callback has not run yet. 0x503680
     // keeps one copy when both sources grant it. Stances still read only
     // the element's own state bit.
     let org = actor.org.and_then(|o| world.combat.org(o));
-    if leaving_engage || actor_mind_engaged(world, id) || org.is_some_and(|o| o.mind_engaged()) {
-        amount += state_property_speed(world, def, "mind_engaged");
+    if dc.mind_engaged_speed != 0.0 && (leaving_engage || actor_mind_engaged(world, id) || org.is_some_and(|o| o.mind_engaged())) {
+        amount += dc.mind_engaged_speed;
     }
-    if org.is_some_and(|o| o.targeted_state) {
-        amount += state_property_speed(world, def, "targeted");
+    if dc.targeted_speed != 0.0 && org.is_some_and(|o| o.targeted_state) {
+        amount += dc.targeted_speed;
     }
     amount
 }
@@ -821,26 +1053,24 @@ pub(crate) fn in_non_interruptible_anim(world: &World, id: ActorId) -> bool {
     perf_clip || char_clip
 }
 
+/// Active stance index (`0x4B4590`), respecting `Character +0x2C` deferment `0x563909`.
+fn stance_index(world: &World, id: ActorId) -> Option<usize> {
+    let actor = world.actors.get(id as usize)?;
+    match world.books.actor(id).and_then(|b| b.deferred_stance) {
+        Some(deferred) => deferred,
+        None => {
+            let saved_siege = world.books.actor(id).is_some_and(|b| b.saved_siege);
+            stance_index_at(world, id, actor.health, saved_siege)
+        }
+    }
+}
+
 /// The active stance (`0x4B4590`: last entry whose health threshold and state list hold,
 /// respecting `Character +0x2C` deferment `0x563909`).
 pub fn stance(world: &World, id: ActorId) -> Option<&crate::data::StanceDef> {
     let actor = world.actors.get(id as usize)?;
-    let idx = match world.books.actor(id).and_then(|b| b.deferred_stance) {
-        Some(deferred) => deferred?,
-        None => {
-            let saved_siege = world.books.actor(id).is_some_and(|b| b.saved_siege);
-            stance_index_at(world, id, actor.health, saved_siege)?
-        }
-    };
+    let idx = stance_index(world, id)?;
     world.data.def(actor.def).stances.get(idx)
-}
-
-/// SPEED_MAX MULTIPLY amount of the active stance's property.
-fn stance_speed_amount(world: &World, id: ActorId) -> f32 {
-    let Some(property) = stance(world, id).and_then(|s| s.property.as_deref()).and_then(|p| world.data.property(p)) else {
-        return 0.0;
-    };
-    property.modifiers.iter().filter(|m| m.kind == "MULTIPLY" && m.attribute.as_deref().is_some_and(|a| a.eq_ignore_ascii_case("SPEED_MAX"))).map(|m| m.amount).sum()
 }
 
 /// The game's path solvers: the exact native solver (`Pathfinder::exact`,
@@ -1081,6 +1311,7 @@ impl MovementState {
         }
     }
     fn ensure(&mut self, world: &World) {
+        self.speeds.ensure_data(&world.data);
         if self.blocking_radius.len() != world.data.defs.len() {
             self.blocking_radius = world.data.defs.iter().map(blocking_radius).collect();
         }
@@ -1128,12 +1359,7 @@ impl MovementState {
         if self.prepared != Some(world.tick) || self.rules.is_none() {
             self.prepared = Some(world.tick);
             self.ensure(world);
-            self.rules = Some(MoveRules::from_data(&world.data));
-            if self.blocking_radius.iter().any(|&r| r > 0.0) {
-                self.hash.rebuild(world, &self.blocking_radius, &self.actors);
-            } else {
-                self.hash.items.clear();
-            }
+            self.rules = Some(self.speeds.rules_of(&world.data));
             let mut sp = match self.space.take() {
                 Some(s) if s.fits(world) => Some(s),
                 _ => {
@@ -1143,6 +1369,10 @@ impl MovementState {
             };
             if let Some(s) = sp.as_mut() {
                 s.sync(self, world);
+            } else if self.blocking_radius.iter().any(|&r| r > 0.0) {
+                self.hash.rebuild(world, &self.blocking_radius, &self.actors);
+            } else {
+                self.hash.items.clear();
             }
             self.space = sp;
         }
@@ -2194,6 +2424,12 @@ pub fn tick(world: &mut World) {
     ms.ensure(world);
     let rules = ms.prepare(world);
     for a in 0..world.actors.len() {
+        if world.actors[a].removed {
+            if ms.actors[a].mover.active {
+                ms.halt(a as ActorId);
+            }
+            continue;
+        }
         take_over_facing(&mut ms, world, a as ActorId);
         // A removed actor's Mover left the queues with it.
         if ms.actors[a].mover.active && !alive(world, a as ActorId) {
@@ -2356,6 +2592,23 @@ pub(crate) fn thing_moved(world: &mut World, id: ActorId) {
     let p = world.actors[id as usize].pos;
     if let Some(s) = world.movement.space.as_mut() {
         s.commit(id, [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]);
+    }
+}
+
+/// A troop may inherit the regiment's facing while joining it. Keep the
+/// mover's vector instead of rebuilding it from an angle.
+pub(crate) fn member_facing(world: &World, id: ActorId) -> Vec2 {
+    world.movement.actors[id as usize].mover.facing
+}
+
+/// Falling cargo commits positions outside the ground mover. An attached
+/// paratrooper may already have crossed several tiles before its first step.
+pub(crate) fn falling_thing_moved(world: &mut World, id: ActorId) {
+    thing_moved(world, id);
+    if world.actors[id as usize].org.is_some() {
+        // member_added initializes the mover before the first fall pose.
+        let sample = actor_terrain(&world.movement, world, id);
+        world.movement.actors[id as usize].terrain = Some(sample);
     }
 }
 
@@ -2732,6 +2985,7 @@ fn promotion_updates_a_moving_regiments_goal_before_the_next_mover_tick() {
 /// (0x576C70 -> 0x57B250). After detachment, 0x57A640 rescans the survivors.
 /// Keep the two stores even if the final minimum equals the original one.
 pub(crate) fn member_speed_removed(world: &mut World, st: &mut crate::combat::CombatState, o: OrgId, member: ActorId) {
+    let living_speed = st.actors.get_mut(member as usize).and_then(|a| a.speed_before_lethal.take());
     if !world.movement.orgs.get(o as usize).is_some_and(|om| om.order.active)
         || !world.orgs[o as usize].members.contains(&member)
     {
@@ -2750,7 +3004,10 @@ pub(crate) fn member_speed_removed(world: &mut World, st: &mut crate::combat::Co
     let bare = max_speed_with(&mut cache, world, member, MemberProperties::Detached);
     let mut members: Vec<_> = alive_members(world, o)
         .filter(|&m| m != member)
-        .map(|m| (m, max_speed(&mut cache, world, m)))
+        .map(|m| {
+            let queued = world.combat.actor(m).and_then(|a| a.speed_before_lethal);
+            (m, queued.unwrap_or_else(|| max_speed(&mut cache, world, m)))
+        })
         .collect();
     world.movement.speeds = cache;
     std::mem::swap(&mut world.combat, st);
@@ -2759,17 +3016,23 @@ pub(crate) fn member_speed_removed(world: &mut World, st: &mut crate::combat::Co
     }
     let remaining = members.iter().map(|&(_, speed)| speed).fold(f32::MAX, f32::min);
     let ms = &mut world.movement;
-    let mut cap = remaining.min(formed);
+    let living = living_speed.unwrap_or(formed);
+    let mut cap = remaining.min(living);
     let changed = |a: f32, b: f32| (f64::from(a) - f64::from(b)).abs() >= f64::from(EPSILON);
-    if changed(formed, bare) {
-        let next = remaining.min(bare);
+    // The death stance takes effect while the member is still in its slot.
+    // Report it separately from withdrawing the formation properties.
+    for (old, new) in [(living, formed), (formed, bare)] {
+        if !changed(old, new) {
+            continue;
+        }
+        let next = remaining.min(new);
         if changed(cap, next) {
-            members.push((member, bare));
+            members.push((member, new));
             notify_org_cap(ms, o, cap, next, &members);
             members.pop();
             cap = next;
         }
-        max_speed_changed(ms, member, formed, bare, bare, true);
+        max_speed_changed(ms, member, old, new, new, true);
     }
     if changed(cap, remaining) {
         notify_org_cap(ms, o, cap, remaining, &members);
@@ -3526,6 +3789,36 @@ fn step_mover(ms: &mut MovementState, world: &mut World, id: ActorId, rules: &Mo
     run_mover_tick(ms, world, id, rules);
 }
 
+/// Fast-path wrapper around [`trailblazing`] backed by [`SpeedCache::defs`].
+fn trailblazing_cached(cache: &SpeedCache, world: &World, id: ActorId) -> bool {
+    if crate::special_ops::has_flag(world, id, "TRAILBLAZING") {
+        return true;
+    }
+    if !cache.matches_data(&world.data) {
+        return trailblazing(world, id);
+    }
+    if !cache.any_trailblazing_property {
+        return false;
+    }
+    let actor = &world.actors[id as usize];
+    let dc = &cache.defs[actor.def as usize];
+    if dc.own_trailblazing {
+        return true;
+    }
+    let extra = world.books.actor(id).map_or(&[][..], |b| b.properties.as_slice());
+    let has_shared_candidate = actor
+        .org
+        .and_then(|o| world.orgs.get(o as usize))
+        .is_some_and(|o| o.alive && cache.defs[o.def as usize].org_has_trailblazing_prop);
+    let has_tech_candidate = actor.kingdom.and_then(|k| world.books.kingdom(k)).is_some_and(|kb| {
+        kb.technologies.iter().chain(kb.handicap.iter()).any(|t| cache.is_trailblazing_prop(t))
+    });
+    if extra.is_empty() && !has_shared_candidate && !has_tech_candidate {
+        return false;
+    }
+    trailblazing(world, id)
+}
+
 /// Mover +4C, the TRAILBLAZING modifier. Recon regiments share this
 /// property with their members, who can also serve in ordinary regiments.
 fn trailblazing(world: &World, id: ActorId) -> bool {
@@ -3582,7 +3875,7 @@ fn run_mover_tick(ms: &mut MovementState, world: &mut World, id: ActorId, rules:
     let def = def_of(world, id);
     // 0x577714 skips the terrain cap alone. 0x5777F6 still applies
     // the formation speed factor, and passability is unchanged.
-    let ignore_cap = terrain > 0.0 && terrain < crate::map::NO_SPEED_LIMIT && trailblazing(world, id);
+    let ignore_cap = terrain > 0.0 && terrain < crate::map::NO_SPEED_LIMIT && trailblazing_cached(&ms.speeds, world, id);
     let mut state = mover_state(&ms.actors[a], def, max, ignore_cap);
     let f = ms.actors[a].mover.facing;
     let p = world.actors[a].pos;
@@ -3640,8 +3933,9 @@ impl aa_movement::GroundWorld for MoverHost<'_> {
     fn shapes_in_range(&mut self, _: &aa_movement::ActorMotion, id: u32, range: f32) -> aa_movement::Result<bool> {
         Ok(id.checked_sub(1).is_some_and(|t| self.world.actor(t).is_some() && crate::combat::in_range(self.world, self.id, t, range, false)))
     }
-    fn collision_at(&mut self, actor: &aa_movement::ActorMotion, xy: [f32; 2]) -> aa_movement::Result<Option<Blocker>> {
-        Ok(element::ground_hit(self.ms, self.world, self.id, [xy[0].to_bits(), xy[1].to_bits()]).map(Blocker::Hit))
+    fn collision_at(&mut self, _actor: &aa_movement::ActorMotion, xy: [f32; 2]) -> aa_movement::Result<Option<Blocker>> {
+        let hit = element::ground_hit(self.ms, self.world, self.id, [xy[0].to_bits(), xy[1].to_bits()]);
+        Ok(hit.map(Blocker::Hit))
     }
     fn set_facing(&mut self, _: &mut aa_movement::MoverState, actor: &mut aa_movement::ActorMotion, xy: [f32; 2]) -> aa_movement::Result<()> {
         actor.facing = [xy[0], xy[1], 0.0];
@@ -3788,7 +4082,7 @@ fn tile_terrain(world: &World, p: Vec2) -> ([i32; 2], f32) {
 /// forest, while its own tile is grass). A change of Element +0x1C
 /// (`0x5709D0`) runs `0x4D4130` too: here the cap is taken again when the
 /// byte differs from the one it was taken with.
-fn terrain_cap(ms: &mut MovementState, world: &World, id: ActorId) -> f32 {
+fn actor_terrain(ms: &MovementState, world: &World, id: ActorId) -> ([i32; 2], bool, f32) {
     let (cell, own) = tile_terrain(world, pos2(world, id));
     let org = world.actors[id as usize].org.filter(|&o| world.orgs.get(o as usize).is_some_and(|x| x.alive));
     let attached = org.is_some() && element::element_attached(world, id);
@@ -3797,14 +4091,19 @@ fn terrain_cap(ms: &mut MovementState, world: &World, id: ActorId) -> f32 {
         && at == cell
         && was == attached
     {
-        return cap;
+        return (cell, attached, cap);
     }
     let cap = match (cached, org) {
-        (Some(_), Some(o)) if attached => org_terrain(ms, world, o).cap,
+        (Some(_), Some(o)) if attached => org_terrain_cap(ms, world, o),
         _ => own,
     };
-    ms.actors[id as usize].terrain = Some((cell, attached, cap));
-    cap
+    (cell, attached, cap)
+}
+
+fn terrain_cap(ms: &mut MovementState, world: &World, id: ActorId) -> f32 {
+    let sample = actor_terrain(ms, world, id);
+    ms.actors[id as usize].terrain = Some(sample);
+    sample.2
 }
 
 /// The TerrainData under `p` (`0x54ECE0`) as the organization thing keeps it.
@@ -3819,11 +4118,11 @@ fn org_terrain_at(world: &World, p: Vec2) -> OrgTerrain {
         .map(|t| t.terrain.to_ascii_lowercase());
     OrgTerrain { cell, terrain, cap }
 }
-/// Organization thing +0xF8, what an attached member takes (`0x570560`).
-fn org_terrain(ms: &MovementState, world: &World, o: OrgId) -> OrgTerrain {
-    match ms.orgs.get(o as usize).and_then(|om| om.terrain.clone()) {
-        Some(t) => t,
-        None => org_terrain_at(world, world.orgs[o as usize].anchor),
+/// Organization thing +0xF8 speed cap without cloning its terrain string (`0x570560`).
+fn org_terrain_cap(ms: &MovementState, world: &World, o: OrgId) -> f32 {
+    match ms.orgs.get(o as usize).and_then(|om| om.terrain.as_ref()) {
+        Some(t) => t.cap,
+        None => tile_terrain(world, world.orgs[o as usize].anchor).1,
     }
 }
 
@@ -3840,8 +4139,14 @@ fn org_update_terrain(ms: &mut MovementState, world: &mut World, o: OrgId, befor
     if anchor == before || ms.orgs.len() <= o as usize {
         return;
     }
+    let new_cell = tile_terrain(world, anchor).0;
+    if let Some(old) = ms.orgs[o as usize].terrain.as_ref()
+        && old.cell == new_cell
+    {
+        return;
+    }
     let old = ms.orgs[o as usize].terrain.take().unwrap_or_else(|| org_terrain_at(world, before));
-    let new = if tile_terrain(world, anchor).0 == old.cell { old.clone() } else { org_terrain_at(world, anchor) };
+    let new = if new_cell == old.cell { old.clone() } else { org_terrain_at(world, anchor) };
     let changed = new.terrain != old.terrain;
     let cap = new.cap;
     ms.orgs[o as usize].terrain = Some(new);
@@ -4052,10 +4357,12 @@ pub fn walk_member(world: &mut World, member: ActorId, to: Vec2) {
     let mut ms = std::mem::take(&mut world.movement);
     ms.ensure(world);
     if alive(world, member) && def_of(world, member).speed_max > 0.0 {
-        let rules = MoveRules::from_data(&world.data);
-        ms.hash.rebuild(world, &ms.blocking_radius, &ms.actors);
+        let rules = ms.speeds.rules_of(&world.data);
         if ms.space.is_none() {
             ms.prepare(world);
+            if ms.space.is_none() {
+                ms.hash.rebuild(world, &ms.blocking_radius, &ms.actors);
+            }
         }
         let at = open_position(&mut ms, world, member, to, DEPLOY_SEARCH_RADIUS);
         begin_walk(&mut ms, world, member, at, 0, &rules);
@@ -4171,7 +4478,7 @@ fn org_active(ms: &MovementState, world: &World, o: OrgId) -> bool {
 /// moved. Only the leader (+0x40) advances the goal, while the organization
 /// moves, from a point other than where the organization stands.
 fn org_moved(ms: &mut MovementState, world: &mut World, o: OrgId, member: ActorId, rules: &MoveRules) {
-    if ms.orgs.get(o as usize).and_then(|om| om.leader) != Some(member) || !org_active(ms, world, o) {
+    if ms.orgs.get(o as usize).and_then(|om| om.leader) != Some(member) {
         return;
     }
     let point = pos2(world, member);
@@ -4210,7 +4517,7 @@ fn interpolate(ms: &mut MovementState, world: &mut World, o: OrgId, rules: &Move
     let before = world.orgs[o as usize].anchor;
     let arrived = interpolate_native(ms, world, o, rules).unwrap_or(true);
     org_update_terrain(ms, world, o, before);
-    if world.orgs[o as usize].anchor != before {
+    if world.orgs[o as usize].anchor != before && !crate::fog::key_moved_unchanged(world, crate::zones::Key::Org(o)) {
         std::mem::swap(ms, &mut world.movement);
         crate::fog::key_moved(world, crate::zones::Key::Org(o));
         std::mem::swap(ms, &mut world.movement);
@@ -4277,19 +4584,27 @@ fn interpolate_native(ms: &mut MovementState, world: &mut World, o: OrgId, rules
     // the leader itself (including an unpacked HQ building). Fall back to static-only
     // `!spot_free(..., false)` when no spatial index exists.
     let mut probe_space = ms.space.take();
-    let mut probe_query = leader.and_then(|l| {
-        let s = probe_space.as_mut()?;
+    if let Some(s) = probe_space.as_mut() {
         s.add_new(ms, world);
-        let policy = space::Policy { ms: &*ms, world };
-        aa_spatial::query::PreparedQuery::for_actor(&s.index, space::actor_key(l), true, 0x400, &policy).ok()
-    });
+    }
+    let mut probe_query: Option<Option<aa_spatial::query::PreparedQuery>> = None;
     let result = (|| -> Option<bool> {
         let mut blocked = |world: &World, at: Vec2| -> bool {
             let Some(l) = leader else { return false };
-            if let (Some(s), Some(q)) = (probe_space.as_mut(), probe_query.as_mut()) {
-                let mut policy = space::Policy { ms: &*ms, world };
-                if q.set_position(&s.index, bits2(at), &policy).is_ok() {
-                    return space::first_hit(s, &mut policy, q).blocked();
+            if let Some(s) = probe_space.as_mut() {
+                if space::fast_static_clear(s, ms, world, l, at) {
+                    return false;
+                }
+                let q_opt = probe_query.get_or_insert_with(|| {
+                    s.flush_actor_id(l);
+                    let policy = space::Policy { ms: &*ms, world };
+                    aa_spatial::query::PreparedQuery::for_actor(&s.index, space::actor_key(l), true, 0x400, &policy).ok()
+                });
+                if let Some(q) = q_opt.as_mut() {
+                    let mut policy = space::Policy { ms: &*ms, world };
+                    if q.set_position(&s.index, bits2(at), &policy).is_ok() {
+                        return space::first_hit(s, &mut policy, q).blocked();
+                    }
                 }
             }
             if is_building(def_of(world, l)) {
@@ -4513,6 +4828,17 @@ pub(crate) fn set_actor_health_and_siege(world: &mut World, st: &mut crate::comb
     let wanted_siege = new_siege.unwrap_or(old_siege);
     let siege_changed = wanted_siege != old_siege;
     let can_sync = new_health > 0.0 && world.actors[a as usize].alive && !world.actors[a as usize].removed;
+    // A lethal hit bypasses stance changes. Re-evaluating at zero HP would
+    // invent a prone stance on a one-shot kill. Repeated hits at zero HP
+    // must retain the first snapshot until the death queue is drained.
+    if old_health > 0.0 && new_health <= 0.0 && world.actors[a as usize].org.is_some() {
+        std::mem::swap(&mut world.combat, st);
+        let speed = actor_max_speed(world, a);
+        std::mem::swap(&mut world.combat, st);
+        st.actors[a as usize].speed_before_lethal = Some(speed);
+    } else if old_health <= 0.0 && new_health > 0.0 && let Some(c) = st.actors.get_mut(a as usize) {
+        c.speed_before_lethal = None;
+    }
     let def_has_stances = !world.data.def(world.actors[a as usize].def).stances.is_empty();
     if !can_sync || (!siege_changed && !def_has_stances) {
         world.actors[a as usize].health = new_health;
@@ -5019,6 +5345,85 @@ pub fn queued_requests(world: &World) -> usize {
 }
 
 #[test]
+fn passing_tank_disturbs_only_grass_in_its_listed_tiles() {
+    use crate::data::{DisturbableDef, DoodadDef};
+    let mut data = GameData::default();
+    data.defs.push(Def {
+        health: 100., speed_max: 3., targetable: true, soft_radius: 1.7,
+        soft_shape: [3, 1.7f32.to_bits(), (-0.8f32).to_bits(), (-1.5f32).to_bits(), 0.8f32.to_bits(), 1.5f32.to_bits()],
+        ..Default::default()
+    });
+    data.by_id.insert("grass".into(), 1);
+    data.defs.push(Def {
+        id: "grass".into(),
+        doodad: Some(DoodadDef {
+            disturbable: Some(DisturbableDef { affect_radius: 1., update_time: 1., ..Default::default() }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let grass = serde_json::from_value(serde_json::json!({
+        "thing_id":"grass", "position":[10.9,10.0,0.0], "yaw":0., "scale":1.,
+        "owner_slot":null, "serialized_id":1, "class_code":9
+    })).unwrap();
+    let map = crate::map::GameMap { width: 16, height: 16, cell_size: 2., placed: vec![grass], ..Default::default() };
+    let mut world = World::empty(data.into(), map.into(), 1);
+    let id = world.spawn_actor(0, None, glam::Vec3::new(13.0, 10., 0.), std::f32::consts::FRAC_PI_2);
+    let mut ms = MovementState::default();
+    ms.ensure(&world);
+    ms.actors[id as usize].mover.active = true;
+    world.movement = ms;
+    // The bounding circle reaches the grass in either direction, but
+    // the narrow side ends at x=12.2, outside the grass query's tiles.
+    crate::doodad::disturbable(&mut world, 0);
+    assert!(!world.books.doodad_next.contains_key(&0));
+    world.actors[id as usize].facing = 0.0;
+    crate::doodad::disturbable(&mut world, 0);
+    assert!(world.books.doodad_next.contains_key(&0));
+}
+
+#[test]
+fn airdrop_crossing_a_tile_carries_the_regiment_cap_into_the_first_ground_step() {
+    use std::sync::Arc;
+    let mut data = GameData::default();
+    data.defs.push(Def { speed_max: 3.125, health: 100.0, ..Default::default() });
+    data.defs.push(Def::default());
+    let mut map = crate::map::GameMap {
+        width: 8, height: 8, cell_size: 2.0, flags: vec![0; 64],
+        speed_limit: vec![crate::map::NO_SPEED_LIMIT; 64], ..Default::default()
+    };
+    map.speed_limit[3 * 8 + 3] = 2.0;
+    let mut world = World::empty(Arc::new(data), Arc::new(map), 1);
+    let id = world.spawn_actor(0, None, glam::Vec3::new(2.5, 4.0, 9.0), 0.0);
+    world.actors[id as usize].org = Some(0);
+    world.orgs.push(crate::world::Organization {
+        id: 0, def: 1, kingdom: 0, members: vec![id], hq: None, order: Order::Idle,
+        anchor: Vec2::splat(6.5), heading: 0.0, morale: 1.0, experience: 0.0, alive: true,
+    });
+    let mut ms = MovementState::default();
+    ms.ensure(&world);
+    world.movement = ms;
+
+    // The drop starts and ends on open tiles beside a capped regiment.
+    falling_thing_moved(&mut world, id);
+    assert_eq!(world.movement.actors[id as usize].terrain.unwrap().2, crate::map::NO_SPEED_LIMIT);
+    world.actors[id as usize].pos = glam::Vec3::new(4.5, 4.0, 0.0);
+    falling_thing_moved(&mut world, id);
+    let mut ms = std::mem::take(&mut world.movement);
+    let m = &mut ms.actors[id as usize].mover;
+    m.active = true;
+    m.facing = Vec2::X;
+    m.desired = Vec2::X;
+    m.dest = Vec2::new(10.0, 4.0);
+    m.requested = 3.125;
+    m.factor = 1.0;
+    let rules = MoveRules::from_data(&world.data);
+    run_mover_tick(&mut ms, &mut world, id, &rules);
+    assert_eq!(ms.actors[id as usize].mover.speed, 2.0);
+    assert_eq!(world.actors[id as usize].pos.x, 4.625);
+}
+
+#[test]
 fn trailblazing_skips_the_terrain_cap_but_keeps_the_formation_factor() {
     use crate::data::{Modifier, PropertyDef};
     use std::sync::Arc;
@@ -5189,6 +5594,18 @@ fn shared_property_expiry_notifies_the_performer_before_speed_recalculation() {
     assert_eq!(world.combat.actors[id as usize].credit_speed_before_removal, Some(2.5));
     update_element_engagement(&mut ms, &mut world, id, true);
     assert_eq!(world.combat.actors[id as usize].credit_speed_before_removal, None);
+
+    // An exhausted regiment can still fight back. It loses the targeted
+    // penalty as soon as Engage becomes active, even below the breakpoint.
+    world.combat.orgs[0].exhausted = true;
+    update_org_targeted_in(&mut ms, &mut world, 0);
+    assert!(world.combat.orgs[0].targeted_state);
+    sync_org_speeds_in(&mut ms, &mut world, 0, |w| {
+        w.combat.orgs[0].engage.push(EngageTarget { target: TargetRef::Actor(target), priority: 1 });
+    });
+    update_org_targeted_in(&mut ms, &mut world, 0);
+    assert!(!world.combat.orgs[0].targeted_state);
+    assert_eq!(actor_max_speed(&world, id), 2.5);
 }
 
 #[test]
@@ -5287,6 +5704,57 @@ fn leaving_rout_replaces_broken_with_column_in_two_speed_notifications() {
     assert_eq!(actor_max_speed(&world, id), 3.125);
     assert_eq!(ms.actors[0].requested.to_bits(), 0x4032924a);
     assert_eq!(ms.actors[0].mover.requested.to_bits(), 0x4032924a);
+}
+
+#[test]
+fn casualty_lifts_the_actual_living_limit_only_once() {
+    use crate::data::{Modifier, PropertyDef, StanceDef};
+    use crate::world::Organization;
+    let mut data = GameData::default();
+    data.defs.push(Def {
+        health: 100.0, speed_max: 2.5,
+        stances: vec![StanceDef { health: 0.5, property: Some("prone".into()), ..Default::default() }],
+        ..Default::default()
+    });
+    data.defs.push(Def::default());
+    data.properties.insert("prone".into(), PropertyDef {
+        modifiers: vec![Modifier {
+            kind: "MULTIPLY".into(), attribute: Some("SPEED_MAX".into()), amount: -0.5, ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let data = std::sync::Arc::new(data);
+    for (health, limit) in [(25.0, 1.25), (100.0, 2.5)] {
+        let mut world = World::empty(data.clone(), Default::default(), 1);
+        let members = [0, 1].map(|slot| {
+            let id = world.spawn_actor(0, None, glam::Vec3::ZERO, 0.0);
+            world.actors[id as usize].org = Some(0);
+            world.actors[id as usize].slot = Some(slot);
+            id
+        });
+        world.orgs.push(Organization {
+            id: 0, def: 1, kingdom: 0, members: members.to_vec(), hq: None, order: Order::Idle,
+            anchor: Vec2::ZERO, heading: 0.0, morale: 1.0, experience: 0.0, alive: true,
+        });
+        world.actors[0].health = health;
+        let mut ms = MovementState::default();
+        ms.ensure(&world);
+        ms.orgs[0].order.active = true;
+        ms.orgs[0].order.speed = limit;
+        ms.actors[1].active = true;
+        ms.actors[1].requested = limit;
+        world.movement = ms;
+        let mut st = std::mem::take(&mut world.combat);
+        for _ in 0..2 {
+            set_actor_health_and_siege(&mut world, &mut st, 0, 0.0, None);
+            assert_eq!(st.actors[0].speed_before_lethal, Some(limit));
+        }
+        world.actors[0].alive = false;
+        member_speed_removed(&mut world, &mut st, 0, 0);
+        assert_eq!(world.movement.orgs[0].order.speed, 2.5);
+        assert_eq!(world.movement.actors[1].requested, 2.5);
+        assert_eq!(st.actors[0].speed_before_lethal, None);
+    }
 }
 
 #[test]

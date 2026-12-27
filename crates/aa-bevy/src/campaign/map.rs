@@ -155,6 +155,8 @@ pub struct MapScene {
     armies: BTreeMap<u32, ArmyView>,
     pub target: Vec2,
     pub zoom: f32,
+    /// Where the camera stood when a battle of this campaign took the screen.
+    left_at: Option<(u64, Vec2, f32)>,
     ambient_before: Option<(Color, f32)>,
     /// The minimap: the map's texture and the image made of it, with what it shows.
     minimap_source: Option<Vec<u8>>,
@@ -353,7 +355,8 @@ fn despawn_all(commands: &mut Commands, scene: &mut MapScene, query: &Query<Enti
         ambient.color = c;
         ambient.brightness = b;
     }
-    *scene = MapScene::default();
+    let left_at = scene.game.map(|g| (g, scene.target, scene.zoom));
+    *scene = MapScene { left_at, ..default() };
 }
 
 /// The arrow's ribbon: flat quads along the path up to `t`, in the vertex colour.
@@ -617,6 +620,17 @@ pub fn tints(
 /// `minimap_size` of the map's texture (Minimap.tga).
 const MINIMAP_SIZE: (usize, usize) = (256, 128);
 
+/// A place on the strategic map as its minimap's (u, v): from the south-west corner,
+/// v = 1 is the picture's top, the north.
+fn minimap_uv(at: Vec2, size: Vec2) -> (f32, f32) {
+    (at.x / size.x, at.y / size.y)
+}
+
+/// The place on the strategic map under the minimap's (u, v).
+pub(super) fn minimap_place(u: f32, v: f32, size: Vec2) -> Vec2 {
+    Vec2::new(u, v) * size
+}
+
 /// The strategic minimap: the widget's quad (5E8F90) over the map's
 /// `minimap_texture`, whose alpha names each territory (`minimap_alpha`), and the
 /// camera's view. Compare against the original (labelled rendition, the native
@@ -731,7 +745,10 @@ pub fn minimap(
             for i in 0..4 {
                 let (a, e) = (corners[i], corners[(i + 1) % 4]);
                 // kept inside the widget, as the original's draws it
-                let uv = |p: Vec2| ((p.x / mw).clamp(0.0, 1.0), (1.0 - p.y / mh).clamp(0.0, 1.0));
+                let uv = |p: Vec2| {
+                    let (u, v) = minimap_uv(p, Vec2::new(mw, mh));
+                    (u.clamp(0.0, 1.0), v.clamp(0.0, 1.0))
+                };
                 let (au, av) = uv(a);
                 let (eu, ev) = uv(e);
                 lines.push((pt(au, av), pt(eu, ev), [1.0, 1.0, 1.0, 1.0]));
@@ -803,6 +820,10 @@ pub fn sync(
         let c = &game.campaign.data.campaigns[game.campaign.state.campaign];
         if let Some(m) = c.map.and_then(|m| game.campaign.data.maps.get(m)) {
             scene.target = Vec2::new(f32::from_bits(m.width_bits) * 0.5, f32::from_bits(m.height_bits) * 0.5);
+        }
+        // Back from a battle: where the player was looking.
+        if let Some((_, target, zoom)) = scene.left_at.take().filter(|l| l.0 == game.id) {
+            (scene.target, scene.zoom) = (target, zoom);
         }
         // the world's sun (SVars, 4EE1F0) as the battle lights it (43A400)
         let sun = look::vars().sun;
@@ -1252,4 +1273,31 @@ fn point_in_triangle(p: Vec2, a: Vec2, b: Vec2, c: Vec2) -> bool {
     let neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
     let pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
     !(neg && pos)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_click_near_the_minimaps_top_looks_north() {
+        // metagame_minimap.tgi: 224 x 112, orientation 0, -1, not square
+        let m = aa_ui::minimap::MiniMap { orientation: (0.0, -1.0), square: false, ..Default::default() };
+        let quad = aa_ui::minimap::quad(&m, aa_ui::layout::Rect::new(100.0, 50.0, 324.0, 162.0));
+        let size = Vec2::new(512.0, 256.0);
+        let click = |x: f32, y: f32| {
+            let (u, v) = aa_ui::minimap::inverse(&quad, (x, y));
+            minimap_place(u, v, size)
+        };
+        let near = |a: Vec2, b: Vec2| assert!(a.distance(b) < 0.1, "{a} {b}");
+        near(click(100.0, 50.0), Vec2::new(0.0, 256.0));
+        near(click(324.0, 50.0), Vec2::new(512.0, 256.0));
+        near(click(100.0, 162.0), Vec2::ZERO);
+        near(click(212.0, 78.0), Vec2::new(256.0, 192.0));
+        // the view's outline is drawn at the place the click looks at
+        let at = Vec2::new(128.0, 230.0);
+        let (u, v) = minimap_uv(at, size);
+        let drawn = aa_ui::minimap::point(&quad, u, v);
+        near(click(drawn.0, drawn.1), at);
+    }
 }

@@ -44,6 +44,70 @@ impl Default for View {
     }
 }
 
+impl View {
+    /// One of the Modern camera's wide views (32..55 deg), not the original's narrow one.
+    pub fn is_wide(&self) -> bool {
+        self.tan_half_y > 0.2
+    }
+    /// How strong a flash at `place` is: full on the screen, gone a little outside it.
+    pub fn flash_strength(&self, place: Vec3) -> f32 {
+        let r = place - self.eye;
+        let ahead = -r.dot(self.back);
+        if ahead <= 0.0 {
+            return 0.0;
+        }
+        let y = r.dot(self.up).abs() / (ahead * self.tan_half_y);
+        let x = r.dot(self.right).abs() / (ahead * self.tan_half_y * self.aspect);
+        ((1.3 - x.max(y)) / 0.3).clamp(0.0, 1.0)
+    }
+}
+
+/// The layer of a flash over the whole screen: no quad of the battle, `take_flash` hands it
+/// to the interface, which lays it over everything the battle drew.
+pub const FLASH_LAYER: u16 = u16::MAX;
+
+/// Take the whole-screen flashes out of the quads; the strongest one's alpha.
+pub fn take_flash(quads: &mut Vec<Quad>) -> f32 {
+    let mut flash = 0.0_f32;
+    quads.retain(|q| {
+        let is_flash = q.layer == FLASH_LAYER;
+        if is_flash {
+            flash = flash.max(q.color[3]);
+        }
+        !is_flash
+    });
+    flash
+}
+
+#[test]
+fn a_flash_is_full_anywhere_on_the_screen_in_every_shape_of_window() {
+    for (w, h) in [(4.0, 3.0), (16.0, 10.0), (16.0, 9.0), (21.0, 9.0), (32.0, 9.0), (5.0, 4.0)] {
+        for fov in [32.0_f32, 40.0, 55.0] {
+            let turn = Quat::from_euler(EulerRot::YXZ, 0.7, -0.6, 0.0);
+            let view = View {
+                eye: Vec3::new(120.0, 45.0, -80.0),
+                right: turn * Vec3::X,
+                up: turn * Vec3::Y,
+                back: turn * Vec3::Z,
+                tan_half_y: (fov.to_radians() * 0.5).tan(),
+                aspect: w / h,
+                ..default()
+            };
+            assert!(view.is_wide());
+            let camera = Transform::from_translation(view.eye).with_rotation(turn);
+            let clip = Mat4::perspective_infinite_reverse_rh(fov.to_radians(), w / h, crate::camera::MODERN_NEAR) * camera.to_matrix().inverse();
+            for (x, y) in [(0.0, 0.0), (-0.99, -0.99), (0.99, 0.99), (0.99, 0.0), (0.0, -0.99)] {
+                let place = clip.inverse().project_point3(Vec3::new(x, y, 0.01));
+                assert!(view.flash_strength(place) > 0.999, "{w}:{h} at {fov} deg: ({x}, {y})");
+            }
+            // well beside the screen, and behind the camera
+            assert_eq!(view.flash_strength(clip.inverse().project_point3(Vec3::new(1.4, 0.0, 0.01))), 0.0);
+            assert_eq!(view.flash_strength(view.eye + view.back * 60.0), 0.0);
+        }
+    }
+    assert!(!View::default().is_wide());
+}
+
 /// One textured quad: corners in order 00, 10, 01, 11; colour in the
 /// original's gamma space with alpha; blend 0 alpha, 1 additive
 /// (src alpha, one), 2 additive (one, one).

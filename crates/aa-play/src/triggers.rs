@@ -74,7 +74,7 @@
 //! launch), `objectives` (the objectives display, ui/panels.rs).
 use crate::data::DefClass;
 use crate::world::{ActorId, Command, Event, KingdomId, Order, OrgId, Unit, World};
-use aa_numeric::Precision;
+use aa_numeric::{Precision, math};
 use aa_triggers::{
     actions::{AbilityRequest, CameraFields, Command as TriggerCommand, SpawnRequest},
     decode::{Localization, SavedManager, Trigger},
@@ -599,6 +599,16 @@ fn decode_camera(tail: &[u8]) -> Option<u32> {
     word(tail, &mut at)
 }
 
+/// The main objectives a map file lists, in its order, for a page that tells of a
+/// mission before it is loaded. `text` gives the map's words for a key.
+pub fn main_objectives(rmp: &[u8], text: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    let Ok(archive) = aa_mapworld::MapArchive::from_bytes(rmp.to_vec()) else { return Vec::new() };
+    let Ok(chunk) = archive.decode_chunk("OBJECTIVES", CHUNK_BUDGET) else { return Vec::new() };
+    let words = |key: &[u16]| Ok(utf16(&text(self::text(key).trim_start_matches('#')).unwrap_or_default()));
+    let Ok((list, _)) = aa_triggers::objectives::load_chunk(&chunk.bytes, words) else { return Vec::new() };
+    list.iter().filter(|o| o.flag_10 != 0).map(|o| self::text(&o.text)).filter(|t| !t.trim().is_empty()).collect()
+}
+
 /// Load the map's triggers for `world` from the install at `root`. Returns
 /// whether the map has a trigger manager. A map without TRIGGERS (a
 /// generated map) loads nothing.
@@ -982,12 +992,12 @@ fn member_position(world: &World, gtid: u32) -> Option<Member> {
         crate::ids::Thing::Actor(a) => {
             let x = world.actors.get(a as usize).filter(|x| x.alive && !x.removed)?;
             let d = world.data.def(x.def);
-            let (sin, cos) = x.facing.sin_cos();
+            let (sin, cos) = math::sin_cos(x.facing);
             let shape = match (d.blocking_shape.as_deref(), d.blocking_size) {
                 (Some(s), Some(v)) if s.eq_ignore_ascii_case("CIRCLE") => [1, v[0].to_bits(), 0, 0, 0, 0],
                 (Some(s), Some(v)) if s.eq_ignore_ascii_case("SQUARE") || s.eq_ignore_ascii_case("RECTANGLE") || s.eq_ignore_ascii_case("RECT") => {
                     let (hx, hy) = (v[0] * 0.5, v[1] * 0.5);
-                    [3, hx.hypot(hy).to_bits(), (-hx).to_bits(), (-hy).to_bits(), hx.to_bits(), hy.to_bits()]
+                    [3, math::hypot(hx, hy).to_bits(), (-hx).to_bits(), (-hy).to_bits(), hx.to_bits(), hy.to_bits()]
                 }
                 _ => [0, 0, 0, 0, 0, 0],
             };
@@ -1575,7 +1585,7 @@ impl Host<'_> {
     /// 4FA030 / 4FA150 on aa-play: the actor or organization at `p`, the
     /// name published (4F9510), its GTID.
     fn create(&mut self, def: crate::data::DefId, kingdom: KingdomId, p: Vec2, facing: Vec2, name: &[u16]) -> Option<Object> {
-        let heading = if facing.length_squared() > 0.0 { facing.y.atan2(facing.x) } else { -std::f32::consts::FRAC_PI_2 };
+        let heading = if facing.length_squared() > 0.0 { math::atan2(facing.y, facing.x) } else { -std::f32::consts::FRAC_PI_2 };
         let d = self.world.data.def(def);
         let made = if d.class == Some(DefClass::Organization) || !d.slots.is_empty() {
             let o = crate::production::spawn_organization(self.world, def, kingdom, p, heading, None);
@@ -2021,7 +2031,7 @@ impl aa_triggers::elements::Services for Host<'_> {
                         }
                     }
                     if let Some(c) = x.org.and_then(|g| self.world.combat.org(g)) {
-                        set(MIND_ENGAGED, c.routing.is_none() && !c.exhausted && c.engaging());
+                        set(MIND_ENGAGED, c.mind_engaged());
                         set(MIND_ROUTING, c.routing.is_some());
                     } else {
                         set(MIND_ENGAGED, x.combat.target.is_some());
@@ -2033,7 +2043,7 @@ impl aa_triggers::elements::Services for Host<'_> {
                 if let Some(c) = self.world.combat.org(g as OrgId) {
                     set(MIND_EXHAUSTED, c.exhausted);
                     set(ENTRENCHED, c.entrenched);
-                    set(MIND_ENGAGED, c.routing.is_none() && !c.exhausted && c.engaging());
+                    set(MIND_ENGAGED, c.mind_engaged());
                     set(MIND_ROUTING, c.routing.is_some());
                 }
                 if let Some(o) = self.world.orgs.get(g as usize) {
@@ -2166,7 +2176,7 @@ impl aa_triggers::actions::Effects for Host<'_> {
     fn camera_pitch(&mut self, camera: Object) -> Result<u32> {
         let (tag::PLACED, i) = split(camera) else { return Ok(0) };
         let c = self.env.cameras.iter().find(|c| c.placed as u64 == i).ok_or_else(|| state("not a camera"))?;
-        let mut a = c.facing[1].atan2(c.facing[0]);
+        let mut a = math::atan2(c.facing[1], c.facing[0]);
         if a < 0.0 {
             a += std::f32::consts::TAU;
         }
@@ -2183,7 +2193,7 @@ impl aa_triggers::actions::Effects for Host<'_> {
         let v = glam::Vec3::from(c.facing);
         let len = v.length();
         let z = if len > 0.0 { v.z / len } else { 0.0 };
-        Ok((z.clamp(-1.0, 1.0).asin() * 57.295_78).to_bits())
+        Ok((math::asin(z.clamp(-1.0, 1.0)) * 57.295_78).to_bits())
     }
     /// 59ABA0: the simulation keeps no real clock; world time in ms.
     fn real_time_ms(&mut self) -> Result<u32> {
@@ -2389,7 +2399,7 @@ impl aa_triggers::actions::Effects for Host<'_> {
     }
     /// 4454A0.
     fn rotate_2d(&mut self, vector: [u32; 2], angle: u32) -> Result<[u32; 2]> {
-        let (s, c) = f(angle).sin_cos();
+        let (s, c) = math::sin_cos(f(angle));
         let (x, y) = (f(vector[0]), f(vector[1]));
         Ok([(x * c - y * s).to_bits(), (x * s + y * c).to_bits()])
     }

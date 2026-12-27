@@ -1124,3 +1124,228 @@ fn kingdoms_research_and_victory_roundtrip() {
     assert_eq!(decoded.0.slots[first_slot].record.as_ref().unwrap().payload.word_19c, Some(1));
     assert_eq!(decoded.0.slots[majors[1]].record.as_ref().unwrap().payload.word_19c, Some(2));
 }
+
+#[test]
+fn save_rsg_minimal_emits_11_native_chunks_plus_aa_state() {
+    let (world, ..) = build_mid_battle_world();
+    let bytes = saved_write::save_rsg_minimal(&world).expect("save_rsg_minimal");
+    let archive = MapArchive::from_bytes(bytes).expect("TGCK v2");
+    let names: Vec<&str> = archive.directory().iter().map(|d| d.name.as_str()).collect();
+    for expected in [
+        "GWORLD",
+        "TERRAIN",
+        "HEIGHT_MAP",
+        "MOUNTAIN_HEIGHT_MAP",
+        "IDMGR",
+        "TEAMS",
+        "OBJECTIVES",
+        "TRIGGERS",
+        "DENIZEN_GROUPS",
+        "SUN",
+        "UPDATABLES",
+        AA_STATE_CHUNK,
+    ] {
+        assert!(names.contains(&expected), "missing chunk {expected} in {names:?}");
+    }
+    let terrain = saved_write::TerrainChunkWriter::decode(&archive.decode_chunk("TERRAIN", 1 << 30).unwrap()).expect("TERRAIN");
+    assert_eq!(terrain.version, 7);
+    let hm = saved_write::HeightMapChunk::decode(&archive.decode_chunk("HEIGHT_MAP", 1 << 30).unwrap().bytes).expect("HEIGHT_MAP");
+    assert_eq!(hm.heights.len(), ((world.map.width + 1) * (world.map.height + 1)) as usize);
+    let mhm = saved_write::HeightMapChunk::decode(&archive.decode_chunk("MOUNTAIN_HEIGHT_MAP", 1 << 30).unwrap().bytes).expect("MOUNTAIN_HEIGHT_MAP");
+    assert_eq!(mhm.trailing, vec![0]);
+    let teams = saved_write::TeamsChunk::decode(&archive.decode_chunk("TEAMS", 1 << 30).unwrap()).expect("TEAMS");
+    assert_eq!(teams.slots.len(), 2);
+    let obj = saved_write::ObjectivesChunk::decode(&archive.decode_chunk("OBJECTIVES", 1 << 30).unwrap().bytes).expect("OBJECTIVES");
+    assert_eq!(obj.word_25c, 0);
+    let trig = saved_write::TriggersChunk::decode(&archive.decode_chunk("TRIGGERS", 1 << 30).unwrap().bytes).expect("TRIGGERS");
+    assert_eq!(trig.manager.triggers.len(), 0);
+    let dg = saved_write::DenizenGroupsChunk::decode(&archive.decode_chunk("DENIZEN_GROUPS", 1 << 30).unwrap().bytes).expect("DENIZEN_GROUPS");
+    assert_eq!(dg.groups.len(), 1, "synthetic sortie group must be serialized into DENIZEN_GROUPS");
+    assert_eq!(dg.groups[0].id, 1);
+    let sun = saved_write::SunChunk::decode(&archive.decode_chunk("SUN", 1 << 30).unwrap().bytes).expect("SUN");
+    assert_eq!(sun.version, 2);
+}
+
+#[test]
+fn native_only_rsg_restores_sorties_packing_stats_fog_and_new_actors_without_aa_state() {
+    let path = reconstruction().join("release/Expanded-v16.1/game/Profile/data/Save/Southern Europe.RSG");
+    if !path.is_file() {
+        eprintln!("Southern Europe.RSG fixture missing, skipping");
+        return;
+    }
+    let Some(root) = game_data_root() else {
+        eprintln!("game data root missing, skipping");
+        return;
+    };
+    let data = Arc::new(GameData::load(&root).expect("GameData"));
+    let generals = Arc::new(GeneralData::load(&root, &data).expect("GeneralData"));
+    let orig_bytes = std::fs::read(&path).expect("read Southern Europe.RSG");
+    let orig_map = Arc::new(saved_world::load_map("fixture/se", orig_bytes.clone(), &data, None).expect("load_map"));
+    let restored = saved_world::restore(&orig_bytes, data.clone(), generals.clone(), orig_map, &|_| Controller::Human)
+        .expect("restore Southern Europe.RSG");
+    let mut world = restored.world;
+
+    // BEFORE our changes: Southern Europe.RSG restored 0 sorties, 0 component-1 projectiles, and 0 kingdom statistics snapshots.
+    let initial_sorties = world.books.groups.len();
+    assert!(initial_sorties >= 30, "expected >= 30 restored DENIZEN_GROUPS sorties, got {initial_sorties}");
+    assert_eq!(
+        world.combat.projectiles.len(),
+        5,
+        "expected 5 restored native component-1 grenade projectiles in Southern Europe.RSG"
+    );
+    let total_snaps: usize = (0..world.kingdoms.len() as u32)
+        .filter_map(|k| world.books.kingdom(k))
+        .map(|b| b.statistics.snapshots.len())
+        .sum();
+    assert!(total_snaps > 0, "expected restored kingdom statistics snapshots > 0");
+
+    // Mutate live world state:
+    // 1. Damage an existing live standalone actor (non-org-member with BodyComponent).
+    let target_actor = world
+        .actors
+        .iter()
+        .find(|a| {
+            a.alive
+                && !a.removed
+                && a.org.is_none()
+                && a.health > 50.0
+                && world.data.def(a.def).components & (1 << 0) != 0
+                && world.data.def(a.def).components & (1 << 23) == 0
+                && world.ids.actor(a.id).is_some()
+        })
+        .map(|a| a.id)
+        .expect("standalone live actor");
+    let target_gtid = world.ids.actor(target_actor).unwrap().raw();
+    let new_health = (world.actors[target_actor as usize].health * 0.5).floor();
+    world.actors[target_actor as usize].health = new_health;
+
+    // 2. Put a packable building into mid-pack (`DeployKind::Packing`, STATE_PACKING bit 25).
+    let pack_actor = world
+        .actors
+        .iter()
+        .find(|a| {
+            a.alive
+                && !a.removed
+                && a.org.is_none()
+                && world.data.def(a.def).packs_to.is_some()
+                && world.data.def(a.def).components & (1 << 19) != 0
+                && world.ids.actor(a.id).is_some()
+        })
+        .map(|a| a.id);
+    let pack_expected = pack_actor.map(|a| {
+        let def = world.actors[a as usize].def;
+        let into = world.data.def(def).packs_to.unwrap();
+        let done_at = world.time + 7.5;
+        world.books.actor_mut(a).deploy = Some(Deployment {
+            kind: DeployKind::Packing,
+            into,
+            started: world.time,
+            done_at,
+        });
+        world.actors[a as usize].activity = Activity::Packing;
+        (world.ids.actor(a).unwrap().raw(), into, done_at)
+    });
+
+    // 3. Synthesize a brand-new standalone actor created after load.
+    let spawn_def = world.actors[target_actor as usize].def;
+    let spawn_k = world.actors[target_actor as usize].kingdom;
+    let spawn_pos = Vec3::new(140.0, 140.0, world.map.height_at(Vec2::new(140.0, 140.0)));
+    let spawned = world.spawn_actor(spawn_def, spawn_k, spawn_pos, 1.25);
+    let spawned_gtid = world.ids.actor(spawned).expect("spawned gtid").raw();
+
+    // 4. Mark an explored fog bit on tile 0 for kingdom 0.
+    if let Some(mut e) = fog::take_engine(&mut world) {
+        if let Some(t) = e.map.tiles.first_mut() {
+            t.fog |= 0x0001;
+        }
+        fog::put_engine(&mut world, e);
+    }
+
+    // 5. Increment a kingdom statistic score on kingdom 0.
+    aa_play::statistics::add(&mut world, 0, aa_play::statistics::UNITS_KILLED, 7.0);
+    let expected_kills = world
+        .books
+        .kingdom(0)
+        .unwrap()
+        .statistics
+        .objects
+        .active
+        .as_ref()
+        .unwrap()
+        .scores[aa_play::statistics::UNITS_KILLED];
+
+    // Save full `.RSG`, then STRIP `AA_STATE` completely to test pure native `.RSG` round-trip!
+    let full_saved = saved_write::save_rsg(&world, &orig_bytes).expect("save_rsg");
+    let full_archive = MapArchive::from_bytes(full_saved).expect("resaved archive");
+    let native_chunks: Vec<(String, Vec<u8>)> = CHUNKS
+        .iter()
+        .map(|(name, _)| {
+            let bytes = full_archive.decode_chunk(name, 1 << 30).unwrap().bytes;
+            ((*name).to_string(), bytes)
+        })
+        .collect();
+    let native_only_rsg = saved_write::write_tgck(&native_chunks);
+    let native_archive = MapArchive::from_bytes(native_only_rsg.clone()).expect("native-only TGCK");
+    assert!(native_archive.decode_chunk(AA_STATE_CHUNK, 1 << 20).is_err(), "AA_STATE must be stripped");
+
+    // Verify all newly-written native chunks decode cleanly.
+    assert!(saved_write::HeightMapChunk::decode(&native_archive.decode_chunk("HEIGHT_MAP", 1 << 30).unwrap().bytes).is_some());
+    assert!(saved_write::HeightMapChunk::decode(&native_archive.decode_chunk("MOUNTAIN_HEIGHT_MAP", 1 << 30).unwrap().bytes).is_some());
+    assert!(saved_write::TerrainChunkWriter::decode(&native_archive.decode_chunk("TERRAIN", 1 << 30).unwrap()).is_some());
+    assert!(saved_write::ObjectivesChunk::decode(&native_archive.decode_chunk("OBJECTIVES", 1 << 30).unwrap().bytes).is_some());
+    assert!(saved_write::TriggersChunk::decode(&native_archive.decode_chunk("TRIGGERS", 1 << 30).unwrap().bytes).is_some());
+    assert!(saved_write::DenizenGroupsChunk::decode(&native_archive.decode_chunk("DENIZEN_GROUPS", 1 << 30).unwrap().bytes).is_some());
+    assert!(saved_write::SunChunk::decode(&native_archive.decode_chunk("SUN", 1 << 30).unwrap().bytes).is_some());
+
+    // Restore from the pure native-only `.RSG`!
+    let native_map = Arc::new(saved_world::load_map("fixture/se-native", native_only_rsg.clone(), &data, None).expect("load_map native"));
+    let native_restored = saved_world::restore(&native_only_rsg, data, generals, native_map, &|_| Controller::Human)
+        .expect("restore native-only RSG");
+    let w2 = native_restored.world;
+
+    // 1. Damaged actor health survived natively!
+    let Some(aa_play::ids::Thing::Actor(a2)) = w2.ids.thing(target_gtid) else {
+        panic!("damaged actor gtid {target_gtid:#x} missing after native restore");
+    };
+    assert!(
+        (w2.actors[a2 as usize].health - new_health).abs() < 1.0,
+        "native health {} vs expected {}",
+        w2.actors[a2 as usize].health,
+        new_health
+    );
+
+    // 2. Mid-pack building survived natively!
+    if let Some((pgtid, exp_into, exp_done)) = pack_expected {
+        let Some(aa_play::ids::Thing::Actor(pa2)) = w2.ids.thing(pgtid) else {
+            panic!("packing actor gtid {pgtid:#x} missing after native restore");
+        };
+        let dep = w2.books.actor(pa2).and_then(|b| b.deploy.as_ref()).expect("Deployment::Packing restored");
+        assert_eq!(dep.kind, DeployKind::Packing);
+        assert_eq!(dep.into, exp_into);
+        assert!((dep.done_at - exp_done).abs() < 1e-3);
+        assert_eq!(w2.actors[pa2 as usize].activity, Activity::Packing);
+    }
+
+    // 3. Newly-created actor was synthesized into DYNAMIC_THINGS and restored natively!
+    let Some(aa_play::ids::Thing::Actor(s2)) = w2.ids.thing(spawned_gtid) else {
+        panic!("newly-created actor gtid {spawned_gtid:#x} was not synthesized/restored natively");
+    };
+    assert!((w2.actors[s2 as usize].pos.x - 140.0).abs() < 0.01);
+    assert!((w2.actors[s2 as usize].pos.y - 140.0).abs() < 0.01);
+
+    // 4. Explored fog bit survived in TERRAIN v7!
+    let tile0_fog = fog::engine(&w2).expect("fog engine").map.tiles[0].fog;
+    assert_ne!(tile0_fog & 0x0001, 0, "TERRAIN v7 explored mask bit 0 should persist natively");
+
+    // 5. DENIZEN_GROUPS sorties survived natively!
+    assert_eq!(w2.books.groups.len(), initial_sorties, "DENIZEN_GROUPS count should round-trip natively");
+
+    // 6. Kingdom statistics & snapshots survived natively!
+    let k0_stats = &w2.books.kingdom(0).unwrap().statistics;
+    assert_eq!(
+        k0_stats.objects.active.as_ref().unwrap().scores[aa_play::statistics::UNITS_KILLED],
+        expected_kills,
+        "UNITS_KILLED statistic should survive native-only RSG round-trip"
+    );
+    assert!(!k0_stats.snapshots.is_empty(), "kingdom snapshots should survive native-only RSG round-trip");
+}

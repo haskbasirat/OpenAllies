@@ -9,14 +9,22 @@
 //! - `order 120`: `CursorCamera` (`CURSOR_LAYER`, renders the animated WWII `CursorSprite` on top)
 
 pub mod art;
+pub mod atlas;
 pub mod campaign;
+pub mod city_names;
 pub mod dialogs;
+mod field_icons;
 pub mod hud;
+pub mod kit;
 pub mod lobby;
+pub mod look;
+pub mod map_marks;
 pub mod menus;
+pub mod motion;
+pub mod pages;
 pub mod settings;
 pub mod theme;
-pub mod world_design;
+pub mod flags;
 
 use crate::ui::front::{Front, Page};
 use crate::visual_settings::VisualSettings;
@@ -53,6 +61,10 @@ pub struct ModernOverlayCamera;
 #[derive(Component)]
 pub struct ModernWorldUiCamera;
 
+/// The white sheet of a flash (`FxState::flash`), over the whole battle and under both HUDs.
+#[derive(Component)]
+struct BattleFlash;
+
 /// Primary 2D Bevy UI camera (`order 105`, `IsDefaultUiCamera`) for Modern HUD, Menus & Settings.
 #[derive(Component)]
 pub struct ModernUiCamera;
@@ -74,10 +86,6 @@ pub struct ModernUiState {
     pub settings_dropdown_open: bool,
     pub staging_dropdown_open: bool,
     pub saved_flash_until: f64,
-    #[allow(dead_code)]
-    pub objectives_collapsed: bool,
-    pub objectives_drawer_open: bool,
-    pub tech_drawer_open: bool,
     pub pointer_over_modern_ui: bool,
     /// Active floating tooltip: `(title, body, cursor_window_pos)`.
     pub hovered_tooltip: Option<(String, String, Vec2)>,
@@ -101,9 +109,6 @@ impl Default for ModernUiState {
             settings_dropdown_open: false,
             staging_dropdown_open: false,
             saved_flash_until: 0.0,
-            objectives_collapsed: false,
-            objectives_drawer_open: false,
-            tech_drawer_open: false,
             pointer_over_modern_ui: false,
             hovered_tooltip: None,
             world_ui_camera: None,
@@ -117,8 +122,9 @@ impl Default for ModernUiState {
 
 /// Returns true when the CoH3 Modern UI replaces the Legacy `.tgi` `UiBatch`
 /// for the active screen. Deep 3D/specialized surfaces (Intro video, Campaign
-/// Cinematics, WWII 3D Strategic Board `Screen::Map`, and Scenario Editor)
-/// seamlessly continue on their dedicated renderers.
+/// Cinematics, and Scenario Editor) seamlessly continue on their dedicated
+/// renderers. What stands over the World War II campaign's map (`Screen::Map`)
+/// is `pages::worldmap`.
 pub fn modern_replaces_legacy(
     settings: &VisualSettings,
     front: &Front,
@@ -127,7 +133,7 @@ pub fn modern_replaces_legacy(
     if !settings.modern_ui()
         || front.is_editor_open()
         || front.campaign.movie.is_some()
-        || (front.page == Page::Game && front.ui.render_level == 0x14)
+        || (front.page == Page::Game && front.ui.render_level == 0x14 && !asks_over_a_scene(front))
     {
         return false;
     }
@@ -147,9 +153,16 @@ pub fn modern_replaces_legacy(
             crate::campaign::Screen::Missions
                 | crate::campaign::Screen::Choose
                 | crate::campaign::Screen::Debriefing
+                | crate::campaign::Screen::Map
         ),
         Page::Intro => false,
     }
+}
+
+/// The pause menu or a box is open while a mission plays a scene: they are
+/// this look's, the scene's own bars and words are the original's.
+fn asks_over_a_scene(front: &Front) -> bool {
+    front.message_box().is_some() || front.hud.as_ref().is_some_and(|h| h.menu_open()) || front.is_battle_files_open()
 }
 
 pub struct ModernUiPlugin;
@@ -171,7 +184,7 @@ impl Plugin for ModernUiPlugin {
             .init_resource::<lobby::ModernLobbyState>()
             .init_resource::<campaign::ModernCampaignState>()
             .init_resource::<hud::ModernHudRefs>()
-            .init_resource::<world_design::ModernWorldDesign>()
+            .add_plugins((pages::plugin, flags::plugin, city_names::plugin, motion::plugin))
             .add_systems(Startup, setup_modern_ui)
             .add_systems(
                 Update,
@@ -188,6 +201,9 @@ impl Plugin for ModernUiPlugin {
                 (
                     settings::sync_settings_ui,
                     settings::handle_settings_interactions,
+                    pages::sync_pages,
+                    (pages::start::unfold, pages::start::play_film),
+                    pages::loading::live_loading,
                     menus::sync_modern_menus,
                     menus::handle_modern_menu_interactions,
                     menus::update_scoring_graph_hover,
@@ -199,6 +215,9 @@ impl Plugin for ModernUiPlugin {
                     hud::sync_modern_hud,
                     hud::live_update_modern_hud,
                     hud::handle_modern_hud_interactions,
+                    motion::take_over,
+                    look::light_lamps,
+                    kit::light_kit,
                 )
                     .chain()
                     .after(crate::ui::front::frame)
@@ -206,13 +225,7 @@ impl Plugin for ModernUiPlugin {
             )
             .add_systems(
                 Update,
-                (
-                    world_design::sync_modern_world_design
-                        .after(crate::ui::banners::update)
-                        .after(crate::ui::selection::update)
-                        .after(crate::ui::order_marks::fill_waypoints),
-                    lift_cursor_to_top_layer.after(crate::ui::selection::cursor),
-                ),
+                lift_cursor_to_top_layer.after(crate::ui::selection::cursor),
             );
     }
 }
@@ -229,6 +242,7 @@ fn setup_modern_ui(
     commands.insert_resource(loaded_fonts);
     commands.insert_resource(legacy_art);
     commands.insert_resource(remaster_art);
+    commands.insert_resource(look::FieldArt::load(&mut images));
     if let Ok(raw) = std::env::var("AA_OPEN_SETTINGS") {
         let trimmed = raw.trim().to_ascii_lowercase();
         if matches!(trimmed.as_str(), "1" | "true" | "yes" | "on") {
@@ -246,8 +260,8 @@ fn setup_modern_ui(
 
     let base_usages = TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING;
 
-    // Order 90: Overhead world badges (kept inactive so authentic original A&A
-    // banners, per-soldier health bars, selection outlines, and supply borders render cleanly).
+    // Order 90: the regiments' flags (`flags.rs`) and a flash over the whole battle.
+    // It draws only while there is one of them to show.
     let world_cam = commands
         .spawn((
             Camera2d,
@@ -272,6 +286,13 @@ fn setup_modern_ui(
         ))
         .id();
     state.world_ui_camera = Some(world_cam);
+    commands.spawn((
+        Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() },
+        BackgroundColor(Color::NONE),
+        UiTargetCamera(world_cam),
+        bevy::picking::Pickable::IGNORE,
+        BattleFlash,
+    ));
 
     // Order 105: Primary Modern UI camera (HUD, Menus, Settings).
     // Uses CompositingSpace::Linear because bevy_ui already samples sRGB UI textures into linear space;
@@ -329,7 +350,14 @@ fn sync_ui_scale_and_cameras(
     mut world_ui_cams: Query<&mut Camera, (With<ModernWorldUiCamera>, Without<ModernUiCamera>, Without<CursorCamera>)>,
     mut modern_ui_cams: Query<&mut Camera, (With<ModernUiCamera>, Without<ModernWorldUiCamera>, Without<CursorCamera>)>,
     mut cursor_cams: Query<&mut Projection, With<CursorCamera>>,
+    (flags, names): (Option<Res<flags::Flags>>, Option<Res<city_names::CityNames>>),
+    fx: Option<Res<crate::effects::FxState>>,
+    mut flashes: Query<&mut BackgroundColor, With<BattleFlash>>,
 ) {
+    let flash = fx.map_or(0.0, |fx| fx.flash);
+    for mut color in &mut flashes {
+        color.set_if_neq(BackgroundColor(Color::WHITE.with_alpha(flash)));
+    }
     if let Some(s) = settings {
         let clamped = s.ui_scale.clamp(
             crate::visual_settings::UI_SCALE_RANGE.0,
@@ -339,7 +367,7 @@ fn sync_ui_scale_and_cameras(
             ui_scale.0 = clamped;
             state.last_ui_scale = clamped;
         }
-        let want_world_ui = false;
+        let want_world_ui = flash > 0.0 || flags.is_some_and(|f| f.shown) || names.is_some_and(|n| n.shown);
         for mut cam in &mut world_ui_cams {
             if cam.is_active != want_world_ui {
                 cam.is_active = want_world_ui;
@@ -505,7 +533,7 @@ mod tests {
     }
 
     #[test]
-    fn modern_replaces_legacy_skips_wwii_strategic_map_and_cinematics() {
+    fn modern_replaces_legacy_on_the_wwii_map_but_not_in_cinematics() {
         let dir = std::env::temp_dir().join("openallies_modern_map_guard_test");
         let _ = std::fs::create_dir_all(&dir);
         let tex = crate::ui::tex::UiTextures::new(&dir, aa_ui::fs::DataRoot::expanded(&dir));
@@ -516,7 +544,7 @@ mod tests {
 
         front.page = Page::Campaign;
         front.campaign.screen = crate::campaign::Screen::Map;
-        assert!(!modern_replaces_legacy(&settings, &front, &state));
+        assert!(modern_replaces_legacy(&settings, &front, &state));
 
         front.campaign.screen = crate::campaign::Screen::Cinematic;
         assert!(!modern_replaces_legacy(&settings, &front, &state));

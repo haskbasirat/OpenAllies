@@ -255,7 +255,7 @@ fn complete_building(world: &mut World, a: ActorId, unpacking: bool) {
             world.schedule_periodic_at(sites::ECONOMY_INIT, EVERY_SECOND, Owner::Component(a, bit as u8), 0);
         } else if bit == HQ {
             world.random_u32_at(sites::HQ_NUMBER);
-        } else if bit == DENIZEN && crate::denizen::created(world, a) {
+        } else if bit == DENIZEN && crate::denizen::building_completed(world, a) {
             world.schedule_periodic_at(site, EVERY_SECOND, Owner::Component(a, bit as u8), 0);
         }
     }

@@ -336,7 +336,7 @@ fn army_name(ui: &Ui, game: &Game, definition: usize) -> String {
     }
 }
 
-fn territory_name(ui: &Ui, game: &Game, t: usize) -> String {
+pub(super) fn territory_name(ui: &Ui, game: &Game, t: usize) -> String {
     let c = &game.campaign.data.campaigns[game.campaign.state.campaign];
     let map = c.map.unwrap_or(0);
     let d = game.campaign.state.territories[t].definition;
@@ -514,8 +514,9 @@ impl MetaGameUi {
         if self.politics {
             self.refresh_politics(ui, game);
         }
-        if let Some(involved) = self.battle_dialog.take() {
-            self.help.ask(ui, game, if involved { super::help::START_BATTLE_SELECTED } else { super::help::WATCH_BATTLE_SELECTED }, None);
+        if let Some(_involved) = self.battle_dialog.take() {
+            // Do not open MetaGameHelpPopup over/behind MetaGameStartBattleDialog:
+            // both are centered top-level modals and overlap visually & steal keys.
         }
         // the UVars are read when they are used (`[B39940]+0x338`, `+0x334`)
         game.campaign.options.computer_quick_battle = ui.uvars.get_bool("MetaGameUIComputerQuickBattle");
@@ -743,7 +744,11 @@ impl MetaGameUi {
 
     /// Show a dialog (ShowDialog 5C0FB0).
     fn open(&mut self, ui: &mut Ui, game: &Game, d: Dialog) {
-        self.close(ui);
+        self.close_inner(ui, false);
+        if d == Dialog::StartBattle {
+            self.help.dismiss_stale_for_dialog(ui);
+        }
+        self.help.set_suppressed(ui, true, None);
         self.dialog = Some(d);
         match d {
             // 94B100
@@ -1081,6 +1086,10 @@ impl MetaGameUi {
     }
 
     pub(super) fn close(&mut self, ui: &mut Ui) {
+        self.close_inner(ui, true);
+    }
+
+    fn close_inner(&mut self, ui: &mut Ui, resume_help: bool) {
         self.tips.clear();
         if let Some(d) = self.dialog.take() {
             let name = match d {
@@ -1091,6 +1100,9 @@ impl MetaGameUi {
             };
             ui.disconnect(name);
             ui.layout();
+        }
+        if resume_help {
+            self.help.set_suppressed(ui, false, None);
         }
     }
 

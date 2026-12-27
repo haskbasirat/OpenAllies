@@ -9,6 +9,7 @@ use super::grid::World;
 use super::place::{Kingdom, Object, Placement};
 use super::{GeneratedPlacement, RandomMapParams};
 use crate::map::{GameMap, PlacedThing};
+use aa_numeric::math;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -134,7 +135,7 @@ pub(super) fn build(data: &RmgData, params: &RandomMapParams, world: &World, pla
     let push = |o: &Object, placed: &mut Vec<Value>, scenery: &mut Vec<GeneratedPlacement>| {
         let def = &data.things[o.thing];
         let z = o.z;
-        let yaw_native = o.facing[1].atan2(o.facing[0]);
+        let yaw_native = math::atan2(o.facing[1], o.facing[0]);
         placed.push(json!({
             "thing_id": def.ids,
             "position": [o.pos[0], o.pos[1], z],
@@ -157,7 +158,7 @@ pub(super) fn build(data: &RmgData, params: &RandomMapParams, world: &World, pla
             thing_id: def.ids.clone(),
             model,
             position: [o.pos[0], o.pos[1], z],
-            yaw: o.facing[0].atan2(-o.facing[1]),
+            yaw: math::atan2(o.facing[0], -o.facing[1]),
             scale: o.scale,
         });
     };

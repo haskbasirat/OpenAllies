@@ -53,9 +53,22 @@ struct Bar {
     size: Vec2,
 }
 
+/// A bar the Modern interface draws itself (`modern/flags.rs`), in the camera's
+/// pixels from the middle of the screen, y up.
+#[derive(Clone, Copy, Debug)]
+pub struct PlainBar {
+    pub at: Vec2,
+    pub width: f32,
+    pub full: f32,
+    pub supply: bool,
+}
+
 /// The original selection art as Bevy materials.
 #[derive(Resource, Default)]
 pub struct SelectionArt {
+    /// The Modern interface draws the bars: only [`Self::bars`] is filled.
+    pub modern: bool,
+    pub bars: Vec<PlainBar>,
     loaded: bool,
     health: Bar,
     health_medium: Bar,
@@ -73,7 +86,7 @@ pub struct SelectionArt {
 /// Match terrain.rs's native cell corners and diagonal exactly. A rotated
 /// grid sampled bilinearly can cut below the visible ground on a slope.
 /// Both Focused textures have a transparent outer rim and clamp addressing.
-fn ground_decal(ground: &dyn Fn(f32, f32) -> f32, t: &Transform, cell: f32) -> Mesh {
+pub(crate) fn ground_decal(ground: &dyn Fn(f32, f32) -> f32, t: &Transform, cell: f32) -> Mesh {
     let m = t.to_matrix();
     let inverse = m.inverse();
     let extent = (m.x_axis.xz().abs() + m.y_axis.xz().abs()) * 0.5;
@@ -395,6 +408,8 @@ pub fn update(
         let i = ((1.0 - fraction.clamp(0.0, 1.0)) * (frames.len() - 1) as f32).round() as usize;
         frames.get(i.min(frames.len() - 1)).cloned().map(|m| (m, bar.size))
     };
+    let modern = art.modern;
+    let mut plain: Vec<PlainBar> = Vec::new();
     let mut shown_supply: Vec<u32> = Vec::new();
     let mut add_bars = |id: u32, selected_actor: bool, want: &mut Vec<(Handle<Image>, Transform)>| {
         // A remembered structure may be drawn in fog. Its live health and
@@ -409,7 +424,14 @@ pub fn update(
         let mut below = 0.0;
         if selected_actor {
             let health = if def.health > 0.0 { a.health / def.health } else { 1.0 };
-            if let Some((m, s)) = bar(if building { &art.health_medium } else { &art.health }, health) {
+            if modern {
+                // A regiment's flag has a bar for each man: only the wounded carry their own.
+                if a.org.is_none() || health < 0.995 {
+                    let s = if building { art.health_medium.size } else { art.health.size };
+                    plain.push(PlainBar { at: base.xy(), width: s.x * scale.x, full: health.clamp(0.0, 1.0), supply: false });
+                    below = s.y;
+                }
+            } else if let Some((m, s)) = bar(if building { &art.health_medium } else { &art.health }, health) {
                 want.push((m, Transform::from_translation(base).with_scale((s * scale).extend(1.0))));
                 below = s.y;
             }
@@ -420,7 +442,11 @@ pub fn update(
         if def.supply_relay && def.supply_stockpile_max > 0.0 && (selected_actor || out_of_supply) && !shown_supply.contains(&id) {
             shown_supply.push(id);
             let stock = w.books.actor(id).map_or(0.0, |s| s.supply_stock);
-            if let Some((m, s)) = bar(&art.supply, stock / def.supply_stockpile_max) {
+            if modern {
+                let s = art.supply.size;
+                let under = if below > 0.0 { (below + s.y) * scale.y * 0.5 + 5.0 } else { 0.0 };
+                plain.push(PlainBar { at: base.xy() - Vec2::Y * under, width: s.x * scale.x, full: (stock / def.supply_stockpile_max).clamp(0.0, 1.0), supply: true });
+            } else if let Some((m, s)) = bar(&art.supply, stock / def.supply_stockpile_max) {
                 let offset = if below > 0.0 { (below + s.y) * 0.5 } else { 0.0 };
                 want.push((m, Transform::from_translation(base - Vec3::Y * offset * scale.y).with_scale((s * scale).extend(1.0))));
             }
@@ -452,6 +478,7 @@ pub fn update(
             add_bars(a.id, false, &mut want);
         }
     }
+    art.bars = plain;
     // Ground focus decals (0x458ED0 + 0x455030 + 0x459600):
     // - Selected objects with a BodyComponent NEVER show selected_vfx (0x4590A9
     //   jumps past selected_vfx after spawning the health bar VFX).
@@ -668,11 +695,10 @@ fn cursor_ids(front: &super::front::Front, sel: Option<&Selecting>, edge: Option
                 Some(crate::ui::hud::TargetOrder::Ability(_)) => {
                     return if s.ability_valid { "faction_ability_target_valid".into() } else { "faction_ability_target".into() };
                 }
-                None => {
-                    if let Some(c) = s.hover_cursor {
-                        return c.into();
-                    }
-                }
+                // Without an armed order the plain one stays, whatever lies under
+                // it: only the targeting (0x620C30), general ability and box states
+                // have cursors of their own, the others give 0 (0x4C9FA0), `primary`.
+                None => {}
             }
         }
     }

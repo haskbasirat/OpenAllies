@@ -25,8 +25,9 @@
 //!   `PendingRandomMap` for a random map). "Random" nations and computer
 //!   generals are resolved here, as the original does when the world is
 //!   configured (0x50E8B0, PickRandomProfile 0x79FAF0).
-use super::dialogs::{self, FileDialog, FilmDialog, Outcome, RandomDialog, RuleValue};
+use super::dialogs::{self, FILM_EDIT, FILM_FD, FILM_LIST, FILM_ROOT, FileDialog, FilmDialog, Outcome, RandomDialog, RuleValue};
 use super::gamedata::{GameData, MapInfo};
+use aa_mapworld::{MapArchive, WorldState};
 use aa_parity::playback::{FilmDir, FilmRow};
 use aa_play::mapgen::RandomMapParams;
 use aa_play::{Controller, PlayerSetup, SkirmishSetup};
@@ -35,6 +36,8 @@ use aa_ui::ui::{Ui, UiEvent};
 use bevy::log::{info, warn};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+pub mod page;
 
 pub enum Action {
     None,
@@ -112,6 +115,32 @@ enum Source {
     Map(MapInfo),
     /// SetSessionLoadFilm 0x779B30 (Session+0x54 = 4, +0x58 = 2, +0x60 = 5).
     Film(FilmChoice),
+    /// LoadSavedGame (`SelectLaunchType LOAD_SAVED_GAME`): a saved `.RSG` battle.
+    SavedGame(SavedGameChoice),
+}
+
+/// A saved `.RSG` battle staged via Custom Staging -> Saved Game.
+#[derive(Clone, Debug)]
+pub struct SavedGameChoice {
+    pub path: PathBuf,
+    pub name: String,
+    pub source_map: String,
+    pub file: String,
+    pub time: String,
+    pub size: (i32, i32),
+    pub tick: u32,
+    pub seed: u32,
+    /// Preview kingdom rows: (display name, RGB colour, nation short id, independent).
+    pub kingdoms: Vec<(String, [f32; 3], String, bool)>,
+}
+
+/// One scanned `.RSG` saved game row in the Staging Saved Game dialog.
+#[derive(Clone, Debug)]
+pub struct SavedGameRow {
+    pub choice: SavedGameChoice,
+    pub text: String,
+    pub read_only: bool,
+    pub modified: Option<std::time::SystemTime>,
 }
 
 /// The film of a film session: its row of the dialog, and what the staging
@@ -203,6 +232,303 @@ pub fn film_dirs(ui: &Ui, game_root: &Path) -> Vec<FilmDir> {
     };
     out.push(FilmDir::original(personal.join("data").join(&films)).with_game_root(game_root));
     out
+}
+
+/// Folders scanned for `.RSG` saved games: the client's own profile (`data/Save`,
+/// writable) followed by the original personal folder (`data/Save`, read-only).
+/// `AA_SAVED_ORIGINAL_PERSONAL` (or `AA_FILM_ORIGINAL_PERSONAL`) overrides the
+/// original personal folder in test runs.
+pub fn saved_game_dirs(ui: &Ui, game_root: &Path) -> Vec<(PathBuf, bool)> {
+    let saves = ui
+        .avars
+        .get("PathSavedGames")
+        .or_else(|| ui.avars.get("PathSave"))
+        .map(aa_ui::node::unquote)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Save/".into());
+    let mut out = Vec::new();
+    if let Some(profile) = crate::session::own_profile() {
+        out.push((profile.join("data").join(&saves), false));
+    }
+    let personal = match std::env::var_os("AA_SAVED_ORIGINAL_PERSONAL")
+        .or_else(|| std::env::var_os("AA_FILM_ORIGINAL_PERSONAL"))
+    {
+        Some(p) => PathBuf::from(p),
+        None => {
+            let ids = ui.avars.get("ApplicationIDS").map(aa_ui::node::unquote).unwrap_or_else(|| "A&A".into());
+            original_personal_folder(csidl_personal().as_deref(), &ids, game_root)
+        }
+    };
+    let orig = personal.join("data").join(&saves);
+    if !out.iter().any(|(p, _)| *p == orig) {
+        out.push((orig, true));
+    }
+    out
+}
+
+/// Read metadata from a saved `.RSG` TGCK v2 file for Staging / file-dialog preview.
+pub fn read_saved_game_choice(ui: &Ui, data: &GameData, path: &Path) -> Option<SavedGameChoice> {
+    let bytes = std::fs::read(path).ok()?;
+    let archive = MapArchive::from_bytes(bytes.clone()).ok()?;
+    let tick = archive
+        .decode_chunk("GWORLD", 1 << 24)
+        .ok()
+        .and_then(|c| WorldState::decode(&c).ok())
+        .map_or(0, |w| w.word_dc);
+    let file = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| file.clone());
+    if let Ok(head) = aa_parity::film::read_header(bytes) {
+        let mh = &head.header.map_header;
+        let raw_name_key = String::from_utf16_lossy(&mh.name_key);
+        let name = if !raw_name_key.is_empty() {
+            let resolved = head.map_string(&raw_name_key);
+            if resolved.starts_with('#') { ui.strings.resolve(&resolved) } else { resolved }
+        } else {
+            stem
+        };
+        let source_map = match &head.header.creator {
+            aa_mapworld::header::DerivedCreator::Random(s) => String::from_utf16_lossy(&s.rmc),
+            aa_mapworld::header::DerivedCreator::Load { source_resource_ids, .. } => {
+                String::from_utf16_lossy(source_resource_ids).replace('\\', "/")
+            }
+            aa_mapworld::header::DerivedCreator::Base => String::from_utf16_lossy(&mh.string_38).replace('\\', "/"),
+        };
+        let extents = mh.creator.world_extents_bits.map(f32::from_bits);
+        let size = (extents[0].round() as i32, extents[1].round() as i32);
+        let filetime = (u64::from(mh.words_0c_10[1]) << 32) | u64::from(mh.words_0c_10[0]);
+        let time = if filetime != 0 {
+            aa_parity::playback::film_time_text(filetime)
+        } else {
+            String::new()
+        };
+        let list = if !head.header.header_kingdoms.is_empty() {
+            &head.header.header_kingdoms
+        } else {
+            &head.header.creator_kingdoms
+        };
+        let kingdoms = list
+            .iter()
+            .filter(|k| !k.independent)
+            .map(|k| {
+                let disp = if k.display.is_empty() { k.id.clone() } else { head.map_string(&k.display) };
+                let color = data.color(&k.color);
+                let nation = k.nation.trim_start_matches("nation_").to_ascii_lowercase();
+                (disp, color, nation, k.independent)
+            })
+            .collect();
+        return Some(SavedGameChoice {
+            path: path.to_path_buf(),
+            name,
+            source_map,
+            file,
+            time,
+            size,
+            tick,
+            seed: head.header.seed,
+            kingdoms,
+        });
+    }
+    // Minimal `.RSG` archive (e.g., GWORLD + AA_STATE without MAP_HEADER).
+    if archive.decode_chunk("GWORLD", 1 << 24).is_ok() {
+        return Some(SavedGameChoice {
+            path: path.to_path_buf(),
+            name: stem,
+            source_map: String::new(),
+            file,
+            time: String::new(),
+            size: (0, 0),
+            tick,
+            seed: 1,
+            kingdoms: Vec::new(),
+        });
+    }
+    None
+}
+
+/// Scan `.RSG` files across `(dir, read_only)` folders, newest first.
+pub fn scan_saved_games(ui: &Ui, data: &GameData, dirs: &[(PathBuf, bool)]) -> Vec<SavedGameRow> {
+    let mut rows = Vec::new();
+    for (dir, read_only) in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !entry.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
+            if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("rsg")) {
+                continue;
+            }
+            let Some(choice) = read_saved_game_choice(ui, data, &path) else { continue };
+            let text = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| choice.name.clone());
+            let modified = entry.metadata().ok().and_then(|m| m.modified().ok());
+            rows.push(SavedGameRow { choice, text, read_only: *read_only, modified });
+        }
+    }
+    rows.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.text.cmp(&b.text)));
+    rows
+}
+
+/// Format right-panel preview text for a saved `.RSG` game inside `StagingFileLoadSavedDialog`.
+pub fn saved_game_preview_text(ui: &Ui, choice: &SavedGameChoice) -> String {
+    let title = {
+        let formatted = ui.strings.format("staging_map_preview_append_save|s", &[&choice.name]);
+        if formatted.is_empty() || formatted.starts_with('#') {
+            format!("{} (Saved Game)", choice.name)
+        } else {
+            formatted
+        }
+    };
+    let mut lines = vec![title];
+    if !choice.source_map.is_empty() {
+        let label = ui.strings.resolve("#staging_map_preview_source_of_a_saved_game");
+        lines.push(if label.starts_with('#') { format!("Source: {}", choice.source_map) } else { format!("{label} {}", choice.source_map) });
+    }
+    if !choice.file.is_empty() {
+        let label = ui.strings.resolve("#staging_map_preview_file_name");
+        lines.push(if label.starts_with('#') { format!("File: {}", choice.file) } else { format!("{label} {}", choice.file) });
+    }
+    if !choice.time.is_empty() {
+        let label = ui.strings.resolve("#staging_map_preview_time");
+        lines.push(if label.starts_with('#') { format!("Time: {}", choice.time) } else { format!("{label} {}", choice.time) });
+    }
+    if choice.size.0 > 0 && choice.size.1 > 0 {
+        let sz = format!("{}x{}", choice.size.0, choice.size.1);
+        let label = ui.strings.resolve("#staging_map_preview_map_size");
+        lines.push(if label.starts_with('#') { format!("Size: {sz}") } else { format!("{label} {sz}") });
+    }
+    let seconds = choice.tick / 16;
+    lines.push(format!("Battle Time: {}:{:02}:{:02} (tick {})", seconds / 3600, seconds / 60 % 60, seconds % 60, choice.tick));
+    if !choice.kingdoms.is_empty() {
+        lines.push(String::new());
+        let gem = ui.strings.glyphs.get(&ui.avars.get("KingdomGlyphInfo").unwrap_or("ch_gem").to_ascii_lowercase()).copied().unwrap_or('#');
+        let g = |v: f32| aa_ui::staging::fmt_g(v as f64);
+        for (name, c, _, _) in &choice.kingdoms {
+            lines.push(format!("<color={},{},{}>{} <rc>{}", g(c[0]), g(c[1]), g(c[2]), gem, name));
+        }
+    }
+    lines.join("\n")
+}
+
+/// Modal `StagingFileLoadSavedDialog` for selecting a saved `.RSG` battle from Custom Staging.
+struct SavedGameDialog {
+    dirs: Vec<(PathBuf, bool)>,
+    rows: Vec<SavedGameRow>,
+    selected: Option<usize>,
+}
+
+enum SavedGameOutcome {
+    Open,
+    Cancelled,
+    Chosen(SavedGameChoice),
+}
+
+impl SavedGameDialog {
+    fn open(ui: &mut Ui, data: &GameData, dirs: Vec<(PathBuf, bool)>, current: Option<&Path>) -> Self {
+        FilmDialog::mount(ui, false);
+        let mut dlg = Self { dirs, rows: Vec::new(), selected: None };
+        dlg.fill(ui, data, current);
+        dlg
+    }
+
+    fn fill(&mut self, ui: &mut Ui, data: &GameData, current: Option<&Path>) {
+        self.rows = scan_saved_games(ui, data, &self.dirs);
+        ui.listbox_clear(FILM_LIST);
+        for (i, row) in self.rows.iter().enumerate() {
+            ui.listbox_add(FILM_LIST, &row.text, &i.to_string());
+        }
+        self.selected = current
+            .and_then(|p| self.rows.iter().position(|r| r.choice.path == p))
+            .or_else(|| (!self.rows.is_empty()).then_some(0));
+        if let Some(i) = self.selected {
+            ui.listbox_select(FILM_LIST, i, false);
+        }
+        self.preview(ui);
+    }
+
+    fn preview(&self, ui: &mut Ui) {
+        let selected_row = self.selected.and_then(|i| self.rows.get(i));
+        let text = match selected_row {
+            Some(row) => saved_game_preview_text(ui, &row.choice),
+            None => "No saved games found.".to_owned(),
+        };
+        let label = format!("{FILM_FD}/MapPreviewPanel/MapPreviewViewport/ItemPanel/MapPreviewLabel");
+        ui.set_label(&label["Root/".len()..], &text);
+        aa_ui::staging::label_fit_height(ui, &label);
+        ui.viewport_refresh(&format!("{FILM_FD}/MapPreviewPanel/MapPreviewViewport"));
+        let can_select = selected_row.is_some();
+        let can_delete = selected_row.is_some_and(|r| !r.read_only);
+        ui.with_widget(&format!("{FILM_ROOT}/SelectButton"), |w| w.set_enabled(can_select));
+        ui.with_widget(&format!("{FILM_ROOT}/DeleteButton"), |w| {
+            w.set_visible(true);
+            w.set_enabled(can_delete);
+        });
+        ui.with_widget(&format!("{FILM_ROOT}/DescriptionEditBox"), |w| w.set_enabled(false));
+        ui.editbox_set_text(FILM_EDIT, selected_row.map_or("", |r| r.text.as_str()));
+        ui.layout();
+    }
+
+    fn command(&mut self, ui: &mut Ui, data: &GameData, cmd: &str) -> Option<SavedGameOutcome> {
+        let double = cmd.starts_with("SelectFromDouble ");
+        if double || cmd.starts_with("Select ") {
+            if let Some(i) = cmd.split_once(' ').and_then(|(_, s)| s.trim_matches('"').parse::<usize>().ok())
+                && i < self.rows.len()
+            {
+                self.selected = Some(i);
+                self.preview(ui);
+                if double {
+                    let choice = self.rows[i].choice.clone();
+                    ui.disconnect(FILM_ROOT);
+                    ui.layout();
+                    return Some(SavedGameOutcome::Chosen(choice));
+                }
+            }
+            return Some(SavedGameOutcome::Open);
+        }
+        if cmd == "Delete" {
+            if let Some(row) = self.selected.and_then(|i| self.rows.get(i)).filter(|r| !r.read_only) {
+                let text = ui.strings.resolve("#delete_confirm|s").replacen("%s", &row.text, 1);
+                let ok = ui.strings.resolve("#button_ok");
+                let cancel = ui.strings.resolve("#button_cancel");
+                let command = format!("FileDelete \"{}\"", row.choice.path.to_string_lossy());
+                ui.show_message_box(
+                    aa_ui::message_box::SHARED,
+                    aa_ui::message_box::MessageBoxRequest { text, buttons: vec![(ok, command), (cancel, String::new())] },
+                );
+            }
+            return Some(SavedGameOutcome::Open);
+        }
+        if cmd.starts_with("FileDelete ") {
+            let target = cmd["FileDelete ".len()..].trim().trim_matches('"');
+            if let Some(row) = self.rows.iter().find(|r| r.choice.path.to_string_lossy() == target && !r.read_only).cloned() {
+                if let Err(e) = std::fs::remove_file(&row.choice.path) {
+                    warn!("saved game delete {}: {e}", row.choice.path.display());
+                } else {
+                    self.fill(ui, data, None);
+                }
+            }
+            return Some(SavedGameOutcome::Open);
+        }
+        match cmd {
+            "Commit" => {
+                if let Some(row) = self.selected.and_then(|i| self.rows.get(i)).cloned() {
+                    ui.disconnect(FILM_ROOT);
+                    ui.layout();
+                    Some(SavedGameOutcome::Chosen(row.choice))
+                } else {
+                    Some(SavedGameOutcome::Open)
+                }
+            }
+            "Cancel" => {
+                ui.disconnect(FILM_ROOT);
+                ui.layout();
+                Some(SavedGameOutcome::Cancelled)
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -475,6 +801,7 @@ enum Dialog {
     File(FileDialog),
     Random(RandomDialog),
     Film(FilmDialog),
+    SavedGame(SavedGameDialog),
 }
 
 pub struct Custom {
@@ -505,6 +832,8 @@ pub struct Custom {
     /// The film dialog's remembered name (+0x120, the preferences block
     /// `[0xB39D04]+0x18`: saved with the profile, `Front::save_settings`).
     remembered_film: Option<PathBuf>,
+    /// Optional override directories for scanning `.RSG` saved games (used by tests).
+    saved_game_dirs_override: Option<Vec<(PathBuf, bool)>>,
     /// The people of a LAN session by record IDS (`crate::net`).
     net_occupants: Option<HashMap<String, Occupant>>,
     /// A map dialog chose a map since the last look (`crate::net`).
@@ -566,6 +895,7 @@ impl Custom {
             launched_factions: Vec::new(),
             scoring: false,
             remembered_film: None,
+            saved_game_dirs_override: None,
             net_occupants: None,
             net_dialog_choice: false,
         }
@@ -577,6 +907,69 @@ impl Custom {
             Some(Source::Film(f)) => Some(f),
             _ => None,
         }
+    }
+
+    /// The staged saved `.RSG` game of the session, if `LaunchType::LoadSavedGame`.
+    pub fn saved_game(&self) -> Option<&SavedGameChoice> {
+        match self.session.as_ref().map(|s| &s.source) {
+            Some(Source::SavedGame(sg)) => Some(sg),
+            _ => None,
+        }
+    }
+
+    /// Override directories scanned by the Staging Saved Game dialog (tests).
+    pub fn set_saved_game_dirs(&mut self, dirs: Vec<(PathBuf, bool)>) {
+        self.saved_game_dirs_override = Some(dirs);
+    }
+
+    /// Open `StagingFileLoadSavedDialog` to pick a saved `.RSG` battle.
+    pub fn open_saved_game_dialog(&mut self, ui: &mut Ui) {
+        let game_root = self.root.parent().map(Path::to_path_buf).unwrap_or_else(|| self.root.clone());
+        let dirs = self
+            .saved_game_dirs_override
+            .clone()
+            .unwrap_or_else(|| saved_game_dirs(ui, &game_root));
+        let current = self.saved_game().map(|s| s.path.clone());
+        self.data(ui);
+        let data = self.data.as_ref().unwrap();
+        let d = SavedGameDialog::open(ui, data, dirs, current.as_deref());
+        self.dialog = Some(Dialog::SavedGame(d));
+    }
+
+    /// Stage the chosen saved `.RSG` game (`LaunchType::LoadSavedGame`) and refresh Staging.
+    pub fn select_saved_game(&mut self, ui: &mut Ui, choice: SavedGameChoice) {
+        let records: Vec<Record> = choice
+            .kingdoms
+            .iter()
+            .enumerate()
+            .map(|(i, (name, color, nation, independent))| Record {
+                ids: format!("side{:02}", i + 1),
+                side_name: name.clone(),
+                color: *color,
+                independent: *independent,
+                playable: !*independent,
+                required: false,
+                map_team: None,
+                fixed_nation: (!nation.is_empty()).then(|| format!("nation_{nation}")),
+                fixed_faction: None,
+                team: Some(0),
+                open: true,
+                occ: if i == 0 { Occ::Human } else { Occ::Ai(None) },
+                nation: (!nation.is_empty()).then(|| format!("nation_{nation}")),
+                faction: None,
+                handicap: None,
+            })
+            .collect();
+        self.session = Some(Session {
+            source: Source::SavedGame(choice),
+            rules: Vec::new(),
+            records,
+            map_teams: Vec::new(),
+            has_ffa: true,
+            format: String::new(),
+        });
+        self.launched_nation = None;
+        self.refresh(ui);
     }
 
     /// `0x68DB60(5, staging flag)`: the file dialog in its film mode, from
@@ -854,7 +1247,7 @@ impl Custom {
                 let terrain = terrain.iter().enumerate().map(|(i, v)| (names.and_then(|r| r.terrains.get(i)).map_or_else(String::new, |t| t.terrain_ids.clone()), *v)).collect();
                 NetSource::Random { rmc: rmc.clone(), size: *size, terrain, objects: objects.clone() }
             }
-            Source::Film(_) => return None,
+            Source::Film(_) | Source::SavedGame(_) => return None,
         })
     }
 
@@ -1185,6 +1578,7 @@ impl Custom {
             }
             Source::Map(m) => (LaunchType::LoadMap, m.name.clone(), m.size),
             Source::Film(f) => (LaunchType::LoadFilm, f.name.clone(), f.size),
+            Source::SavedGame(sg) => (LaunchType::LoadSavedGame, sg.name.clone(), sg.size),
         };
         // a film: the roster is the Observer header and the local player
         // (05-staging-film-loaded.png); the kingdoms only fill the preview
@@ -1285,6 +1679,9 @@ impl Custom {
                 ui.viewport_refresh("Root/StagingMenu/MapPreviewPanel/MapPreviewViewport");
             }
         }
+        // Keep SaveButton synchronized across both show() and net_set_state():
+        // enabled for single-player host, disabled in networked multiplayer.
+        ui.with_widget("StagingMenu/SaveButton", |w| w.set_enabled(!self.state.networked && self.state.local_is_host));
         // In single-player the chat log stays empty (02-custom.png), so hide its
         // scrollbar there; keep it enabled for multiplayer chat.
         if self.net_occupants.is_none() {
@@ -1305,6 +1702,23 @@ impl Custom {
         if let Some(d) = self.dialog.take() {
             self.data(ui);
             let data = self.data.as_ref().unwrap();
+            if let Dialog::SavedGame(mut sg) = d {
+                match sg.command(ui, data, cmd) {
+                    Some(SavedGameOutcome::Open) => {
+                        self.dialog = Some(Dialog::SavedGame(sg));
+                        return Some(Action::None);
+                    }
+                    Some(SavedGameOutcome::Cancelled) => return Some(Action::None),
+                    Some(SavedGameOutcome::Chosen(choice)) => {
+                        self.select_saved_game(ui, choice);
+                        return Some(Action::None);
+                    }
+                    None => {
+                        self.dialog = Some(Dialog::SavedGame(sg));
+                        return Some(Action::None);
+                    }
+                }
+            }
             let (d, out) = match d {
                 Dialog::File(mut f) => {
                     let o = f.command(ui, data, cmd);
@@ -1318,6 +1732,7 @@ impl Custom {
                     let o = f.command(ui, data, cmd);
                     (Dialog::Film(f), o)
                 }
+                Dialog::SavedGame(_) => unreachable!(),
             };
             match out {
                 Some(Outcome::Open) => {
@@ -1415,8 +1830,14 @@ impl Custom {
                 self.open_film_dialog(ui, true);
                 Some(Action::None)
             }
+            "SelectLaunchType LOAD_SAVED_GAME" => {
+                if self.net_occupants.is_none() {
+                    self.open_saved_game_dialog(ui);
+                }
+                Some(Action::None)
+            }
             c if c.starts_with("SelectLaunchType") => {
-                info!("staging: {c}: the saved game dialog is not built yet");
+                warn!("staging: unrecognized launch type command: {c}");
                 Some(Action::None)
             }
             // the exit confirmation (ui_staging_confirm_exit)
@@ -1550,7 +1971,7 @@ impl Custom {
                 self.refresh(ui);
                 Some(Action::None)
             }
-            _ => None,
+            _ => self.page_command(ui, cmd),
         }
     }
 
@@ -1746,6 +2167,27 @@ impl Custom {
         let game_seed = self.next_random() & 0xFFFF_FFFF;
         let (map_id, random) = match &s.source {
             Source::Film(_) => return None,
+            Source::SavedGame(sg) => {
+                if let Some(id) = aa_parity::playback::map_id_of(&sg.source_map) {
+                    (id, None)
+                } else if !sg.source_map.is_empty() && sg.size.0 > 0 && sg.size.1 > 0 {
+                    let params = RandomMapParams {
+                        rmc: sg.source_map.clone(),
+                        width: sg.size.0 as f32,
+                        height: sg.size.1 as f32,
+                        sides: players.len().max(2) as u32,
+                        teams: players.iter().map(|p| p.team).collect(),
+                        terrain_weights: Vec::new(),
+                        object_counts: Default::default(),
+                        heroes: 0,
+                        seed: u64::from(sg.seed.max(1)),
+                        additional_actors: Vec::new(),
+                    };
+                    (sg.source_map.clone(), Some(params))
+                } else {
+                    return None;
+                }
+            }
             Source::Map(m) => (aa_parity::playback::map_id_of(&m.path)?, None),
             Source::Random { rmc, size, terrain, objects, .. } => {
                 let params = RandomMapParams {
@@ -1815,12 +2257,28 @@ impl Custom {
 
     /// Map name, description and the local player's nation for the loading
     /// screen.
+    /// The text keys of a general's and a nation's name, and a computer
+    /// level's id, once the game's data has been read.
+    pub fn faction_name(&self, faction: &str) -> Option<&str> {
+        let data = self.data.as_ref()?;
+        data.nations.iter().flat_map(|n| &n.factions).find(|f| f.ids.eq_ignore_ascii_case(faction)).map(|f| f.name.as_str())
+    }
+
+    pub fn nation_name(&self, nation: &str) -> Option<&str> {
+        self.data.as_ref()?.nations.iter().find(|n| n.short.eq_ignore_ascii_case(nation)).map(|n| n.name.as_str())
+    }
+
+    pub fn handicap_id(&self, level: usize) -> Option<&str> {
+        self.data.as_ref()?.handicaps.get(level).map(|(id, _)| id.as_str())
+    }
+
     pub fn loading_info(&self) -> (String, String, Option<String>) {
         let Some(s) = &self.session else { return (String::new(), String::new(), None) };
         let nation = self.launched_nation.clone();
         match &s.source {
             // the title and nothing else ([O] 10-loading-after-60s.png)
             Source::Film(f) => (f.name.clone(), String::new(), None),
+            Source::SavedGame(sg) => (sg.name.clone(), sg.source_map.clone(), nation),
             Source::Map(m) => (m.name.clone(), m.description.clone(), nation),
             // the generated world's description: the RMC's (a '#' key)
             Source::Random { rmc, .. } => {
@@ -2023,5 +2481,72 @@ mod tests {
             Some(PathBuf::from("/home/tester").join("Documents").to_string_lossy().into_owned())
         );
         assert_eq!(super::unix_documents_dir(None, None), None);
+    }
+
+    #[test]
+    fn staging_saved_game_dialog_opens_lists_selects_and_launches() {
+        use aa_ui::{fs::DataRoot, layout::Screen, staging::LaunchType, state::widget_flag as wf, ui::Ui, ve::VeKind};
+        use super::{Action, Custom, FILM_FD, FILM_LIST};
+
+        let data = DataRoot::workspace_default();
+        if !data.root().is_dir() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "aa-staging-saved-game-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let synthetic_world = aa_play::World::empty(Default::default(), Default::default(), 7);
+        let rsg_a = tmp.join("Berlin MidBattle.RSG");
+        std::fs::write(&rsg_a, aa_play::saved_write::save_rsg_minimal(&synthetic_world).unwrap()).unwrap();
+        let fixture = DataRoot::reconstruction_dir()
+            .join("release/Expanded-v16.1/game/Profile/data/Save/Southern Europe.RSG");
+        if fixture.is_file() {
+            std::fs::copy(&fixture, tmp.join("Southern Europe.RSG")).unwrap();
+        }
+
+        let mut ui = Ui::new(data, Screen { width: 1280, height: 720 });
+        let mut custom = Custom::new(&DataRoot::reconstruction_dir());
+        custom.set_saved_game_dirs(vec![(tmp.clone(), false)]);
+        custom.show(&mut ui);
+
+        // SaveButton must be enabled in single-player host staging.
+        let save_btn = ui.widget_by("StagingMenu/SaveButton").expect("SaveButton");
+        assert_ne!(save_btn.flags & wf::ENABLED, 0, "SaveButton should be enabled for single-player host");
+
+        // Open the Saved Game dialog.
+        assert!(matches!(custom.command(&mut ui, "SelectLaunchType LOAD_SAVED_GAME", ""), Some(Action::None)));
+        assert!(ui.widget(FILM_FD).is_some(), "StagingFileLoadSavedDialog should be mounted");
+        let entries = ui.listbox_entries(FILM_LIST);
+        assert!(!entries.is_empty(), "Saved Game dialog must list .RSG files");
+
+        // Select row 0 and verify preview text is populated.
+        assert!(matches!(custom.command(&mut ui, "Select 0", ""), Some(Action::None)));
+        let preview_path = format!("{FILM_FD}/MapPreviewPanel/MapPreviewViewport/ItemPanel/MapPreviewLabel");
+        let VeKind::Label(preview_label) = &ui.widget(&preview_path).unwrap().sub_ve.as_ref().unwrap().kind else {
+            panic!("expected MapPreviewLabel");
+        };
+        assert!(preview_label.text.contains("Battle Time:"), "preview: {}", preview_label.text);
+
+        // Commit selection: dialog closes, Staging switches to LaunchType::LoadSavedGame.
+        assert!(matches!(custom.command(&mut ui, "Commit", ""), Some(Action::None)));
+        assert!(ui.widget(FILM_FD).is_none(), "dialog should close on Commit");
+        assert_eq!(custom.state.launch_type, LaunchType::LoadSavedGame);
+        assert!(custom.saved_game().is_some(), "custom.saved_game() must hold the chosen save");
+
+        // Clicking StagingLaunch produces Action::Launch for the chosen saved game.
+        assert!(matches!(custom.command(&mut ui, "StagingLaunch", ""), Some(Action::Launch)));
+
+        // Multiplayer staging disables SaveButton.
+        let mut mp_state = custom.state.clone();
+        mp_state.networked = true;
+        custom.net_set_state(&mut ui, mp_state);
+        let save_btn_mp = ui.widget_by("StagingMenu/SaveButton").expect("SaveButton");
+        assert_eq!(save_btn_mp.flags & wf::ENABLED, 0, "SaveButton should be disabled in multiplayer");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

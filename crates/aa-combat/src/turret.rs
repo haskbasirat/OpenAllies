@@ -21,7 +21,7 @@
 //! (tests/native_turret_turn.rs).
 use crate::{Error, Result, constructors::OwnedPerformer, constructors::Turret};
 use aa_body::F32;
-use aa_numeric::{Fast, Precision};
+use aa_numeric::{Fast, Precision, math};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::sync::OnceLock;
@@ -68,7 +68,7 @@ pub struct AtanTable {
 
 /// `0x408DE0` for the static table: entry `i` is the binary32 store of the
 /// x87 `fpatan` (`0x409000`, unaffected by precision control) of the exact
-/// binary32 `i * 100 / 16384`. The host binary64 arctangent stands in for the
+/// binary32 `i * 100 / 16384`. The binary64 arctangent stands in for the
 /// extended one: the oracle test proves every entry equal to the native table
 /// and that each lies far enough from a binary32 rounding boundary for any
 /// faithful arctangent to give the same store.
@@ -76,7 +76,7 @@ pub fn build_table() -> AtanTable {
     let entries = (0..TABLE_COUNT)
         .map(|i| {
             let x = f64::from(i) * 100.0 / f64::from(TABLE_COUNT);
-            F32((x.atan() as f32).to_bits())
+            F32((math::atan(x) as f32).to_bits())
         })
         .collect();
     AtanTable {

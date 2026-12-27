@@ -13,6 +13,7 @@ use super::data::{BiomeDef, BlobDef, BrushDef, BrushKind, RmcDef, RmgData, Strea
 use super::grid::{Batch, World};
 use super::height::{Map, Setter};
 use super::rng::Rng;
+use aa_numeric::math;
 
 /// `0x9FC0BC`, binary32 0.0001.
 const EPS: f32 = f32::from_bits(0x38D1_B717);
@@ -708,7 +709,7 @@ fn paint_streaks(world: &mut World, data: &RmgData, biome: &BiomeDef, rng: &mut 
             if short <= EPS {
                 start = end;
                 let a = (rng.at(0x597D8C).unit_d() * f64::from(aspan) + f64::from(streak.angle[0])) * f64::from(f32::from_bits(0x3C8E_FA35));
-                let (s, c) = a.sin_cos();
+                let (s, c) = math::sin_cos(a);
                 let nx = (f64::from(dir_v[1]) * s + c * f64::from(dir_v[0])) as f32;
                 let ny_d = c * f64::from(dir_v[1]) - s * f64::from(dir_v[0]);
                 let ny = ny_d as f32;

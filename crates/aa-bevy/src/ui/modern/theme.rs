@@ -148,12 +148,18 @@ pub struct ModernFonts {
     pub text_semibold: Handle<Font>,
     pub mono_regular: Handle<Font>,
     pub mono_medium: Handle<Font>,
+    /// Poltawski Nowy: names, headings and figures. One file with every weight.
+    pub show: Handle<Font>,
+    /// Cabin: every other word, also one file with every weight.
+    pub words: Handle<Font>,
 }
 
 impl ModernFonts {
     pub fn load(fonts: &mut Assets<Font>) -> Self {
         let add = |fonts: &mut Assets<Font>, bytes: &'static [u8]| fonts.add(Font::from_bytes(bytes.to_vec()));
         Self {
+            show: add(fonts, include_bytes!("../../../../aa-launcher/assets/fonts/poltawski-nowy.ttf")),
+            words: add(fonts, include_bytes!("../../../../aa-launcher/assets/fonts/cabin.ttf")),
             display_bold: add(fonts, include_bytes!("../../../../aa-launcher/assets/fonts/aax-display-bold.ttf")),
             display_extrabold: add(fonts, include_bytes!("../../../../aa-launcher/assets/fonts/aax-display-extrabold.ttf")),
             text_regular: add(fonts, include_bytes!("../../../../aa-launcher/assets/fonts/aax-text-regular.ttf")),
@@ -404,6 +410,50 @@ pub fn parse_inline_glyph_spans(raw: &str) -> Vec<Result<String, InlineGlyph>> {
     }
     flush(&mut buf, &mut out);
     out
+}
+
+/// Whether a map calls a side by this word because nobody gave it a name:
+/// "kingdom_1", "team_0", "independent_2".
+pub fn is_map_word(word: &str) -> bool {
+    word.split_once('_').is_some_and(|(kind, n)| {
+        ["kingdom", "team", "independent"].iter().any(|k| kind.eq_ignore_ascii_case(k)) && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+/// A text with such words said in plain ones.
+pub fn say_map_words(text: &str, say: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let inside = |c: char| c.is_alphanumeric() || c == '_';
+        let end = rest.find(|c| !inside(c)).unwrap_or(rest.len());
+        if end == 0 {
+            let c = rest.chars().next().unwrap_or_default();
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+            continue;
+        }
+        let word = &rest[..end];
+        match is_map_word(word).then(|| say(word)).flatten() {
+            Some(plain) => out.push_str(&plain),
+            None => out.push_str(word),
+        }
+        rest = &rest[end..];
+    }
+    out
+}
+
+#[cfg(test)]
+mod map_words {
+    use super::*;
+
+    #[test]
+    fn a_side_without_a_name_is_said_in_plain_words() {
+        let say = |w: &str| (w == "kingdom_1").then(|| "Germany".to_string());
+        assert_eq!(say_map_words("kingdom_1 has lost a Bunker.", say), "Germany has lost a Bunker.");
+        assert_eq!(say_map_words("Anna's kingdom_12, \u{e9}t\u{e9}", say), "Anna's kingdom_12, \u{e9}t\u{e9}");
+        assert!(is_map_word("team_0") && !is_map_word("team_") && !is_map_word("Kingdom of 1") && !is_map_word("steam_1"));
+    }
 }
 
 pub fn strip_legacy_markup(raw: &str) -> String {

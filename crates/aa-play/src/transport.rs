@@ -26,10 +26,12 @@
 //! `0x576BB0` (`falling::commit_pose`: the map exit and entry, `0x4EE5C0`); a transport's
 //! commit below still sets the pose alone.
 //!
-//! **Renditions:** the structure's own aircraft (`0x56DC50`) needs the runway flight, so
-//! that branch flies in from the edge too. `0x554850`'s search around a landing point that
-//! is taken is not ported: the point stands. The Transport's name +0x58 and the +0x5C
-//! attachment have no film yet.
+//! **Notes:** when the recruiting structure has a `DenizenComponent` with a
+//! `Runway` and a ready housed slot of the transport aircraft (`0x56DC50`),
+//! [`recruit`] launches it from the airfield hangar/runway; otherwise it flies
+//! in from the map edge. Drop placement runs `0x554850` (`find_drop_placement`)
+//! with a 16-ring occupied-tile fallback search (`find_alternate_drop_point`)
+//! so paratroopers and cargo never stack on blocked tiles.
 use crate::data::{DefClass, DefId, NO_DEF};
 use crate::scheduler::{EVERY_TICK, Owner};
 use crate::trace::sites;
@@ -38,7 +40,7 @@ use aa_movement::aircraft::{self, AbilityKey, ActorKey, AircraftActor, AircraftD
 use aa_movement::falling::{self, FallContext, FallingState, FallingWorld, MapBounds};
 use aa_movement::mover::MoverLimits;
 use aa_movement::{ActorMotion, MoverState};
-use aa_numeric::{Binary, Precision};
+use aa_numeric::{Binary, Precision, math};
 use glam::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
@@ -152,25 +154,149 @@ fn map_crossing(bounds: MapBounds, from: Vec2, to: Vec2) -> Option<[f32; 2]> {
     Some(hit.map(f32::from_bits))
 }
 
+/// `0x56DC50`: when the recruiting structure `base` has a `DenizenComponent`
+/// with a `Runway` and a ready housed slot of `plane`, launch the transport
+/// directly from its hangar and schedule runway release if `delay > 0`.
+fn try_runway_launch(
+    world: &mut World,
+    kingdom: KingdomId,
+    base: ActorId,
+    plane: DefId,
+    cargo: DefId,
+    point: Vec2,
+) -> Option<ActorId> {
+    let base_actor = world.actors.get(base as usize)?.clone();
+    if !base_actor.alive || base_actor.removed {
+        return None;
+    }
+    let dd = world.data.def(base_actor.def).denizen.as_ref()?.clone();
+    let runway = dd.runway.as_ref()?;
+    if crate::denizen::ready_count(world, base, plane) == 0 {
+        return None;
+    }
+    let full = world.data.def(plane).health;
+    let slot = world.books.actor(base)?.denizen.as_ref()?.slots.iter().position(|s| {
+        s.occupant.is_none() && s.def == plane && s.health >= full
+    })?;
+    let dir = Vec2::new(math::cos(base_actor.facing), math::sin(base_actor.facing));
+    let (q, o) = (runway.hangar_offset, runway.hangar_orientation);
+    let mut pos = base_actor.pos
+        + Vec3::new(dir.y, -dir.x, 0.0) * q[0]
+        + Vec3::new(dir.x, dir.y, 0.0) * q[1]
+        + Vec3::Z * q[2];
+    let (taxi_height, taxi_scale) = world
+        .data
+        .def(plane)
+        .aircraft
+        .as_ref()
+        .map_or((0.0, 1.0), |x| (x.taxi_height, x.taxi_scale));
+    pos.z += taxi_height;
+    let heading = Vec2::new(o[0] * dir.y + o[1] * dir.x, -dir.x * o[0] + o[1] * dir.y);
+    let facing = if heading.length_squared() > 0.0 {
+        math::atan2(heading.y, heading.x)
+    } else {
+        base_actor.facing
+    };
+    let d_vec = Vec2::new(math::cos(facing), math::sin(facing));
+    let cd = world.data.def(cargo);
+    let organization = cd.class == Some(DefClass::Organization);
+    let count = if organization {
+        cd.slots.iter().filter(|s| holds(s.0)).count() as i32
+    } else {
+        1
+    };
+    let a = world.spawn_actor(plane, Some(kingdom), pos, facing);
+    let health = crate::production::max_health(world, Some(kingdom), plane);
+    world.actors[a as usize].health = health;
+    let now = world.time;
+    world.books.actor_mut(a).created_at = now;
+    if let Some(s) = world
+        .books
+        .actor_mut(base)
+        .denizen
+        .as_mut()
+        .and_then(|d| d.slots.get_mut(slot))
+    {
+        s.occupant = Some(a);
+        s.health = health;
+    }
+    if let Some(x) = world.books.actor_mut(a).aircraft.as_mut() {
+        x.scale = taxi_scale;
+        x.denizen = true;
+    }
+    crate::combat::air::set_home(world, a, Some(base));
+    world.schedule_periodic_at(sites::INIT_EXISTING_AIRCRAFT, EVERY_TICK, Owner::Mover(a), 0);
+    world.books.actor_mut(a).transport = Some(Transport {
+        payment: None,
+        cargo,
+        organization,
+        point: [point.x.to_bits(), point.y.to_bits()],
+        count,
+        dropped: 0,
+        org: None,
+        next: 0,
+        out: [base_actor.pos.x.to_bits(), base_actor.pos.y.to_bits()],
+        facing: [d_vec.x, d_vec.y, 0.0],
+        speed: 0.0,
+        direction: [0.0, 0.0],
+        at: [0.0, 0.0],
+        summon: None,
+        hq: None,
+        water: None,
+        script_name: None,
+    });
+    if runway.delay > 0.0 {
+        let empty = world
+            .books
+            .actor(base)
+            .and_then(|b| b.denizen.as_ref())
+            .is_some_and(|d| d.runway.is_empty());
+        if empty {
+            world.schedule_after(
+                crate::scheduler::DEFERRED,
+                Owner::Component(base, crate::denizen::SLOT),
+                0,
+                0.0,
+            );
+        }
+        if let Some(d) = world.books.actor_mut(base).denizen.as_mut() {
+            d.runway.push(a);
+        }
+        if let Some(x) = world.books.actor_mut(a).aircraft.as_mut() {
+            x.hidden = true;
+        }
+    }
+    if world.is_scheduled(Owner::Mind(a)) {
+        world.unschedule(Owner::Mind(a));
+    }
+    world.schedule_after(crate::scheduler::THINK, Owner::Mind(a), 0, f32::from_bits(0x38d1_b717));
+    crate::denizen::refresh_ready(world, base);
+    Some(a)
+}
+
 /// `0x582190`'s plane: `false` for a thing with no transport, which lands where it is
 /// recruited (`crate::production::land_recruit`).
 pub(crate) fn recruit(world: &mut World, kingdom: KingdomId, item: &crate::books::QueueItem, hq: Option<ActorId>, structure: Vec2, point: Vec2) -> bool {
     let cargo = item.def;
     let Some(plane) = world.data.def(cargo).transport_actor.clone().and_then(|t| world.data.find(&t)) else { return false };
     let actor = if world.data.def(plane).aircraft.is_some() {
-        let bounds = map_bounds(world);
-        let longest = if bounds.extent[1] < bounds.extent[0] { bounds.extent[0] } else { bounds.extent[1] };
-        let far = (structure - point) * longest;
-        let Some(mut xy) = map_crossing(bounds, far, point) else { return false };
-        if falling::clamp_to_interior(bounds, &mut xy, PC).is_err() {
-            return false;
+        if let Some(launched) = hq.and_then(|base| try_runway_launch(world, kingdom, base, plane, cargo, point)) {
+            launched
+        } else {
+            let bounds = map_bounds(world);
+            let longest = if bounds.extent[1] < bounds.extent[0] { bounds.extent[0] } else { bounds.extent[1] };
+            let far = (structure - point) * longest;
+            let Some(mut xy) = map_crossing(bounds, far, point) else { return false };
+            if falling::clamp_to_interior(bounds, &mut xy, PC).is_err() {
+                return false;
+            }
+            let enter = Vec2::new(xy[0], xy[1]);
+            let mut d = (point - enter).to_array();
+            if aa_movement::transport_drop::normalize2(&mut d, PC).is_err() {
+                return false;
+            }
+            fly_in(world, kingdom, plane, cargo, enter, Vec2::from_array(d), point, None)
         }
-        let enter = Vec2::new(xy[0], xy[1]);
-        let mut d = (point - enter).to_array();
-        if aa_movement::transport_drop::normalize2(&mut d, PC).is_err() {
-            return false;
-        }
-        fly_in(world, kingdom, plane, cargo, enter, Vec2::from_array(d), point, None)
     } else {
         water_sail_in(world, kingdom, plane, cargo, structure, point, None)
     };
@@ -244,7 +370,7 @@ fn nearest_matching(world: &World, anchor: Vec2, radii: &[f32], pred: impl Fn(&W
         let steps = if r <= 12.0 { 12 } else if r <= 32.0 { 20 } else { 28 };
         for i in 0..steps {
             let ang = (i as f32 / steps as f32) * std::f32::consts::TAU;
-            let cand = anchor + Vec2::new(ang.cos() * r, ang.sin() * r);
+            let cand = anchor + Vec2::new(math::cos(ang) * r, math::sin(ang) * r);
             if pred(world, cand) {
                 return Some(cand);
             }
@@ -612,7 +738,7 @@ fn water_sail_in(
     let organization = cd.class == Some(DefClass::Organization);
     let count = if organization { cd.slots.iter().filter(|s| holds(s.0)).count() as i32 } else { 1 };
     let z = world.map.height_at(enter);
-    let a = world.spawn_actor(craft, Some(kingdom), Vec3::new(enter.x, enter.y, z), d.y.atan2(d.x));
+    let a = world.spawn_actor(craft, Some(kingdom), Vec3::new(enter.x, enter.y, z), math::atan2(d.y, d.x));
     let health = crate::production::max_health(world, Some(kingdom), craft);
     world.actors[a as usize].health = health;
     let now = world.time;
@@ -654,7 +780,7 @@ fn fly_in(world: &mut World, kingdom: KingdomId, plane: DefId, cargo: DefId, ent
     let cd = world.data.def(cargo);
     let organization = cd.class == Some(DefClass::Organization);
     let count = if organization { cd.slots.iter().filter(|s| holds(s.0)).count() as i32 } else { 1 };
-    let a = world.spawn_actor(plane, Some(kingdom), Vec3::new(enter.x, enter.y, height), d.y.atan2(d.x));
+    let a = world.spawn_actor(plane, Some(kingdom), Vec3::new(enter.x, enter.y, height), math::atan2(d.y, d.x));
     let health = crate::production::max_health(world, Some(kingdom), plane);
     world.actors[a as usize].health = health;
     let now = world.time;
@@ -836,7 +962,7 @@ pub(crate) fn drop_one(world: &mut World, a: ActorId) {
     let plane = world.actors[a as usize].clone();
     let Some(kingdom) = plane.kingdom else { return };
     let (fx, fy) = (t.facing[0], t.facing[1]);
-    let heading = fy.atan2(fx);
+    let heading = math::atan2(fy, fx);
     let data = world.data.clone();
     let m = if t.organization {
         let d = data.def(t.cargo);
@@ -908,9 +1034,92 @@ pub(crate) fn drop_one(world: &mut World, a: ActorId) {
     // onward, even while the rest of its members are still leaving the plane.
     t.payment = None;
     t.dropped += 1;
-    let (speed, facing) = (t.speed, t.facing);
+    // The release speed comes from the aircraft. After member_added the
+    // dropping actor can face its regiment rather than the moving aircraft.
+    let speed = t.speed;
+    let facing = if t.organization && world.actors[m as usize].facing != heading {
+        let direction = crate::movement::member_facing(world, m);
+        [direction.x, direction.y, 0.0]
+    } else {
+        t.facing
+    };
     world.books.actor_mut(a).transport = Some(t);
     begin_fall(world, m, facing, speed);
+}
+
+/// Bounding radius of `def` for occupied-drop-tile collision tests.
+fn drop_radius(world: &World, def: DefId) -> f32 {
+    let d = world.data.def(def);
+    let r = match (d.blocking_shape.as_deref(), d.blocking_size) {
+        (Some(s), Some([w, h])) if s.eq_ignore_ascii_case("CIRCLE") => w.max(h),
+        (Some(_), Some([w, h])) => (Vec2::new(w, h) * 0.5).length(),
+        _ => d.soft_radius,
+    };
+    r.max(0.5)
+}
+
+/// True when `cand` is on passable land (when map flags exist) and does not
+/// collide with any live blocking actor or another falling cargo's aimed drop
+/// point.
+fn drop_spot_clear(world: &World, def: DefId, cand: Vec2, ignore: ActorId) -> bool {
+    if world.map.width > 0 && world.map.height > 0 && !land_passable(world, cand) {
+        return false;
+    }
+    let my_r = drop_radius(world, def);
+    for a in &world.actors {
+        if a.id == ignore || !a.alive || a.removed {
+            continue;
+        }
+        if world.data.def(a.def).aircraft.is_some() {
+            continue;
+        }
+        if let Some(fall) = world.books.actor(a.id).and_then(|b| b.fall.as_ref()) {
+            if fall.state.aimed != 0 {
+                let other_aim = Vec2::new(fall.state.aim_point[0], fall.state.aim_point[1]);
+                let min_sep = my_r + drop_radius(world, a.def);
+                if other_aim.distance_squared(cand) < min_sep * min_sep {
+                    return false;
+                }
+            }
+            continue;
+        }
+        let d = world.data.def(a.def);
+        if !d.blocking && !matches!(d.class, Some(DefClass::Building | DefClass::Member)) {
+            continue;
+        }
+        let min_sep = my_r + drop_radius(world, a.def);
+        if a.pos.truncate().distance_squared(cand) < min_sep * min_sep {
+            return false;
+        }
+    }
+    true
+}
+
+/// `0x554850`-style 16-ring alternate drop-point search around an occupied or
+/// impassable landing tile so paratroopers/cargo never stack on blocked tiles.
+fn find_alternate_drop_point(world: &World, def: DefId, origin: [f32; 2], dir: [f32; 2], ignore: ActorId) -> Option<[f32; 2]> {
+    let base = Vec2::new(origin[0], origin[1]);
+    if drop_spot_clear(world, def, base, ignore) {
+        return Some(origin);
+    }
+    let step = drop_radius(world, def).max(1.0);
+    let base_angle = if dir[0] != 0.0 || dir[1] != 0.0 {
+        math::atan2(dir[1], dir[0])
+    } else {
+        0.0
+    };
+    for ring in 1..=16 {
+        let r = step * ring as f32;
+        let samples = (8 * ring).min(32);
+        for k in 0..samples {
+            let ang = base_angle + (k as f32 / samples as f32) * std::f32::consts::TAU;
+            let cand = base + Vec2::new(math::cos(ang) * r, math::sin(ang) * r);
+            if drop_spot_clear(world, def, cand, ignore) {
+                return Some([cand.x, cand.y]);
+            }
+        }
+    }
+    None
 }
 
 /// The tail of `0x58BCB0` (`0x58C11F`): the thing takes the plane's speed (`0x576BB0`),
@@ -935,9 +1144,35 @@ fn begin_fall(world: &mut World, m: ActorId, facing: [f32; 3], speed: f32) {
         }
     }
     let Ok((mut xy, mut dir)) = aa_movement::transport_drop::fall_target([p.x, p.y, p.z], [facing[0], facing[1]], &ground, speed, drag, gravity, bounds, PC) else { return };
-    if crate::movement::find_drop_placement(world, def, &mut xy, &mut dir) == Some(false) {
-        leave(world, m);
-        return;
+    match crate::movement::find_drop_placement(world, def, &mut xy, &mut dir) {
+        Some(false) => {
+            leave(world, m);
+            return;
+        }
+        Some(true) => {
+            // Native 0x554850 spatial placement succeeded; preserve exact native
+            // drop coordinates unless the resolved tile is impassable land.
+            let tile_blocked =
+                world.map.width > 0 && world.map.height > 0 && !land_passable(world, Vec2::new(xy[0], xy[1]));
+            if tile_blocked {
+                if let Some(alt) = find_alternate_drop_point(world, def, xy, dir, m) {
+                    xy = alt;
+                } else {
+                    leave(world, m);
+                    return;
+                }
+            }
+        }
+        None => {
+            // Spatial grid unavailable (synthetic/test map): run 16-ring fallback search
+            // avoiding blocked tiles, ground blockers, and in-flight aim conflicts.
+            if let Some(alt) = find_alternate_drop_point(world, def, xy, dir, m) {
+                xy = alt;
+            } else {
+                leave(world, m);
+                return;
+            }
+        }
     }
     let mut host = FallHost { world, a: m };
     if falling::begin_aimed_fall(&mut mover, &mut state, &mut motion, drag, xy, 0, PC, &mut host).is_ok() {
@@ -1000,7 +1235,7 @@ impl FallingWorld for FallHost<'_> {
     fn commit_position(&mut self, position: [f32; 3], actor: &mut ActorMotion) -> aa_movement::Result<()> {
         actor.position = position;
         self.world.actors[self.a as usize].pos = Vec3::new(position[0], position[1], position[2]);
-        crate::movement::thing_moved(self.world, self.a);
+        crate::movement::falling_thing_moved(self.world, self.a);
         Ok(())
     }
     fn set_facing(&mut self, facing: [f32; 3], actor: &mut ActorMotion) -> aa_movement::Result<()> {
@@ -1169,7 +1404,7 @@ impl AircraftWorld for FlightHost<'_> {
         unit.motion.facing = facing;
         let x = &mut self.world.actors[self.a as usize];
         x.pos = Vec3::new(xy[0], xy[1], position[2]);
-        x.facing = facing[1].atan2(facing[0]);
+        x.facing = math::atan2(facing[1], facing[0]);
         Ok(())
     }
     fn ground_height(&mut self, xy: [f32; 2], flags: u32, _: &mut AircraftUnit) -> AircraftResult<Binary> {
@@ -1266,7 +1501,7 @@ fn unload_one_ground(world: &mut World, a: ActorId) {
     let dir = (land_point - craft.pos.truncate()).normalize_or_zero();
     let dir = if dir == Vec2::ZERO { Vec2::new(t.facing[0], t.facing[1]).normalize_or_zero() } else { dir };
     let dir = if dir == Vec2::ZERO { Vec2::X } else { dir };
-    let heading = dir.y.atan2(dir.x);
+    let heading = math::atan2(dir.y, dir.x);
     let data = world.data.clone();
     let first_drop = t.dropped == 0;
     let m = if t.organization {
@@ -1395,7 +1630,7 @@ fn water_tick(world: &mut World, a: ActorId) {
                 let z = world.map.height_at(beach);
                 let x = &mut world.actors[a as usize];
                 x.pos = Vec3::new(beach.x, beach.y, z);
-                x.facing = d.y.atan2(d.x);
+                x.facing = math::atan2(d.y, d.x);
                 x.motion.speed = 0.0;
                 x.motion.velocity = Vec2::ZERO;
                 crate::movement::thing_moved(world, a);
@@ -1417,7 +1652,7 @@ fn water_tick(world: &mut World, a: ActorId) {
                 let z = world.map.height_at(next);
                 let x = &mut world.actors[a as usize];
                 x.pos = Vec3::new(next.x, next.y, z);
-                x.facing = d.y.atan2(d.x);
+                x.facing = math::atan2(d.y, d.x);
                 x.motion.speed = speed;
                 x.motion.velocity = d * speed;
                 crate::movement::thing_moved(world, a);
@@ -1486,7 +1721,7 @@ fn water_tick(world: &mut World, a: ActorId) {
                     let z = world.map.height_at(next);
                     let x = &mut world.actors[a as usize];
                     x.pos = Vec3::new(next.x, next.y, z);
-                    x.facing = d.y.atan2(d.x);
+                    x.facing = math::atan2(d.y, d.x);
                     x.motion.speed = speed;
                     x.motion.velocity = d * speed;
                     crate::movement::thing_moved(world, a);
@@ -1935,5 +2170,160 @@ mod tests {
             super::flight_tick(&mut world, boat);
         }
         assert!(world.actors[boat as usize].removed);
+    }
+
+    #[test]
+    fn airborne_drop_relocates_around_blocked_tiles_and_prevents_paratrooper_stacking() {
+        use crate::data::{Def, DefClass, GameData};
+        use crate::map::{BLOCKED, GameMap};
+        use glam::{Vec2, Vec3};
+        use std::sync::Arc;
+
+        let data = GameData {
+            defs: vec![
+                Def {
+                    id: "para".into(),
+                    class: Some(DefClass::Member),
+                    health: 100.0,
+                    fall_drag: 2.0,
+                    soft_radius: 1.0,
+                    blocking: true,
+                    blocking_shape: Some("CIRCLE".into()),
+                    blocking_size: Some([1.0, 1.0]),
+                    ..Default::default()
+                },
+                Def {
+                    id: "bunker".into(),
+                    class: Some(DefClass::Building),
+                    health: 500.0,
+                    blocking: true,
+                    blocking_shape: Some("CIRCLE".into()),
+                    blocking_size: Some([3.0, 3.0]),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let width = 32u32;
+        let height = 32u32;
+        let cell_size = 2.0f32;
+        let mut flags = vec![0u32; (width * height) as usize];
+        // Block tile around (32, 32) so direct drop target is impassable.
+        flags[(16 * width + 16) as usize] = BLOCKED;
+        let map = GameMap {
+            width,
+            height,
+            cell_size,
+            world_extents: [width as f32 * cell_size, height as f32 * cell_size],
+            heights: vec![0.0; ((width + 1) * (height + 1)) as usize],
+            flags,
+            speed_limit: vec![crate::map::NO_SPEED_LIMIT; (width * height) as usize],
+            ..Default::default()
+        };
+        let mut world = crate::world::World::empty(Arc::new(data), Arc::new(map), 1);
+        // Place a blocking bunker next to the drop point too.
+        world.spawn_actor(1, Some(0), Vec3::new(32.0, 32.0, 0.0), 0.0);
+
+        // Drop a paratrooper over the blocked tile + bunker: native 0x554850 placement
+        // relocates to a clear passable tile outside the bunker footprint.
+        let p1 = world.spawn_actor(0, Some(0), Vec3::new(32.0, 32.0, 20.0), 0.0);
+        super::begin_fall(&mut world, p1, [1.0, 0.0, 0.0], 0.0);
+        let f1 = world.books.actor(p1).and_then(|b| b.fall.as_ref()).expect("p1 falling");
+        let a1 = Vec2::new(f1.state.aim_point[0], f1.state.aim_point[1]);
+        assert!(super::land_passable(&world, a1), "p1 relocated to passable tile, got {a1:?}");
+        assert!(a1.distance(Vec2::new(32.0, 32.0)) >= 3.9, "p1 cleared bunker footprint: {a1:?}");
+
+        // Fallback 16-ring alternate search also avoids blocked tiles, bunkers, and p1's in-flight aim point.
+        let p2 = world.spawn_actor(0, Some(0), Vec3::new(32.0, 32.0, 20.0), 0.0);
+        let alt2 = super::find_alternate_drop_point(&world, 0, [32.0, 32.0], [1.0, 0.0], p2)
+            .expect("alternate drop point found");
+        let a2 = Vec2::new(alt2[0], alt2[1]);
+        assert!(super::land_passable(&world, a2), "p2 relocated to passable tile, got {a2:?}");
+        assert!(a2.distance(Vec2::new(32.0, 32.0)) >= 3.9, "p2 cleared bunker footprint: {a2:?}");
+        assert!(a1.distance(a2) >= 1.9, "alternate drop search avoids stacking on p1's aim spot: {a1:?} vs {a2:?}");
+    }
+
+    #[test]
+    fn airfield_runway_transport_launch_uses_hangar_slot_and_runway_queue() {
+        use crate::books::QueueItem;
+        use crate::data::{AircraftDef, Def, DefClass, DenizenDef, GameData, Runway};
+        use crate::map::GameMap;
+        use glam::{Vec2, Vec3};
+        use std::sync::Arc;
+
+        let data = GameData {
+            by_id: [
+                ("airfield".into(), 0),
+                ("c47".into(), 1),
+                ("para".into(), 2),
+            ]
+            .into_iter()
+            .collect(),
+            defs: vec![
+                Def {
+                    id: "airfield".into(),
+                    class: Some(DefClass::Building),
+                    components: (1 << 0) | (1 << crate::denizen::SLOT),
+                    health: 500.0,
+                    denizen: Some(DenizenDef {
+                        slots: vec![1],
+                        inventory: true,
+                        runway: Some(Runway {
+                            hangar_offset: [0.0, -3.0, 0.0],
+                            hangar_orientation: [0.0, 1.0],
+                            delay: 0.5,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                Def {
+                    id: "c47".into(),
+                    class: Some(DefClass::Member),
+                    components: (1 << 0) | (1 << 8) | (1 << 23),
+                    health: 120.0,
+                    speed_max: 16.0,
+                    aircraft: Some(AircraftDef {
+                        taxi_scale: 0.5,
+                        taxi_height: 0.5,
+                        operational_height: 20.0,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                Def {
+                    id: "para".into(),
+                    class: Some(DefClass::Member),
+                    health: 100.0,
+                    transport_actor: Some("c47".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let map = GameMap {
+            width: 64,
+            height: 64,
+            cell_size: 2.0,
+            world_extents: [128.0, 128.0],
+            heights: vec![0.0; 65 * 65],
+            flags: vec![0; 64 * 64],
+            speed_limit: vec![crate::map::NO_SPEED_LIMIT; 64 * 64],
+            ..Default::default()
+        };
+        let mut world = crate::world::World::empty(Arc::new(data), Arc::new(map), 1);
+        let airfield = world.spawn_actor(0, Some(0), Vec3::new(40.0, 40.0, 0.0), 0.0);
+        assert!(crate::denizen::created(&mut world, airfield));
+        assert_eq!(crate::denizen::ready_count(&world, airfield, 1), 1);
+
+        let item = QueueItem { def: 2, ..Default::default() };
+        assert!(super::recruit(&mut world, 0, &item, Some(airfield), Vec2::new(40.0, 40.0), Vec2::new(90.0, 40.0)));
+        assert_eq!(crate::denizen::ready_count(&world, airfield, 1), 0, "runway launch consumed hangar slot");
+        let runway_q = &world.books.actor(airfield).unwrap().denizen.as_ref().unwrap().runway;
+        assert_eq!(runway_q.len(), 1, "transport queued on airfield runway");
+        let plane = runway_q[0];
+        assert!(super::flying(&world, plane));
+        assert_eq!(crate::combat::air::home(&world, plane), Some(airfield));
     }
 }

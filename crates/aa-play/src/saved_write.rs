@@ -61,14 +61,18 @@
 //! battle cannot be saved from `aa-play` yet: these chunks taken from the map would
 //! load as the battle's start, not as it stands.
 
-use aa_mapworld::actor_payload::{ActorPayload, ActorTail, CountedList, PropertiesPayload, UpdatablePayload};
-use aa_mapworld::inventory::ObjectState;
-use aa_mapworld::saved_components::{SavedComponent, StructurePayload};
-use aa_mapworld::saved_world::{DamageRecord, SavedOrganization, SavedProperty, SavedQueueItem, SavedThing};
+use aa_mapworld::actor_payload::{ActorLists, ActorPayload, ActorTail, CountedList, PresentString, PresentWord, PropertiesPayload, UpdatablePayload};
+use aa_mapworld::inventory::{ActorPrefix, ByteSpan, ObjectState};
+use aa_mapworld::saved_components::{
+    BodyPayload, SavedComponent, StructurePayload, SupplyPayload,
+};
+use aa_mapworld::saved_world::{DamageRecord, SavedAircraft, SavedOrganization, SavedProperty, SavedQueueItem, SavedThing};
 use aa_mapworld::kingdoms::{
-    AbilityState, Commander, KingdomPayload, Kingdoms, PropertyState, ReferenceWord, StrategicState, TeamRecord, Teams,
+    AbilityState, AiState, Commander, KingdomPayload, Kingdoms, PropertyState, ReferenceWord,
+    StrategicEntry, StrategicState, TacticalState, TeamRecord, Teams,
 };
 use aa_mapworld::recruitment::{ItemState, Recruitment};
+use aa_mapworld::terrain::TerrainChunk;
 use aa_mapworld::{Chunk, IdManagerState, Inventory, MapArchive, Placement, ThingState, WorldState};
 
 /// The chunks of a saved battle outside the campaign in the order the original
@@ -459,6 +463,812 @@ impl TeamsChunk {
             }
         }
         out.0
+    }
+
+    /// Update each saved team's member kingdom handle list (`words_4c`) from `world`
+    /// when membership changed since load, preserving untouched bytes verbatim.
+    pub fn of_world(&self, world: &crate::world::World) -> Self {
+        let mut out = self.clone();
+        for (team_idx, (_, team)) in out.slots.iter_mut().enumerate() {
+            let Some(saved) = team.as_mut() else { continue };
+            let live_members: Vec<u32> = world
+                .kingdoms
+                .iter()
+                .filter(|k| !k.independent && k.team == team_idx as u32)
+                .filter_map(|k| {
+                    world
+                        .ids
+                        .kingdom_slot(k.id)
+                        .and_then(|slot| world.map.slots.get(slot))
+                        .and_then(|s| s.serialized_id)
+                })
+                .collect();
+            if !live_members.is_empty() && live_members != saved.record.words_4c {
+                saved.record.words_4c = live_members;
+            }
+        }
+        out
+    }
+
+    /// Synthesize a valid native `TEAMS` chunk from `world.kingdoms` when no base
+    /// `TEAMS` chunk is available (e.g., [`save_rsg_minimal`]).
+    pub fn from_world(world: &crate::world::World) -> Self {
+        let max_team = world
+            .kingdoms
+            .iter()
+            .filter(|k| !k.independent)
+            .map(|k| k.team as usize)
+            .max();
+        let Some(max_team) = max_team else {
+            return Self { slots: Vec::new() };
+        };
+        let mut slots = Vec::with_capacity(max_team + 1);
+        for t in 0..=max_team {
+            let team_name = world
+                .map
+                .teams
+                .get(t)
+                .cloned()
+                .unwrap_or_else(|| format!("team_{t}"));
+            let serialized_id = world.map.team_ids.get(t).copied().unwrap_or(0);
+            let members: Vec<u32> = world
+                .kingdoms
+                .iter()
+                .filter(|k| !k.independent && k.team == t as u32)
+                .filter_map(|k| {
+                    world
+                        .ids
+                        .kingdom_slot(k.id)
+                        .and_then(|slot| world.map.slots.get(slot))
+                        .and_then(|s| s.serialized_id)
+                })
+                .collect();
+            let record = TeamRecord {
+                source_span: ByteSpan { offset: 0, length: 0 },
+                definition_id_utf16: units("template_team"),
+                serialized_id,
+                thing: ThingState {
+                    version: 2,
+                    name_utf16: units(&team_name),
+                    word_1c: 0,
+                    position_bits: [0; 3],
+                    facing_bits: [0, 0x3f80_0000, 0],
+                    serialized_flags: 0,
+                    legacy_version_one_word: None,
+                },
+                version: 1,
+                slot_index: t as u32,
+                display_key_utf16: Vec::new(),
+                words_4c: members,
+                words_58: Vec::new(),
+                string_64_utf16: Some(Vec::new()),
+            };
+            slots.push((1u8, Some(SavedTeam { record, display_text: None })));
+        }
+        Self { slots }
+    }
+}
+
+/// Native `HEIGHT_MAP` and `MOUNTAIN_HEIGHT_MAP` chunk (0x551E60): version 1,
+/// minimum/maximum/default bits, resolution shift, sample count, `sample_count`
+/// f32 height words, `sample_count` u8 water-area flags, and any trailing byte(s)
+/// (`GWorld+275` on `MOUNTAIN_HEIGHT_MAP`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeightMapChunk {
+    pub version: u32,
+    pub minimum_bits: u32,
+    pub maximum_bits: u32,
+    pub default_bits: u32,
+    pub resolution_bits: u32,
+    pub heights: Vec<u32>,
+    pub sample_flags: Vec<u8>,
+    pub trailing: Vec<u8>,
+}
+
+impl HeightMapChunk {
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 24 {
+            return None;
+        }
+        let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().ok().unwrap());
+        let version = word(0);
+        if version != 1 {
+            return None;
+        }
+        let minimum_bits = word(4);
+        let maximum_bits = word(8);
+        let default_bits = word(12);
+        let resolution_bits = word(16);
+        let count = word(20) as usize;
+        let flags_at = 24usize.checked_add(count.checked_mul(4)?)?;
+        let end = flags_at.checked_add(count)?;
+        if end > bytes.len() {
+            return None;
+        }
+        let mut heights = Vec::with_capacity(count);
+        for at in (24..flags_at).step_by(4) {
+            heights.push(word(at));
+        }
+        let sample_flags = bytes[flags_at..end].to_vec();
+        let trailing = bytes[end..].to_vec();
+        Some(Self {
+            version,
+            minimum_bits,
+            maximum_bits,
+            default_bits,
+            resolution_bits,
+            heights,
+            sample_flags,
+            trailing,
+        })
+    }
+
+    pub fn encode(&self) -> Option<Vec<u8>> {
+        if self.heights.len() != self.sample_flags.len() {
+            return None;
+        }
+        let mut out = Out(Vec::with_capacity(24 + self.heights.len() * 5 + self.trailing.len()));
+        out.word(self.version);
+        out.word(self.minimum_bits);
+        out.word(self.maximum_bits);
+        out.word(self.default_bits);
+        out.word(self.resolution_bits);
+        out.word(self.heights.len() as u32);
+        for &h in &self.heights {
+            out.word(h);
+        }
+        out.0.extend_from_slice(&self.sample_flags);
+        out.0.extend_from_slice(&self.trailing);
+        Some(out.0)
+    }
+
+    /// Capture live `HEIGHT_MAP` (`mountain == false`) or `MOUNTAIN_HEIGHT_MAP`
+    /// (`mountain == true`) from `world.map`, preserving metadata/flags/trailing bytes
+    /// from `base` when available.
+    pub fn of_world(world: &crate::world::World, base: Option<&Self>, mountain: bool) -> Self {
+        if let Some(native) = world.map.native_terrain.as_deref() {
+            let src = if mountain { &native.overlay } else { &native.base };
+            if let Some(b) = base {
+                let mut out = b.clone();
+                if src.len() == out.heights.len() {
+                    for (dst, &val) in out.heights.iter_mut().zip(src.iter()) {
+                        let bits = val.to_bits();
+                        if *dst != bits {
+                            *dst = bits;
+                        }
+                    }
+                }
+                if !mountain && native.areas.len() == out.sample_flags.len() && !native.areas.is_empty() {
+                    out.sample_flags.clone_from(&native.areas);
+                }
+                return out;
+            }
+            let sample_flags = if !mountain && native.areas.len() == src.len() {
+                native.areas.clone()
+            } else {
+                vec![0u8; src.len()]
+            };
+            return Self {
+                version: 1,
+                minimum_bits: native.limits[0].to_bits(),
+                maximum_bits: native.limits[1].to_bits(),
+                default_bits: 0,
+                resolution_bits: native.shift.max(1),
+                heights: src.iter().map(|v| v.to_bits()).collect(),
+                sample_flags,
+                trailing: if mountain { vec![0] } else { Vec::new() },
+            };
+        }
+        if let Some(b) = base {
+            return b.clone();
+        }
+        let count = ((world.map.width + 1) * (world.map.height + 1)) as usize;
+        let heights: Vec<u32> = if !mountain && world.map.heights.len() == count {
+            world.map.heights.iter().map(|v| v.to_bits()).collect()
+        } else {
+            vec![0u32; count]
+        };
+        let res = ((world.map.cell_size.max(1.0) as u32).trailing_zeros()).clamp(1, 30);
+        Self {
+            version: 1,
+            minimum_bits: (-100.0f32).to_bits(),
+            maximum_bits: 100.0f32.to_bits(),
+            default_bits: 0,
+            resolution_bits: res,
+            heights,
+            sample_flags: vec![0u8; count],
+            trailing: if mountain { vec![0] } else { Vec::new() },
+        }
+    }
+}
+
+/// Native `TERRAIN` chunk (v6/v7): resolution, biome, palette, tile records (with
+/// per-tile `explored_mask` at bytes `2..4` on v7), and trailing topology/auxiliary bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerrainChunkWriter {
+    pub version: u32,
+    pub resolution_bits: u32,
+    pub biome_utf16: Vec<u16>,
+    pub palette_utf16: Vec<Vec<u16>>,
+    pub tile_count: u32,
+    pub serialized_stride: u32,
+    pub serialized_tile_bytes: Vec<u8>,
+    pub pending_auxiliary_bytes: Vec<u8>,
+}
+
+impl TerrainChunkWriter {
+    pub fn decode(chunk: &Chunk) -> Option<Self> {
+        let t = TerrainChunk::decode(chunk).ok()?;
+        Some(Self {
+            version: t.version,
+            resolution_bits: t.resolution_bits,
+            biome_utf16: t.biome_utf16,
+            palette_utf16: t.palette_utf16,
+            tile_count: t.tiles.len() as u32,
+            serialized_stride: t.serialized_stride,
+            serialized_tile_bytes: t.serialized_tile_bytes,
+            pending_auxiliary_bytes: t.pending_auxiliary_bytes,
+        })
+    }
+
+    pub fn encode(&self) -> Option<Vec<u8>> {
+        let expected = (self.tile_count as usize).checked_mul(self.serialized_stride as usize)?;
+        if self.serialized_tile_bytes.len() != expected {
+            return None;
+        }
+        let mut out = Out::default();
+        out.word(self.version);
+        out.word(self.resolution_bits);
+        out.text(&self.biome_utf16);
+        out.word(self.palette_utf16.len() as u32);
+        for p in &self.palette_utf16 {
+            out.text(p);
+        }
+        out.word(self.tile_count);
+        out.word(self.serialized_stride);
+        out.0.extend_from_slice(&self.serialized_tile_bytes);
+        out.0.extend_from_slice(&self.pending_auxiliary_bytes);
+        Some(out.0)
+    }
+
+    /// Update v7 per-tile `explored_mask` (`bytes[2..4]`) from `world.fog.engine`
+    /// while preserving terrain variation ids, flags, and auxiliary topology verbatim.
+    pub fn of_world(&self, world: &crate::world::World) -> Self {
+        let mut out = self.clone();
+        if out.version == 7
+            && out.serialized_stride == 8
+            && let Some(e) = crate::fog::engine(world)
+            && e.map.tiles.len() == out.tile_count as usize
+        {
+            for (tile_bytes, tile) in out.serialized_tile_bytes.chunks_exact_mut(8).zip(e.map.tiles.iter()) {
+                let explored = (tile.fog & 0xFFFF) as u16;
+                let le = explored.to_le_bytes();
+                tile_bytes[2] = le[0];
+                tile_bytes[3] = le[1];
+            }
+        }
+        out
+    }
+
+    /// Synthesize a valid v7 `TERRAIN` chunk from `world.map` and `world.fog`.
+    pub fn from_world(world: &crate::world::World) -> Self {
+        let count = (world.map.width * world.map.height) as usize;
+        let res = ((world.map.cell_size.max(1.0) as u32).trailing_zeros()).clamp(0, 30);
+        let palette_utf16: Vec<Vec<u16>> = if world.map.variations.is_empty() {
+            vec![units("default")]
+        } else {
+            world.map.variations.iter().map(|v| units(v)).collect()
+        };
+        let mut tile_bytes = vec![0u8; count * 8];
+        for i in 0..count {
+            let var = world.map.cell_variation.get(i).copied().unwrap_or(0).min((palette_utf16.len().saturating_sub(1)) as u16);
+            let var_le = var.to_le_bytes();
+            tile_bytes[i * 8] = var_le[0];
+            tile_bytes[i * 8 + 1] = var_le[1];
+            if let Some(e) = crate::fog::engine(world)
+                && let Some(t) = e.map.tiles.get(i)
+            {
+                let exp = ((t.fog & 0xFFFF) as u16).to_le_bytes();
+                tile_bytes[i * 8 + 2] = exp[0];
+                tile_bytes[i * 8 + 3] = exp[1];
+            }
+        }
+        Self {
+            version: 7,
+            resolution_bits: res,
+            biome_utf16: units(&world.map.biome),
+            palette_utf16,
+            tile_count: count as u32,
+            serialized_stride: 8,
+            serialized_tile_bytes: tile_bytes,
+            pending_auxiliary_bytes: Vec::new(),
+        }
+    }
+}
+
+/// One entry of the `OBJECTIVES` chunk (`502FC0` in a saved-game stream).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedObjective {
+    pub version: u32,
+    pub name: Vec<u16>,
+    pub display_key: Vec<u16>,
+    pub display_text: Option<Vec<u16>>,
+    pub flag_10: u8,
+}
+
+/// Native `OBJECTIVES` chunk (`4FCB3B`): count, saved-stream objective records, and
+/// trailing `GWorld+25C` word.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ObjectivesChunk {
+    pub entries: Vec<SavedObjective>,
+    pub word_25c: u32,
+}
+
+impl ObjectivesChunk {
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut at = 0usize;
+        let take = |at: &mut usize, n: usize| -> Option<&[u8]> {
+            let end = at.checked_add(n)?;
+            let slice = bytes.get(*at..end)?;
+            *at = end;
+            Some(slice)
+        };
+        let word = |at: &mut usize| -> Option<u32> {
+            Some(u32::from_le_bytes(take(at, 4)?.try_into().ok()?))
+        };
+        let text = |at: &mut usize| -> Option<Vec<u16>> {
+            let n = u16::from_le_bytes(take(at, 2)?.try_into().ok()?) as usize;
+            let raw = take(at, n.checked_mul(2)?)?;
+            Some(raw.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect())
+        };
+        let count = word(&mut at)? as i32;
+        if count < 0 {
+            return None;
+        }
+        let mut entries = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            let version = word(&mut at)?;
+            if version != 0 {
+                return None;
+            }
+            let name = text(&mut at)?;
+            let display_key = text(&mut at)?;
+            let display_text = if display_key.is_empty() { None } else { Some(text(&mut at)?) };
+            let flag_10 = take(&mut at, 1)?[0];
+            entries.push(SavedObjective { version, name, display_key, display_text, flag_10 });
+        }
+        let word_25c = word(&mut at)?;
+        (at == bytes.len()).then_some(Self { entries, word_25c })
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Out::default();
+        out.word(self.entries.len() as u32);
+        for e in &self.entries {
+            out.word(e.version);
+            out.text(&e.name);
+            out.text(&e.display_key);
+            if !e.display_key.is_empty() {
+                out.text(e.display_text.as_deref().unwrap_or_default());
+            }
+            out.byte(e.flag_10);
+        }
+        out.word(self.word_25c);
+        out.0
+    }
+
+    /// Preserve `base` objectives and merge any live objectives from `crate::triggers::objectives`.
+    pub fn of_world(world: &crate::world::World, base: Option<&Self>) -> Self {
+        let mut out = base.cloned().unwrap_or_default();
+        for k in &world.kingdoms {
+            for obj in crate::triggers::objectives(world, k.id) {
+                let name = units(&obj.key);
+                if !out.entries.iter().any(|e| e.name == name) {
+                    let display_key = units(&obj.key);
+                    let display_text = (!display_key.is_empty()).then(|| units(&obj.text));
+                    out.entries.push(SavedObjective {
+                        version: 0,
+                        name,
+                        display_key,
+                        display_text,
+                        flag_10: u8::from(obj.primary),
+                    });
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Native `TRIGGERS` chunk (`54D3D0` / `54C830`): version 4 or 5 trigger manager,
+/// validated through `aa_triggers::decode::SavedManager::decode`, lossless across
+/// decode/encode, and updated from live `crate::triggers::trigger_states`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TriggersChunk {
+    pub manager: aa_triggers::decode::SavedManager,
+    raw: Vec<u8>,
+}
+
+impl TriggersChunk {
+    pub fn empty() -> Self {
+        let manager = aa_triggers::decode::SavedManager {
+            next_id: 0,
+            triggers: Vec::new(),
+            variables: Vec::new(),
+            strings: Vec::new(),
+        };
+        let raw = Self::encode_v5(&manager);
+        Self { manager, raw }
+    }
+
+    pub fn from_manager(manager: aa_triggers::decode::SavedManager) -> Self {
+        let raw = Self::encode_v5(&manager);
+        let decoded = Self::decode(&raw).unwrap_or(Self { manager, raw: raw.clone() });
+        decoded
+    }
+
+    fn encode_v5(m: &aa_triggers::decode::SavedManager) -> Vec<u8> {
+        use aa_triggers::decode::{Element, Value};
+        fn put_elements(out: &mut Out, list: &[Element]) {
+            out.word(list.len() as u32);
+            for e in list {
+                out.word(3);
+                out.text(&units(&e.name));
+                out.word(e.word_10);
+                out.word(e.parameters.len() as u32);
+                for p in &e.parameters {
+                    out.word(4);
+                    out.text(&units(&p.argument));
+                    out.text(&units(&p.item));
+                    out.byte(p.flag);
+                    match &p.value {
+                        Value::Empty => {}
+                        Value::Word(w) => out.word(*w),
+                        Value::Position(pos) => pos.iter().for_each(|&w| out.word(w)),
+                        Value::Text(t) => out.text(t),
+                        Value::Localized { key, inline } => {
+                            out.text(key);
+                            if !key.is_empty() {
+                                out.text(inline.as_deref().unwrap_or_default());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut out = Out::default();
+        out.word(5);
+        out.word(m.next_id);
+        out.word(m.triggers.len() as u32);
+        for t in &m.triggers {
+            out.word(4);
+            out.word(t.id);
+            out.word(t.mode);
+            out.byte(t.enabled);
+            out.byte(t.repeat);
+            out.word(t.activation_bits);
+            out.text(&t.name);
+            out.text(&t.description);
+            out.word(t.word_2c);
+            put_elements(&mut out, &t.events);
+            put_elements(&mut out, &t.conditions);
+            put_elements(&mut out, &t.actions);
+        }
+        out.word(m.variables.len() as u32);
+        for v in &m.variables {
+            out.text(&v.name);
+            out.word(v.bits);
+        }
+        out.word(m.strings.len() as u32);
+        for s in &m.strings {
+            out.text(s);
+        }
+        out.0
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let manager = aa_triggers::decode::SavedManager::decode(
+            bytes,
+            aa_triggers::decode::Localization::Inline,
+            1 << 30,
+        )
+        .ok()?;
+        Some(Self { manager, raw: bytes.to_vec() })
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        self.raw.clone()
+    }
+
+    /// Update each trigger's `enabled` byte (`Trigger +12` inside its span) from live
+    /// `crate::triggers::trigger_states(world)` while preserving all untouched bytes.
+    pub fn of_world(&self, world: &crate::world::World) -> Self {
+        let mut out = self.clone();
+        let live = crate::triggers::trigger_states(world);
+        if live.is_empty() {
+            return out;
+        }
+        for (id, _, enabled) in live {
+            if let Some(t) = out.manager.triggers.iter_mut().find(|t| t.id == id) {
+                let flag = u8::from(enabled);
+                if (t.enabled != 0) != enabled {
+                    t.enabled = flag;
+                    let enabled_at = t.source.offset + 12;
+                    if let Some(slot) = out.raw.get_mut(enabled_at) {
+                        *slot = flag;
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// One entry of the native `DENIZEN_GROUPS` chunk (`0x56A2A0`, deployed aircraft/denizen
+/// mission groups linked from `AircraftComponent` +0xA8/+0xAC).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedDenizenGroup {
+    pub id: u32,
+    pub version: u32,
+    pub members: Vec<u32>,
+    pub offset_bits: [u32; 3],
+    pub mode: u32,
+    pub base_gtid: u32,
+    pub linked_group: u32,
+    pub word_2c: u32,
+    pub word_30: u32,
+}
+
+/// Native `DENIZEN_GROUPS` chunk (`0x56A2A0`): leading count word followed by group records
+/// until EOF (native saves append linked escort groups after the primary `header_count`
+/// entries, so `groups.len() >= header_count`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DenizenGroupsChunk {
+    pub header_count: u32,
+    pub groups: Vec<SavedDenizenGroup>,
+}
+
+impl DenizenGroupsChunk {
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut at = 0usize;
+        let word = |at: &mut usize| -> Option<u32> {
+            let end = at.checked_add(4)?;
+            let w = u32::from_le_bytes(bytes.get(*at..end)?.try_into().ok()?);
+            *at = end;
+            Some(w)
+        };
+        let header_count = word(&mut at)?;
+        let mut groups = Vec::new();
+        while at < bytes.len() {
+            let id = word(&mut at)?;
+            let version = word(&mut at)?;
+            if version != 2 {
+                return None;
+            }
+            let member_count = word(&mut at)? as usize;
+            let mut members = Vec::with_capacity(member_count.min(256));
+            for _ in 0..member_count {
+                members.push(word(&mut at)?);
+            }
+            let offset_bits = [word(&mut at)?, word(&mut at)?, word(&mut at)?];
+            let mode = word(&mut at)?;
+            let base_gtid = word(&mut at)?;
+            let linked_group = word(&mut at)?;
+            let word_2c = word(&mut at)?;
+            let word_30 = word(&mut at)?;
+            groups.push(SavedDenizenGroup {
+                id,
+                version,
+                members,
+                offset_bits,
+                mode,
+                base_gtid,
+                linked_group,
+                word_2c,
+                word_30,
+            });
+        }
+        (at == bytes.len() && groups.len() >= header_count as usize).then_some(Self { header_count, groups })
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Out::default();
+        out.word(self.header_count);
+        for g in &self.groups {
+            out.word(g.id);
+            out.word(g.version);
+            out.words(&g.members);
+            g.offset_bits.iter().for_each(|&w| out.word(w));
+            out.word(g.mode);
+            out.word(g.base_gtid);
+            out.word(g.linked_group);
+            out.word(g.word_2c);
+            out.word(g.word_30);
+        }
+        out.0
+    }
+
+    /// Encode all live denizen groups (`world.books.groups`) into the native `DENIZEN_GROUPS` chunk.
+    pub fn of_world(world: &crate::world::World) -> Self {
+        let mut groups = Vec::with_capacity(world.books.groups.len());
+        for m in world.books.groups.values() {
+            let members: Vec<u32> = m
+                .members
+                .iter()
+                .filter_map(|&a| world.ids.actor(a).map(|g| g.raw()))
+                .collect();
+            let base_gtid = world.ids.actor(m.base).map_or(0, |g| g.raw());
+            groups.push(SavedDenizenGroup {
+                id: m.id,
+                version: 2,
+                members,
+                offset_bits: m.offset.map(f32::to_bits),
+                mode: m.mode,
+                base_gtid,
+                linked_group: m.escort.unwrap_or(0),
+                word_2c: 0,
+                word_30: u32::MAX,
+            });
+        }
+        Self { header_count: groups.len() as u32, groups }
+    }
+}
+
+/// Native `SUN` chunk (`4EDBD0`, 134 bytes at version 2): sun direction, current and
+/// target diffuse/ambient/specular colors, dimmer transition, and version >= 1 tail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SunChunk {
+    pub version: u32,
+    pub updatable_version: u32,
+    pub saved_updatable: Option<i32>,
+    pub direction: [u32; 3],
+    pub current_colors: [[u32; 3]; 3],
+    pub target_colors: [[u32; 3]; 3],
+    pub color_duration: u32,
+    pub current_dimmer: u32,
+    pub target_dimmer: u32,
+    pub dimmer_duration: u32,
+    pub start_time: u32,
+    pub v1_tail: Option<(u8, u32, u32, u8, u32, u32)>,
+}
+
+impl Default for SunChunk {
+    fn default() -> Self {
+        Self {
+            version: 2,
+            updatable_version: 1,
+            saved_updatable: None,
+            direction: [0, 0, 0x3f80_0000],
+            current_colors: [[0; 3]; 3],
+            target_colors: [[0; 3]; 3],
+            color_duration: 0,
+            current_dimmer: 0,
+            target_dimmer: 0,
+            dimmer_duration: 0,
+            start_time: 0xbf80_0000,
+            v1_tail: Some((0, 0, 0, 0, 0, 0)),
+        }
+    }
+}
+
+impl SunChunk {
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut at = 0usize;
+        let word = |at: &mut usize| -> Option<u32> {
+            let end = at.checked_add(4)?;
+            let w = u32::from_le_bytes(bytes.get(*at..end)?.try_into().ok()?);
+            *at = end;
+            Some(w)
+        };
+        let byte = |at: &mut usize| -> Option<u8> {
+            let b = *bytes.get(*at)?;
+            *at += 1;
+            Some(b)
+        };
+        let triple = |at: &mut usize| -> Option<[u32; 3]> {
+            Some([word(at)?, word(at)?, word(at)?])
+        };
+        let version = word(&mut at)?;
+        if version > 2 {
+            return None;
+        }
+        let updatable_version = word(&mut at)?;
+        if updatable_version > 1 {
+            return None;
+        }
+        let saved_updatable = if updatable_version >= 1 {
+            let id = word(&mut at)? as i32;
+            (id >= 0).then_some(id)
+        } else {
+            None
+        };
+        let direction = triple(&mut at)?;
+        let current_colors = [triple(&mut at)?, triple(&mut at)?, triple(&mut at)?];
+        let target_colors = [triple(&mut at)?, triple(&mut at)?, triple(&mut at)?];
+        let color_duration = word(&mut at)?;
+        let current_dimmer = word(&mut at)?;
+        let target_dimmer = word(&mut at)?;
+        let dimmer_duration = word(&mut at)?;
+        let start_time = word(&mut at)?;
+        let v1_tail = if version >= 1 {
+            Some((
+                byte(&mut at)?,
+                word(&mut at)?,
+                word(&mut at)?,
+                byte(&mut at)?,
+                word(&mut at)?,
+                word(&mut at)?,
+            ))
+        } else {
+            None
+        };
+        (at == bytes.len()).then_some(Self {
+            version,
+            updatable_version,
+            saved_updatable,
+            direction,
+            current_colors,
+            target_colors,
+            color_duration,
+            current_dimmer,
+            target_dimmer,
+            dimmer_duration,
+            start_time,
+            v1_tail,
+        })
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Out::default();
+        out.word(self.version);
+        out.word(self.updatable_version);
+        if self.updatable_version >= 1 {
+            out.word(self.saved_updatable.unwrap_or(-1) as u32);
+        }
+        self.direction.iter().for_each(|&w| out.word(w));
+        for c in &self.current_colors {
+            c.iter().for_each(|&w| out.word(w));
+        }
+        for c in &self.target_colors {
+            c.iter().for_each(|&w| out.word(w));
+        }
+        out.word(self.color_duration);
+        out.word(self.current_dimmer);
+        out.word(self.target_dimmer);
+        out.word(self.dimmer_duration);
+        out.word(self.start_time);
+        if self.version >= 1
+            && let Some((b70, w74, w78, b7c, w80, w84)) = self.v1_tail
+        {
+            out.byte(b70);
+            out.word(w74);
+            out.word(w78);
+            out.byte(b7c);
+            out.word(w80);
+            out.word(w84);
+        }
+        out.0
+    }
+
+    /// Update sun colors and dimmer from live `crate::triggers::sun(world)` when
+    /// changed, keeping untouched bytes identical to `base`.
+    pub fn of_world(world: &crate::world::World, base: Option<&Self>) -> Self {
+        let mut out = base.cloned().unwrap_or_default();
+        if let Some((colors, dimmer)) = crate::triggers::sun(world) {
+            let live_colors = colors.map(|row| row.map(f32::to_bits));
+            let live_dimmer = dimmer.to_bits();
+            if out.current_colors != live_colors {
+                out.current_colors = live_colors;
+                out.target_colors = live_colors;
+                out.color_duration = 0;
+            }
+            if out.current_dimmer != live_dimmer {
+                out.current_dimmer = live_dimmer;
+                out.target_dimmer = live_dimmer;
+                out.dimmer_duration = 0;
+            }
+        }
+        out
     }
 }
 
@@ -862,6 +1672,192 @@ impl KingdomsChunk {
                     a.word_10 = last.map_or((-f32::MAX).to_bits(), f32::to_bits);
                 }
             }
+            // Sync Kingdom +0x35C name_counts when changed since load.
+            if let Some(b) = books
+                && !b.name_counts.is_empty()
+            {
+                let mut desired_counts: Vec<(String, u32)> = b
+                    .name_counts
+                    .iter()
+                    .filter(|(_, count)| **count > 0)
+                    .filter_map(|(&def_id, &count)| {
+                        data.defs.get(def_id as usize).map(|d| (d.id.clone(), count))
+                    })
+                    .collect();
+                desired_counts.sort_by(|a, b| a.0.cmp(&b.0));
+                let saved_counts_match = r.payload.references_35c.as_ref().is_some_and(|list| {
+                    list.values.len() == desired_counts.len()
+                        && desired_counts.iter().all(|(id, count)| {
+                            list.values.iter().any(|rw| {
+                                rw.word == *count
+                                    && String::from_utf16_lossy(&rw.reference_utf16).eq_ignore_ascii_case(id)
+                            })
+                        })
+                });
+                if !saved_counts_match {
+                    let list = r
+                        .payload
+                        .references_35c
+                        .get_or_insert_with(|| CountedList { serialized_count: 0, values: Vec::new() });
+                    // Update existing entries in place to preserve original ordering where possible.
+                    for (id, count) in &desired_counts {
+                        if let Some(rw) = list.values.iter_mut().find(|rw| {
+                            String::from_utf16_lossy(&rw.reference_utf16).eq_ignore_ascii_case(id)
+                        }) {
+                            rw.word = *count;
+                        } else {
+                            list.values.push(ReferenceWord { reference_utf16: units(id), word: *count });
+                        }
+                    }
+                    list.values.retain(|rw| {
+                        let id = String::from_utf16_lossy(&rw.reference_utf16);
+                        desired_counts.iter().any(|(d, _)| d.eq_ignore_ascii_case(&id))
+                    });
+                    list.serialized_count = list.values.len() as u32;
+                }
+            }
+            // Sync GKingdom +0x32C/+0x334/+0x338/+0x340 kingdom statistics (`payload.ai`)
+            // only when live values differ from the saved record (keeping untouched saves exact).
+            if let Some(b) = books
+                && let Some(active) = b.statistics.objects.active.as_ref()
+            {
+                let live_words = |prod: &[aa_economy::F32Bits], scores: &[aa_economy::F32Bits]| -> Vec<u32> {
+                    let mut w = vec![0u32; 66];
+                    for (i, v) in prod.iter().take(10).enumerate() {
+                        w[i] = v.0;
+                    }
+                    for (i, v) in scores.iter().take(56).enumerate() {
+                        w[10 + i] = v.0;
+                    }
+                    w
+                };
+                let target_active = live_words(&active.production, &active.scores);
+                let live_snaps = &b.statistics.snapshots;
+                let live_timer = b.statistics.timer;
+                let ai_matches = r.payload.ai.as_ref().is_some_and(|ai| {
+                    let strat_ok = ai.strategic.words.len() == 66 && ai.strategic.words == target_active;
+                    let timer_ok = ai.word_334 == live_timer;
+                    let snaps_ok = ai.entries.values.len() == live_snaps.len()
+                        && ai.entries.values.iter().zip(live_snaps.iter()).all(|(e, s)| {
+                            let mut sw = vec![0u32; 66];
+                            for (i, v) in s.production.iter().take(10).enumerate() {
+                                sw[i] = v.to_bits();
+                            }
+                            for (i, v) in s.scores.iter().take(56).enumerate() {
+                                sw[10 + i] = v.to_bits();
+                            }
+                            let mut w10c = vec![0u32; 21];
+                            for (i, v) in s.rates.iter().take(10).enumerate() {
+                                w10c[i] = v.to_bits();
+                            }
+                            w10c[10] = s.word_134.to_bits();
+                            for (i, v) in s.derived.iter().take(10).enumerate() {
+                                w10c[11 + i] = v.to_bits();
+                            }
+                            e.state.words == sw && e.words_10c == w10c
+                        });
+                    strat_ok && timer_ok && snaps_ok
+                });
+                let has_nonzero_live = target_active.iter().any(|&w| w != 0)
+                    || !live_snaps.is_empty()
+                    || live_timer != 0
+                    || b.statistics
+                        .objects
+                        .relations
+                        .as_ref()
+                        .is_some_and(|rel| rel.entries.iter().any(|e| !e.values.is_empty()));
+                if !ai_matches && (r.payload.ai.is_some() || has_nonzero_live) {
+                    let ai = r.payload.ai.get_or_insert_with(|| AiState {
+                        tactical: Some(TacticalState {
+                            version: 2,
+                            definition_groups: vec![CountedList { serialized_count: 0, values: Vec::new() }; 5],
+                            handle_groups: vec![CountedList { serialized_count: 0, values: Vec::new() }; 5],
+                        }),
+                        strategic: StrategicState { version: 1, words: vec![0; 66] },
+                        entries: CountedList { serialized_count: 0, values: Vec::new() },
+                        word_334: 0,
+                    });
+                    if ai.strategic.words.len() == 66 {
+                        ai.strategic.words = target_active;
+                    } else if ai.strategic.words.len() == 60 {
+                        ai.strategic.words.copy_from_slice(&target_active[..60]);
+                    }
+                    ai.word_334 = live_timer;
+                    let mut entries = Vec::with_capacity(live_snaps.len());
+                    for s in live_snaps {
+                        let mut sw = vec![0u32; 66];
+                        for (i, v) in s.production.iter().take(10).enumerate() {
+                            sw[i] = v.to_bits();
+                        }
+                        for (i, v) in s.scores.iter().take(56).enumerate() {
+                            sw[10 + i] = v.to_bits();
+                        }
+                        let mut w10c = vec![0u32; 21];
+                        for (i, v) in s.rates.iter().take(10).enumerate() {
+                            w10c[i] = v.to_bits();
+                        }
+                        w10c[10] = s.word_134.to_bits();
+                        for (i, v) in s.derived.iter().take(10).enumerate() {
+                            w10c[11 + i] = v.to_bits();
+                        }
+                        entries.push(StrategicEntry {
+                            version: 0,
+                            state: StrategicState { version: 1, words: sw },
+                            words_10c: w10c,
+                        });
+                    }
+                    ai.entries = CountedList { serialized_count: entries.len() as u32, values: entries };
+                    if let Some(rel) = b.statistics.objects.relations.as_ref()
+                        && let Some(tactical) = ai.tactical.as_mut()
+                    {
+                        for (slot, dst) in tactical.definition_groups.iter_mut().enumerate() {
+                            if let Some(entry) = rel.entries.get(slot) {
+                                let live_vals: Vec<ReferenceWord> = entry
+                                    .values
+                                    .iter()
+                                    .filter_map(|(&key, &val)| {
+                                        let def = key.checked_sub(1)? as usize;
+                                        let id = &data.defs.get(def)?.id;
+                                        Some(ReferenceWord { reference_utf16: units(id), word: val.0 })
+                                    })
+                                    .collect();
+                                let same = dst.values.len() == live_vals.len()
+                                    && live_vals.iter().all(|lv| {
+                                        dst.values.iter().any(|sv| {
+                                            sv.word == lv.word
+                                                && String::from_utf16_lossy(&sv.reference_utf16)
+                                                    .eq_ignore_ascii_case(&String::from_utf16_lossy(&lv.reference_utf16))
+                                        })
+                                    });
+                                if !same && (!live_vals.is_empty() || !dst.values.is_empty()) {
+                                    dst.serialized_count = live_vals.len() as u32;
+                                    dst.values = live_vals;
+                                }
+                            }
+                        }
+                        for (slot, dst) in tactical.handle_groups.iter_mut().enumerate() {
+                            if let Some(entry) = rel.entries.get(5 + slot) {
+                                let live_vals: Vec<[u32; 2]> = entry
+                                    .values
+                                    .iter()
+                                    .filter_map(|(&key, &val)| {
+                                        let other_k = key.checked_sub(1)?;
+                                        let map_slot = world.ids.kingdom_slot(other_k)?;
+                                        let gtid = world.map.slots.get(map_slot)?.serialized_id?;
+                                        Some([gtid, val.0])
+                                    })
+                                    .collect();
+                                let same = dst.values.len() == live_vals.len()
+                                    && live_vals.iter().all(|lv| dst.values.contains(lv));
+                                if !same && (!live_vals.is_empty() || !dst.values.is_empty()) {
+                                    dst.serialized_count = live_vals.len() as u32;
+                                    dst.values = live_vals;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         Ok(out)
     }
@@ -961,89 +1957,791 @@ pub struct WrittenThings {
     /// Records whose thing has left the world's GTID manager (and organization members
     /// that have), left out: 0x4F24C0 writes the live things of the manager.
     pub dropped: usize,
+    /// Newly-created live actors and organizations synthesized into native records.
+    pub synthesized: usize,
     /// Organizations whose tail is not written yet, by GTID with [`thing_tail`]'s
     /// reason: their members stand where the save had them.
     pub members_as_saved: Vec<(u32, String)>,
-    /// Live actors and organizations the loaded chunk has no record of (made since
-    /// the load): not written.
+    /// Live actors and organizations that could not be written (e.g., invalid def).
     pub not_written: Vec<u32>,
+}
+
+const STATE_OUT_OF_SUPPLY: u32 = 1 << 19;
+const STATE_UNDER_SIEGE: u32 = 1 << 20;
+const STATE_CONSTRUCTION: u32 = 1 << 21;
+const STATE_ENTRENCHED: u32 = 1 << 22;
+const STATE_PACKING: u32 = 1 << 25;
+const STATE_UNPACKING: u32 = 1 << 26;
+const STATE_HIGH_ACTIVE_CONSTRUCTION: u32 = 1 << (aa_production::construction::STATE_RECENTLY_STARTED - 32);
+const STATE_HIGH_DISABLED: u32 = 1 << (39 - 32);
+
+fn owner_handle_for(world: &crate::world::World, kingdom: Option<u32>) -> u32 {
+    kingdom
+        .and_then(|k| world.ids.kingdom_slot(k))
+        .and_then(|slot| world.map.slots.get(slot))
+        .and_then(|s| s.serialized_id)
+        .unwrap_or(0)
+}
+
+fn live_actor_state_bits(world: &crate::world::World, a: u32, base_low: u32, base_high: u32, preserve_supplier_oos: bool) -> (u32, u32) {
+    let mut low = base_low;
+    let mut high = base_high;
+    let Some(b) = world.books.actor(a) else {
+        return (low, high);
+    };
+    let set = |w: &mut u32, mask: u32, on: bool| {
+        if on {
+            *w |= mask;
+        } else {
+            *w &= !mask;
+        }
+    };
+    // `supply::init_loaded` evaluates `SupplyComponent::InitExisting(0.0)` in load order
+    // before all suppliers exist, transiently flagging `out_of_supply` on restored relays;
+    // their actual supply state is carried by `SupplyComponent` (`supply_stock`, `supply_relay`).
+    let is_supplier = world.actors.get(a as usize).is_some_and(|act| world.data.def(act.def).has_supply);
+    if !(preserve_supplier_oos && is_supplier) {
+        set(&mut low, STATE_OUT_OF_SUPPLY, b.out_of_supply);
+    }
+    set(&mut low, STATE_UNDER_SIEGE, b.saved_siege);
+    set(&mut low, STATE_CONSTRUCTION, b.constructing);
+    set(
+        &mut low,
+        STATE_PACKING,
+        matches!(b.deploy.as_ref().map(|d| d.kind), Some(crate::books::DeployKind::Packing)),
+    );
+    set(
+        &mut low,
+        STATE_UNPACKING,
+        matches!(b.deploy.as_ref().map(|d| d.kind), Some(crate::books::DeployKind::Unpacking)),
+    );
+    set(&mut high, STATE_HIGH_ACTIVE_CONSTRUCTION, b.active_construction);
+    if b.deploy.is_none() {
+        set(&mut high, STATE_HIGH_DISABLED, b.disabled);
+    }
+    (low, high)
+}
+
+fn sync_thing_pose(world: &crate::world::World, thing: crate::ids::Thing, state: &mut ThingState) {
+    use crate::ids::Thing;
+    match thing {
+        Thing::Actor(a) => {
+            let actor = &world.actors[a as usize];
+            state.position_bits[0] = actor.pos.x.to_bits();
+            state.position_bits[1] = actor.pos.y.to_bits();
+            let flags = world.data.def(actor.def).thing_flags;
+            if (flags & (1 << 12) != 0) || (flags & (1 << 21) != 0) || world.books.actor(a).is_some_and(|b| b.aircraft.is_some()) {
+                if (actor.pos.z - f32::from_bits(state.position_bits[2])).abs() > 1e-4 {
+                    state.position_bits[2] = actor.pos.z.to_bits();
+                }
+            }
+            let saved_fx = f32::from_bits(state.facing_bits[0]);
+            let saved_fy = f32::from_bits(state.facing_bits[1]);
+            let saved_yaw = if saved_fx != 0.0 || saved_fy != 0.0 {
+                aa_numeric::math::atan2(saved_fy, saved_fx)
+            } else {
+                -std::f32::consts::FRAC_PI_2
+            };
+            let delta = actor.facing - saved_yaw;
+            let diff = aa_numeric::math::atan2(aa_numeric::math::sin(delta), aa_numeric::math::cos(delta)).abs();
+            if diff > 1e-3 {
+                state.facing_bits[0] = aa_numeric::math::cos(actor.facing).to_bits();
+                state.facing_bits[1] = aa_numeric::math::sin(actor.facing).to_bits();
+                state.facing_bits[2] = 0;
+            }
+        }
+        Thing::Org(o) => {
+            let org = &world.orgs[o as usize];
+            state.position_bits[0] = org.anchor.x.to_bits();
+            state.position_bits[1] = org.anchor.y.to_bits();
+        }
+        _ => {}
+    }
+}
+
+fn sync_actor_prefix(world: &crate::world::World, thing: crate::ids::Thing, prefix: &mut ActorPrefix) {
+    use crate::ids::Thing;
+    match thing {
+        Thing::Actor(a) => {
+            let (low, high) = live_actor_state_bits(world, a, prefix.state_low, prefix.state_high.unwrap_or(0), true);
+            prefix.state_low = low;
+            if let Some(sh) = prefix.state_high.as_mut() {
+                *sh = high;
+            }
+        }
+        Thing::Org(o) => {
+            if let Some(ob) = world.books.orgs.get(o as usize) {
+                if ob.out_of_supply {
+                    prefix.state_low |= STATE_OUT_OF_SUPPLY;
+                } else {
+                    prefix.state_low &= !STATE_OUT_OF_SUPPLY;
+                }
+            }
+            if let Some(oc) = world.combat.orgs.get(o as usize) {
+                if oc.entrenched {
+                    prefix.state_low |= STATE_ENTRENCHED;
+                } else {
+                    prefix.state_low &= !STATE_ENTRENCHED;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn build_saved_queue_items(world: &crate::world::World, a: u32) -> Vec<SavedQueueItem> {
+    let Some(b) = world.books.actor(a) else {
+        return Vec::new();
+    };
+    b.queue
+        .items
+        .iter()
+        .map(|item| {
+            let (kind, actor, research, location) = if let Some(ref prop) = item.research {
+                (1u32, None, Some(prop.clone()), None)
+            } else if let Some(loc) = item.location {
+                (2u32, Some(world.data.def(item.def).id.clone()), None, Some(loc.map(f32::to_bits)))
+            } else {
+                (0u32, Some(world.data.def(item.def).id.clone()), None, None)
+            };
+            SavedQueueItem {
+                id: Some(item.id),
+                kind,
+                actor,
+                research,
+                layout: None,
+                location,
+                paid: item.paid.iter().map(|v| v.to_bits()).collect(),
+                requested: item.requested_upkeep.iter().map(|v| v.to_bits()).collect(),
+                current: item.current_upkeep.iter().map(|v| v.to_bits()).collect(),
+            }
+        })
+        .collect()
+}
+
+/// Sync live actor components (`Body`, `Supply`, `Structure`, `MobileDeployment`, `Aircraft`)
+/// into a walked `SavedThing`. Returns `true` iff at least one field differed from saved.
+fn sync_walked_actor(world: &crate::world::World, a: u32, walked: &mut SavedThing) -> bool {
+    let mut dirty = false;
+    let actor = &world.actors[a as usize];
+    let def = world.data.def(actor.def);
+    let max = world
+        .combat
+        .actors
+        .get(a as usize)
+        .filter(|c| c.max_health > 0.0)
+        .map_or_else(|| crate::production::max_health(world, actor.kingdom, actor.def), |c| c.max_health);
+    let ab = world.books.actor(a);
+
+    for (slot, comp) in &mut walked.components {
+        match (*slot, comp) {
+            (0, SavedComponent::Body(body)) => {
+                if max > 0.0 && def.health > 0.0 {
+                    let expected_loaded = (f64::from(f32::from_bits(body.health_multiplier_bits)) * f64::from(def.health)) as f32;
+                    let expected_health = if max == def.health {
+                        expected_loaded
+                    } else {
+                        (f64::from(expected_loaded) / f64::from(def.health) * f64::from(max)) as f32
+                    };
+                    if (actor.health - expected_health).abs() > 1e-4 {
+                        let ratio = (actor.health / max).clamp(0.0, 100.0);
+                        body.health_multiplier_bits = ratio.to_bits();
+                        dirty = true;
+                    }
+                }
+                if let Some(last) = ab.and_then(|b| b.last_heal_time) {
+                    let bits = last.to_bits();
+                    if body.last_heal_time_bits.is_some_and(|saved| saved != bits) {
+                        body.last_heal_time_bits = Some(bits);
+                        dirty = true;
+                    }
+                }
+            }
+            (11, SavedComponent::Supply(sup)) => {
+                if let Some(b) = ab {
+                    if def.supply_relay && def.supply_stockpile_max > 0.0 {
+                        let expected_stock = sup.amount_multiplier_bits.map_or(0.0, |w| {
+                            (f64::from(def.supply_stockpile_max) * f64::from(f32::from_bits(w))) as f32
+                        });
+                        if (b.supply_stock - expected_stock).abs() > 1e-3 {
+                            sup.amount_multiplier_bits = Some((b.supply_stock / def.supply_stockpile_max).to_bits());
+                            dirty = true;
+                        }
+                    }
+                    let relay_gtid = b.supply_relay.and_then(|r| world.ids.actor(r).map(|g| g.raw())).unwrap_or(0);
+                    if sup.word_1c.is_some_and(|saved| saved != relay_gtid) {
+                        sup.word_1c = Some(relay_gtid);
+                        dirty = true;
+                    }
+                }
+            }
+            (13, SavedComponent::Structure(s)) => {
+                if let Some(b) = ab {
+                    let live_items = build_saved_queue_items(world, a);
+                    let queue_changed = live_items.len() != walked.queue.len()
+                        || live_items.iter().zip(walked.queue.iter()).any(|(l, r)| {
+                            l.id != r.id
+                                || l.kind != r.kind
+                                || l.actor != r.actor
+                                || l.research != r.research
+                                || l.location != r.location
+                                || l.paid != r.paid
+                                || l.requested != r.requested
+                                || l.current != r.current
+                        });
+                    if queue_changed && walked.queue.iter().all(|q| q.layout.is_none()) {
+                        walked.queue = live_items;
+                        s.queue_count = Some(walked.queue.len() as u32);
+                        dirty = true;
+                    }
+                    if s.word_20.is_some_and(|w| w != b.queue.deadline.to_bits()) {
+                        s.word_20 = Some(b.queue.deadline.to_bits());
+                        dirty = true;
+                    }
+                    if s.word_2c.is_some_and(|w| w != b.queue.duration.to_bits()) {
+                        s.word_2c = Some(b.queue.duration.to_bits());
+                        dirty = true;
+                    }
+                    let live_paused = b.queue.paused_at.map_or(f32::MAX.to_bits(), f32::to_bits);
+                    let saved_paused = s.word_24.map(f32::from_bits).filter(|t| *t >= 0.0);
+                    if saved_paused.map(f32::to_bits) != b.queue.paused_at.map(f32::to_bits) {
+                        s.word_24 = Some(live_paused);
+                        s.word_28 = Some(match b.queue.pause_reason {
+                            Some(crate::books::PauseReason::LimitedResource) => 0,
+                            Some(crate::books::PauseReason::Supply) => 1,
+                            Some(crate::books::PauseReason::Disabled) => 2,
+                            None => u32::MAX,
+                        });
+                        dirty = true;
+                    }
+                }
+            }
+            (19, SavedComponent::MobileDeployment { word_14, .. }) => {
+                if let Some(dep) = ab.and_then(|b| b.deploy.as_ref()) {
+                    let bits = dep.done_at.to_bits();
+                    if *word_14 != Some(bits) {
+                        *word_14 = Some(bits);
+                        dirty = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let (Some(air_books), Some(saved_air)) = (ab.and_then(|b| b.aircraft.as_ref()), walked.aircraft.as_mut())
+        && saved_air.segments == 0
+    {
+        let speed_frac = if def.speed_max > 0.0 {
+            (air_books.flight.cruise_speed / def.speed_max).to_bits()
+        } else {
+            saved_air.speed_fraction_bits
+        };
+        let groups = [
+            air_books.flight.group_a.map_or(0, |g| g.0),
+            air_books.flight.group_b.map_or(0, |g| g.0),
+            air_books.flight.group_c.map_or(0, |g| g.0),
+        ];
+        if saved_air.byte_10 != air_books.flight.on_ground
+            || saved_air.byte_90 != air_books.flight.circling
+            || saved_air.speed_fraction_bits != speed_frac
+            || saved_air.position_bits[2] != air_books.flight.cruise_altitude.to_bits()
+            || saved_air.groups != groups
+        {
+            saved_air.byte_10 = air_books.flight.on_ground;
+            saved_air.byte_90 = air_books.flight.circling;
+            saved_air.speed_fraction_bits = speed_frac;
+            saved_air.position_bits[2] = air_books.flight.cruise_altitude.to_bits();
+            saved_air.groups = groups;
+            dirty = true;
+        }
+    }
+    dirty
+}
+
+/// Sync live organization state (`Organization` morale/efficiency/formation/anchor, `Experience`)
+/// into a walked organization `SavedThing`. Returns `true` iff any field differed from saved.
+fn sync_walked_org(world: &crate::world::World, o: u32, walked: &mut SavedThing) -> bool {
+    let mut dirty = false;
+    let org = &world.orgs[o as usize];
+    if let Some(saved_org) = walked.organization.as_mut() {
+        if let Some(oc) = world.combat.orgs.get(o as usize) {
+            if oc.morale_max > 0.0 {
+                let expected = oc.morale_max * f32::from_bits(saved_org.morale_bits);
+                if (org.morale - expected).abs() > 1e-3 {
+                    saved_org.morale_bits = (org.morale / oc.morale_max).to_bits();
+                    dirty = true;
+                }
+            }
+            if saved_org.word_84.is_some_and(|w| (f32::from_bits(w) - oc.attack_efficiency).abs() > 1e-4) {
+                saved_org.word_84 = Some(oc.attack_efficiency.to_bits());
+                dirty = true;
+            }
+            if !oc.eff_actual_locked
+                && saved_org.word_88.is_some_and(|w| (f32::from_bits(w) - oc.attack_efficiency_desired).abs() > 1e-4)
+            {
+                saved_org.word_88 = Some(oc.attack_efficiency_desired.to_bits());
+                dirty = true;
+            }
+        }
+        if let Some(desired) = crate::player_orders::desired_formation(world, o) {
+            let f = desired as i32;
+            if saved_org.formation >= 0 && saved_org.formation != f {
+                saved_org.formation = f;
+                dirty = true;
+            }
+        }
+        let anchor_bits = [org.anchor.x.to_bits(), org.anchor.y.to_bits()];
+        if saved_org.position_bits.is_some_and(|p| p != anchor_bits) {
+            saved_org.position_bits = Some(anchor_bits);
+            dirty = true;
+        }
+    }
+    for (slot, comp) in &mut walked.components {
+        if *slot == 17
+            && let SavedComponent::Experience { word_08, .. } = comp
+            && *word_08 != org.experience.to_bits()
+        {
+            *word_08 = org.experience.to_bits();
+            dirty = true;
+        }
+    }
+    dirty
+}
+
+fn empty_actor_tail(saved_mask: u32, name_number: u32) -> ActorTail {
+    ActorTail {
+        saved_components_mask: saved_mask,
+        default_components_mask: 0,
+        properties: None,
+        properties_span: None,
+        current_component: -1,
+        word_158: Some(0),
+        legacy_word_15c: None,
+        word_160_source: Some(PresentString { presence: 0, utf16: None }),
+        word_164: Some(PresentWord { presence: 0, value: None }),
+        localized_name_key_utf16: Some(Vec::new()),
+        localized_name_text_utf16: None,
+        word_168: Some(0),
+        word_16c: Some(0),
+        word_170: Some(name_number),
+        lists: Some(ActorLists {
+            list_118: CountedList { serialized_count: 0, values: Vec::new() },
+            list_120: CountedList { serialized_count: 0, values: Vec::new() },
+            list_128: CountedList { serialized_count: 0, values: Vec::new() },
+            list_130: CountedList { serialized_count: 0, values: Vec::new() },
+        }),
+        word_174: Some(0),
+    }
+}
+
+fn build_synth_actor_thing(world: &crate::world::World, a: u32, gtid: u32) -> Option<SavedThing> {
+    let actor = world.actors.get(a as usize)?;
+    if !actor.alive || actor.removed {
+        return None;
+    }
+    let def = world.data.defs.get(actor.def as usize)?;
+    let ab = world.books.actor(a);
+    let (state_low, state_high) = live_actor_state_bits(world, a, 0, 0, false);
+    let mut saved_mask = 0u32;
+    let mut components = Vec::new();
+    let mut queue = Vec::new();
+    let mut aircraft = None;
+    let max = world
+        .combat
+        .actors
+        .get(a as usize)
+        .filter(|c| c.max_health > 0.0)
+        .map_or_else(|| crate::production::max_health(world, actor.kingdom, actor.def), |c| c.max_health);
+    if def.components & (1 << 0) != 0 {
+        saved_mask |= 1 << 0;
+        let ratio = if max > 0.0 { (actor.health / max).clamp(0.0, 100.0) } else { 1.0 };
+        components.push((
+            0u8,
+            SavedComponent::Body(BodyPayload {
+                version: 4,
+                updatable: Some(UpdatablePayload { version: 1, serialized_id: Some(-1) }),
+                dying_started_bits: Some((-1.0f32).to_bits()),
+                health_multiplier_bits: ratio.to_bits(),
+                sink_duration_bits: Some(0),
+                last_heal_time_bits: Some(ab.and_then(|b| b.last_heal_time).unwrap_or(-1.0).to_bits()),
+            }),
+        ));
+    }
+    if def.components & (1 << 11) != 0 {
+        saved_mask |= 1 << 11;
+        let frac = if def.supply_relay && def.supply_stockpile_max > 0.0 {
+            ab.map_or(0.0, |b| b.supply_stock / def.supply_stockpile_max)
+        } else {
+            0.0
+        };
+        let relay = ab
+            .and_then(|b| b.supply_relay)
+            .and_then(|r| world.ids.actor(r).map(|g| g.raw()))
+            .unwrap_or(0);
+        components.push((
+            11u8,
+            SavedComponent::Supply(SupplyPayload {
+                version: 2,
+                updatable: Some(UpdatablePayload { version: 1, serialized_id: Some(-1) }),
+                amount_multiplier_bits: Some(frac.to_bits()),
+                word_1c: Some(relay),
+            }),
+        ));
+    }
+    if def.components & (1 << 13) != 0 {
+        saved_mask |= 1 << 13;
+        queue = build_saved_queue_items(world, a);
+        let (deadline, duration, paused_at, pause_reason) = ab.map_or((0.0, 0.0, None, None), |b| {
+            (b.queue.deadline, b.queue.duration, b.queue.paused_at, b.queue.pause_reason)
+        });
+        let block_of = ab
+            .and_then(|b| b.block_of)
+            .and_then(|c| world.ids.actor(c).map(|g| g.raw()))
+            .unwrap_or(0);
+        components.push((
+            13u8,
+            SavedComponent::Structure(StructurePayload {
+                version: 13,
+                updatable: Some(UpdatablePayload { version: 1, serialized_id: Some(-1) }),
+                discarded_object_handle: 0,
+                legacy_reference_count: None,
+                queue_count: Some(queue.len() as u32),
+                word_20: Some(deadline.to_bits()),
+                word_2c: Some(duration.to_bits()),
+                word_24: Some(paused_at.map_or(f32::MAX.to_bits(), f32::to_bits)),
+                word_28: Some(match pause_reason {
+                    Some(crate::books::PauseReason::LimitedResource) => 0,
+                    Some(crate::books::PauseReason::Supply) => 1,
+                    Some(crate::books::PauseReason::Disabled) => 2,
+                    None => u32::MAX,
+                }),
+                word_34: Some(block_of),
+            }),
+        ));
+    }
+    if let Some(dep) = ab.and_then(|b| b.deploy.as_ref()) {
+        saved_mask |= 1 << 19;
+        components.push((
+            19u8,
+            SavedComponent::MobileDeployment {
+                updatable: UpdatablePayload { version: 1, serialized_id: Some(-1) },
+                version: 2,
+                word_10: 0,
+                word_14: Some(dep.done_at.to_bits()),
+                discarded_resources: Some(Vec::new()),
+            },
+        ));
+    }
+    if let Some(air) = ab.and_then(|b| b.aircraft.as_ref()) {
+        saved_mask |= 1 << 23;
+        let speed_frac = if def.speed_max > 0.0 { air.flight.cruise_speed / def.speed_max } else { 1.0 };
+        aircraft = Some(SavedAircraft {
+            version: 3,
+            byte_10: air.flight.on_ground,
+            speed_fraction_bits: speed_frac.to_bits(),
+            turn_fraction_bits: 1.0f32.to_bits(),
+            position_bits: [actor.pos.x.to_bits(), actor.pos.y.to_bits(), air.flight.cruise_altitude.to_bits()],
+            segments: 0,
+            path_words: vec![0; 5],
+            byte_90: air.flight.circling,
+            groups: [
+                air.flight.group_a.map_or(0, |g| g.0),
+                air.flight.group_b.map_or(0, |g| g.0),
+                air.flight.group_c.map_or(0, |g| g.0),
+            ],
+            updatable: UpdatablePayload { version: 1, serialized_id: Some(-1) },
+        });
+    }
+    let scale = ab.and_then(|b| b.aircraft.as_ref()).map_or(1.0, |a| a.scale);
+    let record = Placement {
+        record_ordinal: 0,
+        source_span: ByteSpan { offset: 0, length: 0 },
+        thing_id_utf16: units(&def.id),
+        class_code: 3,
+        serialized_id: gtid,
+        thing: ThingState {
+            version: 2,
+            name_utf16: Vec::new(),
+            word_1c: 0,
+            position_bits: [actor.pos.x.to_bits(), actor.pos.y.to_bits(), actor.pos.z.to_bits()],
+            facing_bits: [aa_numeric::math::cos(actor.facing).to_bits(), aa_numeric::math::sin(actor.facing).to_bits(), 0],
+            serialized_flags: 0,
+            legacy_version_one_word: None,
+        },
+        object: Some(ObjectState {
+            version: 5,
+            scale_multiplier_bits: scale.to_bits(),
+            variant_index: Some(-1),
+            associated_object_id: Some(0),
+            legacy_word: Some(0),
+            nested_count: Some(0),
+        }),
+        actor: Some(ActorPrefix {
+            version: 14,
+            owner_handle: owner_handle_for(world, actor.kingdom),
+            state_low,
+            state_high: Some(state_high),
+        }),
+        opaque_tail_span: ByteSpan { offset: 0, length: 0 },
+        opaque_tail: Vec::new(),
+    };
+    Some(SavedThing {
+        record,
+        tail: Some(empty_actor_tail(saved_mask, 0)),
+        components,
+        organization: None,
+        mind: None,
+        properties: Vec::new(),
+        element_history: Vec::new(),
+        queue,
+        denizen_commands: Vec::new(),
+        aircraft,
+        group_members: Vec::new(),
+        sightings: Vec::new(),
+        updatables: Vec::new(),
+        partial: None,
+        consumed: 0,
+    })
+}
+
+fn synthesize_actor_record(world: &crate::world::World, a: u32, gtid: u32) -> Option<Vec<u8>> {
+    let thing = build_synth_actor_thing(world, a, gtid)?;
+    let mut out = Out::default();
+    out.walked_record(&thing, GWORLD_VERSION).ok()?;
+    Some(out.0)
+}
+
+fn synthesize_org_record(
+    world: &crate::world::World,
+    o: u32,
+    gtid: u32,
+    written: &mut std::collections::BTreeSet<u32>,
+) -> Option<Vec<u8>> {
+    let org = world.orgs.get(o as usize)?;
+    if !org.alive {
+        return None;
+    }
+    let def = world.data.defs.get(org.def as usize)?;
+    let slot_count = def.slots.len().max(org.members.len());
+    let mut members: Vec<(i32, SavedThing)> = Vec::new();
+    let mut member_gtids = Vec::new();
+    for (idx, &a) in org.members.iter().enumerate() {
+        let Some(m_gtid) = world.ids.actor(a).map(|g| g.raw()) else { continue };
+        let Some(mt) = build_synth_actor_thing(world, a, m_gtid) else { continue };
+        let slot = world.actors.get(a as usize).and_then(|act| act.slot).map_or(idx as i32, i32::from);
+        if slot >= 0 && (slot as usize) < slot_count && !members.iter().any(|(s, _)| *s == slot) {
+            members.push((slot, mt));
+            member_gtids.push(m_gtid);
+        }
+    }
+    members.sort_by_key(|(s, _)| *s);
+    let oc = world.combat.orgs.get(o as usize);
+    let morale_ratio = oc
+        .filter(|c| c.morale_max > 0.0)
+        .map_or(1.0, |c| (org.morale / c.morale_max).clamp(0.0, 2.0));
+    let formation = crate::player_orders::desired_formation(world, o).map_or(-1, |f| f as i32);
+    let ob = world.books.orgs.get(o as usize);
+    let mut state_low = 0u32;
+    if ob.is_some_and(|b| b.out_of_supply) {
+        state_low |= STATE_OUT_OF_SUPPLY;
+    }
+    if oc.is_some_and(|c| c.entrenched) {
+        state_low |= STATE_ENTRENCHED;
+    }
+    let saved_org = SavedOrganization {
+        version: 10,
+        updatable_id: Some(-1),
+        layout: def.id.clone(),
+        parameters: Vec::new(),
+        slots: slot_count as u32,
+        members,
+        recruit_singles: vec![String::new(); slot_count],
+        leader: def.leader_slot.map_or(-1, |l| l as i32),
+        morale_bits: morale_ratio.to_bits(),
+        formation,
+        secondary_formation: Some(-1),
+        offsets: vec![[0, 0]; slot_count],
+        words_50: vec![0; slot_count],
+        word_84: Some(oc.map_or(1.0f32, |c| c.attack_efficiency).to_bits()),
+        bytes_8c: Some([0, 0]),
+        damage: Some((0, 0, String::new(), 0, 0)),
+        word_a4: Some(0),
+        word_a8: Some(0),
+        word_88: Some(oc.map_or(1.0f32, |c| c.attack_efficiency_desired).to_bits()),
+        created_at_bits: Some(world.time.to_bits()),
+        position_bits: Some([org.anchor.x.to_bits(), org.anchor.y.to_bits()]),
+        word_d0: Some(0),
+        word_d4: Some(0),
+    };
+    let saved_mask = (1 << 7) | (1 << 17);
+    let name_number = ob.map_or(0, |b| b.name_number);
+    let z = world.map.height_at(org.anchor);
+    let record = Placement {
+        record_ordinal: 0,
+        source_span: ByteSpan { offset: 0, length: 0 },
+        thing_id_utf16: units(&def.id),
+        class_code: 3,
+        serialized_id: gtid,
+        thing: ThingState {
+            version: 2,
+            name_utf16: Vec::new(),
+            word_1c: 0,
+            position_bits: [org.anchor.x.to_bits(), org.anchor.y.to_bits(), z.to_bits()],
+            facing_bits: [aa_numeric::math::cos(org.heading).to_bits(), aa_numeric::math::sin(org.heading).to_bits(), 0],
+            serialized_flags: 0,
+            legacy_version_one_word: None,
+        },
+        object: Some(ObjectState {
+            version: 5,
+            scale_multiplier_bits: 1.0f32.to_bits(),
+            variant_index: Some(-1),
+            associated_object_id: Some(0),
+            legacy_word: Some(0),
+            nested_count: Some(0),
+        }),
+        actor: Some(ActorPrefix {
+            version: 14,
+            owner_handle: owner_handle_for(world, Some(org.kingdom)),
+            state_low,
+            state_high: Some(0),
+        }),
+        opaque_tail_span: ByteSpan { offset: 0, length: 0 },
+        opaque_tail: Vec::new(),
+    };
+    let thing = SavedThing {
+        record,
+        tail: Some(empty_actor_tail(saved_mask, name_number)),
+        components: vec![(
+            17u8,
+            SavedComponent::Experience { version: 0, word_08: org.experience.to_bits() },
+        )],
+        organization: Some(Box::new(saved_org)),
+        mind: None,
+        properties: Vec::new(),
+        element_history: Vec::new(),
+        queue: Vec::new(),
+        denizen_commands: Vec::new(),
+        aircraft: None,
+        group_members: Vec::new(),
+        sightings: Vec::new(),
+        updatables: Vec::new(),
+        partial: None,
+        consumed: 0,
+    };
+    let mut out = Out::default();
+    out.walked_record(&thing, GWORLD_VERSION).ok()?;
+    for g in member_gtids {
+        written.insert(g);
+    }
+    Some(out.0)
 }
 
 impl ThingsChunk {
     /// The things of `world` as they stand, `self` the DYNAMIC_THINGS of the saved
     /// game it was restored from (`crate::saved_world::restore`, which gives each
     /// restored thing its record's GTID). Each record whose GTID is still live is
-    /// written again, the rest of it as loaded, with where aa-play has the thing: the
-    /// x and y of GThing's position (+0x10, +0x14; the z is the saved one, which the
-    /// restore does not read: it takes the ground), of an actor its `pos`, of an
-    /// organization its `anchor`, of an organization's members theirs (its tail
-    /// written again by [`Out::walked_record`]).
-    ///
-    /// In part: the components (health, supply, queues), the Minds and the actor
-    /// state are the saved ones, and a thing made since the load is not written
-    /// ([`WrittenThings::not_written`]).
+    /// written again with live position, facing, actor state bits, and modified
+    /// component state (`Body` health/last_heal_time, `Supply` stock/relay,
+    /// `Structure` queue & pause, `Organization` morale/efficiency/formation/anchor,
+    /// `Experience`, `MobileDeployment` deadline, zero-segment `Aircraft`). Unchanged
+    /// records stay byte-for-byte identical to the saved bytes, and newly-created live
+    /// actors and organizations are synthesized as native records (`synthesized`).
     pub fn of_world(&self, world: &crate::world::World, world_version: u32) -> WrittenThings {
         use crate::ids::Thing;
         let mut out = WrittenThings::default();
         let mut written = std::collections::BTreeSet::new();
-        let at = |thing: Thing| match thing {
-            Thing::Actor(a) => Some(world.actors[a as usize].pos.truncate()),
-            Thing::Org(o) => Some(world.orgs[o as usize].anchor),
-            _ => None,
-        };
-        let place = |t: &mut ThingState, xy: Option<glam::Vec2>| {
-            if let Some(xy) = xy {
-                t.position_bits[0] = xy.x.to_bits();
-                t.position_bits[1] = xy.y.to_bits();
-            }
-        };
         let mut records: Vec<(usize, Vec<u8>)> = Vec::new();
+        let mut max_ordinal = 0usize;
         for p in &self.0.placements {
+            max_ordinal = max_ordinal.max(p.record_ordinal + 1);
             let Some(thing) = world.ids.thing(p.serialized_id) else {
                 out.dropped += 1;
                 continue;
             };
             written.insert(p.serialized_id);
             let mut p = p.clone();
-            place(&mut p.thing, at(thing));
+            sync_thing_pose(world, thing, &mut p.thing);
+            if let Some(a) = p.actor.as_mut() {
+                sync_actor_prefix(world, thing, a);
+            }
             let mut bytes = Out::default();
-            let whole = matches!(thing, Thing::Org(_)).then(|| -> Result<Out, String> {
-                let mut t = aa_mapworld::saved_world::walk(p.clone(), world_version, 1, &mut crate::saved_world::Minds).map_err(|e| e.to_string())?;
-                if let Some(e) = &t.partial {
-                    return Err(e.clone());
-                }
-                // A member that has left the world is written as an empty slot.
-                for (_, m) in t.organization.iter_mut().flat_map(|o| o.members.iter_mut()) {
-                    match world.ids.thing(m.record.serialized_id) {
-                        Some(member) => {
-                            written.insert(m.record.serialized_id);
-                            place(&mut m.record.thing, at(member));
-                        }
-                        None => out.dropped += 1,
+            let whole = match thing {
+                Thing::Org(o) => Some((|| -> Result<Out, String> {
+                    let mut t = aa_mapworld::saved_world::walk(p.clone(), world_version, 1, &mut crate::saved_world::Minds).map_err(|e| e.to_string())?;
+                    if let Some(e) = &t.partial {
+                        return Err(e.clone());
                     }
+                    sync_walked_org(world, o, &mut t);
+                    // A member that has left the world is written as an empty slot.
+                    for (_, m) in t.organization.iter_mut().flat_map(|org| org.members.iter_mut()) {
+                        match world.ids.thing(m.record.serialized_id) {
+                            Some(member) => {
+                                written.insert(m.record.serialized_id);
+                                sync_thing_pose(world, member, &mut m.record.thing);
+                                if let Some(ap) = m.record.actor.as_mut() {
+                                    sync_actor_prefix(world, member, ap);
+                                }
+                                if let Thing::Actor(ma) = member {
+                                    sync_walked_actor(world, ma, m);
+                                }
+                            }
+                            None => out.dropped += 1,
+                        }
+                    }
+                    let mut b = Out::default();
+                    b.record_head(&p.thing_id_utf16, p.class_code, p.serialized_id);
+                    b.thing(&p.thing);
+                    if let Some(obj) = &p.object {
+                        b.object(obj);
+                    }
+                    let drained = t.record.opaque_tail_span.offset - p.opaque_tail_span.offset;
+                    if drained > 0 {
+                        b.0.extend(&p.opaque_tail[..drained]);
+                    } else {
+                        let a = p.actor.as_ref().ok_or("no GActor prefix")?;
+                        b.word(a.version);
+                        b.word(a.owner_handle);
+                        b.word(a.state_low);
+                        b.some_word(a.state_high);
+                    }
+                    let keep = |m: &SavedThing| world.ids.thing(m.record.serialized_id).is_some();
+                    b.0.extend(thing_tail_over(&t, world_version, Over { saved: p.opaque_tail.get(drained..), keep: &keep })?);
+                    Ok(b)
+                })()),
+                Thing::Actor(a) => {
+                    // Only rewrite a standalone actor's tail when live component state actually
+                    // diverged from the saved bytes (keeps unmodified saves byte-exact).
+                    (|| -> Option<Result<Out, String>> {
+                        let mut t = aa_mapworld::saved_world::walk(p.clone(), world_version, 1, &mut crate::saved_world::Minds).ok()?;
+                        if t.partial.is_some() {
+                            return None;
+                        }
+                        if !sync_walked_actor(world, a, &mut t) {
+                            return None;
+                        }
+                        let drained = t.record.opaque_tail_span.offset - p.opaque_tail_span.offset;
+                        let tail = thing_tail_over(&t, world_version, Over { saved: p.opaque_tail.get(drained..), keep: &keep_all }).ok()?;
+                        let mut b = Out::default();
+                        b.record_head(&p.thing_id_utf16, p.class_code, p.serialized_id);
+                        b.thing(&p.thing);
+                        if let Some(obj) = &p.object {
+                            b.object(obj);
+                        }
+                        if drained > 0 {
+                            b.0.extend(&p.opaque_tail[..drained]);
+                        } else {
+                            let ap = p.actor.as_ref()?;
+                            b.word(ap.version);
+                            b.word(ap.owner_handle);
+                            b.word(ap.state_low);
+                            b.some_word(ap.state_high);
+                        }
+                        b.0.extend(tail);
+                        Some(Ok(b))
+                    })()
                 }
-                let mut b = Out::default();
-                b.record_head(&p.thing_id_utf16, p.class_code, p.serialized_id);
-                b.thing(&p.thing);
-                if let Some(o) = &p.object {
-                    b.object(o);
-                }
-                // The kingdoms' memories of it and its GActor prefix, which the walk
-                // reads past the object, are written as saved.
-                let drained = t.record.opaque_tail_span.offset - p.opaque_tail_span.offset;
-                if drained > 0 {
-                    b.0.extend(&p.opaque_tail[..drained]);
-                } else {
-                    let a = p.actor.as_ref().ok_or("no GActor prefix")?;
-                    b.word(a.version);
-                    b.word(a.owner_handle);
-                    b.word(a.state_low);
-                    b.some_word(a.state_high);
-                }
-                let keep = |m: &SavedThing| world.ids.thing(m.record.serialized_id).is_some();
-                b.0.extend(thing_tail_over(&t, world_version, Over { saved: p.opaque_tail.get(drained..), keep: &keep })?);
-                Ok(b)
-            });
+                _ => None,
+            };
             match whole {
                 Some(Ok(b)) => bytes = b,
                 Some(Err(e)) => {
@@ -1055,6 +2753,7 @@ impl ThingsChunk {
             records.push((p.record_ordinal, bytes.0));
         }
         for u in &self.0.unsupported {
+            max_ordinal = max_ordinal.max(u.record_ordinal + 1);
             // A group or a record the inventory does not frame, as saved while its
             // thing lives.
             let gtid = aa_mapworld::inventory::decode_group_record(&u.raw, u.record_ordinal).ok().map(|g| g.serialized_id);
@@ -1064,6 +2763,52 @@ impl ThingsChunk {
             }
             written.extend(gtid);
             records.push((u.record_ordinal, u.raw.clone()));
+        }
+        // Synthesize native records for newly-created live organizations first (so their
+        // members are embedded inside the organization record), then standalone actors.
+        let new_orgs: Vec<(u32, u32)> = world
+            .ids
+            .iter()
+            .filter_map(|(id, thing)| match thing {
+                Thing::Org(o) if !written.contains(&id.raw()) => Some((id.raw(), o)),
+                _ => None,
+            })
+            .collect();
+        for (gtid, o) in new_orgs {
+            if let Some(rec) = synthesize_org_record(world, o, gtid, &mut written) {
+                written.insert(gtid);
+                records.push((max_ordinal, rec));
+                max_ordinal += 1;
+                out.synthesized += 1;
+            } else {
+                out.not_written.push(gtid);
+            }
+        }
+        let new_actors: Vec<(u32, u32)> = world
+            .ids
+            .iter()
+            .filter_map(|(id, thing)| match thing {
+                Thing::Actor(a) if !written.contains(&id.raw()) && world.actors.get(a as usize).is_some_and(|act| act.org.is_none()) => {
+                    Some((id.raw(), a))
+                }
+                _ => None,
+            })
+            .collect();
+        for (gtid, a) in new_actors {
+            if let Some(rec) = synthesize_actor_record(world, a, gtid) {
+                written.insert(gtid);
+                records.push((max_ordinal, rec));
+                max_ordinal += 1;
+                out.synthesized += 1;
+            } else {
+                out.not_written.push(gtid);
+            }
+        }
+        // Record any remaining unwritten org members (e.g. from an org whose tail was not rewritten).
+        for (id, thing) in world.ids.iter() {
+            if matches!(thing, Thing::Actor(_) | Thing::Org(_)) && !written.contains(&id.raw()) && !out.not_written.contains(&id.raw()) {
+                out.not_written.push(id.raw());
+            }
         }
         records.sort_by_key(|r| r.0);
         let (mut data, mut index) = (Out::default(), Out::default());
@@ -1075,12 +2820,6 @@ impl ThingsChunk {
             index.word(bytes.len() as u32);
             data.0.extend(bytes);
         }
-        out.not_written = world
-            .ids
-            .iter()
-            .filter(|(id, thing)| matches!(thing, Thing::Actor(_) | Thing::Org(_)) && !written.contains(&id.raw()))
-            .map(|(id, _)| id.raw())
-            .collect();
         (out.data, out.index) = (data.0, index.0);
         out
     }
@@ -1877,6 +3616,10 @@ pub struct LiveBattleState {
     pub actors: Vec<crate::world::Actor>,
     pub orgs: Vec<crate::world::Organization>,
     pub books: crate::books::Books,
+    /// Exact IEEE-754 bits for `books.groups[*].offset` (which may hold native NaN
+    /// `0xFFC00000` for groups without formation positions, serialized as 0.0 in JSON).
+    #[serde(default)]
+    pub group_offset_bits: Vec<(u32, [u32; 3])>,
     pub doodad_breakable: Vec<(u32, [u32; 6])>,
     pub combat: CombatSnapshot,
     pub fog: FogSnapshot,
@@ -2016,6 +3759,8 @@ pub struct OrgCombatSnapshot {
     pub engage: Vec<(TargetRefSnapshot, i32)>,
     pub explicit: Option<TargetRefSnapshot>,
     pub kill_is_move: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed_kill_is_move: Option<bool>,
     pub move_is_kill: bool,
     pub saved_order: Option<crate::world::Order>,
     pub auto_order: Option<crate::world::Order>,
@@ -2301,6 +4046,7 @@ impl LiveBattleState {
                 engage: o.engage.iter().map(|e| (e.target.into(), e.priority)).collect(),
                 explicit: o.explicit.map(Into::into),
                 kill_is_move: o.kill_is_move,
+                resumed_kill_is_move: o.resumed_kill_is_move,
                 move_is_kill: o.move_is_kill,
                 saved_order: o.saved_order.clone(),
                 auto_order: o.auto_order.clone(),
@@ -2617,6 +4363,36 @@ impl LiveBattleState {
             org_gtids,
             transient_gtids,
         };
+        let mut books = world.books.clone();
+        let group_offset_bits: Vec<(u32, [u32; 3])> = books
+            .groups
+            .iter_mut()
+            .map(|(&id, m)| {
+                let bits = m.offset.map(f32::to_bits);
+                for v in &mut m.offset {
+                    if !v.is_finite() {
+                        *v = 0.0;
+                    }
+                }
+                (id, bits)
+            })
+            .collect();
+        for kb in &mut books.kingdoms {
+            for snap in &mut kb.statistics.snapshots {
+                for v in snap
+                    .production
+                    .iter_mut()
+                    .chain(&mut snap.scores)
+                    .chain(&mut snap.rates)
+                    .chain(&mut snap.derived)
+                    .chain(std::iter::once(&mut snap.word_134))
+                {
+                    if !v.is_finite() {
+                        *v = 0.0;
+                    }
+                }
+            }
+        }
         Self {
             version: AA_STATE_VERSION,
             session_started: world.session_started,
@@ -2630,7 +4406,8 @@ impl LiveBattleState {
             kingdoms: world.kingdoms.clone(),
             actors: world.actors.clone(),
             orgs: world.orgs.clone(),
-            books: world.books.clone(),
+            books,
+            group_offset_bits,
             doodad_breakable,
             combat: CombatSnapshot { projectiles, orgs: org_combat, actors: actor_combat },
             fog,
@@ -2668,11 +4445,12 @@ impl LiveBattleState {
     }
 }
 
-/// Save a live battle `world` into a complete TGCK v2 `.RSG` archive, updating the
-/// native chunks (`GWORLD`, `IDMGR`, `KINGDOMS`, `DYNAMIC_THINGS`,
-/// `DYNAMIC_THINGS_INDEX`, `UPDATABLES`) from the world while preserving all other
-/// standard chunks from `base_rsg`, and appending the [`AA_STATE_CHUNK`] chunk for
-/// full deterministic continuation across save -> load -> `step()`.
+/// Save a live battle `world` into a complete TGCK v2 `.RSG` archive, updating 14 live
+/// native chunks (`GWORLD`, `TERRAIN`, `HEIGHT_MAP`, `MOUNTAIN_HEIGHT_MAP`, `IDMGR`,
+/// `TEAMS`, `OBJECTIVES`, `KINGDOMS`, `DYNAMIC_THINGS`, `DYNAMIC_THINGS_INDEX`,
+/// `TRIGGERS`, `DENIZEN_GROUPS`, `SUN`, `UPDATABLES`) from the world while preserving
+/// the remaining static/map chunks from `base_rsg`, and appending the [`AA_STATE_CHUNK`]
+/// chunk for full deterministic continuation across save -> load -> `step()`.
 pub fn save_rsg(world: &crate::world::World, base_rsg: &[u8]) -> Result<Vec<u8>, String> {
     let archive = MapArchive::from_bytes(base_rsg.to_vec()).map_err(|e| format!("base RSG: {e}"))?;
     let loaded_gworld = archive
@@ -2700,7 +4478,32 @@ pub fn save_rsg(world: &crate::world::World, base_rsg: &[u8]) -> Result<Vec<u8>,
             },
         });
     let gworld = GworldWords::of_world(world, &loaded_gworld).encode();
+    let terrain = archive
+        .decode_chunk("TERRAIN", 1 << 30)
+        .ok()
+        .and_then(|c| TerrainChunkWriter::decode(&c))
+        .and_then(|t| t.of_world(world).encode());
+    let base_hm = archive
+        .decode_chunk("HEIGHT_MAP", 1 << 30)
+        .ok()
+        .and_then(|c| HeightMapChunk::decode(&c.bytes));
+    let height_map = HeightMapChunk::of_world(world, base_hm.as_ref(), false).encode();
+    let base_mhm = archive
+        .decode_chunk("MOUNTAIN_HEIGHT_MAP", 1 << 30)
+        .ok()
+        .and_then(|c| HeightMapChunk::decode(&c.bytes));
+    let mountain_height_map = HeightMapChunk::of_world(world, base_mhm.as_ref(), true).encode();
     let idmgr = IdmgrWords::of_world(world).encode().ok_or("IDMGR generation count mismatch")?;
+    let teams = archive
+        .decode_chunk("TEAMS", 1 << 30)
+        .ok()
+        .and_then(|c| TeamsChunk::decode(&c))
+        .map(|t| t.of_world(world).encode());
+    let base_obj = archive
+        .decode_chunk("OBJECTIVES", 1 << 30)
+        .ok()
+        .and_then(|c| ObjectivesChunk::decode(&c.bytes));
+    let objectives = ObjectivesChunk::of_world(world, base_obj.as_ref()).encode();
     let kingdoms = archive
         .decode_chunk("KINGDOMS", 1 << 30)
         .ok()
@@ -2708,6 +4511,17 @@ pub fn save_rsg(world: &crate::world::World, base_rsg: &[u8]) -> Result<Vec<u8>,
         .and_then(|k| k.of_world(world).ok())
         .and_then(|k| k.encode());
     let things = ThingsChunk::decode(&archive).map(|t| t.of_world(world, GWORLD_VERSION));
+    let triggers = archive
+        .decode_chunk("TRIGGERS", 1 << 30)
+        .ok()
+        .and_then(|c| TriggersChunk::decode(&c.bytes))
+        .map(|t| t.of_world(world).encode());
+    let denizen_groups = DenizenGroupsChunk::of_world(world).encode();
+    let base_sun = archive
+        .decode_chunk("SUN", 1 << 30)
+        .ok()
+        .and_then(|c| SunChunk::decode(&c.bytes));
+    let sun = SunChunk::of_world(world, base_sun.as_ref()).encode();
     let base_table = archive
         .decode_chunk("UPDATABLES", 1 << 30)
         .ok()
@@ -2719,10 +4533,18 @@ pub fn save_rsg(world: &crate::world::World, base_rsg: &[u8]) -> Result<Vec<u8>,
     for (name, _) in CHUNKS {
         let bytes = match name {
             "GWORLD" => gworld.clone(),
+            "TERRAIN" if terrain.is_some() => terrain.clone().unwrap_or_default(),
+            "HEIGHT_MAP" if height_map.is_some() => height_map.clone().unwrap_or_default(),
+            "MOUNTAIN_HEIGHT_MAP" if mountain_height_map.is_some() => mountain_height_map.clone().unwrap_or_default(),
             "IDMGR" => idmgr.clone(),
+            "TEAMS" if teams.is_some() => teams.clone().unwrap_or_default(),
+            "OBJECTIVES" => objectives.clone(),
             "KINGDOMS" if kingdoms.is_some() => kingdoms.clone().unwrap_or_default(),
             "DYNAMIC_THINGS" if things.is_some() => things.as_ref().map(|t| t.data.clone()).unwrap_or_default(),
             "DYNAMIC_THINGS_INDEX" if things.is_some() => things.as_ref().map(|t| t.index.clone()).unwrap_or_default(),
+            "TRIGGERS" if triggers.is_some() => triggers.clone().unwrap_or_default(),
+            "DENIZEN_GROUPS" => denizen_groups.clone(),
+            "SUN" => sun.clone(),
             "UPDATABLES" => updatables.clone(),
             _ => archive.decode_chunk(name, 1 << 30).map(|c| c.bytes).unwrap_or_default(),
         };
@@ -2734,8 +4556,9 @@ pub fn save_rsg(world: &crate::world::World, base_rsg: &[u8]) -> Result<Vec<u8>,
 }
 
 /// Save a live battle `world` (including synthetic test worlds that have no base `.RMP`
-/// / `.RSG` archive) into a minimal valid TGCK v2 `.RSG` archive containing `GWORLD`,
-/// `IDMGR`, `UPDATABLES`, and [`AA_STATE_CHUNK`].
+/// / `.RSG` archive) into a valid TGCK v2 `.RSG` archive containing 11 native live
+/// chunks (`GWORLD`, `TERRAIN`, `HEIGHT_MAP`, `MOUNTAIN_HEIGHT_MAP`, `IDMGR`, `TEAMS`,
+/// `OBJECTIVES`, `TRIGGERS`, `DENIZEN_GROUPS`, `SUN`, `UPDATABLES`) plus [`AA_STATE_CHUNK`].
 pub fn save_rsg_minimal(world: &crate::world::World) -> Result<Vec<u8>, String> {
     let gworld = GworldWords {
         stream: world.native_rng.state,
@@ -2757,12 +4580,28 @@ pub fn save_rsg_minimal(world: &crate::world::World) -> Result<Vec<u8>, String> 
         },
     }
     .encode();
+    let terrain = TerrainChunkWriter::from_world(world).encode().ok_or("TERRAIN encode failed")?;
+    let height_map = HeightMapChunk::of_world(world, None, false).encode().ok_or("HEIGHT_MAP encode failed")?;
+    let mountain_height_map = HeightMapChunk::of_world(world, None, true).encode().ok_or("MOUNTAIN_HEIGHT_MAP encode failed")?;
     let idmgr = IdmgrWords::of_world(world).encode().ok_or("IDMGR generation count mismatch")?;
+    let teams = TeamsChunk::from_world(world).encode();
+    let objectives = ObjectivesChunk::of_world(world, None).encode();
+    let triggers = TriggersChunk::empty().encode();
+    let denizen_groups = DenizenGroupsChunk::of_world(world).encode();
+    let sun = SunChunk::of_world(world, None).encode();
     let updatables = UpdatablesChunk::of_world(world, 1).encode();
     let aa_state = LiveBattleState::from_world(world).encode()?;
     Ok(write_tgck(&[
         ("GWORLD".to_string(), gworld),
+        ("TERRAIN".to_string(), terrain),
+        ("HEIGHT_MAP".to_string(), height_map),
+        ("MOUNTAIN_HEIGHT_MAP".to_string(), mountain_height_map),
         ("IDMGR".to_string(), idmgr),
+        ("TEAMS".to_string(), teams),
+        ("OBJECTIVES".to_string(), objectives),
+        ("TRIGGERS".to_string(), triggers),
+        ("DENIZEN_GROUPS".to_string(), denizen_groups),
+        ("SUN".to_string(), sun),
         ("UPDATABLES".to_string(), updatables),
         (AA_STATE_CHUNK.to_string(), aa_state),
     ]))
@@ -2844,6 +4683,130 @@ mod tests {
         let empty = MiscData::default().encode();
         assert_eq!(empty, [0u8; 15]);
         assert_eq!(MiscData::decode(&empty), Some(MiscData::default()));
+    }
+
+    #[test]
+    fn height_maps_terrain_objectives_triggers_denizen_groups_and_sun_read_back() {
+        // HEIGHT_MAP + MOUNTAIN_HEIGHT_MAP
+        let hm = HeightMapChunk {
+            version: 1,
+            minimum_bits: (-10.0f32).to_bits(),
+            maximum_bits: 50.0f32.to_bits(),
+            default_bits: 0,
+            resolution_bits: 2,
+            heights: vec![0.0f32.to_bits(), 1.5f32.to_bits(), (-2.0f32).to_bits(), 3.25f32.to_bits()],
+            sample_flags: vec![0, 1, 0, 255],
+            trailing: vec![1],
+        };
+        let enc = hm.encode().unwrap();
+        assert_eq!(HeightMapChunk::decode(&enc), Some(hm));
+
+        // TERRAIN v7
+        let terrain = TerrainChunkWriter {
+            version: 7,
+            resolution_bits: 2,
+            biome_utf16: units("temperate_grassland"),
+            palette_utf16: vec![units("grass_a"), units("road_b")],
+            tile_count: 2,
+            serialized_stride: 8,
+            serialized_tile_bytes: vec![0, 0, 0x05, 0x00, 0, 0, 0, 0, 1, 0, 0x03, 0x00, 0, 0, 1, 0],
+            pending_auxiliary_bytes: vec![0xAA, 0xBB],
+        };
+        let tbytes = terrain.encode().unwrap();
+        assert_eq!(TerrainChunkWriter::decode(&chunk("TERRAIN", tbytes)), Some(terrain));
+
+        // OBJECTIVES
+        let obj = ObjectivesChunk {
+            entries: vec![
+                SavedObjective {
+                    version: 0,
+                    name: units("obj_hold_berlin"),
+                    display_key: units("obj_key_1"),
+                    display_text: Some(units("Hold Berlin")),
+                    flag_10: 1,
+                },
+                SavedObjective {
+                    version: 0,
+                    name: units("obj_hidden"),
+                    display_key: Vec::new(),
+                    display_text: None,
+                    flag_10: 0,
+                },
+            ],
+            word_25c: 7,
+        };
+        let obytes = obj.encode();
+        assert_eq!(ObjectivesChunk::decode(&obytes), Some(obj));
+
+        // TRIGGERS (empty v5 & populated v5)
+        let trig = TriggersChunk::from_manager(aa_triggers::decode::SavedManager {
+            next_id: 2,
+            triggers: vec![aa_triggers::decode::Trigger {
+                source: aa_triggers::decode::Span { offset: 0, length: 0 },
+                id: 1,
+                mode: 0,
+                enabled: 1,
+                repeat: 0,
+                activation_bits: 0,
+                name: units("Intro"),
+                description: Vec::new(),
+                word_2c: 0,
+                events: Vec::new(),
+                conditions: Vec::new(),
+                actions: Vec::new(),
+            }],
+            variables: vec![aa_triggers::decode::Variable {
+                name: units("flag_a"),
+                bits: 1.0f32.to_bits(),
+            }],
+            strings: vec![units("hello")],
+        });
+        let trbytes = trig.encode();
+        assert_eq!(TriggersChunk::decode(&trbytes), Some(trig));
+
+        // DENIZEN_GROUPS (including extra linked escort group beyond header_count)
+        let dg = DenizenGroupsChunk {
+            header_count: 1,
+            groups: vec![
+                SavedDenizenGroup {
+                    id: 0x100,
+                    version: 2,
+                    members: vec![0x1001, 0x1002],
+                    offset_bits: [1.0f32.to_bits(), (-1.0f32).to_bits(), 0],
+                    mode: 0x10,
+                    base_gtid: 0x55,
+                    linked_group: 0x200,
+                    word_2c: 0,
+                    word_30: u32::MAX,
+                },
+                SavedDenizenGroup {
+                    id: 0x200,
+                    version: 2,
+                    members: Vec::new(),
+                    offset_bits: [0xFFC0_0000; 3],
+                    mode: 0x80,
+                    base_gtid: 0x55,
+                    linked_group: 0x100,
+                    word_2c: 0,
+                    word_30: u32::MAX,
+                },
+            ],
+        };
+        let dgbytes = dg.encode();
+        assert_eq!(DenizenGroupsChunk::decode(&dgbytes), Some(dg));
+
+        // SUN (v2 134 bytes)
+        let sun = SunChunk {
+            direction: [0x3f00_0000, 0xbf00_0000, 0x3f80_0000],
+            current_colors: [[0x3f80_0000; 3], [0x3f00_0000; 3], [0x3e80_0000; 3]],
+            target_colors: [[0x3f80_0000; 3], [0x3f00_0000; 3], [0x3e80_0000; 3]],
+            current_dimmer: 0x3f40_0000,
+            target_dimmer: 0x3f40_0000,
+            ..SunChunk::default()
+        };
+        let sbytes = sun.encode();
+        assert_eq!(sbytes.len(), 134);
+        assert_eq!(SunChunk::decode(&sbytes), Some(sun));
     }
 
     /// Every component writer against `aa_mapworld`'s reader of the same slot, at the
@@ -3391,8 +5354,27 @@ mod tests {
             let archive = MapArchive::from_bytes(bytes.clone()).unwrap();
             let things = ThingsChunk::decode(&archive).unwrap().of_world(&world, GWORLD_VERSION);
             if things.dropped == 0 {
-                assert_eq!(things.data, archive.decode_chunk("DYNAMIC_THINGS", 1 << 30).unwrap().bytes, "{} DYNAMIC_THINGS", path.display());
-                assert_eq!(things.index, archive.decode_chunk("DYNAMIC_THINGS_INDEX", 1 << 30).unwrap().bytes, "{} DYNAMIC_THINGS_INDEX", path.display());
+                let orig_dt = archive.decode_chunk("DYNAMIC_THINGS", 1 << 30).unwrap().bytes;
+                let orig_dti = archive.decode_chunk("DYNAMIC_THINGS_INDEX", 1 << 30).unwrap().bytes;
+                if things.data != orig_dt {
+                    let diffs: Vec<(usize, u8, u8)> = things
+                        .data
+                        .iter()
+                        .zip(&orig_dt)
+                        .enumerate()
+                        .filter(|(_, (a, b))| a != b)
+                        .map(|(i, (a, b))| (i, *a, *b))
+                        .collect();
+                    panic!(
+                        "{} DYNAMIC_THINGS differs at {} bytes (written len {} vs orig len {}); first 15: {:?}",
+                        path.display(),
+                        diffs.len(),
+                        things.data.len(),
+                        orig_dt.len(),
+                        &diffs[..diffs.len().min(15)],
+                    );
+                }
+                assert_eq!(things.index, orig_dti, "{} DYNAMIC_THINGS_INDEX", path.display());
                 things_exact += 1;
             }
             things_dropped += things.dropped;
@@ -3538,12 +5520,24 @@ mod tests {
             let gworld = archive.decode_chunk("GWORLD", 1 << 30).unwrap();
             let words = GworldWords::of_state(&WorldState::decode(&gworld).unwrap()).expect("a version 28 GWORLD");
             assert_eq!(words.encode(), gworld.bytes, "{} GWORLD", path.display());
+            let terrain = archive.decode_chunk("TERRAIN", 1 << 30).unwrap();
+            let decoded_terrain = TerrainChunkWriter::decode(&terrain).unwrap_or_else(|| panic!("{} TERRAIN", path.display()));
+            assert_eq!(decoded_terrain.encode().as_ref(), Some(&terrain.bytes), "{} TERRAIN", path.display());
+            let hm = archive.decode_chunk("HEIGHT_MAP", 1 << 30).unwrap();
+            let decoded_hm = HeightMapChunk::decode(&hm.bytes).unwrap_or_else(|| panic!("{} HEIGHT_MAP", path.display()));
+            assert_eq!(decoded_hm.encode().as_ref(), Some(&hm.bytes), "{} HEIGHT_MAP", path.display());
+            let mhm = archive.decode_chunk("MOUNTAIN_HEIGHT_MAP", 1 << 30).unwrap();
+            let decoded_mhm = HeightMapChunk::decode(&mhm.bytes).unwrap_or_else(|| panic!("{} MOUNTAIN_HEIGHT_MAP", path.display()));
+            assert_eq!(decoded_mhm.encode().as_ref(), Some(&mhm.bytes), "{} MOUNTAIN_HEIGHT_MAP", path.display());
             let idmgr = archive.decode_chunk("IDMGR", 1 << 30).unwrap();
             let ids = IdmgrWords::of_state(&IdManagerState::decode(&idmgr).unwrap());
             assert_eq!(ids.encode().as_ref(), Some(&idmgr.bytes), "{} IDMGR", path.display());
             let teams = archive.decode_chunk("TEAMS", 1 << 30).unwrap();
             let decoded = TeamsChunk::decode(&teams).unwrap_or_else(|| panic!("{} TEAMS", path.display()));
             assert_eq!(decoded.encode(), teams.bytes, "{} TEAMS", path.display());
+            let objectives = archive.decode_chunk("OBJECTIVES", 1 << 30).unwrap();
+            let decoded_obj = ObjectivesChunk::decode(&objectives.bytes).unwrap_or_else(|| panic!("{} OBJECTIVES", path.display()));
+            assert_eq!(decoded_obj.encode(), objectives.bytes, "{} OBJECTIVES", path.display());
             let kingdoms = archive.decode_chunk("KINGDOMS", 1 << 30).unwrap();
             let decoded = KingdomsChunk::decode(&kingdoms, GWORLD_VERSION).unwrap_or_else(|| panic!("{} KINGDOMS", path.display()));
             assert_eq!(decoded.encode().as_ref(), Some(&kingdoms.bytes), "{} KINGDOMS", path.display());
@@ -3553,6 +5547,15 @@ mod tests {
             assert_eq!(index, archive.decode_chunk("DYNAMIC_THINGS_INDEX", 1 << 30).unwrap().bytes, "{} DYNAMIC_THINGS_INDEX", path.display());
             framed += things.0.placements.len();
             whole += things.0.unsupported.len();
+            let triggers = archive.decode_chunk("TRIGGERS", 1 << 30).unwrap();
+            let decoded_trig = TriggersChunk::decode(&triggers.bytes).unwrap_or_else(|| panic!("{} TRIGGERS", path.display()));
+            assert_eq!(decoded_trig.encode(), triggers.bytes, "{} TRIGGERS", path.display());
+            let dg = archive.decode_chunk("DENIZEN_GROUPS", 1 << 30).unwrap();
+            let decoded_dg = DenizenGroupsChunk::decode(&dg.bytes).unwrap_or_else(|| panic!("{} DENIZEN_GROUPS", path.display()));
+            assert_eq!(decoded_dg.encode(), dg.bytes, "{} DENIZEN_GROUPS", path.display());
+            let sun = archive.decode_chunk("SUN", 1 << 30).unwrap();
+            let decoded_sun = SunChunk::decode(&sun.bytes).unwrap_or_else(|| panic!("{} SUN", path.display()));
+            assert_eq!(decoded_sun.encode(), sun.bytes, "{} SUN", path.display());
             let updatables = archive.decode_chunk("UPDATABLES", 1 << 30).unwrap();
             let decoded = UpdatablesChunk::decode(&updatables.bytes).unwrap_or_else(|| panic!("{} UPDATABLES", path.display()));
             assert_eq!(decoded.encode(), updatables.bytes, "{} UPDATABLES", path.display());

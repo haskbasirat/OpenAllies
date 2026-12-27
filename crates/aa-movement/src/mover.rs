@@ -11,19 +11,26 @@
 //! Nothing here is transactional: an error leaves earlier field writes and
 //! callback effects applied, and callers must not automatically retry.
 use crate::{ActorMotion, Error, Event, GroundWorld, MoverState, Result, StepOutcome};
-use aa_numeric::{Binary, Precision};
+use aa_numeric::{Binary, Fast, Precision};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
-pub(crate) fn bin(value: f32) -> Result<Binary> {
-    Ok(Binary::from_f32_bits(value.to_bits())?)
+#[inline]
+pub(crate) fn bin(value: f32) -> Result<Fast> {
+    Ok(Fast::from_f32_bits(value.to_bits())?)
 }
-pub(crate) fn store(value: &Binary) -> Result<f32> {
+#[inline]
+pub(crate) fn store(value: &Fast) -> Result<f32> {
     Ok(f32::from_bits(value.store_f32()?))
 }
 /// Native f32 constant `0x38d1b717` (0x9fc0bc / 0x9ffe7c / 0xa3aa10).
-pub(crate) fn epsilon() -> Result<Binary> {
-    Ok(Binary::from_f32_bits(crate::NATIVE_EPSILON_BITS)?)
+#[inline]
+pub(crate) fn epsilon() -> Result<Fast> {
+    Ok(Fast::from_f32_bits(crate::NATIVE_EPSILON_BITS)?)
+}
+#[inline]
+pub(crate) fn from_binary(value: &Binary) -> Result<Fast> {
+    Fast::from_binary(value).ok_or_else(|| Error::World("x87 value exceeds 64-bit significand".into()))
 }
 
 /// Mover fields that `MoverState` does not carry: +0x28 effective maximum
@@ -334,9 +341,19 @@ pub fn launch_speed(
     gravity: f32,
     precision: Precision,
 ) -> Result<Binary> {
+    Ok(launch_speed_fast(distance, factor, object_offset_1a4, gravity, precision)?.to_binary())
+}
+
+pub(crate) fn launch_speed_fast(
+    distance: f32,
+    factor: f32,
+    object_offset_1a4: f32,
+    gravity: f32,
+    precision: Precision,
+) -> Result<Fast> {
     let value = bin(distance)?
         .div(&bin(gravity)?, precision)?
-        .mul(&Binary::from_f32_bits(0xc000_0000)?, precision)?
+        .mul(&Fast::from_f32_bits(0xc000_0000)?, precision)?
         .sqrt(precision)?
         .mul(&bin(factor)?, precision)?
         .sub(&bin(object_offset_1a4)?, precision)?;

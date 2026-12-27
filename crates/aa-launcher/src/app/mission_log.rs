@@ -11,6 +11,12 @@ pub(super) struct Campaign {
     pub unreadable: bool,
 }
 
+impl Campaign {
+    pub fn won(&self) -> usize {
+        self.missions.iter().filter(|m| m.complete).count()
+    }
+}
+
 pub(super) struct Mission {
     pub name: String,
     pub complete: bool,

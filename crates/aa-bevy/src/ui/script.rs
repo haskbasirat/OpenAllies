@@ -8,6 +8,7 @@
 //! (fractions of the window), `{"drag": [fx0, fy0, fx1, fy1]}`,
 //! `{"press_at": [fx, fy]}` / `{"release_at": [fx, fy]}` (only the left
 //! press / release there), `{"key": "Escape"}` (a KeyCode name),
+//! `{"hold_key": "KeyW", "for": seconds}` (kept down so long, for the camera),
 //! `{"text": "abc"}`,
 //! `{"until_state": "Battle"}` (wait for an AppState, 120 s at most),
 //! `{"until_lan_ready": 1}` (wait for this many remote players to be ready),
@@ -58,6 +59,10 @@ pub struct Script {
     frames: u32,
     pointer: Option<Vec2>,
     size: Vec2,
+    /// What the front end was given in the last frame, for [`mouse`].
+    hand: Option<PointerInput>,
+    /// The key a `hold_key` step keeps down, for [`mouse`].
+    held_key: Option<KeyCode>,
     /// The kingdoms whose first shot was logged.
     fired: Vec<aa_play::KingdomId>,
     /// Frames and their longest time since the last stats line, for its frame rate.
@@ -69,7 +74,7 @@ impl Script {
         let path = std::env::var_os("AA_UI_SCRIPT")?;
         let text = std::fs::read_to_string(&path).map_err(|e| error!("AA_UI_SCRIPT {:?}: {e}", path)).ok()?;
         let steps: Vec<Value> = serde_json::from_str(&text).map_err(|e| error!("AA_UI_SCRIPT: {e}")).ok()?;
-        Some(Self { steps, at: 0, phase: 0, timer: 0.0, frames: 0, pointer: None, size: Vec2::ONE, fired: Vec::new(), since_stats: (0, 0.0, 0.0) })
+        Some(Self { steps, at: 0, phase: 0, timer: 0.0, frames: 0, pointer: None, size: Vec2::ONE, hand: None, held_key: None, fired: Vec::new(), since_stats: (0, 0.0, 0.0) })
     }
 
     fn step(&self) -> Option<&Value> {
@@ -87,8 +92,15 @@ impl Script {
         v.get(i).and_then(|x| x.as_f64()).unwrap_or(0.5) as f32
     }
 
-    /// Pointer / key injection for the front end's frame.
+    /// Pointer / key injection for the front end's frame. A scripted run reads
+    /// only its script: the player's own mouse stays out of it.
     pub fn inject(&mut self, ui: &mut aa_ui::ui::Ui, input: &mut PointerInput, typed: &mut Vec<(KeyCode, Option<String>)>) {
+        *input = PointerInput::default();
+        self.steer(ui, input, typed);
+        self.hand = Some(input.clone());
+    }
+
+    fn steer(&mut self, ui: &mut aa_ui::ui::Ui, input: &mut PointerInput, typed: &mut Vec<(KeyCode, Option<String>)>) {
         if let Some(p) = self.pointer {
             input.pos = Some(p);
         }
@@ -229,6 +241,33 @@ impl Script {
                 typed.push((KeyCode::Unidentified(bevy::input::keyboard::NativeKeyCode::Unidentified), Some(c.to_string())));
             }
             self.next();
+        }
+    }
+}
+
+/// The window's own cursor and buttons follow the script's hand, one frame
+/// later: the Modern screens read them there.
+pub fn mouse(script: Option<ResMut<Script>>, mut windows: Query<&mut Window, With<bevy::window::PrimaryWindow>>, mut buttons: ResMut<ButtonInput<MouseButton>>, mut keys: ResMut<ButtonInput<KeyCode>>, mut held: Local<Option<KeyCode>>) {
+    let want = script.as_ref().and_then(|s| s.held_key);
+    if want != *held {
+        if let Some(k) = held.take() {
+            keys.release(k);
+        }
+        if let Some(k) = want {
+            keys.press(k);
+        }
+        *held = want;
+    }
+    let Some(hand) = script.and_then(|mut s| s.hand.take()) else { return };
+    if let Ok(mut w) = windows.single_mut() {
+        w.bypass_change_detection().set_physical_cursor_position(hand.pos.map(|p| p.as_dvec2()));
+    }
+    for (button, down, up) in [(MouseButton::Left, hand.left_pressed, hand.left_released), (MouseButton::Right, hand.right_pressed, hand.right_released)] {
+        if down {
+            buttons.press(button);
+        }
+        if up {
+            buttons.release(button);
         }
     }
 }
@@ -765,6 +804,13 @@ pub fn run(
     if let Some(secs) = step.get("wait").and_then(|v| v.as_f64()) {
         s.timer += dt;
         if s.timer >= secs as f32 {
+            s.next();
+        }
+    } else if let Some(key) = step.get("hold_key").and_then(|v| v.as_str()) {
+        s.held_key = key_code(key);
+        s.timer += dt;
+        if s.held_key.is_none() || s.timer >= step.get("for").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32 {
+            s.held_key = None;
             s.next();
         }
     } else if let Some(path) = step.get("shot").and_then(|v| v.as_str()) {

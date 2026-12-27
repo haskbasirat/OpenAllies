@@ -48,6 +48,7 @@ pub mod performer;
 use crate::data::{DefClass, DefId, GameData, Weapon};
 use crate::world::{Activity, ActorId, Event, KingdomId, Order, OrgId, World};
 use crate::DT;
+use aa_numeric::math;
 use glam::Vec2;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::Arc;
@@ -542,7 +543,7 @@ impl Components {
 /// The CRT `pow` (`_CIpow` 0x96D890, SSE2 body at PC53; aa_numeric::crt_pow),
 /// the host `powf` only where the port declines.
 fn crt_pow(x: f64, y: f64) -> f64 {
-    aa_numeric::crt_pow::ci_pow(x, y, aa_numeric::crt_pow::CrtEnvironment::SSE2_DOUBLE53).map_or_else(|_| x.powf(y), |o| o.value())
+    aa_numeric::crt_pow::ci_pow(x, y, aa_numeric::crt_pow::CrtEnvironment::SSE2_DOUBLE53).map_or_else(|_| math::powf(x, y), |o| o.value())
 }
 
 /// `4BBF90` (aa_combat::combat_value::mean_values) over the combat things
@@ -883,6 +884,9 @@ pub struct OrgCombat {
     /// `0x51D920`): Mind +0x20's kind 5, so `0x51D8F0` reports mind_moving and the
     /// regiment walks in its desired formation and behaviour.
     pub kill_is_move: bool,
+    /// Reissuing the same objective updates the command without restarting
+    /// the active move. The next entry into Kill reads the new command kind.
+    pub(crate) resumed_kill_is_move: Option<bool>,
     /// The Move state came from a `kill` command (`0x527FB0` -> `0x520320` or
     /// `0x520440`): Mind +0x20's kind 0, so `0x520250` reports mind_attacking
     /// (COMBAT formation, aggressive behavior) unless `follow_resting`.
@@ -990,9 +994,10 @@ impl OrgCombat {
     pub fn engaging(&self) -> bool {
         !self.engage.is_empty() && self.routing.is_none()
     }
-    /// Actor state 4 `mind_engaged`: engaging, not exhausted, not routing.
+    /// Actor state 4 is independent of morale's exhausted bit (5).
+    /// Engage can sit above Exhausted on the regiment's stack.
     pub fn mind_engaged(&self) -> bool {
-        self.routing.is_none() && !self.exhausted && self.engaging()
+        self.engaging()
     }
 }
 
@@ -1004,11 +1009,19 @@ pub struct ActorCombat {
     pub max_health: f32,
     /// Last hostile damage (Body `+18` record): shooter and time.
     pub last_hit: Option<(ActorId, f32)>,
+    /// Last actual hostile actor that damaged this body (kept across non-actor
+    /// damage paths such as periodic/kingdom/upkeep damage so `triggers::tick`
+    /// can still credit the recent attacker on `Event::Died` without altering
+    /// native combat XP/morale).
+    pub(crate) recent_attacker: Option<(ActorId, f32)>,
     /// Engage reaction delay end (`52E830`).
     pub ready_at: f32,
     /// Lone actor (no organization) Think time.
     pub next_think: f32,
     pub queued_death: bool,
+    /// The last living Mover limit. A lethal hit skips the health stance
+    /// change, but its member still sets the group minimum until BeginDeath.
+    pub(crate) speed_before_lethal: Option<f32>,
     pub died_at: Option<f32>,
     pub dead_at: f32,
     pub remove_at: f32,
@@ -1287,7 +1300,32 @@ impl CombatState {
         // through the technologies (stance and formation come later).
         let factor = a.kingdom.map_or(1.0, |k| crate::production::multiply_factor(world, k, &def.properties, "SPEED_MAX"));
         let extras = self.extras.as_deref().expect("definition tables");
-        s.performer_value = performer_value_of(def, def.defense, s.max_health, def.speed_max * factor, &extras.means, self.rules.as_deref().expect("definition tables"));
+        let rules = self.rules.as_deref().expect("definition tables");
+        // Body +0x18 / Performer +0x60 at CreateGThing_4F9C10 (before 57CCC5
+        // adds shared regiment properties): definition + kingdom technologies /
+        // handicap + actor properties + unconditional initial terrain DV.
+        let key = crate::zones::Key::Actor(a.id);
+        let init_terrain_dv: f32 = terrain_properties_at(world, a, a.pos.truncate())
+            .filter(|p| p.required_properties.is_empty())
+            .map(terrain_dv)
+            .sum();
+        let dv = crate::zones::modifier_add(world, key, "DV").unwrap_or(0.0) + init_terrain_dv;
+        let defense = modified_defense(def.defense, dv, rules.clamp_add);
+        let av = crate::zones::modifier_add(world, key, "AV").unwrap_or(0.0);
+        let av_ranged = crate::zones::modifier_add(world, key, "AV_RANGED").unwrap_or(0.0);
+        let av_melee = crate::zones::modifier_add(world, key, "AV_MELEE").unwrap_or(0.0);
+        s.performer_value = performer_value_with_modifiers(
+            def,
+            defense,
+            s.max_health,
+            def.speed_max * factor,
+            &extras.means,
+            rules,
+            |w| {
+                let kind = if w.projectile.is_some() { av_ranged } else { av_melee };
+                (modified_power(w.damage, kind, av, rules.clamp_add), ld(w.recharge))
+            },
+        );
         // 57F4D0: every turret starts at yaw_start - pi/2 (wrapped once).
         s.turrets = def.turrets.iter().map(|t| {
             let yaw = wrap_once(t.yaw_start - FRAC_PI_2);
@@ -1475,7 +1513,7 @@ fn harmless(world: &World, id: ActorId) -> bool {
 }
 
 /// `4C5840` target flags of `target` seen from `source` and the `4C5A20` filter.
-fn admits(world: &World, st: &CombatState, source: ActorId, w: &Weapon, target: ActorId) -> bool {
+pub(crate) fn admits(world: &World, st: &CombatState, source: ActorId, w: &Weapon, target: ActorId) -> bool {
     // `0x4C87CE..0x4C8807`: actor state `0x27` (`STATE_DISABLED`, `+0x104` bit 7)
     // rejects non-heal/repair abilities before `0x4C5A20`.
     if world.books.actor(target).is_some_and(|b| b.disabled) && !w.effects.iter().any(|e| e.kind_name == "HEAL") {
@@ -1831,7 +1869,7 @@ fn range_placement(world: &World, a: ActorId) -> aa_spatial::geometry::Placement
 
 pub(crate) fn soft_placement(def: &crate::data::Def, pos: Vec2, facing: f32) -> aa_spatial::geometry::Placement {
     let w = def.soft_shape;
-    let dir = Vec2::from_angle(facing);
+    let dir = Vec2::from(math::direction(facing));
     aa_spatial::geometry::Placement {
         shape: aa_spatial::collision::Shape { kind: w[0], radius_bits: w[1], bounds: [w[2], w[3], w[4], w[5]] },
         facing: [dir.x.to_bits(), dir.y.to_bits()],
@@ -2050,7 +2088,7 @@ pub(crate) fn use_performed(world: &mut World, st: &mut CombatState, id: ActorId
 fn launch_projectile(world: &World, shooter: ActorId, weapon: usize, target: Option<ActorId>, point: glam::Vec3, thing: Option<crate::ids::Gtid>, event_kind: u32) -> Projectile {
     let s = &world.actors[shooter as usize];
     let w = &world.data.def(s.def).weapons[weapon];
-    let (fx, fy) = (f64::from(s.facing.cos() as f32), f64::from(s.facing.sin() as f32));
+    let (fx, fy) = (f64::from(math::cos(s.facing) as f32), f64::from(math::sin(s.facing) as f32));
     let [v0, v1, v2] = w.spawn_position.map(f64::from);
     let from = [
         (v0 * fy + v1 * fx + f64::from(s.pos.x)) as f32,
@@ -2846,8 +2884,7 @@ impl aa_combat::or_actor_list::CachedNextWorld for OrNextWorld<'_> {
     /// `dx*dx + dy*dy` compared with +304 (`fcomp`; less or equal, unordered false).
     fn within_range(&mut self, actor: u32) -> aa_combat::Result<bool> {
         let p = self.world.actors[actor as usize - 1].pos;
-        let (dy, dx) = (x87::sub(ld(self.position.y), ld(p.y)), x87::sub(ld(self.position.x), ld(p.x)));
-        Ok(x87::add(x87::mul(dx, dx), x87::mul(dy, dy)) <= ld(self.r2))
+        Ok(within_operating_radius(self.position, p.truncate(), self.r2))
     }
 }
 
@@ -2876,8 +2913,7 @@ pub(crate) fn or_actors(ms: &mut crate::movement::MovementState, world: &mut Wor
     let world = &*world;
     let position = st.orgs[i].position;
     let range = world.data.def(world.orgs[i].def).operational_range;
-    // 466D3D: +304 = fstp(operational_range * operational_range).
-    let r2 = fstp(x87::mul(ld(range), ld(range)));
+    let r2 = operating_radius_squared(world, id);
     let mut found = std::mem::take(&mut st.or_found);
     found.clear();
     let mut list = std::mem::take(&mut st.orgs[i].or_list);
@@ -3041,19 +3077,35 @@ pub(crate) fn zone_entered(world: &mut World, st: &mut CombatState, org: OrgId, 
     crate::movement::mind_add_target(world, st, org, t);
 }
 
+/// 578470 compares the unstored distance squared to the stored +304.
+fn within_operating_radius(pos: Vec2, p: Vec2, r2: f32) -> bool {
+    let (dy, dx) = (x87::sub(ld(pos.y), ld(p.y)), x87::sub(ld(pos.x), ld(p.x)));
+    x87::add(x87::mul(dx, dx), x87::mul(dy, dy)) <= ld(r2)
+}
+
+fn operating_radius_squared(world: &World, org: OrgId) -> f32 {
+    let radius = world.data.def(world.orgs[org as usize].def).operational_range;
+    fstp(x87::mul(ld(radius), ld(radius)))
+}
+
+/// Engage's new kill target (526A70) goes straight to 578470. An
+/// organization is tested at its own position, even if a member is closer.
+pub(crate) fn within_engage_range(world: &World, org: OrgId, target: TargetRef) -> bool {
+    let p = match target {
+        TargetRef::Org(o) => world.orgs[o as usize].anchor,
+        TargetRef::Actor(a) => world.actors[a as usize].pos.truncate(),
+    };
+    within_operating_radius(world.orgs[org as usize].anchor, p, operating_radius_squared(world, org))
+}
+
 /// `57A500` with members (`578470`): some attached member of the target is
 /// within the operating radius of the organization position.
 pub(crate) fn within_operating(world: &World, st: &CombatState, org: OrgId, t: TargetRef) -> bool {
-    let o = &world.orgs[org as usize];
-    let radius = world.data.def(o.def).operational_range;
-    // 466D3D: +304 = fstp(operational_range^2); 578470 (aa_combat::
-    // engagement::within_operating_radius): unstored dx*dx + dy*dy <= +304.
-    let r2 = ld(fstp(x87::mul(ld(radius), ld(radius))));
+    let r2 = operating_radius_squared(world, org);
     let pos = st.orgs[org as usize].position;
     let near = |a: ActorId| {
         let p = world.actors[a as usize].pos;
-        let (dy, dx) = (x87::sub(ld(pos.y), ld(p.y)), x87::sub(ld(pos.x), ld(p.x)));
-        alive(world, a) && x87::add(x87::mul(dx, dx), x87::mul(dy, dy)) <= r2
+        alive(world, a) && within_operating_radius(pos, p.truncate(), r2)
     };
     let attached = |m: ActorId| world.fog.engine.as_ref().and_then(|e| e.attached(m)) != Some(false);
     match t {
@@ -3254,6 +3306,7 @@ pub fn aid_kill(world: &mut World, actor: ActorId, by: ActorId) {
         world.combat.actors.resize_with(i + 1, ActorCombat::default);
     }
     world.combat.actors[i].last_hit = Some((by, now));
+    world.combat.actors[i].recent_attacker = Some((by, now));
     if let Some(o) = world.actors[i].org
         && let Some(org) = world.combat.orgs.get_mut(o as usize)
     {
@@ -3263,11 +3316,17 @@ pub fn aid_kill(world: &mut World, actor: ActorId, by: ActorId) {
 }
 
 /// `4D57C0`'s attacker of a damage record: within KillCreditTimeout (older is "stale damage
-/// info"), still in the world.
+/// info"), still in the world (or a recently returned aircraft whose GTID is still valid).
 pub(crate) fn credited(world: &World, record: Option<(ActorId, f32)>) -> Option<ActorId> {
     let (who, at) = record?;
     let timeout = world.combat.rules().kill_credit_timeout;
-    (world.time - at <= timeout && world.actors.get(who as usize).is_some_and(|a| !a.removed)).then_some(who)
+    let valid_actor = world.actors.get(who as usize).is_some_and(|a| {
+        !a.removed
+            || ((world.books.actor(who).is_some_and(|b| b.aircraft.is_some())
+                || world.data.def(a.def).aircraft.is_some())
+                && world.ids.actor(who).is_some())
+    });
+    (world.time - at <= timeout && valid_actor).then_some(who)
 }
 
 /// Bodies brought to zero health by something other than a weapon (the
@@ -3518,7 +3577,7 @@ fn fire(world: &mut World, st: &mut CombatState) {
         // 57F290: face the target when not moving (turrets turn on their own).
         let delta = world.actors[target as usize].pos.truncate() - world.actors[id].pos.truncate();
         if w.turret < 0 && world.actors[id].motion.velocity.length_squared() < 1e-4 && delta.length_squared() > 0.01 {
-            world.actors[id].facing = delta.y.atan2(delta.x);
+            world.actors[id].facing = math::atan2(delta.y, delta.x);
         }
         st.actors[id].performer.last_ability = Some(d.weapon);
         use_weapon(world, st, id as ActorId, d.weapon, target, 1);
@@ -3555,9 +3614,9 @@ fn turret_in_arc(t: &crate::data::TurretDef, pos: Vec2, facing: f32, point: Vec2
     if !turret_can_turn(t) || t.yaw_half_range + EPSILON >= PI {
         return true;
     }
-    let f = Vec2::new(facing.cos(), facing.sin());
+    let f = Vec2::new(math::cos(facing), math::sin(facing));
     let start = facing + t.yaw_start;
-    let dir = Vec2::new(start.cos(), start.sin());
+    let dir = Vec2::new(math::cos(start), math::sin(start));
     let d = (point - (pos + turret_offset(t, f))).normalize_or_zero();
     d.dot(dir) >= t.yaw_half_range_cos
 }
@@ -3696,7 +3755,7 @@ fn turret_step(s: &mut TurretState, rate: f32, target: f32) -> bool {
 /// the point. The facing vector is still built from the facing angle.
 fn turret_aim(world: &World, st: &mut CombatState, id: usize, i: usize, t: &crate::data::TurretDef, point: Vec2) -> bool {
     let a = &world.actors[id];
-    let f = Vec2::new(a.facing.cos(), a.facing.sin());
+    let f = Vec2::new(math::cos(a.facing), math::sin(a.facing));
     let pos = a.pos.truncate();
     // `0x57E872`: GWorld + 0xE0 (begin of current tick).
     let now = f32::from_bits(world.clock.begin.0);
@@ -3805,7 +3864,7 @@ fn turret_reset_tick(world: &World, st: &mut CombatState, id: usize) {
         // `0x57EF99`: GWorld + 0xE0 (begin of current tick).
         time: f32::from_bits(world.clock.begin.0),
         pos: a.pos.truncate(),
-        facing: Vec2::new(a.facing.cos(), a.facing.sin()),
+        facing: Vec2::new(math::cos(a.facing), math::sin(a.facing)),
         facing_angle: a.facing,
         turrets: def.turrets[..count].to_vec(),
     };
@@ -4129,6 +4188,9 @@ fn apply_hit(world: &mut World, st: &mut CombatState, shooter: ActorId, w: &Weap
     // response. This pauses the next Properties heal even if it runs
     // in the same update. Members sample their record at Element::Tick.
     st.actors[target as usize].last_hit = Some((shooter, now));
+    if st.hostile(world.actors[shooter as usize].kingdom, world.actors[target as usize].kingdom) {
+        st.actors[target as usize].recent_attacker = Some((shooter, now));
+    }
     st.actors[target as usize].last_damage = Some((amount, Some(w.damage_type)));
     let new_siege = crate::supply::construction_siege_refresh(world, target).then(|| crate::supply::siege_now(world, st, target));
     crate::movement::set_actor_health_and_siege(world, st, target, new_health, new_siege);
@@ -4748,6 +4810,32 @@ fn process_deaths(world: &mut World, st: &mut CombatState) {
                 }
             }
         }
+        // Preserve trigger kill-credit attribution before `world.actors[v].org = None`
+        // detaches the victim (combat XP/morale above already used native `last_hit`):
+        // if `last_hit` was cleared by a non-actor lethal path (e.g. periodic/kingdom/
+        // upkeep damage) or expired while a recent hostile actor or the victim's org
+        // recorded a hit within KillCreditTimeout, retain it on `st.actors[v].last_hit`
+        // so `triggers::tick` reading `Event::Died` sees the killer.
+        let trigger_hit_valid = |rec: Option<(ActorId, f32)>| -> Option<(ActorId, f32)> {
+            let (k, t) = rec?;
+            if now - t > rules.kill_credit_timeout {
+                return None;
+            }
+            let alive_or_returning = world.actors.get(k as usize).is_some_and(|a| {
+                !a.removed
+                    || (world.books.actor(k).is_some_and(|b| b.aircraft.is_some())
+                        && world.ids.actor(k).is_some())
+            });
+            alive_or_returning.then_some((k, t))
+        };
+        if trigger_hit_valid(st.actors[v as usize].last_hit).is_none() {
+            let fallback = trigger_hit_valid(st.actors[v as usize].recent_attacker).or_else(|| {
+                victim_org.and_then(|o| trigger_hit_valid(st.orgs[o as usize].last_hit))
+            });
+            if let Some(hit) = fallback {
+                st.actors[v as usize].last_hit = Some(hit);
+            }
+        }
         // 57CD70 member removal.
         if let Some(o) = victim_org {
             let oi = o as usize;
@@ -4806,6 +4894,11 @@ fn destroy_org(world: &mut World, st: &mut CombatState, o: OrgId, killer: Option
         st.orgs[oi].last_hit.filter(|(_, t)| world.time - *t <= rules.kill_credit_timeout).map(|(k, _)| k)
     });
     if let Some(k) = killer
+        && st.orgs[oi].last_hit.is_none()
+    {
+        st.orgs[oi].last_hit = Some((k, world.time));
+    }
+    if let Some(k) = killer
         && let Some(ko) = world.actors[k as usize].org
         && world.orgs[ko as usize].alive
     {
@@ -4827,10 +4920,27 @@ pub fn org_value(_world: &World, st: &CombatState, o: OrgId) -> f32 {
 /// abilities. Only a vacant slot uses the recruit definition's +1E4.
 /// 57CBF4 runs before the arriving member inherits formation properties.
 pub(crate) fn refresh_org_value(world: &mut World, o: OrgId, joining: Option<ActorId>) {
-    let st = &world.combat;
-    if !st.org(o).is_some_and(|s| s.initialized) || st.extras.is_none() {
+    if !world.combat.org(o).is_some_and(|s| s.initialized) || world.combat.extras.is_none() {
         return;
     }
+    // 57CBF4 reads the arriving member's Body (+14) and Performer (+60) from
+    // CreateGThing_4F9C10 (which already carry kingdom technologies/handicap
+    // before 57CCC5 adds shared regiment properties). Initialize its ActorCombat
+    // row if `combat::prepare` has not seen it yet so health ratio and value match.
+    if let Some(m) = joining {
+        let mi = m as usize;
+        if world.actors.get(mi).is_some_and(|a| a.alive && !a.removed) {
+            let mut st = std::mem::take(&mut world.combat);
+            if st.actors.len() <= mi {
+                st.actors.resize_with(mi + 1, ActorCombat::default);
+            }
+            if !st.actors[mi].initialized {
+                st.initialize_actor(world, &world.actors[mi]);
+            }
+            world.combat = st;
+        }
+    }
+    let st = &world.combat;
     let org = &world.orgs[o as usize];
     let def = world.data.def(org.def);
     let ex = st.extras();
@@ -5199,6 +5309,30 @@ mod native_tests {
         assert_eq!((f32::from_bits(0x412d_d2d0) - amount).to_bits(), 0x4056_038e);
         assert_eq!(factor(1), 0.8, "an unchanged factor retains its original bits");
         assert_eq!(factor(2), st.rules().clamp_multiply);
+    }
+
+    #[test]
+    fn engage_checks_the_regiment_center_even_with_a_member_in_range() {
+        use crate::data::Def;
+        use crate::world::Organization;
+        let mut data = GameData::default();
+        data.defs.push(Def { operational_range: 34.0, ..Default::default() });
+        data.defs.push(Def { health: 100.0, ..Default::default() });
+        let mut world = World::empty(Arc::new(data), Default::default(), 1);
+        for (id, x) in [(0, 0.0), (1, 34.5)] {
+            let m = world.spawn_actor(1, Some(id), glam::Vec3::new(x * 0.9, 0., 0.), 0.);
+            world.actors[m as usize].org = Some(id as OrgId);
+            world.orgs.push(Organization {
+                id: id as OrgId, def: 0, kingdom: id, members: vec![m], hq: None, order: Order::Idle,
+                anchor: Vec2::new(x, 0.), heading: 0., morale: 40., experience: 0., alive: true,
+            });
+        }
+        let target = TargetRef::Org(1);
+        assert!(within_operating(&world, &world.combat, 0, target));
+        assert!(!within_engage_range(&world, 0, target));
+        assert!(within_engage_range(&world, 0, TargetRef::Actor(1)));
+        world.orgs[1].anchor.x = 34.0;
+        assert!(within_engage_range(&world, 0, target));
     }
 
     fn credit_scene() -> (World, ActorId, ActorId) {
@@ -5909,5 +6043,192 @@ mod turret_tests {
 
         assert!(mind_can_target(&world, &st, 0, TargetRef::Actor(first)));
         assert!(!mind_can_target(&world, &st, 0, TargetRef::Actor(second)));
+    }
+
+    #[test]
+    fn kill_attribution_survives_org_detachment_and_non_actor_finishing_blow() {
+        use crate::data::{Def, DefClass};
+        use crate::world::{Organization, Order};
+
+        let unit = Def {
+            id: "unit".into(),
+            class: Some(DefClass::Member),
+            health: 100.0,
+            targetable: true,
+            destructible: true,
+            weapons: vec![Weapon { damage: 60.0, range: 20.0, recharge: 1.0, ..Default::default() }],
+            ..Default::default()
+        };
+        let reg = Def {
+            id: "reg".into(),
+            class: Some(DefClass::Organization),
+            slots: vec![(0, [0.0, 0.0]), (0, [2.0, 0.0])],
+            ..Default::default()
+        };
+        let mut world = World::empty(Arc::new(GameData { defs: vec![unit, reg], ..Default::default() }), Arc::default(), 2);
+        let attacker = world.spawn_actor(0, Some(0), glam::Vec3::ZERO, 0.0);
+        let victim_a = world.spawn_actor(0, Some(1), glam::Vec3::new(5.0, 0.0, 0.0), 0.0);
+        let victim_b = world.spawn_actor(0, Some(1), glam::Vec3::new(7.0, 0.0, 0.0), 0.0);
+        world.orgs.push(Organization {
+            id: 0,
+            def: 1,
+            kingdom: 1,
+            members: vec![victim_a, victim_b],
+            hq: None,
+            order: Order::Idle,
+            anchor: Vec2::new(6.0, 0.0),
+            heading: 0.0,
+            morale: 45.0,
+            experience: 0.0,
+            alive: true,
+        });
+        world.actors[victim_a as usize].org = Some(0);
+        world.actors[victim_a as usize].slot = Some(0);
+        world.actors[victim_b as usize].org = Some(0);
+        world.actors[victim_b as usize].slot = Some(1);
+        world.time = 10.0;
+
+        let mut st = std::mem::take(&mut world.combat);
+        st.prepare(&mut world);
+
+        // Case 1: attacker hits victim_a, then periodic_damage deals the lethal blow
+        // (clearing native `last_hit` for XP/morale, while preserving `recent_attacker` for triggers).
+        let w = world.data.def(0).weapons[0].clone();
+        apply_hit(&mut world, &mut st, attacker, &w, victim_a, 1.0, 1);
+        periodic_damage(&mut world, &mut st, victim_a, 200.0, 0);
+        assert_eq!(st.actors[victim_a as usize].last_hit, None);
+        process_deaths(&mut world, &mut st);
+        // After process_deaths detaches victim_a (`org == None`), triggers::tick reads `combat::credited`:
+        assert_eq!(world.actors[victim_a as usize].org, None);
+        world.combat = st;
+        assert_eq!(
+            credited(&world, world.combat.actor(victim_a).and_then(|c| c.last_hit)),
+            Some(attacker),
+            "trigger kill credit must survive periodic lethal blow after hostile hit"
+        );
+
+        // Case 2: victim_b has no direct actor hit, only org.last_hit (from victim_a's hit),
+        // then dies via script_kill; process_deaths must preserve org.last_hit before `org = None`.
+        world.time = 10.5;
+        let mut st = std::mem::take(&mut world.combat);
+        st.actors[victim_b as usize].last_hit = None;
+        st.actors[victim_b as usize].recent_attacker = None;
+        st.orgs[0].last_hit = Some((attacker, 10.0));
+        st.actors[victim_b as usize].queued_death = true;
+        st.deaths.push(victim_b);
+        process_deaths(&mut world, &mut st);
+        assert_eq!(world.actors[victim_b as usize].org, None);
+        assert!(!world.orgs[0].alive);
+        world.combat = st;
+        assert_eq!(
+            credited(&world, world.combat.actor(victim_b).and_then(|c| c.last_hit)),
+            Some(attacker),
+            "trigger kill credit must recover org.last_hit before org=None"
+        );
+        assert_eq!(
+            credited(&world, world.combat.org(0).and_then(|c| c.last_hit)),
+            Some(attacker),
+            "OrgDestroyed trigger kill credit must be preserved"
+        );
+    }
+
+    #[test]
+    fn returning_aircraft_killer_retains_trigger_credit_while_gtid_live() {
+        use crate::data::{AircraftDef, Def, DefClass};
+        let plane = Def {
+            id: "bomber".into(),
+            class: Some(DefClass::Member),
+            health: 100.0,
+            aircraft: Some(AircraftDef::default()),
+            ..Default::default()
+        };
+        let mut world = World::empty(Arc::new(GameData { defs: vec![plane], ..Default::default() }), Arc::default(), 2);
+        let mut st = std::mem::take(&mut world.combat);
+        st.prepare(&mut world);
+        world.combat = st;
+        let bomber = world.spawn_actor(0, Some(0), glam::Vec3::ZERO, 0.0);
+        world.time = 5.0;
+        // Bomber returned to airfield (`removed = true`), while its GTID still resolves.
+        world.actors[bomber as usize].alive = false;
+        world.actors[bomber as usize].removed = true;
+        assert!(world.ids.actor(bomber).is_some());
+        assert_eq!(credited(&world, Some((bomber, 4.5))), Some(bomber));
+    }
+
+    #[test]
+    fn joining_member_combat_value_reflects_kingdom_health_tech_without_inflating_ratio() {
+        use crate::data::{Def, DefClass, Modifier, PropertyDef};
+        use crate::world::{Organization, Order};
+
+        let comp = (1 << 0) | (1 << 3) | (1 << 5) | (1 << 8) | (1 << 14);
+        let soldier = Def {
+            id: "inf".into(),
+            class: Some(DefClass::Member),
+            components: comp,
+            health: 150.0,
+            defense: 5.0,
+            speed_max: 2.0,
+            properties: vec!["infantry".into()],
+            weapons: vec![Weapon { damage: 20.0, range: 12.0, recharge: 2.0, ..Default::default() }],
+            ..Default::default()
+        };
+        let reg = Def {
+            id: "reg".into(),
+            class: Some(DefClass::Organization),
+            slots: vec![(0, [0.0, 0.0]), (0, [2.0, 0.0])],
+            ..Default::default()
+        };
+        let mut properties = std::collections::BTreeMap::new();
+        properties.insert(
+            "tech_hp".into(),
+            PropertyDef {
+                id: "tech_hp".into(),
+                required_properties: vec!["infantry".into()],
+                modifiers: vec![Modifier {
+                    kind: "MULTIPLY".into(),
+                    attribute: Some("HEALTH".into()),
+                    amount: 0.20,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let data = GameData { defs: vec![soldier, reg], properties, ..Default::default() };
+        let mut world = World::empty(Arc::new(data), Arc::default(), 1);
+        world.books.kingdom_mut(0, 0).technologies.push("tech_hp".into());
+        let first = world.spawn_actor(0, Some(0), glam::Vec3::ZERO, 0.0);
+        world.actors[first as usize].health = 180.0;
+        world.actors[first as usize].org = Some(0);
+        world.actors[first as usize].slot = Some(0);
+        world.orgs.push(Organization {
+            id: 0,
+            def: 1,
+            kingdom: 0,
+            members: vec![first],
+            hq: None,
+            order: Order::Idle,
+            anchor: Vec2::ZERO,
+            heading: 0.0,
+            morale: 45.0,
+            experience: 0.0,
+            alive: true,
+        });
+        let mut st = std::mem::take(&mut world.combat);
+        st.prepare(&mut world);
+        world.combat = st;
+        let max_before = world.combat.orgs[0].maximum_combat_value;
+
+        // Spawn a brand-new reinforcement with tech-boosted health (180.0) before combat::prepare sees it.
+        let recruit = world.spawn_actor(0, Some(0), glam::Vec3::new(2.0, 0.0, 0.0), 0.0);
+        world.actors[recruit as usize].health = 180.0;
+        world.actors[recruit as usize].org = Some(0);
+        world.actors[recruit as usize].slot = Some(1);
+        world.orgs[0].members.push(recruit);
+
+        refresh_org_value(&mut world, 0, Some(recruit));
+        let cur = world.combat.orgs[0].current_combat_value;
+        let max = world.combat.orgs[0].maximum_combat_value;
+        assert!((cur - max).abs() < 1e-4, "full-health recruit must not inflate current ({cur}) > max ({max})");
+        assert!(max > max_before, "recruit with +20% HEALTH tech must raise org max_combat_value ({max} > {max_before})");
     }
 }

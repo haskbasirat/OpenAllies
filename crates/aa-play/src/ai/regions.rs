@@ -22,6 +22,7 @@
 //! power of two) falls back to square blocks of the starting square size with
 //! 8-neighbour links; [`Regions::exact`] tells them apart.
 use crate::map::{BLOCKED, GameMap, NOT_LAND_PASSABLE};
+use aa_numeric::math;
 use glam::Vec2;
 use std::collections::VecDeque;
 
@@ -111,7 +112,7 @@ impl Regions {
             return None;
         }
         let cell = if map.cell_size > 0.0 { map.cell_size } else { return None };
-        let shift = cell.log2();
+        let shift = math::log2(cell);
         if shift.fract() != 0.0 || shift < 0.0 {
             return None;
         }
@@ -125,7 +126,7 @@ impl Regions {
         let layout = GridLayout { width: w as i32, height: h as i32, coordinate_shift: shift, extent_bits: extent };
         // 7AA180: trunc(floor(max * pow((W + H) * 0.5 / base, exp) + 0.5)).
         let mean = (f64::from(w) + f64::from(h)) * 0.5 / f64::from(sv.base_map_width.max(1) as f32);
-        let width = (mean.powf(f64::from(sv.max_rectangle_width_exp)) * f64::from(sv.max_rectangle_width as f32) + 0.5).floor() as i32;
+        let width = (math::powf(mean, f64::from(sv.max_rectangle_width_exp)) * f64::from(sv.max_rectangle_width as f32) + 0.5).floor() as i32;
         let params = StaticMapParameters {
             starting_square_size: sv.starting_square_size,
             use_fast_square_reduction: sv.use_fast_square_reduction,
@@ -528,7 +529,7 @@ impl Spread {
         let t = 1.0 - distance / range * (1.0 - m);
         let factor = if t < m { m } else { t.min(1.0) };
         self.dist[index as usize] = distance;
-        self.val[index as usize] = factor.powf(s.exponent) * value;
+        self.val[index as usize] = math::powf(factor, s.exponent) * value;
         for &(key, step) in &regions.neighbours[index as usize] {
             let d2 = distance + step;
             let within = mobile || d2 <= raw;

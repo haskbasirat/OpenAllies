@@ -640,8 +640,9 @@ impl Host<'_> {
     /// low-path solver, then what it left for the whole Mind.
     fn uai(&mut self, p: &mut Payload, a: &mut Arena, f: impl FnOnce(&mut cont::CollisionEnvironment<'_, '_>, &mut Payload, &mut uai::Uai<'_, '_>) -> aa_mind::Result<()>) -> aa_mind::Result<()> {
         let Some(mut boxed) = self.ms.space.take() else { return Err(err("no tile lists")) };
+        boxed.flush_all_dirty();
         let after = {
-            let space::Space { index, geometry, grid, solver, busy, .. } = &mut *boxed;
+            let space::Space { index, geometry, grid, solver, busy, tracked, trailers, cell, dims, .. } = &mut *boxed;
             let tile_shape = aa_navigation::uai_collision::Shape { kind: geometry.cell_shape.kind, radius_bits: geometry.cell_shape.radius_bits, bounds_bits: geometry.cell_shape.bounds };
             let (tile_shift, cell_size_bits) = (index.grid().coordinate_shift, index.grid().cell_size_bits);
             let mut environment = aa_navigation::low_path::Environment { grid, search_busy: busy, stats: None, settings: uai::settings(&self.world.data), options: uai::options() };
@@ -655,7 +656,7 @@ impl Host<'_> {
                 cell_size_bits,
                 tile_shape,
             };
-            let mut nav = uai::Uai { host: self, arena: a, index, geometry: &*geometry, after: After::None };
+            let mut nav = uai::Uai { host: self, arena: a, index, geometry: &*geometry, tracked, trailers, cell: *cell, dims: *dims, after: After::None };
             let result = f(&mut env, p, &mut nav);
             let after = nav.after;
             if let Err(e) = result {
@@ -961,13 +962,7 @@ impl aa_navigation::overlap_escape::World for Escape<'_, '_> {
 
 /// `0x5774A0`'s query: `0x554350(actor, 0)`, `0x552250(xy)`, `0x553BA0`.
 pub(super) fn ground_hit(ms: &mut MovementState, world: &World, id: ActorId, xy: [u32; 2]) -> Option<[u32; 4]> {
-    with_space_of(ms, world, |s, policy| {
-        let mut q = space::query_for(s, policy, id, false)?;
-        q.set_position(&s.index, xy, policy).ok()?;
-        let hit = space::first_hit(s, policy, &q);
-        hit.blocked().then(|| space::words(&hit))
-    })
-    .flatten()
+    with_space_of(ms, world, |s, policy| space::fast_ground_hit(s, policy, id, xy)).flatten()
 }
 
 /// `aa_mind::element_command::World` of one `0x538340`.
@@ -1321,8 +1316,9 @@ impl Host<'_> {
                     return None;
                 }
                 let key = s.index.resolve_reference(p.collision[1])?;
+                let pos = s.position_of(key)?;
                 let m = s.index.member(key).ok()?;
-                Some((m.reference, m.actor.position))
+                Some((m.reference, pos))
             });
             aa_mind::unreachable_memory::remember(
                 &mut self.am().bad_targets, space::actor_key(t), now.to_bits(), blocker, [0; 2],
@@ -1902,12 +1898,13 @@ fn other_turrets_aim_runs_phase0_admission_and_keeps_org_targets() {
     use crate::combat::{TargetRef, TurretState};
     use crate::data::{TurretDef, Weapon};
     use aa_mind::element_move::World as MoveWorld;
+    use aa_numeric::math;
 
     let turret = TurretDef {
         can_preaim: true,
         yaw_rate: 1.0,
         yaw_half_range: 0.4,
-        yaw_half_range_cos: 0.4f32.cos(),
+        yaw_half_range_cos: math::cos(0.4f32),
         ..Default::default()
     };
     let def = Def {
@@ -2075,11 +2072,10 @@ impl element_move::World for Host<'_> {
     }
     fn mover(&self, mover: u32) -> aa_mind::Result<element_move::Mover> {
         let m = &self.ms.actors[mover as usize].mover;
-        let mut speeds = SpeedCache { joining: self.ms.speeds.joining, ..Default::default() };
         Ok(element_move::Mover {
             last_step_speed: m.last_step.to_bits(),
             speed: m.speed.to_bits(),
-            maximum_speed: max_speed(&mut speeds, self.world, mover).to_bits(),
+            maximum_speed: max_speed_ro(self.ms, self.world, mover).to_bits(),
             locked: false,
             turning: m.turning,
             falling: crate::transport::is_falling(self.world, mover),
@@ -2197,8 +2193,11 @@ impl element_move::World for Host<'_> {
     fn soft_shapes_in_range(&mut self, source: u32, target: u32, range: u32, _: &mut Payload, _: &mut Arena) -> aa_mind::Result<bool> {
         let Some(s) = self.ms.space.as_ref() else { return Ok(false) };
         let place = |thing: u32| -> aa_mind::Result<aa_spatial::geometry::Placement> {
-            let m = s.index.member(space::actor_key(thing)).map_err(err)?;
-            Ok(aa_spatial::geometry::Placement { shape: m.soft.clone(), facing: m.actor.facing, position: m.actor.position })
+            let key = space::actor_key(thing);
+            let m = s.index.member(key).map_err(err)?;
+            let position = s.position_of(key).unwrap_or(m.actor.position);
+            let facing = s.facing_of(key).unwrap_or(m.actor.facing);
+            Ok(aa_spatial::geometry::Placement { shape: m.soft.clone(), facing, position })
         };
         let (from, to) = (place(source)?, place(target)?);
         aa_spatial::range::shapes_in_range(&to, &from, range, false, PC).map_err(err)
@@ -2876,17 +2875,6 @@ pub(super) fn give_owned_path(ms: &mut MovementState, world: &mut World, rules: 
     }
 }
 
-/// [`clear`] with the arena in the caller's hands.
-pub(super) fn clear_in(ms: &mut MovementState, world: &mut World, rules: MoveRules, id: ActorId, arena: &mut Arena) {
-    if !world.books.minds.is_hosted(id, HostedKind::Element) {
-        return;
-    }
-    let (result, ..) = with_mind_in(ms, world, rules, id, arena, |host, p, a| aa_mind::clear(MindId(id), a, &mut Stack { host, p }));
-    if let Err(e) = result {
-        ms.note(format!("element {id} clear: {e}"));
-    }
-}
-
 /// Mind +0xFC `0x52F160`, from the rampage Think `0x5267E0`.
 pub(super) fn reattach_in(ms: &mut MovementState, world: &mut World, rules: MoveRules, id: ActorId, arena: &mut Arena) {
     let (result, ..) = with_mind_in(ms, world, rules, id, arena, |host, p, a| host.event_reattach(p, a));
@@ -3173,9 +3161,9 @@ impl aa_mind::element_update::World for Update<'_, '_> {
             let now = self.host.world.time;
             let space = self.host.ms.space.as_deref();
             aa_mind::unreachable_memory::expire(&mut self.host.ms.actors[id].bad_targets, now, seconds, |reference| {
-                let index = &space?.index;
-                let key = index.resolve_reference(reference)?;
-                Some(index.member(key).ok()?.actor.position)
+                let s = space?;
+                let key = s.index.resolve_reference(reference)?;
+                s.position_of(key)
             });
         }
         Ok(())

@@ -32,6 +32,10 @@ impl Pcm {
     pub fn frames(&self) -> usize {
         self.samples.len() / self.channels.max(1) as usize
     }
+
+    pub fn duration_secs(&self) -> f64 {
+        self.frames() as f64 / self.rate.max(1) as f64
+    }
 }
 
 fn le16(b: &[u8], at: usize) -> Option<u16> {
@@ -149,6 +153,12 @@ impl Mixer {
                 v.paused = paused;
             }
         }
+    }
+    /// Current playback presentation timestamp (seconds) of voice `id`, or `None` if not active.
+    pub fn position_secs(&self, id: u32) -> Option<f64> {
+        let t = self.0.lock().ok()?;
+        let v = t.voices.iter().find(|v| v.id == id)?;
+        Some(v.pos / v.pcm.rate.max(1) as f64)
     }
     /// End-of-sample reports since the last call (the 749510/749550/749590
     /// callbacks the manager handles at the start of its update).

@@ -79,7 +79,7 @@ pub struct ScriptedCampaign {
     /// `0x411790`: the campaign's record.
     pub state: CampaignState,
     /// `is_final_mission` per mission (+30, `0x46FFA0`).
-    finals: Vec<bool>,
+    pub(super) finals: Vec<bool>,
 }
 
 /// KKC_CampaignState: the progress of one scripted campaign.

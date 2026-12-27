@@ -43,10 +43,10 @@
 //! infinite step and the zero altitude band), which are modelled exactly.
 //! Nothing is transactional: an error leaves earlier writes and callback
 //! effects applied, and callers must not automatically retry.
-use crate::falling::normalize;
-use crate::mover::{MoverLimits, bin, store};
+use crate::falling::normalize_fast;
+use crate::mover::{MoverLimits, bin, from_binary, store};
 use crate::{ActorMotion, MoverState};
-use aa_numeric::{Binary, Precision};
+use aa_numeric::{Binary, Fast, Precision};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::VecDeque;
@@ -689,23 +689,33 @@ pub trait AircraftWorld: FormationWorld {
     fn mind_path_exhausted(&mut self, unit: &mut AircraftUnit) -> AircraftResult<()>;
 }
 
-fn b(value: f32) -> AircraftResult<Binary> {
+#[inline]
+fn b(value: f32) -> AircraftResult<Fast> {
     Ok(bin(value)?)
 }
-fn st(value: &Binary) -> AircraftResult<f32> {
+#[inline]
+fn st(value: &Fast) -> AircraftResult<f32> {
     Ok(store(value)?)
 }
-fn k(bits: u32) -> AircraftResult<Binary> {
-    Ok(Binary::from_f32_bits(bits)?)
+#[inline]
+fn k(bits: u32) -> AircraftResult<Fast> {
+    Ok(Fast::from_f32_bits(bits)?)
 }
-fn norm(vector: &mut [f32; 3], pc: Precision) -> AircraftResult<Binary> {
-    Ok(normalize(vector, pc)?)
+#[inline]
+fn fb(value: &Binary) -> AircraftResult<Fast> {
+    Ok(from_binary(value)?)
+}
+#[inline]
+fn norm(vector: &mut [f32; 3], pc: Precision) -> AircraftResult<Fast> {
+    Ok(normalize_fast(vector, pc)?)
 }
 /// `fld; fchs; fstp` of a finite binary32 (exact negation, signed zeros).
+#[inline]
 fn negate(value: f32) -> AircraftResult<f32> {
     st(&b(value)?.negated())
 }
-fn sub3(p: [f32; 3], q: [f32; 3], pc: Precision) -> AircraftResult<[Binary; 3]> {
+#[inline]
+fn sub3(p: [f32; 3], q: [f32; 3], pc: Precision) -> AircraftResult<[Fast; 3]> {
     Ok([
         b(p[0])?.sub(&b(q[0])?, pc)?,
         b(p[1])?.sub(&b(q[1])?, pc)?,
@@ -713,14 +723,16 @@ fn sub3(p: [f32; 3], q: [f32; 3], pc: Precision) -> AircraftResult<[Binary; 3]> 
     ])
 }
 /// `sqrt((z*z + y*y) + x*x)` in the native register order.
-fn length_zyx(v: &[Binary; 3], pc: Precision) -> AircraftResult<Binary> {
+#[inline]
+fn length_zyx(v: &[Fast; 3], pc: Precision) -> AircraftResult<Fast> {
     Ok(v[2]
         .mul(&v[2], pc)?
         .add(&v[1].mul(&v[1], pc)?, pc)?
         .add(&v[0].mul(&v[0], pc)?, pc)?
         .sqrt(pc)?)
 }
-fn sign_bit(value: &Binary) -> AircraftResult<bool> {
+#[inline]
+fn sign_bit(value: &Fast) -> AircraftResult<bool> {
     Ok(value.store_f32()? >> 31 != 0)
 }
 
@@ -735,7 +747,7 @@ pub fn evaluate_curve(
     pc: Precision,
 ) -> AircraftResult<[f32; 3]> {
     let t = b(t)?;
-    let poly = |row: usize| -> AircraftResult<Binary> {
+    let poly = |row: usize| -> AircraftResult<Fast> {
         Ok(t.mul(&b(basis[4 * row])?, pc)?
             .add(&b(basis[4 * row + 1])?, pc)?
             .mul(&t, pc)?
@@ -779,6 +791,16 @@ pub fn arc_length(
     t1: f32,
     pc: Precision,
 ) -> AircraftResult<Binary> {
+    Ok(arc_length_fast(basis, segment, t0, t1, pc)?.to_binary())
+}
+
+pub(crate) fn arc_length_fast(
+    basis: &[f32; 16],
+    segment: &PathSegment,
+    t0: f32,
+    t1: f32,
+    pc: Precision,
+) -> AircraftResult<Fast> {
     let half = k(HALF)?;
     let h = st(&b(t1)?.sub(&b(t0)?, pc)?.mul(&k(THIRD)?, pc)?)?;
     let a = evaluate_curve(basis, &segment.control, t0, pc)?;
@@ -808,8 +830,8 @@ pub fn arc_length(
         {
             return Err(AircraftError::UnboundedRecursion);
         }
-        let first = st(&arc_length(basis, segment, t0, mid, pc)?)?;
-        let second = arc_length(basis, segment, mid, t1, pc)?;
+        let first = st(&arc_length_fast(basis, segment, t0, mid, pc)?)?;
+        let second = arc_length_fast(basis, segment, mid, t1, pc)?;
         return Ok(second.add(&b(first)?, pc)?);
     }
     Ok(polyline.add(&b(chord)?, pc)?.mul(&half, pc)?)
@@ -831,8 +853,8 @@ impl Step {
     }
 }
 fn stored_quotient(
-    numerator: &Binary,
-    denominator: &Binary,
+    numerator: &Fast,
+    denominator: &Fast,
     pc: Precision,
 ) -> AircraftResult<Step> {
     if denominator.is_zero() {
@@ -894,7 +916,7 @@ pub fn advance_path(
                 let current = dt.finite()?;
                 let end = st(&b(current)?.add(&b(path.t)?, pc)?)?;
                 let error =
-                    arc_length(&path.basis, &segment, path.t, end, pc)?.sub(&b(distance)?, pc)?;
+                    arc_length_fast(&path.basis, &segment, path.t, end, pc)?.sub(&b(distance)?, pc)?;
                 if error.compare(&negative_tolerance) == Ordering::Less {
                     let halved = b(step.finite()?)?.mul(&half, pc)?;
                     step = Step::Finite(st(&halved)?);
@@ -923,7 +945,7 @@ pub fn advance_path(
         };
         match inside {
             None => {
-                let rest = arc_length(&path.basis, &segment, path.t, 1.0, pc)?;
+                let rest = arc_length_fast(&path.basis, &segment, path.t, 1.0, pc)?;
                 let time = rest.div(&b(path.speed)?, pc)?;
                 local.position = segment.control[3];
                 local.direction = segment.end_direction;
@@ -1245,7 +1267,7 @@ pub fn plan_holding_circle<W: AircraftWorld + ?Sized>(
 }
 
 /// Stored binary32 bits of `numerator / band` with x87 masked exceptions.
-fn stored_fraction(numerator: &Binary, band: &Binary, pc: Precision) -> AircraftResult<u32> {
+fn stored_fraction(numerator: &Fast, band: &Fast, pc: Precision) -> AircraftResult<u32> {
     if band.is_zero() {
         if numerator.is_zero() {
             return Ok(INDEFINITE);
@@ -1317,7 +1339,7 @@ pub fn move_tick<W: AircraftWorld + ?Sized>(
         st(&b(unit.motion.facing[1])?)?,
     ];
     let speed = if unit.aircraft.path.segments.is_empty() {
-        st(&world.actor_speed(unit)?)?
+        st(&fb(&world.actor_speed(unit)?)?)?
     } else {
         unit.aircraft.path.speed
     };
@@ -1343,7 +1365,7 @@ pub fn move_tick<W: AircraftWorld + ?Sized>(
                 clear_path(&mut unit.aircraft.path);
                 // `fstp [esp+0x58]` (0x5614BE) stores the halved formation
                 // speed into the stack pose's speed slot itself.
-                pose.speed = st(&world.formation_speed(unit)?.mul(&k(HALF)?, pc)?)?;
+                pose.speed = st(&fb(&world.formation_speed(unit)?)?.mul(&k(HALF)?, pc)?)?;
                 let limits = unit.mover_limits;
                 set_mover_speed(&mut unit.mover, &limits, pose.speed, 1.0)?;
                 follow_leader(unit, &pose, delta, pc, world)?;
@@ -1381,11 +1403,11 @@ pub fn move_tick<W: AircraftWorld + ?Sized>(
     let mut facing = [st(&travel[0])?, st(&travel[1])?, st(&travel[2])?];
     norm(&mut facing, pc)?;
     world.commit_pose(out.position, facing, out.speed, unit)?;
-    let height = world.ground_height(
+    let height = fb(&world.ground_height(
         [out.position[0], out.position[1]],
         GROUND_HEIGHT_FLAGS,
         unit,
-    )?;
+    )?)?;
     let definition = unit.actor.definition;
     let numerator = b(out.position[2])?
         .sub(&height, pc)?

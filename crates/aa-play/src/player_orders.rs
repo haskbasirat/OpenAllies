@@ -21,6 +21,7 @@
 //!   once ("Permanently disbands selection"), without a refund.
 use crate::data::DefId;
 use crate::world::{ActorId, Command, KingdomId, Order, OrgId, Unit, World};
+use aa_numeric::math;
 use glam::Vec2;
 use std::collections::BTreeMap;
 
@@ -578,8 +579,8 @@ pub mod native {
     /// plain cosine and sine nearly always are; otherwise the nearest words that
     /// are. A facing of 0 is the direction (1, 0).
     pub fn direction_words(facing: f32) -> [u32; 2] {
-        let (s, c) = (f64::from(facing).sin() as f32, f64::from(facing).cos() as f32);
-        let exact = |x: f32, y: f32| y.atan2(x).to_bits() == facing.to_bits();
+        let (s, c) = (math::sin(f64::from(facing)) as f32, math::cos(f64::from(facing)) as f32);
+        let exact = |x: f32, y: f32| math::atan2(y, x).to_bits() == facing.to_bits();
         let step = |v: f32, n: i32| f32::from_bits(v.to_bits().wrapping_add_signed(n));
         if exact(c, s) {
             return [c.to_bits(), s.to_bits()];
@@ -1196,7 +1197,7 @@ pub mod native {
         };
         let orgs = || -> Vec<OrgId> { units.iter().filter_map(|u| if let Unit::Org(o) = u { Some(*o) } else { None }).collect() };
         let target = || has(WORD).then(|| actor_at_gtid(world, w.word)).flatten();
-        let facing = f32::from_bits(w.auxiliary[1]).atan2(f32::from_bits(w.auxiliary[0]));
+        let facing = math::atan2(f32::from_bits(w.auxiliary[1]), f32::from_bits(w.auxiliary[0]));
         let def = |index: Option<u32>| index.and_then(|i| tables.objects.get(i as usize)).and_then(|id| world.data.find(id));
         let out = match c {
             command::KILL if has(WORD) => match target() {
@@ -1291,7 +1292,10 @@ pub mod native {
                     })
                     .collect()
             }
-            command::UNPACK => acting().into_iter().map(|truck| Command::Deploy { kingdom, truck, at: point(w.position), facing }).collect(),
+            command::UNPACK => {
+                let facing = crate::deploy::unpack_facing(has(AUXILIARY).then(|| point(w.auxiliary)));
+                acting().into_iter().map(|truck| Command::Deploy { kingdom, truck, at: point(w.position), facing }).collect()
+            }
             command::PACK => acting().into_iter().map(|building| Command::Pack { kingdom, building }).collect(),
             command::SELL => acting().into_iter().map(|building| Command::Sell { kingdom, building }).collect(),
             command::SET_RALLY_POINT => {
@@ -1395,7 +1399,18 @@ pub mod native {
             // Round-trip through commands() -> decode_command() (0x4D9B60) restores Command::Deploy { truck }.
             let mut replay = Replay::default();
             let decoded = commands(&world, &tables, &mut replay, Some(0), 1, TELL_ACTOR_DECREE, &reqs[0].1).expect("decode");
-            assert!(matches!(decoded.as_slice(), [Command::Deploy { kingdom: 0, truck: t, .. }] if *t == truck));
+            assert!(matches!(decoded.as_slice(), [Command::Deploy { kingdom: 0, truck: t, facing, .. }]
+                if *t == truck && *facing == 0.0));
+
+            // Computer orders omit the direction even when the caller supplied +X.
+            let mut ai = Outbox { form: OrderForm::Computer, ..Default::default() };
+            let reqs = requests(
+                &world, &tables, &mut ai,
+                &Command::Deploy { kingdom: 0, truck, at: Vec2::new(20.0, 30.0), facing: 0.0 },
+            ).expect("encode computer Deploy");
+            let decoded = commands(&world, &tables, &mut replay, Some(0), 1, TELL_ACTOR_DECREE, &reqs[0].1).expect("decode");
+            assert!(matches!(decoded.as_slice(), [Command::Deploy { truck: t, facing, .. }]
+                if *t == truck && *facing == -std::f32::consts::FRAC_PI_2));
 
             // Selection-based orders also promote attached member actors to their owning organization slot.
             let move_reqs = requests(

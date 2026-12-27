@@ -14,6 +14,7 @@
 //! Portraits with matching ObjectAnimation declarations and KF tracks
 //! play those sequences. Other models retain the static-view fast path.
 mod fit;
+pub mod gallery;
 mod motion;
 
 use super::render::UiDraw;

@@ -17,7 +17,7 @@
 //! definition references are decoded with the registries of that data set, and a
 //! profile's data reaches the world's definitions, generals, random maps and maps
 //! too (`aa_play::data::DataFolder`).
-use crate::film::{self, Film, FilmHeader, FilmVersionCheck};
+use crate::film::{self, Film, FilmHeader, FilmVersionCheck, FilmVersionCompat};
 use crate::mapping::Mapped;
 use crate::registries::Registries;
 use crate::replay::{self, DecreeFlow, DecreeSignal, FilmDriver, IdTables};
@@ -1344,7 +1344,7 @@ pub fn open_film(
     data: &FilmData,
     sync: SyncMode,
 ) -> Result<(World, FilmPlayer), FilmFailure> {
-    open_on_installation(path, data, sync, false)
+    open_on_installation(path, data, sync, false, false)
 }
 
 /// The interactive film viewer can use the stock release bundled with the
@@ -1356,7 +1356,20 @@ pub fn open_viewer_film(
     data: &FilmData,
     sync: SyncMode,
 ) -> Result<(World, FilmPlayer), FilmFailure> {
-    open_on_installation(path, data, sync, true)
+    open_on_installation(path, data, sync, true, false)
+}
+
+/// Open a film in explicit `1.0.5.*` legacy compatibility mode: binds stock
+/// `1.0.5.0` definitions when available (like [`open_viewer_film`]) and also
+/// accepts same-wire-family `1.0.5.*` recordings (engine build `4129.7`) on a
+/// newer `1.0.5.*` installation without weakening strict [`open_film`].
+/// Records a note on [`FilmPlayer::notes`] whenever legacy compatibility is used.
+pub fn open_film_compat(
+    path: &Path,
+    data: &FilmData,
+    sync: SyncMode,
+) -> Result<(World, FilmPlayer), FilmFailure> {
+    open_on_installation(path, data, sync, true, true)
 }
 
 fn stock_film_data(data: &FilmData, version: &str, application: &str) -> Option<FilmData> {
@@ -1380,6 +1393,7 @@ fn open_on_installation(
     profile: &FilmData,
     sync: SyncMode,
     viewer: bool,
+    allow_legacy_compat: bool,
 ) -> Result<(World, FilmPlayer), FilmFailure> {
     let name = file_title(path);
     let missing = || FilmFailure::MissingFile { name: name.clone() };
@@ -1397,14 +1411,32 @@ fn open_on_installation(
     if !header_factions_defined(&head.header, &set.registries) {
         return Err(missing());
     }
+    let mut legacy_note: Option<String> = None;
     if !data.force_playback {
-        match film::film_version_check(&head.header.map_header, &set.version, FILM_BUILD) {
-            FilmVersionCheck::Accepted => {}
-            FilmVersionCheck::WrongVersion { film } => {
-                return Err(FilmFailure::WrongVersion { version: film });
+        if allow_legacy_compat {
+            match film::film_version_compat(&head.header.map_header, &set.version, FILM_BUILD) {
+                FilmVersionCompat::Exact => {}
+                FilmVersionCompat::CompatibleLegacy { film, target } => {
+                    legacy_note = Some(format!(
+                        "Loaded legacy {film} recording on {target} definitions in wire-compatibility mode"
+                    ));
+                }
+                FilmVersionCompat::WrongVersion { film } => {
+                    return Err(FilmFailure::WrongVersion { version: film });
+                }
+                FilmVersionCompat::WrongBuild { film } => {
+                    return Err(FilmFailure::WrongBuild { build: film });
+                }
             }
-            FilmVersionCheck::WrongBuild { film } => {
-                return Err(FilmFailure::WrongBuild { build: film });
+        } else {
+            match film::film_version_check(&head.header.map_header, &set.version, FILM_BUILD) {
+                FilmVersionCheck::Accepted => {}
+                FilmVersionCheck::WrongVersion { film } => {
+                    return Err(FilmFailure::WrongVersion { version: film });
+                }
+                FilmVersionCheck::WrongBuild { film } => {
+                    return Err(FilmFailure::WrongBuild { build: film });
+                }
             }
         }
     }
@@ -1442,6 +1474,9 @@ fn open_on_installation(
     };
     if stock.is_some() {
         notes.push(format!("Using the installed stock {} definitions for this recording", set.version));
+    }
+    if let Some(note) = legacy_note {
+        notes.push(note);
     }
     let driver = FilmDriver::new(&film, &world);
     let view_locked = !head.header.map_header.string_3c.is_empty();
@@ -1776,5 +1811,29 @@ mod tests {
         assert!(factions_defined(["zhukov", "", "ROMMEL"].into_iter(), &defined));
         assert!(!factions_defined(["zhukov", "Govorov"].into_iter(), &defined));
         assert!(factions_defined(std::iter::empty(), &defined));
+    }
+
+    #[test]
+    fn open_film_compat_loads_legacy_1_0_5_0_while_strict_open_film_rejects_it() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let sample = root.join("reconstruction/native-game/mods/expanded-v16/work/aa-grid-runtime/Profile/data/Films/LastFilm_0.RFM");
+        if !sample.is_file() {
+            return;
+        }
+        let data = FilmData::for_film(&root, &sample);
+        assert_eq!(
+            open_film(&sample, &data, SyncMode::Report).err(),
+            Some(FilmFailure::WrongVersion { version: "1.0.5.0".into() }),
+            "strict open_film must continue rejecting 1.0.5.0 on a 1.0.5.16 installation"
+        );
+        let (mut world, mut player) = open_film_compat(&sample, &data, SyncMode::Report)
+            .expect("open_film_compat must load 1.0.5.0 recording cleanly");
+        let ticks = player.film_ticks();
+        for _ in 0..ticks {
+            player.step(&mut world);
+        }
+        assert_eq!(player.stats().first_mismatch, None);
+        assert!(player.stats().checkpoints_checked > 0);
+        assert_eq!(player.stats().checkpoints_matched, player.stats().checkpoints_checked);
     }
 }

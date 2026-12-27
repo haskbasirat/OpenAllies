@@ -36,6 +36,65 @@ pub(super) fn preview_friends(
     true
 }
 
+/// Puts the launcher into one of its passing states for a picture of it.
+pub(super) fn preview_state(app: &mut super::LauncherApp, state: &str) {
+    use super::*;
+    match state {
+        "running" => app.game_running = true,
+        "starting" => {
+            app.game_running = true;
+            app.launched = Some(Instant::now());
+        }
+        "broken" => app.play_error = Some("It closed right after it was started.".into()),
+        "downloading" => {
+            app.update_downloading = true;
+            app.update_download_progress = Some(DownloadProgress {
+                downloaded_bytes: 23_400_000,
+                total_bytes: Some(48_640_000),
+            });
+        }
+        "looking" => app.update_checking = true,
+        "current" => {
+            app.update_outcome = Some(UpdateOutcome::NoUpdate);
+            app.settings.last_check = Some(utc_now_iso());
+        }
+        "offline" => app.update_outcome = Some(UpdateOutcome::Failed("No connection.".into())),
+        "announced" => app.announcement = Some(releases::Announcement(CURRENT_BUILD + 1)),
+        "checking" => {
+            app.verify_running = true;
+            app.verify_progress = Some(VerifyProgress {
+                current: 1210,
+                total: 3400,
+            });
+        }
+        "checked" => {
+            app.verify_summary = Some(verify_install_files(
+                &app.install_dir,
+                app.game_root.as_deref(),
+                &AtomicBool::new(false),
+                |_| {},
+            ));
+        }
+        "working" => {
+            app.setup_running = true;
+            app.setup_progress = Some(SetupProgress {
+                stage: aa_setup::SetupStage::ConvertingTextures,
+                current: 1834,
+                total: 4210,
+                message: String::new(),
+            });
+        }
+        "failed" => {
+            app.setup_source_input = "D:/Games/Axis & Allies".into();
+            app.setup_error = Some("There is not enough space on this disk.".into());
+        }
+        "internet" => app.eos_status.state = EosState::Ready,
+        "lan" => app.versus = multiplayer::Versus::Lan,
+        "second" => app.versus = multiplayer::Versus::Second,
+        _ => {}
+    }
+}
+
 #[test]
 fn gallery_friends_require_both_screenshot_mode_and_explicit_opt_in() {
     let mut session = Session::default();

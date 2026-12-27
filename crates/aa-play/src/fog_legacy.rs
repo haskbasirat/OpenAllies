@@ -50,6 +50,7 @@
 use crate::data::DefClass;
 use crate::fog::{FogMode, Memory};
 use crate::world::{ActorId, KingdomId, World};
+use aa_numeric::math;
 use glam::Vec2;
 use std::collections::BTreeMap;
 
@@ -340,7 +341,7 @@ impl LegacyFog {
             out.extend(self.index(x, y));
             return;
         }
-        let (s, c) = facing.sin_cos();
+        let (s, c) = math::sin_cos(facing);
         let ext = Vec2::new((c * def.half.x).abs() + (s * def.half.y).abs(), (s * def.half.x).abs() + (c * def.half.y).abs());
         let lo = ((pos - ext) / self.tile).floor();
         let hi = ((pos + ext) / self.tile).floor();

@@ -31,6 +31,7 @@ use aa_mind::cai_engage::{self, EngageWorld, TargetNode, Targets};
 use aa_mind::cai_engage_think;
 use aa_mind::cai_thinks::{explore as explore_port, kill as kill_port, reform as reform_port, siege_target};
 use aa_mind::{cai_guard, cai_rout, rout_score, rout_select};
+use aa_numeric::math;
 
 pub(in crate::movement) const KILL: u32 = cai_thinks::KILL_OFFSET;
 pub(in crate::movement) const CHASING: u32 = 0x120;
@@ -259,6 +260,11 @@ pub(super) fn enter(host: &mut Regiment<'_>, state: StateId, offset: u32, a: &mu
         // 0x5206A0: status 2, the Move to the target.
         KILL => {
             a.state_mut(state)?.status = 2;
+            if let Some(s) = host.combat_org()
+                && let Some(moved) = s.resumed_kill_is_move.take()
+            {
+                s.kill_is_move = moved;
+            }
             if let Some(t) = resolve_gtid(host.world, host.word(KILL_TARGET)) {
                 host.walk_to(t, a)?;
             }
@@ -358,7 +364,8 @@ pub(super) fn enter(host: &mut Regiment<'_>, state: StateId, offset: u32, a: &mu
                 .collect();
             members.sort_by_key(|&(slot, _)| slot);
             for (_, m) in members {
-                element::clear_in(host.ms, host.world, rules, m, a);
+                // Stop also aligns the member with the regiment on this tick.
+                element::deliver_stop(host.ms, host.world, rules, m, a);
             }
             let sleep = host.state(SLEEP)?;
             aa_mind::activate(sleep, 0, a, host)?;
@@ -979,7 +986,7 @@ fn rout_destination(host: &mut Regiment<'_>) -> aa_mind::Result<Option<[u32; 2]>
     let context = rout_select::Context {
         score: rout_score::Context {
             settings: rout_score::Settings { rout: weights, recover: weights },
-            map: rout_score::MapGeometry { shift: world.map.cell_size.log2() as u32, width: world.map.width as i32 },
+            map: rout_score::MapGeometry { shift: math::log2(world.map.cell_size) as u32, width: world.map.width as i32 },
             organization: bits(world.orgs[i].anchor),
             engaged,
             kingdoms,
@@ -1598,6 +1605,7 @@ fn activate_kill_command(host: &mut Regiment<'_>, a: &mut Arena, target: TargetR
     let kill = host.state(KILL)?;
     if let Some(s) = host.combat_org() {
         s.kill_is_move = moved;
+        s.resumed_kill_is_move = None;
     }
     let prior = std::mem::replace(&mut host.activating_direct_attack, !moved);
     let result = aa_mind::activate(kill, 2, a, host);
@@ -1628,6 +1636,12 @@ pub(in crate::movement) fn kill_command(ms: &mut MovementState, world: &mut Worl
             return Ok(true);
         }
         if host.is_top(a, KILL) && host.word(KILL_TARGET) == g {
+            // Keep the current formation until the state is entered again.
+            // A Move onto the current Kill target still replaces command 0
+            // with command 5, which selects travel formation after Reform.
+            if let Some(s) = host.combat_org() {
+                s.resumed_kill_is_move = (s.kill_is_move != moved).then_some(moved);
+            }
             if !host.world.is_scheduled(Sched::OrgMind(host.o)) {
                 think_in(host.world, host.o, f32::from_bits(POINT_SIX_BITS));
             }
@@ -2043,6 +2057,20 @@ fn guard_exit_uses_the_incoming_command_when_kill_starts_its_move() {
             assert_eq!(crate::player_orders::formation(host.world, 0), Some(usize::from(moved)));
             assert_eq!(host.ms.orgs[0].order.speed, expected);
             assert_eq!(host.ms.actors[0].mover.requested, expected);
+        });
+
+        // Issuing the opposite command on the same target must not
+        // restart this leg. Only the resumed Kill reads the replacement.
+        assert!(kill_command(&mut ms, &mut world, rules, 0, target, !moved));
+        assert_eq!(crate::player_orders::formation(&world, 0), Some(usize::from(moved)));
+        assert_eq!(ms.orgs[0].order.speed, expected);
+        with_regiment(&mut ms, &mut world, rules, 0, |host, arena| {
+            let kill = host.state(KILL).unwrap();
+            aa_mind::World::leave(host, kill, arena).unwrap();
+            aa_mind::World::enter(host, kill, arena).unwrap();
+            formation_follow(host, arena);
+            assert_eq!(crate::player_orders::formation(host.world, 0), Some(usize::from(!moved)));
+            assert_eq!(host.world.combat.orgs[0].resumed_kill_is_move, None);
         });
     }
 }
@@ -2635,7 +2663,12 @@ impl EngageWorld for Regiment<'_> {
 impl cai_engage_think::EngageThinkWorld for Regiment<'_> {
     fn organization_status(&mut self, _: MindId, _: &Arena) -> aa_mind::Result<u32> {
         let i = self.o as usize;
-        Ok(self.world.combat.org(self.o).map_or(2, |s| u32::from(crate::morale::state(s, self.world.orgs[i].morale))))
+        // Engage can suspend Exhausted. Its leave callback clears the
+        // active flag, but 578140 still reads the suspended stack entry.
+        // engage_think restores the real arena to the world for this call.
+        Ok(self.world.combat.org(self.o).map_or(2, |s| {
+            u32::from(crate::morale::order_status(self.world, self.o, s, self.world.orgs[i].morale))
+        }))
     }
     fn organization_word118(&mut self, _: MindId, _: &Arena) -> aa_mind::Result<bool> {
         Ok(self.world.combat.org(self.o).is_some_and(|s| s.is_engaged()))
@@ -2665,7 +2698,7 @@ impl cai_engage_think::EngageThinkWorld for Regiment<'_> {
         Ok(self.world.combat.rules.as_deref().is_none_or(|r| r.kill_target_highest))
     }
     fn within_engage_range(&mut self, _: MindId, actor: u32, _: &Arena) -> aa_mind::Result<bool> {
-        Ok(combat::within_operating(self.world, &self.world.combat, self.o, thing(actor)))
+        Ok(combat::within_engage_range(self.world, self.o, thing(actor)))
     }
     fn member_count(&mut self, _: MindId, _: &Arena) -> aa_mind::Result<i32> {
         let slots = self.world.data.def(self.world.orgs[self.o as usize].def).slots.len();
@@ -2801,6 +2834,32 @@ impl reform_port::ReformThinkWorld for Regiment<'_> {
         think_in(self.world, self.o, f32::from_bits(ONE_BITS));
         Ok(())
     }
+}
+
+#[test]
+fn engaging_while_exhausted_does_not_trigger_a_second_rout() {
+    use crate::world::Organization;
+    use aa_mind::cai_engage_think::EngageThinkWorld;
+    let data = GameData { defs: vec![Def::default()], ..Default::default() };
+    let mut world = World::empty(data.into(), Default::default(), 1);
+    world.orgs.push(Organization {
+        id: 0, def: 0, kingdom: 0, members: vec![], hq: None, order: Order::Idle,
+        anchor: Vec2::ZERO, heading: 0.0, morale: 12.0, experience: 0.0, alive: true,
+    });
+    world.combat.orgs[0].morale_max = 45.0;
+    world.combat.orgs[0].breakpoint = 20.0;
+    let mut ms = MovementState::default();
+    ms.ensure(&world);
+    let rules = ms.prepare(&world);
+    super::ensure(&mut ms, &mut world, 0);
+    let mind = MindId(key(0));
+    let engage = world.books.minds.state(key(0), ENGAGE).unwrap();
+    let exhausted = world.books.minds.state(key(0), EXHAUSTED).unwrap();
+    world.books.minds.arena.mind_mut(mind).unwrap().stack = [Some(engage), Some(exhausted)].into();
+    let mut host = Regiment { ms: &mut ms, world: &mut world, rules, o: 0, resetting: false, resuming_from_engage: false, activating_direct_attack: false };
+    assert_eq!(host.organization_status(mind, &Arena::default()).unwrap(), 0);
+    host.world.books.minds.arena.mind_mut(mind).unwrap().stack.pop_back();
+    assert_eq!(host.organization_status(mind, &Arena::default()).unwrap(), 1);
 }
 
 #[test]

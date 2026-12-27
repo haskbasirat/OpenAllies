@@ -1,7 +1,7 @@
 //! Native576AD0 target assignment. The target generation ID is written before
 //! the range arithmetic; failures do not undo that write.
 use crate::{MoverState, Result};
-use aa_numeric::{Binary, Precision};
+use aa_numeric::{Fast as Binary, Precision};
 use std::cmp::Ordering;
 
 pub fn set_target(

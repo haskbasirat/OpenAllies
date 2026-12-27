@@ -148,6 +148,17 @@ pub struct Camera {
     pub zoom: f32,
 }
 
+/// Active speech subtitle synchronized against the live mixer audio PTS.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActiveSubtitle {
+    pub audio_ids: String,
+    pub text: String,
+    pub portrait_ids: Option<String>,
+    pub pts_secs: f64,
+    pub cue_start_secs: f64,
+    pub cue_end_secs: f64,
+}
+
 struct Inst {
     id: u32,
     def: Arc<AudioDef>,
@@ -178,6 +189,8 @@ struct Inst {
     released: bool,
     /// Holds one of the kind's Miles channels.
     channel: bool,
+    /// Resolved subtitle timeline for active speech/cutscene audio (`def.subtitles`).
+    subtitle_track: Option<aa_bink::SubtitleTrack>,
 }
 
 /// Decoded sound files (WAV now, MP3 on a loader thread).
@@ -274,6 +287,33 @@ impl Manager {
         self.instances.iter().filter(|i| i.playing).count()
     }
 
+    /// Active subtitle cue for any currently playing speech/cutscene audio,
+    /// synchronized directly to the mixer's live audio playback PTS.
+    pub fn active_subtitle(&self) -> Option<ActiveSubtitle> {
+        for inst in &self.instances {
+            if !inst.playing || inst.released {
+                continue;
+            }
+            let Some(track) = inst.subtitle_track.as_ref() else { continue };
+            let pts = self
+                .mixer
+                .position_secs(inst.id)
+                .map(|p| p / inst.pitch.max(0.01) as f64)
+                .unwrap_or_else(|| (self.now - inst.start).max(0.0));
+            if let Some(cue) = track.active_at(pts) {
+                return Some(ActiveSubtitle {
+                    audio_ids: inst.def.ids.clone(),
+                    text: cue.text.clone(),
+                    portrait_ids: cue.portrait_ids.clone(),
+                    pts_secs: pts,
+                    cue_start_secs: cue.start_secs,
+                    cue_end_secs: cue.end_secs,
+                });
+            }
+        }
+        None
+    }
+
     fn random(&mut self) -> u32 {
         let mut x = self.rng;
         x ^= x << 13;
@@ -350,6 +390,7 @@ impl Manager {
             claimed_by: 0,
             released: false,
             channel: false,
+            subtitle_track: None,
         };
         self.instances.push(inst);
         if let Err(reason) = self.can_play(id, voice, world) {
@@ -767,8 +808,29 @@ impl Manager {
         };
         let gains = self.gains(id, world).unwrap_or([0.0; 2]);
         let pitch = self.inst(id).map_or(1.0, |i| i.pitch);
+        let subtitle_track = self.inst(id).and_then(|i| {
+            if i.def.subtitles.is_empty() {
+                return None;
+            }
+            let audio_dur = {
+                let d = pcm.duration_secs() / pitch.max(0.01) as f64;
+                if d > 0.0 { d } else { i.def.ldf_length as f64 }
+            };
+            let specs: Vec<aa_bink::SubtitleSpec> = i
+                .def
+                .subtitles
+                .iter()
+                .map(|s| aa_bink::SubtitleSpec {
+                    duration_secs: s.duration as f64,
+                    text: s.text.clone(),
+                    portrait_ids: s.portrait_ids.clone(),
+                })
+                .collect();
+            Some(aa_bink::SubtitleTrack::build(&specs, audio_dur))
+        });
         if let Some(i) = self.inst_mut(id) {
             i.waiting = false;
+            i.subtitle_track = subtitle_track;
         }
         if let Some(log) = self.log.as_mut()
             && let Some(i) = self.instances.iter().find(|i| i.id == id)
@@ -1219,5 +1281,95 @@ mod tests {
         assert_eq!(m.gains(id, &hidden), Some([0.0, 0.0]));
         let revealed = FogWorld { visible: true };
         assert!(m.gains(id, &revealed).unwrap()[1] > 0.0);
+    }
+
+    #[test]
+    fn gunfire_and_explosions_remain_audible_across_near_mid_and_max_zoom() {
+        let gunfire = AudioDef {
+            ids: "rifle_fire".into(), control: CONTROL_WORLD, who: 0x20, volume: 1.0,
+            range: [4.0, 64.0], simultaneous_limit: 4, files: vec!["rifle.wav".into()], ..Default::default()
+        };
+        let explosion = AudioDef {
+            ids: "artillery_boom".into(), control: CONTROL_WORLD, who: 0x20, volume: 1.0,
+            range: [8.0, 120.0], simultaneous_limit: 4, files: vec!["boom.wav".into()], ..Default::default()
+        };
+        let defs: std::collections::BTreeMap<String, AudioDef> = [(gunfire.ids.clone(), gunfire), (explosion.ids.clone(), explosion)].into_iter().collect();
+        let center = Vec3::new(200.0, 200.0, 0.0);
+
+        let mut prev_gun_gain = 0.0f32;
+        for (label, zoom, eye_h) in [
+            ("modern-near", 0.55_f32, 28.0_f32),
+            ("legacy-near", 0.70, 70.0),
+            ("mid", 1.00, 100.0),
+            ("legacy-max", 2.10, 210.0),
+            ("modern-max", 2.35, 118.0),
+        ] {
+            let mut m = Manager::new(Vars::default(), Arc::new(defs.clone()), Mixer::default());
+            m.begin_frame(5.0, Some(Camera { center, eye: center + Vec3::new(0.0, -eye_h, eye_h), zoom }));
+            let mic = m.mic;
+            // Combat 40 m from screen center must stay audible and never drop out at higher altitude.
+            let g_id = m.play("rifle_fire", Place::Location(mic + Vec3::new(40.0, 0.0, 0.0)), None, None, false, &NoWorld)
+                .unwrap_or_else(|| panic!("{label}: gunfire at 40 m was unexpectedly rejected"));
+            // Explosion 90 m from screen center must remain clearly audible at all zoom levels.
+            let e_id = m.play("artillery_boom", Place::Location(mic + Vec3::new(90.0, 0.0, 0.0)), None, None, false, &NoWorld)
+                .unwrap_or_else(|| panic!("{label}: explosion at 90 m was unexpectedly rejected"));
+            m.update(&mut Samples, &NoWorld);
+            let gg = m.gains(g_id, &NoWorld).unwrap();
+            let eg = m.gains(e_id, &NoWorld).unwrap();
+            assert!(gg[1] > 0.05, "{label}: gunfire too quiet {gg:?}");
+            assert!(eg[1] > 0.03, "{label}: explosion too quiet {eg:?}");
+            assert!(gg[1] + 1e-5 >= prev_gun_gain, "{label}: gunfire attenuated when zooming out ({} < {})", gg[1], prev_gun_gain);
+            prev_gun_gain = gg[1];
+        }
+    }
+
+    #[test]
+    fn speech_subtitles_track_live_mixer_audio_pts_and_auto_durations() {
+        use crate::effects::data::SubtitleDef;
+        struct LongSpeech;
+        impl Files for LongSpeech {
+            fn pcm(&mut self, _: &str) -> Option<Arc<Pcm>> {
+                // 2.0 seconds mono @ 44,100 Hz
+                Some(Arc::new(Pcm { samples: vec![4000; 88_200], channels: 1, rate: 44_100 }))
+            }
+            fn stream(&mut self, path: &str) -> Option<Option<Arc<Pcm>>> {
+                self.pcm(path).map(Some)
+            }
+        }
+        let speech = AudioDef {
+            ids: "allies01_intro".into(),
+            category: 2,
+            who: 1,
+            volume: 1.0,
+            simultaneous_limit: 1,
+            files: vec!["allies01_intro.wav".into()],
+            subtitles: vec![
+                SubtitleDef { duration: 0.0, text: "Short line".into(), portrait_ids: Some("eisenhower".into()) },
+                SubtitleDef { duration: 0.0, text: "Much longer second briefing line!!".into(), portrait_ids: None },
+            ],
+            ..Default::default()
+        };
+        let defs = [(speech.ids.clone(), speech)].into_iter().collect();
+        let mixer = Mixer::default();
+        let mut m = Manager::new(Vars::default(), Arc::new(defs), mixer.clone());
+        m.begin_frame(1.0, None);
+        let id = m.play("allies01_intro", Place::Global, None, None, false, &NoWorld).unwrap();
+        m.update(&mut LongSpeech, &NoWorld);
+        // At PTS ~0.0s, first cue is active.
+        let sub0 = m.active_subtitle().expect("first subtitle active at start");
+        assert_eq!(sub0.text, "Short line");
+        assert_eq!(sub0.portrait_ids.as_deref(), Some("eisenhower"));
+        assert!(sub0.cue_end_secs < 0.7 && sub0.cue_end_secs > 0.3);
+
+        // Advance the live mixer by 1.0s (44,100 stereo output frames = 88,200 f32 samples).
+        let mut dec = MixerAsset { mixer: mixer.clone() }.decoder();
+        for _ in 0..88_200 {
+            let _ = dec.next();
+        }
+        let pts = mixer.position_secs(id).unwrap();
+        assert!((pts - 1.0).abs() < 0.03, "expected ~1.0s mixer PTS, got {pts}");
+        let sub1 = m.active_subtitle().expect("second subtitle active at 1.0s");
+        assert_eq!(sub1.text, "Much longer second briefing line!!");
+        assert!(sub1.pts_secs >= sub1.cue_start_secs && sub1.pts_secs < sub1.cue_end_secs);
     }
 }

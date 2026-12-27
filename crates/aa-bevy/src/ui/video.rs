@@ -37,6 +37,7 @@ pub struct VideoPlayer {
     movies: Vec<Movie>,
     current: usize,
     started: f64,
+    clock: aa_bink::AvSyncClock,
     image: Option<(Handle<Image>, [u32; 2])>,
     shown: Option<(usize, usize)>,
     pending: Option<(usize, usize)>,
@@ -64,7 +65,10 @@ impl VideoPlayer {
             movies = bink::playlist(mounts, globe);
         }
         let current = if movies.is_empty() { 0 } else { seed % movies.len() };
-        Self { dir: dir.to_path_buf(), movies, current, started: -1.0, image: None, shown: None, pending: None, req: None, rx: None, once: false, finished: false }
+        let clock = movies
+            .get(current)
+            .map_or_else(|| aa_bink::AvSyncClock::new(24.0, 0, false), |m| aa_bink::AvSyncClock::new(m.fps, m.frames, false));
+        Self { dir: dir.to_path_buf(), movies, current, started: -1.0, clock, image: None, shown: None, pending: None, req: None, rx: None, once: false, finished: false }
     }
 
     /// One movie of `dir` played once (`None` when it was not baked).
@@ -73,7 +77,8 @@ impl VideoPlayer {
         if movies.is_empty() {
             return None;
         }
-        Some(Self { dir: dir.to_path_buf(), movies, current: 0, started: -1.0, image: None, shown: None, pending: None, req: None, rx: None, once: true, finished: false })
+        let clock = aa_bink::AvSyncClock::new(movies[0].fps, movies[0].frames, true);
+        Some(Self { dir: dir.to_path_buf(), movies, current: 0, started: -1.0, clock, image: None, shown: None, pending: None, req: None, rx: None, once: true, finished: false })
     }
 
     /// A once-played movie reached its last frame (the Bink frame number
@@ -113,25 +118,44 @@ impl VideoPlayer {
 
     /// Advance to `now` (seconds) and return the image to draw, if any.
     pub fn frame(&mut self, now: f64, images: &mut Assets<Image>) -> Option<Handle<Image>> {
+        self.frame_synced(now, None, images)
+    }
+
+    /// Advance to `now` (seconds), optionally locking video frame pacing to an authoritative
+    /// audio playback clock (`audio_pts_secs`) with hitch and drift clamping.
+    pub fn frame_synced(&mut self, now: f64, audio_pts_secs: Option<f64>, images: &mut Assets<Image>) -> Option<Handle<Image>> {
         if self.movies.is_empty() {
             return None;
         }
         self.worker();
         if self.started < 0.0 {
             self.started = now;
+            let movie = &self.movies[self.current];
+            self.clock.reset(movie.fps, movie.frames, self.once);
         }
-        let movie = &self.movies[self.current];
-        let mut index = ((now - self.started) * movie.fps as f64) as usize;
-        if index >= movie.frames {
-            if self.once {
+        let index = if audio_pts_secs.is_some() {
+            let step = self.clock.advance(now, audio_pts_secs);
+            if step.finished && self.once {
                 self.finished = true;
-                index = movie.frames - 1;
-            } else {
-                self.current = (self.current + 1) % self.movies.len();
-                self.started = now;
-                index = 0;
             }
-        }
+            step.frame_index
+        } else {
+            let movie = &self.movies[self.current];
+            let mut idx = ((now - self.started) * movie.fps as f64) as usize;
+            if idx >= movie.frames {
+                if self.once {
+                    self.finished = true;
+                    idx = movie.frames - 1;
+                } else {
+                    self.current = (self.current + 1) % self.movies.len();
+                    self.started = now;
+                    let next = &self.movies[self.current];
+                    self.clock.reset(next.fps, next.frames, false);
+                    idx = 0;
+                }
+            }
+            idx
+        };
         let want = (self.current, index);
         let received: Vec<_> = self.rx.as_ref().and_then(|rx| rx.lock().ok()).map(|rx| rx.try_iter().collect()).unwrap_or_default();
         {
@@ -313,7 +337,8 @@ pub fn intro(
             }
         }
     }
-    let Some(frame) = run.player.as_mut().and_then(|p| p.frame(now, &mut images)) else { return };
+    let audio_pts = run.audio.as_ref().and_then(|(_, m)| m.position_secs(1));
+    let Some(frame) = run.player.as_mut().and_then(|p| p.frame_synced(now, audio_pts, &mut images)) else { return };
     // the full-screen VideoVE: the movie stretched over the window
     let Ok(window) = windows.single() else { return };
     let size = Vec2::new(window.physical_width().max(1) as f32, window.physical_height().max(1) as f32);
@@ -371,6 +396,31 @@ mod tests {
         assert!(!p.finished());
         p.frame(10.0 + 3.0, &mut images);
         assert!(p.finished());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn audio_synced_playback_clamps_wall_clock_drift() {
+        let dir = std::env::temp_dir().join(format!("aa-bevy-video-sync-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("index.json"), r#"{"movies":[{"name":"Atari","fps":24.0,"frames":240,"audio":"Atari.wav"}]}"#).unwrap();
+        let mut images = Assets::<Image>::default();
+        let mut p = VideoPlayer::once(&dir, "atari").unwrap();
+        // Start at wall=50.0, audio=0.0 -> frame 0 requested.
+        p.frame_synced(50.0, Some(0.0), &mut images);
+        assert_eq!(p.pending, Some((0, 0)));
+        assert!(!p.finished());
+        // Simulate wall jumping by 4.0s while audio is only at 1.0s:
+        // drift must clamp to audio PTS (frame 24), NOT jump to frame 96!
+        p.pending = None;
+        p.frame_synced(54.0, Some(1.0), &mut images);
+        assert_eq!(p.pending, Some((0, 24)));
+        assert!(!p.finished());
+        // Audio reaching the end finishes playback cleanly.
+        p.pending = None;
+        p.frame_synced(54.05, Some(10.1), &mut images);
+        assert!(p.finished());
+        assert_eq!(p.pending, Some((0, 239)));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

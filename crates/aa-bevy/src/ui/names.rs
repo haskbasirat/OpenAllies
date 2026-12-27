@@ -76,6 +76,21 @@ impl Names {
         self.kingdoms.get(&name.to_ascii_lowercase()).map(String::as_str).unwrap_or(name)
     }
 
+    /// The cities the player may know of, their names, where these float and
+    /// where the city stands (drawn world).
+    pub fn cities<'a>(&'a self, b: &'a Battle) -> impl Iterator<Item = (ActorId, &'a str, bevy::prelude::Vec3, bevy::prelude::Vec3)> + 'a {
+        let w = &b.world;
+        self.actors.iter().filter_map(move |(&id, name)| {
+            let a = w.actor(id).filter(|a| a.alive && w.data.def(a.def).city)?;
+            if !super::fog::drawn(b, id) {
+                return None;
+            }
+            let ground = w.ground(a.pos.truncate()).z;
+            let above = |rise: f32| crate::battle_view::to_render(bevy::prelude::Vec3::new(a.pos.x, a.pos.y, ground + rise));
+            Some((id, name.as_str(), above(NAME_RISE), above(0.0)))
+        })
+    }
+
     /// Build the actor names once per battle (and again when actors were
     /// created since, e.g. a city rebuilt).
     pub fn update(&mut self, data: &DataRoot, strings: &aa_ui::resources::StringTable, b: &Battle) {
@@ -319,7 +334,10 @@ pub fn place(
     cameras: bevy::prelude::Query<(&bevy::prelude::Camera, &bevy::prelude::GlobalTransform), bevy::prelude::With<crate::camera::NativeCamera>>,
 ) {
     let _profile = crate::frame_profile::span(crate::frame_profile::NAMES);
-    use bevy::prelude::Vec3;
+    // The Modern look draws them itself (`modern/city_names.rs`).
+    if draw.hide_legacy_batches {
+        return;
+    }
     let Some(b) = battle else { return };
     let f = front.as_mut();
     if f.page != super::front::Page::Game {
@@ -332,16 +350,9 @@ pub fn place(
     let Ok((camera, tf)) = cameras.single() else { return };
     let scale = window.scale_factor();
     let Some(hud) = f.hud.as_ref() else { return };
-    let w = &b.world;
     let format = f.ui.strings.resolve("#template_vfx_VFXObjectName_format|s");
     let mut spots: Vec<(String, f32, f32)> = Vec::new();
-    for (id, name) in &hud.names.actors {
-        let Some(a) = w.actor(*id).filter(|a| a.alive && w.data.def(a.def).city) else { continue };
-        if !super::fog::drawn(&b, *id) {
-            continue;
-        }
-        let ground = w.ground(a.pos.truncate()).z;
-        let p = crate::battle_view::to_render(Vec3::new(a.pos.x, a.pos.y, ground + NAME_RISE));
+    for (_, name, p, _) in hud.names.cities(&b) {
         let Ok(s) = camera.world_to_viewport(tf, p) else { continue };
         let (x, y) = (s.x * scale, s.y * scale);
         if x < -200.0 || y < -50.0 || x > window.physical_width() as f32 + 200.0 || y > window.physical_height() as f32 + 50.0 {

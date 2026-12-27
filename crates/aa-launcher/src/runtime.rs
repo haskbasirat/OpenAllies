@@ -349,7 +349,13 @@ pub fn launch_game(
             install_dir.display()
         )
     })?;
-    let mut cmd = build_game_command(&game_bin, install_dir, game_root, settings, second_player)?;
+    let mut cmd = build_game_command(
+        &game_bin,
+        install_dir,
+        game_root,
+        settings,
+        second_player,
+    )?;
     cmd.spawn()
         .with_context(|| format!("failed to start {}", game_bin.display()))
 }
@@ -757,7 +763,6 @@ pub(crate) fn parse_ifconfig_ipv4(text: &str) -> Vec<(Ipv4Addr, String)> {
 pub struct VerifyProgress {
     pub current: usize,
     pub total: usize,
-    pub item: String,
 }
 
 /// Status of a single verified file or subsystem check.
@@ -924,14 +929,13 @@ pub fn verify_install_files(
                     game_data_ok: false,
                     cancelled: true,
                     rows,
-                    headline: "Verification cancelled.".to_string(),
+                    headline: "The check was stopped.".to_string(),
                 };
             }
             step += 1;
             on_progress(VerifyProgress {
                 current: step,
                 total: total_steps,
-                item: entry.path.clone(),
             });
             manifest_checked += 1;
 
@@ -997,7 +1001,7 @@ pub fn verify_install_files(
             game_data_ok: false,
             cancelled: true,
             rows,
-            headline: "Verification cancelled.".to_string(),
+            headline: "The check was stopped.".to_string(),
         };
     }
 
@@ -1007,7 +1011,6 @@ pub fn verify_install_files(
         on_progress(VerifyProgress {
             current: step,
             total: total_steps,
-            item: "Game content".to_string(),
         });
         let rules_ok = match aa_rules::runtime::validate_install(root) {
             Ok(()) => {
@@ -1032,7 +1035,6 @@ pub fn verify_install_files(
         on_progress(VerifyProgress {
             current: step,
             total: total_steps,
-            item: "Models and textures".to_string(),
         });
         let converted = root.join("reconstruction").join("assets").join("converted");
         let converted_ok = converted.join("models").is_dir() && converted.join("textures").is_dir();
@@ -1054,7 +1056,6 @@ pub fn verify_install_files(
         on_progress(VerifyProgress {
             current: step,
             total: total_steps,
-            item: "Animations".to_string(),
         });
         let rigs_ok = resolve_rigs_dir(root, install_dir).is_some();
         rows.push(FileCheckRow {
@@ -1075,7 +1076,6 @@ pub fn verify_install_files(
         on_progress(VerifyProgress {
             current: step,
             total: total_steps,
-            item: "Map catalog".to_string(),
         });
         let maps_index = root
             .join("reconstruction")
@@ -1118,20 +1118,14 @@ pub fn verify_install_files(
 
     let headline = if failed_count == 0 && warn_count == 0 {
         if manifest_found {
-            "All installation files and game data passed verification.".to_string()
+            "All files are here and undamaged.".to_string()
         } else {
-            "Game data passed verification. No installation file list was found.".to_string()
+            "The game files are fine. The files of the download could not be compared, as their list is missing.".to_string()
         }
     } else if failed_count == 0 {
-        let noun = if warn_count == 1 {
-            "warning"
-        } else {
-            "warnings"
-        };
-        format!("Verification finished with {warn_count} {noun}.")
+        "The game can be played, but something needs a look.".to_string()
     } else {
-        let noun = if failed_count == 1 { "check" } else { "checks" };
-        format!("{failed_count} {noun} failed.")
+        "Some files are missing or damaged.".to_string()
     };
 
     VerifySummary {

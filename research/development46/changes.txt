@@ -1,0 +1,13 @@
+The Modern interface is new from the ground up. It keeps the original's battle layout: minimap on the left, orders on the right, resources above the middle and powers at the top left.
+Every order, unit, building, power and research now has its own newly drawn icon.
+New pages for the campaign, World War II, custom battles, multiplayer, films, settings, scores and the encyclopedia open and close with smooth animations.
+The original's menu film plays behind the main menu.
+Cities show their names, and the minimap marks each one with a flag in its owner's colour.
+A new launcher in the same style, with setup, updates, version history and multiplayer help. Play opens the game on its main menu.
+W, A, S and D can move the Legacy camera as well as the Modern one. Turn this on in Settings.
+Changing the resolution no longer closes the game, and the list shows only sizes your screen can display.
+The battle interface size setting works, and pointing at an enemy no longer changes the cursor when no order is chosen.
+Movies stay in time with their sound, and gunfire and smoke stay visible when the camera is zoomed out.
+Enemy trailers no longer show through the fog of war.
+Fixed the World War II map looking pale after a battle, the LAN list keeping an old map name, and the Legacy map editor opening too far to the right.
+Battles follow the original for longer: a recorded two-against-two battle from the original now replays exactly to its end.

@@ -2133,7 +2133,7 @@ fn switch_actor_to_dots(
         let t_root = t.world_tf.to_matrix();
         let t_vis = parent_visible && t.visible;
         for p in &mut t.part_states {
-            alloc_part_slot(dots, p, t_root, t_vis, None, meshes, materials);
+            alloc_part_slot(dots, p, t_root, t_vis, tint, meshes, materials);
         }
     }
     if let Some(f) = view.look.falling.as_mut() {
@@ -2146,6 +2146,7 @@ fn switch_actor_to_dots(
 fn switch_actor_to_bevy(
     entity: Entity,
     view: &mut ActorView,
+    parent_visible: bool,
     commands: &mut Commands,
     dots: &mut DotsSceneBridge,
 ) {
@@ -2154,6 +2155,7 @@ fn switch_actor_to_bevy(
         commands.entity(proxy).despawn();
     }
     view.dots_active = false;
+    view.dots_parent_visible = parent_visible;
     for p in &view.part_states {
         let vis = if p.local_visible { Visibility::Inherited } else { Visibility::Hidden };
         let mut e = commands.spawn((
@@ -2183,8 +2185,8 @@ fn switch_actor_to_bevy(
         view.shadow_parts.push((se, sp.path.clone()));
     }
     if let Some(t) = view.look.trailer.as_mut() {
-        let t_vis = if view.dots_parent_visible && t.visible { Visibility::Inherited } else { Visibility::Hidden };
-        let te = commands.spawn((t.world_tf, t_vis)).id();
+        let t_vis = if parent_visible && t.visible { Visibility::Inherited } else { Visibility::Hidden };
+        let te = commands.spawn((t.world_tf, t_vis, TrailerRoot)).id();
         t.entity = Some(te);
         t.parts = t
             .part_states
@@ -2248,11 +2250,22 @@ fn sync_actor_dots_visibility(view: &ActorView, dots: &mut DotsSceneBridge) {
     }
 }
 
+/// Marker component on Bevy-mode towed trailer root entities so fog/visibility
+/// and transform updates target trailer roots cleanly without query overlap.
+#[derive(Component)]
+struct TrailerRoot;
+
+#[inline]
+fn trailer_should_show(actor: &aa_play::Actor, in_hangar: bool) -> bool {
+    actor.alive && !actor.removed && !in_hangar && !matches!(actor.activity, Activity::Dying | Activity::Dead)
+}
+
 /// A truck's towed trailer, drawn as its own model.
 struct TrailerView {
     entity: Option<Entity>,
     parts: Vec<Entity>,
     part_states: Vec<PartState>,
+    model_path: String,
     world_tf: Transform,
     visible: bool,
     state: Trailer,
@@ -2528,6 +2541,7 @@ fn apply_tints(
         Option<ResMut<DotsSceneBridge>>,
     ),
     mut views: Query<(&mut ActorView, &Visibility)>,
+    mut trailer_vis: Query<&mut Visibility, (With<TrailerRoot>, Without<ActorView>)>,
     mut parts: Query<(&mut MeshMaterial3d<OriginalMaterial>, Option<&mut TintedPart>)>,
     mut materials: ResMut<Assets<OriginalMaterial>>,
     (mut prev_tinted, mut next_tinted): (Local<Vec<ActorId>>, Local<Vec<ActorId>>),
@@ -2537,15 +2551,26 @@ fn apply_tints(
         .as_deref()
         .is_some_and(crate::render_mode::RenderModeState::use_dots_renderer)
         && dots.is_some();
-    if use_dots && let Some(dots) = dots.as_deref_mut() {
-        for (mut view, vis) in &mut views {
-            if !view.dots_active {
-                continue;
-            }
-            let pv = *vis != Visibility::Hidden;
-            if pv != view.dots_parent_visible {
+    for (mut view, vis) in &mut views {
+        let pv = *vis != Visibility::Hidden;
+        if view.dots_active {
+            if use_dots
+                && let Some(dots) = dots.as_deref_mut()
+                && pv != view.dots_parent_visible
+            {
                 view.dots_parent_visible = pv;
                 sync_actor_dots_visibility(&view, dots);
+            }
+        } else if let Some(t) = &view.look.trailer
+            && let Some(te) = t.entity
+            && let Ok(mut tv) = trailer_vis.get_mut(te)
+        {
+            // Keep Bevy-mode trailers strictly synchronized with their parent
+            // truck's fog-of-war visibility on the exact same frame so enemy
+            // trailers never remain visible or cast directional shadows under fog.
+            let want = if pv && t.visible { Visibility::Inherited } else { Visibility::Hidden };
+            if *tv != want {
+                *tv = want;
             }
         }
     }
@@ -2567,6 +2592,13 @@ fn apply_tints(
                         apply_tint_to_slot(dots, slot, None);
                     }
                 }
+                if let Some(t) = &view.look.trailer {
+                    for p in &t.part_states {
+                        if let Some(slot) = p.slot {
+                            apply_tint_to_slot(dots, slot, None);
+                        }
+                    }
+                }
                 if let Some(f) = &view.look.falling {
                     for p in &f.part_states {
                         if let Some(slot) = p.slot {
@@ -2577,7 +2609,8 @@ fn apply_tints(
             }
             continue;
         }
-        for &p in &view.parts {
+        let trailer_parts = view.look.trailer.as_ref().map(|t| t.parts.as_slice()).unwrap_or(&[]);
+        for &p in view.parts.iter().chain(trailer_parts.iter()) {
             let Ok((mut mat, Some(t))) = parts.get_mut(p) else { continue };
             if mat.0 == t.tinted {
                 mat.0 = t.plain.clone();
@@ -2599,6 +2632,13 @@ fn apply_tints(
                         apply_tint_to_slot(dots, slot, Some((mul, lirp)));
                     }
                 }
+                if let Some(t) = &view.look.trailer {
+                    for p in &t.part_states {
+                        if let Some(slot) = p.slot {
+                            apply_tint_to_slot(dots, slot, Some((mul, lirp)));
+                        }
+                    }
+                }
                 if let Some(f) = &view.look.falling {
                     for p in &f.part_states {
                         if let Some(slot) = p.slot {
@@ -2609,7 +2649,8 @@ fn apply_tints(
             }
             continue;
         }
-        for &p in &view.parts {
+        let trailer_parts = view.look.trailer.as_ref().map(|t| t.parts.as_slice()).unwrap_or(&[]);
+        for &p in view.parts.iter().chain(trailer_parts.iter()) {
             let Ok((mut mat, tinted)) = parts.get_mut(p) else { continue };
             match tinted {
                 None => {
@@ -2855,25 +2896,32 @@ fn set_up(
         if let (Some(tid), Some((hitch_bone, truck_offset))) = (fx.view.trailer.as_ref(), fx.view.hitch.as_ref())
             && let Some(tfx) = tables.actors.get(tid)
             && let Some(prefix) = tfx.resource_prefix.as_ref()
-            && let Some(truck_hitch) = extras.info.nodes.get(&node(hitch_bone)).map(|b| b.global.w_axis.truncate())
         {
+            let truck_hitch = extras
+                .info
+                .nodes
+                .get(&node(hitch_bone))
+                .map_or(Vec3::from(*truck_offset), |b| b.global.w_axis.truncate());
             let path = format!("{prefix}.nif");
             let reg_dots = if should_register { dots.as_deref_mut() } else { None };
-            if let Some(parts) = library.static_model(&path, look.team, meshes, materials, images, reg_dots)
-                && let Some(textras) = library.extras_of(&path)
-            {
+            if let Some(parts) = library.static_model(&path, look.team, meshes, materials, images, reg_dots) {
+                let textras = library.extras_of(&path);
                 let trailer_bone = tfx.view.hitch.as_ref().map_or("hitch".to_owned(), |(b, _)| node(b));
                 let trailer_offset = tfx.view.hitch.as_ref().map_or([0.0; 3], |(_, o)| *o);
-                let hitch = textras.info.nodes.get(&trailer_bone).map_or(Vec3::new(0.0, -1.0, 0.5), |b| b.global.w_axis.truncate());
+                let hitch = textras
+                    .as_ref()
+                    .and_then(|te| te.info.nodes.get(&trailer_bone))
+                    .map_or(Vec3::new(0.0, -1.0, 0.5), |b| b.global.w_axis.truncate());
                 let f = Vec2::new(actor.facing.cos(), actor.facing.sin());
                 let mut state = Trailer::spawn(actor.pos, f, *truck_offset, trailer_offset, hitch, [Vec2::from(tfx.view.rear[0]), Vec2::from(tfx.view.rear[1])]);
                 let h = Placement::of(world, actor).matrix().transform_point3(truck_hitch);
                 state.seed(h, f, aa_play::movement::trailer_pose(world, actor.id), |p| world.map.height_at(p));
                 let tires: Vec<(String, bool)> = tfx.view.tires.iter().map(|(b, front)| (node(b), *front)).collect();
-                let running = Running::new(&textras.info, &tires, tfx.view.tire_circumference, textras.treads.clone());
+                let running = textras
+                    .as_ref()
+                    .and_then(|te| Running::new(&te.info, &tires, tfx.view.tire_circumference, te.treads.clone()));
                 let world_tf = view::render_transform(state.matrix());
-                let dead = matches!(actor.activity, Activity::Dying | Activity::Dead);
-                let visible = !dead;
+                let visible = trailer_should_show(actor, look.in_hangar);
                 let mut part_states = Vec::new();
                 if should_register {
                     part_states.reserve(parts.len());
@@ -2898,7 +2946,8 @@ fn set_up(
                     }
                     (None, Vec::new())
                 } else {
-                    let entity = commands.spawn((world_tf, Visibility::default())).id();
+                    let t_vis = if parent_visible && visible { Visibility::Inherited } else { Visibility::Hidden };
+                    let entity = commands.spawn((world_tf, t_vis, TrailerRoot)).id();
                     let bevy_parts: Vec<Entity> = parts
                         .iter()
                         .map(|(mesh, material)| commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()), ChildOf(entity))).id())
@@ -2909,6 +2958,7 @@ fn set_up(
                     entity,
                     parts: bevy_parts,
                     part_states,
+                    model_path: path,
                     world_tf,
                     visible,
                     state,
@@ -3246,7 +3296,7 @@ pub fn sync_actors(
             let aabb = library.model_aabb(&view.look.model);
             switch_actor_to_dots(entity, view, transform.to_matrix(), parent_visible, aabb, &mut commands, &meshes, &materials, d);
         } else if !use_dots && view.dots_active && let Some(d) = dots.as_deref_mut() {
-            switch_actor_to_bevy(entity, view, &mut commands, d);
+            switch_actor_to_bevy(entity, view, parent_visible, &mut commands, d);
         }
         let tick_changed = view.tick != world.tick;
         let was_towing = view.look.trailer.is_some();
@@ -3323,6 +3373,29 @@ pub fn sync_actors(
                             && let Ok(mut mm) = mats_q.get_mut(part)
                         {
                             mm.0 = m.clone();
+                        }
+                    }
+                }
+                if let Some(t) = view.look.trailer.as_mut() {
+                    let t_reg_dots = if should_register { dots.as_deref_mut() } else { None };
+                    if let Some(list) = library.static_model(&t.model_path, current_team, &mut meshes, &mut materials, &mut images, t_reg_dots) {
+                        for (i, (_, m)) in list.iter().enumerate() {
+                            if let Some(ps) = t.part_states.get_mut(i) {
+                                ps.material = m.clone();
+                                if view.dots_active
+                                    && let Some(slot) = ps.slot
+                                    && let Some(d) = dots.as_deref_mut()
+                                    && let Some(mat_id) = register_mat_dots(d, m, &materials)
+                                {
+                                    d.set_material(slot, mat_id);
+                                }
+                            }
+                            if !view.dots_active
+                                && let Some(&part) = t.parts.get(i)
+                                && let Ok(mut mm) = mats_q.get_mut(part)
+                            {
+                                mm.0 = m.clone();
+                            }
                         }
                     }
                 }
@@ -3993,8 +4066,7 @@ pub fn sync_actors(
             if tf_changed {
                 t.world_tf = next;
             }
-            let dead = matches!(actor.activity, Activity::Dying | Activity::Dead);
-            let alive_vis = !dead;
+            let alive_vis = trailer_should_show(actor, view.look.in_hangar);
             let vis_changed = t.visible != alive_vis;
             t.visible = alive_vis;
             let t_root = t.world_tf.to_matrix();
@@ -4018,7 +4090,7 @@ pub fn sync_actors(
                 if *tf != next {
                     *tf = next;
                 }
-                let want = if dead { Visibility::Hidden } else { *visibility };
+                let want = if alive_vis && *visibility != Visibility::Hidden { Visibility::Inherited } else { Visibility::Hidden };
                 if *vis != want {
                     *vis = want;
                 }
@@ -5137,5 +5209,217 @@ mod blend_tests {
         );
         let extras = Extras { info, treads: Vec::new() };
         assert!(!can_merge_static_parts(drawn.len(), Some(&extras)));
+    }
+
+    #[test]
+    fn trailer_should_show_hides_when_dead_dying_removed_or_in_hangar() {
+        let mut world = actor_world(Default::default());
+        assert!(trailer_should_show(&world.actors[0], false));
+        assert!(!trailer_should_show(&world.actors[0], true));
+        world.actors[0].activity = Activity::Dying;
+        assert!(!trailer_should_show(&world.actors[0], false));
+        world.actors[0].activity = Activity::Dead;
+        assert!(!trailer_should_show(&world.actors[0], false));
+        world.actors[0].activity = Activity::Idle;
+        world.actors[0].alive = false;
+        assert!(!trailer_should_show(&world.actors[0], false));
+        world.actors[0].alive = true;
+        world.actors[0].removed = true;
+        assert!(!trailer_should_show(&world.actors[0], false));
+    }
+
+    #[test]
+    fn trailer_fog_visibility_and_shadow_sync_has_zero_leaks_in_bevy_and_dots() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let mut app_world = bevy::ecs::world::World::new();
+        let mut meshes = Assets::<Mesh>::default();
+        let mut materials = Assets::<OriginalMaterial>::default();
+        let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 1.0, 0.0]; 3]);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0, 0.0]; 3]);
+        mesh.insert_indices(Indices::U32(vec![0, 1, 2]));
+        let mesh_h = meshes.add(mesh);
+        let mat_h = materials.add(crate::look::model_material(&aa_assets::Material::default(), None));
+
+        let mut dots = DotsSceneBridge::default();
+        dots.register_mesh(mesh_h.id(), meshes.get(&mesh_h).unwrap());
+        let render_mode = crate::render_mode::RenderModeState::new(crate::render_mode::RenderMode::CustomGpu, true);
+        let zero_place = Placement { origin: Vec3::ZERO, up: Vec3::Z, facing: 0.0, rise: None };
+
+        let dummy_trailer_state = || {
+            Trailer::spawn(
+                Vec3::ZERO,
+                Vec2::X,
+                [0.0, -1.8, 0.5],
+                [0.0, 1.0, 0.5],
+                Vec3::new(0.0, -1.0, 0.5),
+                [Vec2::new(-0.75, -1.25), Vec2::new(0.75, -1.25)],
+            )
+        };
+
+        let bevy_trailer_root = app_world.spawn((Transform::IDENTITY, Visibility::Inherited, TrailerRoot)).id();
+        let bevy_truck = app_world
+            .spawn((
+                Visibility::Hidden,
+                ActorView {
+                    id: 1,
+                    rig: None,
+                    parts: Vec::new(),
+                    shadow_parts: Vec::new(),
+                    dots_active: false,
+                    dots_parent_visible: true,
+                    last_tint: None,
+                    pick_proxy: None,
+                    part_states: Vec::new(),
+                    shadow_states: Vec::new(),
+                    prev: zero_place,
+                    cur: zero_place,
+                    pose: zero_place,
+                    model_matrix: Mat4::IDENTITY,
+                    tick: 0,
+                    look: Look {
+                        trailer: Some(TrailerView {
+                            entity: Some(bevy_trailer_root),
+                            parts: Vec::new(),
+                            part_states: Vec::new(),
+                            model_path: "Trailers/GER/GERTrailerArtillery.nif".into(),
+                            world_tf: Transform::IDENTITY,
+                            visible: true,
+                            state: dummy_trailer_state(),
+                            running: None,
+                            truck_hitch: Vec3::new(0.0, 1.8, 0.5),
+                        }),
+                        ..Default::default()
+                    },
+                },
+            ))
+            .id();
+
+        let mut truck_ps = PartState {
+            mesh: mesh_h.clone(),
+            material: mat_h.clone(),
+            local_tf: Transform::IDENTITY,
+            local_visible: true,
+            base_flags: dots_flags::ACTOR_DEFAULT,
+            slot: None,
+        };
+        let mut shadow_sp = ShadowPartState {
+            mesh: mesh_h.clone(),
+            path: vec!["sg".into()],
+            local_tf: Transform::IDENTITY,
+            local_visible: true,
+            slot: None,
+        };
+        let mut trailer_ps = PartState {
+            mesh: mesh_h.clone(),
+            material: mat_h.clone(),
+            local_tf: Transform::IDENTITY,
+            local_visible: true,
+            base_flags: dots_flags::ACTOR_DEFAULT,
+            slot: None,
+        };
+        alloc_part_slot(&mut dots, &mut truck_ps, Mat4::IDENTITY, true, None, &meshes, &materials);
+        alloc_shadow_slot(&mut dots, &mut shadow_sp, Mat4::IDENTITY, true, &meshes);
+        alloc_part_slot(&mut dots, &mut trailer_ps, Mat4::IDENTITY, true, None, &meshes, &materials);
+        let truck_slot = truck_ps.slot.unwrap();
+        let shadow_slot = shadow_sp.slot.unwrap();
+        let trailer_slot = trailer_ps.slot.unwrap();
+
+        let dots_truck = app_world
+            .spawn((
+                Visibility::Hidden,
+                ActorView {
+                    id: 2,
+                    rig: None,
+                    parts: Vec::new(),
+                    shadow_parts: Vec::new(),
+                    dots_active: true,
+                    dots_parent_visible: true,
+                    last_tint: None,
+                    pick_proxy: None,
+                    part_states: vec![truck_ps],
+                    shadow_states: vec![shadow_sp],
+                    prev: zero_place,
+                    cur: zero_place,
+                    pose: zero_place,
+                    model_matrix: Mat4::IDENTITY,
+                    tick: 0,
+                    look: Look {
+                        trailer: Some(TrailerView {
+                            entity: None,
+                            parts: Vec::new(),
+                            part_states: vec![trailer_ps],
+                            model_path: "Trailers/GER/GERTrailerArtillery.nif".into(),
+                            world_tf: Transform::IDENTITY,
+                            visible: true,
+                            state: dummy_trailer_state(),
+                            running: None,
+                            truck_hitch: Vec3::new(0.0, 1.8, 0.5),
+                        }),
+                        ..Default::default()
+                    },
+                },
+            ))
+            .id();
+
+        let mut actor_map = ActorEntityMap::default();
+        actor_map.set(1, bevy_truck);
+        actor_map.set(2, dots_truck);
+        app_world.insert_resource(ActorTints::default());
+        app_world.insert_resource(actor_map);
+        app_world.insert_resource(render_mode);
+        app_world.insert_resource(dots);
+        app_world.insert_resource(materials);
+
+        app_world.run_system_once(apply_tints).unwrap();
+
+        assert_eq!(*app_world.get::<Visibility>(bevy_trailer_root).unwrap(), Visibility::Hidden);
+        let delta = app_world.resource_mut::<DotsSceneBridge>().take_delta(true, true);
+        let all = delta.fallback_all_instances.expect("fallback instances");
+        assert_eq!(all[truck_slot.0 as usize].flags & dots_flags::VISIBLE, 0);
+        assert_eq!(all[shadow_slot.0 as usize].flags & dots_flags::VISIBLE, 0);
+        assert_eq!(all[trailer_slot.0 as usize].flags & dots_flags::VISIBLE, 0);
+
+        *app_world.get_mut::<Visibility>(bevy_truck).unwrap() = Visibility::Inherited;
+        app_world.run_system_once(apply_tints).unwrap();
+        assert_eq!(*app_world.get::<Visibility>(bevy_trailer_root).unwrap(), Visibility::Inherited);
+
+        app_world.get_mut::<ActorView>(bevy_truck).unwrap().look.trailer.as_mut().unwrap().visible = false;
+        app_world.run_system_once(apply_tints).unwrap();
+        assert_eq!(*app_world.get::<Visibility>(bevy_trailer_root).unwrap(), Visibility::Hidden);
+    }
+
+    #[test]
+    fn all_shipped_towing_trucks_resolve_trailer_models_and_hitch_nodes() {
+        let Some(root) = std::env::var_os("AA_GAME_ROOT").map(PathBuf::from) else {
+            eprintln!("towing trailer audit skipped: no AA_GAME_ROOT");
+            return;
+        };
+        let data_dir = root.join("reconstruction/assets/original/Data");
+        if !data_dir.is_dir() {
+            return;
+        }
+        let game_data = aa_play::GameData::load(&root).expect("load GameData");
+        let ids: Vec<String> = game_data.defs.iter().map(|d| d.id.clone()).collect();
+        let mut sources = aa_play::data::Sources::open(&root).expect("open Sources");
+        let catalog = aa_rules::actors::ActorCatalog::load_v14(&mut sources.files).expect("load ActorCatalog");
+        let tables = crate::effects::data::extract(&catalog, &ids);
+        let mut towing = 0usize;
+        for (actor_id, fx) in &tables.actors {
+            let Some(tid) = fx.view.trailer.as_ref() else { continue };
+            towing += 1;
+            assert!(fx.view.hitch.is_some(), "towing truck {actor_id} missing TrailerHitch");
+            let tfx = tables.actors.get(tid).unwrap_or_else(|| panic!("towing truck {actor_id} missing trailer def {tid}"));
+            let prefix = tfx.resource_prefix.as_ref().unwrap_or_else(|| panic!("trailer {tid} missing resource_prefix"));
+            let nif_path = format!("{prefix}.nif");
+            assert!(
+                crate::effects::bones::find_file(&data_dir, &nif_path).is_some(),
+                "towing truck {actor_id} trailer NIF missing on disk: {nif_path}"
+            );
+        }
+        eprintln!("towed trailer audit: {towing} towing trucks verified with authentic hitch + trailer NIF models");
+        assert!(towing >= 40, "expected >= 40 towing trucks across 5 nations, found {towing}");
     }
 }

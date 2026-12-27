@@ -6,9 +6,9 @@
 //! and Mover+0x56 (`MoverState::falling`) as its flag; the remaining fields
 //! live in `FallingState`. All arithmetic uses explicit x87 precision and the
 //! native binary32 store points. Every world effect is a required callback.
-use crate::mover::{bin, epsilon, store};
+use crate::mover::{bin, epsilon, from_binary, store};
 use crate::{ActorMotion, Error, MoverState, Result};
-use aa_numeric::{Binary, Precision};
+use aa_numeric::{Binary, Fast, Precision};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
@@ -125,6 +125,10 @@ pub fn clamp_to_interior(map: MapBounds, xy: &mut [f32; 2], precision: Precision
 /// component is multiplied by the extended reciprocal and stored, otherwise
 /// the vector is zeroed. Returns the extended length or +0.0.
 pub fn normalize(vector: &mut [f32; 3], precision: Precision) -> Result<Binary> {
+    Ok(normalize_fast(vector, precision)?.to_binary())
+}
+
+pub(crate) fn normalize_fast(vector: &mut [f32; 3], precision: Precision) -> Result<Fast> {
     let [x, y, z] = vector.map(bin);
     let (x, y, z) = (x?, y?, z?);
     let length = x
@@ -189,7 +193,7 @@ pub fn begin_aimed_fall<W: FallingWorld>(
 ) -> Result<bool> {
     begin_common(mover, falling, actor, drag, orient_to_motion, world)?;
     falling.aim_point = [target[0], target[1], 0.0];
-    let height = world.ground_height(target, mover, falling, actor)?;
+    let height = from_binary(&world.ground_height(target, mover, falling, actor)?)?;
     falling.aim_point[2] = store(&height)?;
     for axis in 0..3 {
         falling.aim_delta[axis] =
@@ -312,12 +316,12 @@ pub fn fall_step<W: FallingWorld>(
     } else {
         direction = actor.facing;
     }
-    let chosen = if normalize(&mut direction, pc)?.is_zero() {
+    let chosen = if normalize_fast(&mut direction, pc)?.is_zero() {
         actor.facing
     } else {
         direction
     };
-    let mut height = world.ground_height([next[0], next[1]], mover, falling, actor)?;
+    let mut height = from_binary(&world.ground_height([next[0], next[1]], mover, falling, actor)?)?;
     if world.has_aircraft(actor)? {
         height = height.add(&bin(world.aircraft_height_offset(actor)?)?, pc)?;
     }

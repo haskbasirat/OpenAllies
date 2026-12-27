@@ -469,7 +469,21 @@ impl<'a> Binding<'a> {
                 }
                 let d = w.data.def(x.def);
                 if d.has_supply && d.supply_relay {
-                    keys.extend(w.actors.iter().filter(|x| !x.removed && w.data.def(x.def).has_supply).map(|x| Key::Actor(x.id)));
+                    if let Some(engine) = er
+                        && engine.parts.actors.len() == w.actors.len()
+                    {
+                        keys.extend(
+                            engine
+                                .parts
+                                .supply_actors
+                                .iter()
+                                .copied()
+                                .filter(|&id| !w.actors[id as usize].removed)
+                                .map(Key::Actor),
+                        );
+                    } else {
+                        keys.extend(w.actors.iter().filter(|x| !x.removed && w.data.def(x.def).has_supply).map(|x| Key::Actor(x.id)));
+                    }
                 }
             }
             for k in keys {
@@ -792,10 +806,17 @@ pub(crate) fn siege_now(world: &World, st: &crate::combat::CombatState, a: Actor
 /// trailer belongs to (0x4D6F10, 0x4D5EA0), is unresolved: aa-play keeps no
 /// trailer as an actor.
 pub fn body_supplies(world: &World, a: ActorId) -> bool {
+    let unit_supply = world.data.rule_ci("UnitSupplyEnabled").is_some_and(|v| v != 0.0);
+    body_supplies_with_flag(world, a, unit_supply)
+}
+
+fn body_supplies_with_flag(world: &World, a: ActorId, unit_supply: bool) -> bool {
+    if !unit_supply {
+        return false;
+    }
     let Some(x) = world.actors.get(a as usize).filter(|x| !x.removed) else { return false };
     let d = world.data.def(x.def);
-    world.data.rule_ci("UnitSupplyEnabled").is_some_and(|v| v != 0.0)
-        && d.class != Some(crate::data::DefClass::Organization)
+    d.class != Some(crate::data::DefClass::Organization)
         && d.components & (1 << BODY_SLOT) != 0
         && d.unit_shortfall_damage_rate > 0.0
         && x.org.is_none()
@@ -819,16 +840,57 @@ fn publish_zones(world: &mut World) {
         world.books.zone_tiles.clear();
         return;
     };
-    let mut zones = Vec::new();
-    for a in 0..world.actors.len() as ActorId {
-        let x = &world.actors[a as usize];
-        if x.removed || !world.data.def(x.def).has_supply {
-            continue;
+    let tiles_changed = e.refresh_supply_tiles();
+    let use_index = e.parts.actors.len() == world.actors.len();
+    let mut same = !tiles_changed && world.books.zone_tiles.len() == world.books.zones.len();
+    let mut matched = 0usize;
+    if use_index {
+        for &a in &e.parts.supply_actors {
+            let x = &world.actors[a as usize];
+            if x.removed {
+                continue;
+            }
+            let (Some(z), Some(k)) = (e.supply_zone(a).filter(|z| z.active()), x.kingdom) else { continue };
+            let next = SupplyZone { provider: a, kingdom: k, centre: x.pos.truncate(), radius: f32::from_bits(z.radius_bits) };
+            if same {
+                if let Some(prev) = world.books.zones.get(matched)
+                    && prev.provider == next.provider
+                    && prev.kingdom == next.kingdom
+                    && prev.centre == next.centre
+                    && prev.radius.to_bits() == next.radius.to_bits()
+                {
+                    matched += 1;
+                    continue;
+                }
+                same = false;
+                break;
+            }
         }
-        let (Some(z), Some(k)) = (e.supply_zone(a).filter(|z| z.active()), x.kingdom) else { continue };
-        zones.push(SupplyZone { provider: a, kingdom: k, centre: x.pos.truncate(), radius: f32::from_bits(z.radius_bits) });
+        if same && matched == world.books.zones.len() {
+            world.fog.engine = Some(e);
+            return;
+        }
     }
-    e.refresh_supply_tiles();
+    let mut zones = Vec::new();
+    if use_index {
+        for &a in &e.parts.supply_actors {
+            let x = &world.actors[a as usize];
+            if x.removed {
+                continue;
+            }
+            let (Some(z), Some(k)) = (e.supply_zone(a).filter(|z| z.active()), x.kingdom) else { continue };
+            zones.push(SupplyZone { provider: a, kingdom: k, centre: x.pos.truncate(), radius: f32::from_bits(z.radius_bits) });
+        }
+    } else {
+        for a in 0..world.actors.len() as ActorId {
+            let x = &world.actors[a as usize];
+            if x.removed || !world.data.def(x.def).has_supply {
+                continue;
+            }
+            let (Some(z), Some(k)) = (e.supply_zone(a).filter(|z| z.active()), x.kingdom) else { continue };
+            zones.push(SupplyZone { provider: a, kingdom: k, centre: x.pos.truncate(), radius: f32::from_bits(z.radius_bits) });
+        }
+    }
     world.fog.engine = Some(e);
     world.books.zones = zones;
     publish_zone_tiles(world);
@@ -857,15 +919,47 @@ fn tick_inner(world: &mut World, loading: bool) {
     crate::fog::observe_now(world);
     crate::fog::element_pass(world);
     relay_links_follow_the_swap(world);
-    for a in 0..world.actors.len() as ActorId {
-        let x = &world.actors[a as usize];
-        if !x.removed && world.data.def(x.def).has_supply && !world.books.actor(a).is_some_and(|b| b.supply_started) && !assembling(world, a) {
-            supplier_tick_inner(world, a, 0.0, loading.then_some(a));
+    let mut new_suppliers: Vec<ActorId> = Vec::new();
+    if let Some(e) = world.fog.engine.as_ref()
+        && e.parts.actors.len() == world.actors.len()
+    {
+        for &a in &e.parts.supply_actors {
+            let x = &world.actors[a as usize];
+            if !x.removed && !world.books.actor(a).is_some_and(|b| b.supply_started) && !assembling(world, a) {
+                new_suppliers.push(a);
+            }
+        }
+    } else {
+        for a in 0..world.actors.len() as ActorId {
+            let x = &world.actors[a as usize];
+            if !x.removed && world.data.def(x.def).has_supply && !world.books.actor(a).is_some_and(|b| b.supply_started) && !assembling(world, a) {
+                new_suppliers.push(a);
+            }
         }
     }
-    for a in 0..world.actors.len() as ActorId {
-        if body_supplies(world, a) && !world.is_scheduled(crate::scheduler::Owner::Component(a, BODY_SLOT as u8)) {
-            body_supply_tick(world, a);
+    for a in new_suppliers {
+        supplier_tick_inner(world, a, 0.0, loading.then_some(a));
+    }
+    let unit_supply = world.data.rule_ci("UnitSupplyEnabled").is_some_and(|v| v != 0.0);
+    if unit_supply {
+        let mut bleeders: Vec<ActorId> = Vec::new();
+        if let Some(e) = world.fog.engine.as_ref()
+            && e.parts.actors.len() == world.actors.len()
+        {
+            for &a in &e.parts.bleeding_body_actors {
+                if body_supplies_with_flag(world, a, true) && !world.is_scheduled(crate::scheduler::Owner::Component(a, BODY_SLOT as u8)) {
+                    bleeders.push(a);
+                }
+            }
+        } else {
+            for a in 0..world.actors.len() as ActorId {
+                if body_supplies_with_flag(world, a, true) && !world.is_scheduled(crate::scheduler::Owner::Component(a, BODY_SLOT as u8)) {
+                    bleeders.push(a);
+                }
+            }
+        }
+        for a in bleeders {
+            update_state(world, Key::Actor(a));
         }
     }
     publish_zones(world);

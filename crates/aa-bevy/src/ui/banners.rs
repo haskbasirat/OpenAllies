@@ -226,8 +226,23 @@ struct ThingBanner {
     z_offset: f32,
 }
 
+/// Where a regiment's flag stands, for the Modern interface (`modern/flags.rs`).
+#[derive(Clone, Debug)]
+pub struct FlagSpot {
+    pub org: u32,
+    /// The middle of the original banner, in render space.
+    pub at: Vec3,
+    /// The original banner's side, in metres.
+    pub size: f32,
+    /// The texture of its headquarters' badge.
+    pub badge: Option<String>,
+}
+
 #[derive(Resource, Default)]
 pub struct BannerArt {
+    /// The Modern interface draws its own flags: only their places are worked out.
+    pub modern: bool,
+    pub flags: Vec<FlagSpot>,
     /// The banner material of the object display's organization.
     pub selected: Option<Handle<StandardMaterial>>,
     /// GroupDisplay minis and regiments attached to the selected HQ.
@@ -258,6 +273,9 @@ pub struct BannerArt {
     kingdom_cache: Vec<CachedKingdomBanner>,
     /// Per-org cached `(CompactKey, Handle<StandardMaterial>)` to skip HashMap lookups.
     org_mat: Vec<Option<(CompactKey, Handle<StandardMaterial>)>>,
+    /// The frame each composed banner was first asked for (see `ready_look`).
+    born: HashMap<CompactKey, u32>,
+    frame: u32,
     /// Reusable generation-stamped actor view positions indexed by `ActorId`.
     view_pos: Vec<(u64, Vec3)>,
     view_gen: u64,
@@ -500,6 +518,7 @@ impl BannerArt {
             }
             self.bevy_pool_active = false;
             self.placed.clear();
+            self.flags.clear();
             self.selected = None;
             self.by_org.clear();
         }
@@ -633,9 +652,30 @@ impl BannerArt {
         img
     }
 
+    /// A badge read for [`FlagSpot::badge`].
+    pub fn picture(&self, path: &str) -> Option<image::RgbaImage> {
+        self.layers.get(self.layer_ids.get(path)?)?.clone()
+    }
+
     fn layer(&mut self, data: &aa_ui::fs::DataRoot, path: &str) -> Option<image::RgbaImage> {
         let id = self.intern_layer(path);
         self.layer_by_id(data, id)
+    }
+
+    /// The look to draw for a regiment, and whether it can be drawn yet. A new picture
+    /// reaches the card a frame after it is made and draws black until then, so the
+    /// regiment keeps its old look (or shows no banner) for the first frames.
+    fn ready_look(&mut self, org: u32, key: CompactKey, new: Handle<StandardMaterial>) -> (Handle<StandardMaterial>, bool) {
+        let young = self.frame.wrapping_sub(*self.born.entry(key).or_insert(self.frame)) < 3;
+        let slot = &mut self.org_mat[org as usize];
+        match slot {
+            Some((_, old)) if young => (old.clone(), true),
+            None if young => (new, false),
+            _ => {
+                *slot = Some((key, new.clone()));
+                (new, true)
+            }
+        }
     }
 
     /// The composed banner material: the player colour plane, then the
@@ -826,6 +866,26 @@ mod badge_tests {
         w.books.org_mut(hq).hq_badge = Some(1);
         w.orgs[hq as usize].alive = false;
         assert_eq!(read(&w, Some(hq)), None);
+    }
+
+    #[test]
+    fn a_new_look_waits_until_its_picture_is_on_the_card() {
+        let mut materials = Assets::<StandardMaterial>::default();
+        let (a, b) = (materials.add(StandardMaterial::default()), materials.add(StandardMaterial::default()));
+        let key = |engaged| CompactKey::new([10, 20, 30], 1, NO_LAYER, NO_LAYER, false, false, false, false, engaged, 0);
+        let mut art = BannerArt { org_mat: vec![None; 2], ..Default::default() };
+        // the first look is held back, then shown
+        assert_eq!(art.ready_look(0, key(false), a.clone()), (a.clone(), false));
+        art.frame += 3;
+        assert_eq!(art.ready_look(0, key(false), a.clone()), (a.clone(), true));
+        // a changed look keeps the old one for the same time
+        assert_eq!(art.ready_look(0, key(true), b.clone()), (a.clone(), true));
+        art.frame += 2;
+        assert_eq!(art.ready_look(0, key(true), b.clone()), (a, true));
+        art.frame += 1;
+        assert_eq!(art.ready_look(0, key(true), b.clone()), (b.clone(), true));
+        // a look that is already up is used at once by the next regiment
+        assert_eq!(art.ready_look(1, key(true), b.clone()), (b, true));
     }
 
     #[test]
@@ -1064,9 +1124,9 @@ pub fn update(
         *old = tint;
     }
     if tint_changed {
-        let BannerArt { composed, tints, org_mat, .. } = &mut *art;
+        let BannerArt { composed, tints, born, .. } = &mut *art;
         composed.retain(|key, _| tints.contains(&key.color));
-        org_mat.clear();
+        born.retain(|key, _| tints.contains(&key.color));
     }
     if b.is_added() {
         art.raise.clear();
@@ -1079,6 +1139,7 @@ pub fn update(
     art.raise.resize(w.orgs.len(), None);
     art.anchors.resize(w.orgs.len(), None);
     art.org_mat.resize(w.orgs.len(), None);
+    art.frame = art.frame.wrapping_add(1);
     let frac = crate::session::tick_fraction(&b);
     let now = w.time + frac * aa_play::DT;
     let data = &front.ui.store.root;
@@ -1118,6 +1179,8 @@ pub fn update(
     want.clear();
     let mut placed = std::mem::take(&mut art.placed);
     placed.clear();
+    let mut flags = std::mem::take(&mut art.flags);
+    flags.clear();
     // the object display's banner: the first selected organization's, or
     // the HQ organization of a selected HQ structure
     let shown_org = match b.selection.first() {
@@ -1210,11 +1273,24 @@ pub fn update(
         let banner_pivot = pos + banner_dummy;
         let bb_rot = billboard_always_face(banner_pivot, cam_pos, up, cam_rot);
         let center = banner_pivot + bb_rot * banner_local;
-        placed.push((o.id, center, size * 0.5));
+        // The Modern flag is a little larger than the original banner.
+        placed.push((o.id, center, size * if art.modern { 0.68 } else { 0.5 }));
         let in_frustum = frustum.is_none_or(|f| {
             f.intersects_sphere(&Sphere { center: center.into(), radius: cull_radius }, true)
         });
         let hq_org = o.hq.and_then(|h| w.actor(h)).and_then(|a| a.org);
+        if art.modern {
+            if in_frustum {
+                let badge = match art.hq_badge_layer(w, o.id) {
+                    NO_LAYER => hq_org.map_or(NO_LAYER, |h| art.hq_badge_layer(w, h)),
+                    own => own,
+                };
+                art.layer_by_id(data, badge);
+                let badge = art.layer_paths.get(badge as usize).cloned();
+                flags.push(FlagSpot { org: o.id, at: center, size, badge });
+            }
+            continue;
+        }
         let is_shown = shown_org == Some(o.id);
         let is_selected = selected.contains(&o.id);
         let needs_hud = is_shown || is_selected || (b.selection.len() == 1 && hq_org.is_some() && hq_org == shown_org);
@@ -1245,14 +1321,13 @@ pub fn update(
             engaged,
             level,
         );
-        let m = if let Some((cached_key, cached_mat)) = &art.org_mat[o.id as usize]
+        let (m, ready) = if let Some((cached_key, cached_mat)) = &art.org_mat[o.id as usize]
             && *cached_key == key
         {
-            cached_mat.clone()
+            (cached_mat.clone(), true)
         } else {
             let mat = art.material(data, key, &mut images, &mut materials);
-            art.org_mat[o.id as usize] = Some((key, mat.clone()));
-            mat
+            art.ready_look(o.id, key, mat)
         };
         if is_shown {
             art.selected = Some(m.clone());
@@ -1260,7 +1335,7 @@ pub fn update(
         if is_selected || (b.selection.len() == 1 && hq_org.is_some() && hq_org == shown_org) {
             art.by_org.insert(o.id, m.clone());
         }
-        if !in_frustum {
+        if !in_frustum || !ready {
             continue;
         }
         want.push((art.banner_quad.clone(), m, Transform::from_translation(center).with_rotation(bb_rot).with_scale(Vec3::new(size, size, 1.0))));
@@ -1283,6 +1358,7 @@ pub fn update(
         }
     }
     art.placed = placed;
+    art.flags = flags;
     art.selected_buf = selected;
     art.focused_buf = focused;
     let use_dots = render_mode

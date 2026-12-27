@@ -29,7 +29,7 @@ use aa_mind::sai::assign::{self, ActorId as Id, ActorList, AssignWorld, CATEGORI
 use aa_mind::sai::engine::{self, BUCKETS, Controller, EngineWorld, GoalId, GoalState};
 use aa_mind::sai::goal_base::{self, GoalBaseWorld, TravelWeighting};
 use aa_numeric::crt_pow::CrtEnvironment;
-use aa_numeric::{Binary, Precision};
+use aa_numeric::{Binary, Precision, math};
 use std::collections::BTreeMap;
 
 const P: Precision = Precision::Double53;
@@ -116,8 +116,8 @@ impl Bind<'_, '_, '_> {
                 let mut v = g.base;
                 for o in actors().filter_map(|a| self.org(a)) {
                     let ov = &c.view.orgs[o];
-                    v += e.move_rate_mult * ov.speed.max(0.0).powf(e.move_rate_exp) + e.sight_mult * ov.sight.max(0.0).powf(e.sight_exp);
-                    let cvt = e.cv_mult * ov.cv.max(0.0).powf(e.cv_exp);
+                    v += e.move_rate_mult * math::powf(ov.speed.max(0.0), e.move_rate_exp) + e.sight_mult * math::powf(ov.sight.max(0.0), e.sight_exp);
+                    let cvt = e.cv_mult * math::powf(ov.cv.max(0.0), e.cv_exp);
                     v += if e.subtract_cv { -cvt } else { cvt };
                 }
                 v
@@ -140,7 +140,7 @@ impl Bind<'_, '_, '_> {
                     return 0.0;
                 }
                 let m = c.ego.construct_max_multiplier;
-                g.base * (m - (m - 1.0) / 2f32.powi(n - 1))
+                g.base * (m - (m - 1.0) / math::powi(2.0, n - 1))
             }
             _ => g.base,
         }

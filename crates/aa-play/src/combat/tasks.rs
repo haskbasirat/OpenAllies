@@ -34,6 +34,7 @@
 use super::{alive, deliver, launch_projectile, targetable, turret_aim, turret_can_turn, turret_in_arc, CombatState};
 use crate::data::{DefId, Weapon};
 use crate::world::{AbilityTarget, Activity, ActorId, Command, Event, Order, OrgId, Unit, World};
+use aa_numeric::math;
 use glam::Vec2;
 
 /// Ability definition flag bits (+0x54): bombard and target_location.
@@ -132,7 +133,7 @@ fn reach(world: &World, a: ActorId, t: ActorId) -> f32 {
     match d.blocking_size {
         Some(size) if d.blocking_shape.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("CIRCLE")) => (p.distance(c) - size[0].max(0.0)).max(0.0),
         Some(size) => {
-            let (s, cos) = target.facing.sin_cos();
+            let (s, cos) = math::sin_cos(target.facing);
             let forward = Vec2::new(cos, s);
             let across = Vec2::new(-s, cos);
             let v = p - c;
@@ -659,7 +660,7 @@ fn approach_point(world: &World, t: ActorId, from: Vec2) -> Vec2 {
         let dir = (from - c).normalize_or_zero();
         return c + dir * (size[0].max(0.0) + margin);
     }
-    let (s, cos) = target.facing.sin_cos();
+    let (s, cos) = math::sin_cos(target.facing);
     let forward = Vec2::new(cos, s);
     let across = Vec2::new(-s, cos);
     let v = from - c;
@@ -877,7 +878,7 @@ pub(super) fn perform_aim(world: &mut World, st: &mut CombatState, id: usize, we
     world.set_activity(id as ActorId, Activity::Attacking);
     let delta = point - world.actors[id].pos.truncate();
     if w.turret < 0 && world.actors[id].motion.velocity.length_squared() < 1e-4 && delta.length_squared() > 0.01 {
-        world.actors[id].facing = delta.y.atan2(delta.x);
+        world.actors[id].facing = math::atan2(delta.y, delta.x);
     }
     // 0x4C9550 -> 0x4C8CB0: the projectile is a thing, with its id and its draws.
     let thing = w.projectile.as_deref().and_then(|p| data.find(p)).and_then(|p| crate::creation::projectile(world, p));

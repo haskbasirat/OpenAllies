@@ -97,15 +97,15 @@ pub struct Selecting {
     /// An armed general ability would be admitted where the cursor is
     /// (the faction_ability_target_valid cursor; combat owner).
     pub ability_valid: bool,
+    /// The ground under the pointer while a general ability is armed (the
+    /// Modern interface draws its reach there).
+    pub aim: Option<Vec2>,
     /// The hover came from an organization's banner (the organization is
     /// focused, not the member).
     pub hover_banner: bool,
     /// The armed bombard cannot reach the ground point under the cursor
     /// (the cursor_invalid_ids cursor, `0x620C30`).
     pub bombard_invalid: bool,
-    /// Context-sensitive cursor when hovering over an actionable world target
-    /// with no order armed (`attack`, `bombard`, `bombard_invalid`, `repair`, `construct`).
-    pub hover_cursor: Option<&'static str>,
     /// The facing state's order while the right button is down.
     pub(crate) facing: Option<FacingDrag>,
     /// The replicated selection (what the requests have said).
@@ -1074,6 +1074,10 @@ pub fn battle_input(
         Some(TargetOrder::Ability(i)) => crate::ui::abilities::valid_target(&b.world, local, i, sel.hover),
         _ => false,
     };
+    sel.aim = match sel.armed {
+        Some(TargetOrder::Ability(_)) if !front.pointer_over_ui => ray.and_then(|r| ground_hit(&b, r)).map(|g| g.truncate()),
+        _ => None,
+    };
     sel.hover_banner = on_banner && sel.hover.is_some();
     if !front.left_held {
         sel.minimap_armed_hold = false;
@@ -1085,7 +1089,6 @@ pub fn battle_input(
         sel.cancel_target();
         sel.ability_valid = false;
         sel.bombard_invalid = false;
-        sel.hover_cursor = None;
         requests.blocked = false;
         place.active = None;
         if *ghost != Ghost::default() {
@@ -1096,11 +1099,6 @@ pub fn battle_input(
         }
         return;
     }
-    sel.hover_cursor = if !front.pointer_over_ui && sel.armed.is_none() && sel.drag.is_none() {
-        compute_hover_cursor(&b, sel.hover)
-    } else {
-        None
-    };
     // the targeting state's cursor (0x620C30): bombard (command 1, which
     // has cursor_invalid_ids) shows its invalid cursor while the first
     // selected object relates to the ground point under the cursor
@@ -1158,7 +1156,6 @@ pub fn battle_input(
             // state's)
             sel.hover = None;
             sel.hover_banner = false;
-            sel.hover_cursor = None;
         }
         None => place.active = None,
     }
@@ -1673,48 +1670,6 @@ fn flash_target(flash: &mut crate::ui::objectives::ViewFlash, ui: &aa_ui::ui::Ui
             }
         }
     }
-}
-
-/// Context-sensitive cursor when hovering over an actionable world actor with
-/// no order button armed (`attack`, `bombard`, `bombard_invalid`, `repair`, `construct`).
-fn compute_hover_cursor(b: &Battle, hover: Option<ActorId>) -> Option<&'static str> {
-    let hover_id = hover?;
-    if b.selection.is_empty() {
-        return None;
-    }
-    let ha = b.world.actor(hover_id).filter(|a| a.alive)?;
-    let target = unit_of(b, hover_id)?;
-    let rel = aa_play::setup::relation(&b.world, Some(b.local), unit_kingdom(b, target));
-    let movable = own_movable(b);
-    if movable.is_empty() {
-        return None;
-    }
-    if rel == aa_play::books::ENEMY {
-        let combat: Vec<Unit> = movable
-            .into_iter()
-            .filter(|u| aa_play::orders::guess::action_bits(&b.world, *u) & 0b11 != 0)
-            .collect();
-        if combat.is_empty() {
-            return None;
-        }
-        let all_bombard = combat.iter().all(|u| matches!(u, Unit::Org(o) if aa_play::orders::guess::bombard_layout(&b.world, *o)));
-        if all_bombard {
-            return Some(if bombard_relation(b, combat[0], ha.pos.truncate()) != 0 { "bombard_invalid" } else { "bombard" });
-        }
-        return Some("attack");
-    }
-    if rel == aa_play::books::SELF || rel == aa_play::books::FRIEND {
-        let gtid = aa_play::player_orders::native::gtid_of_unit(&b.world, target)?;
-        let fields = aa_play::orders::guess::Fields { flags: 0x11, target: gtid };
-        for u in &movable {
-            match aa_play::orders::guess::guess(&b.world, *u, fields, false) {
-                Some(aa_play::orders::guess::REPAIR) => return Some("repair"),
-                Some(aa_play::orders::guess::CONSTRUCT) => return Some("construct"),
-                _ => {}
-            }
-        }
-    }
-    None
 }
 
 /// The selected own units that take move / attack / stop orders:

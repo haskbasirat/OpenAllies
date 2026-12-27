@@ -18,6 +18,7 @@
 use super::goals::Ctx;
 use super::view::has;
 use crate::data::{DefClass, DefId, ResourceKind};
+use aa_numeric::math;
 use std::collections::HashMap;
 
 /// Counts of the player's own things (live and queued) by definition and
@@ -133,7 +134,7 @@ impl<'a, 'b, 'w> Val<'a, 'b, 'w> {
         let mine: Vec<glam::Vec2> = c.view.buildings.iter().filter(|b| b.owner == Some(c.view.me)).map(|b| b.pos).collect();
         let center = (!mine.is_empty()).then(|| mine.iter().copied().sum::<glam::Vec2>() / mine.len() as f32);
         let m = &c.view.world.map;
-        let diagonal = (m.width as f32 * m.cell_size).hypot(m.height as f32 * m.cell_size);
+        let diagonal = math::hypot(m.width as f32 * m.cell_size, m.height as f32 * m.cell_size);
         Val { c, census, econ, income, center, diagonal }
     }
 

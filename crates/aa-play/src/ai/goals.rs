@@ -29,6 +29,7 @@ use super::{Bound, Player, SaiRng, enqueue};
 use crate::data::{DefClass, DefId};
 use crate::map::{BLOCKED, NOT_LAND_PASSABLE};
 use crate::world::{AbilityTarget, ActorId, Command, Order, OrgId, Unit};
+use aa_numeric::math;
 use glam::Vec2;
 use std::collections::{BTreeMap, HashMap};
 
@@ -270,7 +271,7 @@ impl Ctx<'_, '_> {
         if e.max_travel_time <= 0.0 {
             return 1.0;
         }
-        (1.0 - t / e.max_travel_time * 0.8).clamp(0.2, 1.0).powf(e.travel_time_exponent)
+        math::powf((1.0 - t / e.max_travel_time * 0.8).clamp(0.2, 1.0), e.travel_time_exponent)
     }
     pub fn travel_time(&self, from: Vec2, to: Vec2, speed: f32) -> f32 {
         from.distance(to) / speed.max(0.1)
@@ -311,7 +312,7 @@ pub fn cv_curve(ego: &Ego, base: f32, cv: f32, target: f32, max: f32, attack: bo
         }
         base
     } else if curve.cv_exponent_under_target > 0.0 {
-        (cv / target).powf(curve.cv_exponent_under_target) * base
+        math::powf(cv / target, curve.cv_exponent_under_target) * base
     } else {
         base
     }
@@ -707,7 +708,7 @@ fn goal_row(c: &Ctx<'_, '_>, g: &Goal, memory: &Memory) -> Option<String> {
 
 fn spread_offset(i: usize) -> Vec2 {
     let a = i as f32 * 2.399_963;
-    Vec2::new(a.cos(), a.sin()) * (12.0 + 8.0 * (i as f32).sqrt())
+    Vec2::new(math::cos(a), math::sin(a)) * (12.0 + 8.0 * (i as f32).sqrt())
 }
 
 /// `557010` -> `556940`: a place for a building of `def` in `region`. The search
@@ -746,13 +747,13 @@ fn find_site(c: &Ctx<'_, '_>, def: DefId, region: u32, truck: ActorId, from: Vec
     for _ in 0..2 {
         let index = rng.next_u32() % 0x800;
         let angle = (f64::from(index) * std::f64::consts::TAU / 2048.0) as f32;
-        let dir = Vec2::new(angle.cos(), angle.sin()) * spacing;
+        let dir = Vec2::new(math::cos(angle), math::sin(angle)) * spacing;
         let start = if rings >= 1 { (rng.next_u32() % rings as u32) as i32 } else { 0 };
         for step in 0..rings {
             let ring = (start + step) % rings;
             let places = (ring * 6).max(1);
             let mut offset = dir * ring as f32;
-            let (sin, cos) = (-std::f32::consts::TAU / places as f32).sin_cos();
+            let (sin, cos) = math::sin_cos(-std::f32::consts::TAU / places as f32);
             for _ in 0..places {
                 if let Some(at) = fits(center + offset) {
                     return Some(at);
@@ -814,12 +815,12 @@ fn unpack_goals(c: &Ctx<'_, '_>, player: &mut Player, rng: &mut SaiRng, reach: &
             for b in &mine {
                 let d = b.pos.distance(site);
                 if d < u.max_distance && u.max_distance > 0.0 {
-                    bonus += u.max_friendly_building_bonus_per_building * ((u.max_distance - d) / u.max_distance).powf(u.distance_exponent);
+                    bonus += u.max_friendly_building_bonus_per_building * math::powf((u.max_distance - d) / u.max_distance, u.distance_exponent);
                 }
             }
             let bonus = bonus.min(u.max_friendly_building_bonus);
             let enemy = u.enemy_static_influence_mult * (c.hostile(r, false) - c.hostile(r, true)) + u.enemy_dynamic_influence_mult * c.hostile(r, true);
-            let travel = (c.regions.hops(home, r) as f32 * u.travel_distance_mult).max(0.0).powf(u.travel_distance_exponent);
+            let travel = math::powf((c.regions.hops(home, r) as f32 * u.travel_distance_mult).max(0.0), u.travel_distance_exponent);
             let mut v = u.base_priority + bonus - enemy - travel + rng.unit() * u.fuzzy_factor;
             if r == memo.region {
                 v += u.inertia;
@@ -850,7 +851,7 @@ fn facing_toward_enemy(c: &Ctx<'_, '_>, from: Vec2) -> f32 {
         }
     }
     let v = target - from;
-    if v.length_squared() < 1e-6 { 0.0 } else { v.y.atan2(v.x) }
+    if v.length_squared() < 1e-6 { 0.0 } else { math::atan2(v.y, v.x) }
 }
 
 /// RECOVER goals (`7C6640`).
@@ -865,10 +866,10 @@ fn recover_goals(c: &Ctx<'_, '_>, player: &mut Player, goals: &mut Vec<Goal>) {
         let recovering = player.rai.recovering(o.id);
         let mut need = 0.0f32;
         if o.health < r.max_hp || recovering {
-            need = (1.0 - o.health.max(0.0).powf(r.exponent_hp)) * r.base_priority_hp;
+            need = (1.0 - math::powf(o.health.max(0.0), r.exponent_hp)) * r.base_priority_hp;
         }
         if o.morale < r.max_morale || recovering {
-            need = need.max((1.0 - o.morale.max(0.0).powf(r.exponent_morale)) * r.base_priority_morale);
+            need = need.max((1.0 - math::powf(o.morale.max(0.0), r.exponent_morale)) * r.base_priority_morale);
         }
         // 7A83A0: an actor registered with its RECOVER goal above zero is that goal's at once:
         // selected (the goal's fuzz never drawn, -1 in the original's log), and the record in
@@ -920,7 +921,7 @@ fn defend_goals(c: &Ctx<'_, '_>, val: &Val<'_, '_, '_>, goals: &mut Vec<Goal>) {
         // ActorPriority) ^ economic_value_exponent * multiplier.
         let kingdom = c.view.world.kingdoms[owner].id;
         let value = (val.actor_value(b.def, Some(kingdom), b.cv, false, b.pos, false) + val.actor_priority(b.def, false)).max(0.0);
-        let mut threat = dp.economic_value_multiplier * value.powf(dp.economic_value_exponent);
+        let mut threat = dp.economic_value_multiplier * math::powf(value, dp.economic_value_exponent);
         if owner != c.view.me {
             threat *= c.ego.defend_friendly_kingdom_actor_multiplier;
         }
@@ -943,9 +944,9 @@ fn defend_goals(c: &Ctx<'_, '_>, val: &Val<'_, '_, '_>, goals: &mut Vec<Goal>) {
         }
         let center = c.regions.centers[r as usize];
         let hostile = c.hostile(r, false);
-        let mut v = value + dp.enemy_influence_multiplier * hostile.max(0.0).powf(dp.enemy_influence_exponent);
-        v += dp.enemy_border_influence_multiplier * c.hostile_border(r).max(0.0).powf(dp.enemy_border_influence_exponent);
-        v += dp.friendly_border_influence_multiplier * c.allied_border(r).max(0.0).powf(dp.friendly_border_influence_exponent);
+        let mut v = value + dp.enemy_influence_multiplier * math::powf(hostile.max(0.0), dp.enemy_influence_exponent);
+        v += dp.enemy_border_influence_multiplier * math::powf(c.hostile_border(r).max(0.0), dp.enemy_border_influence_exponent);
+        v += dp.friendly_border_influence_multiplier * math::powf(c.allied_border(r).max(0.0), dp.friendly_border_influence_exponent);
         let threat = dp.enemy_forces_threat_distance;
         if hostile_orgs.iter().any(|o| o.pos.distance_squared(center) < threat * threat) {
             v *= dp.enemy_forces_bonus;
@@ -1695,7 +1696,7 @@ fn pref_mult(c: &Ctx<'_, '_>, kind: usize, counts: &[u32], companies: &[u32]) ->
         } else {
             n
         };
-        m *= pref.multiplier.powi(times as i32);
+        m *= math::powi(pref.multiplier, times as i32);
     }
     m
 }
@@ -1784,8 +1785,8 @@ impl<'a, 'b, 'w> Assign<'a, 'b, 'w> {
             let mut v = g.base;
             for &o in g.actors.iter().chain(add.iter()).filter(|o| Some(**o) != remove) {
                 let ov = &c.view.orgs[o];
-                v += e.move_rate_mult * ov.speed.max(0.0).powf(e.move_rate_exp) + e.sight_mult * ov.sight.max(0.0).powf(e.sight_exp);
-                let cvt = e.cv_mult * ov.cv.max(0.0).powf(e.cv_exp);
+                v += e.move_rate_mult * math::powf(ov.speed.max(0.0), e.move_rate_exp) + e.sight_mult * math::powf(ov.sight.max(0.0), e.sight_exp);
+                let cvt = e.cv_mult * math::powf(ov.cv.max(0.0), e.cv_exp);
                 v += if e.subtract_cv { -cvt } else { cvt };
             }
             v
@@ -2299,7 +2300,7 @@ fn explore_region(c: &Ctx<'_, '_>, player: &Player, g: &Goal, from: Vec2, rng: &
         if e.intuition_distance >= 0 && !mine.iter().any(|&m| c.regions.hops(m, r) as i32 <= e.intuition_distance) {
             continue;
         }
-        let v = if e.intuition_region_exponent > 0.0 { e.intuition_region_bonus * (count as f32).powf(e.intuition_region_exponent) } else { e.intuition_region_bonus };
+        let v = if e.intuition_region_exponent > 0.0 { e.intuition_region_bonus * math::powf(count as f32, e.intuition_region_exponent) } else { e.intuition_region_bonus };
         raise(&mut bonus, r, v);
     }
     for _ in 0..e.num_random_candidates.max(0) {
@@ -2361,7 +2362,7 @@ fn explore_value(c: &Ctx<'_, '_>, player: &Player, e: &super::data::Exploration,
         if close {
             m = 1.0 - m;
         }
-        (ceil - floor) * m.max(0.0).powf(exp) + floor
+        (ceil - floor) * math::powf(m.max(0.0), exp) + floor
     };
     if e.consider_distance_to_kingdom_center {
         let d = p.distance(center);
@@ -2390,7 +2391,7 @@ fn explore_value(c: &Ctx<'_, '_>, player: &Player, e: &super::data::Exploration,
         let seen = player.scouted.get(r as usize).copied().unwrap_or(f32::NEG_INFINITY);
         let t = if seen.is_finite() { c.now - seen } else { c.now };
         if t > 0.0 {
-            v *= t.min(e.time_since_last_scouted_max).powf(e.time_since_last_scouted_exp);
+            v *= math::powf(t.min(e.time_since_last_scouted_max), e.time_since_last_scouted_exp);
         }
     }
     rng.unit() * e.fuzzy_factor + v

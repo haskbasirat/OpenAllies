@@ -91,7 +91,7 @@ pub struct Waypoints {
     pub marks: Vec<WaypointMark>,
 }
 
-/// Tactical ground order line category for Modern Visual Design (`ui/modern/world_design.rs`).
+/// Tactical ground order line category for Modern Visual Design (`ui/modern/flags.rs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OrderLineKind {
     Move,
@@ -107,7 +107,7 @@ pub struct ModernOrderLine {
     pub kind: OrderLineKind,
 }
 
-/// Active order lines for the current selection, consumed by `ui/modern/world_design.rs`.
+/// Active order lines for the current selection, drawn by `ui/modern/flags.rs`.
 #[derive(Resource, Default, Debug)]
 pub struct ModernOrderLines {
     pub lines: Vec<ModernOrderLine>,

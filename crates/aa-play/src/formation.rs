@@ -14,16 +14,17 @@
 //! Formation frame: X is to the right of the facing, Y is forward
 //! (Organizations/Layouts/*.tgi `offset = x,y`).
 use crate::path::{Grid, Waypoint};
+use aa_numeric::math;
 use glam::Vec2;
 
 /// Unit facing vector of an angle (0 = native +X).
 pub fn facing_vector(angle: f32) -> Vec2 {
-    let (s, c) = angle.sin_cos();
+    let (s, c) = math::sin_cos(angle);
     Vec2::new(c, s)
 }
 /// Angle of a facing vector.
 pub fn facing_angle(v: Vec2) -> f32 {
-    v.y.atan2(v.x)
+    math::atan2(v.y, v.x)
 }
 
 /// `0x578250`: formation offset (X right, Y forward) turned by the facing

@@ -18,6 +18,7 @@
 use super::data::{NoiseDef, RmgData};
 use super::grid::{NEIGHBORS, World};
 use super::rng::Rng;
+use aa_numeric::math;
 use std::collections::HashMap;
 
 /// `0x9FC0BC`, binary32 0.0001.
@@ -617,7 +618,7 @@ pub(super) fn add_noise(world: &mut World, data: &RmgData, noise: &NoiseDef, rng
     let base = u * f64::from(noise.num[1].wrapping_sub(noise.num[0])) + f64::from(noise.num[0]);
     let p = aa_numeric::crt_pow::ci_pow(f64::from(noise.area_factor), f64::from(area) - 1.0, aa_numeric::crt_pow::CrtEnvironment::SSE2_DOUBLE53)
         .map(|o| o.value())
-        .unwrap_or_else(|_| f64::from(noise.area_factor).powf(f64::from(area) - 1.0));
+        .unwrap_or_else(|_| math::powf(f64::from(noise.area_factor), f64::from(area) - 1.0));
     let count = super::blob::ftol_d(base * (p * f64::from(area)));
     let size_span = (f64::from(noise.size[1]) - f64::from(noise.size[0])) as f32;
     for _ in 0..count.max(0) {

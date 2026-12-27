@@ -27,7 +27,7 @@ pub(crate) mod ground_shadow;
 mod wind;
 use breakables::clear_doodads;
 
-pub const TITLE: &str = "OpenAllies - Development 45";
+pub const TITLE: &str = "OpenAllies - Development 46";
 /// Team colours mixed into team-masked textures: the direct start's player
 /// colour when the kingdom colour table is missing (display choice), and
 /// the replacement colour of a thing without a kingdom colour: AVar 30
@@ -2249,7 +2249,7 @@ mod tests {
 
     #[test]
     fn title_is_development_45() {
-        assert_eq!(TITLE, "OpenAllies - Development 45");
+        assert_eq!(TITLE, "OpenAllies - Development 46");
     }
 
     #[test]
@@ -2353,5 +2353,29 @@ mod tests {
         assert_eq!(video, settings_root.join("assets-cache/video"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scenery_trees_bind_fog_map_and_footprints_use_multiplicative_blending() {
+        let tree_mat = aa_assets::Material {
+            name: Some("pine_foliage".into()),
+            double_sided: true,
+            alpha_test: 0.5,
+            color: [0.8, 0.9, 0.7],
+            emissive: [0.0; 3],
+            opacity: 1.0,
+            ..Default::default()
+        };
+        let rendered = standard(&tree_mat, None);
+        // Every standing/swaying tree material MUST sample FOG_IMAGE so unexplored
+        // and shrouded trees tint accurately without glowing or popping.
+        assert_eq!(rendered.extension.fog, Some(crate::look::FOG_IMAGE));
+        assert!(matches!(rendered.base.alpha_mode, AlphaMode::Mask(_)));
+        assert_eq!(rendered.extension.params.emissive.w, 0.0);
+
+        // Tree ground shadow footprints multiply against terrain/fog so they never
+        // brighten or glow over unexplored black fog tiles.
+        let shadow_fp = crate::look::texture_shadow(Handle::default());
+        assert_eq!(shadow_fp.base.alpha_mode, AlphaMode::Multiply);
     }
 }

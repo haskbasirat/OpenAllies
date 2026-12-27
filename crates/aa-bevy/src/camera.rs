@@ -650,16 +650,28 @@ fn any_editbox_focused(w: &aa_ui::widget::Widget) -> bool {
         || w.children.iter().any(any_editbox_focused)
 }
 
-/// Compute normalized screen-plane pan direction from keyboard (Arrows + optional WASD)
+/// The scroll keys held (1 up, 2 down, 4 left, 8 right), for either camera, and
+/// whether one of them went down just now: the arrows, and W A S D with `wasd`.
+fn pan_keys(keys: &ButtonInput<KeyCode>, wasd: bool) -> (u32, bool) {
+    const KEYS: [(KeyCode, u32); 8] = [
+        (KeyCode::ArrowLeft, 4),
+        (KeyCode::ArrowRight, 8),
+        (KeyCode::ArrowUp, 1),
+        (KeyCode::ArrowDown, 2),
+        (KeyCode::KeyA, 4),
+        (KeyCode::KeyD, 8),
+        (KeyCode::KeyW, 1),
+        (KeyCode::KeyS, 2),
+    ];
+    let keys_on = &KEYS[..if wasd { 8 } else { 4 }];
+    let held = keys_on.iter().filter(|(k, _)| keys.pressed(*k)).fold(0, |a, (_, bit)| a | bit);
+    (held, keys_on.iter().any(|(k, _)| keys.just_pressed(*k)))
+}
+
+/// Compute normalized screen-plane pan direction from the scroll keys ([`pan_keys`])
 /// and optional screen-edge cursor position. Keyboard panning works even when `cursor`
 /// is `None`; screen-edge scrolling activates only when `cursor` is `Some`.
-fn modern_pan_input(
-    arrow_held: u32,
-    wasd_held: u32,
-    cursor: Option<(Vec2, Vec2)>,
-    edge_allowed: bool,
-) -> Vec2 {
-    let key_bits = arrow_held | wasd_held;
+fn modern_pan_input(key_bits: u32, cursor: Option<(Vec2, Vec2)>, edge_allowed: bool) -> Vec2 {
     let mut s = Vec2::ZERO;
     if key_bits & 4 != 0 {
         s.x -= 1.0;
@@ -921,9 +933,9 @@ pub fn update(
         // application is active (App+34 bit 1, window activation)
         let active = window.is_none_or(|w| w.focused);
         use bevy::input::keyboard::Key;
-        const ARROWS: [(KeyCode, u32); 4] = [(KeyCode::ArrowLeft, 4), (KeyCode::ArrowRight, 8), (KeyCode::ArrowUp, 1), (KeyCode::ArrowDown, 2)];
-        let held = ARROWS.iter().filter(|(k, _)| keys.pressed(*k)).fold(0, |a, (_, bit)| a | bit);
-        let pressed_anew = ARROWS.iter().any(|(k, _)| keys.just_pressed(*k));
+        let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
+        let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
+        let (held, pressed_anew) = pan_keys(&keys, wasd_pan && !ctrl && !alt);
         cam.dropped_keys &= held;
 
         if cutscene {
@@ -938,8 +950,6 @@ pub fn update(
         }
         if modern_pov {
             // --- MODERN 3D RTS CAMERA CONTROLS (CoH3-style 360 orbit, tilt, smooth damped pan/zoom) ---
-            let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
-            let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
             let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
             if !cutscene && active && !ui_busy && over_world {
                 if mouse.just_pressed(MouseButton::Middle) {
@@ -981,22 +991,9 @@ pub fn update(
                 }
             }
             if !cutscene && !requests.blocked && !ui_busy && active {
-                // Arrow keys + smooth WASD (when enabled) + screen-edge panning.
-                const WASD: [(KeyCode, u32); 4] = [
-                    (KeyCode::KeyA, 4),
-                    (KeyCode::KeyD, 8),
-                    (KeyCode::KeyW, 1),
-                    (KeyCode::KeyS, 2),
-                ];
-                let wasd_held = if wasd_pan && !ctrl && !alt {
-                    WASD.iter().filter(|(k, _)| keys.pressed(*k)).fold(0, |a, (_, bit)| a | bit)
-                } else {
-                    0
-                };
-                let key_held = held | wasd_held;
-                let edge_allowed = cam.modern_drag.is_none()
-                    && (over_world || (cam.scrolling && key_held == 0));
-                let dir = modern_pan_input(held, wasd_held, cursor, edge_allowed);
+                // Arrow keys, W A S D when they are on, and the screen's edges.
+                let edge_allowed = cam.modern_drag.is_none() && (over_world || (cam.scrolling && held == 0));
+                let dir = modern_pan_input(held, cursor, edge_allowed);
                 if dir != Vec2::ZERO {
                     if !cam.scrolling {
                         cam.scroll_acc = 0.0;
@@ -1512,25 +1509,39 @@ mod tests {
     }
 
     #[test]
+    fn wasd_scrolls_as_the_arrows_do_only_when_it_is_on() {
+        for (letter, arrow, bit) in [(KeyCode::KeyW, KeyCode::ArrowUp, 1), (KeyCode::KeyS, KeyCode::ArrowDown, 2), (KeyCode::KeyA, KeyCode::ArrowLeft, 4), (KeyCode::KeyD, KeyCode::ArrowRight, 8)] {
+            let (mut by_letter, mut by_arrow) = (ButtonInput::default(), ButtonInput::default());
+            by_letter.press(letter);
+            by_arrow.press(arrow);
+            assert_eq!(pan_keys(&by_letter, true), (bit, true));
+            assert_eq!(pan_keys(&by_letter, false), (0, false));
+            assert_eq!(pan_keys(&by_arrow, false), (bit, true));
+            by_letter.clear();
+            assert_eq!(pan_keys(&by_letter, true), (bit, false));
+        }
+    }
+
+    #[test]
     fn modern_wasd_and_arrow_panning_work_without_cursor_and_edge_requires_cursor() {
         // Keyboard WASD + Arrow panning works even when cursor is None (outside window).
-        assert_eq!(modern_pan_input(0, 1, None, true), Vec2::new(0.0, 1.0)); // W = up
-        assert_eq!(modern_pan_input(0, 2, None, true), Vec2::new(0.0, -1.0)); // S = down
-        assert_eq!(modern_pan_input(0, 4, None, true), Vec2::new(-1.0, 0.0)); // A = left
-        assert_eq!(modern_pan_input(0, 8, None, true), Vec2::new(1.0, 0.0)); // D = right
+        assert_eq!(modern_pan_input(1, None, true), Vec2::new(0.0, 1.0)); // W = up
+        assert_eq!(modern_pan_input(2, None, true), Vec2::new(0.0, -1.0)); // S = down
+        assert_eq!(modern_pan_input(4, None, true), Vec2::new(-1.0, 0.0)); // A = left
+        assert_eq!(modern_pan_input(8, None, true), Vec2::new(1.0, 0.0)); // D = right
         // Diagonal W+D normalizes smoothly.
-        let diag = modern_pan_input(0, 1 | 8, None, true);
+        let diag = modern_pan_input(1 | 8, None, true);
         assert!((diag.length() - 1.0).abs() < 1e-5 && diag.x > 0.0 && diag.y > 0.0);
         // Opposing keys cancel cleanly.
-        assert_eq!(modern_pan_input(4, 8, None, true), Vec2::ZERO);
+        assert_eq!(modern_pan_input(4 | 8, None, true), Vec2::ZERO);
         // Screen-edge scrolling requires cursor to be Some and edge_allowed == true.
-        assert_eq!(modern_pan_input(0, 0, None, true), Vec2::ZERO);
+        assert_eq!(modern_pan_input(0, None, true), Vec2::ZERO);
         assert_eq!(
-            modern_pan_input(0, 0, Some((Vec2::new(0.0, 500.0), Vec2::new(1920.0, 1080.0))), true),
+            modern_pan_input(0, Some((Vec2::new(0.0, 500.0), Vec2::new(1920.0, 1080.0))), true),
             Vec2::new(-1.0, 0.0)
         );
         assert_eq!(
-            modern_pan_input(0, 0, Some((Vec2::new(0.0, 500.0), Vec2::new(1920.0, 1080.0))), false),
+            modern_pan_input(0, Some((Vec2::new(0.0, 500.0), Vec2::new(1920.0, 1080.0))), false),
             Vec2::ZERO
         );
         // Ground projection aligns W (+Y) along camera yaw and D (+X) perpendicular right.

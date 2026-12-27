@@ -58,6 +58,8 @@ pub struct Help {
     queue: VecDeque<usize>,
     /// +BC.
     current: Option<usize>,
+    /// Whether the popup widget is currently suppressed behind a modal dialog.
+    suppressed: bool,
     /// What the calls last saw.
     seen_kingdom: Option<usize>,
     seen_selection: Option<(Option<u32>, Option<usize>)>,
@@ -97,9 +99,47 @@ impl Help {
         }
     }
 
-    /// A popup is on the screen.
+    /// A popup is on the screen (and not suppressed by a modal dialog).
     pub fn shown(&self) -> bool {
-        self.current.is_some()
+        self.current.is_some() && !self.suppressed
+    }
+
+    /// Suppress or resume displaying help popups while a modal dialog is open.
+    /// When suppressed, any visible popup widget is disconnected immediately so
+    /// it never overlaps or steals input from `MetaGameStartBattleDialog` or
+    /// other modal dialogs.
+    pub fn set_suppressed(&mut self, ui: &mut Ui, suppressed: bool, game: Option<&mut Game>) {
+        self.suppressed = suppressed;
+        if suppressed {
+            if ui.widget(&format!("Root/{ROOT}")).is_some() {
+                ui.disconnect(ROOT);
+                ui.layout();
+            }
+        } else if let Some(game) = game {
+            self.next(ui, game);
+        } else {
+            self.rebuilt(ui);
+        }
+    }
+
+    /// Dismiss any active or queued stale turn/battle-prompt help popup before
+    /// presenting a modal battle dialog so it cannot linger behind or re-open
+    /// after the battle dialog closes.
+    pub fn dismiss_stale_for_dialog(&mut self, ui: &mut Ui) {
+        let is_stale = |p: &Popup| {
+            matches!(
+                p.kind.as_str(),
+                WELCOME | YOUR_TURN | OTHER_TURN | START_BATTLE_AVAILABLE | START_BATTLE_SELECTED | WATCH_BATTLE_SELECTED
+            )
+        };
+        if self.current.is_some_and(|i| self.popups.get(i).is_some_and(is_stale)) {
+            self.current = None;
+        }
+        self.queue.retain(|&i| self.popups.get(i).is_none_or(|p| !is_stale(p)));
+        if ui.widget(&format!("Root/{ROOT}")).is_some() {
+            ui.disconnect(ROOT);
+            ui.layout();
+        }
     }
 
     /// `0x94A170`.
@@ -111,6 +151,13 @@ impl Help {
 
     /// `0x94A060`.
     fn next(&mut self, ui: &mut Ui, game: &mut Game) {
+        if self.suppressed {
+            if ui.widget(&format!("Root/{ROOT}")).is_some() {
+                ui.disconnect(ROOT);
+                ui.layout();
+            }
+            return;
+        }
         while self.current.is_none() {
             let Some(i) = self.queue.pop_front() else { break };
             if !ui.uvars.get_bool(SHOW) {
@@ -200,6 +247,9 @@ impl Help {
 
     /// The page was rebuilt: what is on show comes back.
     pub fn rebuilt(&mut self, ui: &mut Ui) {
+        if self.suppressed {
+            return;
+        }
         if let Some(i) = self.current {
             self.connect(ui);
             self.fill(ui, i);
@@ -264,5 +314,32 @@ mod tests {
         assert_eq!(chosen(&p, SELECT_ARMY, Some("mg_other")), [0]);
         assert_eq!(chosen(&p, SELECT_TERRITORY, None), [2]);
         assert!(chosen(&p, WELCOME, None).is_empty());
+    }
+
+    #[test]
+    fn modal_dialog_suppresses_and_clears_stale_help_popups() {
+        let mut ui = Ui::new(aa_ui::fs::DataRoot::workspace_default(), aa_ui::layout::Screen { width: 1024, height: 768 });
+        let mut h = Help::default();
+        h.loaded = true;
+        h.popups = vec![
+            popup("welcome", WELCOME, &[]),
+            popup("battle_avail", START_BATTLE_AVAILABLE, &[]),
+            popup("atk_win", ATTACK_SUCCESS, &[]),
+        ];
+        h.current = Some(0);
+        h.queue.push_back(1);
+        h.queue.push_back(2);
+        assert!(h.shown());
+
+        // Suppressing hides the popup immediately while keeping non-stale entries queued.
+        h.set_suppressed(&mut ui, true, None);
+        assert!(!h.shown());
+        h.dismiss_stale_for_dialog(&mut ui);
+        assert_eq!(h.current, None);
+        assert_eq!(h.queue.iter().copied().collect::<Vec<_>>(), vec![2]);
+
+        // Unsuppressing allows subsequent non-stale result popups (ATTACK_SUCCESS) to proceed.
+        h.set_suppressed(&mut ui, false, None);
+        assert_eq!(h.queue.iter().copied().collect::<Vec<_>>(), vec![2]);
     }
 }

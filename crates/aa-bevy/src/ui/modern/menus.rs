@@ -755,8 +755,10 @@ pub fn sync_modern_menus(
 
     // 1) Full-screen front-end pages (MainMenu, SinglePlayer, Staging, Loading, Scoring).
     //    Hide while the Settings overlay is open so menu text never bleeds behind Settings.
-    let show_screen = active && !state.settings_open && !matches!(front.page, Page::Game);
-    if front.page != Page::Staging || !show_screen {
+    let show_screen = active && !state.settings_open && !matches!(front.page, Page::Game) && !super::pages::covers(&front.page);
+    if super::pages::covers(&front.page) {
+        refs.open_staging_dropdown = None;
+    } else if front.page != Page::Staging || !show_screen {
         refs.open_staging_dropdown = None;
         state.staging_dropdown_open = false;
     } else {
@@ -987,62 +989,11 @@ pub fn sync_modern_menus(
         refs.scoring_hover_sample = None;
         refs.scoring_hover_sig = None;
     }
-
-    // 2) Modern Pause Menu & Message Box (including prompt editbox for LAN Nickname / Password)
-    let pause_open = active && front.page == Page::Game && front.hud.as_ref().is_some_and(|h| h.menu_open());
-    let msg_box = if active { front.message_box().cloned() } else { None };
-    let prompt_path = if msg_box.is_some() { front.prompt_editbox_path() } else { None };
-    let prompt_text = prompt_path.as_deref().and_then(|p| front.ui.editbox_text(p));
-    let prompt_focused = prompt_path.as_deref().is_some_and(|p| super::lobby::editbox_is_focused(&front, p));
-    let show_modal = !state.settings_open && (pause_open || msg_box.is_some());
-    if show_modal {
-        let pause_state = front.hud.as_ref().map(|h| h.pause_menu_state(&front.ui));
-        let sig = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            pause_open.hash(&mut h);
-            pause_state.hash(&mut h);
-            prompt_path.hash(&mut h);
-            prompt_text.hash(&mut h);
-            prompt_focused.hash(&mut h);
-            if let Some(m) = &msg_box {
-                m.text.hash(&mut h);
-                m.buttons.hash(&mut h);
-            }
-            h.finish()
-        };
-        if refs.modal_root.is_none() || refs.last_modal_sig != Some(sig) {
-            if let Some(old) = refs.modal_root.take() {
-                commands.entity(old).despawn();
-            }
-            let root = if let Some(req) = &msg_box {
-                spawn_message_box_modal(
-                    &mut commands,
-                    &fonts,
-                    &art,
-                    &images,
-                    req,
-                    prompt_path.as_deref(),
-                    prompt_text.as_deref(),
-                    prompt_focused,
-                )
-            } else {
-                let (files_ok, conn_ok, leave_label) = pause_state
-                    .unwrap_or_else(|| (false, false, "Abort Mission".to_string()));
-                spawn_pause_modal(&mut commands, &fonts, &art, &images, files_ok, conn_ok, &leave_label)
-            };
-            refs.modal_root = Some(root);
-            refs.last_modal_sig = Some(sig);
-        }
-    } else if let Some(old) = refs.modal_root.take() {
-        commands.entity(old).despawn();
-        refs.last_modal_sig = None;
-    }
 }
 
 /// Find the legacy `PlayerSlot` widget path for flat kingdom index `slot_idx`
 /// so Modern Staging fields drive `Custom::select` directly with 100% native parity.
-fn staging_slot_control_path(front: &Front, slot_idx: usize, control: &str) -> Option<String> {
+pub(super) fn staging_slot_control_path(front: &Front, slot_idx: usize, control: &str) -> Option<String> {
     let slots = front.ui.widget("Root/StagingMenu/WorldParamsPanel/Slots/ItemPanel")?;
     let mut seen = 0usize;
     for (child, seg) in slots.children.iter().zip(aa_ui::ui::child_segments(slots)) {
@@ -1600,7 +1551,7 @@ fn spawn_pillar_screen_shell(
                 })
                 .with_children(|lines| {
                     lines.spawn((
-                        Text::new("OpenAllies  •  Development 45"),
+                        Text::new("OpenAllies  •  Development 46"),
                         fonts.heading((12.5 * g.scale).max(9.5)),
                         TextColor(Color::srgb(0.96, 0.96, 0.94)),
                         text_shadow_crisp(),
@@ -5262,10 +5213,9 @@ fn spawn_scoring(
                                     ..default()
                                 })
                                 .with_children(|mid| {
-                                    // Y-axis tick labels
+                                    // Y-axis tick labels (as tall as the canvas)
                                     mid.spawn(Node {
                                         width: Val::Px(52.0),
-                                        height: Val::Percent(100.0),
                                         position_type: PositionType::Relative,
                                         flex_shrink: 0.0,
                                         margin: UiRect::bottom(Val::Px(20.0)),
@@ -5325,7 +5275,8 @@ fn spawn_scoring(
                                                         height: Val::Percent(100.0),
                                                         ..default()
                                                     },
-                                                    ImageNode::new(chart_handle),
+                                                    // fills the canvas: keeping its own shape pushed the canvas past the panel
+                                                    ImageNode::new(chart_handle).with_mode(NodeImageMode::Stretch),
                                                 ));
                                                 if !is_str {
                                                     box_el.spawn((

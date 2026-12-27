@@ -164,6 +164,9 @@ pub struct MinimapArt {
     pub supply_color: [f32; 3],
     /// Icon pixels by Data path.
     icons: HashMap<String, Option<IconPixels>>,
+    /// The Modern map: its own marks on a smooth picture.
+    modern: bool,
+    marks: Vec<super::modern::map_marks::Mark>,
 }
 
 /// The fog layer tones of `0x433620` (AA.exe data): a visible tile
@@ -280,6 +283,12 @@ impl MinimapArt {
     }
 }
 
+/// A map from above for the menus, `side` pixels, north up, its ground alone.
+pub fn picture(data: &aa_ui::fs::DataRoot, map: &aa_play::map::GameMap, side: u32) -> Vec<u8> {
+    static COLORS: std::sync::OnceLock<HashMap<String, [f32; 3]>> = std::sync::OnceLock::new();
+    terrain_pixels(map, COLORS.get_or_init(|| terrain_colors(data)), side as usize)
+}
+
 /// The terrain colours (every Data/Terrain TGI file) parsed on a background
 /// thread from the start, so the first battle frame does not stall on them.
 static WARM: std::sync::Mutex<Option<std::thread::JoinHandle<HashMap<String, [f32; 3]>>>> = std::sync::Mutex::new(None);
@@ -375,7 +384,7 @@ impl MinimapArt {
     /// MinimapPeriodUpdateFog seconds and its supply border every
     /// MinimapPeriodUpdateSupply seconds, and draw the objects layer every
     /// MinimapPeriodUpdateObjects seconds over them.
-    pub fn terrain(&mut self, data: &aa_ui::fs::DataRoot, b: &Battle, images: &mut Assets<Image>, target: u32, show_supply: bool) {
+    pub fn terrain(&mut self, data: &aa_ui::fs::DataRoot, b: &Battle, images: &mut Assets<Image>, target: u32, show_supply: bool, modern: bool) {
         if self.colors.is_none() {
             let t0 = std::time::Instant::now();
             self.load(data);
@@ -386,7 +395,8 @@ impl MinimapArt {
             return;
         }
         let t = target.max(1) as usize;
-        if self.built_for.as_ref().is_none_or(|(id, w, h, s)| *id != m.id || (*w, *h, *s) != (m.width, m.height, target)) {
+        if self.modern != modern || self.built_for.as_ref().is_none_or(|(id, w, h, s)| *id != m.id || (*w, *h, *s) != (m.width, m.height, target)) {
+            self.modern = modern;
             self.built_for = Some((m.id.clone(), m.width, m.height, target));
             let px = terrain_pixels(m, self.colors.as_ref().unwrap(), t);
             self.base = px.clone();
@@ -394,7 +404,10 @@ impl MinimapArt {
             self.objects = vec![0u8; t * t * 4];
             // Keep the UI's POINT sampler. Smoothing this image loses the
             // single-texel outlines of city flags, HQs and supply borders.
-            let img = super::tex::make_image(t as u32, t as u32, px, super::tex::Variant::default(), true);
+            let mut img = super::tex::make_image(t as u32, t as u32, px, super::tex::Variant::default(), true);
+            if modern {
+                img.sampler = bevy::image::ImageSampler::linear();
+            }
             self.image = Some(images.add(img));
             self.fog_at = f32::NEG_INFINITY;
             self.supply_at = f32::NEG_INFINITY;
@@ -473,9 +486,13 @@ impl MinimapArt {
         let rebuilt = self.objects_at.is_none_or(|at| now - at >= self.period_objects || now < at);
         if rebuilt {
             self.objects_at = Some(now);
-            self.objects_layer(data, b, t);
-            let (mw, mh) = (m.width as f32 * m.cell_size, m.height as f32 * m.cell_size);
-            self.ping_layer(data, t as f32 / mw.max(1e-3), t as f32 / mh.max(1e-3), t);
+            if modern {
+                self.modern_marks(b, t);
+            } else {
+                self.objects_layer(data, b, t);
+                let (mw, mh) = (m.width as f32 * m.cell_size, m.height as f32 * m.cell_size);
+                self.ping_layer(data, t as f32 / mw.max(1e-3), t as f32 / mh.max(1e-3), t);
+            }
             dirty = true;
         }
         // 0x4361B0: the flashing pixels toggle right after a rebuild and
@@ -484,7 +501,13 @@ impl MinimapArt {
         let half = (self.period_objects * 0.5).max(0.0);
         if rebuilt || self.flash_at.is_none_or(|at| now - at > half || now < at) {
             self.flash_at = Some(now);
-            if !self.flashes.is_empty() {
+            if modern {
+                if !rebuilt && self.marks.iter().any(|m| m.flash.is_some()) {
+                    self.flash_on = !self.flash_on;
+                    super::modern::map_marks::paint(&mut self.objects, t, ground(m), &self.marks, self.flash_on);
+                    dirty = true;
+                }
+            } else if !self.flashes.is_empty() {
                 self.toggle_flash();
                 dirty = true;
             }
@@ -502,6 +525,22 @@ impl MinimapArt {
         for (dst, src) in px.chunks_exact_mut(4).zip(self.objects.chunks_exact(4)) {
             over(dst, src);
         }
+    }
+
+    /// The Modern objects layer, and the reports' places on it.
+    fn modern_marks(&mut self, b: &Battle, t: usize) {
+        use super::modern::map_marks::{Mark, Shape, marks, paint};
+        self.marks = marks(b, minimap_no_fog(b));
+        self.pings.retain_mut(|(_, src, dst, left, at)| {
+            if *left == 0 {
+                return false;
+            }
+            *left -= 1;
+            self.marks.push(Mark { shape: Shape::Ping, at: *at, ink: [src[0], src[1], src[2]], selected: false, flash: Some([dst[0], dst[1], dst[2]]) });
+            true
+        });
+        self.flash_on = false;
+        paint(&mut self.objects, t, ground(&b.world.map), &self.marks, false);
     }
 
     /// The fog layer over the terrain, with the supply border, into
@@ -824,6 +863,18 @@ impl MinimapArt {
     }
 }
 
+/// The map's size on the ground.
+fn ground(m: &aa_play::map::GameMap) -> Vec2 {
+    Vec2::new(m.width as f32, m.height as f32) * m.cell_size
+}
+
+/// Why an own object calls for attention.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    UnderAttack,
+    OutOfSupply,
+}
+
 /// `0x434390` for an own object (`+0x134(local)`, `+0xB4`): the flash
 /// colour while it is mind_engaged (actor state 4, its organization's for
 /// a member) or under_siege (state 20; an enemy targets it) (`0x433F50`):
@@ -831,15 +882,19 @@ impl MinimapArt {
 /// 19) and its EconomyData supply_required (ActorData +0x348) holds
 /// (`0x433F90`): `color_requires_supply`.
 fn flash_of(w: &aa_play::World, a: aa_play::ActorId, siege: [f32; 3], supply: [f32; 3]) -> Option<[f32; 3]> {
+    trouble(w, a).map(|t| if t == Trouble::UnderAttack { siege } else { supply })
+}
+
+pub fn trouble(w: &aa_play::World, a: aa_play::ActorId) -> Option<Trouble> {
     let actor = w.actor(a).filter(|x| x.alive && !x.removed)?;
     let engaged = match actor.org.and_then(|o| w.combat.org(o)) {
         Some(o) => !o.exhausted && o.engaging(),
         None => actor.combat.target.is_some(),
     };
     if engaged || aa_play::player_orders::under_siege(w, a) {
-        return Some(siege);
+        return Some(Trouble::UnderAttack);
     }
-    (w.books.out_of_supply(a) && w.data.def(actor.def).supply_required).then_some(supply)
+    (w.books.out_of_supply(a) && w.data.def(actor.def).supply_required).then_some(Trouble::OutOfSupply)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1205,16 +1260,16 @@ mod tests {
         let border = |x: usize, y: usize| (19 - (y * 2 + 1)) * 20 + x * 2;
         let ally = border(4, 3);
         let other = border(7, 1);
-        art.terrain(&data, &b, &mut images, 20, true);
+        art.terrain(&data, &b, &mut images, 20, true, false);
         assert_eq!((art.supply_alpha[ally], art.supply_alpha[other]), (255, 0));
         b.observe();
         b.set_view_kingdom(Some(2));
-        art.terrain(&data, &b, &mut images, 20, true);
+        art.terrain(&data, &b, &mut images, 20, true, false);
         assert_eq!((art.supply_alpha[ally], art.supply_alpha[other]), (0, 255));
-        art.terrain(&data, &b, &mut images, 20, false);
+        art.terrain(&data, &b, &mut images, 20, false, false);
         assert!(art.supply_alpha.iter().all(|&a| a == 0));
         b.set_view_kingdom(None);
-        art.terrain(&data, &b, &mut images, 20, true);
+        art.terrain(&data, &b, &mut images, 20, true, false);
         assert!(art.supply_alpha.iter().all(|&a| a == 0));
     }
 

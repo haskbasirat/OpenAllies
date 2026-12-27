@@ -13,7 +13,7 @@ use crate::{
     selectors,
 };
 use aa_navigation::startup::Object;
-use aa_numeric::Binary;
+use aa_numeric::{Binary, math};
 
 /// Engine services reached only by these element types.
 pub trait Effects {
@@ -126,7 +126,7 @@ pub fn game_speed_bits(value: u32) -> Result<u32> {
     if !v.is_finite() || v <= 0.0 {
         return Err(Error::State("5420D0 log of a non-positive or non-finite speed".into()));
     }
-    let r = v.log2();
+    let r = math::log2(v);
     if r == 0.0 {
         return Ok(0);
     }

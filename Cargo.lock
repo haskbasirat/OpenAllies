@@ -170,6 +170,7 @@ dependencies = [
 name = "aa-launcher"
 version = "0.1.0"
 dependencies = [
+ "aa-bink",
  "aa-eos",
  "aa-rules",
  "aa-setup",
@@ -279,6 +280,7 @@ dependencies = [
 name = "aa-numeric"
 version = "0.1.0"
 dependencies = [
+ "libm",
  "num-bigint",
  "num-traits",
  "serde",

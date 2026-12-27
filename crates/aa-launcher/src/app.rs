@@ -16,8 +16,7 @@ use aa_updater::{
     LauncherSettings, UpdateInfo, UpdateOutcome,
 };
 use eframe::egui::{
-    self, Align, Align2, Color32, Frame, Key, Margin, Rect, RichText, ScrollArea, TextEdit, Ui,
-    Vec2, pos2, vec2,
+    self, Align, Align2, Color32, Key, Rect, RichText, ScrollArea, Ui, Vec2, pos2, vec2,
 };
 
 use crate::cli::{GuiLaunchOptions, Page};
@@ -30,20 +29,24 @@ use crate::runtime::{
     should_auto_check_updates, spawn_self_apply_update, utc_now_iso, verify_install_files,
 };
 use crate::theme::{self, *};
+mod editor;
 mod friends;
 #[cfg(all(feature = "release-gallery", feature = "eos"))]
 mod gallery;
+mod history;
 mod home;
 mod library;
 mod mission_log;
+mod multiplayer;
+mod options;
 mod profile;
-mod pages;
-mod panels;
-mod preferences;
 mod releases;
+mod setup;
+mod sheet;
 #[cfg(feature = "eos")]
 mod social;
-mod switch;
+mod updates;
+mod window;
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const RETRY_INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -55,6 +58,7 @@ struct SourceCheck {
 }
 
 const URL_WEBSITE: &str = "https://playopenallies.com/openallies";
+const URL_HISTORY: &str = "https://playopenallies.com/history";
 const URL_PRIVACY: &str = "https://playopenallies.com/privacy";
 const URL_GITHUB: &str = "https://github.com/haskbasirat/OpenAllies";
 
@@ -95,11 +99,9 @@ enum VerifyMsg {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NoticeTab {
-    None,
-    Archivo,
-    IbmPlexSans,
-    IbmPlexMono,
+enum Notice {
+    Poltawski,
+    Cabin,
 }
 
 struct ScreenshotRunner {
@@ -115,11 +117,17 @@ pub struct LauncherApp {
     game_root: Option<PathBuf>,
     game_bin: Option<PathBuf>,
     page: Page,
-    art: Artwork,
-    switch_motion: switch::Motion,
+    /// When the page was opened, for the way its parts come in.
+    opened: Instant,
+    backdrop: sheet::Backdrop,
+    /// How far the still picture behind the home page has moved closer.
+    drift: f32,
+    profile: profile::Profile,
     library: library::Library,
-    profile_view: profile::ProfileView,
-    transition: Option<(Page, Instant)>,
+    own_maps: Vec<String>,
+    versus: multiplayer::Versus,
+    version_shown: Option<u32>,
+    update_report: Option<PathBuf>,
     picker: Option<Picker>,
     check_started: Instant,
     scan_rx: Option<mpsc::Receiver<Vec<DetectedSource>>>,
@@ -131,8 +139,10 @@ pub struct LauncherApp {
     // Live game process state
     tracked_children: Vec<Child>,
     game_running: bool,
+    /// The game was started and its window is not up yet.
+    launched: Option<Instant>,
+    started: Option<Instant>,
     last_poll: Instant,
-    play_status: String,
     play_error: Option<String>,
 
     // Settings editor state
@@ -186,7 +196,7 @@ pub struct LauncherApp {
     setup_error: Option<String>,
 
     // About license viewer
-    open_notice: NoticeTab,
+    notice: Option<Notice>,
 
     // Automated screenshot capture
     screenshot: Option<ScreenshotRunner>,
@@ -213,7 +223,6 @@ impl LauncherApp {
 
         let settings = LauncherSettings::load(&install_dir);
         let game_root = resolve_game_root(&install_dir, &settings);
-        let art = Artwork::new(ctx, game_root.as_deref());
         let game_bin = find_game_binary(&install_dir);
         let screenshot_mode = opts.screenshot.is_some();
 
@@ -246,11 +255,15 @@ impl LauncherApp {
             game_root,
             game_bin,
             page: initial_page,
-            art,
-            switch_motion: Default::default(),
+            opened: Instant::now(),
+            backdrop: Default::default(),
+            drift: 0.,
+            profile: Default::default(),
             library: library::read(),
-            profile_view: Default::default(),
-            transition: None,
+            own_maps: editor::own_maps(),
+            versus: Default::default(),
+            version_shown: None,
+            update_report: None,
             picker: None,
             check_started: Instant::now(),
             scan_rx: None,
@@ -261,8 +274,9 @@ impl LauncherApp {
 
             tracked_children: Vec::new(),
             game_running: false,
-            last_poll: Instant::now() - Duration::from_secs(10),
-            play_status: String::new(),
+            launched: None,
+            started: None,
+            last_poll: Instant::now(),
             play_error: None,
 
             settings_game_root_input,
@@ -310,7 +324,7 @@ impl LauncherApp {
             setup_report: None,
             setup_error: None,
 
-            open_notice: NoticeTab::None,
+            notice: None,
 
             screenshot: opts.screenshot.as_ref().map(|s| ScreenshotRunner {
                 output_path: s.output_path.clone(),
@@ -320,7 +334,7 @@ impl LauncherApp {
             }),
         };
 
-        app.refresh_play_status();
+        app.update_report = latest_update_report(&app.install_dir);
         #[cfg(all(feature = "release-gallery", feature = "eos"))]
         {
             app.preview_friends = gallery::preview_friends(
@@ -328,6 +342,12 @@ impl LauncherApp {
                 screenshot_mode,
                 std::env::var("OA_RELEASE_GALLERY").ok().as_deref(),
             );
+        }
+        #[cfg(all(feature = "release-gallery", feature = "eos"))]
+        if screenshot_mode && let Ok(state) = std::env::var("OA_PREVIEW_STATE") {
+            for state in state.split('+') {
+                gallery::preview_state(&mut app, state);
+            }
         }
         app.page = app.available_page(app.page);
         if screenshot_mode
@@ -397,18 +417,6 @@ impl LauncherApp {
         }
     }
 
-    fn refresh_play_status(&mut self) {
-        self.play_status = if self.game_running {
-            "Game running".to_string()
-        } else if self.game_root.is_none() {
-            "Setup required".to_string()
-        } else if self.game_bin.is_none() {
-            "Game files missing".to_owned()
-        } else {
-            "Ready to play".to_string()
-        };
-    }
-
     fn refresh_install_state(&mut self) {
         self.game_root = resolve_game_root(&self.install_dir, &self.settings);
         self.game_bin = find_game_binary(&self.install_dir);
@@ -417,7 +425,6 @@ impl LauncherApp {
         if let Some(ref root) = self.game_root {
             self.settings_game_root_input = root.to_string_lossy().into_owned();
         }
-        self.refresh_play_status();
     }
 
     fn network_addresses(&mut self) {
@@ -555,17 +562,27 @@ impl LauncherApp {
     fn navigate(&mut self, page: Page) {
         let page = self.available_page(page);
         if page != self.page {
-            self.transition = Some((page, Instant::now()));
-            if page == Page::Profile {
-                self.profile_view.refresh();
+            self.opened = Instant::now();
+            if self.page == Page::Setup {
+                self.setup_report = None;
+            }
+            match page {
+                Page::Profile => self.look_at_records(),
+                Page::Editor => self.own_maps = editor::own_maps(),
+                Page::Updates => self.version_shown = None,
+                _ => {}
             }
         }
-        self.art.expanded = false;
-        self.art.choosing = false;
         self.page = page;
         self.play_error = None;
         self.settings_feedback = None;
-        self.open_notice = NoticeTab::None;
+        self.notice = None;
+    }
+
+    /// The game may have written new records.
+    fn look_at_records(&mut self) {
+        self.profile.refresh();
+        self.library = library::read();
     }
 
     fn start_update_check(&mut self, wait_pid: Option<u32>, auto_download: bool) {
@@ -746,7 +763,6 @@ impl LauncherApp {
         self.verify_progress = Some(VerifyProgress {
             current: 0,
             total: 1,
-            item: "Starting verification...".to_string(),
         });
 
         let cancel = Arc::new(AtomicBool::new(false));
@@ -791,9 +807,24 @@ impl LauncherApp {
         if self.last_poll.elapsed() >= Duration::from_millis(1500) {
             self.last_poll = Instant::now();
             let was_running = self.game_running;
+            let fell = self.tracked_children.iter_mut().any(|game| {
+                matches!(game.try_wait(), Ok(Some(status)) if !status.success())
+            });
             self.game_running = poll_game_running(&mut self.tracked_children, &self.install_dir);
-            if was_running != self.game_running {
-                self.refresh_play_status();
+            if was_running && !self.game_running {
+                if fell && self.started.is_some_and(|t| t.elapsed() < Duration::from_secs(20)) {
+                    self.play_error = Some("It closed right after it was started.".into());
+                }
+                self.launched = None;
+                self.look_at_records();
+                self.own_maps = editor::own_maps();
+            }
+        }
+        if let Some(at) = self.launched {
+            if at.elapsed() >= Duration::from_secs(4) {
+                self.launched = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(200));
             }
         }
 
@@ -1008,47 +1039,31 @@ impl LauncherApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.picker.is_some()
-            || ctx.wants_keyboard_input()
-            || egui::Popup::is_any_open(ctx)
-            || ctx.memory(|m| m.has_focus(egui::Id::new("primary-switch")))
-            || self.switch_motion.is_dragging()
-        {
+        if self.picker.is_some() || ctx.wants_keyboard_input() || egui::Popup::is_any_open(ctx) {
             return;
         }
-        ctx.input(|i| {
-            if self.page == Page::Play {
-                if i.key_pressed(Key::Escape) {
-                    if self.art.expanded {
-                        self.art.expanded = false;
-                    } else {
-                        self.art.choosing = false;
-                    }
-                }
-                if i.key_pressed(Key::ArrowLeft) {
-                    self.art.change(-1);
-                }
-                if i.key_pressed(Key::ArrowRight) {
-                    self.art.change(1);
-                }
+        let go = ctx.input(|i| {
+            if i.key_pressed(Key::Escape) {
+                return Some(Page::Play);
             }
-            if i.key_pressed(Key::Escape) && self.page != Page::Play {
-                self.navigate(Page::Play);
+            if !i.modifiers.command {
+                return None;
             }
-            if i.modifiers.ctrl || i.modifiers.mac_cmd {
-                if i.key_pressed(Key::Num1) {
-                    self.page = Page::Play;
-                } else if i.key_pressed(Key::Num2) {
-                    self.page = Page::Settings;
-                } else if i.key_pressed(Key::Num3) {
-                    self.page = Page::Online;
-                } else if i.key_pressed(Key::Num4) {
-                    self.page = Page::Files;
-                } else if i.key_pressed(Key::Num5) {
-                    self.page = Page::About;
-                }
-            }
+            [
+                (Key::Num1, Page::Play),
+                (Key::Num2, Page::Profile),
+                (Key::Num3, Page::Online),
+                (Key::Num4, Page::Editor),
+                (Key::Num5, Page::Updates),
+                (Key::Num6, Page::Settings),
+            ]
+            .into_iter()
+            .find(|(key, _)| i.key_pressed(*key))
+            .map(|(_, page)| page)
         });
+        if let Some(page) = go {
+            self.navigate(page);
+        }
     }
 
     fn handle_screenshot(&mut self, ctx: &egui::Context) {
@@ -1116,7 +1131,9 @@ impl LauncherApp {
             return;
         }
         sc.frames_drawn += 1;
-        if sc.frames_drawn >= 4 && !sc.requested {
+        // Lamps need a few pictures to come up.
+        let wait = if ctx.input(|i| i.pointer.has_pointer()) { 24 } else { 4 };
+        if sc.frames_drawn >= wait && !sc.requested {
             sc.requested = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
         }
@@ -1134,92 +1151,100 @@ impl LauncherApp {
         }
     }
 
-    fn trigger_play(&mut self, second_player: bool) {
-        if self.busy() || self.screenshot_mode || (self.game_running && !second_player) {
+    /// The update that can be installed from here.
+    fn installable(&self) -> Option<&UpdateInfo> {
+        self.available_update().filter(|u| u.asset.is_some())
+    }
+
+    /// Starts the game. It opens on its main menu, whatever page this is.
+    fn trigger_play(&mut self) {
+        if !self.game_running {
+            self.start_game(false);
+        }
+    }
+
+    fn start_game(&mut self, second_player: bool) {
+        if self.busy() || self.screenshot_mode {
             return;
         }
         self.play_error = None;
-        let Some(ref root) = self.game_root.clone() else {
-            self.page = Page::Setup;
+        let Some(root) = self.game_root.clone() else {
+            self.navigate(Page::Setup);
             return;
         };
-        match launch_game(&self.install_dir, root, &self.settings, second_player) {
+        match launch_game(&self.install_dir, &root, &self.settings, second_player) {
             Ok(child) => {
                 self.tracked_children.push(child);
                 self.game_running = true;
-                self.play_status = if second_player {
-                    "Second player running".to_string()
-                } else {
-                    "Game running".to_string()
-                };
+                self.launched = Some(Instant::now());
+                self.started = self.launched;
             }
-            Err(err) => {
-                self.play_error = Some(err.to_string());
-                self.play_status = "The game could not be started.".to_string();
-            }
+            Err(err) => self.play_error = Some(err.to_string()),
         }
     }
 }
 
+/// Words that open a page in the browser.
+fn link(ui: &mut Ui, label: &str, url: &str) {
+    let galley = ui.painter().layout_no_wrap(label.into(), show(17.), BRIGHT);
+    let (id, all) = ui.allocate_space(vec2(galley.size().x + 19., 32.));
+    let r = word_at(ui, id, all.left_center(), label, 17., true, false);
+    let at = pos2(all.right() - 6., all.center().y);
+    let ink = WEB.lerp_to_gamma(BRIGHT, warmth(ui, &r));
+    icon(ui.painter(), Icon::Out, at, 13., ink);
+    if r.on_hover_text(url).clicked() && url.starts_with("https://") {
+        let _ = webbrowser::open(url);
+    }
+}
+
 impl eframe::App for LauncherApp {
+    /// A picture of the launcher may be taken with the pointer on something.
+    #[cfg(all(feature = "release-gallery", feature = "eos"))]
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        if self.screenshot_mode
+            && let Some((x, y)) = std::env::var("OA_PREVIEW_POINTER")
+                .ok()
+                .and_then(|at| Some((at.split_once('x')?.0.parse().ok()?, at.split_once('x')?.1.parse().ok()?)))
+        {
+            input.events.push(egui::Event::PointerMoved(pos2(x, y)));
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // The same page in a larger window is drawn larger.
+        let zoom = ctx.zoom_factor();
+        let want = page_scale(ctx.content_rect().size() * zoom);
+        if (want - zoom).abs() > 0.01 {
+            ctx.set_zoom_factor(want);
+        }
         self.render(ctx);
     }
 }
+
 impl LauncherApp {
     fn render(&mut self, ctx: &egui::Context) {
         self.poll_background_tasks(ctx);
         self.handle_shortcuts(ctx);
-        let small = ctx.content_rect().height() < 635.;
-        let base = || Frame::new().fill(GROUND).inner_margin(Margin::ZERO);
-        egui::SidePanel::left("main-rail")
-            .resizable(false)
-            .show_separator_line(false)
-            .exact_width(if ctx.content_rect().width() < 900. {
-                62.
-            } else {
-                76.
-            })
-            .frame(base())
-            .show(ctx, |ui| self.navigation(ui));
-        egui::TopBottomPanel::top("primary-nav")
-            .show_separator_line(false)
-            .exact_height(if small { 64. } else { 82. })
-            .frame(base())
-            .show(ctx, |ui| self.header(ui));
-        let friends_open = self.page == Page::Friends;
-        let split = friends_open && ctx.content_rect().width() >= 1024.;
-        let mut fade = 1.0;
-        if let Some((page, started)) = self.transition {
-            if page == self.page && !self.screenshot_mode && ctx.style().animation_time > 0. {
-                let t = (started.elapsed().as_secs_f32() / 0.19).min(1.);
-                fade = 1. - (1. - t).powi(3);
-            }
-            if fade < 1. { ctx.request_repaint(); } else { self.transition = None; }
+        if matches!(self.page, Page::Play | Page::Profile) {
+            self.profile.poll(ctx, self.screenshot_mode);
         }
-        if split {
-            egui::SidePanel::right("friends")
-                .resizable(false)
-                .show_separator_line(false)
-                .exact_width(286.)
-                .frame(base())
-                .show(ctx, |ui| {
-                    ui.set_opacity(fade);
-                    self.friends(ui)
-                });
-        }
-        egui::CentralPanel::default().frame(base()).show(ctx, |ui| {
-            if !split { ui.set_opacity(fade); }
-            if self.page == Page::Profile {
-                self.profile_page(ui);
-            } else if friends_open && !split {
-                self.friends(ui);
-            } else if matches!(self.page, Page::Play | Page::Friends) {
-                self.home(ui);
-            } else {
-                self.page_content(ui);
-            }
-        });
+        let s = sheet::Sheet::new(ctx.content_rect());
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(DEEP))
+            .show(ctx, |ui| {
+                self.paint_backdrop(ui, &s);
+                match self.page {
+                    Page::Play => self.home(ui, &s),
+                    Page::Profile => self.profile(ui, &s),
+                    Page::Online | Page::Friends => self.multiplayer(ui, &s),
+                    Page::Editor => self.editor(ui, &s),
+                    Page::Updates => self.updates(ui, &s),
+                    Page::Settings | Page::Files | Page::About => self.options(ui, &s),
+                    Page::Setup => self.setup(ui, &s),
+                }
+                self.paint_bar(ui, &s);
+                self.paint_foot(ui, &s);
+            });
         if let Some(dialog) = self.picker.as_mut() {
             let result = dialog.show(ctx);
             if dialog.is_closed() {
@@ -1236,7 +1261,7 @@ impl LauncherApp {
                 }
             }
         }
-        home::window_resize(ctx);
+        window::resize(ctx);
         self.handle_screenshot(ctx);
     }
 }

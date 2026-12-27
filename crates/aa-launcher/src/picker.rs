@@ -4,15 +4,16 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
 use eframe::egui::{
-    self, Align, Color32, Frame, Key, Layout, Modifiers, RichText, Stroke, Ui, pos2, vec2,
+    self, Align, Align2, Color32, Frame, Key, Layout, Modifiers, RichText, Ui, pos2, vec2,
 };
 
 use crate::theme::{
-    self, GOLD, GREEN, GROUND, Icon, PANEL, PANEL_2, PAPER, PAPER_2, PAPER_3, RED, RULE, Style,
+    self, BAD, BRIGHT, DIM, GOOD, Icon, KEY, LINEN, OFF, ROW, WEB, band, caption, focus, icon,
+    interact, plain, plate, say, show, strap, warmth, word,
 };
 
-const TOOL_SIZE: f32 = 38.;
-const ROW_HEIGHT: f32 = 38.;
+const TOOL_SIZE: f32 = 34.;
+const ROW_HEIGHT: f32 = 34.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Field {
@@ -166,31 +167,29 @@ impl Picker {
         let mut go = None;
         let mut chosen = false;
         let response = egui::Modal::new(egui::Id::new("launcher-folder-dialog"))
-            .backdrop_color(Color32::from_black_alpha(175))
-            .frame(
-                Frame::new()
-                    .fill(PANEL)
-                    .corner_radius(23)
-                    .inner_margin(if compact { 18 } else { 24 }),
-            )
+            .backdrop_color(Color32::from_black_alpha(150))
+            .frame(Frame::new().inner_margin(if compact { 22 } else { 30 }))
             .show(ctx, |ui| {
+                // The plate is as large as the dialog was a moment ago.
+                let margin = if compact { 22. } else { 30. };
+                let size = egui::Id::new("folder-dialog-size");
+                if let Some(size) = ctx.data(|d| d.get_temp::<egui::Vec2>(size)) {
+                    let at = ui.cursor().min;
+                    let inside = egui::Rect::from_min_size(at, size);
+                    plate(ui.painter(), inside.expand(margin));
+                }
                 ui.set_width((viewport.width() - 100.).clamp(340., 640.));
                 ui.spacing_mut().item_spacing.y = if compact { 10. } else { 14. };
                 ui.horizontal(|ui| {
-                    let (_, emblem) = ui.allocate_space(vec2(32., TOOL_SIZE));
-                    theme::icon(ui.painter(), Icon::Folder, emblem.center(), 26., GOLD);
                     let heading = match self.field {
-                        Field::Data => "Choose game data folder",
-                        Field::Source => "Find Axis & Allies (2004)",
-                        Field::Target => "Choose installation folder",
+                        Field::Data => "Choose the game folder",
+                        Field::Source => "Find your Axis & Allies (2004)",
+                        Field::Target => "Choose where to keep the files",
                     };
-                    ui.label(
-                        RichText::new(heading)
-                            .font(theme::font_display_bold(if compact { 20. } else { 23. }))
-                            .color(PAPER),
-                    );
+                    let size = if compact { 23. } else { 27. };
+                    ui.label(RichText::new(heading).font(show(size)).color(BRIGHT));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if tool(ui, Some(Icon::Cancel), "Close", true) {
+                        if tool(ui, Icon::Cross, "Close", true) {
                             ui.close();
                         }
                     });
@@ -198,13 +197,13 @@ impl Picker {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.;
                     let back = ui.input_mut(|i| i.consume_key(Modifiers::ALT, Key::ArrowLeft));
-                    if (tool(ui, Some(Icon::Back), "Back", !self.history.is_empty()) || back)
+                    if (tool(ui, Icon::Back, "Back", !self.history.is_empty()) || back)
                         && let Some(prev) = self.history.pop()
                     {
                         self.load(prev);
                         ctx.request_repaint();
                     }
-                    if tool(ui, None, "Parent folder", self.current.parent().is_some())
+                    if tool(ui, Icon::Up, "Parent folder", self.current.parent().is_some())
                         || ui.input_mut(|i| i.consume_key(Modifiers::ALT, Key::ArrowUp))
                     {
                         go = self.current.parent().map(Path::to_owned);
@@ -212,14 +211,17 @@ impl Picker {
                     let edit_path = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::L));
                     let mut edit = egui::TextEdit::singleline(&mut self.address)
                         .id_salt("folder-address")
-                        .font(theme::font_text_regular(15.))
-                        .text_color(PAPER)
-                        .background_color(GROUND)
+                        .font(plain(15.5))
+                        .text_color(LINEN)
+                        .background_color(Color32::from_rgb(0x0E, 0x0C, 0x09))
                         .clip_text(true)
                         .hint_text("Enter a folder path")
-                        .margin(egui::Margin::symmetric(14, 9))
-                        .desired_width(ui.available_width() - TOOL_SIZE - 8. - 28.)
+                        .margin(egui::Margin::symmetric(12, 7))
+                        .desired_width(ui.available_width() - TOOL_SIZE - 8. - 24.)
                         .show(ui);
+                    let line = egui::Stroke::new(1.2_f32, if edit.response.has_focus() { KEY } else { WEB });
+                    let field = edit.response.rect;
+                    ui.painter().hline(field.x_range(), field.bottom(), line);
                     if edit_path {
                         edit.response.request_focus();
                         edit.state.cursor.set_char_range(Some(
@@ -237,7 +239,7 @@ impl Picker {
                     if !address.is_empty() {
                         edit.response.on_hover_text(address);
                     }
-                    if (tool(ui, Some(Icon::Right), "Open path", !address.is_empty()) || enter)
+                    if (tool(ui, Icon::Right, "Open path", !address.is_empty()) || enter)
                         && !address.is_empty()
                     {
                         let path = Path::new(address);
@@ -248,18 +250,11 @@ impl Picker {
                     }
                 });
                 ui.horizontal(|ui| {
-                    if theme::button(ui, "Home", Some(Icon::Home), Style::Quiet, true).clicked() {
+                    if word(ui, "Home", true).clicked() {
                         go = Some(self.home.clone());
                     }
-                    if theme::button(
-                        ui,
-                        if cfg!(windows) { "Drives" } else { "Root" },
-                        Some(Icon::Display),
-                        Style::Quiet,
-                        true,
-                    )
-                    .clicked()
-                    {
+                    ui.add_space(12.);
+                    if word(ui, if cfg!(windows) { "Drives" } else { "Root" }, true).clicked() {
                         go = Some(if cfg!(windows) {
                             PathBuf::new()
                         } else {
@@ -271,9 +266,9 @@ impl Picker {
                             if self.listing.has_archive
                                 && self.current.to_str() == Some(self.address.as_str())
                             {
-                                ui.label(theme::caption("Data.rwd found").color(GREEN));
+                                ui.label(caption("Data.rwd found").color(GOOD));
                             } else {
-                                ui.label(theme::caption("Look for Data.rwd"));
+                                ui.label(caption("Look for Data.rwd"));
                             }
                         });
                     } else if !self.listing.folders.is_empty() {
@@ -285,29 +280,27 @@ impl Picker {
                         };
                         let plural = if count == 1 { "" } else { "s" };
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(theme::caption(format!("{count} {unit}{plural}")));
+                            ui.label(caption(format!("{count} {unit}{plural}")));
                         });
                     }
                 });
                 let height = (viewport.height() - 296.).clamp(120., 340.);
                 Frame::new()
-                    .fill(GROUND)
-                    .corner_radius(15)
-                    .inner_margin(8)
+                    .fill(Color32::from_rgb(0x0E, 0x0C, 0x09))
+                    .inner_margin(6)
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 2.;
+                        ui.spacing_mut().item_spacing.y = 0.;
                         let folders = &self.listing.folders;
                         if folders.is_empty() {
                             ui.set_min_size(vec2(ui.available_width(), height));
                             ui.vertical_centered(|ui| {
                                 ui.add_space(height * 0.37);
                                 if self.pending.is_some() {
-                                    ui.spinner();
-                                    ui.label(theme::caption("Opening folder…"));
+                                    ui.label(caption("Opening folder…"));
                                 } else if let Some(error) = self.error {
-                                    ui.label(theme::text(error).color(RED));
+                                    ui.label(theme::text(error).color(BAD));
                                 } else {
-                                    ui.label(theme::caption("No subfolders"));
+                                    ui.label(caption("No subfolders"));
                                 }
                             });
                         } else {
@@ -325,24 +318,20 @@ impl Picker {
                         }
                     });
                 ui.allocate_ui_with_layout(
-                    vec2(ui.available_width(), 38.),
+                    vec2(ui.available_width(), 44.),
                     Layout::right_to_left(Align::Center),
                     |ui| {
                         let ready = self.pending.is_none()
                             && self.error.is_none()
                             && !self.address.is_empty()
                             && self.current.to_str() == Some(self.address.as_str());
-                        chosen = theme::button(
-                            ui,
-                            "Select folder",
-                            Some(Icon::Check),
-                            Style::Main,
-                            ready,
-                        )
-                        .clicked();
-                        if theme::button(ui, "Cancel", None, Style::Quiet, true).clicked() {
+                        let (_, button) = ui.allocate_space(vec2(176., 42.));
+                        chosen = strap(ui, button, "select", "Select folder", ready).clicked();
+                        ui.add_space(14.);
+                        if word(ui, "Cancel", true).clicked() {
                             ui.close();
                         }
+                        ui.add_space(14.);
                         // The last path component stays visible if the full path is clipped.
                         if ready {
                             let leaf = self.current.file_name().unwrap_or(self.current.as_os_str());
@@ -357,10 +346,15 @@ impl Picker {
                                 } else {
                                     "Press Enter to open the path"
                                 };
-                            ui.add(egui::Label::new(theme::caption(hint)).truncate());
+                            ui.add(egui::Label::new(caption(hint)).truncate());
                         }
                     },
                 );
+                let now = ui.min_rect().size();
+                if ctx.data(|d| d.get_temp::<egui::Vec2>(size)) != Some(now) {
+                    ctx.data_mut(|d| d.insert_temp(size, now));
+                    ctx.request_repaint();
+                }
             });
         self.closed = response.should_close() || chosen;
         if chosen {
@@ -379,43 +373,20 @@ impl Picker {
     }
 }
 
-fn tool(ui: &mut Ui, glyph: Option<Icon>, label: &str, enabled: bool) -> bool {
+fn tool(ui: &mut Ui, sign: Icon, label: &str, enabled: bool) -> bool {
     let (id, rect) = ui.allocate_space(vec2(TOOL_SIZE, TOOL_SIZE));
-    let r = theme::interact(ui, id, rect, label, enabled);
-    let hot = enabled && (r.hovered() || r.has_focus());
-    let p = ui.painter();
-    let center = rect.center();
-    let ink = if hot {
-        GOLD
-    } else if enabled {
-        PAPER
-    } else {
-        PAPER_3
-    };
-    p.circle_filled(
-        center,
-        TOOL_SIZE * 0.5,
-        if !enabled {
-            GROUND
-        } else if hot {
-            RULE
-        } else {
-            PANEL_2
-        },
-    );
-    if let Some(glyph) = glyph {
-        theme::icon(p, glyph, center, 18., ink);
-    } else {
-        // Up one level.
-        let stroke = Stroke::new(1.6_f32, ink);
-        let tip = center - vec2(0., 6.);
-        p.line_segment([tip, center + vec2(0., 6.)], stroke);
-        p.add(egui::Shape::line(
-            vec![tip + vec2(-5., 5.), tip, tip + vec2(5., 5.)],
-            stroke,
-        ));
+    let r = interact(ui, id, rect, label, enabled);
+    let t = warmth(ui, &r);
+    if enabled {
+        theme::lamp(ui, rect.shrink(6.), t * 0.7);
     }
-    theme::focus(ui, &r, 22);
+    let ink = if enabled {
+        ROW.lerp_to_gamma(BRIGHT, t)
+    } else {
+        OFF.gamma_multiply(0.6)
+    };
+    icon(ui.painter(), sign, rect.center(), 15., ink);
+    focus(ui, &r);
     r.on_hover_text(label).clicked()
 }
 
@@ -425,44 +396,27 @@ fn folder_row(ui: &mut Ui, path: &Path) -> bool {
         .unwrap_or(path.as_os_str())
         .to_string_lossy();
     let (_, rect) = ui.allocate_space(vec2(ui.available_width(), ROW_HEIGHT));
-    let row = theme::interact(ui, path, rect, &label, true);
+    let row = interact(ui, path, rect, &label, true);
+    let t = warmth(ui, &row);
     let p = ui.painter();
-    let hot = row.hovered() || row.has_focus();
-    if hot {
-        p.rect_filled(rect, 10, PANEL_2);
-    }
+    band(p, rect, t);
     if row.gained_focus() {
         row.scroll_to_me(None);
     }
-    theme::focus(ui, &row, 10);
-    theme::icon(
+    focus(ui, &row);
+    let at = pos2(rect.left() + 20., rect.center().y);
+    icon(p, Icon::Folder, at, 17., WEB);
+    say(
         p,
-        Icon::Folder,
-        pos2(rect.left() + 20., rect.center().y),
-        19.,
-        GOLD,
+        pos2(rect.left() + 42., rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        plain(16.),
+        ROW.lerp_to_gamma(BRIGHT, t),
+        rect.width() - 80.,
     );
-    theme::icon(
-        p,
-        Icon::Right,
-        pos2(rect.right() - 20., rect.center().y),
-        16.,
-        if hot { GOLD } else { PAPER_3 },
-    );
-    let text_rect = rect.shrink2(vec2(40., 0.));
-    let ink = if hot { PAPER } else { PAPER_2 };
-    let mut job = egui::text::LayoutJob::simple_singleline(
-        label.into_owned(),
-        theme::font_text_medium(15.),
-        ink,
-    );
-    job.wrap = egui::text::TextWrapping::truncate_at_width(text_rect.width());
-    let name = p.layout_job(job);
-    p.with_clip_rect(text_rect).galley(
-        pos2(text_rect.left(), rect.center().y - 0.5 * name.size().y),
-        name,
-        ink,
-    );
+    let end = pos2(rect.right() - 18., rect.center().y);
+    icon(p, Icon::Right, end, 10., DIM.gamma_multiply(0.4 + 0.6 * t));
     row.on_hover_text(path.display().to_string()).clicked()
 }
 
