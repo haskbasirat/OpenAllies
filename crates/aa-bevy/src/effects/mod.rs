@@ -395,7 +395,7 @@ fn particle_sun_tint(sun: &crate::look::SceneSun) -> [f32; 3] {
     std::array::from_fn(|i| ((sun.ambient[i] + sun.diffuse[i] * 0.8) * sun.dimmer).clamp(0.25, 1.0))
 }
 
-/// NiDX9Renderer 0x88EC33 uses camera right × up for the particle normal.
+/// NiDX9Renderer 0x88EC33 uses camera right Ãƒâ€” up for the particle normal.
 /// For source 2, lighting 1, saturate the *lit vertex colour* before the
 /// texture MODULATE stage (as in original.wesl). The light itself can
 /// exceed one in daylight. The authored alpha still controls coverage.
@@ -796,8 +796,10 @@ struct Ctx {
 }
 
 /// Which list started a permanent effect (for stopping it).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum ListKind {
+    /// WhenCreated on a flying projectile, which has no simulation ActorId.
+    Projectile(FlightPath),
     Other,
     Moving,
     Health,
@@ -1055,12 +1057,31 @@ struct Delayed {
     list: ListKind,
 }
 
-struct Flight {
-    projectile: String,
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FlightPath {
     from: Vec3,
     to: Vec3,
     start: f32,
     end: f32,
+}
+
+impl FlightPath {
+    fn position(self, now: f32) -> Vec3 {
+        let fraction = ((now - self.start) / (self.end - self.start)).clamp(0.0, 1.0);
+        self.from.lerp(self.to, fraction)
+    }
+
+    // A permanent SELF effect lives only as long as the projectile. The
+    // renderer may still have world-space particles to fade after impact.
+    fn trail_life(self, now: f32, duration: f32) -> f32 {
+        let remaining = (self.end - now).max(0.0);
+        if duration > 0.0 { remaining.min(duration) } else { remaining }
+    }
+}
+
+struct Flight {
+    projectile: String,
+    path: FlightPath,
     target: Option<ActorId>,
     shooter: ActorId,
     entity: Option<Entity>,
@@ -1300,7 +1321,7 @@ pub struct FxState {
     delayed: Vec<Delayed>,
     flights: Vec<Flight>,
     models: Vec<ModelFx>,
-    wrecks: HashMap<ActorId, Entity>,
+    pub(crate) wrecks: HashMap<ActorId, Entity>,
     health: Vec<f32>,
     moving: Vec<bool>,
     seen: Vec<bool>,
@@ -2267,7 +2288,11 @@ impl FxState {
                     None => return,
                 }
             }
-            let emit_until = if duration > 0.0 {
+            let trail = matches!(list, ListKind::Projectile(_)) && fxc.at == "SELF" && fxc.attached;
+            let list = if matches!(list, ListKind::Projectile(_)) && !trail { ListKind::Other } else { list };
+            let emit_until = if let ListKind::Projectile(path) = list {
+                path.trail_life(self.time, duration)
+            } else if duration > 0.0 {
                 duration
             } else if def.permanent {
                 f32::INFINITY
@@ -2307,7 +2332,7 @@ impl FxState {
                 ids: fxc.ids.clone(),
                 enchant: self.running_enchant.clone(),
                 nightonly: def.nightonly,
-                permanent: def.permanent && duration <= 0.0,
+                permanent: def.permanent && duration <= 0.0 && !trail,
                 critical: def.critical,
                 chain: fxc.chain.clone(),
                 chain_src,
@@ -2536,7 +2561,7 @@ impl FxState {
 
     /// Models whose loaders finished: wrecks replace their actor, model VFX
     /// appear.
-    fn flush_pending(&mut self, frame: &Frame, spawn: &mut Spawn, views: &mut Query<(&ActorView, &mut Visibility)>) {
+    fn flush_pending(&mut self, frame: &Frame, spawn: &mut Spawn) {
         if self.pending_spawns.is_empty() {
             return;
         }
@@ -2578,11 +2603,6 @@ impl FxState {
                         }
                         let (entity, _) = Self::instantiate(&parts, p.transform, spawn);
                         self.wrecks.insert(actor, entity);
-                        for (view, mut vis) in views.iter_mut() {
-                            if view.id == actor {
-                                *vis = Visibility::Hidden;
-                            }
-                        }
                     }
                 },
             }
@@ -3052,12 +3072,15 @@ impl FxState {
             }
             let model = pfx.and_then(|f| f.resource_prefix.clone()).map(|r| format!("{r}.nif"));
             let entity = model.and_then(|m| self.spawn_model(&m, crate::scene::NEUTRAL_TEAM, Transform::from_translation(muzzle), spawn, None, false)).map(|(e, _)| e);
+            let path = FlightPath { from: muzzle, to, start: self.time, end: self.time + flight.max(0.05) };
             if let Some(pfx) = pfx {
                 let pctx = Ctx { actor: None, target, at: Some(muzzle), target_ground: Some(ground), shooter_ground: Some(a.pos), kingdom: None, hit: None };
-                let created = pfx.created.clone();
-                self.run_list(&created, pctx, frame, spawn, ListKind::Other);
+                if fx_stats_enabled() && !pfx.created.is_empty() {
+                    info!("fx trail: tick {} {p} shooter {shooter} from {muzzle:?} to {to:?} lifetime {:.3}", frame.world.tick, path.end - path.start);
+                }
+                self.run_list(&pfx.created, pctx, frame, spawn, ListKind::Projectile(path));
             }
-            self.flights.push(Flight { projectile: p.clone(), from: muzzle, to, start: self.time, end: self.time + flight.max(0.05), target, shooter, entity, scattered });
+            self.flights.push(Flight { projectile: p.clone(), path, target, shooter, entity, scattered });
         }
     }
 
@@ -3067,7 +3090,8 @@ impl FxState {
             spawn.commands.entity(e).despawn();
         }
         let Some(pfx) = tables.actors.get(&f.projectile) else { return };
-        let ground = Vec3::new(f.to.x, frame.world.map.height_at(Vec2::new(f.to.x, -f.to.z)), f.to.z);
+        let to = f.path.to;
+        let ground = Vec3::new(to.x, frame.world.map.height_at(Vec2::new(to.x, -to.z)), to.z);
         let ctx = Ctx {
             actor: None,
             target: f.target.filter(|t| frame.world.actor(*t).is_some()),
@@ -3077,12 +3101,12 @@ impl FxState {
             kingdom: None,
             // a scattered shell's hit is where it landed; without a live
             // target there is none (0x429950 case 5)
-            hit: (f.scattered && f.target.is_some_and(|t| frame.world.actor(t).is_some())).then_some(f.to),
+            hit: (f.scattered && f.target.is_some_and(|t| frame.world.actor(t).is_some())).then_some(to),
         };
         self.run_list(&pfx.destroyed, ctx, frame, spawn, ListKind::Other);
     }
 
-    fn died(&mut self, actor: ActorId, frame: &Frame, spawn: &mut Spawn, views: &mut Query<(&ActorView, &mut Visibility)>) {
+    fn died(&mut self, actor: ActorId, frame: &Frame, spawn: &mut Spawn) {
         let Some(a) = frame.world.actors.get(actor as usize) else { return };
         let def = frame.world.data.def(a.def);
         let _ = def;
@@ -3126,11 +3150,6 @@ impl FxState {
             let team = team_of(frame.world, a);
             if let Some((entity, _)) = self.spawn_model(model, team, Transform::from_matrix(m), spawn, Some(PendingUse::Wreck(actor)), false) {
                 self.wrecks.insert(actor, entity);
-                for (view, mut vis) in views.iter_mut() {
-                    if view.id == actor {
-                        *vis = Visibility::Hidden;
-                    }
-                }
             }
         }
     }
@@ -3530,7 +3549,7 @@ impl FxState {
         let mut i = 0;
         while i < self.flights.len() {
             let f = &self.flights[i];
-            if now >= f.end {
+            if now >= f.path.end {
                 landed.push(self.flights.swap_remove(i));
                 continue;
             }
@@ -3539,14 +3558,12 @@ impl FxState {
             // straight line. LOB and BOMB only aim lower at launch
             // (ProjectileArcingTargetHeightRatio, 0x580BC0); nothing in
             // AA.exe lifts the path (Gravity is read only by planes).
-            let s = ((now - f.start) / (f.end - f.start)).clamp(0.0, 1.0);
-            let p = f.from.lerp(f.to, s);
-            let p2 = f.from.lerp(f.to, (s + 0.02).min(1.0));
+            let p = f.path.position(now);
             if let Some(e) = f.entity
                 && let Ok((mut t, _)) = transforms.get_mut(e)
             {
                 t.translation = p;
-                let d = p2 - p;
+                let d = f.path.to - f.path.from;
                 if d.length_squared() > 1e-8 {
                     // compare: projectile models taken to face native -Y
                     // (render +Z) like units, turned along the flight.
@@ -3578,6 +3595,14 @@ impl FxState {
                 continue;
             }
             let from = self.effects[k].player.origin();
+            if let ListKind::Projectile(path) = self.effects[k].list {
+                let e = &mut self.effects[k];
+                e.player.set_placement(Mat4::from_translation(path.position(now)));
+                // The particle clock may trail the frame clock during catch-up.
+                if now >= path.end {
+                    e.player.emit_until = e.player.emit_until.min(e.player.age + particle_dt);
+                }
+            }
             // Cheap root check before bone lookup / particle substepping when far off-screen.
             let far_pos = if let Some((actor, _)) = &self.effects[k].attach {
                 frame.drawn.get(*actor as usize)
@@ -4266,7 +4291,6 @@ fn run(
     cameras: Query<(&GlobalTransform, &crate::camera::NativeCamera, Option<&Frustum>, Option<&Projection>)>,
     windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
     drawn: Query<(&ActorView, &Transform)>,
-    mut views: Query<(&ActorView, &mut Visibility)>,
     mut transforms: Query<(&mut Transform, Option<&mut Mesh3d>), Without<ActorView>>,
     (mut meshes, mut materials, mut images): (
         ResMut<Assets<Mesh>>,
@@ -4371,7 +4395,7 @@ fn run(
         match *ev {
             Event::Fired { shooter, target, weapon } => state.fired(shooter, Some(target), None, weapon as usize, &frame, &mut spawn),
             Event::FiredAt { shooter, at, weapon } => state.fired(shooter, None, Some(at), weapon as usize, &frame, &mut spawn),
-            Event::Died { actor } => state.died(actor, &frame, &mut spawn, &mut views),
+            Event::Died { actor } => state.died(actor, &frame, &mut spawn),
             Event::OrgDestroyed { org } => state.org_destroyed(org, &frame, &mut spawn),
             Event::SpecialOperation { kingdom, ref ability, at, target } => {
                 let t = Instant::now();
@@ -4436,7 +4460,7 @@ fn run(
     let dt = if battle.paused { 0.0 } else { time.delta_secs() * battle.speed };
     let particle_dt = state.particle_clock.advance(battle.world.tick, crate::session::tick_fraction(&battle), battle.paused, dt);
     state.step(dt, particle_dt, &frame, &mut spawn, &mut transforms);
-    state.flush_pending(&frame, &mut spawn, &mut views);
+    state.flush_pending(&frame, &mut spawn);
     let t3 = Instant::now();
     let quads = state.draw(&battle, cam_frustum.as_ref(), trailers, &mut spawn, &mut transforms);
     let t4 = Instant::now();
@@ -4463,6 +4487,16 @@ fn run(
     if w.3 >= 2.0 {
         if fx_stats {
             let shooting = battle.world.actors.iter().filter(|a| a.alive && !a.removed && a.activity == Activity::Attacking).count();
+            let mut trails = 0;
+            let mut emitting = 0;
+            for e in &state.effects {
+                if let ListKind::Projectile(_) = e.list {
+                    trails += 1;
+                    emitting += usize::from(e.player.age < e.player.emit_until);
+                }
+            }
+            info!("fx lifetimes: tick {} flights {} trails {trails} emitting {emitting} wrecks {} models {} pending {}",
+                battle.world.tick, state.flights.len(), state.wrecks.len(), state.models.len(), state.pending_spawns.len());
             // Object animations (recoil) started in the last 2 s, by name.
             let mut recent: Vec<&str> = object_animations.0.values().filter(|(_, t)| battle.world.time - *t < 2.0).map(|(n, _)| n.as_str()).collect();
             recent.sort_unstable();
@@ -4813,6 +4847,17 @@ mod state_stop_tests {
         assert!(!is_unpack_decal(&effect, &tables));
         assert!(!is_unpack_decal(&create("", "ground", "TARGET_GROUND"), &tables));
         assert!(!is_unpack_decal(&create("", "mounted", "SELF"), &tables));
+    }
+
+    #[test]
+    fn attached_projectile_loops_follow_the_shot_and_end_at_impact() {
+        let path = FlightPath { from: Vec3::X, to: Vec3::X * 9.0, start: 10.0, end: 10.5 };
+        assert_eq!(path.position(10.25), Vec3::X * 5.0);
+        assert_eq!(path.position(20.0), path.to);
+        assert_eq!(path.trail_life(10.0, 0.0), 0.5);
+        assert_eq!(path.trail_life(10.25, 3.0), 0.25);
+        assert_eq!(path.trail_life(10.0, 0.1), 0.1);
+        assert_eq!(path.trail_life(11.0, 0.0), 0.0);
     }
 
     #[test]

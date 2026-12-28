@@ -193,6 +193,11 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let dx = dpdx(uv);
     let dy = dpdy(uv);
     if (scene.flags.x & 1u) != 0u && scene.flags.y > 0u {
+        // Transparent edges contribute nothing except for direct RGB
+        // addition. Take derivatives first so neighbouring pixels keep them.
+        if a == 0.0 && (blend < 1.5 || blend >= 2.5) {
+            discard;
+        }
         let kind = layer_kinds[u32(layer)];
         if kind == WHITE_LAYER {
             // Only additive streaks have a longitudinal UV ramp. Keep the

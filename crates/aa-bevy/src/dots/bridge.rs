@@ -32,6 +32,7 @@ pub struct DotsSlotId(pub u32);
 #[derive(Clone, Copy, Debug)]
 pub struct MeshEntry {
     pub base_vertex: i32,
+    vertex_count: u32,
     pub first_index: u32,
     pub index_count: u32,
     pub bounds_center: [f32; 3],
@@ -112,6 +113,10 @@ pub struct DotsSceneBridge {
     meshes: Vec<MeshEntry>,
     /// Fast dedup lookup `AssetId<Mesh> -> DotsMeshId`.
     mesh_by_asset: HashMap<AssetId<Mesh>, DotsMeshId>,
+    /// Evicted animation clips release their last Bevy mesh handle. Reuse
+    /// exact-size ranges without relocating other geometry or draw offsets.
+    free_meshes: HashMap<(u32, u32), Vec<DotsMeshId>>,
+    recycled: usize,
     /// Queued mesh geometry uploads not yet extracted to RenderWorld.
     pending_meshes: Vec<PendingMeshUpload>,
 
@@ -149,6 +154,9 @@ pub struct DotsSceneBridge {
     batches: Vec<BatchRecord>,
     batch_by_key: HashMap<(DotsMeshId, DotsMaterialId), u32>,
     batches_dirty: bool,
+    /// Material and geometry keys never change after registration. Animation
+    /// changes resident counts much more often than it registers a new key.
+    batch_order: Vec<usize>,
     /// Last packed GPU batch table & layout (cached when `!batches_dirty`).
     gpu_batches: Vec<GpuBatchMeta>,
     batch_layout: PackedBatchLayout,
@@ -164,6 +172,8 @@ impl Default for DotsSceneBridge {
             next_index: 0,
             meshes: Vec::new(),
             mesh_by_asset: HashMap::new(),
+            free_meshes: HashMap::new(),
+            recycled: 0,
             pending_meshes: Vec::new(),
             textures: Vec::new(),
             texture_by_asset: HashMap::new(),
@@ -184,6 +194,7 @@ impl Default for DotsSceneBridge {
             batches: Vec::new(),
             batch_by_key: HashMap::new(),
             batches_dirty: false,
+            batch_order: Vec::new(),
             gpu_batches: Vec::new(),
             batch_layout: PackedBatchLayout::default(),
             pending_reset: false,
@@ -246,6 +257,8 @@ impl DotsSceneBridge {
         self.next_index = 0;
         self.meshes.clear();
         self.mesh_by_asset.clear();
+        self.free_meshes.clear();
+        self.recycled = 0;
         self.pending_meshes.clear();
         self.textures.clear();
         self.texture_by_asset.clear();
@@ -264,11 +277,37 @@ impl DotsSceneBridge {
         self.resident_count = 0;
         self.dirty.clear();
         self.batches.clear();
+        self.batch_order.clear();
         self.batch_by_key.clear();
         self.batches_dirty = true;
         self.gpu_batches.clear();
         self.batch_layout = PackedBatchLayout::default();
         self.pending_reset = true;
+    }
+
+    /// A render-only mesh can lose its CPU payload while it is still in
+    /// use. Only the last-handle event is evidence of actual eviction.
+    pub(super) fn release_unused_meshes(
+        mut bridge: ResMut<Self>,
+        mut events: MessageReader<AssetEvent<Mesh>>,
+    ) {
+        for event in events.read() {
+            if let AssetEvent::Unused { id } = event {
+                bridge.release_mesh(*id);
+            }
+        }
+    }
+
+    fn release_mesh(&mut self, asset: AssetId<Mesh>) {
+        let Some(&id) = self.mesh_by_asset.get(&asset) else { return };
+        // Keep an outstanding instance safe even if a caller retained only
+        // its slot. Animated actor parts also hold their own strong handle.
+        if self.slot_mesh.iter().zip(&self.slot_alive).any(|(&m, &alive)| alive && m == id) {
+            return;
+        }
+        self.mesh_by_asset.remove(&asset);
+        let m = self.meshes[id.0 as usize];
+        self.free_meshes.entry((m.vertex_count, m.index_count)).or_default().push(id);
     }
 
     /// Fast O(1) lookup for a previously registered mesh.
@@ -335,8 +374,6 @@ impl DotsSceneBridge {
         if positions.is_empty() || indices.is_empty() {
             return None;
         }
-        let base_vertex = self.next_vertex;
-        let first_index = self.next_index;
         let mut vertices = Vec::with_capacity(positions.len());
         for (i, &position) in positions.iter().enumerate() {
             let normal = normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
@@ -344,14 +381,28 @@ impl DotsSceneBridge {
             vertices.push(DotsVertex { position, normal, uv });
         }
         let (bounds_center, bounds_radius) = compute_bounding_sphere(positions);
-        let id = DotsMeshId(self.meshes.len() as u32);
-        self.meshes.push(MeshEntry {
-            base_vertex: base_vertex as i32,
-            first_index,
-            index_count: indices.len() as u32,
-            bounds_center,
-            bounds_radius,
-        });
+        let vertex_count = u32::try_from(vertices.len()).ok()?;
+        let index_count = u32::try_from(indices.len()).ok()?;
+        let reuse = self.free_meshes.get_mut(&(vertex_count, index_count)).and_then(Vec::pop);
+        let (id, base_vertex, first_index) = if let Some(id) = reuse {
+            let entry = &mut self.meshes[id.0 as usize];
+            entry.bounds_center = bounds_center;
+            entry.bounds_radius = bounds_radius;
+            self.recycled += 1;
+            (id, entry.base_vertex as u32, entry.first_index)
+        } else {
+            let id = DotsMeshId(self.meshes.len() as u32);
+            let (base_vertex, first_index) = (self.next_vertex, self.next_index);
+            let end_vertex = base_vertex.checked_add(vertex_count)?;
+            let end_index = first_index.checked_add(index_count)?;
+            self.meshes.push(MeshEntry {
+                base_vertex: i32::try_from(base_vertex).ok()?,
+                vertex_count, first_index, index_count, bounds_center, bounds_radius,
+            });
+            self.next_vertex = end_vertex;
+            self.next_index = end_index;
+            (id, base_vertex, first_index)
+        };
         if is_dedupable_asset_id(asset_id) {
             self.mesh_by_asset.insert(asset_id, id);
         }
@@ -361,8 +412,6 @@ impl DotsSceneBridge {
             vertices,
             indices: indices.to_vec(),
         });
-        self.next_vertex = self.next_vertex.checked_add(positions.len() as u32)?;
-        self.next_index = self.next_index.checked_add(indices.len() as u32)?;
         Some(id)
     }
 
@@ -567,6 +616,7 @@ impl DotsSceneBridge {
 
         let mesh = self.meshes.get(mesh_id.0 as usize).copied().unwrap_or(MeshEntry {
             base_vertex: 0,
+            vertex_count: 0,
             first_index: 0,
             index_count: 0,
             bounds_center: [0.0; 3],
@@ -769,30 +819,37 @@ impl DotsSceneBridge {
         }
         self.batches_dirty = false;
 
-        // Keep all registered batches in sorted order (even when `resident_count` temporarily hits 0
-        // during animation frame switches) so `gpu_batch_index` stays 100% stable across frames and
-        // never triggers cascading `batch_id` remaps across thousands of unrelated instances!
-        // `cull.wesl::compact_draws` drops empty batches in O(1) GPU time (`if count == 0u { return; }`).
-        let mut active_raw: Vec<usize> = (0..self.batches.len()).collect();
+        let registered = self.batches.len();
+        // Small tables keep stable indices. In a long battle visit only
+        // live slots, not the entire history of animation frames.
+        let compact = registered > 512.max(self.resident_count as usize * 2);
+        if compact || self.batch_order.len() != registered {
+            self.batch_order.clear();
+            if compact {
+                self.batch_order.extend(self.slot_raw_batch.iter().zip(&self.slot_alive)
+                    .filter_map(|(&raw, &alive)| alive.then_some(raw as usize)));
+            } else {
+                self.batch_order.extend(0..registered);
+            }
+            let materials = &self.materials;
+            let batches = &self.batches;
+            self.batch_order.sort_unstable_by_key(|&i| {
+                let b = batches[i];
+                let mat = &materials[b.material_id.0 as usize];
+                (mat.pso_bucket as u32, mat.texture_index, b.material_id.0, b.mesh_id.0)
+            });
+            if compact {
+                self.batch_order.dedup();
+            }
+        }
 
-        let materials = &self.materials;
-        active_raw.sort_unstable_by_key(|&raw_idx| {
-            let b = self.batches[raw_idx];
-            let mat = &materials[b.material_id.0 as usize];
-            (
-                mat.pso_bucket as u32,
-                mat.texture_index,
-                b.material_id.0,
-                b.mesh_id.0,
-            )
-        });
-
-        let mut gpu_batches = Vec::with_capacity(active_raw.len());
-        let mut resident_counts = Vec::with_capacity(active_raw.len());
+        let capacity = self.batch_order.len();
+        let mut gpu_batches = Vec::with_capacity(capacity);
+        let mut resident_counts = Vec::with_capacity(capacity);
         let mut any_remap = false;
 
-        for (new_gpu_idx, &raw_idx) in active_raw.iter().enumerate() {
-            let new_gpu_idx = new_gpu_idx as u32;
+        for &raw_idx in &self.batch_order {
+            let new_gpu_idx = gpu_batches.len() as u32;
             let b = &mut self.batches[raw_idx];
             if b.gpu_batch_index != new_gpu_idx {
                 b.gpu_batch_index = new_gpu_idx;
@@ -850,6 +907,13 @@ impl DotsSceneBridge {
         };
 
         let batches_changed = self.rebuild_batches_if_dirty();
+        if batches_changed && crate::gpu_stats::is_enabled() {
+            static SAMPLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if SAMPLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_multiple_of(512) {
+                info!("dots batches: {} cached, {} submitted, {} instances, {} meshes, {} reused",
+                    self.batches.len(), self.gpu_batches.len(), self.resident_count, self.meshes.len(), self.recycled);
+            }
+        }
         let batch_update = if batches_changed || reset_scene {
             Some((self.gpu_batches.clone(), self.batch_layout.clone()))
         } else {
@@ -889,4 +953,29 @@ impl DotsSceneBridge {
             fallback_all_instances,
         }
     }
+}
+
+#[test]
+fn evicted_poses_reuse_exact_ranges_only_after_the_last_instance_leaves() {
+    let mut scene = DotsSceneBridge::default();
+    let old = bevy::asset::uuid_handle!("832910ae-a49a-41ec-9a22-7bdabf158c50").id();
+    let next = bevy::asset::uuid_handle!("acf1c920-7aab-44f3-a3b3-378c3d44aae9").id();
+    let a = scene.register_mesh_raw(old, &[[0.0; 3]; 3], &[], &[], &[0, 1, 2]).unwrap();
+    let slot = scene.alloc_slot(a, scene.shadow_only_material_id(), Mat4::IDENTITY, flags::ACTOR_DEFAULT);
+    scene.release_mesh(old);
+    assert_eq!(scene.mesh_id(old), Some(a));
+    scene.free_slot(slot);
+    scene.release_mesh(old);
+    assert_eq!(scene.mesh_id(old), None);
+    let other = scene.register_mesh_raw(AssetId::invalid(), &[[0.0; 3]; 4], &[], &[], &[0, 1, 2]).unwrap();
+    assert_ne!(a, other);
+    let b = scene.register_mesh_raw(next, &[[3.0; 3]; 3], &[], &[], &[0, 1, 2]).unwrap();
+    assert_eq!(a, b);
+    assert_eq!((scene.next_vertex, scene.next_index), (7, 6));
+    assert_eq!(scene.meshes[b.0 as usize].bounds_center, [3.0; 3]);
+    let chunk = scene.pending_meshes.last().unwrap();
+    assert_eq!((chunk.base_vertex, chunk.first_index), (0, 0));
+    scene.release_mesh(next);
+    scene.clear_battle();
+    assert!(scene.free_meshes.is_empty());
 }

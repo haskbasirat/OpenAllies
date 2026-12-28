@@ -120,14 +120,16 @@ pub fn prepare_dots_gpu_resources(
         state.fallback_instances.clear();
     }
 
-    // 1. Append newly registered mesh geometry into the shared mega-buffer.
+    // 1. Recycled poses overwrite an old range. Grow only for new ends.
     if !delta.pending_meshes.is_empty() {
-        let mut add_verts = 0u32;
-        let mut add_indices = 0u32;
+        let mut verts = state.mega.vertex_len;
+        let mut indices = state.mega.index_len;
         for chunk in &delta.pending_meshes {
-            add_verts = add_verts.saturating_add(chunk.vertices.len() as u32);
-            add_indices = add_indices.saturating_add(chunk.indices.len() as u32);
+            verts = verts.max(chunk.base_vertex + chunk.vertices.len() as u32);
+            indices = indices.max(chunk.first_index + chunk.indices.len() as u32);
         }
+        let add_verts = verts - state.mega.vertex_len;
+        let add_indices = indices - state.mega.index_len;
         state.mega.reserve(&device, &queue, add_verts, add_indices);
         for chunk in &delta.pending_meshes {
             state.mega.write_chunk(

@@ -327,6 +327,11 @@ fn fragment(in: TerrainVertexOutput) -> @location(0) vec4<f32> {
     let height_signal = surf_luma + 0.15 * relief + 0.08 * clumps;
     let dl_dx = dpdx(height_signal);
     let dl_dy = dpdy(height_signal);
+    // A zero mask stays zero through height blending. Skip light and
+    // shadow lookups only after obtaining derivatives for adjacent pixels.
+    if modern_on && params.flags.x > 0.5 && base.a == 0.0 {
+        return vec4<f32>(0.0);
+    }
 
     let n_geom = normalize(in.world_normal);
     var sun_ambient = view_bindings::lights.ambient_color.rgb;

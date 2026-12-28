@@ -119,7 +119,7 @@ impl Plugin for UiPlugin {
             .add_systems(Update, order_marks::fill_waypoints.after(crate::input::battle_input).after(crate::session::step_battle).after(banners::update))
             .add_systems(
                 Update,
-                fog::hide_unseen.after(crate::session::step_battle).after(crate::battle_view::sync_actors).run_if(in_state(crate::session::AppState::Battle)),
+                fog::hide_unseen.after(crate::effects::EffectsSet).run_if(in_state(crate::session::AppState::Battle)),
             )
             // (scenarios owner) the trigger notices after the tick, before
             // the frame's UI is painted

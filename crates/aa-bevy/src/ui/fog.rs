@@ -227,7 +227,9 @@ pub fn hide_unseen(
     battle: Option<Res<Battle>>,
     mut views: Query<(&ActorView, &mut Visibility)>,
     added: Query<(), Added<ActorView>>,
-    mut last: Local<Option<(u64, u64, Option<u32>, usize)>>,
+    effects: Option<Res<crate::effects::FxState>>,
+    mut replacements: Query<&mut Visibility, Without<ActorView>>,
+    mut last: Local<Option<(u64, u64, Option<u32>, usize, usize)>>,
 ) {
     let _profile = crate::frame_profile::span(crate::frame_profile::FOG);
     let Some(b) = battle else {
@@ -235,21 +237,47 @@ pub fn hide_unseen(
         return;
     };
     let w = &b.world;
-    let key = (w.tick, w.fog.revision, b.view_kingdom(), w.actors.len());
+    // A pending wreck may finish loading between two simulation ticks.
+    // Removals happen on simulation changes, so a new arrival between ticks
+    // always changes the count. Keep the original until the replacement exists.
+    let wrecks = effects.as_deref().map(|fx| &fx.wrecks);
+    let key = (w.tick, w.fog.revision, b.view_kingdom(), w.actors.len(), wrecks.map_or(0, |m| m.len()));
     if !b.is_added() && added.is_empty() && *last == Some(key) {
         return;
     }
     *last = Some(key);
     for (view, mut vis) in &mut views {
-        let show = match fog::sighting(w, view.id, b.view_kingdom()) {
-            Sighting::Visible => true,
-            Sighting::Remembered(_) => w.actor(view.id).is_some_and(|a| a.alive),
-            Sighting::Hidden => false,
-        } && !in_hangar(&b, view.id);
-        let want = if show { Visibility::Inherited } else { Visibility::Hidden };
+        let wreck = wrecks.and_then(|m| m.get(&view.id)).copied();
+        let (want, wreck_vis) = model_visibility(drawn(&b, view.id), wreck.is_some());
         if *vis != want {
             *vis = want;
         }
+        if let Some(entity) = wreck
+            && let Ok(mut replacement) = replacements.get_mut(entity)
+            && *replacement != wreck_vis
+        {
+            *replacement = wreck_vis;
+        }
+    }
+}
+
+fn model_visibility(drawn: bool, replaced: bool) -> (Visibility, Visibility) {
+    use Visibility::{Hidden, Inherited};
+    match (drawn, replaced) {
+        (false, _) => (Hidden, Hidden),
+        (true, false) => (Inherited, Hidden),
+        (true, true) => (Hidden, Inherited),
+    }
+}
+
+#[test]
+fn fog_refresh_never_draws_a_vehicle_over_its_wreck() {
+    use Visibility::{Hidden, Inherited};
+    assert_eq!(model_visibility(true, false), (Inherited, Hidden));
+    for visible in [true, true, false, false, true] {
+        let (original, wreck) = model_visibility(visible, true);
+        assert_eq!(original, Hidden);
+        assert_eq!(wreck, if visible { Inherited } else { Hidden });
     }
 }
 

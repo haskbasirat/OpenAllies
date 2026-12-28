@@ -42,6 +42,7 @@ impl Plugin for DotsRenderPlugin {
     fn build(&self, app: &mut App) {
         pipeline::register_shaders(app);
         app.init_resource::<DotsSceneBridge>()
+            .add_systems(PreUpdate, DotsSceneBridge::release_unused_meshes)
             .add_systems(OnExit(AppState::Battle), clear_dots_scene_on_exit);
 
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
@@ -346,6 +347,27 @@ mod tests {
         let (batches, layout) = d3.batch_update.expect("batch update after mesh switch");
         assert_eq!(batches.len(), 2);
         assert_eq!(layout.total_visible_capacity, 2);
+
+        // Accumulate more cached poses than the active draw list needs.
+        for _ in 0..520 {
+            let pose = bridge.register_mesh_raw(
+                AssetId::invalid(), &[[0.0; 3]; 3], &[[0.0, 0.0, 1.0]; 3],
+                &[[0.0; 2]; 3], &[0, 1, 2],
+            ).unwrap();
+            bridge.set_mesh(s1, pose);
+        }
+        let compact = bridge.take_delta(true, true);
+        assert_eq!(compact.batch_update.unwrap().0.len(), 2);
+        bridge.set_mesh(s0, mesh_b);
+        bridge.set_mesh(s1, mesh_b);
+        let merged = bridge.take_delta(true, true);
+        assert_eq!(merged.batch_update.unwrap().0.len(), 1);
+        assert!(merged.fallback_all_instances.unwrap().iter().all(|i| i.batch_id == 0));
+        bridge.set_mesh(s0, mesh_a);
+        let split = bridge.take_delta(true, true);
+        let instances = split.fallback_all_instances.unwrap();
+        assert_eq!((instances[0].batch_id, instances[1].batch_id), (0, 1));
+        assert_eq!(split.batch_update.unwrap().1.total_visible_capacity, 2);
     }
 
     #[test]
