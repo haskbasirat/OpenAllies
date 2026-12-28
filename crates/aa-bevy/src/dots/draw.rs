@@ -307,6 +307,7 @@ pub fn prepare_dots_bind_groups(
             &device,
             &pipelines,
             &fallback_image.d2.texture_view,
+            &fallback_image.d2.texture_view,
         ));
     }
 
@@ -681,6 +682,7 @@ fn create_single_texture_bg(
     device: &RenderDevice,
     pipelines: &DotsPipelines,
     texture_view: &bevy::render::render_resource::TextureView,
+    detail_view: &bevy::render::render_resource::TextureView,
 ) -> bevy::render::render_resource::BindGroup {
     device.create_bind_group(
         Some("dots_single_tex_bg"),
@@ -689,6 +691,10 @@ fn create_single_texture_bg(
             BindGroupEntry {
                 binding: 0,
                 resource: BindingResource::TextureView(texture_view),
+            },
+            BindGroupEntry {
+                binding: 3,
+                resource: BindingResource::TextureView(detail_view),
             },
             BindGroupEntry {
                 binding: 1,
@@ -718,7 +724,7 @@ fn update_texture_bind_groups(
             let mut need_rebuild = state.bindless_texture_bg.is_none();
             let mut all_ready = true;
             for i in 0..limit {
-                let is_ready = gpu_images.get(state.texture_assets[i]).is_some();
+                let is_ready = state.texture_assets[i].iter().all(|id| gpu_images.get(*id).is_some());
                 if !is_ready {
                     all_ready = false;
                 }
@@ -733,15 +739,14 @@ fn update_texture_bind_groups(
             }
             let fallback_view: &WgpuTextureView = &fallback_image.d2.texture_view;
             let mut views: Vec<&WgpuTextureView> = Vec::with_capacity(limit.max(1));
-            for i in 0..limit {
-                if let Some(img) = gpu_images.get(state.texture_assets[i]) {
-                    views.push(&img.texture_view);
-                } else {
-                    views.push(fallback_view);
-                }
+            let mut details: Vec<&WgpuTextureView> = Vec::with_capacity(limit.max(1));
+            for &[diffuse, detail] in &state.texture_assets[..limit] {
+                views.push(gpu_images.get(diffuse).map_or(fallback_view, |img| &img.texture_view));
+                details.push(gpu_images.get(detail).map_or(fallback_view, |img| &img.texture_view));
             }
             if views.is_empty() {
                 views.push(fallback_view);
+                details.push(fallback_view);
             }
             state.bindless_texture_bg = Some(device.create_bind_group(
                 Some("dots_bindless_tex_bg"),
@@ -750,6 +755,10 @@ fn update_texture_bind_groups(
                     BindGroupEntry {
                         binding: 0,
                         resource: BindingResource::TextureViewArray(&views),
+                    },
+                    BindGroupEntry {
+                        binding: 3,
+                        resource: BindingResource::TextureViewArray(&details),
                     },
                     BindGroupEntry {
                         binding: 1,
@@ -769,9 +778,11 @@ fn update_texture_bind_groups(
                 if state.texture_ready[i] && state.per_texture_bgs[i].is_some() {
                     continue;
                 }
-                if let Some(img) = gpu_images.get(state.texture_assets[i]) {
-                    state.per_texture_bgs[i] =
-                        Some(create_single_texture_bg(device, pipelines, &img.texture_view));
+                let [diffuse, detail] = state.texture_assets[i];
+                if let (Some(img), Some(map)) = (gpu_images.get(diffuse), gpu_images.get(detail)) {
+                    state.per_texture_bgs[i] = Some(create_single_texture_bg(
+                        device, pipelines, &img.texture_view, &map.texture_view,
+                    ));
                     state.texture_ready[i] = true;
                 } else {
                     all_ready = false;

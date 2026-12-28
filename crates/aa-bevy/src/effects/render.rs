@@ -13,6 +13,7 @@ use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::mesh::MeshVertexBufferLayoutRef;
 use bevy::pbr::{Material, MaterialPipeline, MaterialPipelineKey, MaterialPlugin};
 use bevy::prelude::*;
+use bevy::render::storage::ShaderBuffer;
 use bevy::render::render_resource::{AsBindGroup, RenderPipelineDescriptor, SpecializedMeshPipelineError, Extent3d, TextureDataOrder, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension};
 use bevy::shader::{Shader, ShaderRef};
 
@@ -169,7 +170,53 @@ pub struct FxMaterial {
     #[texture(0, dimension = "2d_array")]
     #[sampler(1)]
     pub atlas: Handle<Image>,
+    #[storage(2, read_only)]
+    pub scene: Handle<ShaderBuffer>,
+    #[storage(3, read_only)]
+    pub layer_kinds: Handle<ShaderBuffer>,
     pub depth_bias: f32,
+}
+
+/// Tracers share the flat white layer with ribbons and the full-screen flash.
+pub const WHITE_LAYER: u32 = 7;
+
+/// Per-atlas table shared by the two draws. Frame numbers and layer order
+/// can change with the data folder. Classify once, never in the quad loop.
+/// Match particles.wesl. Leave UI, weather, lamps and unrecognised sheets alone.
+pub fn layer_kind(name: &str) -> u32 {
+    let path = name.replace('\\', "/").to_ascii_lowercase();
+    let file = path.rsplit('/').next().unwrap_or_default();
+    let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
+    match stem {
+        "tankdust" | "tankdust2" | "dirtsmoke" | "sand2" | "sandexplosion" => 2,
+        "smoke1" | "whitesmoke01" | "blacksmoke01" | "smokeone" | "trailsmoke"
+        | "airplaneenginesmoke" | "tankmuzzlesmoke" | "muzzle smoke" | "smoke flash"
+        | "smoke-flash" | "mist" => 1,
+        s if s.starts_with("embedded:effects_burningeffects_") && s.contains("smoke") => 1,
+        "fire01" | "firetest" | "fireball2" | "flameb-01" | "airplaneenginefire"
+        | "fire-flamethrowerstart" | "fire-explosion2" | "explosion" | "fire128x128" => 3,
+        "muzzleflash" | "muzzleflash2" | "muzzle flash2" | "fireflash2" | "fire flash2"
+        | "fire-mgheavy" | "radiationspark" => 4,
+        "atomicscorch" => 5,
+        s if s.starts_with("scorchmark") => 5,
+        "lightbeam" => 6,
+        _ => 0,
+    }
+}
+
+#[test]
+fn atlas_kinds_only_target_combat_effects() {
+    assert_eq!(layer_kind(r"Effects\BurningEffects\smoke1.DDS"), 1);
+    assert_eq!(layer_kind("embedded:effects_burningeffects_lingeringsmoke_1.png"), 1);
+    assert_eq!(layer_kind("Shared/SharedTextures/DirtSmoke.dds"), 2);
+    assert_eq!(layer_kind("Shared/SharedTextures/Fire01.dds"), 3);
+    assert_eq!(layer_kind("Shared/SharedTextures/fireflash2.DDS"), 4);
+    assert_eq!(layer_kind("Effects/scorchmarks/ScorchMarkS01.DDS"), 5);
+    assert_eq!(layer_kind("Shared/SharedTextures/LightBeam.dds"), 6);
+    for name in ["Effects/Selection/SelectedCircle.dds", "Effects/Headlight/Headlight.dds",
+        "SpecialOps/Buildings/SmokeGrenade/Orangesmoke.dds", "Effects/SpecialOps/Resupply/Target.dds"] {
+        assert_eq!(layer_kind(name), 0);
+    }
 }
 
 impl Material for FxMaterial {

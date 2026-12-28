@@ -130,6 +130,9 @@ pub(crate) struct Surface {
     raw_heights: Vec<f32>,
     /// Drawn visual heightfield (native samples + smooth building-pad levelling).
     heights: Vec<f32>,
+    /// Local water datum before the half-metre offset in water::vertex.
+    /// Only allocated on wet maps, shared by all overlays and mesh rebuilds.
+    water_base: Vec<f32>,
     cols: usize,
     per_tile: usize,
     pub(crate) step: f32,
@@ -180,7 +183,32 @@ impl Surface {
             }
         });
         let raw_heights = heights.clone();
-        Some(Self { raw_heights, heights, cols, per_tile, step })
+        let water_base = if native.overlay_kind.contains(&2) {
+            (0..cols * rows)
+                .into_par_iter()
+                .map(|i| Self::water_base_at(native, i % cols, i / cols, per_tile, step))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Some(Self { raw_heights, heights, water_base, cols, per_tile, step })
+    }
+
+    /// The water mesh extends one terrain tile beyond a painted water tile.
+    /// Mark the entire ring including its boundary vertices. An unrelated
+    /// valley or building cut elsewhere on the same map must stay dry.
+    fn water_base_at(native: &NativeTerrain, x: usize, y: usize, n: usize, step: f32) -> f32 {
+        let width = native.tile_width as usize;
+        let x0 = x.saturating_sub(n + 1) / n;
+        let x1 = (x / n + 1).min(width - 1);
+        let y0 = y.saturating_sub(n + 1) / n;
+        let y1 = (y / n + 1).min(native.tile_height as usize - 1);
+        for ty in y0..=y1 {
+            if native.overlay_kind[ty * width + x0..=ty * width + x1].contains(&2) {
+                return native.base_height(x as f32 * step, y as f32 * step);
+            }
+        }
+        f32::NEG_INFINITY
     }
 
     /// Same inclusive tile bounds (including the normal halo) as follow_ground.
@@ -192,6 +220,9 @@ impl Surface {
                 let idx = y * self.cols + x;
                 self.raw_heights[idx] = h;
                 self.heights[idx] = h;
+                if !self.water_base.is_empty() {
+                    self.water_base[idx] = Self::water_base_at(native, x, y, n, self.step);
+                }
             }
         }
     }
@@ -589,7 +620,10 @@ impl Surface {
                     uvs.push(interpolate(&draw.uvs));
                     mask_uvs.push(interpolate(&draw.cell_uvs));
                     if has_layers {
-                        layers.push(layer_id);
+                        let depth = self.water_base.get(idx).map_or(0, |base| {
+                            ((base - self.heights[idx]) * 64.0).round().clamp(0.0, 255.0) as u32
+                        });
+                        layers.push(layer_id | (depth << 20));
                     }
                     if x < n && y < n {
                         let a = first + (y * stride + x) as u32;
@@ -650,6 +684,20 @@ mod tests {
             layers: Vec::new(),
             indices: vec![0, 1, 2, 1, 3, 2],
         }
+    }
+
+    #[test]
+    fn local_waterline_tracks_elevation_and_preserves_layer_identity() {
+        let mut native = saddle();
+        native.overlay_kind[0] = 2;
+        native.overlay = vec![0., -0.5, -0.5, -1.];
+        let surface = Surface::sample(&native, 2., 1).unwrap();
+        let mut draw = tile();
+        let id = 0x8001_0003;
+        draw.layers.push(id);
+        let mesh = surface.mesh(&draw);
+        let Some(VertexAttributeValues::Uint32(bits)) = mesh.attribute(crate::look::TERRAIN_LAYER) else { panic!() };
+        assert_eq!([bits[0], bits[4], bits[8]], [id, id | (32 << 20), id | (64 << 20)]);
     }
 
     #[test]

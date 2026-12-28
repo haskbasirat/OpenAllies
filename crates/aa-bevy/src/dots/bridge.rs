@@ -87,8 +87,8 @@ pub struct ExtractedDotsDelta {
     pub resident_instances: u32,
     /// Appended mesh geometry chunks for the mega-buffer.
     pub pending_meshes: Vec<PendingMeshUpload>,
-    /// Newly registered or updated textures (`index -> AssetId<Image>`).
-    pub texture_table: Option<Vec<AssetId<Image>>>,
+    /// One texture pair per draw slot, in diffuse and surface order.
+    pub texture_table: Option<Vec<[AssetId<Image>; 2]>>,
     /// Full material table snapshot only when materials were added/changed.
     pub materials_snapshot: Option<Vec<GpuMaterial>>,
     /// Dirty instance ranges to upload via `queue.write_buffer`.
@@ -116,8 +116,8 @@ pub struct DotsSceneBridge {
     pending_meshes: Vec<PendingMeshUpload>,
 
     /// Registered diffuse textures (`texture_index -> AssetId<Image>`).
-    textures: Vec<AssetId<Image>>,
-    texture_by_asset: HashMap<AssetId<Image>, u32>,
+    textures: Vec<[AssetId<Image>; 2]>,
+    texture_by_asset: HashMap<[AssetId<Image>; 2], u32>,
     textures_dirty: bool,
 
     /// Registered materials (`DotsMaterialId(0)` is always the built-in `ShadowOnly` material).
@@ -366,10 +366,12 @@ impl DotsSceneBridge {
         Some(id)
     }
 
-    fn register_texture(&mut self, asset_id: Option<AssetId<Image>>) -> u32 {
-        let Some(id) = asset_id else {
+    fn register_texture(&mut self, asset_id: Option<AssetId<Image>>, detail: Option<AssetId<Image>>) -> u32 {
+        let Some(diffuse) = asset_id else {
             return NO_TEXTURE;
         };
+        // Reuse the diffuse view for materials without a surface map.
+        let id = [diffuse, detail.unwrap_or(diffuse)];
         if let Some(&idx) = self.texture_by_asset.get(&id) {
             return idx;
         }
@@ -391,7 +393,10 @@ impl DotsSceneBridge {
         {
             return id;
         }
-        let tex_idx = self.register_texture(mat.base.base_color_texture.as_ref().map(Handle::id));
+        let tex_idx = self.register_texture(
+            mat.base.base_color_texture.as_ref().map(Handle::id),
+            mat.extension.detail.as_ref().map(Handle::id),
+        );
         let double_sided = mat.base.double_sided || mat.base.cull_mode.is_none();
         let params = &mat.extension.params;
         let additive = matches!(mat.base.alpha_mode, AlphaMode::Add) || params.emissive.w > 0.5;
@@ -460,7 +465,7 @@ impl DotsSceneBridge {
             ambient: [params.ambient.x, params.ambient.y, params.ambient.z, opacity],
             diffuse: [params.diffuse.x, params.diffuse.y, params.diffuse.z, alpha_func],
             emissive: [params.emissive.x, params.emissive.y, params.emissive.z, alpha_threshold],
-            shadow: [params.shadow.x, params.shadow.y, params.shadow.z, 1.0],
+            shadow: params.shadow.to_array(),
             tex_info: [tex_idx, 0, mflags, pso_bucket as u32],
         };
 
@@ -489,7 +494,7 @@ impl DotsSceneBridge {
         {
             return id;
         }
-        let tex_idx = self.register_texture(mat.base_color_texture.as_ref().map(Handle::id));
+        let tex_idx = self.register_texture(mat.base_color_texture.as_ref().map(Handle::id), None);
         let linear = mat.base_color.to_linear();
         let (pso_bucket, alpha_func, alpha_threshold, is_mask) = match mat.alpha_mode {
             AlphaMode::Mask(cut) => (MainPsoBucket::MaskDouble, 7.0f32, cut, true),

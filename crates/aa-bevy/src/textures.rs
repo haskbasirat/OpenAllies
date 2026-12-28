@@ -222,7 +222,7 @@ fn load_for_biome(store: &AssetStore, url: &str, kind: Kind, subfolder: &str) ->
     Ok(texture_image(width, height, data, levels, kind))
 }
 
-fn append_box_mips(data: &mut Vec<u8>, width: u32, height: u32) -> u32 {
+pub(crate) fn append_box_mips(data: &mut Vec<u8>, width: u32, height: u32) -> u32 {
     let mut levels = 1;
     let (mut w, mut h) = (width, height);
     let mut level = data.clone();

@@ -349,6 +349,25 @@ mod tests {
     }
 
     #[test]
+    fn surface_maps_share_a_draw_slot_with_their_diffuse() {
+        let mut bridge = DotsSceneBridge::default();
+        let diffuse: Handle<Image> = bevy::asset::uuid_handle!("0837dd73-d07b-4f9d-b2ab-5791f4be1727");
+        let detail: Handle<Image> = bevy::asset::uuid_handle!("f377ccb1-6db1-44c4-8743-42230fc3a617");
+        let id: AssetId<OriginalMaterial> = bevy::asset::uuid_handle!("72415ed3-34dc-4f9a-8072-44b88089819f").id();
+        let m = aa_assets::Material {
+            texture: Some("/Doodads/Temperate/Trees.png".into()),
+            ..Default::default()
+        };
+        let mat = crate::look::surface::material(&m, Some(diffuse.clone()), Some(detail.clone()));
+        let slot = bridge.register_original_material(id, &mat);
+        let delta = bridge.take_delta(true, false);
+        assert_eq!(delta.texture_table.unwrap(), vec![[diffuse.id(), detail.id()]]);
+        let record = delta.materials_snapshot.unwrap()[slot.0 as usize];
+        assert_eq!(record.tex_info[0], 0);
+        assert_eq!(record.shadow[3], 3.0);
+    }
+
+    #[test]
     fn frustum_sphere_culling_and_bounding_sphere_math() {
         // Unit cube centered at origin -> center (0,0,0), radius sqrt(3).
         let cube = [
@@ -421,6 +440,12 @@ mod tests {
                 && vk.compute_supported
                 && vk.vertex_storage_supported
         );
+
+        // A single full array would fit, but two would overflow the device.
+        let mut constrained = desktop_limits.clone();
+        constrained.max_binding_array_elements_per_shader_stage = MAX_BINDLESS_TEXTURES;
+        let caps = DotsCapabilities::detect(full_features, &constrained, full_downlevel, false, false);
+        assert_eq!(caps.texture_tier, TextureBindingTier::PerTextureBatched);
 
         // 2. Desktop DX12: excludes MDI_COUNT (wgpu#7974) -> MultiDrawIndirect + BindlessArray.
         let dx12 = DotsCapabilities::detect(full_features, &desktop_limits, full_downlevel, true, false);

@@ -724,7 +724,7 @@ pub struct AnimModel {
     pub src: Vec<(Option<String>, aa_assets::Material)>,
 }
 
-type Decoded = (Vec<(Vec<Mesh>, aa_assets::Material, Option<Image>)>, usize, bool, f32);
+type Decoded = (Vec<(Vec<Mesh>, aa_assets::Material, Option<(Image, Option<Image>)>)>, usize, bool, f32);
 
 enum Slot {
     Loading(Arc<std::sync::Mutex<Option<Option<Decoded>>>>),
@@ -801,7 +801,11 @@ impl AnimatedModels {
                 let mut parts = Vec::with_capacity(groups.len());
                 for (rep, members) in groups {
                     let rep_mat = &meshes[rep].material;
-                    let texture = rep_mat.texture.as_ref().and_then(|t| crate::textures::load(&store, t, crate::scene::kind(rep_mat, team)).ok());
+                    let texture = rep_mat.texture.as_ref().and_then(|t| {
+                        let image = crate::textures::load(&store, t, crate::scene::kind(rep_mat, team)).ok()?;
+                        let detail = crate::look::surface::bake(t, &image);
+                        Some((image, detail))
+                    });
                     let any_anim = members.iter().any(|&i| baked.as_ref().and_then(|b| b.parts.get(i)).and_then(|p| p.frames.as_ref()).is_some());
                     let out_frames = if any_anim { frame_total } else { 1 };
                     let mut total_verts = 0usize;
@@ -865,8 +869,10 @@ impl AnimatedModels {
                 parts: list
                     .into_iter()
                     .map(|(frames, material, image)| {
-                        let texture = image.map(|i| images.add(i));
-                        AnimPart::from_meshes(frames, materials.add(crate::scene::standard(&material, texture)))
+                        let (texture, detail) = image.map_or((None, None), |(i, map)| {
+                            (Some(images.add(i)), map.map(|m| images.add(m)))
+                        });
+                        AnimPart::from_meshes(frames, materials.add(crate::look::surface::material(&material, texture, detail)))
                     })
                     .collect(),
                 frames,

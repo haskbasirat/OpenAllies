@@ -56,7 +56,7 @@ pub fn register_shaders(app: &mut App) {
     );
     let _ = shaders.insert(
         DOTS_INSTANCED_SHADER.id(),
-        Shader::from_wesl(include_str!("instanced.wesl"), "aa_bevy/dots/instanced.wesl"),
+        Shader::from_wesl(concat!(include_str!("instanced.wesl"), "\n", include_str!("../atmosphere.wesl"), "\n", include_str!("../look/surface.wesl")), "aa_bevy/dots/instanced.wesl"),
     );
     let _ = shaders.insert(
         DOTS_PREPASS_SHADER.id(),
@@ -407,7 +407,7 @@ pub struct DotsGpuState {
     pub batch_offset_stride: u32,
     pub batch_offset_generation: u64,
     // Diffuse texture table & cached bind groups.
-    pub texture_assets: Vec<AssetId<Image>>,
+    pub texture_assets: Vec<[AssetId<Image>; 2]>,
     pub texture_ready: Vec<bool>,
     pub all_textures_ready: bool,
     pub bindless_texture_bg: Option<BindGroup>,
@@ -637,19 +637,21 @@ pub fn init_dots_pipelines(
         TextureBindingTier::BindlessArray { max_textures } => NonZeroU32::new(max_textures),
         TextureBindingTier::PerTextureBatched => None,
     };
-    let texture_entries = [
-        BindGroupLayoutEntry {
-            binding: 0,
-            visibility: ShaderStages::FRAGMENT,
-            ty: BindingType::Texture {
-                sample_type: TextureSampleType::Float { filterable: true },
-                view_dimension: TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: tex_count,
+    let image_entry = |binding| BindGroupLayoutEntry {
+        binding,
+        visibility: ShaderStages::FRAGMENT,
+        ty: BindingType::Texture {
+            sample_type: TextureSampleType::Float { filterable: true },
+            view_dimension: TextureViewDimension::D2,
+            multisampled: false,
         },
+        count: tex_count,
+    };
+    let texture_entries = [
+        image_entry(0),
         sampler(SamplerBindingType::Filtering).build(1, ShaderStages::FRAGMENT),
         sampler(SamplerBindingType::Filtering).build(2, ShaderStages::FRAGMENT),
+        image_entry(3),
     ];
     let texture_layout_desc =
         BindGroupLayoutDescriptor::new("dots_texture_layout", &texture_entries);

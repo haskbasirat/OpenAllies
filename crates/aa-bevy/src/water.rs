@@ -219,6 +219,9 @@ struct Batch {
     material: usize,
     positions: Vec<[f32; 3]>,
     colors: Vec<[f32; 4]>,
+    // Signed metres to the bed. The legacy tint curve can flatten to a
+    // constant, so its alpha is not a reliable estimate of depth.
+    depths: Vec<[f32; 2]>,
     uvs: Vec<[f32; 2]>,
     indices: Vec<u32>,
     spans: Vec<CellSpan>,
@@ -231,6 +234,7 @@ impl Batch {
         mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0f32, 1.0, 0.0]; self.positions.len()]);
         mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, self.uvs.clone());
         mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, self.colors.clone());
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, self.depths.clone());
         mesh.insert_indices(Indices::U32(self.indices.clone()));
         mesh
     }
@@ -243,14 +247,14 @@ pub struct Water {
     batches: Vec<Batch>,
 }
 
-/// (surface height, colour on the shader's linear scale) of a point on the native ground.
-fn vertex(native: &NativeTerrain, curve: &[[f32; 5]], x: f32, y: f32) -> (f32, [f32; 4]) {
+/// (surface height, colour on the shader's linear scale, signed depth) of a point on the native ground.
+fn vertex(native: &NativeTerrain, curve: &[[f32; 5]], x: f32, y: f32) -> (f32, [f32; 4], f32) {
     // 0x736AB0: the unstored 0x550210 minus 0.5, stored; depth = that minus 0x4F0E50(0x122).
     let height = native.base_height(x, y) - 0.5;
     let depth = height - native.ground(x, y);
     // The view's thread runs at PC24 (research/phase8-tick/fpu-precision.md).
     let [r, g, b, a] = depth_color(curve, depth, Precision::Single24).unwrap_or([0.0; 4]);
-    (height, [r, g, b, a])
+    (height, [r, g, b, a], depth)
 }
 
 /// The water of this map, and the texture frames it needs.
@@ -268,7 +272,7 @@ pub fn build(store: &AssetStore, map: &TerrainMap, native: Option<&NativeTerrain
     let mut materials: Vec<Material> = Vec::new();
     let mut material_of: HashMap<String, Option<usize>> = HashMap::new();
     let mut batches: BTreeMap<(usize, usize, usize), Batch> = BTreeMap::new();
-    let mut corners: HashMap<(u32, u32, usize), (f32, [f32; 4])> = HashMap::new();
+    let mut corners: HashMap<(u32, u32, usize), (f32, [f32; 4], f32)> = HashMap::new();
     for y in 0..height {
         for x in 0..width {
             let Some([tx, ty]) = selected_cell([x, y], [width, height], |[nx, ny]| terrain_at(nx, ny).is_some()) else { continue };
@@ -300,14 +304,15 @@ pub fn build(store: &AssetStore, map: &TerrainMap, native: Option<&NativeTerrain
             } else {
                 (regular_cell(x, y, cell).to_vec(), REGULAR_INDICES.to_vec())
             };
-            let batch = batches.entry((y / BATCH_CELLS, x / BATCH_CELLS, material)).or_insert_with(|| Batch { material, positions: Vec::new(), colors: Vec::new(), uvs: Vec::new(), indices: Vec::new(), spans: Vec::new() });
+            let batch = batches.entry((y / BATCH_CELLS, x / BATCH_CELLS, material)).or_insert_with(|| Batch { material, positions: Vec::new(), colors: Vec::new(), depths: Vec::new(), uvs: Vec::new(), indices: Vec::new(), spans: Vec::new() });
             let start = batch.positions.len() as u32;
             let curve = &materials[material].curve;
             for &[wx, wy] in &points {
                 // Shared corners: the extended arithmetic once.
-                let (z, color) = *corners.entry((wx.to_bits(), wy.to_bits(), material)).or_insert_with(|| vertex(native, curve, wx, wy));
+                let (z, color, depth) = *corners.entry((wx.to_bits(), wy.to_bits(), material)).or_insert_with(|| vertex(native, curve, wx, wy));
                 batch.positions.push(aa_assets::native_to_render([wx, wy, z]));
                 batch.colors.push(color);
+                batch.depths.push([depth, 0.0]);
                 batch.uvs.push([(wx - (x / cells_per_block) as f32 * block) / block, (wy - (y / cells_per_block) as f32 * block) / block]);
             }
             batch.indices.extend(order.into_iter().map(|i| start + i));
@@ -471,9 +476,10 @@ pub fn follow_ground(
                 }
                 for i in span.first..span.first + span.count {
                     let p = batch.positions[i as usize];
-                    let (z, color) = vertex(native, &curves[batch.material], p[0], -p[2]);
+                    let (z, color, depth) = vertex(native, &curves[batch.material], p[0], -p[2]);
                     batch.positions[i as usize][1] = z;
                     batch.colors[i as usize] = color;
+                    batch.depths[i as usize] = [depth, 0.0];
                 }
                 touched = true;
             }

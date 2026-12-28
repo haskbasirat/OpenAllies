@@ -84,6 +84,7 @@ struct TerrainVertexOutput {
     @location(2) uv: vec2<f32>,
     @location(3) uv_b: vec2<f32>,
     @location(4) @interpolate(flat) layer: u32,
+    @location(5) water_depth: f32,
 };
 
 @vertex
@@ -96,7 +97,10 @@ fn vertex(input: TerrainVertexInput) -> TerrainVertexOutput {
     out.world_normal = mesh_functions::mesh_normal_local_to_world(input.normal, input.instance_index);
     out.uv = input.uv;
     out.uv_b = input.uv_b;
-    out.layer = input.layer;
+    // The array and material IDs are constant per tile. The signed water
+    // depth varies per corner and follows the rendered terrain triangles.
+    out.layer = input.layer & 0x800fffffu;
+    out.water_depth = f32((input.layer >> 20u) & 0xffu) / 64.0 - 0.5;
     return out;
 }
 
@@ -209,6 +213,21 @@ fn eval_terrain_dynamic_lights(
     return accum;
 }
 
+// C1 value noise in metres. Hash all four corners together, using wrapping
+// integer arithmetic so the pattern stays stable when the camera moves.
+fn soil_noise(p: vec2<f32>) -> f32 {
+    let ij = bitcast<vec2<u32>>(vec2<i32>(floor(p)));
+    let seed = ij.x * 1597334677u + ij.y * 3812015801u;
+    var k = vec4<u32>(seed) + vec4<u32>(0u, 1597334677u, 3812015801u, 1114383182u);
+    k = (k ^ (k >> vec4<u32>(16u))) * 2246822519u;
+    k = (k ^ (k >> vec4<u32>(13u))) * 3266489917u;
+    let values = vec4<f32>(k) * (1.0 / 4294967296.0);
+    let f = fract(p);
+    let t = f * f * (3.0 - 2.0 * f);
+    let rows = mix(values.xz, values.yw, t.x);
+    return mix(rows.x, rows.y, t.y) - 0.5;
+}
+
 @fragment
 fn fragment(in: TerrainVertexOutput) -> @location(0) vec4<f32> {
     let dx = dpdx(in.uv);
@@ -217,7 +236,7 @@ fn fragment(in: TerrainVertexOutput) -> @location(0) vec4<f32> {
     let dpdy_w = dpdy(in.world_position.xyz);
 
     let is_b = (in.layer & 0x80000000u) != 0u;
-    let layer_idx = in.layer & 0x7fffffffu;
+    let layer_idx = in.layer & 0xffffu;
     var base: vec4<f32>;
     if params.cloud.z > 1.5 {
         let dims = vec2<u32>(terrain_pool[0], terrain_pool[1]);
@@ -267,10 +286,47 @@ fn fragment(in: TerrainVertexOutput) -> @location(0) vec4<f32> {
         cloud_srgb = textureSample(cloud_texture, cloud_sampler, cloud_uv).rgb;
     }
 
+    // Layer masks and the original UVs stay in map space. Offset the second
+    // diffuse sample at an oblique angle, so repeats never line up. Leave
+    // authored directional features (crop rows, roads, paving) in place.
+    let kind = (in.layer >> 16u) & 15u;
+    let modern_on = (modern.flags.x & GFX_FLAG_MODERN) != 0u;
+    let quality = modern.flags.y;
+    var broad_noise = 0.0;
+    var clumps = 0.0;
+    var relief = 0.0;
+    if modern_on && quality > 0u {
+        let field = vec2<f32>(0.82 * ground.x - 0.57 * ground.y, 0.57 * ground.x + 0.82 * ground.y);
+        broad_noise = soil_noise(field * 0.057);
+        if quality >= 2u {
+            clumps = soil_noise(ground * 0.29 + vec2<f32>(broad_noise * 2.2));
+            if (kind >= 1u && kind <= 5u) || kind >= 8u {
+                let rot = mat2x2<f32>(vec2<f32>(0.87, 0.71), vec2<f32>(-0.71, 0.87));
+                let uv = rot * in.uv + vec2<f32>(0.41, 0.27) + vec2<f32>(broad_noise, clumps) * 0.084;
+                var other: vec4<f32>;
+                if is_b {
+                    other = textureSampleGrad(diffuse_texture_b, diffuse_sampler_b, uv, layer_idx, rot * dx, rot * dy);
+                } else {
+                    other = textureSampleGrad(diffuse_texture, diffuse_sampler, uv, layer_idx, rot * dx, rot * dy);
+                }
+                let weight = 0.15 + 0.62 * smoothstep(-0.38, 0.38, clumps + broad_noise * 0.5);
+                base = vec4<f32>(mix(base.rgb, other.rgb, weight), base.a);
+            }
+        }
+        if quality >= 3u {
+            // Elongated drifts on sand and snow, tuft-sized relief in grass.
+            // Kill subpixel frequencies before they can shimmer during a pan.
+            let drift = kind == 3u || kind == 4u;
+            let scale = select(vec2<f32>(2.8, 2.1), vec2<f32>(0.55, 2.4), drift);
+            let footprint = max(length(dpdx_w), length(dpdy_w));
+            relief = soil_noise(field * scale + vec2<f32>(clumps * 2.7)) * (1.0 - smoothstep(0.08, 0.24, footprint));
+        }
+    }
     let surf_srgb = base.rgb * detail_mul;
     let surf_luma = dot(surf_srgb, vec3<f32>(0.299, 0.587, 0.114));
-    let dl_dx = dpdx(surf_luma);
-    let dl_dy = dpdy(surf_luma);
+    let height_signal = surf_luma + 0.15 * relief + 0.08 * clumps;
+    let dl_dx = dpdx(height_signal);
+    let dl_dy = dpdy(height_signal);
 
     let n_geom = normalize(in.world_normal);
     var sun_ambient = view_bindings::lights.ambient_color.rgb;
@@ -297,45 +353,84 @@ fn fragment(in: TerrainVertexOutput) -> @location(0) vec4<f32> {
 
     let fog_keep = 1.0 - fog_at(in.world_position.xyz);
 
-    // =========================================================================
-    // MODERN UNREAL-LEVEL TERRAIN PBR + MICRO-NORMALS + DYNAMIC LIGHTS + HAZE
-    // =========================================================================
-    if (modern.flags.x & GFX_FLAG_MODERN) != 0u {
+    if modern_on {
         let cam_vec = modern.camera_pos_time.xyz - in.world_position.xyz;
         let cam_dist = length(cam_vec);
         let v = cam_vec / max(cam_dist, 0.001);
         let night_f = modern.sun_tint_night.w;
 
-        let micro_fade = (1.0 - smoothstep(42.0, 145.0, cam_dist)) * (modern.material_tune.x * 1.15);
+        let forest = select(0.0, 1.0, kind == 2u);
+        let meadow = select(0.0, 1.0, kind == 1u || kind == 2u);
+        let snow = select(0.0, 1.0, kind == 3u);
+        let sand = select(0.0, 1.0, kind == 4u || kind == 8u);
+        let earth = select(0.0, 1.0, kind == 5u || kind == 6u);
+
+        // Lighter raised material breaks up the edges of the original mask.
+        // Mask endpoints are fixed so a transition cannot bleed onto its
+        // neighbours or change which tile the map depicts.
+        if params.flags.x > 0.5 && quality >= 1u {
+            let height_bias = (height_signal - 0.50) * 0.24 + clumps * 0.18 + relief * 0.16;
+            let edge = base.a * (1.0 - base.a);
+            base.a = clamp(base.a + edge * (height_bias * 4.0 + (base.a - 0.5) * 0.8), 0.0, 1.0);
+        }
+
+        // Damp sediment at the local waterline and in darker depressions in
+        // earthen tracks. Snow stays bright away from the immediate shore.
+        let shore = smoothstep(-0.37, 0.015, in.water_depth - 0.11 * clumps - 0.08 * relief);
+        let ruts = earth * (1.0 - smoothstep(0.22, 0.49, height_signal)) * (0.36 - broad_noise * 0.42);
+        let wetness = max(shore, ruts);
+        let micro_fade = (1.0 - smoothstep(37.0, 150.0, cam_dist)) * modern.material_tune.x
+            * (0.78 - 0.20 * snow - 0.13 * sand - 0.22 * wetness);
         let n = perturb_terrain_normal(n_geom, dpdx_w, dpdy_w, dl_dx, dl_dy, micro_fade);
 
-        let albedo = to_linear(surf_srgb);
+        // Foliage changes hue across dry and moist patches. Reduce the
+        // green spike in grass without desaturating other terrain types.
+        let variation = broad_noise + 0.51 * clumps + 0.24 * relief;
+        let dry = smoothstep(-0.23, 0.48, variation);
+        let grass_tint = mix(vec3<f32>(0.79, 0.84, 0.78), vec3<f32>(1.0, 0.91, 0.82), dry);
+        let grass = mix(surf_srgb, vec3<f32>(surf_luma), 0.19) * grass_tint;
+        var pigment = mix(surf_srgb, grass, meadow);
+        pigment *= 1.0 - 0.10 * forest;
+        // Preserve the value range of pale terrain under the warm sun.
+        // Exposed sand catches ochre light, ice in hollows reflects the sky.
+        let dune = mix(vec3<f32>(0.93, 0.80, 0.67), vec3<f32>(1.02, 0.96, 0.85), dry);
+        pigment *= mix(vec3<f32>(1.0), dune, sand);
+        let frost = mix(vec3<f32>(0.76, 0.86, 0.98), vec3<f32>(0.99, 1.00, 1.02), dry);
+        pigment *= mix(vec3<f32>(1.0), frost, snow);
+        if kind == 9u {
+            pigment *= mix(vec3<f32>(0.76, 0.74, 0.71), vec3<f32>(0.98, 0.95, 0.90), dry);
+        }
+        if kind == 7u {
+            pigment *= mix(vec3<f32>(0.70, 0.74, 0.67), vec3<f32>(1.04, 0.94, 0.76), dry);
+        }
+        let mottling = 0.21 - 0.10 * meadow - 0.12 * snow - 0.09 * sand;
+        pigment *= 1.0 + variation * mottling;
+        pigment *= mix(vec3<f32>(1.0), vec3<f32>(0.77, 0.73, 0.68), wetness);
+        let albedo = to_linear(pigment);
         // Gentle cloud-shadow modulation (avoid harsh dark blotches when converted to linear).
         let cloud_lin = mix(vec3<f32>(0.62), vec3<f32>(1.0), cloud_srgb);
-        // Subtle wetness near low elevations + snow/sand micro-glint variation.
-        let rough = clamp(0.86 - smoothstep(0.58, 0.94, surf_luma) * 0.14 - (1.0 - n_geom.y) * 0.08, 0.60, 0.92);
+        let dry_rough = 0.84 + 0.07 * meadow - 0.14 * snow - 0.07 * sand;
+        let rough = clamp(mix(dry_rough, 0.38, wetness) + relief * 0.1 - (surf_luma - 0.5) * 0.11, 0.32, 0.96);
 
-        let sun_rad = to_linear(clamp(sun_diffuse, vec3<f32>(0.0), vec3<f32>(1.0))) * modern.sun_tint_night.rgb * (3.40 - night_f * 2.05);
+        let sun_rad = to_linear(clamp(sun_diffuse, vec3<f32>(0.0), vec3<f32>(1.0))) * modern.sun_tint_night.rgb * (3.55 - night_f * 1.86) * cloud_light(in.world_position.xyz);
         let ndl = max(dot(n, to_sun), 0.0);
         let soft_vis = select(select(1.0, 0.0, lit_shadow < 0.5), clamp(lit_shadow, 0.0, 1.0), (modern.flags.x & GFX_FLAG_SOFT_SHADOWS) != 0u);
-        let shadow_tint = mix(vec3<f32>(0.24, 0.29, 0.39), vec3<f32>(1.0), soft_vis);
-        let spec = ggx_spec(n, v, to_sun, rough) * 0.38;
+        let shadow_tint = mix(vec3<f32>(0.06, 0.09, 0.14), vec3<f32>(1.0), soft_vis);
+        let spec = ggx_spec(n, v, to_sun, rough) * (0.32 + 0.46 * wetness + 0.14 * snow);
         let direct = (albedo / PI + vec3<f32>(spec)) * sun_rad * ndl * shadow_tint * cloud_lin;
 
         let hemi_t = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
         let amb_luma = clamp(dot(sun_ambient, vec3<f32>(0.3333)), 0.25, 1.2);
         let hemi_gi = mix(modern.ground_bounce.rgb, modern.sky_zenith.rgb, hemi_t) * (0.68 + 0.38 * amb_luma);
-        let indirect = albedo * hemi_gi * (0.62 + 0.38 * soft_vis) * mix(vec3<f32>(0.84), vec3<f32>(1.0), cloud_lin);
+        let indirect = albedo * hemi_gi * (0.84 + 0.16 * soft_vis) * mix(vec3<f32>(0.84), vec3<f32>(1.0), cloud_lin);
 
         let dyn_lights = eval_terrain_dynamic_lights(in.world_position.xyz, n, v, albedo, rough);
-        var hdr = direct + indirect + dyn_lights;
-
-        if (modern.flags.x & GFX_FLAG_ATMOSPHERE) != 0u {
-            let haze = clamp(1.0 - exp(-max(cam_dist - 42.0, 0.0) * modern.sky_horizon.w), 0.0, 0.55);
-            let mie = pow(max(dot(-v, to_sun), 0.0), 6.0) * 0.25 * (1.0 - night_f * 0.85);
-            let haze_col = modern.sky_horizon.rgb + modern.sun_tint_night.rgb * mie;
-            hdr = mix(hdr, haze_col, haze);
-        }
+        // A thin film reflects the sky at grazing angles. Retain the
+        // sediment colour underneath even where the bank is fully wet.
+        let grazing = 1.0 - clamp(dot(n, v), 0.0, 1.0);
+        let film = wetness * (0.034 + 0.32 * grazing * grazing * grazing);
+        let reflected = modern.sky_zenith.rgb * film * (0.54 + 0.46 * soft_vis);
+        let hdr = aerial_light(direct + indirect + reflected + dyn_lights, in.world_position.xyz, v, to_sun, cam_dist);
 
         let fog_lin = to_linear(vec3<f32>(fog_keep));
         return vec4<f32>(hdr * fog_lin, select(1.0, base.a, params.flags.x > 0.5));

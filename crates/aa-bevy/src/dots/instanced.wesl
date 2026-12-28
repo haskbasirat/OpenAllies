@@ -115,6 +115,10 @@ struct BatchBaseOffsetUniform {
 @group(2) @binding(0) var diffuse_texture: texture_2d<f32>;
 @group(2) @binding(1) var repeat_sampler: sampler;
 @group(2) @binding(2) var clamp_sampler: sampler;
+@if(BINDLESS_TEXTURES)
+@group(2) @binding(3) var surface_textures: binding_array<texture_2d<f32>>;
+@if(!BINDLESS_TEXTURES)
+@group(2) @binding(3) var surface_texture: texture_2d<f32>;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
@@ -486,57 +490,25 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @locatio
         let cam_vec = modern.camera_pos_time.xyz - in.world_position;
         let cam_dist = length(cam_vec);
         let v = cam_vec / max(cam_dist, 0.001);
-        let night_f = modern.sun_tint_night.w;
-
-        let micro_fade = (1.0 - smoothstep(45.0, 145.0, cam_dist)) * modern.material_tune.x;
-        let n = perturb_micro_normal(n_geom, dpdx_w, dpdy_w, dl_dx, dl_dy, micro_fade);
-
-        let albedo_srgb = base.rgb * clamp(mat.diffuse.rgb * inst.tint_mul.rgb, vec3<f32>(0.05), vec3<f32>(1.0));
-        let albedo = to_linear(albedo_srgb);
-
-        // Metallic glint on vehicles/tanks/barrels vs matte cloth/brick/foliage.
-        let cmax = max(albedo_srgb.r, max(albedo_srgb.g, albedo_srgb.b));
-        let cmin = min(albedo_srgb.r, min(albedo_srgb.g, albedo_srgb.b));
-        let sat = (cmax - cmin) / max(cmax, 0.001);
-        let metallic = clamp((0.30 - sat) * 1.45, 0.0, 1.0)
-            * smoothstep(0.12, 0.52, base_luma)
-            * (1.0 - smoothstep(0.65, 0.90, base_luma))
-            * 0.38;
-        let rough = clamp(0.74 - metallic * 0.90 - smoothstep(0.55, 0.95, base_luma) * 0.14, 0.32, 0.86);
-        let f0 = mix(vec3<f32>(0.04), albedo, metallic);
-
-        let sun_rad = to_linear(clamp(sun_diffuse, vec3<f32>(0.0), vec3<f32>(1.0))) * modern.sun_tint_night.rgb * (3.55 - night_f * 2.15);
-        let ndl_raw = dot(n, to_sun);
-        let ndl = max(ndl_raw, 0.0);
-        let ndl_wrap = max((ndl_raw + 0.16) / 1.16, 0.0) * (1.0 - metallic);
-        let soft_vis = select(select(1.0, 0.0, lit_shadow < 0.5), clamp(lit_shadow, 0.0, 1.0), soft_shadows);
-        let shadow_tint = mix(vec3<f32>(0.24, 0.29, 0.39), vec3<f32>(1.0), soft_vis);
-        let direct_spec = ggx_brdf(n, v, to_sun, f0, rough) * modern.material_tune.y * 0.58;
-        let direct = (albedo * ((1.0 - metallic) / PI) * mix(ndl, ndl_wrap, 0.35) + direct_spec * ndl) * sun_rad * shadow_tint;
-
-        let hemi_t = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
-        let amb_luma = clamp(dot(sun_ambient, vec3<f32>(0.3333)), 0.25, 1.2);
-        let hemi_gi = mix(modern.ground_bounce.rgb, modern.sky_zenith.rgb, hemi_t) * (0.72 + 0.42 * amb_luma);
-        let back_wrap = max(dot(n, -to_sun), 0.0) * 0.10 * modern.sky_zenith.rgb;
-        let ndv = max(dot(n, v), 0.0);
-        let env_fresnel = (f0 + (max(vec3<f32>(1.0 - rough), f0) - f0) * pow(1.0 - ndv, 4.5)) * (1.0 - rough * 0.65);
-        let env_refl = mix(modern.ground_bounce.rgb, modern.sky_horizon.rgb, clamp(reflect(-v, n).y * 0.5 + 0.5, 0.0, 1.0)) * env_fresnel * modern.material_tune.z * 0.48;
-        let indirect = albedo * (hemi_gi + back_wrap) * (0.62 + 0.38 * soft_vis) + env_refl;
-
-        let dyn_lights = eval_dynamic_lights(in.world_position, n, v, albedo, f0, rough, metallic);
-        let em_lin = to_linear(clamp(mat.emissive.rgb, vec3<f32>(0.0), vec3<f32>(1.0)));
-        let emissive = select(em_lin * albedo * 2.2, albedo * 2.6 + em_lin * 2.0, is_additive);
-
-        var hdr = select(direct + indirect + dyn_lights + emissive, emissive, is_additive);
+        var relief = vec4<f32>(0.0);
+        let has_map = mat.shadow.w > 1.5 && (mflags & MAT_FLAG_HAS_TEXTURE) != 0u;
+        if has_map && modern.flags.y > 0u {
+            @if(BINDLESS_TEXTURES)
+            relief = textureSampleGrad(surface_textures[mat.tex_info.x], repeat_sampler, in.uv, uv_dx, uv_dy);
+            @else
+            relief = textureSampleGrad(surface_texture, repeat_sampler, in.uv, uv_dx, uv_dy);
+        }
+        var hdr = model_lighting(
+            in.world_position, n_geom, v, cam_dist, to_sun, sun_diffuse, sun_ambient, lit_shadow, vec3<f32>(1.0),
+            dpdx_w, dpdy_w, in.uv, uv_dx, uv_dy, vec2<f32>(dl_dx, dl_dy), mat.diffuse.rgb * inst.tint_mul.rgb,
+            base, relief, select(1.0, mat.shadow.w, has_map), false, mat.emissive.rgb, is_additive,
+        );
         if inst.tint_lirp.a > 0.001 {
             hdr = mix(hdr, to_linear(inst.tint_lirp.rgb) * 1.4, inst.tint_lirp.a);
         }
 
-        if !is_additive && (modern.flags.x & GFX_FLAG_ATMOSPHERE) != 0u {
-            let haze = clamp(1.0 - exp(-max(cam_dist - 42.0, 0.0) * modern.sky_horizon.w), 0.0, 0.55);
-            let mie = pow(max(dot(-v, to_sun), 0.0), 6.0) * 0.25 * (1.0 - night_f * 0.85);
-            let haze_col = modern.sky_horizon.rgb + modern.sun_tint_night.rgb * mie;
-            hdr = mix(hdr, haze_col, haze);
+        if !is_additive {
+            hdr = aerial_light(hdr, in.world_position, v, to_sun, cam_dist);
         }
 
         let fog_lin = to_linear(vec3<f32>(fog_keep));

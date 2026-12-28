@@ -191,7 +191,7 @@ pub fn pack_terrain_arrays(draws: Vec<Draw>, images: &mut Vec<Texture>) -> Vec<D
         for (layer, (name, img)) in entries.iter().enumerate() {
             let Some(src) = img.data.as_deref() else { continue };
             data.extend_from_slice(src);
-            tex_to_array.insert(name.clone(), (array_idx, layer as u32));
+            tex_to_array.insert(name.clone(), (array_idx, layer as u32 | super::surface_bits(name)));
         }
         let mut array_img = Image::new_uninit(
             Extent3d { width: w, height: h, depth_or_array_layers: count },
@@ -474,6 +474,8 @@ mod tests {
         assert_eq!(out.len(), 5);
         assert_eq!(out[0].slot, 0);
         assert_eq!(out[0].layers.len(), 2);
+        assert_eq!(out[0].layers[0] >> 16, 1);
+        assert_eq!(out[0].layers[1] >> 16, 5);
         assert_eq!(out[1].slot, 0);
         assert!(out[1].array_tex.is_none());
         assert_eq!(out[2].overlay_order, 1);

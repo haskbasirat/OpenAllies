@@ -186,6 +186,7 @@ pub(crate) struct Loaded {
     /// The terrain's water, until `prepare_scene` draws it.
     water: Option<water::Water>,
     images: Option<Vec<((String, Kind), Image)>>,
+    surface_maps: Vec<((String, Kind), Image)>,
     failures: Vec<String>,
     hq_at: Vec2,
     focus: Option<Vec2>,
@@ -622,6 +623,7 @@ fn load(args: &Args, source: MapSource, setup: Option<aa_play::SkirmishSetup>, p
     };
     steps.mark("water");
     let (mut images, failures) = textures::decode_for_biome(&store, requests, subfolder.unwrap_or_default());
+    let surface_maps = look::surface::scene_maps(&images);
     steps.mark("textures");
     let terrain = terrain::batch_transitions(terrain, &mut images);
     let terrain = terrain::pack_terrain_arrays(terrain, &mut images);
@@ -651,6 +653,7 @@ fn load(args: &Args, source: MapSource, setup: Option<aa_play::SkirmishSetup>, p
         terrain,
         water: water_built,
         images: Some(images),
+        surface_maps,
         failures,
         hq_at,
         focus: args.focus,
@@ -1076,6 +1079,7 @@ fn prepare_scene(
         warn!("{f}");
     }
     let tex = tex.handles;
+    let surface_maps = textures::upload(std::mem::take(&mut loaded.surface_maps), Vec::new(), &mut images).handles;
     if let Some(water) = loaded.water.take() {
         let order = loaded.terrain.iter().map(|d| (d.slot as usize).max(d.overlay_order)).max().unwrap_or(0) + 1;
         water::spawn(&mut commands, water, &tex, order, &mut meshes, &mut materials, modern_water.as_deref_mut(), SceneEntity);
@@ -1124,7 +1128,12 @@ fn prepare_scene(
                 let mat_key = look::scenery_material_key(&m.material, texture.as_ref().map(Handle::id));
                 let handle = shared_mats
                     .entry(mat_key)
-                    .or_insert_with(|| materials.add(standard(&m.material, texture)))
+                    .or_insert_with(|| {
+                        let detail = m.material.texture.as_ref().and_then(|url| {
+                            surface_maps.get(&(url.clone(), kind(&m.material, NEUTRAL_TEAM))).cloned()
+                        });
+                        materials.add(look::surface::material(&m.material, texture, detail))
+                    })
                     .clone();
                 let is_blend = materials.get(&handle).is_some_and(|mat| matches!(mat.base.alpha_mode, AlphaMode::Blend));
                 (mi, handle, is_blend)

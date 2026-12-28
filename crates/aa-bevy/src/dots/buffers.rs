@@ -206,9 +206,11 @@ impl DotsCapabilities {
             | WgpuFeatures::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING
             | WgpuFeatures::PARTIALLY_BOUND_BINDING_ARRAY;
         let max_arr = limits.max_binding_array_elements_per_shader_stage;
-        let texture_tier = if features.contains(bindless_features) && max_arr >= 64 {
+        // Reserve one parallel descriptor array for the surface maps. On
+        // smaller devices prefer per-texture batching to losing diffuse slots.
+        let texture_tier = if features.contains(bindless_features) && max_arr >= MAX_BINDLESS_TEXTURES * 2 {
             TextureBindingTier::BindlessArray {
-                max_textures: max_arr.min(MAX_BINDLESS_TEXTURES),
+                max_textures: MAX_BINDLESS_TEXTURES,
             }
         } else {
             TextureBindingTier::PerTextureBatched
@@ -345,7 +347,7 @@ pub struct GpuMaterial {
     pub diffuse: [f32; 4],
     /// `rgb = emissive`, `w = alpha_threshold (0..1)`.
     pub emissive: [f32; 4],
-    /// `rgb = StencilShadowColorMultiplier`, `w = reserved`.
+    /// `rgb = StencilShadowColorMultiplier`, `w = surface type`.
     pub shadow: [f32; 4],
     /// `x = texture_index (or NO_TEXTURE)`, `y = sampler_id (0=repeat, 1=clamp)`, `z = mat_flags`, `w = pso_bucket`.
     pub tex_info: [u32; 4],

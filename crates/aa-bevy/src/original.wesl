@@ -151,22 +151,6 @@ fn perturb_micro_normal(
     return normalize(n - clamped * strength);
 }
 
-fn water_wave_normal(xz: vec2<f32>, t: f32) -> vec3<f32> {
-    let d1 = vec2<f32>(0.82, 0.57);
-    let d2 = vec2<f32>(-0.46, 0.89);
-    let d3 = vec2<f32>(0.29, -0.96);
-    let d4 = vec2<f32>(-0.91, -0.41);
-    let p1 = dot(xz, d1) * 1.45 + t * 1.65;
-    let p2 = dot(xz, d2) * 2.35 - t * 2.10;
-    let p3 = dot(xz, d3) * 4.10 + t * 3.05;
-    let p4 = dot(xz, d4) * 6.80 - t * 3.80;
-    let g = d1 * (cos(p1) * 0.048)
-          + d2 * (cos(p2) * 0.036)
-          + d3 * (cos(p3) * 0.022)
-          + d4 * (cos(p4) * 0.014);
-    return normalize(vec3<f32>(-g.x, 1.0, -g.y));
-}
-
 fn eval_dynamic_lights(
     world_pos: vec3<f32>,
     n: vec3<f32>,
@@ -267,6 +251,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 
     var base = pbr_input.material.base_color;
     // Uniform-control-flow derivatives for Modern micro-normal bump relief & terrain effects.
+    var model_uv = vec2<f32>(0.0);
+    @if(VERTEX_UVS_A) {
+        model_uv = in.uv;
+    }
+    let uv_dx = dpdx(model_uv);
+    let uv_dy = dpdy(model_uv);
     let dpdx_w = dpdx(in.world_position.xyz);
     let dpdy_w = dpdy(in.world_position.xyz);
     let ground_xy = vec2<f32>(in.world_position.x, -in.world_position.z);
@@ -292,6 +282,14 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             discard;
         }
         let mult = select(base.rgb, to_linear(base.rgb), look.flags.w > 0.5);
+        if (modern.flags.x & GFX_FLAG_MODERN) != 0u {
+            // The projected canopy is a density mask over lit terrain. Sky
+            // fill still reaches it, especially when several trees overlap.
+            let sun_fraction = mix(0.83, 0.51, modern.sun_tint_night.w);
+            let transmission = mix(vec3<f32>(1.0), mult, sun_fraction * vec3<f32>(1.02, 0.97, 0.84));
+            out.color = vec4<f32>(transmission, 1.0);
+            return out;
+        }
         out.color = vec4<f32>(mult, 1.0);
         return out;
     }
@@ -349,65 +347,52 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             @if(VERTEX_COLORS)
             if look.ground.z > 0.5 {
                 let t = modern.camera_pos_time.w;
-                let texel_srgb = base.rgb / max(in.color.rgb, vec3<f32>(0.0001));
-                let tex_luma = dot(texel_srgb, vec3<f32>(0.299, 0.587, 0.114));
+                // Use the bed height instead of the animated texture alpha
+                // for absorption. Preserve the source animation as a ripple.
+                var depth_m = in.color.a * 3.5;
+                @if(VERTEX_UVS_B)
+                depth_m = max(in.uv_b.x, 0.0);
                 let wave_n = water_wave_normal(in.world_position.xz, t);
-                let n_w = perturb_micro_normal(wave_n, dpdx_w, dpdy_w, dl_dx, dl_dy, 0.08);
-                let ndv = max(dot(n_w, v), 0.0);
+                let ripple = (1.0 - smoothstep(40.0, 105.0, cam_dist)) * 0.036;
+                let n_w = perturb_micro_normal(wave_n, dpdx_w, dpdy_w, dl_dx, dl_dy, ripple);
+                let ndv = clamp(dot(n_w, v), 0.0, 1.0);
                 let ndl = max(dot(n_w, to_sun), 0.0);
-
-                // Depth absorption gradient from vertex alpha + biome water curve.
-                let edge_feather = smoothstep(0.02, 0.38, base.a);
-                let depth_t = clamp(base.a * 1.25, 0.0, 1.0);
-                let shallow_col = to_linear(in.color.rgb * texel_srgb) * vec3<f32>(0.78, 1.08, 1.12);
-                let deep_col = to_linear(in.color.rgb) * vec3<f32>(0.10, 0.28, 0.42);
-                let water_body = mix(shallow_col, deep_col, pow(depth_t, 0.68));
-
-                // Sky + horizon + sun reflection via Schlick Fresnel.
+                let path = depth_m / max(ndv, 0.45);
+                let body_t = 1.0 - exp(-0.98 * path);
+                let shallow = vec3<f32>(0.070, 0.212, 0.172);
+                let deep = vec3<f32>(0.009, 0.072, 0.079);
+                let pigment = mix(shallow, deep, body_t) * (0.72 + in.color.rgb * 0.43);
+                let water_body = pigment * (0.93 + 0.24 * base_luma);
                 let refl = reflect(-v, n_w);
-                let sky_grad = mix(modern.sky_horizon.rgb, modern.sky_zenith.rgb * 1.55, clamp(refl.y * 1.8, 0.0, 1.0));
-                let fresnel = 0.03 + 0.97 * pow(1.0 - ndv, 4.2);
-                let sun_rad = to_linear(clamp(sun_diffuse, vec3<f32>(0.0), vec3<f32>(1.0))) * modern.sun_tint_night.rgb * (2.1 - night_f * 0.75);
-                let sun_glint = ggx_brdf(n_w, v, to_sun, vec3<f32>(0.04), 0.065) * sun_rad * ndl * 3.0 * lit_shadow;
-
-                // Dynamic night lamppost, headlight & explosion reflections shimmering on water.
+                let sky = mix(modern.sky_horizon.rgb, modern.sky_zenith.rgb, clamp(refl.y, 0.0, 1.0));
+                let fresnel = 0.047 + 0.87 * pow(1.0 - ndv, 3.6);
+                let visibility = cloud_light(in.world_position.xyz) * lit_shadow;
+                let sun_rad = to_linear(clamp(sun_diffuse, vec3<f32>(0.0), vec3<f32>(1.0))) * modern.sun_tint_night.rgb * visibility;
+                let sun_glint = ggx_brdf(n_w, v, to_sun, vec3<f32>(0.024), 0.21);
+                // The bright band around the horizon breaks into small
+                // glints where a crest turns toward the sky.
+                let ridge = dot(n_w.xz, v.xz) / max(length(v.xz), 0.01);
+                let crest = smoothstep(0.025, 0.205, ridge);
+                let glitter = smoothstep(0.12, 0.24, ridge) * smoothstep(0.02, 0.16, abs(n_w.z - n_w.x));
+                let glint = min(sun_glint * 2.1, vec3<f32>(2.8)) + vec3<f32>(crest * 0.053 + glitter * 0.47);
                 let dyn_water = eval_dynamic_lights(
-                    in.world_position.xyz, n_w, v, water_body * 0.5, vec3<f32>(0.04), 0.14, 0.0
+                    in.world_position.xyz, n_w, v, water_body * 0.5, vec3<f32>(0.024), 0.19, 0.0
                 );
-
-                // Subtle organic wave crest shimmer (smoothly feathered at shore, zero jagged stripes).
-                let w_pat = sin(in.world_position.x * 2.1 - in.world_position.z * 3.4 + t * 2.1)
-                          * cos(in.world_position.x * 4.7 + in.world_position.z * 2.9 - t * 1.7);
-                let shore_foam = smoothstep(0.36, 0.10, base.a) * smoothstep(0.04, 0.14, base.a);
-                let foam = shore_foam * smoothstep(0.15, 0.78, w_pat * 0.5 + 0.5 + tex_luma * 0.2) * 0.18 * (1.0 - night_f * 0.72);
-
-                let ambient_w = water_body * (modern.sky_zenith.rgb * 0.78 + modern.ground_bounce.rgb * 0.35 + sun_rad * (0.62 * ndl * lit_shadow + 0.22));
-                var hdr = mix(ambient_w, sky_grad * (0.98 - night_f * 0.30), fresnel * 0.76)
-                    + sun_glint
-                    + dyn_water
-                    + vec3<f32>(0.80, 0.88, 0.92) * foam;
-
-                // Atmospheric aerial perspective haze.
-                if (modern.flags.x & GFX_FLAG_ATMOSPHERE) != 0u {
-                    let haze = clamp(1.0 - exp(-max(cam_dist - 40.0, 0.0) * modern.sky_horizon.w), 0.0, 0.58);
-                    let mie = pow(max(dot(-v, to_sun), 0.0), 6.0) * 0.28 * (1.0 - night_f * 0.85);
-                    let haze_col = modern.sky_horizon.rgb + modern.sun_tint_night.rgb * mie;
-                    hdr = mix(hdr, haze_col, haze);
-                }
-
+                let foam_band = smoothstep(0.0, 0.08, depth_m) * (1.0 - smoothstep(0.12, 0.36, depth_m));
+                let foam = foam_band * smoothstep(-0.01, 0.15, n_w.z + base_luma * 0.10) * 0.42;
+                let ambient_w = water_body * (modern.sky_zenith.rgb * 0.78 + sun_rad * ndl * 0.86);
+                let scatter = mix(ambient_w, sky, fresnel) + dyn_water + glint * sun_rad * ndl;
+                let hdr = aerial_light(scatter + foam * sky, in.world_position.xyz, v, to_sun, cam_dist);
                 let fog_lin = to_linear(vec3<f32>(fog_keep));
-                let water_a = clamp((base.a * 1.10 + fresnel * 0.28) * edge_feather, 0.0, 0.94);
+                let edge = smoothstep(0.0, 0.28, depth_m + n_w.z * 0.18);
+                let water_a = edge * clamp(0.42 + body_t * 0.60 + fresnel * 0.24, 0.0, 0.985);
                 // Premultiplied output matches `look::water_material`'s `AlphaMode::Premultiplied`.
                 out.color = vec4<f32>(hdr * fog_lin * water_a, water_a);
                 return out;
             }
 
             // --- MODERN PBR MODELS, BUILDINGS, SCENERY & FALLBACK TERRAIN ---
-            let micro_fade = (1.0 - smoothstep(45.0, 145.0, cam_dist)) * modern.material_tune.x;
-            let n = perturb_micro_normal(n_geom, dpdx_w, dpdy_w, dl_dx, dl_dy, micro_fade);
-
-            // Base linear albedo with terrain detail/macro & cloud shadow support.
-            var albedo_srgb = base.rgb * clamp(look.diffuse.rgb, vec3<f32>(0.05), vec3<f32>(1.0));
+            var albedo_srgb = base.rgb;
             if look.ground.x > 0.0 && look.ground.y > 0.0 {
                 let detail = textureSampleGrad(detail_texture, detail_sampler, ground_xy * look.ground.x, g_dx * look.ground.x, g_dy * look.ground.x).rgb;
                 let macro_map = textureSampleGrad(macro_texture, macro_sampler, ground_xy * look.ground.y, g_dx * look.ground.y, g_dy * look.ground.y).rgb;
@@ -423,54 +408,16 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
                 let cloud_s = textureSampleGrad(cloud_texture, cloud_sampler, cloud_uv, g_dx * look.cloud.xy, g_dy * look.cloud.xy).rgb;
                 cloud_mul = mix(vec3<f32>(0.62), vec3<f32>(1.0), cloud_s);
             }
-            let albedo = to_linear(albedo_srgb);
-
-            // Physically-plausible roughness & metallic classification from surface chroma/luma.
-            let cmax = max(albedo_srgb.r, max(albedo_srgb.g, albedo_srgb.b));
-            let cmin = min(albedo_srgb.r, min(albedo_srgb.g, albedo_srgb.b));
-            let sat = (cmax - cmin) / max(cmax, 0.001);
-            let is_terrain = (look.ground.x > 0.0) || (look.ground.y > 0.0);
-            let metallic = select(
-                clamp((0.28 - sat) * 1.4, 0.0, 1.0) * smoothstep(0.14, 0.52, base_luma) * (1.0 - smoothstep(0.65, 0.90, base_luma)) * 0.34,
-                0.0,
-                is_terrain,
-            );
-            let rough = select(
-                clamp(0.76 - metallic * 0.85 - smoothstep(0.55, 0.95, base_luma) * 0.14, 0.34, 0.88),
-                clamp(0.84 - smoothstep(0.50, 0.95, base_luma) * 0.10, 0.68, 0.92),
-                is_terrain,
-            );
-            let f0 = mix(vec3<f32>(0.04), albedo, metallic);
-
-            // Direct sun PBR radiance (calibrated against /PI Lambertian BRDF & ACES Filmic).
-            let sun_rad = to_linear(clamp(sun_diffuse, vec3<f32>(0.0), vec3<f32>(1.0))) * modern.sun_tint_night.rgb * (3.55 - night_f * 2.15);
-            let ndl_raw = dot(n, to_sun);
-            let ndl = max(ndl_raw, 0.0);
-            let ndl_wrap = max((ndl_raw + 0.16) / 1.16, 0.0) * (1.0 - metallic);
-            let soft_vis = select(select(1.0, 0.0, lit_shadow < 0.5), clamp(lit_shadow, 0.0, 1.0), (modern.flags.x & GFX_FLAG_SOFT_SHADOWS) != 0u);
-            let shadow_tint = mix(vec3<f32>(0.24, 0.29, 0.39), vec3<f32>(1.0), soft_vis);
-            let direct_spec = ggx_brdf(n, v, to_sun, f0, rough) * modern.material_tune.y * 0.58;
-            let direct = (albedo * ((1.0 - metallic) / PI) * mix(ndl, ndl_wrap, 0.35) + direct_spec * ndl) * sun_rad * shadow_tint * cloud_mul;
-
-            // Hemisphere sky + ground indirect GI + subtle wrap fill on shaded faces.
-            let hemi_t = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
-            let amb_luma = clamp(dot(sun_ambient, vec3<f32>(0.3333)), 0.25, 1.2);
-            let hemi_gi = mix(modern.ground_bounce.rgb, modern.sky_zenith.rgb, hemi_t) * (0.72 + 0.42 * amb_luma);
-            let back_wrap = max(dot(n, -to_sun), 0.0) * 0.10 * modern.sky_zenith.rgb;
-            let ndv = max(dot(n, v), 0.0);
-            let env_fresnel = (f0 + (max(vec3<f32>(1.0 - rough), f0) - f0) * pow(1.0 - ndv, 4.5)) * (1.0 - rough * 0.65);
-            let env_refl = mix(modern.ground_bounce.rgb, modern.sky_horizon.rgb, clamp(reflect(-v, n).y * 0.5 + 0.5, 0.0, 1.0)) * env_fresnel * modern.material_tune.z * 0.46;
-            let indirect = albedo * (hemi_gi + back_wrap) * (0.62 + 0.38 * soft_vis) + env_refl;
-
-            // Real-time dynamic lampposts, building windows, vehicle headlights, fires & explosions!
-            let dyn_lights = eval_dynamic_lights(in.world_position.xyz, n, v, albedo, f0, rough, metallic);
-
-            // HDR emissive & additive glow (blooms cinematically under Bevy Bloom!).
             let is_add = look.emissive.w > 0.5;
-            let em_lin = to_linear(clamp(look.emissive.rgb, vec3<f32>(0.0), vec3<f32>(1.0)));
-            let emissive = select(em_lin * albedo * 2.2, albedo * 2.6 + em_lin * 2.0, is_add);
-
-            var hdr = select(direct + indirect + dyn_lights + emissive, emissive, is_add);
+            var relief = vec4<f32>(0.0);
+            if look.shadow.w > 1.5 && modern.flags.y > 0u {
+                relief = textureSampleGrad(detail_texture, detail_sampler, model_uv, uv_dx, uv_dy);
+            }
+            var hdr = model_lighting(
+                in.world_position.xyz, n_geom, v, cam_dist, to_sun, sun_diffuse, sun_ambient, lit_shadow, cloud_mul,
+                dpdx_w, dpdy_w, model_uv, uv_dx, uv_dy, vec2<f32>(dl_dx, dl_dy), look.diffuse.rgb,
+                vec4<f32>(albedo_srgb, base.a), relief, look.shadow.w, look.ground.w > 0.5, look.emissive.rgb, is_add,
+            );
 
             // Apply `lirp` tint (flashes, selection/damage highlights) in linear space.
             if look.lirp.a > 0.001 {
@@ -478,11 +425,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             }
 
             // Atmospheric aerial perspective haze + subtle Mie forward sun scattering.
-            if !is_add && (modern.flags.x & GFX_FLAG_ATMOSPHERE) != 0u {
-                let haze = clamp(1.0 - exp(-max(cam_dist - 42.0, 0.0) * modern.sky_horizon.w), 0.0, 0.55);
-                let mie = pow(max(dot(-v, to_sun), 0.0), 6.0) * 0.25 * (1.0 - night_f * 0.85);
-                let haze_col = modern.sky_horizon.rgb + modern.sun_tint_night.rgb * mie;
-                hdr = mix(hdr, haze_col, haze);
+            if !is_add {
+                hdr = aerial_light(hdr, in.world_position.xyz, v, to_sun, cam_dist);
             }
 
             let fog_lin = to_linear(vec3<f32>(fog_keep));

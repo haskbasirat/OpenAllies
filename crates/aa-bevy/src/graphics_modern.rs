@@ -368,9 +368,9 @@ pub fn atmosphere_for_sun(sun: &crate::look::SceneSun) -> (f32, [f32; 3], [f32; 
     let dusk_factor = ((1.0 - night_factor) * (warmth * 2.2).clamp(0.0, 1.0)).clamp(0.0, 1.0);
 
     // Sun tint: crisp warm daylight, rich amber dusk, cool silver-blue moonlight at night.
-    let day_sun = [1.08, 1.01, 0.91];
-    let dusk_sun = [1.22, 0.76, 0.44];
-    let night_sun = [0.34, 0.46, 0.82];
+    let day_sun = [1.16, 1.035, 0.87];
+    let dusk_sun = [1.16, 0.88, 0.68];
+    let night_sun = [0.76, 0.89, 0.99];
     let lerp3 = |a: [f32; 3], b: [f32; 3], t: f32| {
         [
             a[0] + (b[0] - a[0]) * t,
@@ -381,24 +381,24 @@ pub fn atmosphere_for_sun(sun: &crate::look::SceneSun) -> (f32, [f32; 3], [f32; 
     let sun_tint = lerp3(lerp3(day_sun, dusk_sun, dusk_factor), night_sun, night_factor);
 
     // Horizon aerial scattering color & haze density.
-    let day_horizon = [0.60, 0.72, 0.86];
+    let day_horizon = [0.48, 0.60, 0.74];
     let dusk_horizon = [0.78, 0.47, 0.30];
-    let night_horizon = [0.03, 0.05, 0.12];
+    let night_horizon = [0.064, 0.114, 0.204];
     let sky_horizon = lerp3(lerp3(day_horizon, dusk_horizon, dusk_factor), night_horizon, night_factor);
 
     // Sky zenith hemisphere GI fill (vibrant cool daytime sky fill keeps foliage & shadows crisp).
-    let day_zenith = [0.52, 0.66, 0.90];
-    let dusk_zenith = [0.36, 0.32, 0.48];
-    let night_zenith = [0.05, 0.09, 0.20];
+    let day_zenith = [0.39, 0.51, 0.69];
+    let dusk_zenith = [0.43, 0.405, 0.52];
+    let night_zenith = [0.115, 0.185, 0.31];
     let sky_zenith = lerp3(lerp3(day_zenith, dusk_zenith, dusk_factor), night_zenith, night_factor);
 
     // Ground bounce GI fill (warm earth bounce from beneath).
-    let day_bounce = [0.40, 0.35, 0.27];
+    let day_bounce = [0.40, 0.34, 0.245];
     let dusk_bounce = [0.30, 0.21, 0.15];
-    let night_bounce = [0.03, 0.04, 0.08];
+    let night_bounce = [0.068, 0.086, 0.135];
     let ground_bounce = lerp3(lerp3(day_bounce, dusk_bounce, dusk_factor), night_bounce, night_factor);
 
-    let haze_density = 0.0013 + dusk_factor * 0.0008 + night_factor * 0.0010;
+    let haze_density = 0.00115 + dusk_factor * 0.00045 + night_factor * 0.00135;
     (night_factor, sun_tint, sky_horizon, sky_zenith, ground_bounce, haze_density)
 }
 
@@ -436,8 +436,8 @@ pub fn build_gfx_flags(settings: &VisualSettings, is_night: bool) -> u32 {
 pub fn modern_sun_cascades() -> CascadeShadowConfig {
     CascadeShadowConfig {
         minimum_distance: 0.5,
-        bounds: vec![45.0, 125.0, 310.0, 820.0],
-        overlap_proportion: 0.15,
+        bounds: vec![44.0, 87.0, 178.0, 820.0],
+        overlap_proportion: 0.19,
     }
 }
 
@@ -522,7 +522,8 @@ fn sync_modern_camera_and_shadows(
         let exposure = settings.brightness.clamp(0.5, 1.5).log2();
         let mut grading = ColorGrading::default();
         grading.global.exposure = exposure;
-        grading.global.post_saturation = 1.07;
+        // Keep team paints saturated without pushing green foliage out of gamut.
+        grading.global.post_saturation = 0.98;
 
         let filter_method = if settings.dynamic_shadows
             && matches!(settings.graphics_preset, GraphicsPreset::High | GraphicsPreset::Ultra)
@@ -545,15 +546,15 @@ fn sync_modern_camera_and_shadows(
                 intensity: match settings.graphics_preset {
                     GraphicsPreset::Low => 0.10,
                     GraphicsPreset::Medium => 0.14,
-                    GraphicsPreset::High => 0.17,
-                    GraphicsPreset::Ultra => 0.19,
+                    GraphicsPreset::High => 0.15,
+                    GraphicsPreset::Ultra => 0.16,
                 },
-                low_frequency_boost: 0.65,
+                low_frequency_boost: 0.46,
                 low_frequency_boost_curvature: 0.90,
                 high_pass_frequency: 1.0,
                 prefilter: BloomPrefilter {
-                    threshold: 1.24,
-                    threshold_softness: 0.32,
+                    threshold: 1.04,
+                    threshold_softness: 0.54,
                 },
                 composite_mode: BloomCompositeMode::Additive,
                 ..default()
@@ -604,6 +605,16 @@ fn sync_modern_camera_and_shadows(
     };
     for (_, mut light, mut cascades) in &mut suns {
         light.shadow_maps_enabled = want_shadows;
+        // Tight bias keeps feet and wheels attached to their shadows. Restore
+        // the engine defaults on a live switch back to the original camera.
+        let defaults = DirectionalLight::default();
+        if settings.modern_graphics() && settings.dynamic_shadows {
+            light.shadow_normal_bias = defaults.shadow_normal_bias * 0.68;
+            light.shadow_depth_bias = defaults.shadow_depth_bias * 0.58;
+        } else {
+            light.shadow_normal_bias = defaults.shadow_normal_bias;
+            light.shadow_depth_bias = defaults.shadow_depth_bias;
+        }
         if cascades.bounds != want_cascades.bounds
             || (cascades.overlap_proportion - want_cascades.overlap_proportion).abs() > 1e-4
         {
@@ -1549,22 +1560,21 @@ fn world_from_uv_depth(uv: vec2<f32>, d: f32) -> vec3<f32> {
     return w.xyz / max(abs(w.w), 1e-6);
 }
 
-fn hash12(p: vec2<f32>) -> f32 {
-    var p3 = fract(vec3<f32>(p.xyx) * 0.1031);
-    p3 += dot(p3, p3.yzx + 33.33);
-    return fract((p3.x + p3.y) * p3.z);
-}
-
 @fragment
 fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let uv = in.uv;
-    let color = textureSampleLevel(scene_color, linear_sampler, uv, 0.0);
+    var color = textureSampleLevel(scene_color, linear_sampler, uv, 0.0);
     let d = load_depth_uv(uv);
     // Reverse-Z sky / background (d == 0.0): pass through untouched.
     if d <= 1e-6 {
         return color;
     }
 
+    // Ease the toe of the filmic curve in scene-linear space. A single
+    // luminance gain preserves hue and leaves zero (unseen terrain) at zero.
+    let y = dot(color.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let gain = mix(0.22, 1.25, u.sun_dir_night.w) / (1.0 + 19.0 * max(y, 0.0));
+    color = vec4<f32>(color.rgb * (1.0 + gain), color.a);
     let flags = u.params.x;
     let want_ssao = (flags & GFX_FLAG_SSAO) != 0u;
     let want_contact = (flags & GFX_FLAG_SOFT_SHADOWS) != 0u;
@@ -1615,16 +1625,19 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     }
 
     let pix = uv * u.screen_size.xy;
-    let rot_angle = hash12(pix) * 6.2831853;
+    // A stable interleaved gradient distributes directions over a small
+    // neighborhood without temporal noise or a blur pass over silhouettes.
+    let rotation = fract(52.982 * fract(dot(floor(pix), vec2<f32>(0.06711056, 0.00583715))));
+    let rot_angle = rotation * 6.2831853;
     let ca = cos(rot_angle);
     let sa = sin(rot_angle);
 
     // 1. Multi-direction Screen-Space GTAO (ambient occlusion grounding buildings, tanks, soldiers).
     var ao = 1.0;
     if want_ssao {
-        let radius_m = select(1.45, 1.85, u.params.y >= 3u);
+        let radius_m = select(1.65, 2.25, u.params.y >= 3u);
         // Estimate screen-space pixel radius corresponding to `radius_m` at `cam_dist`.
-        let proj_px = clamp((radius_m / max(cam_dist, 6.0)) * u.screen_size.y * 0.85, 4.0, 26.0);
+        let proj_px = clamp(radius_m / max(length(p_x), 0.001), 4.0, 48.0);
         let dirs = select(6, 8, u.params.y >= 3u);
         var occ = 0.0;
         for (var i = 0; i < dirs; i = i + 1) {
@@ -1633,8 +1646,8 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
             let dir = vec2<f32>(base_dir.x * ca - base_dir.y * sa, base_dir.x * sa + base_dir.y * ca);
             var max_sin = 0.0;
             for (var s = 1; s <= 3; s = s + 1) {
-                let frac = (f32(s) - 0.25) / 3.0;
-                let suv = uv + dir * (proj_px * frac) * texel;
+                let frac = (f32(s * s) + rotation * 0.6) / 10.0;
+                let suv = uv + round(dir * (proj_px * frac)) * texel;
                 if any(suv < vec2<f32>(0.0)) || any(suv > vec2<f32>(1.0)) {
                     continue;
                 }
@@ -1663,10 +1676,10 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     var contact = 1.0;
     let to_sun = normalize(u.sun_dir_night.xyz);
     let ndl = dot(n, to_sun);
-    if want_contact && ndl > 0.05 && cam_dist < 160.0 {
-        let steps = select(6, 10, u.params.y >= 3u);
+    if want_contact && ndl > 0.05 && cam_dist < 172.0 {
+        let steps = select(select(4, 6, u.params.y > 0u), 9, u.params.y >= 3u);
         let max_len = 1.65;
-        let jitter = hash12(pix + vec2<f32>(19.3, 47.1));
+        let jitter = rotation;
         var hit = 0.0;
         for (var s = 1; s <= steps; s = s + 1) {
             let t = ((f32(s) - 0.5 + 0.4 * jitter) / f32(steps)) * max_len;
@@ -1695,16 +1708,16 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
                 break;
             }
         }
-        let contact_fade = (1.0 - smoothstep(70.0, 155.0, cam_dist)) * (1.0 - u.sun_dir_night.w * 0.65);
+        let contact_fade = (1.0 - smoothstep(86.0, 171.0, cam_dist)) * (1.0 - u.sun_dir_night.w * 0.65);
         contact = 1.0 - hit * 0.34 * contact_fade * emissive_mask;
     }
 
-    let shade = min(ao, ao * 0.65 + contact * 0.35);
+    let shade = ao * mix(1.0, contact, 0.78);
     return vec4<f32>(color.rgb * shade, color.a);
 }
 "#;
 
-const MODERN_WATER_SSR_WESL: &str = r#"
+const MODERN_WATER_SSR_WESL: &str = concat!(include_str!("waves.wesl"), r#"
 struct ModernPostUniform {
     world_from_clip: mat4x4<f32>,
     clip_from_world: mat4x4<f32>,
@@ -1779,22 +1792,6 @@ fn world_from_uv_depth(uv: vec2<f32>, d: f32) -> vec3<f32> {
     return w.xyz / max(abs(w.w), 1e-6);
 }
 
-fn water_wave_normal(xz: vec2<f32>, t: f32) -> vec3<f32> {
-    let d1 = vec2<f32>(0.82, 0.57);
-    let d2 = vec2<f32>(-0.46, 0.89);
-    let d3 = vec2<f32>(0.29, -0.96);
-    let d4 = vec2<f32>(-0.91, -0.41);
-    let p1 = dot(xz, d1) * 1.45 + t * 1.65;
-    let p2 = dot(xz, d2) * 2.35 - t * 2.10;
-    let p3 = dot(xz, d3) * 4.10 + t * 3.05;
-    let p4 = dot(xz, d4) * 6.80 - t * 3.80;
-    let g = d1 * (cos(p1) * 0.042)
-          + d2 * (cos(p2) * 0.032)
-          + d3 * (cos(p3) * 0.020)
-          + d4 * (cos(p4) * 0.012);
-    return normalize(vec3<f32>(-g.x, 1.0, -g.y));
-}
-
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let uv = in.clip_position.xy * u.screen_size.zw;
@@ -1817,14 +1814,14 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let steps = select(14, 22, u.params.y >= 3u);
     var hit_uv = vec2<f32>(-1.0);
     var hit_weight = 0.0;
-    var step_dist = 0.85;
+    var step_dist = 0.42;
     var march_pos = in.world_position + n * 0.08;
     var prev_pos = march_pos;
 
     for (var i = 0; i < steps; i = i + 1) {
         prev_pos = march_pos;
         march_pos += refl * step_dist;
-        step_dist *= 1.15;
+        step_dist *= 1.17;
 
         let clip = u.clip_from_world * vec4<f32>(march_pos, 1.0);
         if clip.w <= 0.0 {
@@ -1870,7 +1867,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
                     * smoothstep(0.01, 0.10, 1.0 - refined_uv.y);
                 let depth_fade = smoothstep(0.05, 0.45, water_depth);
                 hit_uv = refined_uv;
-                hit_weight = edge_fade * depth_fade * clamp(fresnel * 1.15, 0.14, 0.72);
+                hit_weight = edge_fade * depth_fade * clamp(fresnel * 1.38 + 0.17, 0.0, 0.66);
                 break;
             }
         }
@@ -1901,7 +1898,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         // Clamp extreme reflection spikes softly to avoid shimmering fireflies.
         let safe_refl = min(refl_rgb, vec3<f32>(2.4));
         out_rgb = safe_refl;
-        out_a = hit_weight * fog_vis * smoothstep(0.05, 0.35, in.water_alpha);
+        out_a = hit_weight * fog_vis * smoothstep(0.015, 0.21, in.water_alpha);
     }
     if foam_alpha > 0.01 {
         let total_a = clamp(out_a + foam_alpha, 0.0, 0.85);
@@ -1913,7 +1910,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     }
     return vec4<f32>(out_rgb, out_a);
 }
-"#;
+"#);
 
 #[cfg(test)]
 mod tests {

@@ -16,7 +16,7 @@ use crate::dots::{DotsMaterialId, DotsMeshId, DotsSceneBridge, DotsSlotId, flags
 use crate::effects::view::{self, AnimModel, Running, Trailer};
 use crate::look::OriginalMaterial;
 use crate::model_fixes::ModelFixes;
-use crate::scene::{NEUTRAL_TEAM, kind, model_mesh, standard};
+use crate::scene::{NEUTRAL_TEAM, kind, model_mesh};
 use crate::session::{Battle, tick_fraction};
 use crate::textures::{self, Kind};
 use aa_animation::{AnimatedAsset, PlaybackMode};
@@ -163,6 +163,7 @@ pub struct Library {
     models: HashMap<(String, [u8; 3]), Option<Parts>>,
     rigs: HashMap<(String, [u8; 3]), Option<Arc<Rig>>>,
     textures: HashMap<(String, Kind), Option<Handle<Image>>>,
+    surface_maps: HashMap<AssetId<Image>, Handle<Image>>,
     extras: HashMap<String, Option<Arc<Extras>>>,
     /// Cached `0x878790` ground-slice half-extents `(half_x, half_y)` in render-local
     /// space (`x` = side / native X, `z` = forward / native -Y), computed once on model load.
@@ -268,6 +269,7 @@ impl Library {
             next_actor: 0,
             rigs: HashMap::new(),
             textures: HashMap::new(),
+            surface_maps: HashMap::new(),
             extras: HashMap::new(),
             ground_extents: HashMap::new(),
             model_aabbs: HashMap::new(),
@@ -309,7 +311,10 @@ impl Library {
         for ((url, material), (_, original)) in src.iter().zip(parts.iter()) {
             let handle = match url.as_deref().filter(|u| texture_stem(u) == from) {
                 Some(u) => match self.texture(&with_stem(u, &to), kind(material, team), images) {
-                    Some(t) => materials.add(standard(material, Some(t))),
+                    Some(t) => {
+                        let detail = self.surface_maps.get(&t.id()).cloned();
+                        materials.add(crate::look::surface::material(material, Some(t), detail))
+                    }
                     None => original.clone(),
                 },
                 None => original.clone(),
@@ -334,7 +339,10 @@ impl Library {
         for ((url, material), part) in model.src.iter().zip(model.parts.iter()) {
             let handle = match url.as_deref().filter(|u| texture_stem(u) == from) {
                 Some(u) => match self.texture(&with_stem(u, &to), kind(material, team), images) {
-                    Some(t) => materials.add(standard(material, Some(t))),
+                    Some(t) => {
+                        let detail = self.surface_maps.get(&t.id()).cloned();
+                        materials.add(crate::look::surface::material(material, Some(t), detail))
+                    }
                     None => part.material.clone(),
                 },
                 None => part.material.clone(),
@@ -352,7 +360,14 @@ impl Library {
             return h.clone();
         }
         let handle = match textures::load(&self.store, url, kind) {
-            Ok(image) => Some(images.add(image)),
+            Ok(image) => {
+                let detail = crate::look::surface::bake(url, &image);
+                let diffuse = images.add(image);
+                if let Some(map) = detail {
+                    self.surface_maps.insert(diffuse.id(), images.add(map));
+                }
+                Some(diffuse)
+            }
             Err(e) => {
                 self.failures.push(format!("texture {url}: {e:#}"));
                 None
@@ -693,7 +708,10 @@ impl Library {
         let key = (crate::look::scenery_material_key(m, texture.as_ref().map(Handle::id)), team);
         self.material_cache
             .entry(key)
-            .or_insert_with(|| materials.add(standard(m, texture)))
+            .or_insert_with(|| {
+                let detail = texture.as_ref().and_then(|t| self.surface_maps.get(&t.id())).cloned();
+                materials.add(crate::look::surface::material(m, texture, detail))
+            })
             .clone()
     }
 
@@ -4800,7 +4818,7 @@ mod blend_tests {
 
         // Exercise PartState -> DotsSceneBridge slot allocation, visibility, tint, and free.
         let mut materials = Assets::<OriginalMaterial>::default();
-        let mat_handle = materials.add(standard(&aa_assets::Material::default(), None));
+        let mat_handle = materials.add(crate::scene::standard(&aa_assets::Material::default(), None));
         let mut ps = PartState {
             mesh: f1[0].clone(),
             material: mat_handle,

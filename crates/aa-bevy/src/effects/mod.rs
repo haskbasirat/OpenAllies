@@ -1424,6 +1424,7 @@ fn poll_loading(
     mut meshes: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<FxMaterial>>,
+    mut buffers: ResMut<Assets<bevy::render::storage::ShaderBuffer>>,
     kept_atlas: Option<Res<FxAtlas>>,
 ) {
     if retry.is_some() {
@@ -1486,11 +1487,22 @@ fn poll_loading(
     };
     let quads_mesh = meshes.add(render::empty_mesh());
     let decal_mesh = meshes.add(render::empty_mesh());
+    let mut kinds = vec![0u32; loaded.layers];
+    for (name, &layer) in &loaded.layer_index {
+        kinds[layer as usize] = render::layer_kind(name);
+    }
+    kinds[loaded.white as usize] = render::WHITE_LAYER;
+    let material = FxMaterial {
+        atlas,
+        scene: crate::look::CLOUD_OFFSET,
+        layer_kinds: buffers.add(bevy::render::storage::ShaderBuffer::from(kinds)),
+        depth_bias: 0.0,
+    };
     let quads_entity = commands
-        .spawn((Mesh3d(quads_mesh.clone()), MeshMaterial3d(materials.add(FxMaterial { atlas: atlas.clone(), depth_bias: 0.0 })), Transform::default(), NoFrustumCulling, NotShadowCaster))
+        .spawn((Mesh3d(quads_mesh.clone()), MeshMaterial3d(materials.add(material.clone())), Transform::default(), NoFrustumCulling, NotShadowCaster))
         .id();
     let decal_entity = commands
-        .spawn((Mesh3d(decal_mesh.clone()), MeshMaterial3d(materials.add(FxMaterial { atlas, depth_bias: 0.0 })), Transform::default(), NoFrustumCulling, NotShadowCaster))
+        .spawn((Mesh3d(decal_mesh.clone()), MeshMaterial3d(materials.add(material)), Transform::default(), NoFrustumCulling, NotShadowCaster))
         .id();
     let store = crate::preload::store(&loaded.reconstruction).ok();
     commands.insert_resource(FxData(loaded.tables.clone()));

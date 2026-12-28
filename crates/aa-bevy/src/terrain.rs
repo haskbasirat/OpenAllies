@@ -144,6 +144,35 @@ struct Metadata {
 /// culling and local `follow_ground` rebuilds fast).
 const CHUNK_CELLS: u16 = 128;
 
+// TERRAIN_LAYER packs the array index (0..15), surface kind (16..19),
+// local water level (20..27) and array selector (31). The extra data is
+// read only by Modern shading. Neither UV set nor the tile order changes.
+fn surface_bits(texture: &str) -> u32 {
+    let path = texture.rsplit(['/', '\\']).next().unwrap_or(texture).to_ascii_lowercase();
+    let kind = if path.contains("road") || path.contains("pave") || path.contains("urban") || path.contains("city") {
+        6
+    } else if path.contains("farm") || path.contains("field") || path.contains("crop") {
+        7
+    } else if path.contains("snow") || path.contains("glacier") {
+        3
+    } else if path.contains("forest") || path.contains("jungle") {
+        2
+    } else if path.contains("grass") || path.contains("meadow") {
+        1
+    } else if path.contains("sand") || path.contains("dune") || path.contains("beach") {
+        4
+    } else if path.contains("shore") {
+        9
+    } else if path.contains("savannah") || path.contains("scrub") {
+        8
+    } else if path.contains("mud") || path.contains("dirt") || path.contains("marsh") {
+        5
+    } else {
+        0
+    };
+    kind << 16
+}
+
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct BatchKey {
     slot: u8,
