@@ -568,30 +568,51 @@ pub fn flag(p: &mut ChildSpawnerCommands, art: &FieldArt, s: Scale, w: f32, kind
     });
 }
 
-/// The silhouette for a unit's icon in the game data.
+/// The silhouette for a unit's icon in the game data: the same kind the
+/// original's flags show for it (their `banner_icon`).
 pub fn silhouette(icon: &str) -> &'static str {
     let f = file_stem(icon);
-    let has = |w: &str| f.contains(w);
-    if has("hq") || has("corps") || has("brigade") {
+    let has = |w: &[&str]| w.iter().any(|w| f.contains(w));
+    if has(&["hq", "corps", "brigade"]) {
         "s_hq"
-    } else if has("parat") || has("airborne") {
-        "s_para"
-    } else if has("kingtiger") || has("tankheavy") || has("armorheavy") {
-        "s_heavy"
-    } else if has("tankette") || has("tanklight") || has("armorlight") {
-        "s_light"
-    } else if has("infantryat") || has("antitank") {
+    } else if has(&["engineer"]) {
+        "s_engineer"
+    } else if has(&["infantryaa", "halftrackaa", "tankaa", "antiair"]) {
+        "s_aa"
+    } else if has(&["infantryat", "halftrackat", "tankat", "antitank", "goliath", "banzai"]) {
         "s_at"
-    } else if has("infantryart") || has("infantryaa") || has("antiair") || f == "iconartillery" {
+    } else if has(&["artillery", "rocket"]) {
         "s_gun"
-    } else if has("truck") || has("engineer") || has("motorpool") {
+    } else if has(&["parat", "airborne"]) {
+        "s_para"
+    } else if has(&["kingtiger", "tankheavy", "tankflame", "armorheavy"]) {
+        "s_heavy"
+    } else if has(&["tankette", "tanklight", "armorlight"]) {
+        "s_light"
+    } else if has(&["truck", "motorpool"]) {
         "s_truck"
-    } else if has("halftrack") || has("mechan") || has("mobile") {
-        "s_half"
-    } else if has("tank") || has("armor") && !has("infantryarmored") {
+    } else if has(&["tank", "armor"]) {
         "s_medium"
+    } else if has(&["halftrack", "mechan", "mobile"]) {
+        "s_half"
     } else {
         "s_rifle"
+    }
+}
+
+/// Whether a unit walks, by its icon in the game data.
+pub fn on_foot(icon: &str) -> bool {
+    let f = file_stem(icon);
+    !["hq", "corps", "brigade", "track", "tank", "armor", "truck", "motorpool", "mechan", "mobile"].iter().any(|w| f.contains(w))
+}
+
+/// What is counted in a unit: men, tanks, or simply its strength.
+pub fn counted(icon: &str) -> &'static str {
+    match silhouette(icon) {
+        "s_gun" | "s_aa" => "strong",
+        _ if on_foot(icon) => "men",
+        "s_light" | "s_medium" | "s_heavy" if !file_stem(icon).contains("mechan") && !file_stem(icon).contains("infantry") => "tanks",
+        _ => "strong",
     }
 }
 
@@ -783,19 +804,43 @@ mod tests {
     fn units_get_their_silhouettes() {
         for (icon, want) in [
             ("UI/Game/RegimentButtons/IconInfantry.png", "s_rifle"),
-            ("UI/Game/RegimentButtons/IconInfantryArmored.png", "s_rifle"),
+            ("UI/Game/RegimentButtons/IconInfantryArmored.png", "s_medium"),
             ("UI/Game/RegimentButtons/IconInfantryAT.png", "s_at"),
             ("UI/Game/RegimentButtons/IconInfantryArtillery.png", "s_gun"),
             ("UI/Game/RegimentButtons/IconTankHeavy.png", "s_heavy"),
             ("UI/Game/RegimentButtons/IconGERKingTiger.png", "s_heavy"),
             ("UI/Game/RegimentButtons/IconTankMedium.png", "s_medium"),
             ("UI/Game/RegimentButtons/IconJPNTankette.png", "s_light"),
-            ("UI/Game/RegimentButtons/IconHalftrackAT.png", "s_half"),
+            ("UI/Game/RegimentButtons/IconHalftrackAT.png", "s_at"),
+            ("UI/Game/RegimentButtons/IconHalftrackAA.png", "s_aa"),
+            ("UI/Game/RegimentButtons/IconHalftrackArtillery.png", "s_gun"),
+            ("UI/Game/RegimentButtons/IconHalftrack.png", "s_half"),
+            ("UI/Game/RegimentButtons/IconInfantryMechanized.png", "s_half"),
+            ("UI/Game/RegimentButtons/IconInfantryAA.png", "s_aa"),
+            ("UI/Game/RegimentButtons/IconInfantryAssault.png", "s_rifle"),
+            ("UI/Game/RegimentButtons/IconInfantryGoliath.png", "s_at"),
+            ("UI/Game/RegimentButtons/IconJPNInfantryBanzai.png", "s_at"),
+            ("UI/Game/RegimentButtons/IconUSAInfantryFlame.png", "s_rifle"),
+            ("UI/Game/RegimentButtons/IconTankAA.png", "s_aa"),
+            ("UI/Game/RegimentButtons/IconTankAT.png", "s_at"),
+            ("UI/Game/RegimentButtons/IconTankArtillery.png", "s_gun"),
+            ("UI/Game/RegimentButtons/IconTankLight.png", "s_light"),
+            ("UI/Game/RegimentButtons/IconTankMechanized.png", "s_medium"),
+            ("UI/Game/RegimentButtons/IconGBRTankFlame.png", "s_heavy"),
+            ("UI/Game/RegimentButtons/IconParatrooperBanzai.png", "s_at"),
+            ("UI/Game/RegimentButtons/IconGBRSASParatroopers.png", "s_para"),
+            ("UI/Game/RegimentButtons/IconRUSRocketTank.png", "s_gun"),
+            ("UI/Game/RegimentButtons/IconEngineer.png", "s_engineer"),
+            ("UI/Icons/Truck.png", "s_truck"),
             ("UI/Game/RegimentButtons/IconParatrooper.png", "s_para"),
-            ("UI/Game/RegimentButtons/IconRUSRocketTruck.png", "s_truck"),
+            ("UI/Game/RegimentButtons/IconRUSRocketTruck.png", "s_gun"),
             ("UI/Game/BuildingButtons/IconHQArmor.png", "s_hq"),
         ] {
             assert_eq!(silhouette(icon), want, "{icon}");
+            assert!(super::super::field_icons::FIELD_ICONS.iter().any(|(n, _)| *n == want), "{want} is drawn");
+        }
+        for (icon, foot, what) in [("IconEngineer.png", true, "men"), ("IconInfantryAT.png", true, "men"), ("IconInfantryAA.png", true, "strong"), ("IconTankAT.png", false, "strong"), ("IconTankMedium.png", false, "tanks"), ("IconHalftrack.png", false, "strong"), ("IconInfantryMechanized.png", false, "strong")] {
+            assert_eq!((on_foot(icon), counted(icon)), (foot, what), "{icon}");
         }
     }
 

@@ -762,7 +762,7 @@ fn sync_rings(
             let (lo, hi) = men.iter().fold((first, first), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
             let c = (lo + hi) * 0.5;
             let r = men.iter().map(|p| p.distance(c)).fold(0.0, f32::max);
-            let on_foot = matches!(flags.kinds.get(&o.def), None | Some(&"s_rifle" | &"s_para" | &"s_at" | &"s_gun"));
+            let on_foot = look::on_foot(w.data.def(o.def).icon.as_deref().unwrap_or_default());
             let room = if on_foot { 2.6 } else { 4.5 };
             want.push((o.id, Vec3::new(c.x, c.y, (r + room).min(60.0))));
         }

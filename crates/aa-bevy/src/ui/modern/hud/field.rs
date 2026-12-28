@@ -106,14 +106,20 @@ pub(super) fn map_side(s: Scale) -> f32 {
     s.f(MAP) * std::f32::consts::FRAC_1_SQRT_2
 }
 
-/// What stands for a unit on a flag: its silhouette and its owner's colour.
-pub(crate) fn unit_look(b: &Battle, unit: Unit) -> Option<(&'static str, Color)> {
+/// A living unit's kind in the game data and its owner.
+fn unit_def(b: &Battle, unit: Unit) -> Option<(&aa_play::data::Def, Option<aa_play::KingdomId>)> {
     let w = &b.world;
     let (def, kingdom) = match unit {
         Unit::Org(o) => w.orgs.get(o as usize).filter(|x| x.alive).map(|x| (x.def, Some(x.kingdom)))?,
         Unit::Actor(a) => w.actor(a).filter(|x| x.alive).map(|x| (x.def, x.kingdom))?,
     };
-    let d = w.data.def(def);
+    Some((w.data.def(def), kingdom))
+}
+
+/// What stands for a unit on a flag: its silhouette and its owner's colour.
+pub(crate) fn unit_look(b: &Battle, unit: Unit) -> Option<(&'static str, Color)> {
+    let w = &b.world;
+    let (d, kingdom) = unit_def(b, unit)?;
     let hq = matches!(unit, Unit::Actor(a) if aa_play::production::hq_org(w, a).is_some()) || d.id.contains("corps") || d.id.contains("_hq");
     let kind = if hq { "s_hq" } else { look::silhouette(d.icon.as_deref().unwrap_or(&d.id)) };
     let color = kingdom.and_then(|k| w.kingdoms.iter().find(|x| x.id == k)).map_or(look::OFF, |k| look::rgb(k.color));
@@ -1007,11 +1013,7 @@ impl Hud<'_> {
             };
             if !u.slots.is_empty() {
                 let lost = u.slots.iter().filter(|x| x.replenishing || x.health_frac <= 0.01).count();
-                let what = match self.b.selection.first().and_then(|&u| unit_look(self.b, u)).map(|l| l.0) {
-                    Some("s_rifle" | "s_para" | "s_at") => "men",
-                    Some("s_light" | "s_medium" | "s_heavy") => "tanks",
-                    _ => "strong",
-                };
+                let what = self.b.selection.first().and_then(|&u| unit_def(self.b, u)).map_or("strong", |(d, _)| look::counted(d.icon.as_deref().unwrap_or(&d.id)));
                 pair(r, "", "How many are still fighting.".into(), &mut |x| {
                     self.say(x, format!("{}/{}", u.slots.len() - lost, u.slots.len()), self.bold(17.5), if lost > 0 { look::WARN } else { look::LINEN });
                     self.say(x, what, self.text(17.5), look::DIM);
