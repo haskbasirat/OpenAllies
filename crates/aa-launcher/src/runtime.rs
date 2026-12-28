@@ -63,47 +63,9 @@ pub fn default_install_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn local_directory(path: &Path) -> bool {
-    // A junction (Windows) can redirect cleanup just like a symbolic link.
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return false;
-        }
-    }
-    meta.is_dir()
-}
-
-/// Best-effort cleanup of stale Windows self-replace backups left in `update-temp/old`.
+/// Retry complete updates after the previous launcher has exited.
 pub fn cleanup_stale_self_old(install_dir: &Path) {
-    let update_temp = install_dir.join("update-temp");
-    let old_dir = update_temp.join("old");
-    if !local_directory(&update_temp)
-        || !local_directory(&old_dir)
-        || !matches!(update_temp.join("new").try_exists(), Ok(false))
-    {
-        return;
-    }
-    if let Ok(entries) = fs::read_dir(&old_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let lower = name.to_string_lossy().to_ascii_lowercase();
-            let backup = lower == "openallies.exe.old"
-                || lower
-                    .strip_prefix("openallies.exe.old.")
-                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-            if backup && entry.file_type().is_ok_and(|kind| kind.is_file()) {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
-    }
-    let _ = fs::remove_dir(&old_dir);
-    let _ = fs::remove_dir(&update_temp);
+    aa_updater::apply::cleanup_finished_updates(install_dir);
 }
 
 /// Returns `true` if `dir` appears to hold prepared OpenAllies game data.
@@ -1359,6 +1321,21 @@ mod tests {
     }
 
     #[test]
+    fn startup_retries_all_files_of_a_completed_update() {
+        let root = scratch_dir("finished-update");
+        let backup = root.join("update-temp/backup-0");
+        let old = backup.join("files");
+        fs::create_dir_all(&old).unwrap();
+        for name in ["OpenAllies.exe.old", "README.txt", "Start.cmd"] {
+            fs::write(old.join(name), b"prior version").unwrap();
+        }
+        fs::write(backup.join("update-complete"), b"").unwrap();
+        cleanup_stale_self_old(&root);
+        assert!(!root.join("update-temp").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn stale_cleanup_leaves_unrelated_files_intact() {
         let root = scratch_dir("cleanup");
         let old = root.join("update-temp/old");
@@ -1373,11 +1350,11 @@ mod tests {
         let staging = root.join("update-temp/new");
         fs::create_dir(&staging).unwrap();
         cleanup_stale_self_old(&root);
+        // What an interrupted update unpacked is only a copy of its package.
+        assert!(!staging.exists());
+        // No success receipt. This may be a failed rollback.
         assert!(old.join("OpenAllies.exe.old").is_file());
-        fs::remove_dir(staging).unwrap();
-        cleanup_stale_self_old(&root);
-        assert!(!old.join("OpenAllies.exe.old").exists());
-        assert!(!old.join("OpenAllies.exe.old.42").exists());
+        assert!(old.join("OpenAllies.exe.old.42").is_file());
         assert!(old.join("OpenAllies.exe.old.keep").is_file());
         fs::remove_dir_all(root).unwrap();
     }

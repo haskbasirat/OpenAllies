@@ -1390,8 +1390,16 @@ impl Recorder {
         for command in std::mem::take(&mut world.sai_orders) {
             self.requests(world, command, &mut requests);
         }
-        for command in commands {
-            self.requests(world, command, &mut requests);
+        // LAN decoding splits a directed move into Facing and Move. The
+        // direction belongs in the move payload, not in a separate request
+        // (there is no Facing decree). Keep the journal's input unchanged.
+        let mut commands = commands.into_iter().peekable();
+        while let Some(command) = commands.next() {
+            let joined = commands.peek().and_then(|next| directed_move(&command, next));
+            if joined.is_some() {
+                commands.next();
+            }
+            self.requests(world, joined.unwrap_or(command), &mut requests);
         }
         if let Some((index, hash)) = checkpoint {
             requests.push(Pending {
@@ -1571,6 +1579,45 @@ impl Drop for Recorder {
             eprintln!("film close: {e}");
         }
     }
+}
+
+/// Reassemble only the adjacent pair emitted by native::commands. Keep
+/// unrelated orders, including another player's move, in their original order.
+fn directed_move(first: &Command, next: &Command) -> Option<Command> {
+    let Command::Order { kingdom, units, order: ActorOrder::Facing { aux } } = first else {
+        return None;
+    };
+    let Command::Move { kingdom: owner, units: movers, to, attack_move: false } = next else {
+        return None;
+    };
+    if kingdom != owner || units != movers {
+        return None;
+    }
+    Some(Command::Hot {
+        kingdom: *kingdom,
+        units: units.clone(),
+        command: None,
+        target: None,
+        at: Some(*to),
+        aux: Some(*aux),
+        alt: false,
+        queue: false,
+    })
+}
+
+#[test]
+fn facing_belongs_only_to_the_corresponding_move() {
+    let aux = glam::Vec2::new(-0.6, 0.8);
+    let to = glam::Vec2::new(34.5, 61.75);
+    let face = Command::Order { kingdom: 0, units: vec![Unit::Org(2)], order: ActorOrder::Facing { aux } };
+    let go = |kingdom, id, attack_move| Command::Move { kingdom, units: vec![Unit::Org(id)], to, attack_move };
+    assert_eq!(directed_move(&face, &go(0, 2, false)), Some(Command::Hot {
+        kingdom: 0, units: vec![Unit::Org(2)], command: None, target: None,
+        at: Some(to), aux: Some(aux), alt: false, queue: false,
+    }));
+    assert_eq!(directed_move(&face, &go(1, 2, false)), None);
+    assert_eq!(directed_move(&face, &go(0, 3, false)), None);
+    assert_eq!(directed_move(&face, &go(0, 2, true)), None);
 }
 
 fn set_player(player: u32) -> WireDecree {

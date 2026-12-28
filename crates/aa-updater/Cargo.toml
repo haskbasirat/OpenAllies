@@ -2,7 +2,7 @@
 name = "aa-updater"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.89"
 publish.workspace = true
 license.workspace = true
 description = "Signed cross-platform auto-updater and launcher settings for OpenAllies"

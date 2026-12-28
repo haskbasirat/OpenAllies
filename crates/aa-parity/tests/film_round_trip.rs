@@ -168,6 +168,13 @@ impl Script {
             // on a film of this test that named something else).
             110 => out.extend(researcher.map(|(building, property)| Command::Research { kingdom: k, building, property })),
             1000 => out.extend((!units.is_empty()).then(|| Command::Move { kingdom: k, units: units.clone(), to: at, attack_move: false })),
+            // Decode the same directed move as LAN before recording it.
+            1010 if !units.is_empty() => {
+                use aa_play::player_orders::native;
+                let aux = Vec2::new(-0.6, 0.8);
+                let wire = native::hot_wire(world, None, None, Some(at), Some(aux), false, false).unwrap();
+                out.extend(native::hot_commands(world, k, &units, &wire).unwrap());
+            }
             1030 => out.extend(unit.map(|u| Command::Move { kingdom: k, units: vec![u], to: at, attack_move: true })),
             1060 => out.extend(unit.map(|u| Command::Stop { kingdom: k, units: vec![u] })),
             1090 => out.extend(unit.zip(enemy).map(|(u, target)| Command::Attack { kingdom: k, units: vec![u], target })),
@@ -682,7 +689,11 @@ fn stock_map_round_trip() {
     let session = session(FilmSource::Map { id: MAP.into() }, &setup, &picks, Some(0));
     let ticks = ticks();
     let recorded = record(world, &session, "stock", ticks, true);
-    check_film(&recorded, ticks);
+    let film = check_film(&recorded, ticks);
+    assert!(film.ticks[1010].decrees.iter().any(|d| matches!(
+        &d.decree, aa_parity::Decree::TellSelectedCommand(wire)
+            if wire.flags == 0x1c && wire.command.is_none() && wire.auxiliary == [(-0.6f32).to_bits(), 0.8f32.to_bits()]
+    )));
     // Every Command the client or the computer can issue went through.
     for k in ["Move", "Attack", "Stop", "Recruit", "RecruitWith", "CancelRecruit", "Deploy", "Pack", "Research", "Attach", "SetFormation", "SetRallyPoint", "Sell", "Detach", "Disband", "UseAbility", "Follow", "Bombard", "Repair", "Construct", "AirAttack", "AirRecon", "Guard", "Retreat", "Rout", "Explore", "PackOrganization", "Unpack", "HqCycle", "DetachElement", "InventoryAttach", "RecruitAt", "Commission", "BuildStructure", "CancelQueued", "ConstructionCancel", "Upgrade", "Raze", "Sally", "Escort", "CancelFlare", "GroupBehavior", "GiveResources", "GiveActor"] {
         assert!(recorded.kinds.contains(k), "the battle never issued {k}");

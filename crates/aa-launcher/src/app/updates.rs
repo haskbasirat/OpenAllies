@@ -70,7 +70,10 @@ impl LauncherApp {
         let ctx = ui.ctx().clone();
         let (left, right) = s.halves(0.34);
         let head = s.page.with_max_y(s.page.top() + if s.small { 72. } else { 92. });
-        let (title, line) = self.update_state();
+        let (title, mut line) = self.update_state();
+        if self.update_download_error.is_some() {
+            line.clear(); // the problem needs the whole line
+        }
         let problem = self.update_download_error.clone().or_else(|| {
             match (&self.update_outcome, self.update_checking) {
                 (Some(UpdateOutcome::Failed(why) | UpdateOutcome::NotVerified(why)), false)
@@ -86,7 +89,7 @@ impl LauncherApp {
             headline(ui, title);
             match &problem {
                 Some(why) => ui
-                    .add(egui::Label::new(caption(format!("{line} {why}")).color(WARN)).truncate())
+                    .add(egui::Label::new(caption(format!("{line} {why}").trim()).color(WARN)).truncate())
                     .on_hover_text(why),
                 None => ui.label(caption(line)),
             };
@@ -105,6 +108,23 @@ impl LauncherApp {
                 && !self.screenshot_mode
             {
                 self.start_update_check(None, false);
+            }
+            // Whatever went wrong, there is always another way to the new version.
+            if problem.is_some() && self.available_update().is_some() {
+                let label = "Get the full download";
+                let wide = ui
+                    .painter()
+                    .layout_no_wrap(label.into(), show(18.), LINEN)
+                    .size()
+                    .x;
+                let at = pos2(at.x - 34. - wide, at.y);
+                if word_at(ui, "full", at, label, 18., true, false)
+                    .on_hover_text(super::URL_WEBSITE)
+                    .clicked()
+                    && !self.screenshot_mode
+                {
+                    let _ = webbrowser::open(super::URL_WEBSITE);
+                }
             }
         }
         let update = self.available_update().cloned();

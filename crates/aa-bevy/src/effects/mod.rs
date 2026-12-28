@@ -395,7 +395,7 @@ fn particle_sun_tint(sun: &crate::look::SceneSun) -> [f32; 3] {
     std::array::from_fn(|i| ((sun.ambient[i] + sun.diffuse[i] * 0.8) * sun.dimmer).clamp(0.25, 1.0))
 }
 
-/// NiDX9Renderer 0x88EC33 uses camera right Ãƒâ€” up for the particle normal.
+/// NiDX9Renderer 0x88EC33 uses camera right × up for the particle normal.
 /// For source 2, lighting 1, saturate the *lit vertex colour* before the
 /// texture MODULATE stage (as in original.wesl). The light itself can
 /// exceed one in daylight. The authored alpha still controls coverage.

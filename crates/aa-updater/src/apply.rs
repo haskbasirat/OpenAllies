@@ -58,6 +58,8 @@ pub struct ApplyReport {
 pub enum ApplyError {
     #[error("Close OpenAllies before updating")]
     GameRunning,
+    #[error("Another update is already running. Wait for it to finish, then try again")]
+    AnotherUpdate,
     #[error("timed out waiting for process {0} to exit")]
     WaitTimeout(u32),
     #[error("install directory does not exist or is not a directory: {0}")]
@@ -261,10 +263,12 @@ pub fn should_be_executable(rel_path: &str, zip_unix_exec_bit: bool) -> bool {
 /// 1. Optionally waits for `options.wait_pid`.
 /// 2. Refuses if `AxisAlliesBevy.exe` / `AxisAlliesBevy` cannot be opened for write.
 /// 3. Inspects the archive and refuses any entry targeting protected paths.
-/// 4. Extracts to `<install>/update-temp/new/`.
+/// 4. Extracts to a fresh folder in `<install>/update-temp/`. What an earlier update left
+///    behind, finished or cut off by a crash, never stands in the way.
 /// 5. Verifies internal `manifest.json` SHA-256 entries if present.
-/// 6. Atomically swaps files into `install_dir`, backing up replaced files to `<install>/update-temp/old/`
-///    (handling Windows self-replace of `OpenAllies.exe` via `update-temp/old/OpenAllies.exe.old`).
+/// 6. Atomically swaps files into `install_dir`, keeping each rollback journal's
+///    files in a fresh private backup, including a running Windows launcher.
+///    The launcher comes last: an update that is cut off is offered again.
 ///    Rolls back every moved/created file on any error.
 /// 7. Writes `<install>/verification/update-report-<yyyyMMdd-HHmmss>.txt` and cleans up `update-temp`.
 pub fn apply_update_archive(
@@ -294,27 +298,24 @@ pub fn apply_update_archive(
     }
 
     let update_temp = install_dir.join("update-temp");
-    let new_dir = update_temp.join("new");
-    let old_dir = update_temp.join("old");
 
     // Never clear another installer's working tree or an interrupted backup.
     ensure_update_dir(&update_temp)?;
-    fs::create_dir(&new_dir)?;
-    let mut stage = UpdateStage {
-        root: &update_temp,
-        new: &new_dir,
-        old: None,
-    };
-    fs::create_dir(&old_dir)?;
-    stage.old = Some(&old_dir);
+    let _lock = UpdateLock::take(&update_temp)?.ok_or(ApplyError::AnotherUpdate)?;
+    cleanup_locked(install_dir, &update_temp);
+    let new_dir = create_stage(&update_temp)?;
+    let _stage = UpdateStage { new: &new_dir };
     let mut extracted = extract_zip_reader(&mut archive, &new_dir, &options.zip_limits)?;
     drop(archive);
     if extracted.iter().all(|entry| entry.relative_path == "manifest.json") {
         return Err(ApplyError::ManifestFailed("empty update archive".into()));
     }
 
-    // Deterministic ordering for predictable swap & reporting.
-    extracted.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    // Deterministic ordering for predictable swap & reporting. The launcher decides
+    // which update is offered, so it changes last: after a crash or a power cut in the
+    // middle, the earlier launcher offers the same update again and completes it.
+    let key = |e: &ExtractedEntry| (is_launcher(&e.relative_path), e.relative_path.clone());
+    extracted.sort_by_key(key);
 
     // Double-check protected paths on extracted list.
     for entry in &extracted {
@@ -343,6 +344,10 @@ pub fn apply_update_archive(
         }
     }
 
+    // Never reuse an interrupted backup. From the first swap onward a
+    // panic or failed rollback must leave the original files intact.
+    let backup = create_backup(&update_temp)?;
+    let old_dir = backup.join("files");
     // Perform transactional swap with full rollback journal.
     let mut journal: Vec<SwapOp> = Vec::new();
     let mut updated_files: Vec<String> = Vec::new();
@@ -386,12 +391,12 @@ pub fn apply_update_archive(
                     backup: backup_path,
                 });
 
-                fs::rename(&src, &dest).map_err(|e| {
+                rename(&src, &dest).map_err(|e| {
                     format!("failed moving new file into {}: {e}", entry.relative_path)
                 })?;
                 updated_files.push(entry.relative_path.clone());
             } else {
-                fs::rename(&src, &dest).map_err(|e| {
+                rename(&src, &dest).map_err(|e| {
                     format!("failed moving new file into {}: {e}", entry.relative_path)
                 })?;
                 journal.push(SwapOp::CreatedFile { dest: dest.clone() });
@@ -414,16 +419,22 @@ pub fn apply_update_archive(
         Ok(path) => path,
         Err(reason) => {
             if let Err(error) = rollback(&journal) {
-                stage.old = None;
                 return Err(io::Error::other(format!(
                     "{reason}. Rollback failed ({error}). Backups retained at {}",
                     old_dir.display()
                 ))
                 .into());
             }
+            // Every backup was restored. Any remaining subdirectories are empty.
+            let _ = fs::remove_dir_all(&backup);
             return Err(ApplyError::SwapFailed(reason));
         }
     };
+
+    // Commit only after the report succeeds. Marker and payload are siblings,
+    // so a package cannot supply the marker or erase it during partial cleanup.
+    let _ = fs::File::create_new(backup.join(COMMITTED));
+    discard_committed(&backup);
 
     // Leave manual ZIPs, other downloads and unrelated scratch files alone.
     let download = update_temp.join("download");
@@ -501,11 +512,11 @@ fn move_existing_to_old(
 
     if is_windows_launcher {
         // When OpenAllies.exe is currently running, direct write-open fails; rename it out of
-        // the way to update-temp/old/OpenAllies.exe.old so the new binary can take its place.
+        // the way to the private OpenAllies.exe.old so the new binary can take its place.
         let locked_running = OpenOptions::new().write(true).open(dest).is_err();
         if locked_running {
             let self_old = pick_self_replace_backup_path(old_dir);
-            fs::rename(dest, &self_old).map_err(|e| {
+            rename(dest, &self_old).map_err(|e| {
                 format!(
                     "failed self-replacing running OpenAllies.exe to {:?}: {e}",
                     self_old
@@ -515,11 +526,11 @@ fn move_existing_to_old(
         }
     }
 
-    match fs::rename(dest, &default_backup) {
+    match rename(dest, &default_backup) {
         Ok(()) => Ok((default_backup, false)),
         Err(first_err) if is_windows_launcher => {
             let self_old = pick_self_replace_backup_path(old_dir);
-            fs::rename(dest, &self_old).map_err(|e| {
+            rename(dest, &self_old).map_err(|e| {
                 format!(
                     "failed moving OpenAllies.exe ({first_err}) and self-replace fallback failed: {e}"
                 )
@@ -550,8 +561,8 @@ fn rollback(journal: &[SwapOp]) -> io::Result<()> {
         // Keep trying the rest of the journal even if one file is locked.
         // rename can replace a regular file on all supported hosts.
         result = result.and(match op {
-            SwapOp::CreatedFile { dest } => fs::remove_file(dest),
-            SwapOp::BackedUp { dest, backup } => fs::rename(backup, dest),
+            SwapOp::CreatedFile { dest } => patiently(|| fs::remove_file(dest)),
+            SwapOp::BackedUp { dest, backup } => rename(backup, dest),
             SwapOp::CreatedDir { dir } => fs::remove_dir(dir),
         });
     }
@@ -798,7 +809,7 @@ fn write_update_report(
     if let Some(to) = &options.to_version {
         body.push_str(&format!("To version: {to}\n"));
     }
-    body.push_str("Status: OK\n");
+    body.push_str("Status: OK\nBackup layout: private\n");
     body.push_str(&format!(
         "Manifest verified: {}\n",
         if manifest_verified { "yes" } else { "not present" }
@@ -832,21 +843,241 @@ fn write_update_report(
     Ok(report_path)
 }
 
+const COMMITTED: &str = "update-complete";
+const LOCK: &str = "update.lock";
+
+fn is_launcher(rel_path: &str) -> bool {
+    ["OpenAllies.exe", "OpenAllies"].iter().any(|n| rel_path.eq_ignore_ascii_case(n))
+}
+
+/// Windows virus scanners and the search index open new files for a moment. Give them
+/// up to three seconds before calling it a failure.
+fn patiently<T>(mut step: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut tries = 0;
+    loop {
+        match step() {
+            // access denied, sharing violation, lock violation
+            Err(e) if cfg!(windows) && tries < 30 && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            result => return result,
+        }
+    }
+}
+
+fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    patiently(|| fs::rename(from, to))
+}
+
+/// Held while an installation is changed or tidied. The system releases it when the
+/// program ends, also after a crash, so it can never keep a later update out.
+struct UpdateLock {
+    file: Option<fs::File>,
+    root: PathBuf,
+}
+
+impl UpdateLock {
+    /// `None` while another update has it.
+    fn take(root: &Path) -> io::Result<Option<Self>> {
+        let path = root.join(LOCK);
+        for _ in 0..20 {
+            // Only a regular file: never write through a link.
+            if fs::symlink_metadata(&path).is_ok() && !plain_file(&path) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Expected a regular file at {}", path.display()),
+                ));
+            }
+            let file = match OpenOptions::new().write(true).create(true).truncate(false).open(&path) {
+                Ok(file) => file,
+                // Windows: the previous owner is just removing it.
+                Err(e) if cfg!(windows) && e.raw_os_error() == Some(5) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            match file.try_lock() {
+                Err(fs::TryLockError::WouldBlock) => return Ok(None),
+                // A drive without file locks still gets its own working folder.
+                Ok(()) | Err(fs::TryLockError::Error(_)) => {}
+            }
+            // The previous owner may have removed the file between open and lock.
+            if plain_file(&path) {
+                return Ok(Some(Self { file: Some(file), root: root.to_owned() }));
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl Drop for UpdateLock {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        let _ = fs::remove_file(self.root.join(LOCK));
+        let _ = fs::remove_dir(&self.root);
+    }
+}
+
+/// A working folder of its own for one update. Its name is never shared, so nothing
+/// that is already there can stop it.
+fn create_stage(root: &Path) -> io::Result<PathBuf> {
+    for i in 0u64.. {
+        let dir = root.join(if i == 0 { "new".into() } else { format!("new-{i}") });
+        match fs::create_dir(&dir) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            result => result?,
+        }
+        return Ok(dir);
+    }
+    unreachable!()
+}
+
+fn numbered(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn create_backup(root: &Path) -> io::Result<PathBuf> {
+    for i in 0u64.. {
+        let dir = root.join(format!("backup-{i}"));
+        match fs::create_dir(&dir) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            result => result?,
+        }
+        fs::create_dir(dir.join("files"))?;
+        return Ok(dir);
+    }
+    unreachable!()
+}
+
+fn plain_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| is_plain_dir(&m))
+}
+
+fn plain_file(path: &Path) -> bool {
+    let Ok(m) = fs::symlink_metadata(path) else { return false };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if m.file_attributes() & 0x400 != 0 { return false; }
+    }
+    m.is_file()
+}
+
+fn discard_committed(dir: &Path) {
+    let files = dir.join("files");
+    if plain_dir(&files) {
+        let _ = fs::remove_dir_all(&files);
+    }
+    // A running Windows launcher may keep its old image locked until exit.
+    // Keep the marker for as many retries as needed, even after a partial delete.
+    if fs::symlink_metadata(&files).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        let _ = fs::remove_file(dir.join(COMMITTED));
+        let _ = fs::remove_dir(dir);
+    }
+}
+
+/// The old launcher used one shared directory and left no completion marker.
+/// Accept only a successful self-update report from the lifetime of that
+/// directory. Check the replacements for every remnant against its receipt.
+/// Anything ambiguous stays in place and cannot collide with a new backup.
+fn verified_legacy_update(install: &Path, old: &Path) -> Option<()> {
+    let created = fs::symlink_metadata(old).ok()?.created().ok()?;
+    let verification = install.join("verification");
+    if !plain_dir(&verification) { return None; }
+    let report = fs::read_dir(&verification).ok()?.flatten().filter_map(|entry| {
+        let path = entry.path();
+        let name = path.file_name()?.to_str()?;
+        if !name.starts_with("update-report-") || !name.ends_with(".txt") || !plain_file(&path) {
+            return None;
+        }
+        let time = entry.metadata().ok()?.modified().ok()?;
+        (time >= created).then_some((time, path))
+    }).max()?.1;
+    let text = fs::read_to_string(report).ok()?;
+    if !text.starts_with("OpenAllies Update Report\n")
+        || !text.lines().any(|l| l == "Status: OK")
+        || !text.lines().any(|l| l == "Launcher self-replace: yes")
+        || text.lines().any(|l| l.starts_with("Backup layout:"))
+    {
+        return None;
+    }
+    let mut updated = HashMap::new();
+    for row in text.lines().filter_map(|l| l.strip_prefix("UPDATED  ")) {
+        let mut parts = row.splitn(3, "  ");
+        let hash = parts.next()?;
+        let size = parts.next()?.parse::<u64>().ok()?;
+        let name = parts.next()?.to_ascii_lowercase();
+        updated.insert(name, (hash, size));
+    }
+    let verify = |name: &str| -> Option<()> {
+        let (hash, size) = updated.get(&name.to_ascii_lowercase())?;
+        let dest = install.join(name);
+        (plain_file(&dest) && fs::metadata(&dest).ok()?.len() == *size
+            && crate::http::sha256_file_hex(&dest).ok()? == *hash).then_some(())
+    };
+    verify("OpenAllies.exe")?;
+    let mut dirs = vec![old.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).ok()? {
+            let path = entry.ok()?.path();
+            let relative = path.strip_prefix(old).ok()?;
+            if plain_dir(&path) && plain_dir(&install.join(relative)) {
+                dirs.push(path);
+                continue;
+            }
+            if !plain_file(&path) { return None; }
+            let name = relative.to_str()?.replace('\\', "/");
+            let lower = name.to_ascii_lowercase();
+            if lower == "openallies.exe.old" || lower.strip_prefix("openallies.exe.old.")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            {
+                continue;
+            }
+            verify(&name)?;
+        }
+    }
+    Some(())
+}
+
+/// Call it with the lock held.
+fn cleanup_locked(install: &Path, root: &Path) {
+    let old = root.join("old");
+    if plain_dir(&old) && verified_legacy_update(install, &old).is_some() {
+        let _ = fs::remove_dir_all(old);
+    }
+    let Ok(entries) = fs::read_dir(root) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let Some(name) = name.to_str().filter(|_| plain_dir(&path)) else { continue };
+        if numbered(name, "backup-") && plain_file(&path.join(COMMITTED)) {
+            discard_committed(&path);
+        } else if name == "new" || numbered(name, "new-") {
+            // Unpacked files of an update that was cut off. They only ever held copies
+            // from its package; the files they replaced are in its backup.
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+/// Startup and apply take the same lock, so a running installer keeps its files.
+pub fn cleanup_finished_updates(install: &Path) {
+    let root = install.join("update-temp");
+    if !plain_dir(&root) { return; }
+    if let Ok(Some(_lock)) = UpdateLock::take(&root) {
+        cleanup_locked(install, &root);
+    }
+}
+
 struct UpdateStage<'a> {
-    root: &'a Path,
     new: &'a Path,
-    old: Option<&'a Path>,
 }
 
 impl Drop for UpdateStage<'_> {
     fn drop(&mut self) {
-        // Windows may defer removing a running copy of OpenAllies.exe.old
-        // until launcher startup. Only remove trees created by this update.
-        if let Some(old) = self.old {
-            let _ = fs::remove_dir_all(old);
-        }
         let _ = fs::remove_dir_all(self.new);
-        let _ = fs::remove_dir(self.root);
     }
 }
 
@@ -960,6 +1191,201 @@ mod tests {
         assert!(!stage.join("old").exists());
         assert_eq!(fs::read(other).unwrap(), b"still downloading");
         let _ = fs::remove_dir_all(install);
+    }
+
+    #[test]
+    fn development_46_leftovers_are_verified_at_startup_and_before_another_update() {
+        for startup in [true, false] {
+            let install = fresh_dir(if startup { "legacy-start" } else { "legacy-apply" });
+            let old = install.join("update-temp/old");
+            fs::create_dir_all(&old).unwrap();
+            let mut receipt = String::from(
+                "OpenAllies Update Report\nStatus: OK\nLauncher self-replace: yes\n",
+            );
+            fs::create_dir_all(old.join("support")).unwrap();
+            fs::create_dir_all(install.join("support")).unwrap();
+            for name in ["OpenAllies.exe", "README.txt", "Start.cmd", "support/guide.txt"] {
+                fs::write(install.join(name), b"installed").unwrap();
+                receipt.push_str(&format!("UPDATED  {}  9  {name}\n", sha256_bytes_hex(b"installed")));
+                if name != "OpenAllies.exe" {
+                    fs::write(old.join(name), b"old").unwrap();
+                }
+            }
+            if startup {
+                fs::write(old.join("OpenAllies.exe.old"), b"locked until exit").unwrap();
+            }
+            fs::create_dir(install.join("verification")).unwrap();
+            fs::write(install.join("verification/update-report-20261227-111000.txt"), receipt).unwrap();
+            if startup {
+                // A receipt from a different install must not authorize deletion.
+                fs::write(install.join("support/guide.txt"), b"different").unwrap();
+                cleanup_finished_updates(&install);
+                assert_eq!(fs::read(old.join("support/guide.txt")).unwrap(), b"old");
+                fs::write(install.join("support/guide.txt"), b"installed").unwrap();
+                cleanup_finished_updates(&install);
+                assert!(!old.exists());
+            }
+            let archive = install.join("release.zip");
+            fs::write(&archive, build_zip(&[payload("README.txt", b"next")])).unwrap();
+            apply_update_archive(&archive, &install, &ApplyOptions::default()).unwrap();
+            assert_eq!(fs::read(install.join("README.txt")).unwrap(), b"next");
+            assert!(!install.join("update-temp").exists());
+            fs::remove_dir_all(install).unwrap();
+        }
+    }
+
+    #[test]
+    fn unconfirmed_backups_survive_cleanup_and_a_successful_retry() {
+        let install = fresh_dir("interrupted");
+        let stage = install.join("update-temp");
+        let old = stage.join("old");
+        let interrupted = stage.join("backup-0/files");
+        let complete = stage.join("backup-1");
+        for dir in [&old, &interrupted, &complete.join("files")] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("README.txt"), b"only copy").unwrap();
+            fs::write(dir.join("OpenAllies.exe.old"), b"original launcher").unwrap();
+        }
+        // Even a file called update-complete in the payload is not a marker.
+        fs::write(interrupted.join(COMMITTED), b"payload").unwrap();
+        fs::write(complete.join(COMMITTED), b"").unwrap();
+        // While another update runs, nothing is touched.
+        let running = UpdateLock::take(&stage).unwrap().unwrap();
+        cleanup_finished_updates(&install);
+        assert!(complete.join("files/README.txt").exists());
+        let archive = install.join("release.zip");
+        fs::write(&archive, build_zip(&[payload("README.txt", b"next")])).unwrap();
+        assert!(matches!(
+            apply_update_archive(&archive, &install, &ApplyOptions::default()),
+            Err(ApplyError::AnotherUpdate)
+        ));
+        assert!(!install.join("README.txt").exists());
+        drop(running);
+        cleanup_finished_updates(&install);
+        assert!(!complete.exists());
+        fs::write(install.join("README.txt"), b"installed").unwrap();
+        apply_update_archive(&archive, &install, &ApplyOptions::default()).unwrap();
+        cleanup_finished_updates(&install);
+        for dir in [old, interrupted] {
+            assert_eq!(fs::read(dir.join("README.txt")).unwrap(), b"only copy");
+            assert_eq!(fs::read(dir.join("OpenAllies.exe.old")).unwrap(), b"original launcher");
+        }
+        assert_eq!(fs::read(install.join("README.txt")).unwrap(), b"next");
+        fs::remove_dir_all(install).unwrap();
+    }
+
+    #[test]
+    fn an_update_cut_off_by_a_crash_never_blocks_the_next_one() {
+        // A crash leaves the unpacked files, the lock file and the first files swapped.
+        // It must not matter which of them are there, or what else took their names.
+        for case in 0..6 {
+            let install = fresh_dir(&format!("cut-off-{case}"));
+            let stage = install.join("update-temp");
+            fs::create_dir_all(&stage).unwrap();
+            fs::write(install.join("OpenAllies.exe"), b"earlier").unwrap();
+            fs::write(install.join("AxisAlliesBevy.exe"), b"next").unwrap();
+            fs::write(stage.join(LOCK), b"").unwrap();
+            match case {
+                0 => fs::create_dir(stage.join("new")).unwrap(),
+                1 => {
+                    fs::create_dir_all(stage.join("new/data")).unwrap();
+                    fs::write(stage.join("new/OpenAllies.exe"), b"half").unwrap();
+                    fs::write(stage.join("new/data/a.bin"), b"half").unwrap();
+                }
+                2 => fs::write(stage.join("new"), b"a file").unwrap(),
+                3 => fs::create_dir(stage.join("old")).unwrap(),
+                4 => {
+                    fs::create_dir_all(stage.join("backup-0/files")).unwrap();
+                    fs::write(stage.join("backup-0/files/AxisAlliesBevy.exe"), b"earlier").unwrap();
+                }
+                _ => {
+                    for i in 1..4 {
+                        fs::create_dir(stage.join(format!("new-{i}"))).unwrap();
+                    }
+                }
+            }
+            let archive = install.join("release.zip");
+            for version in [b"next".as_slice(), b"after".as_slice()] {
+                let files = ["AxisAlliesBevy.exe", "OpenAllies.exe", "README.txt", "vcruntime140.dll"];
+                fs::write(&archive, build_zip(&files.map(|n| payload(n, version)))).unwrap();
+                let report = apply_update_archive(&archive, &install, &ApplyOptions::default())
+                    .unwrap_or_else(|e| panic!("case {case}: {e}"));
+                assert_eq!(report.updated_files.len() + report.added_files.len(), files.len());
+                assert_eq!(report.updated_files.last().unwrap(), "OpenAllies.exe", "the launcher is last");
+                for name in files {
+                    assert_eq!(fs::read(install.join(name)).unwrap(), version, "case {case}: {name}");
+                }
+            }
+            match case {
+                2 => assert_eq!(fs::read(stage.join("new")).unwrap(), b"a file"),
+                3 => assert!(stage.join("old").is_dir()),
+                4 => assert_eq!(fs::read(stage.join("backup-0/files/AxisAlliesBevy.exe")).unwrap(), b"earlier"),
+                _ => assert!(!stage.exists(), "case {case}: everything is tidied"),
+            }
+            fs::remove_dir_all(install).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_held_for_a_moment_does_not_stop_an_update() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let install = fresh_dir("scanner");
+        let readme = install.join("README.txt");
+        fs::write(&readme, b"earlier").unwrap();
+        let scanner = OpenOptions::new().read(true).share_mode(1).open(&readme).unwrap();
+        let done = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(600));
+            drop(scanner);
+        });
+        let archive = install.join("release.zip");
+        fs::write(&archive, build_zip(&[payload("README.txt", b"next")])).unwrap();
+        apply_update_archive(&archive, &install, &ApplyOptions::default()).unwrap();
+        done.join().unwrap();
+        assert_eq!(fs::read(&readme).unwrap(), b"next");
+        fs::remove_dir_all(install).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn two_updates_with_locked_launcher_and_pending_cleanup() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const SHARE_READ: u32 = 1;
+        const SHARE_DELETE: u32 = 4;
+        let install = fresh_dir("locked-twice");
+        let launcher = install.join("OpenAllies.exe");
+        fs::write(&launcher, b"first").unwrap();
+        // Force Windows to leave a completed tree partially deleted, even
+        // on systems that allow deleting a rename-shared open handle.
+        let prior = install.join("update-temp/backup-0");
+        let files = prior.join("files");
+        fs::create_dir_all(&files).unwrap();
+        fs::write(prior.join(COMMITTED), b"").unwrap();
+        let exe = files.join("OpenAllies.exe.old");
+        fs::write(&exe, b"busy").unwrap();
+        fs::write(files.join("Start.cmd"), b"stale").unwrap();
+        let lock = OpenOptions::new().read(true).share_mode(SHARE_READ).open(&exe).unwrap();
+        let mut held = Vec::new();
+        for version in [b"second".as_slice(), b"third".as_slice()] {
+            held.push(OpenOptions::new().read(true).share_mode(SHARE_READ | SHARE_DELETE)
+                .open(&launcher).unwrap());
+            let archive = install.join("release.zip");
+            fs::write(&archive, build_zip(&[
+                payload("OpenAllies.exe", version),
+                payload("README.txt", version),
+                payload("Start.cmd", version),
+            ])).unwrap();
+            let result = apply_update_archive(&archive, &install, &ApplyOptions::default()).unwrap();
+            assert!(result.self_replaced);
+            assert_eq!(fs::read(&launcher).unwrap(), version);
+            assert!(prior.join(COMMITTED).exists());
+            assert!(exe.exists());
+        }
+        drop(held);
+        drop(lock);
+        cleanup_finished_updates(&install);
+        assert!(!install.join("update-temp").exists());
+        fs::remove_dir_all(install).unwrap();
     }
 
     #[test]

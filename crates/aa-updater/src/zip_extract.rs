@@ -719,6 +719,8 @@ fn extract_single_entry<R: Read + Seek>(
     }
 
     out_file.flush()?;
+    // On the disk before it replaces anything, so a power cut cannot leave an empty file.
+    out_file.sync_all()?;
     drop(out_file);
 
     if written != entry.uncompressed_size {

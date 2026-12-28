@@ -182,20 +182,22 @@ pub fn download_verified_file(
     // running game prevented installation. Verify it again before reusing it.
     match fs::symlink_metadata(dest) {
         Ok(meta) => {
-            if !meta.is_file()
-                || meta.len() != expected_size
-                || sha256_file_hex_cancellable(dest, cancel)? != expected_sha256
-            {
+            if !meta.is_file() {
                 return Err(HttpError::Io(std::io::Error::new(
                     std::io::ErrorKind::AlreadyExists,
                     format!("another file already exists at {}", dest.display()),
                 )));
             }
-            on_progress(DownloadProgress {
-                downloaded_bytes: expected_size,
-                total_bytes: Some(expected_size),
-            });
-            return Ok(());
+            if meta.len() == expected_size
+                && sha256_file_hex_cancellable(dest, cancel)? == expected_sha256
+            {
+                on_progress(DownloadProgress {
+                    downloaded_bytes: expected_size,
+                    total_bytes: Some(expected_size),
+                });
+                return Ok(());
+            }
+            // A damaged or outdated package. The verified download below takes its place.
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(HttpError::Io(err)),
@@ -233,6 +235,8 @@ pub fn download_verified_file(
         if is_cancelled(cancel) {
             return Err(HttpError::Cancelled);
         }
+        // On the disk before it gets its real name, so a power cut cannot leave an empty one.
+        fs::OpenOptions::new().write(true).open(&temp)?.sync_all()?;
         fs::rename(&temp, dest)?;
         Ok(())
     })();
@@ -467,8 +471,11 @@ mod tests {
             )
         };
         reuse(b"abc").unwrap();
-        assert!(matches!(reuse(b"xyz"), Err(HttpError::Io(_))));
+        // A package that does not match is downloaded again, never used and never a dead
+        // end. Without a connection it stays as it was.
+        assert!(!matches!(reuse(b"xyz"), Ok(()) | Err(HttpError::Io(_))));
         assert_eq!(fs::read(&package).unwrap(), b"abc");
+        assert_eq!(fs::read_dir(&downloads).unwrap().count(), 1);
         fs::remove_dir_all(&root).unwrap();
     }
 

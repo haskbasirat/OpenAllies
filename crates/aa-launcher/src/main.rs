@@ -146,7 +146,9 @@ fn run_apply_update(args: &ApplyUpdateArgs) -> ExitCode {
                         install_dir: Some(args.target_dir.clone()),
                         ..Default::default()
                     },
-                    Some(format!("Couldn’t finish installing the update. {err}")),
+                    Some(format!(
+                        "The update could not be installed. Try again, or get the full download. ({err})"
+                    )),
                 );
             }
             ExitCode::from(1)
