@@ -17,6 +17,41 @@ fn pos(v: &Value) -> Position {
 }
 
 #[test]
+fn lost_order_retries_when_empty_packets_advance_the_ack_window() {
+    use aa_orders::net::transport::{ACK_BITS, finalize};
+
+    let mut history = History::new(0, 64).unwrap();
+    let mut order = WireWriter::new(Position::PACKET_START).unwrap();
+    order.write_uint(0x42, 8).unwrap();
+    let packet = Packet::new(finalize(&order).unwrap()).unwrap();
+    history.put(0, Some(packet.clone())).unwrap();
+    let mut sender = HistorySender::default();
+    sender.bind(0).unwrap();
+
+    // Both copies are lost. Keep sending the transport's heartbeats until
+    // neither copy can be reported in the next acknowledgement bitmap.
+    for seq in 0..=ACK_BITS + 2 {
+        let mut w = WireWriter::new(Position::PACKET_START).unwrap();
+        sender.serialize(&history, &mut w, seq, 1024).unwrap();
+        assert_eq!(w.position().absolute().unwrap() > 4, seq < 2);
+    }
+    sender.packet_result(&history, ACK_BITS, true).unwrap();
+    assert_eq!(sender.sender.blocks.get(1).unwrap().inflight, 2);
+    sender.packet_result(&history, ACK_BITS + 1, true).unwrap();
+    assert_eq!(sender.sender.blocks.get(1).unwrap().inflight, 1);
+    sender.packet_result(&history, ACK_BITS + 2, true).unwrap();
+
+    let mut retry = WireWriter::new(Position::PACKET_START).unwrap();
+    sender.serialize(&history, &mut retry, ACK_BITS + 3, 1024).unwrap();
+    let bytes = finalize(&retry).unwrap();
+    let mut received = History::new(0, 64).unwrap();
+    let mut receiver = HistoryReceiver::new().unwrap();
+    receiver.bind(&mut received).unwrap();
+    receiver.receive(&mut received, &mut Cursor::for_packet(&bytes, None).unwrap()).unwrap();
+    assert_eq!(received.get(0).unwrap(), Some(&packet));
+}
+
+#[test]
 fn native_message_history_channels() {
     let v = fixture();
     let mut steps = 0;

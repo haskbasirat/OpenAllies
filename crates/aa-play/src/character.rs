@@ -74,7 +74,8 @@ fn busy_ability_idle(world: &World, a: ActorId) -> Option<f32> {
     let actor = world.actors.get(a as usize)?;
     let c = world.combat.actor(a)?;
     let weapon = c.performer.last_ability?;
-    let bombarding = matches!(c.task, Some(crate::combat::tasks::Task::Bombard(_)))
+    let bombarding = world.books.actor(a).is_some_and(|b| b.element_bombarding)
+        || matches!(c.task, Some(crate::combat::tasks::Task::Bombard(_)))
         // 0x563BDF checks the member's own state. Escorts in the same
         // regiment walk to their slots and enter Sleep instead of Bombard.
         || (crate::combat::tasks::can_bombard(world, a) && actor

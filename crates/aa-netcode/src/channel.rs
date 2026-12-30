@@ -23,6 +23,7 @@
 use crate::Result;
 use aa_orders::Cursor;
 use aa_orders::commands::WireWriter;
+use aa_orders::net::transport::ACK_BITS;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
@@ -202,11 +203,19 @@ impl BlockSender {
         sequence: i32,
         acked: bool,
     ) -> Result<()> {
-        if sequence < self.packets.begin || sequence >= self.packets.end() {
+        if sequence < self.packets.begin {
             return Ok(());
         }
-        let record = *self.packets.get(sequence).expect("inside window");
-        if record.state == 0 || record.state == 2 || (!acked && record.state == 3) {
+        let Some(record) = self.packets.get(sequence).copied().filter(|p| p.state != 0) else {
+            // An ACK for a heartbeat with no blocks on this channel still
+            // moves the transport's ACK window. After a gap, all copies of
+            // a quiet channel's last order can otherwise wait 100 sends.
+            if acked && sequence > ACK_BITS && !self.blocks.items.is_empty() {
+                self.retire(source, (sequence - ACK_BITS).min(self.packets.end()))?;
+            }
+            return Ok(());
+        };
+        if record.state == 2 || (!acked && record.state == 3) {
             return Ok(());
         }
         self.packets.get_mut(sequence).expect("inside window").state = if acked { 2 } else { 3 };
@@ -226,7 +235,7 @@ impl BlockSender {
             }
             i += 1;
         }
-        self.retire(source, sequence.wrapping_sub(32))?;
+        self.retire(source, sequence.wrapping_sub(ACK_BITS))?;
         self.refill(source)
     }
 

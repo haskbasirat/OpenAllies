@@ -17,7 +17,7 @@ use crate::data::Def;
 use crate::map::NativeTerrain;
 use crate::mapgen::height::{Brush, HeightGrid, Map, brush_placed};
 use crate::world::{ActorId, World};
-use aa_numeric::{Precision, math};
+use aa_numeric::Precision;
 use aa_spatial::collision::Shape;
 use aa_spatial::geometry::Placement;
 use std::sync::Arc;
@@ -27,8 +27,6 @@ const PC: Precision = Precision::Double53;
 const FLATTEN: u32 = 0x2000;
 /// The Thing flag bits 0x4EE700 and 0x4EB5F5 ask for: blocking (0x400), static (0x20000000).
 const BLOCKING_STATIC: u32 = 0x2000_0400;
-/// The native default facing of an axis_locked thing, (0, -1).
-const FACING_DEFAULT: [u32; 2] = [0, 0xbf80_0000];
 
 impl HeightGrid for NativeTerrain {
     fn samples(&self) -> [usize; 2] {
@@ -84,15 +82,6 @@ fn shape(words: [u32; 6]) -> Shape {
     Shape { kind: words[0], radius_bits: words[1], bounds: [words[2], words[3], words[4], words[5]] }
 }
 
-/// A placed thing's facing words. An axis_locked thing stands on the exact default
-/// (0x4EF2A0), which the radians `Actor::facing` cannot hold.
-fn facing_words(def: &Def, facing: f32) -> [u32; 2] {
-    if def.axis_locked {
-        return FACING_DEFAULT;
-    }
-    math::direction(facing).map(f32::to_bits)
-}
-
 /// The test of 0x4EB500 for a thing of this definition: 0x4EE700 (blocking, static, its
 /// radius at least a quarter of a tile) and `flatten_terrain`.
 pub fn flattens(world: &World, def: &Def) -> bool {
@@ -109,7 +98,10 @@ pub fn post_create(world: &mut World, a: ActorId) {
     if def.thing_flags & BLOCKING_STATIC != BLOCKING_STATIC {
         return;
     }
-    let (pos, facing) = (actor.pos, facing_words(def, actor.facing));
+    let pos = actor.pos;
+    // A freely rotating building can also unpack facing exactly (0, -1).
+    // Reconstructing that vector from radians tilts the brush's smooth edge.
+    let facing = crate::deploy::placement_direction(def.axis_locked, actor.facing).to_array().map(f32::to_bits);
     let place = Placement { shape: shape(def.blocking_words), facing, position: [pos.x.to_bits(), pos.y.to_bits()] };
     if flattens(world, def) {
         flatten(world, &place);

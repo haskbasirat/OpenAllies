@@ -348,6 +348,22 @@ fn repair_uses_its_animation_frame_and_rechecks_the_task() {
 }
 
 #[test]
+fn distant_repair_orders_start_the_approach_immediately_and_can_be_replaced() {
+    let (mut w, ids) = world();
+    Arc::make_mut(&mut w.data).defs[ids.depot as usize].targetable = true;
+    let crew = aa_play::production::spawn_organization(&mut w, ids.engineers, 0, Vec2::new(60., 100.), 0., None);
+    for at in [Vec2::new(100., 100.), Vec2::new(60., 160.)] {
+        let depot = aa_play::production::spawn_single(&mut w, ids.depot, Some(0), at, 0.);
+        w.actors[depot as usize].health = 150.;
+        w.step(vec![Command::Repair { kingdom: 0, units: vec![Unit::Org(crew)], target: depot }]);
+        assert_eq!(refused(&w), None);
+        assert_eq!(w.books.minds.top_offset(aa_play::minds::ORGANIZATION_MIND | crew), Some(0x160));
+        assert_eq!(w.orgs[crew as usize].order, Order::Move { to: at, attack_move: false });
+        assert_eq!(aa_play::player_orders::formation(&w, crew), Some(0));
+    }
+}
+
+#[test]
 fn repair_heals_a_damaged_structure_until_whole() {
     let (mut w, ids) = world();
     let crew = aa_play::production::spawn_organization(&mut w, ids.engineers, 0, Vec2::new(60.0, 100.0), 0.0, None);
@@ -473,6 +489,74 @@ fn constructing_an_element_building_defers_its_mind_and_queue_entries() {
     assert_eq!(w.books.actor(depot).unwrap().last_heal_time, Some(f32::from_bits(w.clock.begin.0)));
     assert_eq!(slots(&w), [6, 8, 9, 15, 22]);
     assert_eq!(w.trace.entries().filter(|(_, kind, _)| *kind == SKind::RngGetter(sites::MIND_JITTER)).count(), 1);
+}
+
+#[test]
+fn marching_engineers_keep_formation_when_sent_to_a_distant_build_site() {
+    let (mut w, ids) = world();
+    let crew = aa_play::production::spawn_organization(&mut w, ids.engineers, 0, Vec2::new(40.0, 100.0), 0.0, None);
+    let units = vec![Unit::Org(crew)];
+    let to = Vec2::new(140.0, 100.0);
+    w.step(vec![Command::Move { kingdom: 0, units: units.clone(), to, attack_move: false }]);
+    for _ in 0..8 {
+        w.step(vec![]);
+    }
+    let leader = w.orgs[crew as usize].members[0] as usize;
+    assert!(w.actors[leader].motion.speed > 0.);
+    let at = Vec2::new(110.0, 95.0);
+    w.step(vec![Command::Construct { kingdom: 0, units, def: ids.depot, at, facing: 0.0 }]);
+    assert_eq!(refused(&w), None);
+    assert_eq!(w.orgs[crew as usize].order, Order::Move { to: at, attack_move: false });
+    assert_eq!(aa_play::player_orders::formation(&w, crew), Some(0));
+    assert!(w.actors[leader].motion.speed > 0.);
+}
+
+#[test]
+fn in_zone_construction_starts_the_repair_approach_in_the_same_update() {
+    let (mut w, ids) = world();
+    Arc::make_mut(&mut w.data).defs[ids.depot as usize].targetable = true;
+    let crew = aa_play::production::spawn_organization(&mut w, ids.engineers, 0, Vec2::new(40.0, 100.0), 0.0, None);
+    // The site is inside the 20 m zone and outside the 12 m repair radius.
+    let at = Vec2::new(55., 100.);
+    w.step(vec![Command::Construct { kingdom: 0, units: vec![Unit::Org(crew)], def: ids.depot, at, facing: 0.0 }]);
+    assert!(w.events.iter().any(|e| matches!(e, Event::ConstructionStarted { .. })));
+    assert_eq!(w.books.minds.top_offset(aa_play::minds::ORGANIZATION_MIND | crew), Some(0x160));
+    assert_eq!(w.orgs[crew as usize].order, Order::Move { to: at, attack_move: false });
+    assert_eq!(aa_play::player_orders::formation(&w, crew), Some(0));
+}
+
+#[test]
+fn engineers_switch_from_placement_to_repair_without_losing_the_site() {
+    let (mut w, ids) = world();
+    Arc::make_mut(&mut w.data).defs[ids.depot as usize].targetable = true;
+    let crew = aa_play::production::spawn_organization(&mut w, ids.engineers, 0, Vec2::new(40.0, 100.0), 0.0, None);
+    let at = Vec2::new(100.0, 100.0);
+    w.step(vec![Command::Construct { kingdom: 0, units: vec![Unit::Org(crew)], def: ids.depot, at, facing: 0.0 }]);
+    let mut depot = None;
+    let mut repairing = false;
+    for _ in 0..(16 * 120) {
+        w.step(vec![]);
+        for event in &w.events {
+            if let Event::ConstructionStarted { actor, .. } = event {
+                assert!(depot.replace(*actor).is_none(), "the site was placed twice");
+                assert_eq!(w.books.minds.top_offset(aa_play::minds::ORGANIZATION_MIND | crew), Some(0x160));
+            }
+        }
+        if !repairing && let Some(&member) = w.orgs[crew as usize].members.iter().find(|&&id| {
+            w.books.minds.top_offset(id) == Some(aa_mind::uai_thinks::element::REPAIR)
+        }) {
+            let target = depot.expect("repair before construction");
+            // Reissuing Repair on the active site must not clear this stroke.
+            w.apply(Command::Repair { kingdom: 0, units: vec![Unit::Org(crew)], target });
+            assert!(matches!(w.combat.actor(member).unwrap().aim, Some(aa_play::combat::tasks::Aim::Repair(t)) if t == target));
+            repairing = true;
+        }
+        if depot.is_some_and(|d| w.actors[d as usize].health == 200.) {
+            break;
+        }
+    }
+    assert!(repairing, "the regiment did not issue member repair orders");
+    assert_eq!(w.actors[depot.expect("missing site") as usize].health, 200.);
 }
 
 #[test]

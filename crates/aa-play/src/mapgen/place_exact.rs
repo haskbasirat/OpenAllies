@@ -248,6 +248,12 @@ impl Placement<'_> {
             rng.at(0x5904C4).next_u32();
         }
         if def.native_kind == 2 || def.native_kind == 19 {
+            // UpdateTerrain (0x4D4130) samples the tile in InitExisting.
+            // A later building's PostCreate can repaint even a neighbouring tile.
+            if def.components & (1 << MOVER) != 0 && let Some(tile) = world.tile_of(pos) {
+                let variation = &self.data.variations[world.var[tile] as usize];
+                self.initial_speed_limits.push((index, variation.speed_limit.unwrap_or(crate::map::NO_SPEED_LIMIT)));
+            }
             self.actor_init_existing(rng, c.thing);
             self.defender_init(world, rng, index);
         }
@@ -1040,10 +1046,13 @@ mod tests {
         let old = r#"{"events":[],"blocks":[],"trailers":[]}"#;
         let mut world: GeneratedWorld = serde_json::from_str(old).unwrap();
         assert!(world.names.is_empty());
+        assert!(world.initial_speed_limits.is_empty());
         let name = assign_name(&mut Default::default(), "south", &["#first".into()], 2);
         world.names.insert(7, name);
+        world.initial_speed_limits.insert(12, 2.0);
         let bytes = serde_json::to_vec(&world).unwrap();
         let loaded: GeneratedWorld = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(world.names, loaded.names);
+        assert_eq!(world.initial_speed_limits, loaded.initial_speed_limits);
     }
 }

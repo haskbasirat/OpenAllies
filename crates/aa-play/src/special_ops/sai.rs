@@ -1,10 +1,11 @@
 //! The computer players' general powers: the GENERAL_POWER goal (type 0x15,
-//! vtable A9E9D8) that the SAI goal engine builds at each of its thinks
+//! vtable A9E9D8) that the SAI goal engine maintains across thinks
 //! (`7A4A60` -> `7C40C0`):
 //! - `7C40C0`: the Commander's abilities, in order, that the current ego has
 //!   a GeneralPower for (ego `+884` by definition);
-//! - `7C4490` -> `7C42F0`: with more than one, the "ping-pong ball" order by
-//!   the squared base priority (SAI RNG `[B36528]+2C`);
+//! - `7C4490` -> `7C42F0`: shuffle from the first flagged power onward by
+//!   squared base priority (SAI RNG `[B36528]+2C`), keeping the previous
+//!   order if no power was flagged;
 //! - `7C3A60`: in that order while the experience left covers each cost
 //!   (`4CDD40`, the first that does not stops it), the power's location
 //!   (`4AE190`: NEAR_ACTOR `4AD590`, ON_ACTOR `4AD3F0`, FOG `4AD8C0`) and its
@@ -21,8 +22,9 @@
 //!
 //! The loader `4AFD50` reads neither ActorEconomy (its words stay zero, so
 //! it adds nothing) nor uses GeneralRequirements (no_*_actors and
-//! requires_supply are read but no evaluation consults them). Recharging
-//! powers are evaluated and ordered like the others; `4C8F20` refuses them.
+//! requires_supply are read but no evaluation consults them). Keep the
+//! evaluation order and its draws, then check eligibility before committing
+//! to a power and sending troops to follow it up.
 //!
 //! The leaf values come from the opponent's tables: combat values
 //! (`ai::AiState::bound`), the region analysis and its influence
@@ -54,6 +56,18 @@ fn unit(draw: u32) -> f64 {
 enum Place {
     Actor(ActorId),
     Point(Vec2),
+}
+
+type PowerOrder = (usize, Place, PowerConfig);
+
+/// 7C40C0 keeps the configured abilities in priority order. The first
+/// flagged slot determines which suffix is redrawn on the next think.
+#[derive(Clone, Debug, Default)]
+pub struct PowerGoal {
+    owner: Option<(usize, usize)>,
+    order: Vec<usize>,
+    first_flagged: Option<usize>,
+    prepared: Option<Vec<PowerOrder>>,
 }
 
 /// The evaluation context of one player's think.
@@ -120,7 +134,8 @@ impl Eval<'_> {
 
     /// `4D0180`: the actor's combat value.
     fn cv(&self, a: ActorId) -> f32 {
-        self.world.ai.bound.cv.get(self.world.actors[a as usize].def as usize).copied().unwrap_or(0.0)
+        let bound = self.val.map_or(&self.world.ai.bound, |v| v.c.bound);
+        bound.cv.get(self.world.actors[a as usize].def as usize).copied().unwrap_or(0.0)
     }
 
     /// `4AC240` (definition, owner, 1, 0, 0, 1, actor).
@@ -168,14 +183,14 @@ impl Eval<'_> {
         if !(at.x >= 0.0 && at.x < w && at.y >= 0.0 && at.y < h) {
             return None;
         }
-        let regions = self.world.ai.regions.as_ref()?;
+        let regions = self.val.map(|v| v.c.regions).or(self.world.ai.regions.as_ref())?;
         (!regions.is_empty()).then(|| regions.region_at(at))
     }
 
     /// The player's region record (`7B9050`): (`7B9600` friendly, `7B9570`
     /// owned, `7B96E0` enemy) mobile and static influence.
     fn influence(&self, region: u32) -> (f64, f64, f64) {
-        let inf = &self.world.ai.influence;
+        let inf = self.val.map_or(&self.world.ai.influence, |v| v.c.inf);
         let (mut friendly, mut owned, mut hostile) = (0.0f32, 0.0f32, 0.0f32);
         for k in (0..inf.kingdoms).rev() {
             let kid = Some(k as KingdomId);
@@ -306,7 +321,10 @@ impl Eval<'_> {
             }
             let at = self.world.actors[a as usize].pos.truncate();
             let p = self.priority(op, pc, Some(a), at);
-            if best < p {
+            // The AI profile's location filter can be broader than the
+            // power's legal targets. Don't let an invalid winner hide a
+            // lower-scoring valid target.
+            if best < p && eligible(self.world, self.me, op, OpTarget::Actor(a)) {
                 best = p;
                 place = Some(Place::Actor(a));
             }
@@ -367,7 +385,7 @@ impl Eval<'_> {
     /// best priority above zero.
     fn fog(&mut self, op: &SpecialOp, pc: &PowerConfig) -> (f32, Option<Place>) {
         let world = self.world;
-        let Some(regions) = world.ai.regions.as_ref() else { return (0.0, None) };
+        let Some(regions) = self.val.map(|v| v.c.regions).or(world.ai.regions.as_ref()) else { return (0.0, None) };
         let Some(primary) = regions.primary else { return (0.0, None) };
         let centers: Vec<Vec2> = (0..regions.len()).filter(|&r| regions.island[r] == primary).map(|r| regions.centers[r]).collect();
         let mut best = 0.0f32;
@@ -460,8 +478,41 @@ fn ping_pong(list: &mut [(usize, PowerConfig)], rng: &mut SaiRng) {
     }
 }
 
+/// 7C4490 resets the flags and redraws only the suffix starting at the
+/// first previously flagged power. On creation 7C40C0 sets flag zero.
+pub(crate) fn prepare_goal(val: &Val<'_, '_, '_>, player: &mut crate::ai::Player, rng: &mut SaiRng) {
+    player.powers = plan(val.c.view.world, player, val.c.ego, Some(val), rng);
+}
+
+fn plan(world: &World, player: &crate::ai::Player, ego: &crate::ai::data::Ego, val: Option<&Val<'_, '_, '_>>, rng: &mut SaiRng) -> PowerGoal {
+    let empty = || PowerGoal { prepared: Some(Vec::new()), ..Default::default() };
+    let Some(data) = world.special_ops.data.as_ref() else { return empty() };
+    let Some(c) = world.special_ops.commanders.get(player.kingdom as usize) else { return empty() };
+    let Some(gi) = c.general else { return empty() };
+    let general = &data.generals[gi];
+    let owner = Some((gi, player.ego));
+    let powers = data.powers(&ego.ids);
+    let previous = &player.powers;
+    let configured = |i: usize| {
+        let ability = general.abilities.get(i)?;
+        powers.iter().find(|p| p.ability.eq_ignore_ascii_case(&ability.id)).map(|p| (i, p.clone()))
+    };
+    let (mut list, start): (Vec<_>, _) = if owner == previous.owner {
+        (previous.order.iter().copied().filter_map(configured).collect(), previous.first_flagged)
+    } else {
+        ((0..general.abilities.len()).filter_map(configured).collect(), Some(0))
+    };
+    if let Some(start) = start && let Some(suffix) = list.get_mut(start..) {
+        ping_pong(suffix, rng);
+    }
+    let mut eval = Eval { world, me: player.kingdom, player, val, rng };
+    let orders = decide(&mut eval, general, &list, c.experience);
+    let first_flagged = orders.first().and_then(|(a, _, _)| list.iter().position(|(id, _)| id == a));
+    PowerGoal { owner, order: list.iter().map(|(a, _)| *a).collect(), first_flagged, prepared: Some(orders) }
+}
+
 pub fn think(world: &mut World) {
-    let (Some(data), Some(ai)) = (world.special_ops.data.clone(), world.ai.data.clone()) else { return };
+    let Some(ai) = world.ai.data.clone() else { return };
     let players: Vec<(usize, KingdomId, usize, u32)> = world.ai.players.iter().enumerate().map(|(i, p)| (i, p.kingdom, p.ego, p.ge_count)).collect();
     let now = world.time;
     for (pi, kingdom, ego, ge) in players {
@@ -476,24 +527,16 @@ pub fn think(world: &mut World) {
         if world.kingdoms.iter().find(|k| k.id == kingdom).is_none_or(|k| k.defeated) {
             continue;
         }
-        let Some(c) = world.special_ops.commanders.get(i) else { continue };
-        let (Some(gi), balance) = (c.general, c.experience) else { continue };
-        let Some(ego) = ai.egos.get(ego) else { continue };
-        let powers = data.powers(&ego.ids);
-        // 7C40C0: the commander's abilities the ego configures.
-        let mut list: Vec<(usize, PowerConfig)> = data.generals[gi]
-            .abilities
-            .iter()
-            .enumerate()
-            .filter_map(|(a, op)| powers.iter().find(|p| p.ability.eq_ignore_ascii_case(&op.id)).map(|p| (a, p.clone())))
-            .collect();
-        if list.is_empty() {
-            continue;
+        // An independent caller can advance the goal count without
+        // invoking the main goal engine. Evaluate it here only in that case.
+        if world.ai.players[pi].powers.prepared.is_none() {
+            let Some(ego) = ai.egos.get(ego) else { continue };
+            let mut rng = world.ai.rng.unwrap_or_else(|| SaiRng::from_seed(world.ai.seed));
+            let goal = standalone(world, pi, kingdom, ego, &mut rng);
+            world.ai.players[pi].powers = goal;
+            world.ai.rng = Some(rng);
         }
-        let mut rng = world.ai.rng.unwrap_or_else(|| SaiRng::from_seed(world.ai.seed));
-        ping_pong(&mut list, &mut rng);
-        let orders = decide(world, pi, kingdom, ego, &data.generals[gi], &list, balance, &mut rng);
-        world.ai.rng = Some(rng);
+        let orders = world.ai.players[pi].powers.prepared.take().unwrap_or_default();
         // 7C3C10: order each flagged power, then its Followup flare.
         for (a, place, pc) in orders {
             let (target, at) = match place {
@@ -508,22 +551,36 @@ pub fn think(world: &mut World) {
                 }
                 Place::Point(p) => (AbilityTarget::Point(p), p),
             };
+            // A unique summon may still be alive, or a target may have
+            // become ineligible. A refused power must not create an attack
+            // flare. The ordinary delivery check still runs next tick.
+            let mut actor = match target {
+                AbilityTarget::Actor(id) => Some(OpTarget::Actor(id)),
+                AbilityTarget::Point(_) => None,
+            };
+            if admit_with(world, kingdom, a, &mut actor, false).is_err() {
+                continue;
+            }
             super::use_from_sai(world, kingdom, a, target);
             world.special_ops.sai.uses += 1;
             if pc.flare_priority != 0.0
                 && pc.flare_duration > 0.0
                 && let Some(r) = world.ai.regions.as_ref().map(|r| r.region_at(at))
             {
-                world.ai.players[pi].flares.push((crate::ai::goals::Key::Attack(r), pc.flare_priority, now + pc.flare_duration));
+                // 7C3E34/7C3E44: even the actor power passes a null target
+                // to 7B0610. It marks the actor's position at cast time.
+                crate::ai::goals::add_flare(
+                    &mut world.ai.players[pi],
+                    crate::ai::goals::Key::Attack(r),
+                    pc.flare_priority,
+                    now + pc.flare_duration,
+                );
             }
         }
     }
 }
 
-/// `7C3A60`: in order, while the experience left covers each power's cost,
-/// its location; the flagged powers with their places.
-#[allow(clippy::too_many_arguments)]
-fn decide(world: &World, pi: usize, me: KingdomId, ego: &crate::ai::data::Ego, general: &General, list: &[(usize, PowerConfig)], balance: f32, rng: &mut SaiRng) -> Vec<(usize, Place, PowerConfig)> {
+fn standalone(world: &World, pi: usize, me: KingdomId, ego: &crate::ai::data::Ego, rng: &mut SaiRng) -> PowerGoal {
     let player = &world.ai.players[pi];
     let view;
     let census;
@@ -539,7 +596,11 @@ fn decide(world: &World, pi: usize, me: KingdomId, ego: &crate::ai::data::Ego, g
         }
         _ => None,
     };
-    let mut eval = Eval { world, me, player, val: valuation, rng };
+    plan(world, player, ego, valuation, rng)
+}
+
+/// 7C3A60: in priority order, while experience covers the cost.
+fn decide(eval: &mut Eval<'_>, general: &General, list: &[(usize, PowerConfig)], balance: f32) -> Vec<PowerOrder> {
     let mut left = balance;
     let mut out = Vec::new();
     for (a, pc) in list {

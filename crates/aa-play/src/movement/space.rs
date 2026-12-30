@@ -407,7 +407,7 @@ impl std::fmt::Debug for Space {
 /// keeps blocking through the death animation until event 3 (0x563E5C).
 /// A body without a Character has no such event and blocks until removal.
 pub(super) fn has_placement(world: &World, actor: &crate::world::Actor) -> bool {
-    if actor.removed {
+    if !actor.on_map() {
         return false;
     }
     if actor.alive {
@@ -608,7 +608,7 @@ impl Space {
         self.trailers.resize(world.actors.len(), TrailerTracked::default());
         for i in from..world.actors.len() {
             let a = &world.actors[i];
-            if a.removed {
+            if !a.on_map() {
                 continue;
             }
             let id = i as ActorId;
@@ -632,7 +632,7 @@ impl Space {
         for (i, a) in world.actors.iter().enumerate() {
             let id = i as ActorId;
             let t = self.tracked[i];
-            if a.removed {
+            if !a.on_map() {
                 if t.registered {
                     self.remove(id);
                 }
@@ -771,7 +771,7 @@ impl Space {
         Some((Vec2::new(x, y), Vec2::from(tr.facing.map(f32::from_bits))))
     }
 
-    fn remove_trailer(&mut self, id: ActorId) {
+    pub(super) fn remove_trailer(&mut self, id: ActorId) {
         let Some(tr) = self.trailers.get_mut(id as usize) else { return };
         if !tr.registered {
             return;
@@ -1342,6 +1342,35 @@ fn death_clears_targetability_before_character_blocking() {
         assert_eq!(hit(&mut world), 0);
         assert!(world.movement.space.as_ref().unwrap().index.resolve_reference(collision).is_none());
     }
+}
+
+#[test]
+fn a_retained_identity_leaves_collision_lists_even_after_a_rebuild() {
+    let blocker = Def {
+        health: 100.0, blocking: true, thing_flags: KEEP_BLOCKING,
+        blocking_words: [1, 0.5f32.to_bits(), 0, 0, 0, 0],
+        soft_shape: [1, 0.5f32.to_bits(), 0, 0, 0, 0],
+        ..Default::default()
+    };
+    let data = GameData { defs: vec![blocker], ..Default::default() };
+    let map = crate::GameMap { width: 16, height: 16, cell_size: 2.0, flags: vec![0; 256], ..Default::default() };
+    let mut w = World::empty(data.into(), map.into(), 1);
+    let id = w.spawn_actor(0, None, glam::Vec3::new(5.0, 5.0, 0.0), 0.0);
+    w.actors[id as usize].alive = false;
+    w.set_activity(id, Activity::Dead);
+    let mut ms = MovementState::default();
+    ms.prepare(&w);
+    let key = actor_key(id);
+    assert_eq!(ms.space.as_ref().unwrap().index.resolve_reference(key), Some(key));
+    w.movement = ms;
+    w.actors[id as usize].retained = true;
+    refresh_death_placement(&mut w, id);
+    assert!(w.actor(id).is_some());
+    assert!(!has_placement(&w, &w.actors[id as usize]));
+    assert_eq!(w.movement.space.as_ref().unwrap().index.resolve_reference(key), None);
+    let mut rebuilt = MovementState::default();
+    rebuilt.prepare(&w);
+    assert_eq!(rebuilt.space.as_ref().unwrap().index.resolve_reference(key), None);
 }
 
 #[test]

@@ -1157,6 +1157,7 @@ pub struct Recorder {
     pub(crate) restored_film: Option<(Box<FilmPrelude>, Vec<u8>)>,
     /// The caller runs the admin clock with [`Recorder::admin_tick`].
     pub own_admin_clock: bool,
+    pub(crate) order_clock: aa_play::sim::OrderClock,
     /// The HUD's MoveOnto waits for the kill it goes with.
     move_onto: bool,
     file: Option<FilmFile>,
@@ -1196,6 +1197,7 @@ impl Recorder {
             film_rules: Vec::new(),
             restored_film: None,
             own_admin_clock: false,
+            order_clock: Default::default(),
             move_onto: false,
             file,
             opened,
@@ -1372,14 +1374,36 @@ impl Recorder {
         *self.stats.unmapped.entry(why.to_owned()).or_default() += 1;
     }
 
+    /// Local real-time play. The film still has one record per world tick,
+    /// but player and computer requests wait for the same admin tick.
+    pub fn step_at_speed(&mut self, world: &mut World, pending: &mut Vec<Command>, speed: f32) {
+        self.own_admin_clock = true;
+        let ticks = self.order_clock.before_step(self.stats.records, speed);
+        for _ in 0..ticks {
+            self.admin_tick();
+        }
+        let commands = if ticks > 0 { std::mem::take(pending) } else { Vec::new() };
+        self.step_inner(world, commands, ticks == 0, speed);
+    }
+
     /// One world tick of a recorded battle: the admin tick's decrees, the record,
     /// and the update. Use it in place of `World::step`.
     pub fn step(&mut self, world: &mut World, commands: Vec<Command>) {
         if !self.own_admin_clock {
             self.admin_tick();
         }
+        self.step_inner(world, commands, false, 1.0);
+    }
+
+    pub(crate) fn step_inner(&mut self, world: &mut World, commands: Vec<Command>, hold: bool, speed: f32) {
         let record = self.stats.records;
-        self.journal.record(record, &commands, self.due);
+        // A skipped boundary only affects restoration if there were orders
+        // waiting. Otherwise keep the journal sparse, as in earlier saves.
+        let defer_ai = hold && !world.sai_orders.is_empty();
+        let previous = world.ai.order_speed();
+        world.ai.set_order_speed(speed);
+        let changed = (previous != world.ai.order_speed()).then_some(world.ai.order_speed());
+        self.journal.record(record, &commands, self.due, defer_ai, changed);
         let mut requests: Vec<Pending> = Vec::new();
         // 0x74E670 captures S first of all: its value holds none of this tick's
         // decrees, though its decree runs after the requests already queued.
@@ -1387,8 +1411,10 @@ impl Recorder {
         if record == 1 {
             self.rename_computers(world, &mut requests);
         }
-        for command in std::mem::take(&mut world.sai_orders) {
-            self.requests(world, command, &mut requests);
+        if !defer_ai {
+            for command in std::mem::take(&mut world.sai_orders) {
+                self.requests(world, command, &mut requests);
+            }
         }
         // LAN decoding splits a directed move into Facing and Move. The
         // direction belongs in the move payload, not in a separate request
@@ -1458,7 +1484,11 @@ impl Recorder {
             Err(e) => self.unmapped(&format!("film record failed: {e}")),
         }
         self.stats.records += 1;
-        crate::replay::update_world(world);
+        if defer_ai {
+            crate::replay::update_between_orders(world);
+        } else {
+            crate::replay::update_world(world);
+        }
     }
 
     /// One decree of the mirror stream, as a film's runs (the loop of

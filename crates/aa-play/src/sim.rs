@@ -6,6 +6,49 @@
 //! Shared file: change only by agreement.
 use crate::world::{Command, World};
 
+/// Fraction of a real-time order interval earned by completed world steps.
+/// At 4x speed an admin tick covers four world steps. Use simulated elapsed
+/// time so a renderer catching up in a single frame makes the same decisions.
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+pub struct OrderClock(f64);
+
+impl OrderClock {
+    /// Record zero is the launch boundary. Each subsequent call accounts
+    /// for one elapsed world interval, including fractions after speed changes.
+    pub fn before_step(&mut self, record: u32, speed: f32) -> u32 {
+        if record == 0 {
+            return 1;
+        }
+        let factor = if speed.is_finite() && speed > 0.0 { speed.max(1.0 / 16.0) } else { 1.0 };
+        self.0 += 1.0 / f64::from(factor);
+        let due = self.0.floor();
+        self.0 -= due;
+        due as u32
+    }
+
+    pub fn valid(self) -> bool {
+        (0.0..1.0).contains(&self.0)
+    }
+}
+
+#[cfg(test)]
+mod order_clock_tests {
+    use super::OrderClock;
+
+    #[test]
+    fn accelerated_world_preserves_order_boundaries_and_fractional_time() {
+        let mut clock = OrderClock::default();
+        let delivered: Vec<_> = (0..=136).filter(|&r| clock.before_step(r, 4.0) != 0).collect();
+        assert_eq!(delivered, (0..=136).step_by(4).collect::<Vec<_>>());
+        assert_eq!(clock.before_step(137, 4.0), 0);
+        assert_eq!(clock.before_step(138, 2.0), 0);
+        assert_eq!(clock.before_step(139, 4.0), 1);
+        assert_eq!(clock.before_step(140, 0.25), 4);
+        assert_eq!(clock.before_step(141, 1.0), 1);
+        assert!(clock.valid());
+    }
+}
+
 /// One decree of a film record for [`World::step_decrees`]: its S entries
 /// (descriptor id and class name, `None` for a decree without an S log such
 /// as SetPlayer 298) and the aa-play commands it maps to (possibly none:
@@ -17,6 +60,14 @@ pub struct TracedDecree {
 }
 
 impl World {
+    /// Advance systems without an admin tick. Requests, including newly
+    /// generated AI orders, stay queued until the next delivery boundary.
+    pub fn step_between_orders(&mut self) {
+        self.events.clear();
+        self.trace.tick = self.clock.tick.wrapping_add(1);
+        self.update();
+    }
+
     /// Advance one tick (1/16 s), applying `commands` first.
     ///
     /// As the original frame runs a world tick (0x752AE0): the tick's decrees
@@ -28,9 +79,7 @@ impl World {
     pub fn step(&mut self, commands: Vec<Command>) {
         self.events.clear();
         self.trace.tick = self.clock.tick.wrapping_add(1);
-        for command in std::mem::take(&mut self.sai_orders) {
-            self.apply(command);
-        }
+        crate::ai::apply_queued(self);
         for command in commands {
             self.apply(command);
         }
@@ -43,9 +92,7 @@ impl World {
     pub fn step_decrees(&mut self, decrees: Vec<TracedDecree>) {
         self.events.clear();
         self.trace.tick = self.clock.tick.wrapping_add(1);
-        for command in std::mem::take(&mut self.sai_orders) {
-            self.apply(command);
-        }
+        crate::ai::apply_queued(self);
         for decree in decrees {
             if let Some((id, name)) = &decree.sync {
                 self.trace.log_decree(*id, name);
@@ -60,15 +107,16 @@ impl World {
     /// The update after the tick's decrees: clock, then the systems.
     fn update(&mut self) {
         let _perf_tick = crate::perf_trace::TickGuard::begin();
+        if self.tick == 0 && self.ai.timing_trace().is_some() {
+            crate::ai::record_startup(self);
+        }
         self.trace.log(crate::trace::SKind::Clock, self.clock.begin.0);
         self.clock.advance_fragment();
         self.tick = u64::from(self.clock.tick);
         self.time = f32::from_bits(self.clock.end.0);
         crate::scheduler::sync_clock(self);
+        crate::combat::advance_recharge(self);
         crate::combat::zoc_rescans(self);
-        // 0x7AF220 emits requests: the next admin tick runs them (`World::step`).
-        let ai_commands = crate::perf_trace::time(crate::perf_trace::Subsystem::Ai, || crate::ai::think(self));
-        self.sai_orders.extend(ai_commands);
         // (core) the periodic queues (GWorld+1AC/+1C0/+1D4, step 6 of
         // 0x4F9970): the production queues and the kingdom economy ticks
         // (victory inside) on queue 0, newest registration first
@@ -88,6 +136,10 @@ impl World {
         // then the detection zones and fog after the actors moved
         crate::perf_trace::time(crate::perf_trace::Subsystem::PlayerOrders, || crate::player_orders::tick(self));
         crate::perf_trace::time(crate::perf_trace::Subsystem::Fog, || crate::fog::tick(self));
+        // 7A0080 sees the current tick's visible map before choosing goals.
+        // 7AF220 queues orders for the next admin tick, including on startup.
+        let ai_commands = crate::perf_trace::time(crate::perf_trace::Subsystem::Ai, || crate::ai::requests(self));
+        self.sai_orders.extend(ai_commands);
         // appended by the combat owner: commander experience, landing
         // special operations, enchantments (expiry, periodic effects) and
         // the SAI general powers

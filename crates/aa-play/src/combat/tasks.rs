@@ -82,24 +82,17 @@ impl PendingOrder {
         let member = super::representative(world, target)?;
         (world.orgs[o as usize].kingdom == kingdom && crate::orders::hostile_to(world, kingdom, member)).then_some(target)
     }
-    pub(crate) fn begin_bombard(self, world: &mut World, o: OrgId) -> bool {
-        let Self::Bombard { kingdom, actor, at } = self else { return false };
+    pub(crate) fn bombard_target(self, world: &World, o: OrgId) -> Option<AbilityTarget> {
+        let Self::Bombard { kingdom, actor, at } = self else { return None };
         if !world.orgs[o as usize].alive || world.orgs[o as usize].kingdom != kingdom
             || !members(world, o).into_iter().any(|m| can_bombard(world, m))
         {
-            return false;
+            return None;
         }
-        let target = match actor {
+        Some(match actor {
             None => AbilityTarget::Point(at),
-            Some(_) => {
-                let Some(id) = self.hostile_target(world, o).and_then(|t| super::representative(world, t)) else { return false };
-                AbilityTarget::Actor(id)
-            }
-        };
-        let mut st = std::mem::take(&mut world.combat);
-        begin_org(world, &mut st, o, Task::Bombard(target));
-        world.combat = st;
-        true
+            Some(_) => AbilityTarget::Actor(super::representative(world, self.hostile_target(world, o)?)?),
+        })
     }
 }
 
@@ -145,20 +138,31 @@ fn reach(world: &World, a: ActorId, t: ActorId) -> f32 {
     }
 }
 
+/// 0x5340C0 and the Performer's 0x4C8F20 must agree with the mover on the
+/// distance between both soft shapes. Some synthetic definitions only have
+/// a blocking footprint and use the point-to-footprint check instead.
+fn repair_status(world: &World, a: ActorId, t: ActorId, w: &Weapon, left: f32) -> u8 {
+    let shape = |id: ActorId| world.data.def(world.actors[id as usize].def).soft_shape[0];
+    if shape(a) == 0 && shape(t) == 0 {
+        super::weapon_status(w, left, reach(world, a, t))
+    } else {
+        super::status_on(world, a, t, w, left)
+    }
+}
+
 /// 0x5340C0 for actor `a`'s repair abilities against `t`: the best admitted
 /// one by the decision weights and its status (0 use, 1 recharging, 2 out of
 /// range), None when none admits the target.
-fn repair_choice(world: &World, st: &CombatState, a: ActorId, t: ActorId) -> Option<(usize, u8)> {
+pub(crate) fn repair_choice(world: &World, st: &CombatState, a: ActorId, t: ActorId) -> Option<(usize, u8)> {
     let actor = &world.actors[a as usize];
     let def = world.data.def(actor.def);
-    let distance = reach(world, a, t);
     let mut best: Option<(usize, u8, f32)> = None;
     for (i, w) in def.weapons.iter().enumerate() {
         if !heals(w) || !super::admits(world, st, a, w, t) {
             continue;
         }
         let left = actor.combat.recharge.get(i).copied().unwrap_or(0.0);
-        let status = super::weapon_status(w, left, distance);
+        let status = repair_status(world, a, t, w, left);
         if status == 3 {
             continue;
         }
@@ -175,12 +179,12 @@ fn repair_choice(world: &World, st: &CombatState, a: ActorId, t: ActorId) -> Opt
 }
 
 /// Whether actor `a` can repair `t` at all (0x4D4FF0(target, 1, 0) = 0).
-fn can_repair(world: &World, st: &CombatState, a: ActorId, t: ActorId) -> bool {
+pub(crate) fn can_repair(world: &World, st: &CombatState, a: ActorId, t: ActorId) -> bool {
     repair_choice(world, st, a, t).is_some()
 }
 
 /// Body +14 of `t`.
-fn max_health(world: &World, st: &CombatState, t: ActorId) -> f32 {
+pub(crate) fn max_health(world: &World, st: &CombatState, t: ActorId) -> f32 {
     st.actors.get(t as usize).filter(|c| c.initialized && c.max_health > 0.0).map_or_else(
         || {
             let a = &world.actors[t as usize];
@@ -362,7 +366,17 @@ fn apply(world: &mut World, st: &mut CombatState, command: &Command) -> Result<(
             for unit in units {
                 match own_unit(world, *kingdom, *unit) {
                     Some(Unit::Org(o)) if members(world, o).iter().any(|&m| can_repair(world, st, m, t)) => {
-                        begin_org(world, st, o, Task::Repair(t));
+                        if !same_repair(world, st, o, t) {
+                            begin_org(world, st, o, Task::Repair(t));
+                            // A direct Repair must enter its Mind state before
+                            // movement, just like Repair after site placement.
+                            // Untargetable sites still use the builder task.
+                            if world.data.def(world.actors[t as usize].def).targetable {
+                                std::mem::swap(&mut world.combat, st);
+                                crate::movement::repair_command(world, o, t);
+                                std::mem::swap(&mut world.combat, st);
+                            }
+                        }
                         any = true;
                     }
                     Some(Unit::Actor(a)) if can_repair(world, st, a, t) => {
@@ -386,6 +400,14 @@ fn apply(world: &mut World, st: &mut CombatState, command: &Command) -> Result<(
                     && members(world, o).iter().any(|&m| world.data.def(world.actors[m as usize].def).components & (1 << MOVER_BIT) != 0)
                 {
                     begin_org(world, st, o, Task::Construct { def: *def, at: *at, facing: *facing });
+                    // Enter starts the embedded Move before the first Think. Leaving
+                    // Idle here would stop a marching crew for a tick, then restart it.
+                    // Even a site already in the zone waits for queue 4,
+                    // where placement and the initial repair share an update.
+                    set_org_order(world, st, o, Order::Move { to: *at, attack_move: false });
+                    std::mem::swap(&mut world.combat, st);
+                    crate::movement::begin_construct_move(world, o);
+                    std::mem::swap(&mut world.combat, st);
                     any = true;
                 }
             }
@@ -395,8 +417,8 @@ fn apply(world: &mut World, st: &mut CombatState, command: &Command) -> Result<(
     }
 }
 
-/// 0x527CE0(3, t): the guard state bombards a threat (orders lane).
-pub(crate) fn begin_guard_bombard(world: &mut World, st: &mut CombatState, o: OrgId, target: AbilityTarget) {
+/// Shared by a direct order and Guard's embedded Bombard (0x527CE0).
+pub(crate) fn begin_bombard(world: &mut World, st: &mut CombatState, o: OrgId, target: AbilityTarget) {
     begin_org(world, st, o, Task::Bombard(target));
 }
 
@@ -413,6 +435,15 @@ fn own_unit(world: &World, kingdom: crate::world::KingdomId, unit: Unit) -> Opti
             }
         }
     }
+}
+
+fn same_repair(world: &World, st: &CombatState, o: OrgId, target: ActorId) -> bool {
+    st.org(o).is_some_and(|s| matches!(s.task, Some(Task::Repair(t)) if t == target))
+        && crate::movement::hosted_repair(world, o, target)
+}
+
+pub(crate) fn repeats_repair(world: &World, kingdom: crate::world::KingdomId, unit: Unit, target: ActorId) -> bool {
+    matches!(own_unit(world, kingdom, unit), Some(Unit::Org(o)) if same_repair(world, &world.combat, o, target))
 }
 
 fn begin_org(world: &mut World, st: &mut CombatState, o: OrgId, task: Task) {
@@ -476,7 +507,7 @@ pub(crate) fn superseded(world: &mut World, unit: Unit) {
     world.combat = st;
 }
 
-fn end_org(world: &mut World, st: &mut CombatState, o: OrgId, order: Option<Order>) {
+pub(crate) fn end_org(world: &mut World, st: &mut CombatState, o: OrgId, order: Option<Order>) {
     st.orgs[o as usize].task = None;
     st.orgs[o as usize].task_order = None;
     for m in world.orgs[o as usize].members.clone() {
@@ -499,9 +530,10 @@ fn set_org_order(world: &mut World, st: &mut CombatState, o: OrgId, order: Order
 pub(super) fn org_think(world: &mut World, st: &mut CombatState, o: OrgId) -> bool {
     let i = o as usize;
     let Some(task) = st.orgs[i].task.clone() else { return false };
-    // A resumed order on the regiment stack already dispatches its
-    // individual member commands through 0x5207F0 in queue 4.
-    if matches!(task, Task::Bombard(_)) && crate::movement::hosted_bombard(world, o) {
+    // Hosted Bombard and Repair already dispatch their members on queue 4.
+    if (matches!(task, Task::Bombard(_)) && crate::movement::hosted_bombard(world, o))
+        || matches!(task, Task::Repair(t) if crate::movement::hosted_repair(world, o, t))
+    {
         return true;
     }
     // The task's own move ending (0x5222E0 pops the embedded Move and the order reads Idle)
@@ -514,6 +546,13 @@ pub(super) fn org_think(world: &mut World, st: &mut CombatState, o: OrgId) -> bo
     if st.orgs[i].task_order.as_ref().is_some_and(|t| *t != world.orgs[i].order) {
         end_org(world, st, o, None);
         return false;
+    }
+    // A marching construction crew runs its placement check in the
+    // regiment's scheduled update, before thinking the embedded Move.
+    if matches!(task, Task::Construct { .. }) && matches!(world.orgs[i].order, Order::Move { .. })
+        && world.is_scheduled(crate::scheduler::Owner::OrgMind(o))
+    {
+        return true;
     }
     for m in world.orgs[i].members.clone() {
         world.actors[m as usize].combat.target = None;
@@ -576,21 +615,49 @@ fn builder_for(world: &World, o: OrgId, def: DefId) -> Option<ActorId> {
     members.into_iter().find(|&m| world.data.def(world.actors[m as usize].def).builds.contains(&def))
 }
 
+/// 0x51DB80 checks the construction tile when this crew's queue 4 entry
+/// runs. A successful placement replaces the embedded Move with Repair.
+pub(crate) fn construct_on_approach(world: &mut World, o: OrgId) -> bool {
+    let Some(s) = world.combat.org(o) else { return false };
+    let Some(Task::Construct { def, at, facing }) = s.task.clone() else { return false };
+    let order = &world.orgs[o as usize].order;
+    if !matches!(order, Order::Move { .. }) || s.task_order.as_ref() != Some(order) {
+        return false;
+    }
+    let mut st = std::mem::take(&mut world.combat);
+    org_construct(world, &mut st, o, def, at, facing);
+    world.combat = st;
+    if world.orgs[o as usize].order == Order::Idle {
+        crate::movement::formation_follow(world, o);
+        return true;
+    }
+    false
+}
+
+fn approach_construction(world: &mut World, st: &mut CombatState, o: OrgId, at: Vec2) -> bool {
+    let i = o as usize;
+    let reach = world.data.def(world.orgs[i].def).control_range;
+    if world.fog.engine.as_ref().map_or_else(
+        || world.orgs[i].anchor.distance(at) <= reach,
+        |e| e.tile_holds_org_zone(world, at, o),
+    ) {
+        return false;
+    }
+    set_org_order(world, st, o, Order::Move { to: at, attack_move: false });
+    st.orgs[i].task_think = world.time + APPROACH_THINK_SECONDS;
+    true
+}
+
 /// `KKC_CAIStateConstruct::Think` 0x51DB80 for organization `o`: outside
 /// the point's reach (0x4F2420 on the organization's zone 4) the move state
 /// takes it there; inside, 0x57ACC0 has its builder place the structure
 /// (BuildActor 0x563160, `crate::construct`), then the regiment builds it up
 /// (Mind +170 with the new structure: the repair state on it); a refused
-/// placement ends the state (Mind +174). Compare against the original: zone
-/// 4 is taken as the circle of the organization's control_range, not its
-/// tile flood, and Mind +170 is read as the repair state.
+/// placement ends the state (Mind +174).
 fn org_construct(world: &mut World, st: &mut CombatState, o: OrgId, def: DefId, at: Vec2, facing: f32) {
     let i = o as usize;
     let now = world.time;
-    let reach = world.data.def(world.orgs[i].def).control_range;
-    if st.orgs[i].position.distance(at) > reach {
-        set_org_order(world, st, o, Order::Move { to: at, attack_move: false });
-        st.orgs[i].task_think = now + APPROACH_THINK_SECONDS;
+    if approach_construction(world, st, o, at) {
         return;
     }
     let Some(builder) = builder_for(world, o, def) else {
@@ -618,6 +685,9 @@ pub fn approach_goal(world: &World, m: ActorId) -> Option<(Vec2, f32)> {
     let aim = st.actors.get(m as usize)?.aim?;
     match aim {
         Aim::Repair(t) => {
+            if world.books.minds.top_offset(m) == Some(aa_mind::uai_thinks::element::REPAIR) {
+                return None;
+            }
             if !alive(world, t) {
                 return None;
             }
@@ -797,7 +867,7 @@ pub(super) fn repair_allowed(world: &World, st: &CombatState, a: ActorId, weapon
     let w = &world.data.def(world.actors[a as usize].def).weapons[weapon];
     let left = world.actors[a as usize].combat.recharge.get(weapon).copied().unwrap_or(0.0);
     super::admits(world, st, a, w, t)
-        && (!check_range || super::weapon_status(w, left, reach(world, a, t)) == 0)
+        && (!check_range || repair_status(world, a, t, w, left) == 0)
 }
 
 /// 0x5359D0 status 0: start the Performer's scheduled ability. The actual
@@ -828,7 +898,9 @@ pub(super) fn fire_aim(world: &mut World, st: &mut CombatState, id: usize, aim: 
     let data = world.data.clone();
     let (point, target) = match aim {
         Aim::Repair(t) => {
-            repair_fire(world, st, id, t);
+            if world.books.minds.top_offset(id as ActorId) != Some(aa_mind::uai_thinks::element::REPAIR) {
+                repair_fire(world, st, id, t);
+            }
             return;
         }
         Aim::Point(p) => (p, None),
@@ -877,7 +949,9 @@ pub(super) fn perform_aim(world: &mut World, st: &mut CombatState, id: usize, we
     }
     world.set_activity(id as ActorId, Activity::Attacking);
     let delta = point - world.actors[id].pos.truncate();
-    if w.turret < 0 && world.actors[id].motion.velocity.length_squared() < 1e-4 && delta.length_squared() > 0.01 {
+    if w.turret < 0 && !super::air::flight::flies(world, id as ActorId)
+        && world.actors[id].motion.velocity.length_squared() < 1e-4 && delta.length_squared() > 0.01
+    {
         world.actors[id].facing = math::atan2(delta.y, delta.x);
     }
     // 0x4C9550 -> 0x4C8CB0: the projectile is a thing, with its id and its draws.

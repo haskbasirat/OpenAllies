@@ -5,11 +5,12 @@
 //! (`LanNode::frame`, 0x75CA70). `session::step_battle` hands over to [`step`].
 use super::SharedNode;
 use crate::session::Battle;
-use aa_netcode::lan::{LanEvent, LanGame};
+use aa_netcode::lan::{LanEvent, LanGame, Role};
 use aa_netcode::lan::flare::{Kind, TeamFlare};
 use aa_orders::payload::{Field, ThingCheck};
 use aa_play::player_orders::native::{self, Outbox, Replay, Tables};
 use aa_play::{Command, KingdomId};
+use aa_runtime::simulation::Timeline;
 use aa_simulation::NativeClock;
 use bevy::log::{error, warn};
 use std::collections::BTreeMap;
@@ -35,9 +36,21 @@ pub struct Link {
     pub failed: bool,
     /// The film's position in the last frame (world ticks so far).
     pub digest_log: Option<std::fs::File>,
-    /// The last pause and speed the HUD asked for.
-    pub paused_asked: bool,
-    pub speed_asked: f32,
+}
+
+/// The HUD works in multipliers, the session in base-two exponents.
+pub(super) fn sync_controls(battle: &mut Battle, timeline: &Timeline) {
+    battle.paused = timeline.paused;
+    battle.speed = 2f32.powf(timeline.speed.as_f32());
+}
+
+/// Only a change made since the previous frame is local input. A remote
+/// pause or speed decree must never be sent back as a new request.
+fn control_requests(battle: &Battle, timeline: &Timeline, role: Role) -> (Option<bool>, Option<f32>) {
+    let pause = (battle.paused != timeline.paused).then_some(battle.paused);
+    let speed = (role == Role::Host && (battle.speed - 2f32.powf(timeline.speed.as_f32())).abs() > 1e-6)
+        .then(|| battle.speed.max(1e-6).log2());
+    (pause, speed)
 }
 
 struct Game<'a> {
@@ -202,13 +215,11 @@ pub fn step(battle: &mut Battle) {
         }
     }
     // the HUD's pause and speed are orders in a multiplayer session (0x754880, 0x76F530)
-    if battle.paused != link.paused_asked {
-        link.paused_asked = battle.paused;
-        let _ = lan.request(aa_netcode::lan::descriptor::SET_PAUSED_REQUEST, &[Field::Uint { width: 1, value: u32::from(battle.paused) }]);
+    let (pause, speed) = control_requests(battle, lan.timeline(), lan.role());
+    if let Some(paused) = pause {
+        let _ = lan.request(aa_netcode::lan::descriptor::SET_PAUSED_REQUEST, &[Field::Uint { width: 1, value: u32::from(paused) }]);
     }
-    if (battle.speed - link.speed_asked).abs() > 1e-6 {
-        let exponent = battle.speed.max(1e-6).log2();
-        link.speed_asked = battle.speed;
+    if let Some(exponent) = speed {
         let _ = lan.request(aa_netcode::lan::descriptor::SET_GAME_SPEED_REQUEST, &[Field::Uint { width: 32, value: exponent.to_bits() }]);
     }
     let result = {
@@ -217,6 +228,8 @@ pub fn step(battle: &mut Battle) {
     };
     match result {
         Ok(events) => {
+            // A vote may have been refused or may still be waiting on peers.
+            sync_controls(battle, lan.timeline());
             if let Ok(mut q) = link.events.lock() {
                 q.extend(events);
             }
@@ -232,4 +245,35 @@ pub fn step(battle: &mut Battle) {
     // the interpolation between ticks follows the driver's game time
     drop(guard);
     battle.lan = Some(link);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_controls_and_refused_votes_follow_the_session_without_echoing() {
+        let map = aa_play::GameMap { width: 10, height: 10, cell_size: 2., ..Default::default() };
+        let mut battle = Battle::new(aa_play::World::empty(Default::default(), map.into(), 1), 0);
+        let mut timeline = Timeline::new(16f32.to_bits(), aa_numeric::Precision::Double53).unwrap();
+        timeline.paused = true;
+        timeline.speed = aa_simulation::FloatBits::from_f32(-1.0);
+        sync_controls(&mut battle, &timeline);
+        assert_eq!((battle.paused, battle.speed), (true, 0.5));
+        assert_eq!(control_requests(&battle, &timeline, Role::Host), (None, None));
+
+        battle.paused = false;
+        battle.speed = 2.0;
+        assert_eq!(control_requests(&battle, &timeline, Role::Host), (Some(false), Some(1.0)));
+        assert_eq!(control_requests(&battle, &timeline, Role::Client), (Some(false), None));
+        // Another peer holds the pause. A refused vote must leave the button
+        // in the paused state so the next click still asks to unpause.
+        sync_controls(&mut battle, &timeline);
+        assert_eq!((battle.paused, battle.speed), (true, 0.5));
+        assert_eq!(control_requests(&battle, &timeline, Role::Client), (None, None));
+        timeline.paused = false;
+        sync_controls(&mut battle, &timeline);
+        assert!(!battle.paused);
+        assert_eq!(control_requests(&battle, &timeline, Role::Client), (None, None));
+    }
 }

@@ -2,9 +2,57 @@
 
 What the SAI of `crates/aa-play/src/ai*` does, read against the original's code. Addresses are AA.exe. Three things decide how close a computer's orders can get:
 
-- The SAI's RNG is seeded from a millisecond clock (0x7A0AA0), so two games of the original on the same map do not give the same orders. A real film's orders can be compared in kind and in reasoning, not one by one, until the whole SAI is exact and the seed searched.
+- The computer players share a clock-seeded random stream (0x7A0AA0) separate from the map seed. Two games with the same map can produce different orders. Capture the AI seed at startup and keep it with the recording to compare decisions.
 - Its decisions leave only as requests (0x7AF220). The film never needs the SAI: the original plays a film with its SAI off (0x7A0080 on Session+0xE4), so **any** orders our computers give must play the same in the original if the world simulation is exact. A film of ours going out of sync is a world difference shown up by those orders.
 - The goal engine's selection is the original's own, through the exact ports (`ai/selection.rs`). The candidates' class priorities (`goals.rs`, `value.rs`) follow the original's values; the goal log below is what checks them.
+
+## Comparing a newly recorded battle
+
+Keep the film and its adjacent seed file together, for example `Kursk.RFM` and `Kursk.RFM.sai.json`. Schema 1 stores `source` (`native` or `openallies`), `recording_sha256`, and the observed `ai_seed`. It accepts an optional `map_seed` and `timing` with `speed` and `speed_after`. A film hash mismatch or contradictory seed aborts the comparison. The seed alone cannot reproduce the exact wall-clock intervals when the original paused AI work between frames.
+
+For a normal-speed recording, set `AA_GAME_ROOT` to the installation, `AA_SHADOW_FILM` to the film path, and `AA_SHADOW_TICKS` to the number of simulation records. Set `AA_SHADOW_STRICT=1` to fail on a mismatching recorded checkpoint. Run from the workspace root.
+
+```sh
+cargo test --release --locked -p aa-parity --features play --test sai_shadow -- --ignored the_sai_beside_a_film --nocapture
+```
+
+- **Shadow** evaluates proposals before applying each batch of recorded orders. Check the recorded and proposed totals as well as the number of equal payloads for each computer. Pairs must share the sender, delivery record and position in the batch. A successful test invocation alone says nothing about proposal equality.
+- **Autonomous** uses `AA_SHADOW_LIVE=1` with strict replay disabled. The computers play out their own decisions. The first difference can change later targets and unit identifiers.
+- **Exact orders** uses `AA_SHADOW_EXACT=1` with either of the above. It compares the entire film, rejects unknown payloads and checks order within and across commanders. With autonomous play the AI supplies the orders. Run shadow separately to verify playback checkpoints. A successful playback alone cannot certify the AI.
+- **Sequence diagnostic** uses `AA_SHADOW_DIFFERENCES=1`. It shows the full differing batches and compares the first proposed order with the first recorded order, the second with the second, and so on. It checks the same sender, target, flags and payload, reporting different delivery ticks separately. This never changes the exact result.
+- **Launch clock experiment** uses `AA_SHADOW_LAUNCH_CLOCK` pointing to the matching normal-speed `sai-battle.jsonl`. It reads only tick and elapsed millisecond fields up to the first positive tick. It compares the time since the last tick-zero observation to the nominal elapsed time, clamping any surplus to a full opening interval. This estimate can delay later commanders in the initial reactive and strategic queues. Subsequent planning, random draws and order deadlines are computed by the game. The estimate is sensitive to sampling cadence. It cannot reconstruct later frame-by-frame polling, and exact mode rejects it.
+- **Observed schedule** uses `AA_SHADOW_SCHEDULE` pointing to the corresponding priority CSV. This optional shadow diagnostic reads only the commander, decision number and timestamp. It checks choices when strategic decisions happen on the original timetable. Keep these scores separate from the normal run.
+- **Self-check** uses `fresh_openallies_same_seed` in place of `the_sai_beside_a_film`. It records OpenAllies with a separate seed, then checks its own playback. Set `AA_SHADOW_LOCAL_TICKS` to choose the duration.
+
+For a detailed comparison, enable `AA_SHADOW_LOG=1` and set `AA_SHADOW_GOALS` to the recorded priority CSV. A correct early stream should reproduce the fuzz amounts in type order. Site searches and evaluations with nonpositive final priority can consume draws without a corresponding CSV row.
+
+When the recording also includes a sampled AI random stream, run `python research/byte-exact/compare_sai_draws.py sai-draws.csv shadow.log` with the two local paths. This validates the captured seed and sample indices and lists the draws before and after each OpenAllies strategic decision. A sample can land between decision boundaries. Use the goal CSV to investigate the first gap before drawing conclusions about the cause.
+
+For a new timing capture, keep the elapsed clock in milliseconds, world tick and a monotonic event index for each frame that admits work, each reactive or strategic yield and resume, batch creation and queue poll, and the cutoff for accepting orders into each record. Capture the startup period before the first world update. A periodic sample of the RNG and a film of delivered commands cannot recover those intermediate events. Keep command contents for comparison only.
+
+### Schema-1 timing trace and diagnostic modes
+
+`crates/aa-play/src/ai/timing.rs` implements opt-in Schema-1 JSONL timing instrumentation (zero allocation and zero determinism impact when disabled):
+
+- **`AA_SHADOW_TIMING_TRACE=<path.jsonl>`**: records `startup`, `frame_admit`, `reactive_yield_resume`, `strategic_yield_resume`, `batch_created`, `queue_poll`, and `order_cutoff` events. Every line carries `schema: 1`, strictly monotonic `seq`, `elapsed_ms`, `world_tick`, `world_time`, `begin_time`, and the tagged `event` fields. Command payloads, target IDs, RNG states, and world snapshots are strictly excluded; parsing enforces `deny_unknown_fields` per variant.
+- **`AA_SHADOW_MEASURED_TIMING=<path.jsonl>`** restores the launch delay, initial reactive budget and first strategic admission of each commander when present. Batch start times and queue polls use the same elapsed millisecond clock. OpenAllies computes the orders and deadlines itself. The loader checks the sequence and clock, requires at least one poll per simulated tick and rejects inconsistent launch delays. Files containing only poll events use the default opening. This mode is mutually exclusive with `AA_SHADOW_LAUNCH_CLOCK`, `AA_SHADOW_SCHEDULE` and `AA_SHADOW_EXACT=1`.
+
+To check a round trip, record a run with `AA_SHADOW_TIMING_TRACE` set to a new file. Keep the same film, seed metadata, speed, run length and choice of live or shadow mode. Clear the launch clock input, pass the saved file as `AA_SHADOW_MEASURED_TIMING` and write the replay to a different trace file. Compare both files byte for byte and compare the actual order reports. For `fresh_openallies_same_seed`, use the saved film with `the_sai_beside_a_film` for the second run. A trace generated with an estimated launch delay still represents an estimate after reloading it. Only the unassisted exact test certifies seed-only behavior.
+
+Keep the four timing modes strictly separated in every report:
+
+| Mode | Input | Status |
+|---|---|---|
+| **seed-only** | sidecar `ai_seed` (+ optional `speed`/`speed_after`) | deterministic baseline; eligible for `AA_SHADOW_EXACT=1` |
+| **estimated** | `AA_SHADOW_LAUNCH_CLOCK=<sai-battle.jsonl>` | coarse launch-clock debt heuristic; rejected by exact gate |
+| **measured** | `AA_SHADOW_MEASURED_TIMING=<trace.jsonl>` | measured frame-level timing trace; rejected by exact gate |
+| **observed-schedule** | `AA_SHADOW_SCHEDULE=<GoalPriorityCSV>` | observed strategic think timetable; rejected by exact gate and live mode |
+
+Why historical sparse captures cannot uniquely recover frame-level wakeup jitter:
+
+- **`0x765559..0x765706`**: `sai_accum` applies a 1 ms budget penalty across AI work admission.
+- **`0x7658cd`**: `sleep_ms` truncates fractional intervals (`62.5 ms -> 62 ms`, `61.9965 ms -> 61 ms`), shifting poll deadlines relative to the 1/16 s world cutoff.
+- **`0x7AD550`**: command spacing computes `(max_total_ms as f64 / count as f64) as f32`, clamped to `max_delay_ms as f32`, and stamps `floor(first + i * spacing)` (exact for shipped `count <= 100` where `5000 / 100 = 50.0`, diverging from integer division above `100`).
 
 ## The original's goal log, the oracle for decisions
 

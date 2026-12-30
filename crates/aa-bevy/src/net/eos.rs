@@ -585,7 +585,8 @@ impl Lan {
                 }
             }
             Event::LobbySearchFailed(f) => {
-                if std::mem::take(&mut self.online.asked_list) {
+                // A late refresh must not replace a join or its password prompt.
+                if std::mem::take(&mut self.online.asked_list) && self.online.internet && !self.online_busy() && ui.message_box.is_none() {
                     cant_connect(ui, &explained(&f));
                 }
             }
@@ -607,7 +608,7 @@ impl Lan {
                     link.discard_pending_from(host);
                     Ok(Box::new(EosTransport(link.clone())) as Box<dyn Transport>)
                 });
-                actions.push(self.join_with(ui, maker, host, lobby.name, lobby.password));
+                actions.push(self.join_with(ui, Some(maker), host, lobby.name, lobby.password));
             }
             Event::LobbyJoinFailed(f) => {
                 if matches!(self.online.wait, Wait::Joining { .. }) {
@@ -668,11 +669,15 @@ mod notice_tests {
         lan.online.in_lobby = true;
         let host = SocketAddr::from(([10, 0, 0, 2], 7290));
         let maker: TransportMaker = Box::new(|| panic!("connection opened before the password was supplied"));
-        assert!(matches!(lan.join_with(&mut ui, maker, host, "Room".into(), true), Action::None));
+        assert!(matches!(lan.join_with(&mut ui, Some(maker), host, "Room".into(), true), Action::None));
         assert!(!lan.active() && lan.online_busy() && lan.asking_password);
         assert!(lan.joining.as_ref().is_some_and(|j| j.addr == host && j.maker.is_some() && !j.tried_password));
         let field = format!("Root/{}/MessageBoxEditbox", ui.modal.as_deref().unwrap());
         ui.editbox_set_text(&field, "012345");
+        lan.online.asked_list = true;
+        let failure = Failure { doing: "Searching", code: 1, result: "EOS_TimedOut".into() };
+        lan.online_event(&mut ui, Event::LobbySearchFailed(failure), &mut Vec::new());
+        assert!(!lan.online.asked_list);
         assert_eq!(ui.message_box_command(0).as_deref(), Some("ServerPassword \"012345\""));
         ui.close_message_box();
         lan.retry_with_password(&mut ui, String::new());

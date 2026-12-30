@@ -21,8 +21,9 @@ use crate::data::{DefClass, DefId, ResourceKind};
 use aa_numeric::math;
 use std::collections::HashMap;
 
-/// Counts of the player's own things (live and queued) by definition and
-/// property: the SAI player's `7AF140`/`7AF180` lookups.
+/// Counts of the player's live things by definition and property. The
+/// `7AF140`/`7AF180` tables change on registration (`7AFE90`) and removal
+/// (`7AFFF0`). A production queue entry has no registered actor yet.
 #[derive(Default)]
 pub(crate) struct Census {
     pub by_def: HashMap<DefId, i32>,
@@ -45,11 +46,6 @@ impl Census {
         for b in c.view.buildings.iter().filter(|b| b.owner == Some(c.view.me)) {
             if w.actors[b.id as usize].org.is_none() {
                 s.add(b.def, c.props(b.def));
-            }
-            let queued = w.books.actor(b.id).map(|bk| bk.queue.items.iter().filter(|i| i.research.is_none()).map(|i| i.def).collect::<Vec<_>>()).unwrap_or_default();
-            let queued = if queued.is_empty() { w.actors[b.id as usize].queue.iter().map(|(d, _)| *d).collect() } else { queued };
-            for d in queued {
-                s.add(d, c.props(d));
             }
         }
         for t in c.view.trucks.iter().filter(|t| t.owner == c.view.me && t.org.is_none()) {
@@ -114,6 +110,76 @@ impl Econ {
     }
 }
 
+/// The actor's age and its current owner's tenure differ after a capture.
+pub(super) fn time_owned(world: &crate::World, id: crate::ActorId) -> f32 {
+    let since = world.books.actor(id).map_or(0., |a| a.acquired_at.unwrap_or(a.created_at));
+    (f32::from_bits(world.clock.begin.0) - since).max(0.)
+}
+
+/// Before any site has been held long enough, the kingdom centre also
+/// includes packed buildings. A deployed HQ is present in the building
+/// list already, so its organization must not count a second time.
+pub(super) fn kingdom_center(c: &Ctx<'_, '_>) -> Option<glam::Vec2> {
+    let view = c.view;
+    let buildings = view.buildings.iter().filter(|b| b.owner == Some(view.me))
+        .map(|b| (b.pos, time_owned(view.world, b.id)));
+    let trucks = view.trucks.iter().filter(|t| t.owner == view.me).map(|t| t.pos);
+    center_of_sites(buildings, trucks, c.ego.kingdom_center_min_time_owned)
+}
+
+fn center_of_sites(
+    buildings: impl Iterator<Item = (glam::Vec2, f32)>,
+    trucks: impl Iterator<Item = glam::Vec2>,
+    min_age: f32,
+) -> Option<glam::Vec2> {
+    let (mut all, mut old) = (glam::Vec2::ZERO, glam::Vec2::ZERO);
+    let (mut count, mut eligible) = (0usize, 0usize);
+    for (pos, age) in buildings {
+        all += pos;
+        count += 1;
+        if age >= min_age {
+            old += pos;
+            eligible += 1;
+        }
+    }
+    if eligible > 0 {
+        return Some(old / eligible as f32);
+    }
+    for pos in trucks {
+        all += pos;
+        count += 1;
+    }
+    (count > 0).then(|| all / count as f32)
+}
+
+#[test]
+fn transfer_resets_ownership_time_but_reassigning_the_same_kingdom_does_not() {
+    let (mut w, ..) = super::rai::tests::test_world_and_ai();
+    let id = w.spawn_actor(1, Some(0), glam::Vec3::new(12., 12., 0.), 0.);
+    w.time = 135.;
+    w.clock.begin.0 = w.time.to_bits();
+    assert_eq!(time_owned(&w, id), 135.);
+    crate::supply::assign_owner(&mut w, id, 1);
+    assert_eq!(time_owned(&w, id), 0.);
+    w.time = 146.;
+    w.clock.begin.0 = w.time.to_bits();
+    crate::supply::assign_owner(&mut w, id, 1);
+    assert_eq!(time_owned(&w, id), 11.);
+}
+
+#[test]
+fn packed_sites_contribute_until_the_first_established_base() {
+    use glam::Vec2;
+    let corps = Vec2::new(10., 20.);
+    let hq = Vec2::new(20., 40.);
+    let truck = Vec2::new(30., 30.);
+    let center = |age| center_of_sites([(corps, age), (hq, 15.)].into_iter(), [truck].into_iter(), 120.);
+    assert_eq!(center(119.), Some(Vec2::new(20., 30.)));
+    assert_eq!(center(120.), Some(corps));
+    assert_eq!(center_of_sites([].into_iter(), [truck].into_iter(), 120.), Some(truck));
+    assert_eq!(center_of_sites([].into_iter(), [].into_iter(), 120.), None);
+}
+
 /// The valuation context of one think.
 pub(crate) struct Val<'a, 'b, 'w> {
     pub c: &'a Ctx<'b, 'w>,
@@ -121,7 +187,7 @@ pub(crate) struct Val<'a, 'b, 'w> {
     pub econ: Econ,
     /// The player's per-minute income per resource (provided - consumed).
     pub income: Vec<f32>,
-    /// Kingdom centre (average of the player's buildings) and the map
+    /// Kingdom centre and the map
     /// diagonal, for the `4AC240` distance multiplier.
     pub center: Option<glam::Vec2>,
     pub diagonal: f32,
@@ -131,20 +197,16 @@ impl<'a, 'b, 'w> Val<'a, 'b, 'w> {
     pub fn new(c: &'a Ctx<'b, 'w>, census: &'a Census) -> Self {
         let econ = Econ::new(c);
         let income = income_of(c, &econ, c.view.kingdom);
-        let mine: Vec<glam::Vec2> = c.view.buildings.iter().filter(|b| b.owner == Some(c.view.me)).map(|b| b.pos).collect();
-        let center = (!mine.is_empty()).then(|| mine.iter().copied().sum::<glam::Vec2>() / mine.len() as f32);
+        let center = kingdom_center(c);
         let m = &c.view.world.map;
         let diagonal = math::hypot(m.width as f32 * m.cell_size, m.height as f32 * m.cell_size);
         Val { c, census, econ, income, center, diagonal }
     }
 
-    /// Production minus upkeep of a definition (`45F700`, no actor). The
-    /// LimitedConsumed resources (unit/building limit consumed) carry no
-    /// entry: the goal CSV of the original fits only with the building
-    /// limit a truck or depot takes contributing nothing (Oil Depot Truck
-    /// 304.5 / 431.7, Artillery Brigade Truck 895.0, Infantry Division HQ
-    /// 1070.7).
-    pub fn vector(&self, d: DefId) -> Vec<f32> {
+    /// 45F700 with no actor subtracts upkeep on every registry entry.
+    /// 4AC240 runs this for the candidate and separately for its deployed
+    /// form. The standing actor and income-penalty paths exclude limits.
+    fn vector(&self, d: DefId, include_limits: bool) -> Vec<f32> {
         let def = self.c.def(d);
         if self.econ.synthetic {
             return (0..3).map(|r| def.production[r] - def.upkeep[r]).collect();
@@ -153,7 +215,7 @@ impl<'a, 'b, 'w> Val<'a, 'b, 'w> {
             return vec![0.0; self.econ.len()];
         }
         (0..self.econ.len())
-            .map(|i| if self.econ.kinds[i] == 2 { 0.0 } else { def.production_all.get(i).copied().unwrap_or(0.0) - def.upkeep_all.get(i).copied().unwrap_or(0.0) })
+            .map(|i| if !include_limits && self.econ.kinds[i] == 2 { 0.0 } else { def.production_all.get(i).copied().unwrap_or(0.0) - def.upkeep_all.get(i).copied().unwrap_or(0.0) })
             .collect()
     }
 
@@ -265,9 +327,9 @@ impl<'a, 'b, 'w> Val<'a, 'b, 'w> {
     /// organization adds its slots.
     pub fn def_value(&self, d: DefId, military: bool) -> f32 {
         let def = self.c.def(d);
-        let mut v = self.econ_value(&self.vector(d), &self.income);
+        let mut v = self.econ_value(&self.vector(d, true), &self.income);
         if let Some(u) = def.unpacks_to {
-            let unpacked = self.econ_value(&self.vector(u), &self.income);
+            let unpacked = self.econ_value(&self.vector(u, true), &self.income);
             if unpacked >= v {
                 v = unpacked;
             }
@@ -299,7 +361,7 @@ impl<'a, 'b, 'w> Val<'a, 'b, 'w> {
             Some(k) => income_of(self.c, &self.econ, k),
             None => vec![0.0; self.econ.len()],
         };
-        let delta = self.vector(d);
+        let delta = self.vector(d, false);
         let without: Vec<f32> = income.iter().zip(delta.iter().chain(std::iter::repeat(&0.0))).map(|(i, x)| i - x).collect();
         let mut v = self.econ_value(&delta, &without);
         // 4AC240 with an actor: the ComponentValues not marked
@@ -378,7 +440,7 @@ impl<'a, 'b, 'w> Val<'a, 'b, 'w> {
     /// insufficient_income_level / a decrease.
     fn income_penalty(&self, d: DefId) -> f32 {
         let rr = &self.c.ego.recruiting;
-        let delta = self.vector(d);
+        let delta = self.vector(d, false);
         let mut decreased = false;
         for i in 0..self.econ.len() {
             if self.econ.kinds[i] != 0 {
@@ -482,4 +544,32 @@ pub(crate) fn income_of(c: &Ctx<'_, '_>, econ: &Econ, k: crate::world::KingdomId
         Some(b) => (0..econ.len()).map(|i| b.provided.get(i).copied().unwrap_or(0.0) - b.consumed.get(i).copied().unwrap_or(0.0)).collect(),
         None => vec![0.0; econ.len()],
     }
+}
+
+#[test]
+fn recruit_definition_values_the_building_limit_consumed_by_a_truck() {
+    use crate::ai::{Bound, data::Ego, regions::{Influence, Regions}, view::View};
+    use crate::data::{Def, GameData, ResourceDef};
+    let mut data = GameData::default();
+    data.resources.push(ResourceDef {
+        id: "building_limit_consumed".into(), kind: ResourceKind::LimitedConsumed,
+        purchase_cost: vec![0.], limited_by: None, limited_provider: false,
+    });
+    let mut truck = Def { has_economy: true, upkeep_all: vec![1.], ..Default::default() };
+    data.defs.push(truck.clone());
+    truck.unpacks_to = Some(0);
+    data.defs.push(truck);
+    let world = crate::World::empty(data.into(), Default::default(), 1);
+    let view = View {
+        world: &world, placements: None, me: 0, kingdom: 0, team: 0, hostile: vec![], allied: vec![],
+        orgs: vec![], buildings: vec![], trucks: vec![], ghosts: vec![], income: [0.; 3], stockpile: [0.; 3],
+    };
+    let ego = Ego { other_short_need: 20., scaling_mult: 0.3, ..Default::default() };
+    let c = Ctx { view: &view, bound: &Bound::default(), ego: &ego, regions: &Regions::default(), inf: &Influence::default(), now: 0. };
+    let counts = Census::default();
+    let val = Val::new(&c, &counts);
+    // Kursk seed 4770. The building and truck both occupy one slot.
+    // The larger of their two values counts exactly once.
+    assert_eq!(val.def_value(1, true), -6.);
+    assert_eq!(val.def_value(1, false), -6.);
 }

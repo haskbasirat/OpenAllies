@@ -296,6 +296,12 @@ impl LowPathWorld for Uai<'_, '_> {
         Ok(route::local_placement(index, geometry, &mut policy, &query).map_err(low)?.code())
     }
     fn resolve_actor(&mut self, reference: u32) -> Option<Object> {
+        // 531520 resolves the target and applies 4CE6E0 before solving.
+        // A reattaching element targets a regiment, which has no entry
+        // in the spatial index. Its leader is the ignored actor.
+        if reference & ORG_OBJECT != 0 {
+            return self.host.ignored_thing(reference).map(Object);
+        }
         self.index.resolve_reference(reference).map(Object)
     }
     fn actor_virtual_b4(&mut self, _: Object) -> low_path::Result<bool> {
@@ -404,7 +410,7 @@ impl ContinuationWorld for Uai<'_, '_> {
         let query = aa_spatial::actor_context::prepare(index, space::actor_key(id), false, &policy).map_err(low)?;
         Ok(context_from_query(&query))
     }
-    /// `0x4CE6E0`: an actor stands for itself here (organizations are no targets).
+    /// Organization references already resolved to their leader above.
     fn replacement_actor(&mut self, object: Object, _: &mut MoveState) -> low_path::Result<Object> {
         Ok(object)
     }

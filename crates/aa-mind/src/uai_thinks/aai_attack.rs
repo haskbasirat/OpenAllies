@@ -53,6 +53,11 @@ const TEN: u32 = 0x4120_0000;
 
 /// Services of `51B8C0` in native order.
 pub trait AirAttackThinkWorld: AircraftWorld {
+    /// The +10 order target can be a regiment even when +18 names one soldier.
+    fn is_organization(&mut self, gtid: u32) -> Result<Option<bool>> {
+        let Some(object) = self.resolve(gtid)? else { return Ok(None) };
+        Ok(Some(self.object_word(object, 0x7c)? != 0))
+    }
     /// Attack state word / byte at `offset`, and writes.
     fn attack_word(&mut self, state: StateId, offset: u32) -> Result<u32>;
     fn set_attack_word(&mut self, state: StateId, offset: u32, bits: u32) -> Result<()>;
@@ -169,8 +174,8 @@ pub fn think(
         }
         if retarget {
             let pick = w.attack_word(state, 0x10)?;
-            if let Some(o10) = w.resolve(pick)? {
-                if w.object_word(o10, 0x7c)? != 0 {
+            if let Some(organization) = w.is_organization(pick)? {
+                if organization {
                     w.attack_518c40(state, arena)?;
                 } else {
                     w.set_attack_word(state, 0x18, pick)?;

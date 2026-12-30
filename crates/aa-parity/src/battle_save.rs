@@ -43,15 +43,20 @@ struct Input {
     // At non-default game speeds the admin clock does not follow world time.
     // The presence of this decree affects the following synchronizer hash.
     checkpoint: bool,
+    #[serde(default)]
+    defer_ai: bool,
+    /// Changed only when the speed slider moves. Earlier saves use 1x.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    order_speed: Option<f32>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Journal(Vec<Input>);
 
 impl Journal {
-    pub(crate) fn record(&mut self, record: u32, commands: &[Command], checkpoint: bool) {
-        if checkpoint || !commands.is_empty() {
-            self.0.push(Input { record, commands: commands.to_vec(), checkpoint });
+    pub(crate) fn record(&mut self, record: u32, commands: &[Command], checkpoint: bool, defer_ai: bool, order_speed: Option<f32>) {
+        if checkpoint || !commands.is_empty() || defer_ai || order_speed.is_some() {
+            self.0.push(Input { record, commands: commands.to_vec(), checkpoint, defer_ai, order_speed });
         }
     }
 }
@@ -69,6 +74,8 @@ pub struct BattleSave {
     counter: u32,
     due: bool,
     own_admin_clock: bool,
+    #[serde(default)]
+    order_clock: aa_play::sim::OrderClock,
     state_hash: String,
 }
 
@@ -134,9 +141,10 @@ impl BattleSave {
                 && self.launch.factions.iter().all(|(i, _)| *i < players.len()),
             "Invalid player in battle settings"
         );
-        ensure!(self.counter <= 16, "Invalid battle save clock");
+        ensure!(self.counter <= 16 && self.order_clock.valid(), "Invalid battle save clock");
         let mut last = None;
         for input in &self.journal.0 {
+            ensure!(input.order_speed.is_none_or(|v| v.is_finite() && v > 0.), "Invalid order speed");
             ensure!(
                 input.record < self.tick && last.is_none_or(|r| r < input.record),
                 "Invalid battle save input sequence"
@@ -172,16 +180,18 @@ impl BattleSave {
         recorder.restored_film = prelude.map(|header| (Box::new(header), Vec::new()));
         recorder.own_admin_clock = true;
         let mut inputs = self.journal.0.iter().peekable();
+        let mut speed = 1.;
         for record in 0..self.tick {
             ensure!(!cancel.load(Ordering::Relaxed), "Battle restore cancelled");
-            let commands = match inputs.next_if(|i| i.record == record) {
+            let (commands, defer_ai) = match inputs.next_if(|i| i.record == record) {
                 Some(input) => {
                     recorder.due = input.checkpoint;
-                    input.commands.clone()
+                    speed = input.order_speed.unwrap_or(speed);
+                    (input.commands.clone(), input.defer_ai)
                 }
-                None => Vec::new(),
+                None => (Vec::new(), false),
             };
-            recorder.step(world, commands);
+            recorder.step_inner(world, commands, defer_ai, speed);
         }
         ensure!(
             state_hash(world)? == self.state_hash,
@@ -191,6 +201,7 @@ impl BattleSave {
         recorder.counter = self.counter;
         recorder.due = self.due;
         recorder.own_admin_clock = self.own_admin_clock;
+        recorder.order_clock = self.order_clock;
         Ok(recorder)
     }
 }
@@ -238,6 +249,7 @@ fn capture(mut launch: Launch, world: &World, recorder: &Recorder, local: Kingdo
         counter: recorder.counter,
         due: recorder.due,
         own_admin_clock: recorder.own_admin_clock,
+        order_clock: recorder.order_clock,
         state_hash: state_hash(world)?,
     })
 }

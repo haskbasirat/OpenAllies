@@ -976,6 +976,7 @@ pub struct FilmDriver {
     /// The film players: SessionPlayers (0x76E1D0), and those a 329 created
     /// (0x776870 in film state calls CreateFilmPlayer 0x76CD00 too).
     pub roster: Vec<SessionPlayer>,
+    allow_recorded_cheats: bool,
 }
 
 /// The world about to run a tick's decrees (the head of `World::step_decrees`).
@@ -987,8 +988,18 @@ fn begin_tick(world: &mut World) {
 /// The world update after a tick's decrees. `World::step_decrees` clears the
 /// events, so the decrees' own (refusals, say) are put back in front.
 pub fn update_world(world: &mut World) {
+    update_preserving_events(world, |w| w.step_decrees(Vec::new()));
+}
+
+/// Keep outstanding AI requests in the world until the next admin tick.
+/// Both recording and shadow playback must see any intervening unit losses.
+pub(crate) fn update_between_orders(world: &mut World) {
+    update_preserving_events(world, World::step_between_orders);
+}
+
+fn update_preserving_events(world: &mut World, update: fn(&mut World)) {
     let decrees = std::mem::take(&mut world.events);
-    world.step_decrees(Vec::new());
+    update(world);
     if !decrees.is_empty() {
         world.events.splice(0..0, decrees);
     }
@@ -1000,7 +1011,42 @@ impl FilmDriver {
             mapper: Mapper::new(),
             sim: SimSync::new(world),
             roster: film.players.clone(),
+            // Original local films normally omit AllowCheats. The decree
+            // itself records that the request was accepted in that session.
+            allow_recorded_cheats: rule_value(film, "Multiplayer").unwrap_or(0.0) == 0.0
+                && rule_value(film, "AllowCheats").unwrap_or(1.0) != 0.0,
         }
+    }
+
+    /// These decrees are local playback state only. There is deliberately
+    /// no input mapping for the corresponding requests or network commands.
+    fn recorded_cheat(&self, d: &FilmDecree, world: &mut World) -> Option<Mapped> {
+        let Decree::Other { fields } = &d.decree else { return None };
+        if !self.allow_recorded_cheats {
+            return None;
+        }
+        match (d.descriptor as usize, fields.as_slice()) {
+            // 0x5FA3B0 toggles the shared NoWait switch, including queued
+            // production and the commander's special operations.
+            (id::CHEAT_NO_WAIT, []) => world.film_no_wait = !world.film_no_wait,
+            (id::CHEAT_MONEY, [Field::Uint { width: 32, value }]) => {
+                let amount = f32::from_bits(*value);
+                if !amount.is_finite() {
+                    return None;
+                }
+                let player = d.player?;
+                let k = self.mapper.kingdoms.get(&player).copied().or_else(|| {
+                    let index = self.roster.iter().find(|p| p.id == player)?.kingdom_index?;
+                    aa_play::ids::kingdom_by_index(world, index)
+                })?;
+                if world.kingdoms.get(k as usize)?.independent {
+                    return Some(Mapped::NoEffect("independent kingdom"));
+                }
+                aa_play::production::credit_film_resources(world, k, amount);
+            }
+            _ => return None,
+        }
+        Some(Mapped::State)
     }
 
     /// One record's decrees, in order (0x74D710). The caller then updates the
@@ -1068,7 +1114,9 @@ impl FilmDriver {
                 .get(&d.player.unwrap_or(0))
                 .cloned()
                 .unwrap_or_default();
-            let mapped = {
+            let mapped = if let Some(effect) = self.recorded_cheat(d, world) {
+                effect
+            } else {
                 let ids = Aliased {
                     ids: PlayIds {
                         world: &*world,
@@ -1433,4 +1481,89 @@ fn pick_of(world: &World, from: u32, to: u32, prepared: &chain::Interval) -> Opt
         }
     }
     Some(pick)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aa_play::data::{ResourceDef, ResourceKind};
+
+    fn driver(world: &World) -> FilmDriver {
+        let mut mapper = Mapper::new();
+        mapper.kingdoms.insert(7, 0);
+        FilmDriver {
+            mapper,
+            sim: SimSync::new(world),
+            roster: Vec::new(),
+            allow_recorded_cheats: true,
+        }
+    }
+
+    fn recorded(descriptor: usize, fields: Vec<Field>) -> FilmDecree {
+        FilmDecree {
+            descriptor: descriptor as u16,
+            name: "recorded order",
+            player: Some(7),
+            payload_bit: 0,
+            decree: Decree::Other { fields: fields.clone() },
+            fields,
+        }
+    }
+
+    #[test]
+    fn between_orders_keeps_the_ai_queue_and_preserves_decree_events() {
+        let mut world = World::empty(Default::default(), Default::default(), 1);
+        let proposal = aa_play::Command::Stop { kingdom: 0, units: vec![] };
+        world.sai_orders.push(proposal.clone());
+        world.events.push(aa_play::Event::Refused { kingdom: 0, reason: "from decree".into() });
+        update_between_orders(&mut world);
+        assert_eq!(world.tick, 1);
+        assert_eq!(world.sai_orders, [proposal]);
+        assert!(matches!(world.events.first(), Some(aa_play::Event::Refused { reason, .. }) if reason == "from decree"));
+        update_world(&mut world);
+        assert!(world.sai_orders.is_empty());
+    }
+
+    #[test]
+    fn recorded_no_wait_is_a_local_toggle_and_ignores_requests() {
+        let mut world = World::empty(Default::default(), Default::default(), 1);
+        let mut driver = driver(&world);
+        let toggle = recorded(id::CHEAT_NO_WAIT, vec![]);
+        assert_eq!(driver.recorded_cheat(&recorded(29, vec![]), &mut world), None);
+        assert!(!world.film_no_wait);
+        assert_eq!(driver.recorded_cheat(&toggle, &mut world), Some(Mapped::State));
+        assert!(world.film_no_wait);
+        driver.recorded_cheat(&toggle, &mut world);
+        assert!(!world.film_no_wait);
+        driver.allow_recorded_cheats = false;
+        assert_eq!(driver.recorded_cheat(&toggle, &mut world), None);
+        assert!(!world.film_no_wait);
+    }
+
+    #[test]
+    fn recorded_money_credits_every_resource_and_obeys_the_stockpile_limit() {
+        let mut data = GameData::default();
+        data.rules.insert("EconomyStockpileResourceMax".into(), 100.);
+        for id in ["money", "other"] {
+            data.resources.push(ResourceDef {
+                id: id.into(), kind: ResourceKind::Stockpiled, purchase_cost: vec![],
+                limited_by: None, limited_provider: false,
+            });
+        }
+        let mut world = World::empty(data.into(), Default::default(), 1);
+        world.kingdoms.push(aa_play::Kingdom {
+            id: 0, name: String::new(), nation: String::new(), team: 0, color: [0; 3],
+            controller: Controller::Human, stockpile: [0.; 3], income: [0.; 3],
+            unit_limit: 0., units_used: 0., defeated: false, independent: false,
+        });
+        world.books.kingdom_mut(0, 2).stockpiled[0] = 90.;
+        let mut driver = driver(&world);
+        let grant = recorded(id::CHEAT_MONEY, vec![Field::Uint { width: 32, value: 20.5_f32.to_bits() }]);
+        driver.allow_recorded_cheats = false;
+        assert_eq!(driver.recorded_cheat(&grant, &mut world), None);
+        driver.allow_recorded_cheats = true;
+        assert_eq!(driver.recorded_cheat(&grant, &mut world), Some(Mapped::State));
+        assert_eq!(world.books.kingdom(0).unwrap().stockpiled, [100., 20.5]);
+        assert_eq!(world.kingdoms[0].stockpile[0], 100.);
+    }
 }

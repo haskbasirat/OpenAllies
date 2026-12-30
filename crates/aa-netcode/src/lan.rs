@@ -367,6 +367,10 @@ pub(crate) struct PendingJoin {
     pub resume_bits: usize,
     pub sync_a: Synchronizer,
     pub player: Option<u32>,
+    // The snapshot includes the joining player's ID and all seats up to
+    // this decree. Later joins on this tick must be replayed exactly once.
+    pub session: lobby::Session,
+    pub directory: orders::SnapshotDirectory,
 }
 
 /// Node state other than the order streams and the driver.
@@ -1124,7 +1128,11 @@ impl LanNode {
             out.push(0);
             // players, then teams: count 0, empty key list
             out.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
-            self.st.udp.send_raw(to, &out)?;
+            // A discovery reply is best effort, like a game datagram. A
+            // transient send error must not abort the host's entire frame.
+            if let Err(e) = self.st.udp.send_raw(to, &out) {
+                self.st.udp.send_failure = Some(e.to_string());
+            }
         }
         Ok(())
     }
@@ -1154,12 +1162,15 @@ impl LanNode {
                     None => return Ok(()),
                 },
             };
-            // A datagram ends a reported silence: the original's network thread
-            // does not stall with a frame, ours does (module documentation).
-            if self.st.conns[index].timed_out {
-                self.st.conns[index].timed_out = false;
-                self.st.conns[index].lost_at = None;
-                self.st.conns[index].admin.connected = true;
+            // Only forward progress ends a silence. A delayed duplicate
+            // must not restart the countdown. receive_all has already
+            // sequenced this frame's entire batch, including reordered data.
+            let peer = &mut self.st.conns[index];
+            let last_advance = self.st.udp.conns[inc.conn].seq.last_advance;
+            if peer.lost_at.is_some_and(|at| last_advance > at) {
+                peer.timed_out = false;
+                peer.lost_at = None;
+                peer.admin.connected = true;
             }
             let roles = self.roles(&self.st.conns[index]);
             let st = &mut self.st;

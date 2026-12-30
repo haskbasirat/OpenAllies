@@ -21,6 +21,30 @@ fn data() -> GameData {
     }
 }
 
+#[test]
+fn summoned_supplies_and_marker_search_independently_around_a_blocker() {
+    let mut data = data();
+    data.rules.insert("BuildingPaddingMeters".into(), 2.);
+    let circle = |radius: f32| [1, radius.to_bits(), 0, 0, 0, 0];
+    data.defs[0].blocking = true;
+    data.defs[0].blocking_words = circle(0.35);
+    data.defs[0].soft_shape = circle(0.5);
+    for flags in [0x2000_0000, 0x2000_0400] {
+        data.defs.push(Def { thing_flags: flags, blocking_words: circle(0.5), ..Default::default() });
+    }
+    let map = GameMap { width: 32, height: 32, cell_size: 2., flags: vec![0; 1024], ..Default::default() };
+    let mut world = World::empty(data.into(), map.into(), 1);
+    let origin = Vec2::splat(20.);
+    world.spawn_actor(0, None, origin.extend(0.), 0.);
+    // The 12 m search has twenty 0.6 m rings for both definitions.
+    // The smoke marker clears on ring two, the supplies on ring five.
+    for (def, offset) in [(1, 1.2), (2, 3.)] {
+        let mut point = origin;
+        assert!(open_position(&mut world, def, &mut point));
+        assert_eq!(point, origin - Vec2::Y * offset);
+    }
+}
+
 fn kingdom(id: u32, team: u32) -> Kingdom {
     Kingdom {
         id,
@@ -61,6 +85,46 @@ fn enchanting(duration: f32, duration2: f32) -> GeneralData {
     };
     let op = SpecialOp { id: "two".into(), cost: 0.0, recharge: 1.0, range: f32::MAX, flags: FLAG_TARGET_LOCATION, attenuation_factor: 1.0, effects: vec![effect("a", duration), effect("b", duration2)], ..Default::default() };
     GeneralData { generals: vec![General { id: "g".into(), public: true, experience_max: 5000.0, abilities: vec![op], ..Default::default() }], ..Default::default() }
+}
+
+#[test]
+fn a_general_projectile_keeps_its_queue_slot_and_lifetime_through_a_save() {
+    use crate::scheduler::Owner;
+    let mut world = world_with(island_map());
+    let data = Arc::make_mut(&mut world.data);
+    data.by_id.insert("probe_shell".into(), 1);
+    data.defs.push(Def { id: "probe_shell".into(), actor_data: true, components: 2, ..Default::default() });
+    let mut generals = enchanting(1., 1.);
+    let op = &mut generals.generals[0].abilities[0];
+    op.projectile = Some("probe_shell".into());
+    op.projectile_life = 0.125;
+    let generals = Arc::new(generals);
+    attach(&mut world, generals.clone());
+    assert!(trigger_use(&mut world, 0, "two", Vec2::splat(24.)));
+    let id = *world.special_ops.flights.keys().next().unwrap();
+    assert!(world.is_scheduled(Owner::Projectile(id)));
+    let dt = 0.0625;
+    crate::combat::projectile_tick(&mut world, id, dt);
+    assert_eq!(world.special_ops.flights[&id].remaining, 0.125);
+    world.clock.tick += 1;
+    crate::combat::projectile_tick(&mut world, id, dt);
+    let bytes = crate::saved_write::save_rsg_minimal(&world).unwrap();
+    let restored = crate::saved_world::restore(
+        &bytes, world.data.clone(), generals, world.map.clone(), &|_| Controller::Human,
+    ).unwrap();
+    let mut loaded = restored.world;
+    assert_eq!(loaded.native_rng.state, world.native_rng.state);
+    assert_eq!(loaded.special_ops.flights[&id].remaining, dt);
+    assert!(matches!(loaded.ids.thing(id), Some(crate::ids::Thing::Transient(1))));
+    loaded.clock.tick += 1;
+    crate::combat::projectile_tick(&mut loaded, id, dt);
+    assert_eq!(loaded.special_ops.flights[&id].remaining, 0.);
+    assert!(loaded.is_scheduled(Owner::Projectile(id)));
+    loaded.clock.tick += 1;
+    crate::combat::projectile_tick(&mut loaded, id, dt);
+    assert!(loaded.special_ops.flights.is_empty());
+    assert!(loaded.ids.thing(id).is_none());
+    assert!(!loaded.is_scheduled(Owner::Projectile(id)));
 }
 
 #[test]
@@ -181,6 +245,41 @@ fn recharge_reads_gworld_e0() {
 }
 
 #[test]
+fn unaffordable_powers_keep_their_order_across_thinks() {
+    let mut w = world_with(island_map());
+    let mut general = enchanting(5.0, 5.0);
+    let template = general.generals[0].abilities[0].clone();
+    let mut powers = Vec::new();
+    general.generals[0].abilities = (0..3).map(|i| {
+        let mut op = template.clone();
+        op.id = format!("power{i}");
+        op.cost = 1000.0;
+        powers.push(PowerConfig { ability: op.id.clone(), base: 100.0, ..Default::default() });
+        op
+    }).collect();
+    general.ego_powers = vec![("e".into(), powers)];
+    attach(&mut w, Arc::new(general));
+    set_general(&mut w, 0, Some("g"));
+    set_starting_experience(&mut w, 0.0);
+    let ego = crate::ai::data::Ego { ids: "e".into(), ..Default::default() };
+    w.ai.data = Some(Arc::new(crate::ai::AiData { egos: vec![ego], ..Default::default() }));
+    w.ai.regions = Some(crate::ai::regions::Regions::squares(&w.map, 10));
+    w.ai.players.push(crate::ai::Player { kingdom: 0, ge_count: 1, ..Default::default() });
+    // 7C40C0 marks the first power on creation. 7C4490 shuffles all
+    // three once, then no power is flagged to request a new shuffle.
+    let mut expected = crate::ai::SaiRng::from_seed(w.ai.seed);
+    for _ in 0..3 {
+        expected.next_u32();
+    }
+    sai::think(&mut w);
+    assert_eq!(w.ai.rng.unwrap().state, expected.state);
+    w.ai.players[0].ge_count += 1;
+    sai::think(&mut w);
+    assert_eq!(w.ai.rng.unwrap().state, expected.state);
+    assert!(w.sai_orders.is_empty());
+}
+
+#[test]
 fn followup_flare_reaches_the_player_and_the_sai_stream_is_shared() {
     // 7C3C10: a flagged power is ordered and its Followup makes an attack
     // flare (7B0610) on the target's region; the draws are the SAI's own.
@@ -203,6 +302,8 @@ fn followup_flare_reaches_the_player_and_the_sai_stream_is_shared() {
     w.ai.data = Some(Arc::new(crate::ai::AiData { egos: vec![crate::ai::data::Ego { ids: "e".into(), ..Default::default() }], ..Default::default() }));
     w.ai.regions = Some(crate::ai::regions::Regions::squares(&w.map, 10));
     w.ai.players.push(crate::ai::Player { kingdom: 0, ge_count: 1, ..Default::default() });
+    // 7B0610 replaces a weaker, shorter-lived internal flare.
+    w.ai.players[0].flares.push((crate::ai::goals::Key::Defend(0), 200.0, 20.0));
     assert!(w.ai.rng.is_none());
     sai::think(&mut w);
     assert_eq!(w.special_ops.sai.uses, 1);
@@ -214,6 +315,15 @@ fn followup_flare_reaches_the_player_and_the_sai_stream_is_shared() {
     let region = w.ai.regions.as_ref().unwrap().region_at(Vec2::new(20.0, 64.0));
     assert_eq!(w.ai.players[0].flares, vec![(crate::ai::goals::Key::Attack(region), 500.0, 60.0)]);
     assert!(w.ai.rng.is_some(), "the draws come from the SAI stream");
+
+    // Re-evaluate while the power is still recharging. No new order or
+    // follow-up flare should reach the next tick for a rejected cast.
+    w.ai.players[0].flares.clear();
+    w.ai.players[0].ge_count += 1;
+    sai::think(&mut w);
+    assert!(w.sai_orders.is_empty());
+    assert!(w.ai.players[0].flares.is_empty());
+    assert_eq!(w.special_ops.sai.uses, 1);
 }
 
 #[test]

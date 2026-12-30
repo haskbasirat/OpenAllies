@@ -3,7 +3,7 @@
 //! brush of a film of (2v2)Kursk, as a read-only sampler took it from the running game
 //! at each brush's entry and after the update. Four starting buildings before the session
 //! starts, then the unpacks of the film. Reads the original data; set AA_GAME_ROOT.
-use aa_play::GameData;
+use aa_play::{GameData, World};
 use aa_play::ground::flatten_terrain;
 use aa_play::map::GameMap;
 use aa_spatial::collision::Shape;
@@ -17,6 +17,25 @@ fn hash(words: &[f32]) -> u64 {
         h = h.wrapping_mul(1099511628211);
     }
     h
+}
+
+#[test]
+#[ignore = "reads the original data; set AA_GAME_ROOT"]
+fn default_airfield_facing_preserves_the_brush_edge() {
+    let root = PathBuf::from(std::env::var_os("AA_GAME_ROOT").expect("AA_GAME_ROOT"));
+    let data = GameData::load(&root).unwrap();
+    let map = GameMap::load_with(&root, "(2v2)Kursk", &data).unwrap();
+    let airfield = data.find("usa_airfield").unwrap();
+    assert!(!data.def(airfield).axis_locked);
+    let mut world = World::empty(data.into(), map.into(), 1);
+    world.session_started = true;
+    let pos = world.ground([50.0, 144.0].into());
+    world.spawn_actor(airfield, None, pos, aa_play::deploy::unpack_facing(None));
+
+    // CombatBattle_16_1: halftrack 15744 samples its tick 5594 position
+    // beside airfield 15784 for the height stored at tick 5595.
+    let at = [f32::from_bits(0x4266_a1f8), f32::from_bits(0x4309_4c6e)];
+    assert_eq!(world.map.height_at(at.into()).to_bits(), 0x3fe4_e594);
 }
 
 #[test]

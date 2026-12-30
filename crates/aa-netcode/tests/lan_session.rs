@@ -880,9 +880,82 @@ fn lan_random_map_options_and_rule_edits_preserve_seats() {
 }
 
 #[test]
+fn failed_lobby_query_reply_does_not_end_the_session() {
+    use aa_netcode::udp::Transport;
+    use std::net::SocketAddr;
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+    // Two discovery requests arrive in one frame. The first reply fails.
+    struct Queries {
+        pending: u8,
+        replies: Arc<AtomicUsize>,
+    }
+    impl Transport for Queries {
+        fn local_addr(&self) -> aa_netcode::Result<SocketAddr> {
+            Ok("127.0.0.1:7290".parse().unwrap())
+        }
+        fn send_to(&mut self, bytes: &[u8], _: SocketAddr) -> aa_netcode::Result<()> {
+            let sent = self.replies.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(&bytes[..5], &[0, 0, 0, 0, 2 - sent as u8]);
+            if sent == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into());
+            }
+            Ok(())
+        }
+        fn recv_from(&mut self, buf: &mut [u8]) -> aa_netcode::Result<Option<(usize, SocketAddr)>> {
+            if self.pending == 0 {
+                return Ok(None);
+            }
+            buf[..7].copy_from_slice(&[0xfe, 0xfd, 0, 0, 0, 0, self.pending]);
+            self.pending -= 1;
+            Ok(Some((7, "127.0.0.1:12345".parse().unwrap())))
+        }
+    }
+    let replies = Arc::new(AtomicUsize::new(0));
+    let path = Queries { pending: 2, replies: replies.clone() };
+    let mut host = LanNode::host_on(Box::new(path), &config("Host"), &options(), launch(), data()).unwrap();
+    host.frame(&mut aa_netcode::lan::NoWorld).unwrap();
+    assert!(host.running());
+    assert_eq!(replies.load(Ordering::Relaxed), 2);
+}
+
+#[test]
 fn lagging_player_countdown_clears_on_recovery() {
     use aa_netcode::lan::ConnectionState;
-    let mut host = LanNode::host(&config("Host"), &options(), launch(), data()).unwrap();
+    use aa_netcode::udp::{Transport, UdpTransport};
+    use std::net::{SocketAddr, UdpSocket};
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+    // Delay a duplicate of the last real packet until the peer is waiting.
+    struct Replay {
+        udp: UdpTransport,
+        duplicate: Arc<AtomicBool>,
+        last: Option<(Vec<u8>, SocketAddr)>,
+    }
+    impl Transport for Replay {
+        fn local_addr(&self) -> aa_netcode::Result<SocketAddr> {
+            self.udp.local_addr()
+        }
+        fn send_to(&mut self, bytes: &[u8], to: SocketAddr) -> aa_netcode::Result<()> {
+            self.udp.send_to(bytes, to)
+        }
+        fn recv_from(&mut self, buffer: &mut [u8]) -> aa_netcode::Result<Option<(usize, SocketAddr)>> {
+            if self.duplicate.swap(false, Ordering::Relaxed) {
+                let (bytes, addr) = self.last.as_ref().unwrap();
+                buffer[..bytes.len()].copy_from_slice(bytes);
+                return Ok(Some((bytes.len(), *addr)));
+            }
+            let incoming = self.udp.recv_from(buffer)?;
+            if let Some((len, addr)) = incoming {
+                self.last = Some((buffer[..len].to_vec(), addr));
+            }
+            Ok(incoming)
+        }
+    }
+    let duplicate = Arc::new(AtomicBool::new(false));
+    let udp = UdpTransport::new(UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();
+    let replay = Replay { udp, duplicate: duplicate.clone(), last: None };
+    let mut host = LanNode::host_on(Box::new(replay), &config("Host"), &options(), launch(), data()).unwrap();
     let mut client = LanNode::join(&config("Guest"), host.local_addr().unwrap(), data()).unwrap();
     let (mut hs, mut cs) = (Seen::default(), Seen::default());
     joined(&mut host, &mut client, &mut hs, &mut cs);
@@ -910,11 +983,54 @@ fn lagging_player_countdown_clears_on_recovery() {
     }
     assert_eq!(warnings, 1);
     assert_eq!(first, Some(aa_netcode::lan::LOST_PATIENCE as u32));
+    duplicate.store(true, Ordering::Relaxed);
+    let events = host.frame(&mut aa_netcode::lan::NoWorld).unwrap();
+    assert!(!events.iter().any(|e| matches!(e, LanEvent::PeerTimedOut { .. })));
+    assert!(matches!(host.connection_state(remote), Some(ConnectionState::Waiting { seconds_left }) if seconds_left < first.unwrap()));
     pump(&mut host, &mut client, &mut hs, &mut cs, "connection restored", |h, c, _, _| {
         matches!(h.connection_state(remote), Some(ConnectionState::Connected { .. }))
             && matches!(c.connection_state(local), Some(ConnectionState::Connected { .. }))
     });
     assert_eq!(host.session().players.len(), 2);
+}
+
+#[test]
+fn simultaneous_guests_keep_their_own_seats_and_ready_votes() {
+    let mut host = LanNode::host(&config("Host"), &options(), launch(), data()).unwrap();
+    let mut guests = ["First", "Second"].map(|name| {
+        LanNode::join(&config(name), host.local_addr().unwrap(), data()).unwrap()
+    });
+    let mut sent = [false; 2];
+    let start = Instant::now();
+    loop {
+        assert!(start.elapsed() < Duration::from_secs(15), "waiting for both ready votes");
+        // Give the host both connect datagrams in the same frame. Its
+        // snapshots must each resume immediately after that guest's join.
+        for (i, guest) in guests.iter_mut().enumerate() {
+            guest.frame(&mut aa_netcode::lan::NoWorld).unwrap();
+            if guest.joined() && !sent[i] {
+                let id = guest.local_player().unwrap();
+                let local = guest.session().players.iter().find(|p| p.id == id).unwrap();
+                assert_eq!(local.name, units(["First", "Second"][i]));
+                let fields = [Field::Player(id), Field::Uint { width: 32, value: 1 }];
+                sent[i] = guest.request(descriptor::SET_READY_REQUEST, &fields).unwrap();
+            }
+        }
+        host.frame(&mut aa_netcode::lan::NoWorld).unwrap();
+        let ready = |n: &LanNode| n.session().players.len() == 3 &&
+            n.session().players.iter().all(|p| matches!(p.status, 1 | 2));
+        if sent == [true, true] && ready(&host) && guests.iter().all(ready) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_ne!(guests[0].local_player(), guests[1].local_player());
+    let roster = |n: &LanNode| n.session().players.iter()
+        .map(|p| (p.id, p.name.clone(), p.kingdom.clone(), p.status))
+        .collect::<Vec<_>>();
+    for guest in &guests {
+        assert_eq!(roster(guest), roster(&host));
+    }
 }
 
 #[test]

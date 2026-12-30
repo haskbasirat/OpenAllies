@@ -269,6 +269,7 @@ pub mod sites {
     pub const ABILITY_ANIMATION: &str = "ability animation 4C8170";
     pub const ENGAGE_REACTION: &str = "engage reaction delay";
     pub const DEATH_CLIP: &str = "death clip";
+    pub const LAIR_REWARD: &str = "lair reward 4D3E20";
     /// `0x4F02B0` in the rout Think `0x521240`; `0x52B530` draws from what it gives.
     pub const ROUT_GETTER: &str = "site 5212cc";
     pub const SPECIAL_OPS_FACTION: &str = "special operations faction pick";

@@ -164,6 +164,8 @@ pub(super) struct Placement<'a> {
     /// placement succeeds. Only surviving objects get a display name.
     used_names: std::collections::HashMap<String, Vec<bool>>,
     named: Vec<(usize, crate::map::GeneratedName)>,
+    /// Object index and the speed limit at its creation, before later terrain paint.
+    initial_speed_limits: Vec<(usize, f32)>,
     /// The generation of every slot (0x4EFEC0 adds one when a thing goes).
     id_generation: Vec<u16>,
     /// Whether the session has started (GWorld +0x48 is still 0 until then:
@@ -205,6 +207,7 @@ impl<'a> Placement<'a> {
             events: Vec::new(),
             used_names: Default::default(),
             named: Vec::new(),
+            initial_speed_limits: Vec::new(),
             id_generation: Vec::new(),
             started: false,
             biome,
@@ -444,7 +447,11 @@ impl<'a> Placement<'a> {
             let index = placed_of[*object];
             (index != usize::MAX).then(|| (index, name.clone()))
         }).collect();
-        map.generated = Some(GeneratedWorld { events, blocks, trailers, names });
+        let initial_speed_limits = self.initial_speed_limits.iter().filter_map(|&(object, limit)| {
+            let index = placed_of[object];
+            (index != usize::MAX && map.speed_limit_at(self.objects[object].pos.into()) != limit).then_some((index, limit))
+        }).collect();
+        map.generated = Some(GeneratedWorld { events, blocks, trailers, names, initial_speed_limits });
         // 0x4F0230's state: the cursor, the highest used slot, the generation
         // of every slot below it.
         let highest = alive.iter().map(|&i| self.objects[i].id).max().unwrap_or(first_id).max(first_id);

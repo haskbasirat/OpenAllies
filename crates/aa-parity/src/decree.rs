@@ -14,6 +14,8 @@ pub mod id {
     pub const SELECTION_CLEAR: usize = 18;
     pub const SELECTION_CLEAR_TEXT: usize = 19;
     pub const TEAM_COMMAND: usize = 23;
+    pub const CHEAT_MONEY: usize = 31;
+    pub const CHEAT_NO_WAIT: usize = 35;
     pub const TELL_ACTOR_ATTACK: usize = 65;
     pub const TELL_ACTOR_MOVE: usize = 66;
     pub const TELL_ACTOR_ABILITY: usize = 67;

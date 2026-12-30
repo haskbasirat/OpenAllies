@@ -38,6 +38,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 const TICKS: u32 = 300;
+const STRESS_TICKS: u32 = 2_048;
 const MAP: &str = "(2v2)Berlin";
 const SEED: u32 = 20_261_025;
 
@@ -267,7 +268,7 @@ struct Outcome {
     local: Option<u32>,
 }
 
-fn run(node: &mut LanNode, host: bool, perturb: bool, until: impl Fn(&Play) -> bool) -> Outcome {
+fn run(node: &mut LanNode, host: bool, perturb: bool, humans: usize, until: impl Fn(&Play) -> bool) -> Outcome {
     let mut play: Option<Play> = None;
     let mut outbox = Outbox::default();
     let mut sync_failure = None;
@@ -279,7 +280,17 @@ fn run(node: &mut LanNode, host: bool, perturb: bool, until: impl Fn(&Play) -> b
     let mut sent_flare = false;
     let start = Instant::now();
     let mut lobby = aa_netcode::lan::NoWorld;
-    while start.elapsed() < Duration::from_secs(150) {
+    let timeout = if humans == 3 { 240 } else { 150 };
+    let mut next_log = 5;
+    while start.elapsed() < Duration::from_secs(timeout) {
+        if humans == 3 && start.elapsed().as_secs() >= next_log {
+            let seats = node.session().players.iter().map(|p|
+                (p.id, String::from_utf16_lossy(&p.kingdom), p.status)
+            ).collect::<Vec<_>>();
+            eprintln!("LAN at {next_log}s, local {:?}, seats {seats:?}, world tick {:?}", node.local_player(), play.as_ref().map(|p| p.world.tick));
+            next_log += 30;
+        }
+        assert!(play.is_some() || start.elapsed().as_secs() < 45, "LAN lobby never launched");
         let events = match play.as_mut() {
             Some(p) => node.frame(p).expect("frame"),
             None => node.frame(&mut lobby).expect("frame"),
@@ -294,6 +305,9 @@ fn run(node: &mut LanNode, host: bool, perturb: bool, until: impl Fn(&Play) -> b
                     assert_eq!(world.kingdoms[0].nation, "rus");
                     assert_eq!(world.kingdoms[1].nation, "ger");
                     assert_eq!(world.kingdoms[2].nation, "usa");
+                    if humans == 3 {
+                        assert_eq!(world.kingdoms[3].nation, "jpn");
+                    }
                     aa_play::ai::attach(&mut world, Arc::new(aa_play::ai::AiData::load(&root()).expect("SAI data")));
                     play = Some(Play {
                         world,
@@ -311,20 +325,30 @@ fn run(node: &mut LanNode, host: bool, perturb: bool, until: impl Fn(&Play) -> b
                 }
                 LanEvent::BeginPlay => begun = true,
                 LanEvent::SyncFailure { player } => sync_failure = Some(player),
+                LanEvent::ConnectRefused { reason, .. } => panic!("connection refused ({reason})"),
+                LanEvent::TasksFailed => panic!("loading failed"),
+                LanEvent::BadDatagram { error, .. } => panic!("invalid LAN data: {error}"),
                 _ => {}
             }
         }
         // staging
         if !host && node.joined() && !ready_sent {
             let me = node.local_player().unwrap();
-            choose_country(node, "start_1", "nation_ger");
+            let seat = &node.session().players.iter().find(|p| p.id == me).unwrap().kingdom;
+            if seat == &units("start_1") {
+                choose_country(node, "start_1", "nation_ger");
+            } else {
+                assert_eq!(seat, &units("start_2"));
+                choose_country(node, "start_2", "nation_usa");
+            }
             ready_sent = node.request(descriptor::SET_READY_REQUEST, &[Field::Player(me), Field::Uint { width: 32, value: 1 }]).unwrap();
         }
-        if host && !launched && node.session().players.len() == 2 && node.session().players.iter().all(|p| p.status == 1 || p.status == 2) {
+        if host && !launched && node.session().players.len() == humans && node.session().players.iter().all(|p| p.status == 1 || p.status == 2) {
             // Pick the host's and AI's countries before the launch.
             choose_country(node, "start_0", "nation_rus");
-            node.request(descriptor::CREATE_EXPLICIT_AI_REQUEST, &[Field::Text(units("start_2")), Field::Text(Vec::new()), Field::Text(units("Computer"))]).unwrap();
-            choose_country(node, "start_2", "nation_usa");
+            let ai_seat = format!("start_{humans}");
+            node.request(descriptor::CREATE_EXPLICIT_AI_REQUEST, &[Field::Text(units(&ai_seat)), Field::Text(Vec::new()), Field::Text(units("Computer"))]).unwrap();
+            choose_country(node, &ai_seat, if humans == 3 { "nation_jpn" } else { "nation_usa" });
             node.request(descriptor::SET_MAP_SEED_REQUEST, &[Field::Uint { width: 32, value: SEED }]).unwrap();
             node.start_launch().unwrap();
             launched = true;
@@ -344,7 +368,7 @@ fn run(node: &mut LanNode, host: bool, perturb: bool, until: impl Fn(&Play) -> b
             if tick >= last_order_tick + 48 && tick > 16 {
                 let me = node.local_player().unwrap();
                 if let Some(&k) = p.kingdoms.get(&me) {
-                    let offset = if host { 0 } else { 24 };
+                    let offset = k * (48 / humans as u32);
                     if (tick + offset) % 48 < 8 {
                         if let Some(c) = order(p, k, tick) {
                             for (d, f) in native::requests(&p.world, &p.tables, &mut outbox, &c).expect("requests") {
@@ -365,21 +389,72 @@ fn run(node: &mut LanNode, host: bool, perturb: bool, until: impl Fn(&Play) -> b
     Outcome { play: play.expect("the battle was launched"), sync_failure, orders, local: node.local_player() }
 }
 
+/// One guest exercises the actual reliable UDP path with deterministic loss.
+/// Leave the join handshake alone and drop in both directions thereafter.
+struct LossyGuest {
+    inner: aa_netcode::udp::UdpTransport,
+    sent: usize,
+    received: usize,
+    dropped: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl aa_netcode::udp::Transport for LossyGuest {
+    fn local_addr(&self) -> aa_netcode::Result<std::net::SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn send_to(&mut self, bytes: &[u8], to: std::net::SocketAddr) -> aa_netcode::Result<()> {
+        self.sent += 1;
+        if self.sent > 100 && self.sent % 23 == 0 {
+            self.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        } else {
+            self.inner.send_to(bytes, to)
+        }
+    }
+
+    fn recv_from(&mut self, buffer: &mut [u8]) -> aa_netcode::Result<Option<(usize, std::net::SocketAddr)>> {
+        while let Some(packet) = self.inner.recv_from(buffer)? {
+            self.received += 1;
+            if self.received <= 100 || self.received % 17 != 0 {
+                return Ok(Some(packet));
+            }
+            self.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(None)
+    }
+}
+
 /// The client process (started by the host test).
 #[test]
 fn lan_battle_client() {
     let Ok(port) = std::env::var("AA_LAN_PORT") else { return };
     let perturb = std::env::var_os("AA_LAN_PERTURB").is_some();
     let data = Box::new(Data { reg: registries() });
-    let mut node = LanNode::join(&config("Client"), format!("127.0.0.1:{port}").parse().unwrap(), data).unwrap();
-    let out = run(&mut node, false, perturb, |p| p.world.clock.tick >= TICKS + 40);
+    let guest = std::env::var("AA_LAN_STRESS_GUEST").ok();
+    let addr = format!("127.0.0.1:{port}").parse().unwrap();
+    let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut node = if guest.as_deref() == Some("2") {
+        let udp = aa_netcode::udp::UdpTransport::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();
+        let lossy = LossyGuest { inner: udp, sent: 0, received: 0, dropped: dropped.clone() };
+        LanNode::join_on(Box::new(lossy), &config("Client2"), addr, data).unwrap()
+    } else {
+        LanNode::join(&config("Client"), addr, data).unwrap()
+    };
+    let (humans, ticks) = if guest.is_some() { (3, STRESS_TICKS) } else { (2, TICKS) };
+    let out = run(&mut node, false, perturb, humans, |p| p.world.clock.tick >= ticks + 40);
+    if guest.as_deref() == Some("2") {
+        let loss = dropped.load(std::sync::atomic::Ordering::Relaxed);
+        eprintln!("Lossy guest dropped {loss} datagrams");
+        assert!(loss > 0, "stress test failed to exercise packet loss");
+    }
     for (t, d) in &out.play.digests {
         println!("DIGEST {t} {d:016x}");
     }
     println!("ORDERS {} REFUSED {} FLARES {} DRAWS {} SYNCFAIL {:?} LOCAL {:?}", out.orders, out.play.refused, out.play.flares, out.play.draws, out.sync_failure, out.local);
 }
 
-fn host_run(perturb: bool) -> Option<(Outcome, Vec<(u32, u64)>, String)> {
+fn host_run(perturb: bool, humans: usize) -> Option<(Outcome, Vec<Vec<String>>)> {
     if !have_data() {
         eprintln!("lan_battle: no original data at {}; skipped", root().display());
         return None;
@@ -400,23 +475,45 @@ fn host_run(perturb: bool) -> Option<(Outcome, Vec<(u32, u64)>, String)> {
     let mut node = LanNode::host(&config("Host"), &options, launch(), data).unwrap();
     let port = node.local_addr().unwrap().port();
     let exe = std::env::current_exe().unwrap();
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args(["--exact", "lan_battle_client", "--nocapture", "--test-threads", "1"]).env("AA_LAN_PORT", port.to_string()).stdout(std::process::Stdio::piped());
-    if perturb {
-        cmd.env("AA_LAN_PERTURB", "1");
+    let mut clients = Vec::new();
+    for id in 1..humans {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(["--exact", "lan_battle_client", "--nocapture", "--test-threads", "1"])
+            .env("AA_LAN_PORT", port.to_string()).env_remove("AA_LAN_PERTURB")
+            .env_remove("AA_LAN_STRESS_GUEST").stdout(std::process::Stdio::piped());
+        if perturb {
+            cmd.env("AA_LAN_PERTURB", "1");
+        }
+        if humans == 3 {
+            cmd.env("AA_LAN_STRESS_GUEST", id.to_string());
+        }
+        let mut child = cmd.spawn().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let reader = std::thread::spawn(move || BufReader::new(stdout).lines().map_while(Result::ok).collect::<Vec<String>>());
+        clients.push((child, reader));
     }
-    let mut child = cmd.spawn().unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let reader = std::thread::spawn(move || BufReader::new(stdout).lines().map_while(Result::ok).collect::<Vec<String>>());
-    let mut out = run(&mut node, true, false, |p| p.world.clock.tick >= TICKS + 80);
-    // Keep serving the client until it is done.
+    let ticks = if humans == 3 { STRESS_TICKS } else { TICKS };
+    let mut out = run(&mut node, true, false, humans, |p| p.world.clock.tick >= ticks + 80);
+    // Keep serving the clients until they are done.
     let until = Instant::now() + Duration::from_secs(20);
-    while child.try_wait().unwrap().is_none() && Instant::now() < until {
+    while clients.iter_mut().any(|(c, _)| c.try_wait().unwrap().is_none()) && Instant::now() < until {
         node.frame(&mut out.play).expect("frame");
         std::thread::sleep(Duration::from_millis(2));
     }
-    let _ = child.kill();
-    let lines = reader.join().unwrap();
+    let mut reports = Vec::new();
+    for (mut child, reader) in clients {
+        if child.try_wait().unwrap().is_none() {
+            let _ = child.kill();
+        }
+        let status = child.wait().unwrap();
+        let lines = reader.join().unwrap();
+        assert!(status.success(), "client failed: {:?}", lines.last());
+        reports.push(lines);
+    }
+    Some((out, reports))
+}
+
+fn report(lines: Vec<String>) -> (Vec<(u32, u64)>, String) {
     let mut theirs = Vec::new();
     let mut summary = String::new();
     for l in lines {
@@ -430,20 +527,38 @@ fn host_run(perturb: bool) -> Option<(Outcome, Vec<(u32, u64)>, String)> {
             summary = l[i..].to_string();
         }
     }
-    Some((out, theirs, summary))
+    (theirs, summary)
 }
 
 #[test]
 fn lan_battle_two_processes_in_lockstep() {
-    let Some((out, theirs, summary)) = host_run(false) else { return };
+    let Some((out, reports)) = host_run(false, 2) else { return };
+    for lines in reports {
+        check_peer(&out, lines, 2, TICKS);
+    }
+}
+
+#[test]
+#[ignore = "extended three-process UDP game with real data and simulated packet loss"]
+fn three_processes_and_one_ai_under_packet_loss() {
+    let (out, reports) = host_run(false, 3).expect("set AA_GAME_ROOT to run the long comparison");
+    assert_eq!(reports.len(), 2);
+    for lines in reports {
+        check_peer(&out, lines, 3, STRESS_TICKS);
+    }
+}
+
+fn check_peer(out: &Outcome, lines: Vec<String>, humans: usize, ticks: u32) {
+    let (theirs, summary) = report(lines);
     let host = &out.play;
     eprintln!("host: {} ticks, {} orders, {} refused, {} RNG draws; client: {summary}", host.digests.len(), out.orders, host.refused, host.draws);
     assert_eq!(host.refused, 0, "a decree of the scripted orders was refused");
-    assert_eq!(host.flares, 2);
-    assert!(summary.contains("FLARES 2"), "the client should receive both team decrees: {summary}");
+    assert_eq!(host.flares, humans);
+    assert!(summary.contains(&format!("FLARES {humans} ")), "the client should receive all team decrees: {summary}");
     assert!(summary.contains("REFUSED 0"), "the client refused a decree: {summary}");
-    assert!(host.digests.len() as u32 >= TICKS, "host ran {} world ticks", host.digests.len());
-    assert!(theirs.len() as u32 >= TICKS, "client ran {} world ticks ({summary})", theirs.len());
+    assert!(host.digests.len() as u32 >= ticks, "host ran {} world ticks", host.digests.len());
+    assert!(theirs.len() as u32 >= ticks, "client ran {} world ticks ({summary})", theirs.len());
+    assert!(summary.split_whitespace().nth(1).unwrap().parse::<usize>().unwrap() >= 3, "{summary}");
     let n = host.digests.len().min(theirs.len());
     for i in 0..n {
         assert_eq!(host.digests[i], theirs[i], "world tick {} differs between the processes", host.digests[i].0);
@@ -451,12 +566,13 @@ fn lan_battle_two_processes_in_lockstep() {
     assert!(out.orders >= 3, "host issued {} orders", out.orders);
     assert!(summary.contains("SYNCFAIL None"), "client saw a sync failure: {summary}");
     assert_eq!(out.sync_failure, None, "host reported a sync failure without a desync");
-    eprintln!("lan battle: {n} world ticks identical in both processes");
+    eprintln!("lan battle: {n} world ticks identical for host and guest");
 }
 
 #[test]
 fn lan_battle_detects_a_desynchronized_client() {
-    let Some((out, theirs, summary)) = host_run(true) else { return };
+    let Some((out, mut reports)) = host_run(true, 2) else { return };
+    let (theirs, summary) = report(reports.pop().unwrap());
     // The client drew once more at tick 120: the worlds differ ...
     let diverged = out.play.digests.iter().zip(&theirs).position(|(a, b)| a != b);
     assert!(diverged.is_some(), "the perturbed client still matches ({summary})");

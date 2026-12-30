@@ -16,7 +16,7 @@ use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 
 const PC: Precision = Precision::Double53;
-const CACHE_VERSION: &str = "aa-play-sai-v4";
+const CACHE_VERSION: &str = "aa-play-sai-v7";
 
 /// `499940` component types (`[list ComponentValue]` component_IDS), in the
 /// order of the definition +174 component mask (`Def::components` bits).
@@ -86,11 +86,29 @@ pub const AIR_ATTACK: usize = 4;
 pub const RECOVER: usize = 5;
 pub const REPAIR: usize = 6;
 pub const EXPLORE: usize = 7;
+pub const CONSTRUCT: usize = 9;
 pub const UNPACK: usize = 11;
 pub const RECRUIT: usize = 12;
+pub const DESTROY: usize = 16;
 pub const RESEARCH: usize = 19;
 pub const BOMBARD: usize = 20;
 pub const ATTACH: usize = 22;
+
+/// GoalEngine/Construction, ego +6B4..+6C8.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Construction {
+    pub disable_defense: bool,
+    pub economic_excess: Vec<(f32, f32)>,
+    pub in_progress_bonus: f32,
+    pub city_defense_max_bonus: f32,
+    pub city_defense_exponent: f32,
+    pub supply_defense_bonus: f32,
+    pub in_supply_only: bool,
+    pub in_all_regions: bool,
+    pub defend_research: bool,
+    pub defend_recruiters: bool,
+    pub defend_cities: bool,
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Filter {
@@ -275,7 +293,55 @@ pub struct Recruiting {
     pub building_bonus: f32,
     pub location_fuzziness: f32,
     pub replace_company_cv_mult: f32,
+    /// GoalEngine/Recruiting +754..+780 and the landing fallback at +78C.
+    pub recruit_by_air_min_ratio: f32,
+    pub recruit_by_air_max_ratio: f32,
+    pub recruit_by_air_ratio_under_one_multiplier: f32,
+    pub recruit_by_air_ratio_over_one_multiplier: f32,
+    pub recruit_by_air_ratio_under_one_exponent: f32,
+    pub recruit_by_air_ratio_over_one_exponent: f32,
+    pub recruit_by_air_fuzziness: f32,
+    pub recruit_by_air_target_search_depth: i32,
+    pub recruit_by_air_target_search_min_ratio: f32,
+    pub recruit_by_air_target_search_max_ratio: f32,
+    pub recruit_by_air_target_search_ratio_multiplier: f32,
+    pub recruit_by_air_target_search_fuzziness: f32,
+    pub landing_location_influence_multiplier: f32,
+    pub landing_location_influence_ceiling: f32,
+    pub landing_location_influence_floor: f32,
+    pub landing_location_friendly_buildings_distance_modifier: f32,
     pub requests: Vec<RecruitRequest>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Destroy {
+    pub base_priority: f32,
+    pub fuzzy_factor: f32,
+    pub min_stockpilable_income: f32,
+    pub min_stockpile: f32,
+    pub min_minutes_solvency: f32,
+    pub economic_value_mult: f32,
+    pub sale_base_value: f32,
+    pub sale_price_multiplier: f32,
+    pub sale_cv_mult: f32,
+    pub sale_resource_income_min: f32,
+    pub sale_resource_income_mult: f32,
+    pub sale_resource_income_max: f32,
+    pub denial_sale_min_cv_advantage: f32,
+    pub denial_sale_max_time_owned: f32,
+    pub denial_sale_max_priority: f32,
+    pub denial_sale_exponent: f32,
+    pub denial_sale_cv_mult: f32,
+    pub denial_raze_min_cv_advantage: f32,
+    pub denial_raze_max_time_owned: f32,
+    pub denial_raze_max_priority: f32,
+    pub denial_raze_exponent: f32,
+    pub denial_raze_cv_mult: f32,
+    pub se_base_probability: f32,
+    pub se_influence_mult: f32,
+    pub se_exponent: f32,
+    pub se_influence_floor: f32,
+    pub se_influence_ceiling: f32,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -324,6 +390,13 @@ pub struct Flares {
     pub defend_new_settlement_priority: f32,
     pub defend_captured_settlement_duration: f32,
     pub defend_captured_settlement_priority: f32,
+    /// +908..+910. Unlisted goals use the same priority as unassigned actors.
+    #[serde(default)]
+    pub attack_bombarder_duration: f32,
+    #[serde(default)]
+    pub attack_bombarder_default_priority: f32,
+    #[serde(default)]
+    pub attack_bombarder_goal_priority: std::collections::BTreeMap<usize, f32>,
 }
 
 /// `[ReactiveAI]` (ego +894..+8BC, think `7B8AC0`).
@@ -425,10 +498,12 @@ pub struct Ego {
     pub penalty_to_builder_cv: f32,
     /// `[Construction]` construct_max_multiplier (ego +6B0).
     pub construct_max_multiplier: f32,
+    pub construction: Construction,
     /// Close, deep, air recon.
     pub exploration: [Exploration; 3],
     pub kingdom_center_min_time_owned: f32,
     pub unpacking: Unpacking,
+    pub destroy: Destroy,
     pub pack_out_of_supply_priority: f32,
     pub recover: Recover,
     pub recruiting: Recruiting,
@@ -892,7 +967,26 @@ fn load_ego(n: &N<'_>) -> Result<Ego> {
     ego.congruency_min_multiplier = combat.f("congruency_min_multiplier")?;
     ego.congruency_power = combat.f("congruency_power")?;
     ego.penalty_to_builder_cv = combat.f("penalty_to_builder_cv")?;
-    ego.construct_max_multiplier = ge.child("Construction")?.f("construct_max_multiplier")?;
+    let cn = ge.child("Construction")?;
+    ego.construct_max_multiplier = cn.f("construct_max_multiplier")?;
+    let mut economic_excess = Vec::new();
+    for item in ge.children("EconomicExcess")? {
+        economic_excess.push((item.f("quantity")?, item.f("bonus")?));
+    }
+    economic_excess.sort_by(|a, b| a.1.total_cmp(&b.1));
+    ego.construction = Construction {
+        disable_defense: ge.child("DefendConstructGoalCV")?.b("disable_construct_goal_defense")?,
+        economic_excess,
+        in_progress_bonus: cn.f("construct_in_progress_bonus")?,
+        city_defense_max_bonus: cn.f("construct_city_defense_max_bonus")?,
+        city_defense_exponent: cn.f("construct_city_defense_exponent")?,
+        supply_defense_bonus: cn.f("construct_supply_defense_bonus")?,
+        in_supply_only: cn.b("construct_in_supply_only")?,
+        in_all_regions: cn.b("construct_in_all_regions")?,
+        defend_research: cn.b("construct_to_defend_research")?,
+        defend_recruiters: cn.b("construct_to_defend_recruiters")?,
+        defend_cities: cn.b("construct_to_defend_cities")?,
+    };
     let aa = combat.child("AirAttacks")?;
     ego.air = AirAttacks {
         engaged_bonus: aa.f("engaged_bonus")?,
@@ -966,6 +1060,22 @@ fn load_ego(n: &N<'_>) -> Result<Ego> {
         building_bonus: rr.f("building_bonus")?,
         location_fuzziness: rr.f("location_fuzziness")?,
         replace_company_cv_mult: rr.f("replace_company_cv_mult")?,
+        recruit_by_air_min_ratio: rr.f("recruit_by_air_min_ratio")?,
+        recruit_by_air_max_ratio: rr.f("recruit_by_air_max_ratio")?,
+        recruit_by_air_ratio_under_one_multiplier: rr.f("recruit_by_air_ratio_under_one_multiplier")?,
+        recruit_by_air_ratio_over_one_multiplier: rr.f("recruit_by_air_ratio_over_one_multiplier")?,
+        recruit_by_air_ratio_under_one_exponent: rr.f("recruit_by_air_ratio_under_one_exponent")?,
+        recruit_by_air_ratio_over_one_exponent: rr.f("recruit_by_air_ratio_over_one_exponent")?,
+        recruit_by_air_fuzziness: rr.f("recruit_by_air_fuzziness")?,
+        recruit_by_air_target_search_depth: rr.i("recruit_by_air_target_search_depth")?,
+        recruit_by_air_target_search_min_ratio: rr.f("recruit_by_air_target_search_min_ratio")?,
+        recruit_by_air_target_search_max_ratio: rr.f("recruit_by_air_target_search_max_ratio")?,
+        recruit_by_air_target_search_ratio_multiplier: rr.f("recruit_by_air_target_search_ratio_multiplier")?,
+        recruit_by_air_target_search_fuzziness: rr.f("recruit_by_air_target_search_fuzziness")?,
+        landing_location_influence_multiplier: rr.f("landing_location_influence_multiplier")?,
+        landing_location_influence_ceiling: rr.f("landing_location_influence_ceiling")?,
+        landing_location_influence_floor: rr.f("landing_location_influence_floor")?,
+        landing_location_friendly_buildings_distance_modifier: rr.f("landing_location_friendly_buildings_distance_modifier")?,
         requests: Vec::new(),
     };
     for r in rr.children("SpecificRecruitRequest")? {
@@ -996,6 +1106,45 @@ fn load_ego(n: &N<'_>) -> Result<Ego> {
         defend_new_settlement_priority: fl.f("defend_new_settlement_flare_priority")?,
         defend_captured_settlement_duration: fl.f("defend_captured_settlement_flare_duration")?,
         defend_captured_settlement_priority: fl.f("defend_captured_settlement_flare_priority")?,
+        attack_bombarder_duration: fl.f("attack_bombarder_flare_duration")?,
+        attack_bombarder_default_priority: fl.f("attack_bombarder_flare_default_priority")?,
+        attack_bombarder_goal_priority: Default::default(),
+    };
+    for g in fl.children("AttackBombarderGoalPriority")? {
+        let Some(name) = g.s("goal")? else { continue };
+        if let Some(kind) = GOAL_TYPES.iter().position(|n| n.eq_ignore_ascii_case(&name)) {
+            ego.flares.attack_bombarder_goal_priority.insert(kind, g.f("priority")?);
+        }
+    }
+    let ds = ge.child("Destroy")?;
+    ego.destroy = Destroy {
+        base_priority: ds.f("base_priority")?,
+        fuzzy_factor: ds.f("fuzzy_factor")?,
+        min_stockpilable_income: ds.f("min_stockpilable_income")?,
+        min_stockpile: ds.f("min_stockpile")?,
+        min_minutes_solvency: ds.f("min_seconds_solvency")? * (1.0 / 60.0),
+        economic_value_mult: ds.f("economic_value_mult")?,
+        sale_base_value: ds.f("sale_base_value")?,
+        sale_price_multiplier: ds.f("sale_price_multiplier")?,
+        sale_cv_mult: ds.f("sale_cv_mult")?,
+        sale_resource_income_min: ds.f("sale_resource_income_min")?,
+        sale_resource_income_mult: ds.f("sale_resource_income_mult")?,
+        sale_resource_income_max: ds.f("sale_resource_income_max")?,
+        denial_sale_min_cv_advantage: ds.f("denial_sale_min_cv_advantage")?,
+        denial_sale_max_time_owned: ds.f("denial_sale_max_time_owned")?,
+        denial_sale_max_priority: ds.f("denial_sale_max_priority")?,
+        denial_sale_exponent: ds.f("denial_sale_exponent")?,
+        denial_sale_cv_mult: ds.f("denial_sale_cv_mult")?,
+        denial_raze_min_cv_advantage: ds.f("denial_raze_min_cv_advantage")?,
+        denial_raze_max_time_owned: ds.f("denial_raze_max_time_owned")?,
+        denial_raze_max_priority: ds.f("denial_raze_max_priority")?,
+        denial_raze_exponent: ds.f("denial_raze_exponent")?,
+        denial_raze_cv_mult: ds.f("denial_raze_cv_mult")?,
+        se_base_probability: ds.f("se_base_probability")?,
+        se_influence_mult: ds.f("se_influence_mult")?,
+        se_exponent: ds.f("se_exponent")?,
+        se_influence_floor: ds.f("se_influence_floor")?,
+        se_influence_ceiling: ds.f("se_influence_ceiling")?,
     };
     let research = ge.child("Research")?;
     ego.research_base_priority = research.f("base_priority")?;

@@ -1551,7 +1551,7 @@ fn spawn_pillar_screen_shell(
                 })
                 .with_children(|lines| {
                     lines.spawn((
-                        Text::new("OpenAllies  •  Development 46"),
+                        Text::new("OpenAllies  •  Development 47"),
                         fonts.heading((12.5 * g.scale).max(9.5)),
                         TextColor(Color::srgb(0.96, 0.96, 0.94)),
                         text_shadow_crisp(),

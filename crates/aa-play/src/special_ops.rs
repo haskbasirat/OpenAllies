@@ -386,6 +386,15 @@ pub enum Pending {
     Impact { kingdom: KingdomId, general: usize, ability: usize, at: f32, center: Vec2, target: Option<OpTarget> },
 }
 
+/// A general's projectile has its own identity and queue-0 slot, but
+/// applies a faction ability instead of an actor's weapon on impact.
+#[derive(Clone, Debug)]
+pub(crate) struct Flight {
+    pub launched_tick: u32,
+    pub remaining: f32,
+    pub effect: Pending,
+}
+
 /// Aggregated enchantment modifiers of one actor or organization.
 #[derive(Clone, Debug, Default)]
 pub struct Mods {
@@ -441,6 +450,7 @@ pub struct SpecialOpsState {
     pub commanders: Vec<Commander>,
     pub enchantments: Vec<Enchanted>,
     pub pending: Vec<Pending>,
+    pub(crate) flights: std::collections::BTreeMap<u32, Flight>,
     /// By actor id / organization id (default when nothing enchants it).
     pub mods: Vec<Mods>,
     pub org_mods: Vec<Mods>,
@@ -649,7 +659,7 @@ pub fn view(world: &World, kingdom: KingdomId, index: usize) -> Option<AbilityVi
 fn recharge_remaining(world: &World, kingdom: KingdomId, index: usize) -> f32 {
     let Some(g) = general(world, kingdom) else { return 0.0 };
     let c = &world.special_ops.commanders[kingdom as usize];
-    if world.data.rule_ci("CheatNoWait").unwrap_or(0.0) != 0.0 {
+    if world.film_no_wait || world.data.rule_ci("CheatNoWait").unwrap_or(0.0) != 0.0 {
         return 0.0;
     }
     let Some(t) = c.last_use.get(index).copied().flatten() else { return 0.0 };
@@ -1139,13 +1149,41 @@ fn use_ability(world: &mut World, kingdom: KingdomId, index: usize, target: Opti
         c.experience = (f64::from(c.experience) - f64::from(op.cost)) as f32;
     }
     // (No general's ability has a volley_area: the phase-1 volley is not reached.)
-    if op.projectile.is_some() {
-        // 580BC0: a projectile with a life > 0 lands after it (580920).
-        world.special_ops.pending.push(Pending::Impact { kingdom, general: gi, ability: index, at: now + op.projectile_life, center: point, target: actor });
-    } else {
-        impact(world, kingdom, gi, index, point, actor, 0);
-    }
+    launch(world, kingdom, gi, index, op, point, actor);
     Ok(())
+}
+
+/// 4C994F creates the projectile after the ability's self effects.
+fn launch(world: &mut World, kingdom: KingdomId, general: usize, ability: usize, op: &SpecialOp, center: Vec2, target: Option<OpTarget>) {
+    let Some(projectile) = &op.projectile else {
+        impact(world, kingdom, general, ability, center, target, 0);
+        return;
+    };
+    let remaining = op.projectile_life;
+    let effect = Pending::Impact { kingdom, general, ability, at: native_now(world) + remaining, center, target };
+    if let Some(def) = world.data.find(projectile)
+        && let Some(id) = crate::creation::projectile(world, def)
+    {
+        let flight = Flight { launched_tick: world.clock.tick, remaining, effect };
+        world.special_ops.flights.insert(id.raw(), flight);
+    } else {
+        world.special_ops.pending.push(effect);
+    }
+}
+
+/// 580920 waits until the remaining lifetime is strictly negative.
+pub(crate) fn projectile_tick(world: &mut World, id: u32, elapsed: f32) -> bool {
+    let Some(flight) = world.special_ops.flights.get_mut(&id) else { return false };
+    if flight.launched_tick != world.clock.tick {
+        flight.remaining -= elapsed;
+        if flight.remaining < 0.0 {
+            let flight = world.special_ops.flights.remove(&id).unwrap();
+            crate::creation::remove_projectile(world, crate::ids::Gtid::from_raw(id));
+            let Pending::Impact { kingdom, general, ability, center, target, .. } = flight.effect;
+            impact(world, kingdom, general, ability, center, target, 2);
+        }
+    }
+    true
 }
 
 /// `552640` on the map: [cell, extent - cell - 1e-4] on each axis, the upper
@@ -1630,8 +1668,9 @@ fn spot_open(world: &World, def: DefId, p: Vec2) -> bool {
 }
 
 /// `554B30` with the 4CCA70 distance of 12 m.
-fn open_position(world: &World, def: DefId, point: &mut Vec2) -> bool {
-    open_position_within(world, def, point, SUMMON_SEARCH_DISTANCE)
+fn open_position(world: &mut World, def: DefId, point: &mut Vec2) -> bool {
+    crate::movement::summon_position(world, def, point, SUMMON_SEARCH_DISTANCE)
+        .unwrap_or_else(|| open_position_within(world, def, point, SUMMON_SEARCH_DISTANCE))
 }
 
 /// `554B30` (aa_spatial::placement::find_placement_within / 554850): the
@@ -1786,6 +1825,7 @@ fn refresh_mods_with(world: &mut World, mut st: Option<&mut combat::CombatState>
         list.resize_with(i + 1, Mods::default);
     }
     let was_paralyzed = list[i].flags.iter().any(|f| f.eq_ignore_ascii_case("PARALYZE"));
+    let recharge = (list[i].recharge, m.recharge);
     if let OpTarget::Actor(a) = target
         && list[i].speed != m.speed
     {
@@ -1796,6 +1836,9 @@ fn refresh_mods_with(world: &mut World, mut st: Option<&mut combat::CombatState>
         list[i] = m;
     }
     if let OpTarget::Actor(a) = target {
+        if recharge.0 != recharge.1 {
+            combat::recharge_changed(world, a, recharge.0, recharge.1);
+        }
         if let Some(combat_st) = st.as_deref_mut() {
             combat::refresh_max_health(world, combat_st, a);
         } else {
@@ -2109,7 +2152,20 @@ fn expire_instances(world: &mut World, data: Option<&GeneralData>, owner: Proper
             idx += 1;
             keep
         });
+        // 5034F0 notifies the Performer before it updates the modifiers.
+        // Only its published combat value keeps the old recharge. Weapons
+        // themselves use the new rate as soon as this effect expires.
+        let previous = match target {
+            OpTarget::Actor(a) => mods(world, a).map(|m| (a, m.recharge)),
+            OpTarget::Org(_) => None,
+        };
         refresh_mods(world, target);
+        if let Some((a, recharge)) = previous
+            && mods(world, a).is_some_and(|m| m.recharge != recharge)
+            && let Some(c) = world.combat.actors.get_mut(a as usize)
+        {
+            c.credit_recharge_before_removal = Some(recharge);
+        }
     }
 }
 
@@ -2203,11 +2259,6 @@ pub(crate) fn trigger_use(world: &mut World, kingdom: KingdomId, ability: &str, 
     let op = &data.generals[gi].abilities[index];
     // FX event 1 (4C8500), as a player's use
     world.events.push(Event::SpecialOperation { kingdom, ability: op.id.clone(), at, target: None });
-    if op.projectile.is_some() {
-        let now = native_now(world);
-        world.special_ops.pending.push(Pending::Impact { kingdom, general: gi, ability: index, at: now + op.projectile_life, center: at, target: None });
-    } else {
-        impact(world, kingdom, gi, index, at, None, 0);
-    }
+    launch(world, kingdom, gi, index, op, at, None);
     true
 }

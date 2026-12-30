@@ -384,9 +384,10 @@ impl values::World for Values<'_> {
 
 /// The 570020 inline upkeep gate: members (Element+10), destructed things
 /// and organizations that are not recruitable pay nothing themselves.
+/// BuildActor sites acquire their Economy component on construction completion.
 fn upkeep_blocked(v: &Values<'_>, id: Id) -> bool {
     let Ok(a) = v.actor(id) else { return true };
-    if a.element_organization.is_some() || a.flags & 1 != 0 {
+    if a.element_organization.is_some() || a.flags & 1 != 0 || a.state_bits & STATE_CONSTRUCTING != 0 {
         return true;
     }
     if a.organization.is_some() {
@@ -777,16 +778,22 @@ pub fn body_tick(world: &mut World, a: ActorId, seconds: f32) {
         return;
     }
     let rate = world.data.def(def).unit_shortfall_damage_rate;
-    body_shortfall(world, a, rate, seconds);
+    body_shortfall(world, a, rate, seconds, crate::trace::sites::BODY_SHORTFALL);
 }
 
 /// 0x562D10(rate, seconds): `base = rate * maximum health * seconds`, one draw, the
 /// damage `(u - 0.25) * base + base`, through 0x5625C0.
-fn body_shortfall(world: &mut World, a: ActorId, rate: f32, seconds: f32) {
-    let max = crate::production::max_health(world, world.actors[a as usize].kingdom, world.actors[a as usize].def);
-    let base = rate * max * seconds;
-    let u = world.random_at(crate::trace::sites::BODY_SHORTFALL);
-    let amount = (u - 0.25) * base + base;
+fn body_shortfall(world: &mut World, a: ActorId, rate: f32, seconds: f32, site: &'static str) {
+    let x = &world.actors[a as usize];
+    let max = crate::supply::body_health(world, a).map_or_else(
+        || crate::production::max_health(world, x.kingdom, x.def),
+        |(_, maximum)| maximum,
+    );
+    // 562D10 stores the base, then keeps the draw and its product at
+    // PC53 until the damage record is written (aa_combat::shortfall).
+    let base = f64::from((f64::from(seconds) * f64::from(max) * f64::from(rate)) as f32);
+    let u = crate::trace::native_unit_f64(world.random_u32_at(site));
+    let amount = ((u - 0.25) * base + base) as f32;
     let x = &mut world.actors[a as usize];
     x.health = (x.health - amount).max(0.0);
     world.events.push(Event::Hit { target: a, damage: amount });
@@ -810,19 +817,16 @@ pub fn shortfall(world: &mut World, o: OrgId, seconds: f32) {
         return;
     }
     let rate = d.shortfall_damage_rate;
-    let members = org.members.clone();
+    // 0x578660 visits layout slots, including a captain recruited first
+    // into the final slot. Each body gets the draw for its own slot.
+    let mut members = org.members.clone();
+    members.sort_by_key(|&m| crate::movement::member_slot(world, o, m));
     for m in members {
         let a = &world.actors[m as usize];
         if !a.alive || a.removed {
             continue;
         }
-        let max = world.data.def(a.def).health;
-        let base = seconds * max * rate;
-        let u = world.random_at(crate::trace::sites::ORG_SHORTFALL);
-        let amount = (u - 0.25) * base + base;
-        let a = &mut world.actors[m as usize];
-        a.health = (a.health - amount).max(0.0);
-        world.events.push(Event::Hit { target: m, damage: amount });
+        body_shortfall(world, m, rate, seconds, crate::trace::sites::ORG_SHORTFALL);
     }
 }
 
@@ -862,6 +866,29 @@ mod tests {
     use crate::data::{Def, GameData, ResourceDef};
     use crate::world::{Controller, Kingdom};
 
+    #[test]
+    fn shortfall_assigns_draws_by_layout_slot_and_rounds_only_the_final_amount() {
+        let member = Def { health: 375.0, ..Default::default() };
+        let regiment = Def { supply_used: true, shortfall_damage_rate: 0.01, ..Default::default() };
+        let data = GameData { defs: vec![member, regiment], ..Default::default() };
+        let mut world = World::empty(data.into(), Default::default(), 1);
+        let org = crate::production::new_organization(&mut world, 1, 0, glam::Vec2::ZERO, 0.0, None);
+        let [captain, tank] = [6, 0].map(|slot| {
+            let id = world.spawn_actor(0, Some(0), glam::Vec3::ZERO, 0.0);
+            world.actors[id as usize].org = Some(org);
+            world.actors[id as usize].slot = Some(slot);
+            world.actors[id as usize].health = 107.124245;
+            world.orgs[org as usize].members.push(id);
+            id
+        });
+        world.books.org_mut(org).out_of_supply = true;
+        world.books.kingdom_mut(0, 0).shortage_ratio = 0.5;
+        world.native_rng.state = 0xc7467d75;
+        shortfall(&mut world, org, 1.0);
+        assert_eq!(world.actors[tank as usize].health.to_bits(), 0x42cea5f2);
+        assert_eq!(world.actors[captain as usize].health, 102.41523);
+    }
+
     fn salvage_world() -> World {
         let mut data = GameData::default();
         data.resources.push(ResourceDef {
@@ -881,6 +908,21 @@ mod tests {
             stockpile: [0.0; 3], income: [0.0; 3], unit_limit: 0.0, units_used: 0.0, defeated: false, independent: false,
         });
         world
+    }
+
+    #[test]
+    fn building_upkeep_begins_on_completion() {
+        // Kursk, kingdom 3: ammo use stays at 85 during construction,
+        // then rises to 88 as the completed bunker gets its components.
+        let mut world = salvage_world();
+        std::sync::Arc::make_mut(&mut world.data).defs[0].upkeep_all = vec![3.0];
+        let site = world.spawn_construction(0, Some(0), glam::Vec3::ZERO, 0.);
+        adjust_consumption(&mut world, 0, &[85.], true);
+        refresh(&mut world);
+        assert_eq!(rates(&world, 0, "money").unwrap().1, 85.);
+        world.books.actor_mut(site).constructing = false;
+        refresh(&mut world);
+        assert_eq!(rates(&world, 0, "money").unwrap().1, 88.);
     }
 
     #[test]

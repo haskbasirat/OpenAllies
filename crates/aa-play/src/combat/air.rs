@@ -101,6 +101,12 @@ enum After {
     LeaveMap(ActorId),
 }
 
+/// Other aircraft's Mind queries while the arena is borrowed by the host.
+struct AircraftStatus {
+    attacking: bool,
+    joining: bool,
+}
+
 struct Host<'a> {
     world: &'a mut World,
     hosted: &'a mut BTreeMap<ActorId, Hosted>,
@@ -109,21 +115,22 @@ struct Host<'a> {
     next_command: &'a mut u32,
     resetting: &'a mut bool,
     after: Vec<After>,
-    /// Each aircraft's attack state status when the host started (Mind
-    /// virtual +0x4C of another aircraft reads it).
-    attack_status: BTreeMap<ActorId, u32>,
+    aircraft_status: BTreeMap<ActorId, AircraftStatus>,
 }
 
 /// Run `f` with the Mind host; its errors become notes.
 fn with_host<R>(world: &mut World, f: impl FnOnce(&mut Arena, &mut Host<'_>) -> Result<R>) -> Option<R> {
     let mut minds = std::mem::take(&mut world.books.minds);
     let (result, after) = {
-        let crate::minds::Minds { arena, hosted, owners, commands, next_command, resetting, .. } = &mut minds;
-        let attack_status = hosted
+        let aircraft_status = minds.hosted
             .iter()
-            .filter_map(|(&a, h)| h.states.get(&off::ATTACK).and_then(|s| arena.states.get(s)).map(|s| (a, s.status)))
+            .filter_map(|(&a, h)| {
+                let attack = minds.arena.states.get(h.states.get(&off::ATTACK)?)?;
+                Some((a, AircraftStatus { attacking: attack.status == 2, joining: minds.top_offset(a) == Some(off::JOIN) }))
+            })
             .collect();
-        let mut host = Host { world: &mut *world, hosted, owners, commands, next_command, resetting, after: Vec::new(), attack_status };
+        let crate::minds::Minds { arena, hosted, owners, commands, next_command, resetting, .. } = &mut minds;
+        let mut host = Host { world: &mut *world, hosted, owners, commands, next_command, resetting, after: Vec::new(), aircraft_status };
         let result = f(arena, &mut host);
         (result, std::mem::take(&mut host.after))
     };
@@ -145,7 +152,7 @@ fn with_host<R>(world: &mut World, f: impl FnOnce(&mut Arena, &mut Host<'_>) -> 
             After::Enter { aircraft, base } => enter_base(world, aircraft, base),
             After::Destroy(aircraft) => destroy(world, aircraft),
             After::DropOne(aircraft) => crate::transport::drop_one(world, aircraft),
-            After::LeaveMap(aircraft) => world.sched.departing_transports.push(aircraft),
+            After::LeaveMap(aircraft) => world.sched.departing_aircraft.push(aircraft),
         }
     }
     out
@@ -153,15 +160,71 @@ fn with_host<R>(world: &mut World, f: impl FnOnce(&mut Arena, &mut Host<'_>) -> 
 
 /// 0x4CE9C0 for an aircraft entering a base with a DenizenComponent: its
 /// slot takes it back (0x569740), then the actor leaves the world
-/// (0x4F6760).
+/// (0x4F6760) after all movers have had their turn.
 fn enter_base(world: &mut World, a: ActorId, base: ActorId) {
     crate::denizen::returned(world, base, a);
-    remove(world, a);
+    release_mission(world, a);
+    world.sched.departing_aircraft.push(a);
 }
 
-/// 0x4D7960 on an aircraft (destroyed): its slot frees (0x568B10) and it
-/// leaves the world.
+#[test]
+fn landing_approach_preserves_the_default_runway_direction() {
+    use crate::data::{AircraftDef, Def, DenizenDef, GameData, Runway};
+    let runway = Runway { orientation: [-1., 0.], length: 5., ..Default::default() };
+    let base = Def { denizen: Some(DenizenDef { runway: Some(runway), ..Default::default() }), ..Default::default() };
+    let plane = Def { aircraft: Some(AircraftDef { operational_height: 15., ..Default::default() }), ..Default::default() };
+    let data = GameData { defs: vec![base, plane], ..Default::default() };
+    let mut w = World::empty(data.into(), Default::default(), 1);
+    let airfield = w.spawn_actor(0, None, Vec3::new(32., 64., 0.), -std::f32::consts::FRAC_PI_2);
+    let fighter = w.spawn_actor(1, None, Vec3::ZERO, 0.);
+    let (point, direction) = with_host(&mut w, |_, host| host.approach(fighter, airfield)).unwrap();
+    assert_eq!(point.map(f), [52., 64., 15.]);
+    assert_eq!(direction.map(f), [-1., 0., 0.]);
+}
+
+#[test]
+fn landing_keeps_the_next_mover_in_the_current_tick() {
+    use crate::data::{Def, DenizenDef, GameData};
+    use crate::scheduler::EVERY_TICK;
+    let base_def = Def {
+        health: 100., denizen: Some(DenizenDef { slots: vec![1], inventory: true, ..Default::default() }),
+        ..Default::default()
+    };
+    let data = GameData { defs: vec![base_def, Def { health: 100., ..Default::default() }], ..Default::default() };
+    let mut w = World::empty(data.into(), Default::default(), 1);
+    let base = w.spawn_actor(0, None, Vec3::ZERO, 0.);
+    let flying = w.spawn_actor(1, None, Vec3::X, 0.);
+    let landing = w.spawn_actor(1, None, Vec3::Y, 0.);
+    crate::denizen::created(&mut w, base);
+    w.books.actor_mut(base).denizen.as_mut().unwrap().slots[0].occupant = Some(landing);
+    w.schedule_periodic(EVERY_TICK, Owner::Mover(flying), 0);
+    w.schedule_periodic(EVERY_TICK, Owner::Mover(landing), 0);
+    let mut pass = w.sched.queues.begin_update(EVERY_TICK).unwrap();
+    assert_eq!(w.sched.queues.next_delivery(&mut pass).unwrap().unwrap().owner, Owner::Mover(landing).key());
+    enter_base(&mut w, landing, base);
+    assert!(w.books.actor(base).unwrap().denizen.as_ref().unwrap().slots[0].occupant.is_none());
+    assert_eq!(w.sched.queues.next_delivery(&mut pass).unwrap().unwrap().owner, Owner::Mover(flying).key());
+    w.sched.queues.end_update(pass).unwrap();
+}
+
+/// A failed return (0x519000) starts the aircraft's fall immediately.
+/// This is not a damage event: the body retains its last health value.
 fn destroy(world: &mut World, a: ActorId) {
+    if current_state(world, a) == Some(off::JOIN) && flight::flies(world, a)
+        && world.books.actor(a).is_some_and(|b| b.flight_mover.is_some())
+    {
+        if !world.actor(a).is_some_and(|x| x.alive) {
+            return;
+        }
+        crate::zones::begin_death(world, a);
+        world.actors[a as usize].alive = false;
+        world.actors[a as usize].combat.target = None;
+        world.books.actor_mut(a).saved_siege = false;
+        world.combat.actors[a as usize].died_at = Some(world.time);
+        crate::movement::ground_mover_died(world, a);
+        super::notify_death(world, a);
+        return;
+    }
     crate::denizen::died(world, a);
     remove(world, a);
 }
@@ -254,6 +317,14 @@ impl Host<'_> {
         self.world.data.def(self.world.actors[a as usize].def)
     }
     fn heading(&self, a: ActorId) -> [u32; 2] {
+        // Stored direction vectors can be shorter than a unit vector. In
+        // particular, recovering a climbing aircraft's yaw loses its pitch.
+        if let Some(m) = self.world.books.actor(a).and_then(|book| book.flight_mover.as_ref()) {
+            return [b(m.facing[0]), b(m.facing[1])];
+        }
+        if crate::movement::actor_mover_active(self.world, a) {
+            return crate::movement::member_facing(self.world, a).to_array().map(b);
+        }
         let facing = self.world.actors[a as usize].facing;
         [b(math::cos(facing)), b(math::sin(facing))]
     }
@@ -296,7 +367,9 @@ impl Host<'_> {
         flight.set_word(0x80, cruise);
         flight.set_word(0x18, cruise);
         self.set_byte(a, MOVE_FORMATION, 0);
-        self.leave_formation(a)?;
+        // 0x55EDC0 also clears the current path and restores cruise speed
+        // when the departing leader already released all formation links.
+        flight::join_formation(self.world, a, None);
         for k in [0x14, 0x18, 0x1c, 0x20, 0x24, 0x28] {
             self.set_word(arena, a, off::JOIN + k, 0);
         }
@@ -428,7 +501,13 @@ impl Host<'_> {
     /// direction of `base`'s runway (the takeoff runway flown backwards, or
     /// the landing runway when the definition has one).
     fn approach(&self, mover: ActorId, base: ActorId) -> Result<([u32; 3], [u32; 3])> {
-        let [hx, hy] = self.heading(base).map(f);
+        // A stationary runway retains its exact placement direction. Rebuilding
+        // the default south vector from yaw tilts the entire approach spline.
+        let [hx, hy] = if crate::movement::actor_mover_active(self.world, base) {
+            self.heading(base).map(f)
+        } else {
+            crate::deploy::placement_direction(self.def(base).axis_locked, self.world.actors[base as usize].facing).to_array()
+        };
         let landing = self.def(base).denizen.as_ref().and_then(|x| x.runway.as_ref()).is_some_and(|r| r.has_landing_runway);
         let rw = |o: u32| self.runway_word(base, o).map(f);
         let cruise = self.definition_word_of(mover, 0x414)?;
@@ -561,10 +640,11 @@ impl Host<'_> {
             off::MOVE => self.move_think(arena, a),
             off::GUARD => aai_guard::think(state, arena, self, PC).map(|_| ()),
             off::ESCORT => {
-                // Removed actors keep their GTID in world.ids; drop a dead or
-                // removed escort target before `aai_escort::think` resolves it.
+                // An escort keeps a downed aircraft's handle through its
+                // descent and the ground wreck. Attack rejects further
+                // shots, but the escort resumes only after removal.
                 let cur = self.word(arena, a, off::ESCORT + 0x14);
-                if cur != 0 && self.lookup(cur).is_none_or(|t| !self.world.actor(t).is_some_and(|x| x.alive)) {
+                if cur != 0 && self.lookup(cur).is_none_or(|t| self.world.actor(t).is_none()) {
                     self.set_word(arena, a, off::ESCORT + 0x14, 0);
                     let attack = self.state_at(a, off::ATTACK)?;
                     if arena.state(attack)?.status == 2 {
@@ -647,8 +727,7 @@ impl Host<'_> {
             HANDLER_KILL => {
                 if cmd.flags & 1 != 0 {
                     // 0x51B790(2, target, 1): attack an actor.
-                    let target = self.lookup(cmd.target);
-                    return self.attack_actor(arena, a, 2, target, true);
+                    return self.attack_actor(arena, a, 2, cmd.target, true);
                 }
                 if cmd.flags & 4 != 0 {
                     // 0x517360(2, point, 1): attack a point.
@@ -921,7 +1000,8 @@ impl AircraftWorld for Host<'_> {
         Host::join_activate(self, arena, mind.0, mode).map(|_| ())
     }
     fn object_removed(&mut self, object: u32) -> Result<bool> {
-        Ok(self.world.actors.get(object as usize).is_none_or(|x| x.removed))
+        // Actor +8 bit 0 is set at BeginDeath, before the body leaves the map.
+        Ok(self.world.actor(object).is_none_or(|x| !x.alive))
     }
     /// Object virtual +0x174(actor) = 0x4D1EE0: the object's owner (+0xE8)
     /// is the aircraft's owner (virtual +0x108).
@@ -1092,7 +1172,7 @@ impl aai_transport::TransportThinkWorld for Host<'_> {
     /// +0x84, 0x58BCB0, and while the hold is not empty the next point.
     fn transport_step(&mut self, state: StateId, arena: &mut Arena) -> Result<bool> {
         let (a, _) = self.owner(state)?;
-        let half = (f64::from(self.def(a).speed_max) * 0.5) as f32;
+        let half = crate::transport::drop_speed(self.world, a);
         self.set_word(arena, a, off::MOVE + 0x34, b(half));
         let flight = self.flight_mut(a)?;
         flight.set_word(0x14, b(half));
@@ -1278,7 +1358,7 @@ impl aai_guard::AttackTargetWorld for Host<'_> {
         Ok(self.byte(mind.0, MOVE_FORMATION))
     }
     fn attack_activate(&mut self, mind: MindId, mode: u32, object: u32, formation: u32, arena: &mut Arena) -> Result<()> {
-        let _ = self.attack_actor(arena, mind.0, mode, Some(object), formation != 0)?;
+        let _ = self.attack_actor(arena, mind.0, mode, self.gtid(object), formation != 0)?;
         Ok(())
     }
 }
@@ -1292,7 +1372,7 @@ impl aai_guard::AirGuardThinkWorld for Host<'_> {
         Ok(self.world.books.actor(object).and_then(|b| b.denizen.as_ref()).map(|_| object))
     }
     fn component_threats(&mut self, component: u32) -> Result<Vec<u32>> {
-        Ok(crate::denizen::threats(self.world, component).into_iter().map(|t| self.gtid(t)).filter(|&g| g != 0).collect())
+        Ok(crate::denizen::guard_intruders(self.world, component).map(|t| self.gtid(t)).filter(|&g| g != 0).collect())
     }
 }
 
@@ -1329,7 +1409,12 @@ impl aai_escort::EscortThinkWorld for Host<'_> {
         Ok(Some([self.gtid(who), b(value)]))
     }
     fn group_5684e0(&mut self, group: Option<u32>) -> Result<bool> {
-        Ok(group.is_none_or(|g| crate::denizen::mission_finished(self.world, g)))
+        // 0x5684E0 calls Mind +0x8C (0x51C1C0), which tests whether
+        // JOIN is on top. world.books.minds is empty during this Think.
+        let Some(mission) = group.and_then(|g| self.world.books.groups.get(&g)) else { return Ok(true) };
+        Ok(mission.members.iter().all(|&a| {
+            self.world.actor(a).is_none_or(|x| !x.alive) || self.aircraft_status.get(&a).is_none_or(|s| s.joining)
+        }))
     }
 }
 
@@ -1453,6 +1538,7 @@ pub fn command(world: &mut World, a: ActorId, order: AirOrder) {
     let gtid = |w: &World, t: ActorId| w.ids.actor(t).map_or(0, |g| g.raw());
     let (index, target, point) = match order {
         AirOrder::AttackActor(t) => (COMMAND_KILL, Some(gtid(world, t)), None),
+        AirOrder::AttackOrganization(o) => (COMMAND_KILL, Some(world.ids.org(o).map_or(0, |g| g.raw())), None),
         AirOrder::AttackPoint(p) => (COMMAND_KILL, None, Some([b(p.x), b(p.y)])),
         AirOrder::Recon(p) => (COMMAND_MOVE, None, Some([b(p.x), b(p.y)])),
         AirOrder::Escort(mission_id) => {

@@ -19,6 +19,8 @@ use aa_mind::uai_thinks::{result_collision_thing as collision_thing, uai_avoid, 
 
 mod bombard;
 pub(in crate::movement) use bombard::bombard_in;
+mod repair;
+pub(in crate::movement) use repair::repair_in;
 
 /// Engage +0x10 and +0x18, Kill +0x10, as Mind offsets.
 const ENGAGE_TARGET: u32 = offsets::ENGAGE + 0x10;
@@ -40,6 +42,11 @@ pub(in crate::movement) fn reconsider(world: &mut World, id: ActorId) {
 /// Mind +0xF0 `0x532070`: the regiment's target for this element. A member without a
 /// Performer takes none.
 pub(in crate::movement) fn engage_event(ms: &mut MovementState, world: &mut World, rules: MoveRules, id: ActorId, target: TargetRef) -> bool {
+    // The regiment can engage during an air drop. Its members keep their
+    // landing state until touchdown, without rolling attack range jitter.
+    if crate::transport::is_falling(world, id) {
+        return false;
+    }
     let def = def_of(world, id);
     if def.speed_max <= 0.0 || !def.weapons.iter().any(|w| !w.defender) || !alive(world, id) {
         return false;
@@ -94,6 +101,32 @@ pub(in crate::movement) fn engage_event(ms: &mut MovementState, world: &mut Worl
             false
         }
     }
+}
+
+#[test]
+fn falling_member_waits_for_touchdown_before_engaging() {
+    use crate::data::{Def, GameData, Weapon};
+
+    let def = Def { health: 100.0, speed_max: 2.0, weapons: vec![Weapon::default()], ..Default::default() };
+    let mut world = World::empty(std::sync::Arc::new(GameData { defs: vec![def], ..Default::default() }), Default::default(), 1);
+    let id = world.spawn_actor(0, None, glam::Vec3::Z * 15.0, 0.0);
+    let target = world.spawn_actor(0, None, glam::Vec3::Y, 0.0);
+    let mut ms = MovementState::default();
+    ms.ensure(&world);
+    let rules = ms.prepare(&world);
+    world.books.actor_mut(id).fall = Some(crate::transport::Fall {
+        speed: 1.0, facing: [1.0, 0.0, 0.0],
+        state: aa_movement::falling::FallingState {
+            drag: 0.0, orient_to_motion: 0, direction: [0.0; 3], aimed: 0,
+            aim_point: [0.0; 3], aim_delta: [0.0; 3], outside_map: 0,
+        },
+    });
+    let before = world.native_rng.state;
+    assert!(!engage_event(&mut ms, &mut world, rules, id, TargetRef::Actor(target)));
+    assert_eq!(world.native_rng.state, before);
+    world.books.actor_mut(id).fall = None;
+    assert!(engage_event(&mut ms, &mut world, rules, id, TargetRef::Actor(target)));
+    assert_ne!(world.native_rng.state, before);
 }
 
 #[test]
@@ -292,6 +325,50 @@ fn resuming_a_pending_move_after_engage_waits_for_the_current_ability() {
 }
 
 #[test]
+fn delayed_hit_wakes_an_expired_engagement_without_selecting_the_corpse() {
+    use crate::data::{Def, GameData, Weapon};
+    let def = Def {
+        health: 100., speed_max: 2., targetable: true, operational_range: 25.,
+        weapons: vec![Weapon { range: 12., damage: 20., ..Default::default() }],
+        ..Default::default()
+    };
+    let data = GameData { defs: vec![def], ..Default::default() };
+    let mut world = World::empty(data.into(), Default::default(), 2);
+    world.books.relations = vec![vec![0, crate::books::ENEMY], vec![crate::books::ENEMY, 0]];
+    let id = world.spawn_actor(0, Some(0), glam::Vec3::ZERO, 0.);
+    let old = world.spawn_actor(0, Some(1), glam::Vec3::X, 0.);
+    let source = world.spawn_actor(0, Some(1), glam::Vec3::Y, 0.);
+    world.actors[id as usize].org = Some(0);
+    world.orgs.push(crate::world::Organization {
+        id: 0, def: 0, kingdom: 0, members: vec![id], hq: None, order: Order::Idle,
+        anchor: Vec2::ZERO, heading: 0., morale: 45., experience: 0., alive: true,
+    });
+    let mut st = std::mem::take(&mut world.combat);
+    st.prepare(&mut world);
+    world.combat = st;
+    let mut ms = MovementState::default();
+    ms.ensure(&world);
+    let rules = ms.prepare(&world);
+    assert!(engage_event(&mut ms, &mut world, rules, id, TargetRef::Actor(old)));
+    world.books.minds.set_word(id, KILL_TARGET, thing_gtid(old));
+    world.books.minds.set_byte(id, RESELECT, 1);
+    world.unschedule(Sched::Mind(id));
+    world.actors[source as usize].alive = false;
+    damaged(&mut ms, &mut world, rules, id, source);
+    assert!(!world.is_scheduled(Sched::Mind(id)), "live target is not interrupted");
+    world.actors[old as usize].alive = false;
+    damaged(&mut ms, &mut world, rules, id, old);
+    assert!(!world.is_scheduled(Sched::Mind(id)), "same target is not a new reaction");
+    world.combat.actors[id as usize].performer.current = true;
+    damaged(&mut ms, &mut world, rules, id, source);
+    assert!(!world.is_scheduled(Sched::Mind(id)), "the current performer retains its turn");
+    world.combat.actors[id as usize].performer.current = false;
+    damaged(&mut ms, &mut world, rules, id, source);
+    assert!(world.is_scheduled(Sched::Mind(id)));
+    assert_eq!(world.books.minds.word(id, KILL_TARGET), thing_gtid(old));
+}
+
+#[test]
 fn paralyzed_element_ignores_damage_retarget() {
     use crate::data::{Def, GameData, Weapon};
 
@@ -345,7 +422,15 @@ pub(in crate::movement) fn regiment_left_engage(ms: &mut MovementState, world: &
     }
     let (result, unpack, died) = with_mind_in(ms, world, rules, id, a, |host, p, a| -> aa_mind::Result<()> {
         if host.is_current(a, offsets::ENGAGE)? {
-            aa_mind::pop(MindId(id), a, &mut Stack { host, p })?;
+            // 0x536DD0 exits an embedded attack or move before returning
+            // to Sleep. A live order here ends the direct handoff to Bombard.
+            let attacking = a.state(host.state(offsets::KILL)?)?.status == 2
+                && host.world.actors[id as usize].combat.target.is_some();
+            let moving = a.state(host.state(offsets::MOVE)?)?.status == 2
+                && host.ms.actors[id as usize].mover.active;
+            aa_mind::pop(MindId(id), a, &mut Stack { host: &mut *host, p })?;
+            let direct = !attacking && !moving && host.is_current(a, offsets::SLEEP)?;
+            host.ms.actors[id as usize].left_engage_at = direct.then_some(host.world.clock.end.0);
         }
         Ok(())
     });
@@ -375,6 +460,7 @@ pub(super) fn enter(stack: &mut Stack<'_, '_>, state: StateId, offset: u32, a: &
         }
         // 0x5166C0.
         offsets::KILL => a.state_mut(state)?.status = 2,
+        offsets::REPAIR => repair::enter(stack, state, a)?,
         _ => return Ok(false),
     }
     Ok(true)
@@ -403,6 +489,7 @@ pub(super) fn leave(stack: &mut Stack<'_, '_>, state: StateId, offset: u32, a: &
             set_kill_target(stack, None, a)?;
             a.state_mut(state)?.status = 0;
         }
+        offsets::REPAIR => repair::leave(stack, state, a)?,
         offsets::BOMBARD => {
             let mv = stack.host.state(offsets::MOVE)?;
             if a.state(mv)?.status == 2 {
@@ -412,6 +499,10 @@ pub(super) fn leave(stack: &mut Stack<'_, '_>, state: StateId, offset: u32, a: &
             // 0x5382E0 ends tracking (0x57DEA0) while an action already
             // under way retains its scheduled use and finish callbacks.
             performer_halt(stack.host.world, id);
+            // Activate stores the next point and target before replacing
+            // the current state. When Bombard replaces itself, leaving
+            // relinquishes tracking but keeps that new point for the shot.
+            stack.host.set_word(bombard::TARGET, 0);
             a.state_mut(state)?.status = 0;
         }
         _ => return Ok(false),
@@ -540,6 +631,7 @@ pub(super) fn think(stack: &mut Stack<'_, '_>, offset: u32, a: &mut Arena) -> Op
         offsets::ENGAGE => uai_engage::think(state, a, stack, PC).map(|_| ()),
         offsets::KILL => kill_think(stack, state, a),
         offsets::BOMBARD => aa_mind::uai_thinks::uai_bombard::think(state, a, stack, PC).map(|_| ()),
+        offsets::REPAIR => aa_mind::uai_thinks::uai_repair::think(state, a, stack, PC).map(|_| ()),
         _ => return None,
     })
 }
@@ -726,44 +818,50 @@ impl KillWorld<'_, '_, '_> {
                 let def = def_of(host.world, id);
                 def.weapons.get(weapon).map_or(0.0, |w| combat::effective_range(host.world, id, w))
             };
-            let mut range = (f64::from(w_range) - f64::from(f32::from_bits(aa_movement::NATIVE_EPSILON_BITS))) as f32;
-            let host = &mut self.stack.host;
-            let delta_bits = host.world.clock.step.0;
-            if host.ms.actors.get(target as usize).is_some_and(|m| m.mover.active) {
-                let fa = host.ms.actors[id as usize].mover.facing;
-                let ft = host.ms.actors[target as usize].mover.facing;
-                let dot = f64::from(fa.y) * f64::from(ft.y) + f64::from(fa.x) * f64::from(ft.x);
-                if dot > 0.0 {
-                    let speed = host.ms.actors[target as usize].mover.speed;
-                    range = (f64::from(range) - f64::from(speed) * f64::from(f32::from_bits(delta_bits))) as f32;
-                }
-            }
-            let mut st = aa_movement::MoverState {
-                destination: [0.0; 3],
-                last_step_speed: 0.0,
-                speed: 0.0,
-                requested_speed: host.am().mover.requested,
-                acceleration: 0.0,
-                turn_rate: 0.0,
-                desired_direction: [0.0; 3],
-                target_id: 0,
-                target_range: None,
-                ignore_terrain_speed_limit: false,
-                speed_factor: 1.0,
-                instant_turn: false,
-                turning: false,
-                falling: false,
-            };
-            if aa_movement::target::set_target(&mut st, Some(target + 1), range.to_bits(), delta_bits, PC).is_ok()
-                && let Some(clamped) = st.target_range
-            {
-                host.am().chase = Some((target, clamped));
-            }
+            let range = (f64::from(w_range) - f64::from(f32::from_bits(aa_movement::NATIVE_EPSILON_BITS))) as f32;
+            locomotion_follow(self.stack.host, target, range);
         }
         if combat::member_priority(self.stack.host.world, id, target) < 5 {
             self.reconsider()?;
         }
         Ok(())
+    }
+}
+
+/// 0x576AD0 for both combat and repairs. The caller already subtracted the
+/// approach tolerance from the ability's effective range.
+pub(super) fn locomotion_follow(host: &mut Host<'_>, target: u32, mut range: f32) {
+    let id = host.id;
+    let delta_bits = host.world.clock.step.0;
+    if host.ms.actors.get(target as usize).is_some_and(|m| m.mover.active) {
+        let fa = host.ms.actors[id as usize].mover.facing;
+        let ft = host.ms.actors[target as usize].mover.facing;
+        let dot = f64::from(fa.y) * f64::from(ft.y) + f64::from(fa.x) * f64::from(ft.x);
+        if dot > 0.0 {
+            let speed = host.ms.actors[target as usize].mover.speed;
+            range = (f64::from(range) - f64::from(speed) * f64::from(f32::from_bits(delta_bits))) as f32;
+        }
+    }
+    let mut st = aa_movement::MoverState {
+        destination: [0.0; 3],
+        last_step_speed: 0.0,
+        speed: 0.0,
+        requested_speed: host.am().mover.requested,
+        acceleration: 0.0,
+        turn_rate: 0.0,
+        desired_direction: [0.0; 3],
+        target_id: 0,
+        target_range: None,
+        ignore_terrain_speed_limit: false,
+        speed_factor: 1.0,
+        instant_turn: false,
+        turning: false,
+        falling: false,
+    };
+    if aa_movement::target::set_target(&mut st, Some(target + 1), range.to_bits(), delta_bits, PC).is_ok()
+        && let Some(clamped) = st.target_range
+    {
+        host.am().chase = Some((target, clamped));
     }
 }
 
@@ -815,11 +913,7 @@ impl uai_engage::EngageThinkWorld for Stack<'_, '_> {
         let goal = om.goal.unwrap_or(self.host.world.orgs[o as usize].anchor);
         let to = goal + offset;
         let mv = self.host.state(offsets::MOVE)?;
-        // 0x52E900: 0x52DF60(0, point, 0, 0, null) unless the Move runs.
-        if a.state(mv)?.status != 2 {
-            let Stack { host, p } = self;
-            host.activate_embedded_move(to, 0, p, a)?;
-        }
+        self.move_to_slot(mv, to, a)?;
         let Stack { host, p } = self;
         element_move::think(mv, p, a, PC, *host)
     }
@@ -954,7 +1048,7 @@ pub(in crate::movement) fn damaged(ms: &mut MovementState, world: &mut World, ru
     if world.actors[id as usize].org.is_none() || def.speed_max <= 0.0 || !def.weapons.iter().any(|w| !w.defender) {
         return;
     }
-    if !alive(world, id) || !alive(world, attacker) {
+    if !alive(world, id) || world.actor(attacker).is_none() {
         return;
     }
     // 0x53607F: actor->vt[+0x16C](attacker): enemy relation.
@@ -968,6 +1062,23 @@ pub(in crate::movement) fn damaged(ms: &mut MovementState, world: &mut World, ru
     }
     // 0x5360A9: not falling (state 24).
     if crate::transport::is_falling(world, id) {
+        return;
+    }
+    // A delayed projectile can arrive after the shooter died. It cannot
+    // make the dead shooter a new target, but a hit from a different
+    // opponent wakes a pending Engage search after its old target expired.
+    // Preserve a current Performer even after its animation has finished.
+    if !alive(world, attacker) {
+        let minds = &world.books.minds;
+        if minds.top_offset(id) == Some(offsets::ENGAGE)
+            && minds.byte(id, RESELECT) != 0
+            && let Some(previous) = minds.word(id, KILL_TARGET).checked_sub(1)
+            && previous != attacker && !alive(world, previous)
+            && !world.combat.actor(id).is_some_and(|c| c.performer.current)
+            && world.actors[id as usize].org.is_some_and(|o| combat::within_engage_range(world, o, TargetRef::Actor(attacker)))
+        {
+            think_mind_in(world, id, 0.);
+        }
         return;
     }
     // 0x4D43D0: immobile (no Mover / bit 29, or packing/unpacking).

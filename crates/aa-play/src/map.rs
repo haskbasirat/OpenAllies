@@ -425,6 +425,10 @@ pub struct GeneratedWorld {
     /// Actor names by final `placed` index. Older saves dropped these draws.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub names: std::collections::BTreeMap<usize, GeneratedName>,
+    /// Movers whose starting tile was repainted after InitExisting. GActor
+    /// +0xF8 keeps the old speed limit until the mover changes tiles.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub initial_speed_limits: std::collections::BTreeMap<usize, f32>,
 }
 
 /// AssignName (0x4F4A20) tracks the entry by NameList and index. Preserve

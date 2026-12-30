@@ -2363,13 +2363,13 @@ impl TrailerSamples {
         // This is the pose the next step would overwrite. The last pose
         // of the frame is always read directly by sync_actors.
         for actor in &world.actors[self.next_actor..] {
-            if !actor.removed && world.data.def(actor.def).trailer.is_some() {
+            if actor.on_map() && world.data.def(actor.def).trailer.is_some() {
                 self.by_truck.entry(actor.id).or_default();
             }
         }
         self.next_actor = world.actors.len();
         self.by_truck.retain(|id, poses| {
-            let Some(actor) = world.actor(*id) else { return false };
+            let Some(actor) = world.actor_on_map(*id) else { return false };
             poses.push(TowSample {
                 truck: Placement::of(world, actor),
                 registered: aa_play::movement::trailer_pose(world, *id),
@@ -3297,7 +3297,7 @@ pub fn sync_actors(
     }
     // Update and remove existing views.
     for (entity, mut view, mut transform, visibility) in &mut views {
-        let Some(actor) = world.actors.get(view.id as usize).filter(|a| !a.removed) else {
+        let Some(actor) = world.actor_on_map(view.id) else {
             actor_map.remove(view.id);
             if let Some(d) = dots.as_deref_mut() {
                 free_actor_dots_slots(&mut view, d);
@@ -4149,7 +4149,7 @@ pub fn sync_actors(
             break;
         }
         library.next_actor += 1;
-        if actor.removed {
+        if !actor.on_map() {
             continue;
         }
         new_count += 1;

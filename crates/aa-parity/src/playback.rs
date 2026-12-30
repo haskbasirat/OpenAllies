@@ -422,6 +422,22 @@ impl FilmPlayer {
         world: &mut World,
         observe: impl FnOnce(&World),
     ) -> Vec<FilmEvent> {
+        self.step_inner(world, replay::update_world, observe)
+    }
+
+    /// Replay a record while an independent AI is observing this battle.
+    /// Pending proposals wait in the world for target changes but cannot
+    /// execute. Only the film's own decrees drive this update.
+    pub fn step_shadow(&mut self, world: &mut World) -> Vec<FilmEvent> {
+        self.step_inner(world, replay::update_between_orders, |_| {})
+    }
+
+    fn step_inner(
+        &mut self,
+        world: &mut World,
+        update: fn(&mut World),
+        observe: impl FnOnce(&World),
+    ) -> Vec<FilmEvent> {
         let mut events = Vec::new();
         world.events.clear();
         if self.running {
@@ -464,7 +480,7 @@ impl FilmPlayer {
                 }
             }
         }
-        replay::update_world(world);
+        update(world);
         observe(world);
         self.driver.sim.feed_and_forget(world);
         self.stats.ticks += 1;

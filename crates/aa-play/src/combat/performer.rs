@@ -121,6 +121,50 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn aiming_preserves_the_direction_of_the_next_mover_turn() {
+        // Farmhouses: a halftrack turns after changing infantry targets.
+        // Reconstructing the aim from yaw displaced it on the next arc.
+        let def = Def { health: 250., speed_max: 4.5, turn_type: 2, turn_radius: 2., ..Default::default() };
+        let mut world = World::empty(Arc::new(GameData { defs: vec![def], ..Default::default() }), Arc::default(), 1);
+        let id = world.spawn_actor(0, None, Vec3::ZERO, 0.);
+        let mut st = CombatState::default();
+        st.prepare(&mut world);
+        let mut host = Host { world: &mut world, st: &mut st, id, current: false, flushed_stance: false, variant: u32::MAX };
+        let direction = [-3.5843658_f32, -2.8245058].map(|n| F32(n.to_bits()));
+        host.face_direction(id, direction).unwrap();
+        world.combat = st;
+        crate::movement::tick(&mut world);
+        let got = crate::movement::member_facing(&world, id);
+        assert_eq!(got.to_array().map(f32::to_bits), [0xbf49_12c5, 0xbf1e_727c]);
+        world.actors[id as usize].facing = 0.;
+        crate::movement::tick(&mut world);
+        assert_eq!(crate::movement::member_facing(&world, id), glam::Vec2::X);
+    }
+
+    #[test]
+    fn a_salvo_reenters_the_performer_with_one_live_turret_update() {
+        use crate::trace::SKind;
+        let def = Def { health: 100., turrets: vec![Default::default(); 2], ..Default::default() };
+        let mut world = World::empty(Arc::new(GameData { defs: vec![def], ..Default::default() }), Arc::default(), 1);
+        let id = world.spawn_actor(0, None, Vec3::ZERO, 0.);
+        let mut st = std::mem::take(&mut world.combat);
+        st.prepare(&mut world);
+        st.actors[id as usize].turrets[0].active = true;
+        let mut state = fresh(&world, id);
+        let mut host = Host { world: &mut world, st: &mut st, id, current: false, flushed_stance: false, variant: u32::MAX };
+        host.world.trace.record(true);
+        assert!(host.activate(&mut state).unwrap());
+        assert!(host.activate(&mut state).unwrap());
+        let sites: Vec<_> = host.world.trace.entries().filter_map(|(_, k, _)| match k {
+            SKind::RngGetter(site) => Some(site),
+            _ => None,
+        }).collect();
+        assert_eq!(sites, ["queue 0 from 57dc7e", "queue 0 from 57dce2", "queue 0 from 57dc7e"]);
+        let owner = Owner::Component(id, SLOT);
+        assert_eq!(host.world.sched.entries(EVERY_TICK).into_iter().flatten().filter(|&o| o == owner).count(), 1);
+    }
+
+    #[test]
     fn completed_attack_holds_its_clip_until_the_next_component_takes_over() {
         let defs = vec![Def { health: 200.0, ..Default::default() }];
         let mut world = World::empty(Arc::new(GameData { defs, ..Default::default() }), Arc::default(), 1);
@@ -219,13 +263,15 @@ impl port::World for Host<'_> {
         let i = self.id as usize;
         crate::character::mover_started(self.world, self.id);
         self.world.set_activity(self.id, crate::world::Activity::Attacking);
-        // 0x57DC60 clears the previous registrations before re-arming +5C.
-        if !std::mem::replace(&mut self.current, true) {
-            self.world.unschedule(Owner::Component(self.id, SLOT));
-            if super::turrets_pending(&self.st.actors[i]) {
-                schedule_turrets(self.world, self.id, "queue 0 from 57dc7e");
-            }
+        // 4CFC59 calls Leave even when this same component is starting
+        // another ability. A salvo with pending turret updates therefore
+        // registers once on Leave and again on Enter (4CFC70).
+        let pending = super::turrets_pending(&self.st.actors[i]);
+        if self.current {
+            refresh_registration(self.world, self.id, pending, "queue 0 from 57dce2");
         }
+        self.current = true;
+        refresh_registration(self.world, self.id, pending, "queue 0 from 57dc7e");
         Ok(true)
     }
     /// `0x57DD90`.
@@ -259,7 +305,10 @@ impl port::World for Host<'_> {
     /// `0x4EEBE0`.
     fn face_direction(&mut self, owner: u32, direction: [F32; 2]) -> aa_combat::Result<()> {
         let (x, y) = (f32::from_bits(direction[0].0), f32::from_bits(direction[1].0));
-        self.world.actors[owner as usize].facing = math::atan2(y, x);
+        let yaw = math::atan2(y, x);
+        let unit = aa_combat::launch_point::normalize(direction, PC)?.map(|v| f32::from_bits(v.0));
+        self.world.actors[owner as usize].facing = yaw;
+        self.st.actors[owner as usize].pending_facing = Some((yaw, glam::Vec2::from_array(unit)));
         Ok(())
     }
     /// `0x57ED2C`: `GWorld + 0xE0` (begin of current tick).
@@ -411,6 +460,13 @@ pub(super) fn schedule_turrets(world: &mut World, id: ActorId, site: &'static st
     }
 }
 
+fn refresh_registration(world: &mut World, id: ActorId, pending: bool, site: &'static str) {
+    world.unschedule(Owner::Component(id, SLOT));
+    if pending {
+        schedule_turrets(world, id, site);
+    }
+}
+
 /// Virtual +0x40 `0x57DCB0` from `0x4CFC80` or a Mover's activation `0x4CFC10`: unschedule
 /// Performer events (`0x50B250`), leave active component; with `+5C` on, register update again.
 pub(crate) fn left_current(world: &mut World, id: ActorId) {
@@ -419,10 +475,8 @@ pub(crate) fn left_current(world: &mut World, id: ActorId) {
     if !was_current {
         return;
     }
-    world.unschedule(Owner::Component(id, SLOT));
-    if world.combat.actors.get(i).is_some_and(super::turrets_pending) {
-        schedule_turrets(world, id, "queue 0 from 57dce2");
-    }
+    let pending = world.combat.actors.get(i).is_some_and(super::turrets_pending);
+    refresh_registration(world, id, pending, "queue 0 from 57dce2");
 }
 
 /// Death: unschedule both Queue-0 updates and all deferred events.
@@ -441,7 +495,7 @@ pub(crate) fn cancel(world: &mut World, st: &mut CombatState, id: ActorId) {
     }
 }
 
-/// Switching to Sleep interrupts the action, but the living actor's turrets still reset.
+/// Switching to Sleep or StartDying interrupts the action, but pending turrets still reset.
 pub(crate) fn cancel_world(world: &mut World, id: ActorId) {
     left_current(world, id);
     if let Some(a) = world.combat.actors.get_mut(id as usize)
@@ -454,7 +508,10 @@ pub(crate) fn cancel_world(world: &mut World, id: ActorId) {
 /// Queue-0 Updatable Tick `0x57F8A0`: `data == 0` runs `0x57EE40` (Stage-0 turret aim check,
 /// queuing Queue-3 `DEFERRED` `data = stage` at delay `0.0` once aimed or target gone).
 pub(crate) fn deliver_periodic(world: &mut World, id: ActorId, data: u32) {
-    if !alive(world, id) {
+    // A reset registered by StartDying still occupies a real queue slot
+    // while the body is present. Never run ability updates after death.
+    let resetting_body = data == TURRETS && world.actors.get(id as usize).is_some_and(|a| !a.alive && !a.removed);
+    if !alive(world, id) && !resetting_body {
         world.unschedule(Owner::Component(id, SLOT));
         return;
     }
@@ -470,19 +527,23 @@ pub(crate) fn deliver_periodic(world: &mut World, id: ActorId, data: u32) {
     if st.actors.len() < world.actors.len() || st.orgs.len() < world.orgs.len() || st.rules.is_none() {
         st.prepare(world);
     }
+    // BeginDeath cancels these events after the queue has finished. Removing
+    // the current callback here would also skip the next actor's update.
+    if st.actors[i].queued_death && !resetting_body {
+        world.combat = st;
+        return;
+    }
     if data == TURRETS {
         // This callback also runs while a Mover or Character is current.
-        if !st.actors[i].queued_death {
-            super::turret_reset_tick(world, &mut st, i);
-        }
-        if st.actors[i].queued_death || !super::turrets_pending(&st.actors[i]) {
+        super::turret_reset_tick(world, &mut st, i);
+        if !super::turrets_pending(&st.actors[i]) {
             // 0x50B1C0(0, 1) must leave the stage-0 aim and deferred events intact.
             world.cancel_matching(Owner::Component(id, SLOT), EVERY_TICK, TURRETS);
         }
         world.combat = st;
         return;
     }
-    if st.actors[i].queued_death || !st.actors[i].performer.running() {
+    if !st.actors[i].performer.running() {
         world.combat = st;
         return;
     }

@@ -382,6 +382,7 @@ fn build_mid_battle_world() -> (World, Arc<GameData>, Arc<GeneralData>, Arc<Game
         value: 100.0,
         value_max: 100.0,
         missions: vec![1],
+        guard_intruders: Vec::new(),
     });
     world.books.next_group = 2;
     world.books.groups.insert(

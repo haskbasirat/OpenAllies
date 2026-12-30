@@ -47,6 +47,13 @@ use serde::{Deserialize, Serialize};
 const PC: Precision = Precision::Double53;
 /// `[9FBDB8]`: `0x55D990`, the part of its speed a transport drops at.
 const DROP_SPEED: f32 = 0.5;
+
+/// The transport's drop run uses half its current mover limit (+0x28).
+/// The initial approach and spacing of drop points use the authored speed.
+pub(crate) fn drop_speed(world: &World, a: ActorId) -> f32 {
+    crate::combat::air::flight::top_speed(world, a) * DROP_SPEED
+}
+
 /// `[A033BC]`: `0x52A1F0`, squared metres from the way out.
 const OUT_SQUARED: f32 = 0.25;
 /// The SVar `Gravity` as its constructor leaves it (kind 2, word 0xC2443334: one unit
@@ -55,7 +62,7 @@ const OUT_SQUARED: f32 = 0.25;
 const GRAVITY_DEFAULT_BITS: u32 = 0xc244_3334;
 
 /// SVar cache +0x2C.
-fn gravity(world: &World) -> f32 {
+pub(crate) fn gravity(world: &World) -> f32 {
     world.data.rule_ci("Gravity").unwrap_or(f32::from_bits(GRAVITY_DEFAULT_BITS))
 }
 
@@ -1002,6 +1009,9 @@ pub(crate) fn drop_one(world: &mut World, a: ActorId) {
         let z = plane.pos.z - data.def(member).height;
         let m = crate::production::spawn_single_no_overlaps(world, member, Some(kingdom), plane.pos.truncate(), heading);
         world.actors[m as usize].pos.z = z;
+        // 0x4F9681 publishes the member to local defenders before
+        // 0x57CBA0 attaches it and 0x5770E9 schedules its descent.
+        crate::fog::member_created(world, m);
         world.actors[m as usize].org = Some(o);
         world.actors[m as usize].slot = Some(slot as u16);
         world.orgs[o as usize].members.push(m);
@@ -1045,6 +1055,16 @@ pub(crate) fn drop_one(world: &mut World, a: ActorId) {
     };
     world.books.actor_mut(a).transport = Some(t);
     begin_fall(world, m, facing, speed);
+    // At organization creation there were no members whose weapons could
+    // admit a target. Resolve the existing control zone once the first
+    // paratrooper is attached, even though that member is still airborne.
+    if let Some(o) = world.actors[m as usize].org
+        && world.orgs[o as usize].members.len() == 1
+        && let Some(mut engine) = crate::fog::take_engine(world)
+    {
+        engine.zoc_effects(world, crate::zones::Key::Org(o));
+        crate::fog::put_engine(world, engine);
+    }
 }
 
 /// Bounding radius of `def` for occupied-drop-tile collision tests.
@@ -1268,6 +1288,8 @@ fn tick_length(world: &World) -> f32 {
 
 /// The Mover Tick of a falling thing: `0x577E50` -> `0x577A70`.
 pub fn fall_tick(world: &mut World, a: ActorId) {
+    let airborne_grant = crate::movement::stance(world, a)
+        .is_some_and(|s| s.property.is_some() && s.states.iter().any(|state| state == "falling"));
     let Some(Fall { speed, mut state, facing }) = world.books.actor_mut(a).fall.take() else { return };
     if !world.actors[a as usize].alive {
         world.unschedule(Owner::Fall(a));
@@ -1284,6 +1306,10 @@ pub fn fall_tick(world: &mut World, a: ActorId) {
     }
     if mover.falling {
         world.books.actor_mut(a).fall = Some(Fall { speed: mover.speed, state, facing: motion.facing });
+    } else if airborne_grant && let Some(c) = world.combat.actors.get_mut(a as usize) {
+        // Landing removes the airborne stance. Even without a SPEED_MAX
+        // modifier its removal refreshes Performer +60 at the current speed.
+        c.reset_credit_snapshot();
     }
 }
 
@@ -1363,7 +1389,7 @@ impl AircraftWorld for FlightHost<'_> {
         Binary::from_f32_bits(unit.mover.speed.to_bits()).map_err(world_error)
     }
     fn formation_speed(&mut self, _: &mut AircraftUnit) -> AircraftResult<Binary> {
-        let v = self.world.data.def(self.world.actors[self.a as usize].def).speed_max;
+        let v = crate::combat::air::flight::top_speed(self.world, self.a);
         Binary::from_f32_bits(v.to_bits()).map_err(world_error)
     }
     fn group_disbanded(&mut self, _: GroupKey, _: &mut AircraftUnit) -> AircraftResult<bool> {
@@ -1428,7 +1454,7 @@ fn unit_of(world: &World, a: ActorId, aircraft: AircraftState, t: &Transport) ->
         },
         motion: motion_of(world, a, t.facing),
         mover: plain_mover(t.speed),
-        mover_limits: MoverLimits { max_speed: d.speed_max, turn_radius: d.turn_radius },
+        mover_limits: MoverLimits { max_speed: crate::combat::air::flight::top_speed(world, a), turn_radius: d.turn_radius },
         aircraft,
     }
 }
@@ -1764,6 +1790,26 @@ pub fn flight_tick(world: &mut World, a: ActorId) {
 #[cfg(test)]
 mod tests {
     use super::aim_point;
+
+    #[test]
+    fn transport_drop_speed_reflects_the_current_engine_upgrade() {
+        use crate::data::{Def, GameData, Modifier, PropertyDef};
+        let mut data = GameData::default();
+        data.defs.push(Def { speed_max: 7.0, health: 500.0, properties: vec!["aircraft".into()], ..Default::default() });
+        data.properties.insert("engines".into(), PropertyDef {
+            required_properties: vec!["aircraft".into()],
+            modifiers: vec![Modifier {
+                kind: "MULTIPLY".into(), attribute: Some("SPEED_MAX".into()), amount: 0.25, ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let mut world = crate::World::empty(data.into(), Default::default(), 1);
+        let plane = world.spawn_actor(0, Some(0), glam::Vec3::ZERO, 0.0);
+        assert_eq!(super::drop_speed(&world, plane), 3.5);
+        world.books.kingdom_mut(0, 0).technologies.push("engines".into());
+        assert_eq!(super::drop_speed(&world, plane), 4.375);
+        assert_eq!(world.data.def(0).speed_max, 7.0);
+    }
 
     #[test]
     fn long_entry_ray_rounds_the_parameter_only_after_division() {

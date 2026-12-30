@@ -704,14 +704,15 @@ impl Lan {
     /// `0x64A280`: the selected game of the list (`0x6523C0`). The game's name
     /// goes in the box.
     fn join_selected(&mut self, ui: &mut Ui) -> Action {
-        let list = self.browser.as_ref().map(|b| b.games.clone()).unwrap_or_default();
         let entries = ui.listbox_entries(SERVER_LIST);
-        let Some(game) = ui.listbox_selected(SERVER_LIST).and_then(|s| entries.get(s)).and_then(|e| list.iter().find(|g| g.address.to_string() == e.param)).cloned() else {
+        let Some(game) = ui.listbox_selected(SERVER_LIST).and_then(|s| entries.get(s)).and_then(|e| {
+            self.browser.as_ref()?.games.iter().find(|g| g.address.to_string() == e.param)
+        }) else {
             let text = ui.strings.resolve("#ui_lobby_select_server");
             box_ok(ui, text);
             return Action::None;
         };
-        self.start_join(ui, game.address, game.info.name, None, String::new())
+        self.join_with(ui, None, game.address, game.info.name.clone(), game.info.password)
     }
 
     /// `0x651A10` / `0x6523C0`: TGC_AdminNode::RequestJoin 0x75D390 and the box
@@ -732,7 +733,7 @@ impl Lan {
                 if let Ok(mut n) = self.node.lock() {
                     *n = Some(node);
                 }
-                self.browser = None;
+                // Keep the browser and selection for Cancel, timeout or a password retry.
                 self.dirty = true;
                 self.source = None;
                 let joining = Joining::new(ui, addr, label, maker, !password.is_empty());
@@ -750,16 +751,15 @@ impl Lan {
         Action::None
     }
 
-    /// A join on another path, with `label` in the box; the address is the host's
-    /// on that path. When the browser already advertised a password, wait
+    /// Join a listed LAN or Internet game. When it advertised a password, wait
     /// for it before sending anything to the host at this fixed address.
-    pub fn join_with(&mut self, ui: &mut Ui, maker: TransportMaker, addr: SocketAddr, label: String, password_required: bool) -> Action {
+    fn join_with(&mut self, ui: &mut Ui, maker: Option<TransportMaker>, addr: SocketAddr, label: String, password_required: bool) -> Action {
         if password_required {
-            self.joining = Some(Joining::new(ui, addr, label, Some(maker), false));
+            self.joining = Some(Joining::new(ui, addr, label, maker, false));
             self.prompt_password(ui);
             return Action::None;
         }
-        self.start_join(ui, addr, label, Some(maker), String::new())
+        self.start_join(ui, addr, label, maker, String::new())
     }
 
     fn prompt_password(&mut self, ui: &mut Ui) {
@@ -864,7 +864,8 @@ impl Lan {
                 ui.layout();
             }
         }
-        if let Some(b) = &mut self.browser
+        if self.joining.is_none()
+            && let Some(b) = &mut self.browser
             && b.pump()
         {
             self.rebuild_lan_rows(ui);
@@ -1250,6 +1251,7 @@ impl Lan {
                         continue;
                     }
                     self.joining = None;
+                    self.browser = None;
                     ui.close_message_box();
                     self.dirty = true;
                     actions.push(Action::Staging);
@@ -1423,7 +1425,6 @@ impl Lan {
             }
         };
         battle.world.trace.record(true);
-        battle.paused = false;
         let digest_log = self.digest_path.as_ref().and_then(|p| std::fs::File::create(p).ok());
         battle.lan = Some(game::Link {
             node: self.node.clone(),
@@ -1437,11 +1438,10 @@ impl Lan {
             events: self.events.clone(),
             failed: false,
             digest_log,
-            paused_asked: false,
-            speed_asked: battle.speed,
         });
         self.in_battle = true;
         self.with_node(|node| {
+            game::sync_controls(battle, node.timeline());
             if let Err(e) = node.report_world_loaded(true) {
                 warn!("lan: task status: {e}");
             }
@@ -1569,6 +1569,49 @@ fn ready_choice(cmd: &str, status: u32) -> Option<bool> {
 #[cfg(test)]
 mod staging_tests {
     use super::*;
+
+    #[test]
+    fn canceled_and_timed_out_lan_joins_keep_the_selected_game_and_refresh() {
+        use aa_ui::{fs::DataRoot, layout::Screen};
+        let root = std::env::temp_dir().join("oa-lan-retry-empty-ui");
+        let mut ui = Ui::new(DataRoot::new(root.clone()), Screen { width: 1280, height: 720 });
+        let mut custom = Custom::new(&root);
+        let mut lan = Lan::new(root);
+        let game = data::GameParts::of(custom.game_data(&ui));
+        let data = Data::new(Default::default(), game, &[], ui.store.root.clone(), ui.strings.clone(), 5, |_, v| v, vec![]);
+        assert!(lan.data.set(Ok(data)).is_ok());
+        lobby_menu(&mut ui);
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 7290));
+        let mut browser = browse::Browser::new(None).unwrap();
+        let info = browse::GameInfo { name: "Room".into(), password: true, ..Default::default() };
+        browser.games.push(browse::ListedGame { address, info, ping_ms: 0 });
+        lan.browser = Some(browser);
+        lan.rebuild_lan_rows(&mut ui);
+        lan.select_lobby_row(&mut ui, 0);
+
+        lan.join_selected(&mut ui);
+        assert!(lan.asking_password && !lan.active());
+        ui.close_message_box();
+        lan.retry_with_password(&mut ui, "secret".into());
+        assert!(lan.active());
+        ui.close_message_box();
+        lan.lobby_command(&mut ui, &mut custom, "LobbyCancelJoin");
+        assert!(!lan.active());
+        assert_eq!(lan.lobby_rows(&ui)[0].name, "Room");
+
+        lan.join_selected(&mut ui);
+        assert!(lan.asking_password);
+        ui.close_message_box();
+        lan.retry_with_password(&mut ui, "secret".into());
+        lan.joining.as_mut().unwrap().seconds = 0;
+        lan.lobby_frame(&mut ui, &mut Vec::new());
+        assert!(!lan.active() && lan.joining.is_none());
+        assert!(lan.lobby_rows(&ui)[0].selected);
+        ui.close_message_box();
+        lan.lobby_command(&mut ui, &mut custom, "LobbyRefreshServerList");
+        assert!(lan.browser.as_ref().unwrap().games.is_empty());
+        assert!(lan.lobby_rows(&ui).is_empty());
+    }
 
     #[test]
     fn staging_chat_keeps_team_and_unavailable_whisper_out_of_public_chat() {

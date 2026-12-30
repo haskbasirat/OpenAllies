@@ -94,7 +94,10 @@ pub struct Actor {
     pub facing: f32,
     pub health: f32,
     pub alive: bool,
-    /// Removed from the battle (corpse gone, truck unpacked into a building...).
+    /// Off the map, but World+110 keeps this identity for detection memory.
+    #[serde(default)]
+    pub retained: bool,
+    /// Fully destroyed (no longer registered at the end of the tick).
     pub removed: bool,
     pub org: Option<OrgId>,
     pub slot: Option<u16>,
@@ -106,6 +109,13 @@ pub struct Actor {
     pub order: Order,
     /// Production queue of a building/HQ: (def, seconds left).
     pub queue: Vec<(DefId, f32)>,
+}
+
+impl Actor {
+    /// Corpses can still occupy space until their rot and sink timers expire.
+    pub fn on_map(&self) -> bool {
+        !self.removed && !self.retained
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -277,6 +287,9 @@ pub struct World {
     pub map: Arc<GameMap>,
     /// GWorld+0x48: the session has started (`begin_battle`).
     pub session_started: bool,
+    /// Session-local NoWait toggle from a single-player recording. Only the
+    /// film driver changes this. It is never a player or network command.
+    pub film_no_wait: bool,
     pub tick: u64,
     /// Battle time in seconds (tick * DT).
     pub time: f32,
@@ -353,6 +366,7 @@ impl World {
             data,
             map,
             session_started: false,
+            film_no_wait: false,
             tick: 0,
             time: 0.0,
             kingdoms: Vec::new(),
@@ -458,6 +472,7 @@ impl World {
             facing,
             health,
             alive: true,
+            retained: false,
             removed: false,
             org: None,
             slot: None,
@@ -482,11 +497,16 @@ impl World {
         crate::combat::add_actor_technologies(self, id);
         id
     }
+    /// Resolve an identity, including the dead actor held for a fog memory.
     pub fn actor(&self, id: ActorId) -> Option<&Actor> {
         self.actors.get(id as usize).filter(|a| !a.removed)
     }
+    /// Resolve a physical actor, including a corpse still on the map.
+    pub fn actor_on_map(&self, id: ActorId) -> Option<&Actor> {
+        self.actors.get(id as usize).filter(|a| a.on_map())
+    }
     pub fn actor_mut(&mut self, id: ActorId) -> Option<&mut Actor> {
-        self.actors.get_mut(id as usize).filter(|a| !a.removed)
+        self.actors.get_mut(id as usize).filter(|a| a.on_map())
     }
     pub fn set_activity(&mut self, id: ActorId, activity: Activity) {
         let time = self.time;

@@ -266,11 +266,12 @@ pub(crate) fn assign_owner(world: &mut World, a: ActorId, owner: KingdomId) {
     if actor.kingdom == Some(owner) {
         return;
     }
-    let supply = !actor.removed && world.data.def(actor.def).has_supply && !assembling(world, a);
+    let supply = actor.on_map() && world.data.def(actor.def).has_supply && !assembling(world, a);
     if supply {
         unregister_source(world, a);
     }
     world.actors[a as usize].kingdom = Some(owner);
+    world.books.actor_mut(a).acquired_at = Some(world.time);
     if supply {
         register_source(world, a);
     }
@@ -338,7 +339,7 @@ fn snapshot(world: &World, e: Option<&Engine>, key: Key) -> Option<SupplyActor> 
     let has = |d: &crate::data::Def, bit: u32| d.components & (1 << bit) != 0;
     match key {
         Key::Actor(a) => {
-            let x = world.actors.get(a as usize).filter(|x| !x.removed)?;
+            let x = world.actor_on_map(a)?;
             let d = world.data.def(x.def);
             let b = world.books.actor(a);
             let mut states = 0u64;
@@ -413,8 +414,9 @@ fn snapshot(world: &World, e: Option<&Engine>, key: Key) -> Option<SupplyActor> 
                 word_128: world.combat.org(o).is_some_and(|c| !c.attacked_by.is_empty()),
                 // +0xD8: an HQ (its HQComponent)
                 word_d8: has(d, HQ_SLOT),
-                // +0xD0: the HQ it is attached to (0x44DEE0 resolves it)
-                gtid_d0: g.hq.map_or(0, |h| raw(Key::Actor(h))),
+                // +0xD0 is the supply attachment. A dead HQ's wreck can
+                // remain registered after the attachment has ended.
+                gtid_d0: g.hq.filter(|&h| live(world, h)).map_or(0, |h| raw(Key::Actor(h))),
                 kingdom: Some(g.kingdom),
                 position: [F32Bits(g.anchor.x.to_bits()), F32Bits(g.anchor.y.to_bits())],
                 tile: [tile.0.max(0) as u32, tile.1.max(0) as u32],
@@ -478,11 +480,11 @@ impl<'a> Binding<'a> {
                                 .supply_actors
                                 .iter()
                                 .copied()
-                                .filter(|&id| !w.actors[id as usize].removed)
+                                .filter(|&id| w.actors[id as usize].on_map())
                                 .map(Key::Actor),
                         );
                     } else {
-                        keys.extend(w.actors.iter().filter(|x| !x.removed && w.data.def(x.def).has_supply).map(|x| Key::Actor(x.id)));
+                        keys.extend(w.actors.iter().filter(|x| x.on_map() && w.data.def(x.def).has_supply).map(|x| Key::Actor(x.id)));
                     }
                 }
             }
@@ -517,7 +519,7 @@ impl SupplyWorld for Binding<'_> {
                 .w
                 .actors
                 .get(a as usize)
-                .filter(|x| !x.removed && self.loading_upto.is_none_or(|upto| a <= upto))
+                .filter(|x| x.on_map() && self.loading_upto.is_none_or(|upto| a <= upto))
                 .map(|_| gtid),
             Key::Org(o) => self.w.orgs.get(o as usize).filter(|g| g.alive).map(|_| gtid),
         }
@@ -566,7 +568,8 @@ impl SupplyWorld for Binding<'_> {
         let large = large(w, self.e.as_deref(), actor);
         let (Some(e), Some(Key::Actor(a))) = (self.e.as_deref_mut(), key_of(actor)) else { return Ok(Vec::new()) };
         let list = e.supply_candidates(w, a, kingdom, large);
-        Ok(list.into_iter().map(|c| raw(Key::Actor(c))).filter(|c| self.store.contains_key(c)).collect())
+        // A provider can have died before its own periodic zone cleanup.
+        Ok(list.into_iter().filter(|&c| live(w, c)).map(|c| raw(Key::Actor(c))).filter(|c| self.store.contains_key(c)).collect())
     }
     fn set_state(&mut self, actor: u32, state: u32, enabled: bool) -> Result<(), EconomyError> {
         let a = self.actor_mut(actor)?;
@@ -698,12 +701,23 @@ fn run_inner(world: &mut World, key: Key, loading_upto: Option<ActorId>, f: impl
 /// dirty when SUPPLY_RANGE modifiers change it; the constructor 0x58AA50
 /// reads it without marking).
 pub fn supplier_tick(world: &mut World, a: ActorId, elapsed: f32) {
-    supplier_tick_inner(world, a, elapsed, None);
+    if live(world, a) {
+        supplier_tick_inner(world, a, elapsed, None);
+    } else if let Some(mut engine) = world.fog.engine.take() {
+        // BeginDeath normally releases the zone. If a provider went
+        // inactive directly, remove the remaining coverage here without
+        // updating the wreck's relay links or reserves.
+        if engine.supply_zone(a).is_some_and(|zone| zone.active()) {
+            engine.supply_release(world, a);
+            world.books.actor_mut(a).zone_active = false;
+        }
+        world.fog.engine = Some(engine);
+    }
 }
 
 fn supplier_tick_inner(world: &mut World, a: ActorId, elapsed: f32, loading_upto: Option<ActorId>) {
     let Some(x) = world.actors.get(a as usize) else { return };
-    if x.removed || !world.data.def(x.def).has_supply || assembling(world, a) {
+    if !x.on_map() || !world.data.def(x.def).has_supply || assembling(world, a) {
         return;
     }
     let first = !world.books.actor(a).is_some_and(|b| b.supply_started);
@@ -744,7 +758,7 @@ fn supplier_tick_inner(world: &mut World, a: ActorId, elapsed: f32, loading_upto
 /// queue 1 (0x50B1C0(1, 0)).
 pub fn economy_tick(world: &mut World, key: Key) {
     let present = match key {
-        Key::Actor(a) => world.actors.get(a as usize).is_some_and(|x| !x.removed),
+        Key::Actor(a) => world.actor_on_map(a).is_some(),
         Key::Org(o) => world.orgs.get(o as usize).is_some_and(|g| g.alive),
     };
     if !present {
@@ -772,10 +786,20 @@ pub fn under_siege(world: &World, a: ActorId) -> bool {
     if !world.actors.get(a as usize).is_some_and(|x| x.alive) {
         return false;
     }
-    if world.actors[a as usize].org.is_some() || construction_siege_refresh(world, a) {
+    if element_siege_refresh(world, a) || construction_siege_refresh(world, a) {
         return world.books.actor(a).is_some_and(|b| b.saved_siege);
     }
     world.books.actor(a).is_some_and(|b| b.saved_siege) || siege_now(world, &world.combat, a)
+}
+
+/// Aircraft and trucks have no regiment but their Element still samples state 20
+/// in its own queue-1 bucket, up to a second after the damaging hit.
+pub(crate) fn element_siege_refresh(world: &World, a: ActorId) -> bool {
+    let actor = &world.actors[a as usize];
+    let def = world.data.def(actor.def);
+    actor.org.is_some()
+        || ((def.aircraft.is_some() || def.class == Some(crate::data::DefClass::Truck))
+            && world.is_scheduled(crate::scheduler::Owner::Component(a, ELEMENT_SLOT as u8)))
 }
 
 pub(crate) fn construction_siege_refresh(world: &World, a: ActorId) -> bool {
@@ -784,17 +808,18 @@ pub(crate) fn construction_siege_refresh(world: &World, a: ActorId) -> bool {
 
 /// 0x4D6660 as it stands now: `+0x128` not empty, or the last hit within
 /// UnderSiegeRecentlyDamagedSeconds (0x4D0440: the time of Body +0x28's record), or
-/// City +0x20, for a living thing. The Denizen's guard zone part (0x569540, zone 5) is
-/// not bound.
+/// City +0x20 or a Denizen guard zone intruder (0x569540, zone 5).
 pub(crate) fn siege_now(world: &World, st: &crate::combat::CombatState, a: ActorId) -> bool {
     if !world.actors.get(a as usize).is_some_and(|x| x.alive) {
         return false;
     }
     let c = st.actor(a);
-    if world.books.actor(a).is_some_and(|b| b.city_siege) || c.is_some_and(|c| !c.attacked_by.is_empty()) {
+    if world.books.actor(a).is_some_and(|b| b.city_siege) || c.is_some_and(|c| !c.attacked_by.is_empty())
+        || crate::denizen::guard_alert(world, a)
+    {
         return true;
     }
-    c.and_then(|c| c.last_hit).is_some_and(|(_, t)| {
+    c.and_then(|c| c.last_hit.map(|(_, time)| time).or(c.kingdom_hit_at)).is_some_and(|t| {
         let seconds = world.data.rule_ci("UnderSiegeRecentlyDamagedSeconds").unwrap_or(0.0);
         t != 0.0 && ((world.time as f64 - t as f64) as f32) < seconds
     })
@@ -814,7 +839,7 @@ fn body_supplies_with_flag(world: &World, a: ActorId, unit_supply: bool) -> bool
     if !unit_supply {
         return false;
     }
-    let Some(x) = world.actors.get(a as usize).filter(|x| !x.removed) else { return false };
+    let Some(x) = world.actor_on_map(a) else { return false };
     let d = world.data.def(x.def);
     d.class != Some(crate::data::DefClass::Organization)
         && d.components & (1 << BODY_SLOT) != 0
@@ -847,7 +872,7 @@ fn publish_zones(world: &mut World) {
     if use_index {
         for &a in &e.parts.supply_actors {
             let x = &world.actors[a as usize];
-            if x.removed {
+            if !x.on_map() {
                 continue;
             }
             let (Some(z), Some(k)) = (e.supply_zone(a).filter(|z| z.active()), x.kingdom) else { continue };
@@ -875,7 +900,7 @@ fn publish_zones(world: &mut World) {
     if use_index {
         for &a in &e.parts.supply_actors {
             let x = &world.actors[a as usize];
-            if x.removed {
+            if !x.on_map() {
                 continue;
             }
             let (Some(z), Some(k)) = (e.supply_zone(a).filter(|z| z.active()), x.kingdom) else { continue };
@@ -884,7 +909,7 @@ fn publish_zones(world: &mut World) {
     } else {
         for a in 0..world.actors.len() as ActorId {
             let x = &world.actors[a as usize];
-            if x.removed || !world.data.def(x.def).has_supply {
+            if !x.on_map() || !world.data.def(x.def).has_supply {
                 continue;
             }
             let (Some(z), Some(k)) = (e.supply_zone(a).filter(|z| z.active()), x.kingdom) else { continue };
@@ -925,14 +950,14 @@ fn tick_inner(world: &mut World, loading: bool) {
     {
         for &a in &e.parts.supply_actors {
             let x = &world.actors[a as usize];
-            if !x.removed && !world.books.actor(a).is_some_and(|b| b.supply_started) && !assembling(world, a) {
+            if x.on_map() && !world.books.actor(a).is_some_and(|b| b.supply_started) && !assembling(world, a) {
                 new_suppliers.push(a);
             }
         }
     } else {
         for a in 0..world.actors.len() as ActorId {
             let x = &world.actors[a as usize];
-            if !x.removed && world.data.def(x.def).has_supply && !world.books.actor(a).is_some_and(|b| b.supply_started) && !assembling(world, a) {
+            if x.on_map() && world.data.def(x.def).has_supply && !world.books.actor(a).is_some_and(|b| b.supply_started) && !assembling(world, a) {
                 new_suppliers.push(a);
             }
         }
@@ -1110,7 +1135,7 @@ pub(crate) fn health_ratio(world: &World, a: ActorId) -> f32 {
 }
 
 /// Body +10 and +14 of an actor, the health and its maximum; none without a Body.
-fn body_health(world: &World, a: ActorId) -> Option<(f32, f32)> {
+pub(crate) fn body_health(world: &World, a: ActorId) -> Option<(f32, f32)> {
     let actor = &world.actors[a as usize];
     let d = world.data.def(actor.def);
     if !d.has_component("BodyComponent") {
@@ -1203,6 +1228,13 @@ fn candidate_of_load(world: &World, who: crate::books::CityCandidateRef) -> Opti
             if d.flying || (d.has_component("BodyComponent") && !d.captureable && !d.destructible) {
                 return None;
             }
+            // 4D01E0 and 4D0180 read the last 5788B0 results (+6C and
+            // +68). Damage between maintenance ticks can change the live
+            // health sum before the regiment publishes its new weight.
+            if let Some(st) = world.combat.org(o).filter(|s| s.initialized) {
+                return (st.maximum_combat_value > 0.0).then_some(CityCandidate { kingdom, current: st.current_combat_value });
+            }
+            // A load can publish the organization before its combat row.
             let (mut maximum, mut current) = (0.0f32, 0.0f32);
             for (slot, (slot_def, _)) in d.slots.iter().enumerate() {
                 let member = org.members.iter().copied().find(|&m| live(world, m) && world.actors[m as usize].slot == Some(slot as u16));
@@ -1347,7 +1379,7 @@ pub fn city_tick(world: &mut World, c: ActorId) {
     world.events.push(crate::world::Event::Captured { actor: c, kingdom: w });
     // 0x4D8450 -> 0x5643A0: City+10, the blocks, go with it.
     for b in world.books.actor(c).map(|k| k.city_blocks.clone()).unwrap_or_default() {
-        if world.actors.get(b as usize).is_some_and(|a| !a.removed) {
+        if world.actor_on_map(b).is_some() {
             crate::combat::remove_actor_technologies(world, b);
             assign_owner(world, b, w);
             crate::trace::observe_owner(world, b, w);
@@ -1509,7 +1541,13 @@ pub fn org_position(world: &World, o: OrgId) -> Vec2 {
 fn engaged(world: &World, o: OrgId) -> bool {
     use crate::morale::RegimentState as S;
     crate::combat::org_state(world, o).is_some_and(|c| c.is_engaged())
-        || matches!(crate::morale::regiment_state(world, o), S::Chasing | S::Engage | S::Rout | S::Bombard | S::Regroup | S::Rampage | S::Unpack | S::Pack)
+        || match crate::morale::regiment_state(world, o) {
+            // 0x51DC20: Guard can report mind_bombard without changing
+            // the top state. The same restriction applies to that barrage.
+            S::Guard => crate::movement::org_guard_actor_state(world, o) == crate::movement::GuardActorState::Bombard,
+            S::Chasing | S::Engage | S::Rout | S::Bombard | S::Regroup | S::Rampage | S::Unpack | S::Pack => true,
+            _ => false,
+        }
 }
 
 /// 0x57B5A0 behind the 0x579110 gate for organization `o`, `dt` = the
@@ -1603,6 +1641,99 @@ mod tests {
     use crate::map::GameMap;
     use glam::Vec3;
     use std::sync::Arc;
+
+    #[test]
+    fn destroyed_relay_keeps_its_last_reserves_until_removal() {
+        let depot = Def {
+            health: 750., has_supply: true, supply_relay: true, supply_stockpile_max: 60.,
+            supply_range: 50., components: 1 << crate::scheduler::SUPPLY_SLOT, ..Default::default()
+        };
+        let data = GameData { defs: vec![depot], ..Default::default() };
+        let mut world = World::empty(data.into(), Default::default(), 1);
+        let id = world.spawn_actor_no_overlaps(0, None, Vec3::ZERO, 0.);
+        world.books.actor_mut(id).supply_stock = 43.;
+        supplier_tick(&mut world, id, 1.);
+        assert_eq!(world.books.actor(id).unwrap().supply_stock, 42.);
+        world.actors[id as usize].alive = false;
+        assert!(world.actors[id as usize].on_map());
+        supplier_tick(&mut world, id, 1.);
+        assert_eq!(world.books.actor(id).unwrap().supply_stock, 42.);
+    }
+
+    #[test]
+    fn a_registered_hq_wreck_no_longer_supplies_its_regiment() {
+        let data = GameData { defs: vec![Def { health: 100., ..Default::default() }], ..Default::default() };
+        let map = GameMap { width: 8, height: 8, cell_size: 2., ..Default::default() };
+        let mut w = World::empty(data.into(), map.into(), 1);
+        let hq = w.spawn_actor(0, Some(0), Vec3::ZERO, 0.);
+        w.orgs.push(crate::world::Organization {
+            id: 0, def: 0, kingdom: 0, members: Vec::new(), hq: Some(hq),
+            anchor: Vec2::ZERO, heading: 0., order: crate::world::Order::Idle,
+            morale: 1., experience: 0., alive: true,
+        });
+        assert_eq!(snapshot(&w, None, Key::Org(0)).unwrap().gtid_d0, raw(Key::Actor(hq)));
+        w.actors[hq as usize].alive = false;
+        assert!(w.actors[hq as usize].on_map());
+        assert_eq!(snapshot(&w, None, Key::Org(0)).unwrap().gtid_d0, 0);
+    }
+
+    #[test]
+    fn a_faction_strike_besieges_construction_without_inventing_an_attacker() {
+        use crate::scheduler::{CONSTRUCTION_SLOT, EVERY_SECOND, Owner};
+        let mut data = GameData::default();
+        data.rules.insert("UnderSiegeRecentlyDamagedSeconds".into(), 7.);
+        data.defs.push(Def { health: 2000., ..Default::default() });
+        let mut w = World::empty(data.into(), Default::default(), 1);
+        let a = w.spawn_actor_no_overlaps(0, None, Vec3::ZERO, 0.);
+        w.schedule_periodic(EVERY_SECOND, Owner::Component(a, CONSTRUCTION_SLOT), 0);
+        w.time = 60.;
+        let mut st = std::mem::take(&mut w.combat);
+        st.prepare(&mut w);
+        crate::combat::damage_from_kingdom(&mut w, &mut st, 0, a, 1595., None);
+        assert!(under_siege(&w, a));
+        assert_eq!(st.actors[a as usize].last_hit, None);
+        w.time = 66.9375;
+        assert!(siege_now(&w, &st, a));
+        w.time = 67.;
+        assert!(!siege_now(&w, &st, a));
+    }
+
+    #[test]
+    fn truck_damage_becomes_visible_to_siege_checks_on_the_element_tick() {
+        let mut data = GameData::default();
+        data.rules.insert("UnderSiegeRecentlyDamagedSeconds".into(), 7.);
+        data.defs.push(Def {
+            class: Some(DefClass::Truck), health: 500., components: 1 << ELEMENT_SLOT,
+            ..Default::default()
+        });
+        let mut w = World::empty(data.into(), Default::default(), 1);
+        let truck = w.spawn_actor_no_overlaps(0, None, Vec3::ZERO, 0.);
+        let attacker = w.spawn_actor_no_overlaps(0, None, Vec3::X, 0.);
+        w.time = 10.;
+        w.combat.actors[truck as usize].last_hit = Some((attacker, w.time));
+        assert!(siege_now(&w, &w.combat, truck));
+        assert!(!under_siege(&w, truck));
+        crate::fog::element_delivery(&mut w, truck);
+        assert!(under_siege(&w, truck));
+        w.time += 7.;
+        assert!(under_siege(&w, truck));
+        crate::fog::element_delivery(&mut w, truck);
+        assert!(!under_siege(&w, truck));
+    }
+
+    #[test]
+    fn aircraft_wait_for_their_element_tick_to_enter_siege() {
+        let plane = Def { health: 100., components: 1 << ELEMENT_SLOT, aircraft: Some(Default::default()), ..Default::default() };
+        let data = GameData { defs: vec![plane], ..Default::default() };
+        let mut w = World::empty(data.into(), Default::default(), 1);
+        let a = w.spawn_actor_no_overlaps(0, None, Vec3::ZERO, 0.);
+        let attacker = w.spawn_actor_no_overlaps(0, None, Vec3::X, 0.);
+        w.combat.actors[a as usize].attacked_by.push(crate::combat::TargetRef::Actor(attacker));
+        assert!(siege_now(&w, &w.combat, a));
+        assert!(!under_siege(&w, a));
+        crate::fog::element_delivery(&mut w, a);
+        assert!(under_siege(&w, a));
+    }
 
     #[test]
     fn guard_zone_holds_its_radius_when_placement_triggers_engage() {
@@ -1714,6 +1845,49 @@ mod tests {
     }
 
     #[test]
+    fn city_siege_waits_for_the_regiments_published_combat_value() {
+        use crate::books::CityCandidateRef;
+        use crate::world::{Controller, Kingdom, Order, Organization};
+
+        let member = Def {
+            class: Some(DefClass::Member), health: 100.0,
+            components: body_bit() | (1 << 5), ..Default::default()
+        };
+        let regiment = Def { class: Some(DefClass::Organization), slots: vec![(0, [0.; 2])], ..Default::default() };
+        let mut w = World::empty(GameData { defs: vec![member, regiment], ..Default::default() }.into(), Default::default(), 1);
+        for id in 0..2 {
+            w.kingdoms.push(Kingdom {
+                id, name: "test".into(), nation: "usa".into(), team: id, color: [0; 3], controller: Controller::Human,
+                stockpile: [0.; 3], income: [0.; 3], unit_limit: 0., units_used: 0., defeated: false, independent: false,
+            });
+            let a = w.spawn_actor_no_overlaps(0, Some(id), Vec3::ZERO, 0.0);
+            w.actors[a as usize].org = Some(id);
+            w.actors[a as usize].slot = Some(0);
+            w.orgs.push(Organization {
+                id, def: 1, kingdom: id, members: vec![a], hq: None, order: Order::Idle,
+                anchor: Vec2::ZERO, heading: 0., morale: 1., experience: 0., alive: true,
+            });
+        }
+        let city = w.spawn_actor_no_overlaps(0, Some(0), Vec3::ZERO, 0.0);
+        let mut combat = std::mem::take(&mut w.combat);
+        combat.prepare(&mut w);
+        w.combat = combat;
+        for (i, value) in [10.0, 9.0].into_iter().enumerate() {
+            w.combat.actors[i].performer_value = value;
+            w.combat.orgs[i].maximum_combat_value = value;
+            w.combat.orgs[i].current_combat_value = value;
+        }
+        w.actors[0].health = 80.0;
+        let list = vec![CityCandidateRef::Org(0), CityCandidateRef::Org(1)];
+        let mut host = CityHost { world: &mut w, city, list, captured: None };
+        aa_combat::city_capture::tick(&mut host, CITY_PRECISION).unwrap();
+        assert!(!host.world.books.actor(city).unwrap().city_siege);
+        host.world.combat.orgs[0].current_combat_value = 8.0;
+        aa_combat::city_capture::tick(&mut host, CITY_PRECISION).unwrap();
+        assert!(host.world.books.actor(city).unwrap().city_siege);
+    }
+
+    #[test]
     fn a_city_port_error_is_noted() {
         let mut w = scene();
         let c = w.spawn_actor(1, Some(0), Vec3::ZERO, 0.0);
@@ -1722,6 +1896,18 @@ mod tests {
         city_port_error(&mut w, c, &e);
         assert_eq!(w.books.minds.notes.len(), 1, "{:?}", w.books.minds.notes);
         assert!(w.books.minds.notes[0].contains("5647A0"), "{:?}", w.books.minds.notes);
+    }
+
+    #[test]
+    fn guard_pauses_resupply_only_while_bombarding() {
+        use crate::movement::GuardActorState;
+        let mut world = World::empty(Default::default(), Default::default(), 1);
+        world.combat.orgs[0] = Default::default();
+        world.orders.orgs.insert(0, crate::orders::MindState::Guard);
+        for action in [GuardActorState::Move, GuardActorState::Bombard, GuardActorState::Guarding] {
+            world.books.org_mut(0).guard_actor_state = Some(action);
+            assert_eq!(engaged(&world, 0), action == GuardActorState::Bombard);
+        }
     }
 
     #[test]

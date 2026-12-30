@@ -121,6 +121,8 @@ pub enum ActorOrder {
     GiveResources { to: KingdomId, amount: f32 },
     /// team_give_actor (4), TributeActor 0x509440: the actor changes owner.
     GiveActor { to: KingdomId, actor: Unit },
+    /// An air strike on a regiment. Keep its identity across the runway queue.
+    AirAttackOrganization { target: OrgId },
 }
 
 /// Which Mind state an order put an organization in.
@@ -187,8 +189,7 @@ pub(crate) fn supersede_unit(world: &mut World, unit: Unit) {
 }
 
 /// Move Enter reads the current command kind before the new destination
-/// is published. Replacing a retreat with another point retreat keeps
-/// kind 7 throughout that transition (0x51D1E0 -> 0x5202DD).
+/// is published, including the first point retreat (0x51D1E0 -> 0x5202DD).
 pub(crate) fn supersede_for_order(world: &mut World, unit: Unit, retreat_move: bool) {
     crate::combat::tasks::superseded(world, unit);
     world.orders.repair_kept.retain(|u| *u != unit);
@@ -196,10 +197,15 @@ pub(crate) fn supersede_for_order(world: &mut World, unit: Unit, retreat_move: b
         Unit::Org(o) => Some(o),
         Unit::Actor(a) => world.actors.get(a as usize).and_then(|x| x.org),
     };
-    if let Some(o) = org
-        && !(retreat_move && retreating(world, o))
-    {
-        world.orders.orgs.remove(&o);
+    if let Some(o) = org {
+        if retreat_move && let Some(regiment) = world.orgs.get(o as usize) {
+            // 0x5202DD reads command kind 7 while Move enters. 0x51E6C0
+            // applies the retreat formation before updating Targeted.
+            // retreat() replaces this binding once the new point is published.
+            world.orders.orgs.insert(o, MindState::Retreat { order: regiment.order.clone() });
+        } else {
+            world.orders.orgs.remove(&o);
+        }
     }
 }
 
@@ -207,14 +213,25 @@ pub(crate) fn supersede_for_order(world: &mut World, unit: Unit, retreat_move: b
 pub(crate) fn superseded(world: &mut World, command: &Command) {
     match command {
         // Bombard checks the regiment's live state before superseding it.
-        Command::Repair { units, .. }
-        | Command::Construct { units, .. }
+        Command::Repair { kingdom, units, target }
+        | Command::Order { kingdom, units, order: ActorOrder::RepairKept { target } } => {
+            for &u in units {
+                // Repeating a repair on the current site changes the keep
+                // flag but does not interrupt the members' active strokes.
+                if crate::combat::tasks::repeats_repair(world, *kingdom, u, *target) {
+                    world.orders.repair_kept.retain(|&old| old != u);
+                } else {
+                    supersede_unit(world, u);
+                }
+            }
+        }
+        Command::Construct { units, .. }
         | Command::Disband { units, .. } => {
             for &u in units {
                 supersede_unit(world, u);
             }
         }
-        Command::Order { units, order: ActorOrder::PackOrganization | ActorOrder::Unpack { .. } | ActorOrder::RepairKept { .. }, .. } => {
+        Command::Order { units, order: ActorOrder::PackOrganization | ActorOrder::Unpack { .. }, .. } => {
             for &u in units {
                 supersede_unit(world, u);
             }
@@ -332,6 +349,14 @@ pub fn command(world: &mut World, command: &Command) -> Result<(), String> {
         }
         ActorOrder::Sally { forth } => denizen_flag(world, kingdom, units, |d| d.sally = *forth),
         ActorOrder::Escort { on } => denizen_flag(world, kingdom, units, |d| d.escort = *on),
+        ActorOrder::AirAttackOrganization { target } => {
+            let mut last = Err("no air base selected".to_string());
+            for &u in units {
+                let Some(building) = acting(world, kingdom, u) else { continue };
+                last = crate::combat::air::base_orders::attack_organization(world, kingdom, building, *target);
+            }
+            last
+        }
         // 0x4ED360 cases 0x25 / 0x26: selection settings +18, flag bit 9 into +20.
         ActorOrder::GroupBehavior { enable, boolean } => {
             let settings = world.orders.groups.settings.entry(kingdom).or_default();
@@ -600,7 +625,7 @@ fn give_actor(world: &mut World, to: KingdomId, actor: Unit) -> Result<(), Strin
             }
         }
         Unit::Actor(a) => {
-            if world.actor(a).is_none() {
+            if world.actor_on_map(a).is_none() {
                 return Err("no such actor".into());
             }
             crate::combat::remove_actor_technologies(world, a);

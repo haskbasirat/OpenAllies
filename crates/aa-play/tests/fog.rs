@@ -123,6 +123,101 @@ fn explored_start_remembers_static_actors_and_none_sees_all() {
 }
 
 #[test]
+fn a_remembered_corpse_keeps_only_its_identity_until_the_last_scout_returns() {
+    use aa_play::ids::{self, Thing};
+    use aa_play::scheduler::{EVERY_SECOND, Owner};
+    use aa_play::{Command, Unit, combat, movement, saved_world, saved_write};
+
+    let (mut w, defs) = world(128, FogMode::Full);
+    w.kingdoms.push(kingdom(2, 2));
+    let def = &mut Arc::make_mut(&mut w.data).defs[defs.corps as usize];
+    def.rot_time = 2.0;
+    def.has_supply = true;
+    let site = Vec3::new(200.0, 200.0, 0.0);
+    let hq = w.spawn_actor(defs.corps, Some(1), site, 1.25);
+    let gtid = w.ids.actor(hq).unwrap();
+    let scouts = [0, 2].map(|k| w.spawn_actor(defs.soldier, Some(k), site + Vec3::X * 8.0, 0.0));
+    fog::tick(&mut w);
+    aa_play::supply::supplier_tick(&mut w, hq, 0.0);
+    assert_eq!(w.books.kingdom(1).unwrap().supply_sources.len(), 1);
+    for scout in scouts {
+        w.actors[scout as usize].pos.x = 400.0;
+    }
+    fog::tick(&mut w);
+    for viewer in [0, 2] {
+        assert_eq!(fog::memory(&w, hq, Some(viewer)).unwrap().health, 1000.0);
+    }
+
+    combat::aid_kill(&mut w, hq, scouts[0]);
+    combat::tick(&mut w);
+    assert!(!w.actor_on_map(hq).unwrap().alive);
+    let owner = Owner::Component(hq, 0);
+    w.schedule_periodic(EVERY_SECOND, owner, 0);
+    assert!(w.is_scheduled(owner));
+    w.time = w.combat.actors[hq as usize].remove_at;
+    combat::tick(&mut w);
+    fog::tick(&mut w);
+    ids::sweep(&mut w);
+    assert!(!w.is_scheduled(owner));
+    aa_play::supply::supplier_tick(&mut w, hq, 1.0);
+    assert!(w.books.kingdom(1).unwrap().supply_sources.is_empty());
+    let slot = &fog::engine(&w).unwrap().parts.actors[hq as usize];
+    assert!(slot.gone && slot.tiles.is_empty() && slot.comp.is_none());
+    assert!(!slot.zone(6).unwrap().active());
+    assert_eq!(ids::target_actor(&w, Unit::Actor(hq)), None);
+    for cmd in [
+        Command::Follow { kingdom: 0, units: vec![Unit::Actor(scouts[0])], target: hq },
+        Command::Attack { kingdom: 0, units: vec![Unit::Actor(scouts[0])], target: hq },
+    ] {
+        assert!(movement::command(&mut w, &cmd).is_err());
+    }
+
+    let bytes = saved_write::save_rsg_minimal(&w).unwrap();
+    let loaded = saved_world::restore(&bytes, w.data.clone(), Default::default(), w.map.clone(), &|_| Controller::Human).unwrap();
+    for mut battle in [w, loaded.world] {
+        let actor = battle.actor(hq).unwrap();
+        assert!(actor.retained && !actor.alive);
+        assert_eq!((actor.pos, actor.facing, actor.health), (site, 1.25, 0.0));
+        assert!(battle.actor_on_map(hq).is_none() && battle.actor_mut(hq).is_none());
+        assert_eq!(battle.ids.actor(hq), Some(gtid));
+        assert_eq!(battle.ids.thing(gtid.raw()), Some(Thing::Actor(hq)));
+        assert_eq!(fog::sighting(&battle, hq, Some(1)), Sighting::Hidden);
+        assert_eq!(fog::sighting(&battle, hq, None), Sighting::Hidden);
+        for (scout, viewer) in scouts.into_iter().zip([0, 2]) {
+            assert!(!fog::actor_visible(&battle, hq, Some(viewer)));
+            assert!(fog::actor_seen(&battle, hq, Some(viewer)));
+            let Sighting::Remembered(m) = fog::sighting(&battle, hq, Some(viewer)) else { panic!("lost viewer {viewer}") };
+            assert_eq!((m.pos, m.health), (site, 1000.0));
+            battle.actors[scout as usize].pos = site;
+            fog::tick(&mut battle);
+            assert_eq!(fog::sighting(&battle, hq, Some(viewer)), Sighting::Hidden);
+            assert_eq!(battle.ids.actor(hq), Some(gtid));
+            ids::sweep(&mut battle);
+            assert_eq!(battle.ids.actor(hq).is_some(), viewer == 0);
+        }
+        ids::sweep(&mut battle);
+        assert!(battle.actor(hq).is_none());
+        assert!(battle.ids.thing(gtid.raw()).is_none());
+        assert_eq!(battle.ids.generation_at(gtid.slot()), gtid.generation().wrapping_add(1));
+    }
+}
+
+#[test]
+fn an_unseen_structure_has_no_memory_to_hold_its_identity() {
+    let (mut w, defs) = world(128, FogMode::Full);
+    let target = w.spawn_actor(defs.corps, Some(1), Vec3::splat(200.0), 0.0);
+    let by = w.spawn_actor(defs.soldier, Some(0), Vec3::splat(400.0), 0.0);
+    fog::tick(&mut w);
+    aa_play::combat::aid_kill(&mut w, target, by);
+    aa_play::combat::tick(&mut w);
+    w.time = w.combat.actors[target as usize].remove_at;
+    aa_play::combat::tick(&mut w);
+    assert!(w.actors[target as usize].removed);
+    aa_play::ids::sweep(&mut w);
+    assert!(w.ids.actor(target).is_none());
+}
+
+#[test]
 fn an_engaged_target_is_revealed_to_the_attacker() {
     use aa_play::combat::{EngageTarget, TargetRef};
     let (mut w, ids) = world(128, FogMode::Full);

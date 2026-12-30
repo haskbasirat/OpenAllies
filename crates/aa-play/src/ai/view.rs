@@ -74,6 +74,7 @@ pub struct TruckView {
 
 pub struct View<'w> {
     pub world: &'w World,
+    pub(super) placements: Option<&'w crate::movement::PlacementQueries>,
     pub me: usize,
     pub kingdom: KingdomId,
     pub team: u32,
@@ -100,6 +101,26 @@ pub fn has(props: &[String], p: &str) -> bool {
     props.iter().any(|q| q.eq_ignore_ascii_case(p))
 }
 
+/// 4D0180: a regiment publishes +68 on its maintenance tick. Between
+/// updates this may differ from the sum of its individual members' HP.
+/// Before the first publication the definition-based estimate is usable.
+pub(super) fn published_cv(world: &World, id: OrgId) -> Option<f32> {
+    world.combat.org(id).filter(|s| s.initialized && s.maximum_combat_value > 0.0).map(|s| s.current_combat_value)
+}
+
+/// The actor's own Performer value can reflect research or experience.
+/// 4D0180 adds the live denizen inventory (+10) after weighting the
+/// Performer by the body's remaining health.
+pub(super) fn actor_cv(world: &World, id: ActorId, fallback: f32) -> f32 {
+    let a = &world.actors[id as usize];
+    let state = world.combat.actor(id).filter(|s| s.initialized);
+    let maximum = state.map(|s| s.max_health).filter(|&m| m > 0.0).unwrap_or(world.data.def(a.def).health);
+    let fraction = if maximum > 0.0 { f64::from(a.health) / f64::from(maximum) } else { 1.0 };
+    let performer = state.map_or(fallback, |s| s.performer_value);
+    let housed = world.books.actor(id).and_then(|b| b.denizen.as_ref()).map_or(0.0, |d| d.value);
+    (f64::from(performer) * fraction + f64::from(housed)) as f32
+}
+
 impl<'w> View<'w> {
     pub fn build(world: &'w World, bound: &Bound, me: usize) -> Self {
         let kingdom = world.kingdoms[me].id;
@@ -120,7 +141,8 @@ impl<'w> View<'w> {
         for org in world.orgs.iter().filter(|o| o.alive) {
             let Some(owner) = kingdom_index(world, org.kingdom) else { continue };
             let def = data.def(org.def);
-            let mut cv = 0.0;
+            let published = published_cv(world, org.id);
+            let mut cv = published.unwrap_or(0.0);
             let mut hp = 0.0f32;
             let mut speed = f32::MAX;
             let mut sight = 0.0f32;
@@ -134,10 +156,14 @@ impl<'w> View<'w> {
                 let md = data.def(a.def);
                 builder |= md.has_component("BuilderComponent");
                 let maxh = max_health(m).max(1e-3);
-                cv += standing(a.def) * (a.health / maxh).clamp(0.0, 1.0);
+                if published.is_none() {
+                    cv += actor_cv(world, m, standing(a.def));
+                }
                 hp += (a.health / maxh).clamp(0.0, 1.0);
                 if md.speed_max > 0.0 {
-                    speed = speed.min(md.speed_max);
+                    // 7A1C10 -> 7A1AE0 -> 4CEEA0 reads the organization's
+                    // current speed cap, including formation and upgrades.
+                    speed = speed.min(crate::movement::actor_max_speed(world, m));
                 }
                 sight = sight.max(md.sight_range).max(md.detection_range);
                 sum += a.pos.truncate();
@@ -155,7 +181,10 @@ impl<'w> View<'w> {
             let state = world.combat.org(org.id);
             let mut pos = sum / members as f32;
             if let Some(s) = state.filter(|s| s.initialized) {
-                engaged |= s.engaging() || !s.engaged_by.is_empty();
+                // The reactive AI checks actor state 4 and +118 (incoming
+                // regiments and defenders). A member's target alone is
+                // insufficient while its organization is chasing a goal.
+                engaged = s.mind_engaged() || s.is_engaged();
                 if s.position != Vec2::ZERO {
                     pos = s.position;
                 }
@@ -204,7 +233,7 @@ impl<'w> View<'w> {
                         owner,
                         def: a.def,
                         pos: a.pos.truncate(),
-                        cv: standing(a.def) * (a.health / max_health(a.id).max(1e-3)).clamp(0.0, 1.0),
+                        cv: actor_cv(world, a.id, standing(a.def)),
                         health: (a.health / max_health(a.id).max(1e-3)).clamp(0.0, 1.0),
                         city,
                         recruits: !def.recruits.is_empty(),
@@ -269,7 +298,7 @@ impl<'w> View<'w> {
                 }
             }
         }
-        View { world, me, kingdom, team, hostile, allied, orgs, buildings, trucks, ghosts, income, stockpile: k.stockpile }
+        View { world, placements: None, me, kingdom, team, hostile, allied, orgs, buildings, trucks, ghosts, income, stockpile: k.stockpile }
     }
 
     pub fn mine(&self, owner: Option<usize>) -> bool {
@@ -323,6 +352,24 @@ pub fn standing_values(world: &World) -> Vec<f32> {
         Some(e) => e.defs.iter().map(|d| d.performer_value).collect(),
         None => combat::performer_values(&world.data, &combat::Rules::from_data(&world.data)),
     }
+}
+
+#[test]
+fn planning_uses_the_active_formation_speed() {
+    use crate::ai::rai::tests::{spawn_org, test_world_and_ai};
+    use crate::data::{Formation, Modifier};
+    let (mut world, _, _, _, bound, _) = test_world_and_ai();
+    let data = std::sync::Arc::make_mut(&mut world.data);
+    data.defs[1].speed_max = 2.5;
+    data.defs[3].formations = vec![Formation { id: "column".into(), ..Default::default() }];
+    data.formation_modifiers.insert("column".into(), vec![Modifier {
+        kind: "MULTIPLY".into(), attribute: Some("SPEED_MAX".into()), amount: 0.25, ..Default::default()
+    }]);
+    let (org, _) = spawn_org(&mut world, 3, 1, 0, Vec2::splat(16.));
+    world.player_orders.current_formation.insert(org, Some(0));
+    assert_eq!(View::build(&world, &bound, 0).orgs[0].speed, 3.125);
+    world.player_orders.current_formation.insert(org, None);
+    assert_eq!(View::build(&world, &bound, 0).orgs[0].speed, 2.5);
 }
 
 /// Combat value table (`4618B0` per definition, organizations summed over

@@ -627,6 +627,16 @@ fn resume_generated_battle() {
 #[test]
 #[ignore = "reads the original data; set AA_GAME_ROOT"]
 fn resume_export_includes_the_entire_game() {
+    resume_export(false);
+}
+
+#[test]
+#[ignore = "reads the original data; set AA_GAME_ROOT"]
+fn accelerated_orders_survive_save_and_film_playback() {
+    resume_export(true);
+}
+
+fn resume_export(accelerated: bool) {
     use aa_parity::battle_save::{BattleSave, save};
     use std::sync::atomic::AtomicBool;
     let root = game_root();
@@ -635,15 +645,36 @@ fn resume_export_includes_the_entire_game() {
     let picks = vec![StartPick { random_nation: false, random_general: true }; launch.setup.players.len()];
     let fresh = || build(map.clone(), &launch.setup, &picks);
     let session = session(FilmSource::Map { id: MAP.into() }, &launch.setup, &picks, Some(0));
-    let dir = scratch("resumed-movie");
+    let dir = scratch(if accelerated { "resumed-fast" } else { "resumed-movie" });
     let slot = dir.join("slot.oab");
     let mut world = fresh();
     let mut recorder = Recorder::new(&world, registries(), None);
     let mut digests = Vec::new();
-    for _ in 0..200 {
-        recorder.step(&mut world, vec![]);
+    let mut pending = Vec::new();
+    // Stop in between delivery boundaries, with an AI order in flight.
+    let mut held = false;
+    for t in 0..if accelerated { 800 } else { 200 } {
+        if accelerated {
+            if t == 41 {
+                pending = Script::commands(&world, 40, 0);
+                assert!(!pending.is_empty());
+            }
+            let waiting = !world.sai_orders.is_empty();
+            recorder.step_at_speed(&mut world, &mut pending, if t <= 20 { 1. } else { 4. });
+            if (41..=44).contains(&t) {
+                assert_eq!(pending.is_empty(), t == 44);
+            }
+            held = waiting && t > 44 && t % 4 != 0;
+        } else {
+            recorder.step(&mut world, vec![]);
+        }
         digests.push(digest(&world));
+        if held {
+            assert!(!world.sai_orders.is_empty());
+            break;
+        }
     }
+    assert_eq!(held, accelerated);
     save(&slot, &launch, &world, &recorder, 0, &[]).unwrap();
     let save = BattleSave::read(&slot).unwrap();
     let mut world = fresh();
@@ -657,7 +688,11 @@ fn resume_export_includes_the_entire_game() {
     let path = recorder.open_restored_film(&target).unwrap().unwrap().path;
     assert!(recorder.writing());
     for _ in 0..200 {
-        recorder.step(&mut world, vec![]);
+        if accelerated {
+            recorder.step_at_speed(&mut world, &mut pending, 4.);
+        } else {
+            recorder.step(&mut world, vec![]);
+        }
         digests.push(digest(&world));
     }
     recorder.close().unwrap();
@@ -669,7 +704,13 @@ fn resume_export_includes_the_entire_game() {
         stats: recorder.stats().clone(),
         kinds: BTreeSet::new(),
     };
-    check_film(&recorded, 400);
+    if accelerated {
+        let film = check_film(&recorded, recorded.digests.len() as u32);
+        assert!(film.ticks.iter().skip(21).all(|r| r.tick % 4 == 0 || r.decrees.is_empty()));
+        assert_eq!(film.checkpoints[1].tick, 76);
+    } else {
+        check_film(&recorded, 400);
+    }
     replay_film(&path, &recorded);
     std::fs::remove_file(slot).unwrap();
     std::fs::remove_file(path.with_extension("TGI")).unwrap();

@@ -125,6 +125,9 @@ pub struct Weapon {
     /// agree across sets, but their use fractions can differ.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aspect_clips: Vec<Vec<[f32; 2]>>,
+    /// AbilityData +0x58. Keep the slot even when the owner lacks a prerequisite.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_properties: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -492,6 +495,9 @@ pub struct Def {
     /// leaves out (descriptor +0x24, `0x4F3640` -> `0x552340`). None when NULL or absent.
     #[serde(default)]
     pub required_object: Option<String>,
+    /// LairComponent reward range (ActorData +0x528 / +0x52C).
+    #[serde(default)]
+    pub lair_reward: Option<[f32; 2]>,
     /// A `[TrackInfo]` with track_type CONTINUOUS (ActorData +25C, 0x4D7450).
     #[serde(default)]
     pub continuous_tracks: bool,
@@ -1144,7 +1150,7 @@ pub(crate) mod loader {
     };
 
     pub(crate) const PC: Precision = Precision::Double53;
-    const CACHE_VERSION: &str = "aa-play-gamedata-v54";
+    const CACHE_VERSION: &str = "aa-play-gamedata-v56";
 
     fn f(bits: u32) -> f32 {
         f32::from_bits(bits)
@@ -1914,6 +1920,9 @@ pub(crate) mod loader {
             let remote = node.child("DetectionComponent").ok().flatten().and_then(|d| fx(&d, "remote_detection_range")).unwrap_or(0.0);
             def.components = aa_rules::native::finalize_detection_component_mask(def.components, 0, remote.to_bits());
         }
+        if let Ok(Some(lair)) = node.child("LairComponent") {
+            def.lair_reward = Some(pt(&lair, "reward").unwrap_or_default());
+        }
         // View: model and icons.
         if let Ok(Some(view)) = node.child("View") {
             def.portrait_ids = st(&view, "portrait_ids").filter(|id| !id.is_empty() && !id.eq_ignore_ascii_case("null"));
@@ -2538,6 +2547,7 @@ pub(crate) mod loader {
             attack_clips: a.animations.last().map(|s| s.attacks.iter().map(|b| [f(b.length_bits), f(b.use_fraction_bits)]).collect()).unwrap_or_default(),
             aspect_clips: a.animations.iter().take(a.animations.len().saturating_sub(1))
                 .map(|s| s.attacks.iter().map(|b| [f(b.length_bits), f(b.use_fraction_bits)]).collect()).collect(),
+            required_properties: a.required_properties.iter().map(|p| p.id.to_ascii_lowercase()).collect(),
         }
     }
 }

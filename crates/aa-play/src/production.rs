@@ -129,7 +129,7 @@ pub(crate) fn new_organization(world: &mut World, def: DefId, kingdom: KingdomId
 }
 
 /// 57AD30's occupied test: a living member holds `slot`.
-fn slot_member(world: &World, o: OrgId, slot: usize) -> Option<ActorId> {
+pub(crate) fn slot_member(world: &World, o: OrgId, slot: usize) -> Option<ActorId> {
     world.orgs[o as usize]
         .members
         .iter()
@@ -145,7 +145,12 @@ fn slot_member(world: &World, o: OrgId, slot: usize) -> Option<ActorId> {
 /// distances kept.
 fn member_structure(world: &mut World, o: OrgId, member_def: DefId) -> Option<ActorId> {
     let (org_def, kingdom) = (world.orgs[o as usize].def, world.orgs[o as usize].kingdom);
-    let range = world.data.def(org_def).control_range;
+    // The rectangle uses the live +AC radius. An exhausted regiment
+    // can fall outside a recruiting building's reach until it recovers.
+    let range = world.combat.org(o).map_or_else(
+        || world.data.def(org_def).control_range,
+        |_| crate::combat::control_radius(world, &world.combat, o),
+    );
     let at = crate::supply::org_position(world, o);
     let candidates = crate::movement::actors_in_tile_rectangle(world, at, range);
     let md = world.data.def(member_def);
@@ -353,6 +358,7 @@ pub fn spawn_member(world: &mut World, o: OrgId, slot: usize) -> Option<ActorId>
     }
     // 0x57CBA0's 0x524B80, after 4FACA0's Deploy.
     crate::movement::member_added(world, o, a);
+    crate::ai::rai::member_added(world, o);
     Some(a)
 }
 
@@ -398,6 +404,13 @@ pub fn quote_elements(world: &World, def: DefId, elements: Option<&[DefId]>, kin
         }
     }
     out
+}
+
+/// Test ability requirements against the same actor and kingdom properties
+/// used by research. A newly researched technology can unlock an existing slot.
+pub(crate) fn ability_enabled(world: &World, actor: ActorId, weapon: &crate::data::Weapon) -> bool {
+    let owner = native::Reader { world, building: actor };
+    weapon.required_properties.iter().all(|name| owner.has_property(name))
 }
 
 /// Technology modifiers of `kingdom` that apply to an actor with
@@ -540,6 +553,13 @@ pub(crate) fn can_afford(world: &World, kingdom: KingdomId, cost: &[f32]) -> boo
         .iter()
         .enumerate()
         .all(|(i, r)| r.kind != ResourceKind::Stockpiled || k.stockpiled.get(i).copied().unwrap_or(0.0) >= cost.get(i).copied().unwrap_or(0.0))
+}
+
+/// Recorded resource grant (0x5FA285). Despite the decree's name the
+/// adjustment goes through 0x4E2080 for every resource in registry order.
+pub fn credit_film_resources(world: &mut World, kingdom: KingdomId, amount: f32) {
+    let values = vec![amount; world.data.resources.len()];
+    credit(world, kingdom, &values, 1.0);
 }
 
 pub(crate) fn credit(world: &mut World, kingdom: KingdomId, values: &[f32], sign: f32) {
@@ -912,7 +932,9 @@ fn fulfill(world: &mut World, building: ActorId, item: &QueueItem) -> bool {
         if !world.orgs[o as usize].alive {
             return false;
         }
+        crate::movement::set_deployment_facing(world, o, direction);
         world.books.org_mut(o).elements = item.elements.clone();
+        world.books.org_mut(o).morale_before_members = true;
         let d = world.data.def(def);
         let element = |s: usize| item.elements.as_ref().and_then(|e| e.get(s).copied()).unwrap_or(d.slots[s].0);
         let slots: Vec<usize> = (0..d.slots.len()).filter(|&s| element(s) != crate::data::NO_DEF && (all || Some(s) == leader)).collect();
@@ -1027,6 +1049,58 @@ pub fn process(world: &mut World, building: ActorId) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn field_recruit_uses_the_exhausted_regiments_control_radius() {
+        use crate::data::{ActorStateDef, Def, GameData, Modifier, PropertyDef};
+        let mut data = GameData::default();
+        data.defs.push(Def { control_range: 18., ..Default::default() });
+        data.defs.push(Def { health: 100., recruited_at: vec![2], ..Default::default() });
+        data.defs.push(Def { health: 100., creation_offset: Some([0., 0.]), ..Default::default() });
+        data.actor_states.insert("mind_exhausted".into(), ActorStateDef {
+            properties: vec!["tired".into()], ..Default::default()
+        });
+        data.properties.insert("tired".into(), PropertyDef {
+            modifiers: vec![Modifier {
+                kind: "MULTIPLY".into(), attribute: Some("CONTROL_RANGE".into()), amount: -0.25,
+                ..Default::default()
+            }], ..Default::default()
+        });
+        let map = crate::map::GameMap {
+            width: 32, height: 32, cell_size: 2., flags: vec![0; 1024], ..Default::default()
+        };
+        let mut world = World::empty(data.into(), map.into(), 1);
+        let hq = world.spawn_actor(2, Some(0), glam::Vec3::new(36., 20., 0.), 0.);
+        world.orgs.push(Organization {
+            id: 0, def: 0, kingdom: 0, anchor: Vec2::splat(20.), heading: 0., members: vec![],
+            hq: None, order: Order::Idle, morale: 1., experience: 0., alive: true,
+        });
+        let mut st = std::mem::take(&mut world.combat);
+        st.prepare(&mut world);
+        world.combat = st;
+        assert_eq!(member_structure(&mut world, 0, 1), Some(hq));
+        world.combat.orgs[0].exhausted = true;
+        assert_eq!(member_structure(&mut world, 0, 1), None);
+    }
+
+    #[test]
+    fn ability_requires_research_applicable_to_its_owner() {
+        use crate::data::{Def, GameData, PropertyDef, Weapon};
+        let mut data = GameData::default();
+        data.defs.push(Def { health: 10.0, ..Default::default() });
+        data.properties.insert("payload".into(), PropertyDef {
+            required_properties: vec!["aircraft".into()], ..Default::default()
+        });
+        let mut world = World::empty(data.into(), Default::default(), 1);
+        let actor = world.spawn_actor(0, Some(0), glam::Vec3::ZERO, 0.0);
+        let weapon = Weapon { required_properties: vec!["payload".into()], ..Default::default() };
+        assert!(ability_enabled(&world, actor, &Weapon::default()));
+        assert!(!ability_enabled(&world, actor, &weapon));
+        world.books.kingdom_mut(0, 0).technologies.push("PAYLOAD".into());
+        assert!(!ability_enabled(&world, actor, &weapon));
+        world.books.actor_mut(actor).properties.push("Aircraft".into());
+        assert!(ability_enabled(&world, actor, &weapon));
+    }
 
     #[test]
     fn death_stops_research_but_refunds_only_on_wreck_removal() {

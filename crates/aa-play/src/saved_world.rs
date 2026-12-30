@@ -809,6 +809,32 @@ pub fn restore_live(
         world.books.doodad_breakable.insert(idx, crate::doodad::BreakableWords::from_saved(w));
     }
 
+    // Rebind actors before any next-fit allocations, including the
+    // off-map identities still held by a kingdom's detection memory.
+    for &(a, raw) in &ids.actor_gtids {
+        let Some(actor) = world.actor(a) else { continue };
+        // Older snapshots inferred the trailer's body timer from an
+        // unbound truck. A bound truck with no trailer means it expired.
+        if ids.trailer_gtids.is_none() && actor.on_map() && world.data.def(actor.def).trailer.is_some() {
+            continue;
+        }
+        world.ids.restore_actor(a, raw);
+    }
+    for &(a, raw) in ids.trailer_gtids.as_deref().unwrap_or_default() {
+        if world.actor_on_map(a).is_some() && world.ids.actor(a).is_some() {
+            world.ids.restore_trailer(a, raw);
+        }
+    }
+    // Preserve the identity used by queue 0 without launching another
+    // projectile or consuming another random value during restoration.
+    for p in &special_ops.pending {
+        if let Some((raw, _, _)) = p.flight
+            && let Some(&(_, def)) = ids.transient_gtids.iter().find(|&&(id, _)| id == raw)
+            && (def as usize) < world.data.defs.len()
+        {
+            world.ids.restore_transient(raw, def);
+        }
+    }
     // Bind kingdom slots in NativeIds.
     for &(k, slot) in &ids.kingdom_slots {
         world.ids.bind_kingdom(k, slot);
@@ -816,6 +842,9 @@ pub fn restore_live(
     // Restore combat state (projectiles, orgs, actors, turrets, performers, defenders, tasks).
     let target = |t: TargetRefSnapshot| t.into_target();
     let mut st = crate::combat::CombatState::default();
+    st.trailer_bombards = combat.trailer_bombards.into_iter().map(|(source, truck, at, timeout)| crate::combat::TrailerBombard {
+        source: target(source), truck, at: f32::from_bits(at), timeout: f32::from_bits(timeout),
+    }).collect();
     st.projectiles = combat
         .projectiles
         .into_iter()
@@ -844,6 +873,7 @@ pub fn restore_live(
             saved_morale_living: o.saved_morale_living,
             destroyed: o.destroyed,
             engage: o.engage.into_iter().map(|(t, priority)| crate::combat::EngageTarget { target: target(t), priority }).collect(),
+            engage_exit_pending: false,
             explicit: o.explicit.map(target),
             kill_is_move: o.kill_is_move,
             resumed_kill_is_move: o.resumed_kill_is_move,
@@ -912,6 +942,7 @@ pub fn restore_live(
         ac.initialized = a.initialized;
         ac.max_health = f32::from_bits(a.max_health_bits);
         ac.last_hit = a.last_hit.map(|(s, t)| (s, f32::from_bits(t)));
+        ac.kingdom_hit_at = a.kingdom_hit_at_bits.map(f32::from_bits);
         ac.ready_at = f32::from_bits(a.ready_at_bits);
         ac.next_think = f32::from_bits(a.next_think_bits);
         ac.queued_death = a.queued_death;
@@ -1090,10 +1121,8 @@ pub fn restore_live(
             })
         })
         .collect();
-    world.special_ops.pending = special_ops
-        .pending
-        .into_iter()
-        .map(|p| crate::special_ops::Pending::Impact {
+    for p in special_ops.pending {
+        let effect = crate::special_ops::Pending::Impact {
             kingdom: p.kingdom,
             general: p.general,
             ability: p.ability,
@@ -1106,8 +1135,17 @@ pub fn restore_live(
                     crate::special_ops::OpTarget::Actor(id)
                 }
             }),
-        })
-        .collect();
+        };
+        if let Some((id, launched_tick, bits)) = p.flight
+            && matches!(world.ids.thing(id), Some(crate::ids::Thing::Transient(_)))
+            && world.is_scheduled(Owner::Projectile(id))
+        {
+            let flight = crate::special_ops::Flight { launched_tick, remaining: f32::from_bits(bits), effect };
+            world.special_ops.flights.insert(id, flight);
+        } else {
+            world.special_ops.pending.push(effect);
+        }
+    }
     let restore_mods = |m: crate::saved_write::ModsSnapshot| crate::special_ops::Mods {
         av: f32::from_bits(m.av_bits),
         av_melee: f32::from_bits(m.av_melee_bits),
@@ -1185,7 +1223,7 @@ pub fn restore_live(
     ));
     notes.push(
         "note: private runtime internals in movement.rs (in-flight Mover paths/jobs), ids.rs \
-         (non-kingdom GTID slots), and triggers.rs (live script variables/timers) are not yet \
+         (organization and transient GTID slots), and triggers.rs (live script variables/timers) are not yet \
          exposed for snapshotting outside their owning modules"
             .to_owned(),
     );
@@ -2238,6 +2276,7 @@ fn restore_denizens(
         let behaviors = dd.organization_behaviors.iter().fold(0u32, |b, &x| b | x)
             | dd.groups.iter().fold(0u32, |b, g| b | g.behavior);
         world.books.actor_mut(a).denizen = Some(crate::books::DenizenBooks {
+            guard_intruders: Vec::new(),
             slots,
             sally: saved.sally,
             escort: saved.escort,

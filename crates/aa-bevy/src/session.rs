@@ -108,9 +108,9 @@ pub struct Battle {
     /// `crate::film_record`); none while viewing a film. Dropping it closes the
     /// film (0x770500, leaving the state). (Appended by the recording owner.)
     pub recorder: Option<aa_parity::recording::Recorder>,
-    /// Seconds to the next admin tick (Admin+0x28C, 1/16 s of real time, not
-    /// scaled by the game speed).
-    admin_clock: f32,
+    /// Local play without a recorder. Recorded battles keep the phase in
+    /// the recorder so that save/resume can restore it.
+    admin_clock: aa_play::sim::OrderClock,
     /// A LAN session runs this battle (`crate::net`): its frame driver gives
     /// the world ticks and the decrees give the commands. (Appended by the
     /// multiplayer owner.)
@@ -122,7 +122,7 @@ pub const NO_KINGDOM: KingdomId = KingdomId::MAX;
 
 impl Battle {
     pub fn new(world: World, local: KingdomId) -> Self {
-        Self { world, local, selection: Vec::new(), pending: Vec::new(), paused: false, speed: 1.0, accumulator: 0.0, frame_events: Vec::new(), trailer_samples: Default::default(), observer: false, film: None, film_events: Vec::new(), recorder: None, admin_clock: 0.0, lan: None }
+        Self { world, local, selection: Vec::new(), pending: Vec::new(), paused: false, speed: 1.0, accumulator: 0.0, frame_events: Vec::new(), trailer_samples: Default::default(), observer: false, film: None, film_events: Vec::new(), recorder: None, admin_clock: Default::default(), lan: None }
     }
 
     /// The player's kingdom (0x5C0E30): none while observing.
@@ -360,14 +360,6 @@ pub fn step_battle(time: Res<Time>, battle: Option<ResMut<Battle>>) {
         return;
     }
     battle.accumulator += time.delta_secs() * battle.speed;
-    // The admin ticks that ran (0x755290 with 0x76AEE0): every 17th a checkpoint.
-    battle.admin_clock += time.delta_secs();
-    while battle.admin_clock >= aa_play::DT {
-        battle.admin_clock -= aa_play::DT;
-        if let Some(recorder) = battle.recorder.as_mut() {
-            recorder.admin_tick();
-        }
-    }
     // Natively the world ticks on its own thread and none is dropped: the admin clock
     // (0x755290, 0x76B780) keeps the game time it owes, however long the frames take.
     // Here they share the frame: always run at least one due tick, then continue only
@@ -377,16 +369,25 @@ pub fn step_battle(time: Res<Time>, battle: Option<ResMut<Battle>>) {
     let mut steps = 0;
     while battle.accumulator >= aa_play::DT && should_step_more(steps, started.elapsed().as_secs_f32(), battle.speed) {
         battle.accumulator -= aa_play::DT;
-        let commands = std::mem::take(&mut battle.pending);
         // a film's world tick: its record, then the update (0x752AE0); the
         // viewer gives no commands (the order gate, input.rs)
         let b = &mut *battle;
         b.trailer_samples.before_step(&b.world);
         match b.film.as_mut() {
-            Some(film) => b.film_events.extend(film.step(&mut b.world)),
+            Some(film) => {
+                b.pending.clear();
+                b.film_events.extend(film.step(&mut b.world));
+            }
             None => match b.recorder.as_mut() {
-                Some(recorder) => recorder.step(&mut b.world, commands),
-                None => b.world.step(commands),
+                Some(recorder) => recorder.step_at_speed(&mut b.world, &mut b.pending, b.speed),
+                None => {
+                    b.world.ai.set_order_speed(b.speed);
+                    if b.admin_clock.before_step(b.world.clock.tick, b.speed) > 0 {
+                        b.world.step(std::mem::take(&mut b.pending));
+                    } else {
+                        b.world.step_between_orders();
+                    }
+                }
             },
         }
         let events = std::mem::take(&mut battle.world.events);

@@ -59,7 +59,6 @@
 //! (0x4D1350).
 use crate::decree::Decree;
 use crate::film::FilmDecree;
-use aa_numeric::math;
 use aa_orders::commands::CommandWire;
 use aa_orders::payload::Field;
 use aa_play::deploy::unpack_facing;
@@ -727,7 +726,7 @@ impl Mapper {
                 let Some(def) = wire.object.and_then(|o| ids.definition(o)) else {
                     return unresolved("construct object definition");
                 };
-                let facing = math::atan2(f32::from_bits(wire.auxiliary[1]), f32::from_bits(wire.auxiliary[0]));
+                let facing = unpack_facing(aux);
                 vec![Command::Construct { kingdom, units, def, at: point(wire.position), facing }]
             }
             "stop" => vec![Command::Stop { kingdom, units }],
@@ -862,22 +861,28 @@ impl Mapper {
             "sally_forth" => vec![order(units, ActorOrder::Sally { forth: true })],
             "recall" => vec![order(units, ActorOrder::Sally { forth: false })],
             "air_attack" | "air_recon" => {
-                // 0x56E797: the actor when flag bit 0 resolves it, else the point.
-                let target = match has(0).then(|| target_of(wire.word)).flatten() {
-                    Some(t) => AbilityTarget::Actor(t),
-                    None if has(2) => AbilityTarget::Point(point(wire.position)),
-                    None => return unresolved("air order target"),
-                };
-                acting(ids)
-                    .into_iter()
-                    .map(|building| {
-                        if name == "air_attack" {
-                            Command::AirAttack { kingdom, building, target }
-                        } else {
-                            Command::AirRecon { kingdom, building, target }
-                        }
-                    })
-                    .collect()
+                // 0x56E797: a regiment stays a regiment until the aircraft
+                // can choose its own target member (0x518C40).
+                let unit = has(0).then(|| ids.gtid(wire.word)).flatten();
+                if name == "air_attack" && let Some(Unit::Org(target)) = unit {
+                    vec![order(units, ActorOrder::AirAttackOrganization { target })]
+                } else {
+                    let target = match unit.and_then(|u| ids.target_actor(u)) {
+                        Some(t) => AbilityTarget::Actor(t),
+                        None if has(2) => AbilityTarget::Point(point(wire.position)),
+                        None => return unresolved("air order target"),
+                    };
+                    acting(ids)
+                        .into_iter()
+                        .map(|building| {
+                            if name == "air_attack" {
+                                Command::AirAttack { kingdom, building, target }
+                            } else {
+                                Command::AirRecon { kingdom, building, target }
+                            }
+                        })
+                        .collect()
+                }
             }
             "escort_on" => vec![order(units, ActorOrder::Escort { on: true })],
             "escort_off" => vec![order(units, ActorOrder::Escort { on: false })],
@@ -1205,6 +1210,25 @@ mod tests {
         assert_eq!(
             m.map(&decree(Decree::TellSelectedCommand(stop)), &Ids),
             Mapped::Commands(vec![Command::Stop { kingdom: 1, units: vec![Unit::Actor(30), Unit::Org(7)] }])
+        );
+    }
+
+    #[test]
+    fn air_attack_preserves_the_target_regiment_or_individual() {
+        let mut mapper = Mapper::new();
+        mapper.map(&decree(Decree::SelectionSet { slot: 13410 }), &Ids);
+        let attack = |word| decree(Decree::TellSelectedCommand(CommandWire {
+            flags: 0x41, command: Some(25), word, ..Default::default()
+        }));
+        assert_eq!(
+            mapper.map(&attack(13399), &Ids),
+            Mapped::Commands(vec![Command::Order {
+                kingdom: 1, units: vec![Unit::Actor(30)], order: ActorOrder::AirAttackOrganization { target: 7 },
+            }]),
+        );
+        assert_eq!(
+            mapper.map(&attack(13410), &Ids),
+            Mapped::Commands(vec![Command::AirAttack { kingdom: 1, building: 30, target: AbilityTarget::Actor(30) }]),
         );
     }
 

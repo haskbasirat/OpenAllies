@@ -3810,6 +3810,8 @@ pub struct ActorCombatSnapshot {
     pub initialized: bool,
     pub max_health_bits: u32,
     pub last_hit: Option<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kingdom_hit_at_bits: Option<u32>,
     pub ready_at_bits: u32,
     pub next_think_bits: u32,
     pub queued_death: bool,
@@ -3839,6 +3841,9 @@ pub struct ActorCombatSnapshot {
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct CombatSnapshot {
     pub projectiles: Vec<ProjectileSnapshot>,
+    /// Source, truck carrying the trailer, last-hit time and timeout bits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trailer_bombards: Vec<(TargetRefSnapshot, u32, u32, u32)>,
     pub orgs: Vec<OrgCombatSnapshot>,
     pub actors: Vec<ActorCombatSnapshot>,
 }
@@ -3916,6 +3921,10 @@ pub struct PendingOpSnapshot {
     pub at_bits: u32,
     pub center_bits: [u32; 2],
     pub target: Option<(bool, u32)>,
+    /// Projectile GTID, launch tick, and remaining lifetime in binary32.
+    /// Older AA_STATE files carry just the absolute impact deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flight: Option<(u32, u32, u32)>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -3990,6 +3999,9 @@ pub struct IdsSnapshot {
     pub kingdom_slots: Vec<(u32, usize)>,
     pub placed_gtids: Vec<(usize, u32)>,
     pub actor_gtids: Vec<(u32, u32)>,
+    /// Absent from older AA_STATE files, where trailer lifetime was inferred.
+    #[serde(default)]
+    pub trailer_gtids: Option<Vec<(u32, u32)>>,
     pub org_gtids: Vec<(u32, u32)>,
     pub transient_gtids: Vec<(u32, u32)>,
 }
@@ -4103,6 +4115,7 @@ impl LiveBattleState {
                 initialized: a.initialized,
                 max_health_bits: a.max_health.to_bits(),
                 last_hit: a.last_hit.map(|(s, t)| (s, t.to_bits())),
+                kingdom_hit_at_bits: a.kingdom_hit_at.map(f32::to_bits),
                 ready_at_bits: a.ready_at.to_bits(),
                 next_think_bits: a.next_think.to_bits(),
                 queued_death: a.queued_death,
@@ -4261,8 +4274,13 @@ impl LiveBattleState {
                 .special_ops
                 .pending
                 .iter()
-                .map(|p| match *p {
+                .map(|p| (p, None))
+                .chain(world.special_ops.flights.iter().map(|(&id, f)| {
+                    (&f.effect, Some((id, f.launched_tick, f.remaining.to_bits())))
+                }))
+                .map(|(p, flight)| match *p {
                     crate::special_ops::Pending::Impact { kingdom, general, ability, at, center, target } => PendingOpSnapshot {
+                        flight,
                         kingdom,
                         general,
                         ability,
@@ -4342,12 +4360,14 @@ impl LiveBattleState {
             .collect();
         let mut placed_gtids = Vec::new();
         let mut actor_gtids = Vec::new();
+        let mut trailer_gtids = Vec::new();
         let mut org_gtids = Vec::new();
         let mut transient_gtids = Vec::new();
         for (gtid, thing) in world.ids.iter() {
             match thing {
                 crate::ids::Thing::Placed(i) => placed_gtids.push((i, gtid.raw())),
                 crate::ids::Thing::Actor(a) => actor_gtids.push((a, gtid.raw())),
+                crate::ids::Thing::Trailer(a) => trailer_gtids.push((a, gtid.raw())),
                 crate::ids::Thing::Org(o) => org_gtids.push((o, gtid.raw())),
                 crate::ids::Thing::Transient(def) => transient_gtids.push((gtid.raw(), def)),
                 _ => {}
@@ -4360,6 +4380,7 @@ impl LiveBattleState {
             kingdom_slots,
             placed_gtids,
             actor_gtids,
+            trailer_gtids: Some(trailer_gtids),
             org_gtids,
             transient_gtids,
         };
@@ -4409,7 +4430,12 @@ impl LiveBattleState {
             books,
             group_offset_bits,
             doodad_breakable,
-            combat: CombatSnapshot { projectiles, orgs: org_combat, actors: actor_combat },
+            combat: CombatSnapshot {
+                projectiles,
+                trailer_bombards: world.combat.trailer_bombards.iter().map(|e| (e.source.into(), e.truck, e.at.to_bits(), e.timeout.to_bits())).collect(),
+                orgs: org_combat,
+                actors: actor_combat,
+            },
             fog,
             queues: world
                 .sched

@@ -1083,22 +1083,29 @@ fn city_capture() {
     assert_eq!(w.actors[rifle as usize].combat.target, None);
 }
 
-/// A member brought to 0 health outside combat (upkeep shortfall) dies the
-/// same way: Died, Dying -> Dead -> removed, removed from its regiment with
-/// the morale loss, no kill credit even when an enemy shot it earlier; the
-/// last member's death destroys the regiment without credit.
+/// Shortfall starts the normal death sequence without adding a new hit.
+/// As in the Kursk recording, the last enemy hit keeps its original expiry
+/// for both the member and regiment kill awards.
 #[test]
 fn shortfall_death_takes_the_death_path() {
+    // Equal riflemen award 1 XP. The additional regiment award compares
+    // the two rifle slots lost with the shooter's six slots.
+    let regiment_xp = 0.5 + 0.5 * (2.0 / 6.0);
+    check_shortfall_death(0.0, 1.0, 1.0 + regiment_xp);
+    check_shortfall_death(2.0 + DT, 0.0, 0.0);
+}
+
+fn check_shortfall_death(hit_age: f32, member_xp: f32, final_xp: f32) {
     let mut w = world_with(data());
     let org = spawn_org(&mut w, 8, 0, o(0.0, 0.0), 0.0);
     let foe = spawn_org(&mut w, 4, 1, o(200.0, 0.0), 0.0);
     step(&mut w);
     let [a, b] = [w.orgs[org as usize].members[0], w.orgs[org as usize].members[1]];
-    let morale = w.orgs[org as usize].morale;
-    // An earlier enemy hit must not turn the shortfall death into a kill.
     let shooter = w.orgs[foe as usize].members[0];
     w.combat.actors[a as usize].last_hit = Some((shooter, w.time));
     w.combat.orgs[org as usize].last_hit = Some((shooter, w.time));
+    run_until(&mut w, hit_age, |_, _| false);
+    let morale = w.orgs[org as usize].morale;
     w.actors[a as usize].health = 0.0;
     let ev = step(&mut w);
     assert!(ev.contains(&Event::Died { actor: a }));
@@ -1109,15 +1116,19 @@ fn shortfall_death_takes_the_death_path() {
     // MoraleDeathFactor 0.25 x morale_value 5, less one tick of replenish (3/s).
     let lost = morale - w.orgs[org as usize].morale;
     assert!((lost - (1.25 - 3.0 * DT)).abs() < 1e-4, "MoraleDeathFactor loss {lost}");
-    assert_eq!(w.orgs[foe as usize].experience, 0.0);
+    assert_eq!(w.orgs[foe as usize].experience, member_xp);
     w.actors[b as usize].health = -3.0;
     let ev = step(&mut w);
     assert!(ev.contains(&Event::Died { actor: b }));
     assert!(ev.contains(&Event::OrgDestroyed { org }));
     assert!(!w.orgs[org as usize].alive);
-    assert_eq!(w.orgs[foe as usize].experience, 0.0);
+    assert_eq!(w.orgs[foe as usize].experience, final_xp);
     run_until(&mut w, 3.2, |_, _| false);
     assert!(w.actors[a as usize].removed && w.actors[b as usize].removed);
+}
+
+#[test]
+fn zero_health_does_not_destroy_a_non_capturable_indestructible_building() {
     // A non-destructible building that cannot be captured stays at 0 health
     // (`5625C0`; the Comrades film's block e81 holds hp 0 for 168 ticks).
     let mut d = data();

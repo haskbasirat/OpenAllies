@@ -166,6 +166,7 @@ pub fn command(world: &mut World, command: &Command) -> Result<(), String> {
                 } else {
                     world.player_orders.current_formation.entry(o).or_insert(before);
                 }
+                crate::combat::formation_selected(world, o);
                 any = true;
             }
             if any { Ok(()) } else { Err("no organization takes this formation".into()) }
@@ -904,6 +905,14 @@ pub mod native {
             Command::AirAttack { building, target: t, .. } | Command::AirRecon { building, target: t, .. } => {
                 let c = if matches!(command, Command::AirAttack { .. }) { command::AIR_ATTACK } else { command::AIR_RECON };
                 let w = match t {
+                    // The strategic AI scores an entire regiment. Preserve
+                    // that identity if its representative changes before
+                    // delivery. A human can still aim at a specific member.
+                    AbilityTarget::Actor(a) if form == OrderForm::Computer && c == command::AIR_ATTACK => {
+                        let unit = selectable(Unit::Actor(*a));
+                        let word = gtid_of_unit(world, unit).ok_or("air strike target has no thing id")?;
+                        Wire::new(c).target(word)
+                    }
                     AbilityTarget::Actor(a) => Wire::new(c).target(target(*a)?),
                     AbilityTarget::Point(p) => Wire::new(c).at(*p),
                 };
@@ -948,6 +957,10 @@ pub mod native {
                     ActorOrder::PackOrganization => Some(Wire::new(command::PACK_ORGANIZATION)),
                     ActorOrder::HqCycle => Some(Wire::new(command::HQ_ATTACH)),
                     ActorOrder::Escort { on } => Some(Wire::new(if *on { command::ESCORT_ON } else { command::ESCORT_OFF })),
+                    ActorOrder::AirAttackOrganization { target } => {
+                        let gtid = unit_gtid(Unit::Org(*target)).ok_or("the targeted regiment has no id")?;
+                        Some(Wire::new(command::AIR_ATTACK).target(gtid).person(form, 0.0))
+                    }
                     ActorOrder::GroupBehavior { enable, boolean } => {
                         let mut w = Wire::new(if *enable { command::GROUP_BEHAVIOR_ENABLE } else { command::GROUP_BEHAVIOR_DISABLE });
                         if let Some(b) = boolean {
@@ -1197,7 +1210,9 @@ pub mod native {
         };
         let orgs = || -> Vec<OrgId> { units.iter().filter_map(|u| if let Unit::Org(o) = u { Some(*o) } else { None }).collect() };
         let target = || has(WORD).then(|| actor_at_gtid(world, w.word)).flatten();
-        let facing = math::atan2(f32::from_bits(w.auxiliary[1]), f32::from_bits(w.auxiliary[0]));
+        // Construct and Unpack share the -Y placement default for orders
+        // without direction words. Explicit +X is a real heading.
+        let facing = crate::deploy::unpack_facing(has(AUXILIARY).then(|| point(w.auxiliary)));
         let def = |index: Option<u32>| index.and_then(|i| tables.objects.get(i as usize)).and_then(|id| world.data.find(id));
         let out = match c {
             command::KILL if has(WORD) => match target() {
@@ -1293,7 +1308,6 @@ pub mod native {
                     .collect()
             }
             command::UNPACK => {
-                let facing = crate::deploy::unpack_facing(has(AUXILIARY).then(|| point(w.auxiliary)));
                 acting().into_iter().map(|truck| Command::Deploy { kingdom, truck, at: point(w.position), facing }).collect()
             }
             command::PACK => acting().into_iter().map(|building| Command::Pack { kingdom, building }).collect(),
@@ -1317,6 +1331,10 @@ pub mod native {
                 acting().into_iter().map(|building| Command::Research { kingdom, building, property: property.clone() }).collect()
             }
             command::AIR_ATTACK | command::AIR_RECON => {
+                if c == command::AIR_ATTACK && has(WORD) && let Some(crate::ids::Thing::Org(target)) = world.ids.thing(w.word) {
+                    let order = crate::orders::ActorOrder::AirAttackOrganization { target };
+                    return Ok(vec![Command::Order { kingdom, units, order }]);
+                }
                 let t = if has(WORD) { target().map(AbilityTarget::Actor) } else { Some(AbilityTarget::Point(point(w.position))) };
                 match t {
                     Some(target) => acting()
@@ -1339,6 +1357,22 @@ pub mod native {
         use crate::world::{Order, Organization};
         use glam::{Vec2, Vec3};
         use std::sync::Arc;
+
+        #[test]
+        fn construct_distinguishes_default_direction_from_explicit_east() {
+            let data = GameData {
+                by_id: [("bunker".into(), 0)].into_iter().collect(),
+                defs: vec![Def { id: "bunker".into(), ..Default::default() }],
+                ..Default::default()
+            };
+            let world = World::empty(Arc::new(data), Default::default(), 1);
+            let tables = Tables { objects: vec!["bunker".into()], ..Default::default() };
+            let wire = || Wire::new(command::CONSTRUCT).object(0).at(Vec2::splat(10.0));
+            for (order, expected) in [(wire(), -std::f32::consts::FRAC_PI_2), (wire().facing(0.0), 0.0)] {
+                let commands = decode_command(&world, &tables, 0, &order, vec![Unit::Org(0)]).unwrap();
+                assert!(matches!(commands.as_slice(), [Command::Construct { facing, .. }] if *facing == expected));
+            }
+        }
 
         #[test]
         fn human_order_wire_promotes_org_member_actor_and_round_trips() {
@@ -1424,6 +1458,13 @@ pub mod native {
             assert_eq!(move_reqs[0].0, SELECTION_SET_REQUEST);
             assert!(matches!(move_reqs[0].1.as_slice(), [Field::Thing { slot, .. }] if *slot == org_slot));
             assert_eq!(move_reqs[1].0, TELL_SELECTED_REQUEST);
+
+            let strike = Command::AirAttack { kingdom: 0, building: truck, target: AbilityTarget::Actor(truck) };
+            for (sender, expected) in [(&mut ai, org_slot), (&mut outbox, truck_slot)] {
+                let order = requests(&world, &tables, sender, &strike).unwrap();
+                let (wire, _) = Wire::read(&order[0].1, &tables).unwrap();
+                assert_eq!(wire.word as u16, expected);
+            }
         }
     }
 }

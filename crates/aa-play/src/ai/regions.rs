@@ -1,6 +1,8 @@
 //! The SAI map: regions, their neighbours and the dynamic influence analysis.
 //!
-//! Native: `KKC_SAIMap::StaticMapAnalysis` (`7ACB00`, ported exactly in
+//! Saved maps supply the region IDs, rectangles, centres and distances in
+//! TERRAIN (`7AA9B0`), shared with the movement solver. Other maps run
+//! `KKC_SAIMap::StaticMapAnalysis` (`7ACB00`, ported exactly in
 //! `aa_navigation::topology_builder`) partitions the tiles into rectangles
 //! grown from squares of `StaticMapStartingSquareSize` tiles, groups them
 //! into regions and islands, and gives every region its centre and the
@@ -25,6 +27,10 @@ use crate::map::{BLOCKED, GameMap, NOT_LAND_PASSABLE};
 use aa_numeric::math;
 use glam::Vec2;
 use std::collections::VecDeque;
+
+mod travel;
+#[cfg(test)]
+mod topology_tests;
 
 /// The SVars `7ACB00` reads (Data/Game/SVars.tgi), as the random map
 /// generator's analysis reads them.
@@ -73,7 +79,7 @@ pub struct Regions {
     pub island: Vec<u32>,
     /// The primary island (`[B3652C]+2C`, `7AA2A0`).
     pub primary: Option<u32>,
-    /// `7ACB00` built this; false for the square-block fallback.
+    /// Loaded via `7AA9B0` or built by `7ACB00`; false for square blocks.
     pub exact: bool,
     /// Number of tiles (the region area `+C`).
     pub area: Vec<u32>,
@@ -91,12 +97,14 @@ pub struct Regions {
     /// Hop counts between regions over the neighbour graph (`u16::MAX` =
     /// not connected).
     hops: Vec<u16>,
+    /// The SAI manager's route solver, shared by the players on this map.
+    routes: travel::Routes,
     /// `7AA180`: the largest rectangle's width, in tiles.
     pub max_rectangle_width: i32,
 }
 
 impl Regions {
-    /// `7ACB00` on the map's tile flags.
+    /// Use the map's saved analysis when enabled, as the movement solver does.
     pub fn build(map: &GameMap, sv: StaticSvars) -> Self {
         match Self::analyse(map, sv) {
             Some(r) => r,
@@ -138,8 +146,22 @@ impl Regions {
             max_rectangle_width: width,
         };
         let grid = StaticGrid { layout, cell_size_bits: cell.to_bits(), tiles: &tiles };
-        let a = build(&grid, &params, aa_numeric::Precision::Double53).ok()?;
-        let t = &a.topology;
+        // A saved partition can differ from a fresh analysis even with the
+        // same SVars. Preserve its region numbering and ordered neighbour
+        // tables. Generated maps use the builder's pre-merge island choice.
+        let precision = aa_numeric::Precision::Double53;
+        let generated;
+        let (t, primary) = match map.saved_topology.as_deref() {
+            Some(saved) if saved.enabled && saved.layout.width == layout.width && saved.layout.height == layout.height
+                && saved.layout.coordinate_shift == shift && !saved.regions.is_empty() =>
+            {
+                (saved, saved.post_load(&tiles, precision).ok()??.primary_island)
+            }
+            _ => {
+                generated = build(&grid, &params, precision).ok()?;
+                (&generated.topology, generated.post_load.primary_island)
+            }
+        };
         let n = t.regions.len();
         if n == 0 {
             return None;
@@ -183,7 +205,7 @@ impl Regions {
             centers,
             passable,
             island,
-            primary: a.post_load.primary_island,
+            primary,
             exact: true,
             area,
             neighbours,
@@ -193,6 +215,7 @@ impl Regions {
             height: h,
             cell,
             hops: Vec::new(),
+            routes: travel::Routes::new(t.prepare_graph().ok()?),
             max_rectangle_width: width,
         };
         regions.fill_tiles();
@@ -275,9 +298,11 @@ impl Regions {
             height: h,
             cell,
             hops: Vec::new(),
+            routes: travel::Routes::default(),
             max_rectangle_width: tiles as i32,
         };
         regions.flood_islands();
+        regions.routes = travel::Routes::for_squares(&regions);
         regions.hop_table();
         // The land island of the largest area.
         let mut size: std::collections::BTreeMap<u32, u64> = std::collections::BTreeMap::new();
@@ -391,7 +416,8 @@ impl Regions {
         let n = self.centers.len();
         u32::from(self.hops.get(a as usize * n + b as usize).copied().unwrap_or(u16::MAX))
     }
-    /// Land regions within `depth` hops of `r` (`7BB1C0`), nearest first.
+    /// Land regions in the influence graph, nearest first. For ordered
+    /// 7BB1C0 searches use the same-island route graph instead.
     pub fn within(&self, r: u32, depth: u32) -> Vec<u32> {
         let n = self.centers.len();
         if r as usize >= n {

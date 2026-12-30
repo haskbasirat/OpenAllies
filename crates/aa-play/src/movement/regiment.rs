@@ -128,6 +128,64 @@ fn move_permission_matches_the_company_cases() {
 }
 
 #[test]
+fn first_slots_keep_the_exact_direction_of_the_deploying_building() {
+    use crate::world::Organization;
+    use std::sync::Arc;
+
+    let data = GameData {
+        defs: vec![
+            Def { health: 100., ..Default::default() },
+            Def { leader_slot: Some(0), slots: vec![(0, [0.; 2]), (0, [-3., -2.8])], ..Default::default() },
+        ],
+        ..Default::default()
+    };
+    let mut world = World::empty(Arc::new(data), Arc::new(Default::default()), 1);
+    let m = world.spawn_actor(0, Some(0), glam::Vec3::ZERO, 0.);
+    world.actors[m as usize].org = Some(0);
+    world.actors[m as usize].slot = Some(0);
+    world.orgs.push(Organization {
+        id: 0, def: 1, kingdom: 0, members: vec![m], hq: None, order: Order::Idle,
+        anchor: Vec2::ZERO, heading: -std::f32::consts::FRAC_PI_2, morale: 45., experience: 0., alive: true,
+    });
+    set_deployment_facing(&mut world, 0, Vec2::NEG_Y);
+    let mut ms = std::mem::take(&mut world.movement);
+    ms.ensure(&world);
+    let rules = MoveRules::from_data(&world.data);
+    with_regiment(&mut ms, &mut world, rules, 0, |host, _| host.ensure_slots());
+    assert_eq!(ms.orgs[0].slots[1], Vec2::new(3., 2.8));
+}
+
+#[test]
+fn following_own_banner_finishes_the_move_instead_of_polling_forever() {
+    let data = GameData {
+        defs: vec![
+            Def { speed_max: 2.5, health: 100., ..Default::default() },
+            Def { leader_slot: Some(0), slots: vec![(0, [0.; 2])], control_range: 18., ..Default::default() },
+        ],
+        ..Default::default()
+    };
+    let map = crate::map::GameMap { width: 16, height: 16, cell_size: 2., flags: vec![0; 256], ..Default::default() };
+    let mut world = World::empty(data.into(), map.into(), 1);
+    let anchor = Vec2::splat(10.);
+    let leader = world.spawn_actor(0, Some(0), anchor.extend(0.), 0.);
+    world.actors[leader as usize].org = Some(0);
+    world.actors[leader as usize].slot = Some(0);
+    world.orgs.push(crate::world::Organization {
+        id: 0, def: 1, kingdom: 0, members: vec![leader], hq: None, order: Order::Idle,
+        anchor, heading: 0., morale: 45., experience: 0., alive: true,
+    });
+    command(&mut world, &Command::Follow { kingdom: 0, units: vec![Unit::Org(0)], target: leader }).unwrap();
+    let mut ms = std::mem::take(&mut world.movement);
+    let rules = MoveRules::from_data(&world.data);
+    with_regiment(&mut ms, &mut world, rules, 0, |host, arena| {
+        assert!(cm::CompanyThinkWorld::target(host, leader + 1).unwrap().unwrap().is_self);
+        host.finished(arena).unwrap();
+        assert!(!host.is_current(arena, MOVE).unwrap());
+    });
+    assert_eq!(world.orgs[0].order, Order::Idle);
+}
+
+#[test]
 fn regiment_follow_reads_the_banner_even_when_only_fractionally_offset() {
     use crate::world::Organization;
     use std::sync::Arc;
@@ -237,6 +295,45 @@ fn resting_property_refreshes_credit_on_first_grant_and_final_removal() {
     host.world.combat.actors[moving as usize].credit_terrain_dv = Some(4.0);
     host.publish_rest_and_reform(false, false);
     assert_eq!(host.world.combat.actors[moving as usize].credit_terrain_dv, None);
+}
+
+#[test]
+fn a_move_that_ends_in_the_same_tick_restarts_the_rest_timer() {
+    let data = GameData { defs: vec![
+        Def { speed_max: 2.5, health: 200., ..Default::default() },
+        Def { entrenchment_time: 30., ..Default::default() },
+    ], ..Default::default() };
+    let mut world = World::empty(data.into(), Default::default(), 1);
+    let id = world.spawn_actor(0, Some(0), glam::Vec3::ZERO, 0.);
+    world.actors[id as usize].org = Some(0);
+    world.orgs.push(crate::world::Organization {
+        id: 0, def: 1, kingdom: 0, members: vec![id], hq: None, order: Order::Idle,
+        anchor: Vec2::ZERO, heading: 0., morale: 45., experience: 0., alive: true,
+    });
+    let mut st = crate::combat::CombatState::default();
+    st.prepare(&mut world);
+    st.orgs[0].rest_since = Some(5489. * crate::DT);
+    world.combat = st;
+    world.time = 5791. * crate::DT;
+    let mut ms = MovementState::default();
+    ms.ensure(&world);
+    let rules = ms.prepare(&world);
+    with_regiment(&mut ms, &mut world, rules, 0, |host, arena| {
+        let mind = MindId(key(0));
+        let mv = host.state(MOVE).unwrap();
+        arena.mind_mut(mind).unwrap().stack.push_front(Some(mv));
+        aa_mind::World::state_changed(host, mind, arena).unwrap();
+        arena.mind_mut(mind).unwrap().stack.pop_front();
+        aa_mind::World::state_changed(host, mind, arena).unwrap();
+    });
+    let mut st = std::mem::take(&mut world.combat);
+    assert_eq!(st.orgs[0].rest_since, Some(world.time));
+    world.time = 6262. * crate::DT;
+    crate::morale::check_entrenchment(&world, &mut st, 0);
+    assert!(!st.orgs[0].entrenched);
+    world.time = 6278. * crate::DT;
+    crate::morale::check_entrenchment(&world, &mut st, 0);
+    assert!(st.orgs[0].entrenched);
 }
 
 #[test]
@@ -818,8 +915,7 @@ impl Regiment<'_> {
             if (refresh_all || !self.ms.actors.get(id as usize).is_some_and(|m| m.resting))
                 && let Some(c) = self.world.combat.actors.get_mut(id as usize)
             {
-                c.credit_speed_before_removal = None;
-                c.credit_terrain_dv = None;
+                c.reset_credit_snapshot();
             }
         }
     }
@@ -833,11 +929,13 @@ impl Regiment<'_> {
             // 0x5222E0 -> 0x52FD00: a live target with a Mover (Thing +8 bits 0 and 29
             // clear), not the regiment itself, holds the state: think again in 1 s. A
             // structure has none: the regiment is there and the state ends.
-            if let Some(t) = self.order().target {
-                if self.world.actor(t).is_some_and(|x| x.alive && !x.removed) && space::thing_flags(self.ms, self.world, t) & 0x2000_0000 == 0 {
-                    think_in(self.world, self.o, 1.0);
-                    return Ok(());
-                }
+            if let Some(t) = self.order().target
+                && self.walked_thing(t) != crate::combat::TargetRef::Org(self.o)
+                && self.world.actor(t).is_some_and(|x| x.alive && !x.removed)
+                && space::thing_flags(self.ms, self.world, t) & 0x2000_0000 == 0
+            {
+                think_in(self.world, self.o, 1.0);
+                return Ok(());
             }
             aa_mind::pop(mind, a, self)?;
             think_in(self.world, self.o, 0.0);
@@ -907,7 +1005,8 @@ impl Regiment<'_> {
         }
         let Some(leader) = self.leader() else { return };
         let def = self.world.data.def(self.world.orgs[o as usize].def);
-        let facing = facing_vector(self.world.orgs[o as usize].heading);
+        let stored = self.ms.orgs[o as usize].facing;
+        let facing = if stored == Vec2::ZERO { facing_vector(self.world.orgs[o as usize].heading) } else { stored };
         let offsets = formation_offsets(def, crate::player_orders::formation(self.world, o));
         let members = slot_members(self.world, o, offsets.len());
         let center = self.world.orgs[o as usize].anchor;
@@ -1033,7 +1132,23 @@ impl aa_mind::World for Regiment<'_> {
     }
     /// Mind +0x1A4: the view's state, and what the rest of the game reads of it.
     fn state_changed(&mut self, _: MindId, a: &mut Arena) -> aa_mind::Result<()> {
-        let resting = self.is_current(a, MOVE)? && self.follow_resting();
+        if self.world.combat.org(self.o).is_some_and(|s| s.engage_exit_pending)
+            && !self.is_current(a, fight::ENGAGE)?
+        {
+            sync_org_speeds_in(self.ms, self.world, self.o, |world| {
+                world.combat.orgs[self.o as usize].engage_exit_pending = false;
+            });
+        }
+        let moving = self.is_current(a, MOVE)?;
+        let resting = moving && self.follow_resting();
+        // A group can reorder a remaining company to its own position.
+        // The move and its return to Sleep can both occur after the
+        // morale pass. Restart the timer even if no path was dispatched.
+        if moving && !resting && self.ms.orgs[self.o as usize].resting
+            && let Some(org) = self.world.combat.orgs.get_mut(self.o as usize)
+        {
+            org.rest_since = None;
+        }
         self.world.books.org_mut(self.o).follow_resting = resting;
         let asleep = resting || self.is_current(a, SLEEP)? || self.is_current(a, fight::EXHAUSTED)?;
         let reforming = self.is_current(a, fight::REFORM)?;
@@ -1167,7 +1282,12 @@ impl cm::CompanyThinkWorld for Regiment<'_> {
         Ok(())
     }
     fn target(&mut self, id: u32) -> aa_navigation::Result<Option<cm::Target>> {
-        Ok(cm::CompanyWorld::actor_position(self, id)?.map(|position_bits| cm::Target { position_bits, is_self: false }))
+        // 0x527735 compares the resolved target with the regiment itself.
+        // A follow order carries the representative member's ID here.
+        Ok(cm::CompanyWorld::actor_position(self, id)?.map(|position_bits| cm::Target {
+            position_bits,
+            is_self: self.walked_thing(id - 1) == crate::combat::TargetRef::Org(self.o),
+        }))
     }
     /// Mind +0x140 `0x521F90`.
     fn target_lost(&mut self, id: u32) -> aa_navigation::Result<()> {
@@ -1252,7 +1372,7 @@ impl cm::CompanyThinkWorld for Regiment<'_> {
     fn solve(&mut self, path: &mut OwnedPath, request: cm::SolveRequest) -> aa_navigation::Result<bool> {
         let leader = self.leader().ok_or_else(|| nav("no leader"))?;
         let class = mover_class(def_of(self.world, leader));
-        let max_speed = max_speed(&mut self.ms.speeds, self.world, leader);
+        let max_speed = route::terrain_cost_speed(self.ms, self.world, leader);
         let ignore = self.path_ignore(request.ignore_target);
         if let Some(query) = route::query_of(self.ms, self.world, leader, ignore, request.query_word28) {
             let penalty = self.rules.path.terrain_change_penalty;
@@ -1380,6 +1500,104 @@ impl Regiment<'_> {
         let speed = self.order().speed.to_bits();
         element::give_owned_path(self.ms, self.world, rules, id, path, mode, speed);
     }
+}
+
+#[cfg(test)]
+fn two_grouped_regiments() -> (World, MovementState, MoveRules) {
+    use crate::{orders::ActorOrder, world::{Command, Organization}};
+    use std::sync::Arc;
+
+    let data = GameData {
+        defs: vec![
+            Def { speed_max: 3., health: 100., ..Default::default() },
+            Def { leader_slot: Some(0), slots: vec![(0, [0.; 2])], control_range: 18., ..Default::default() },
+        ],
+        ..Default::default()
+    };
+    let mut world = World::empty(Arc::new(data), Arc::default(), 2);
+    for o in 0..2 {
+        let anchor = Vec2::new(6. + o as f32, 6.);
+        let member = world.spawn_actor(0, Some(0), anchor.extend(0.), 0.);
+        world.actors[member as usize].org = Some(o);
+        world.actors[member as usize].slot = Some(0);
+        world.orgs.push(Organization {
+            id: o, def: 1, kingdom: 0, members: vec![member], hq: None, order: Order::Idle,
+            anchor, heading: 0., morale: 45., experience: 0., alive: true,
+        });
+    }
+    let mut ms = MovementState::default();
+    ms.ensure(&world);
+    let rules = ms.prepare(&world);
+    ensure(&mut ms, &mut world, 1);
+    crate::orders::command(&mut world, &Command::Order {
+        kingdom: 0, units: vec![Unit::Org(0), Unit::Org(1)], order: ActorOrder::GroupFormed,
+    }).unwrap();
+    (world, ms, rules)
+}
+
+#[test]
+fn rout_detaches_the_regiment_before_its_first_retreat_move() {
+    let (mut world, mut ms, rules) = two_grouped_regiments();
+    let mut combat = std::mem::take(&mut world.combat);
+    combat.prepare(&mut world);
+    world.combat = combat;
+    assert!(crate::orders::group::in_group(&world, Unit::Org(1)));
+    assert!(fight::morale_reaction(&mut ms, &mut world, rules, 1, false));
+    assert!(!crate::orders::group::in_group(&world, Unit::Org(1)));
+    assert!(crate::orders::group::in_group(&world, Unit::Org(0)));
+}
+
+#[test]
+fn sleeping_regiment_wakes_its_idle_group_after_another_member_leaves() {
+    use crate::scheduler::Owner as Scheduled;
+    use aa_mind::cai_sleep::SleepThinkWorld;
+
+    let (mut world, mut ms, rules) = two_grouped_regiments();
+    let key = *world.orders.groups.live.keys().next().unwrap();
+    crate::orders::group::leave(&mut world, Unit::Org(0));
+    world.unschedule(Scheduled::Group(key));
+    with_regiment(&mut ms, &mut world, rules, 1, |host, a| {
+        assert!(!host.resume_pending(aa_mind::MindId(ORG | 1), a).unwrap());
+    });
+    assert!(world.is_scheduled(Scheduled::Group(key)));
+}
+
+#[test]
+fn sleeping_regiment_recalls_an_attached_member_with_a_target() {
+    use crate::world::Organization;
+    use aa_mind::cai_sleep::SleepThinkWorld;
+    use std::sync::Arc;
+
+    let data = GameData {
+        defs: vec![
+            Def { speed_max: 3., health: 100., ..Default::default() },
+            Def { leader_slot: Some(0), slots: vec![(0, [0.; 2])], control_range: 18., ..Default::default() },
+        ],
+        ..Default::default()
+    };
+    let map = crate::map::GameMap { width: 32, height: 32, cell_size: 2., flags: vec![0; 1024], ..Default::default() };
+    let mut world = World::empty(Arc::new(data), Arc::new(map), 2);
+    let id = world.spawn_actor(0, Some(0), Vec2::splat(6.).extend(0.), 0.);
+    let enemy = world.spawn_actor(0, Some(1), Vec2::splat(2.).extend(0.), 0.);
+    let actor = &mut world.actors[id as usize];
+    actor.org = Some(0);
+    actor.slot = Some(0);
+    actor.combat.target = Some(enemy);
+    let anchor = Vec2::splat(14.);
+    world.orgs.push(Organization {
+        id: 0, def: 1, kingdom: 0, members: vec![id], hq: None, order: Order::Idle,
+        anchor, heading: 0., morale: 45., experience: 0., alive: true,
+    });
+    let mut ms = MovementState::default();
+    ms.ensure(&world);
+    let rules = ms.prepare(&world);
+    ensure(&mut ms, &mut world, 0);
+    element::ensure_mind(&mut ms, &mut world, id);
+    with_regiment(&mut ms, &mut world, rules, 0, |host, a| {
+        let sleep = host.state(SLEEP).unwrap();
+        host.sleep_522f60(sleep, a).unwrap();
+    });
+    assert_eq!(element::move_destination(&ms, id), Some(bits(anchor)));
 }
 
 #[test]
@@ -1666,7 +1884,13 @@ impl cai_sleep::SleepThinkWorld for Regiment<'_> {
         Ok(false)
     }
     fn resume_pending(&mut self, _: MindId, a: &mut Arena) -> aa_mind::Result<bool> {
-        fight::resume_order(self, a)
+        if fight::resume_order(self, a)? {
+            return Ok(true);
+        }
+        // Sleep also runs 0x52BF30. When the queue is empty, 0x52BFF5
+        // wakes a finished group even if its leader has since left.
+        crate::orders::group::finish_group_commands(self.world, Unit::Org(self.o), a);
+        Ok(false)
     }
     fn organization_flag310(&mut self, _: MindId, _: &Arena) -> aa_mind::Result<bool> {
         Ok(false)
@@ -1689,8 +1913,8 @@ impl cai_sleep::SleepThinkWorld for Regiment<'_> {
         Ok(self.world.books.minds.byte(key(self.o), SLEEP_BYTE10) != 0)
     }
     /// `0x522F60`: +0x14 counts it; each member `0x522890(member, +0x18)`, but for the
-    /// unit of a current Unpack (Mind +0x28C, `0x570650`). A member a building or a
-    /// truck (no Mind to order) or one fighting (`crate::combat`'s, rendition) is left.
+    /// unit of a current Unpack (Mind +0x28C, `0x570650`). A member's own combat
+    /// target does not prevent its regiment from calling it back into formation.
     fn sleep_522f60(&mut self, _: StateId, a: &mut Arena) -> aa_mind::Result<()> {
         let count = self.word(SLEEP_COUNT14).wrapping_add(1);
         self.set_word(SLEEP_COUNT14, count);
@@ -1710,7 +1934,7 @@ impl cai_sleep::SleepThinkWorld for Regiment<'_> {
             if unpacking && Some(m) == leader {
                 continue;
             }
-            if def_of(self.world, m).speed_max <= 0.0 || self.world.actors[m as usize].combat.target.is_some() {
+            if def_of(self.world, m).speed_max <= 0.0 {
                 continue;
             }
             self.member_command(m, flag, a)?;
@@ -1776,6 +2000,10 @@ impl cai_thinks::stack_action::ActionWorld for Regiment<'_> {
         let [x, y, dx, dy, speed] = action.words18_28;
         match action.ordinal {
             cai_thinks::stack_action::UNPACK_ACTION => Ok(element::begin_unpack_in(self.ms, self.world, self.rules, receiver, vec2([x, y]), a)),
+            cai_thinks::stack_action::REPAIR_ACTION => {
+                let Some(target) = fight::resolve(self, action.word10)? else { return Ok(false) };
+                element::fight::repair_in(self.ms, self.world, self.rules, receiver, target, action.byte30 != 0, a)
+            }
             cai_thinks::stack_action::MOVE_ACTION => {
                 element::deliver_move(self.ms, self.world, self.rules, receiver, [x, y], speed, [dx, dy], a);
                 Ok(true)
@@ -1931,7 +2159,8 @@ impl regiment_update::BaseWorld for Update<'_, '_> {
     fn mind_virtual1a8(&mut self, _: MindId) -> aa_mind::Result<()> {
         Ok(())
     }
-    fn timed_list_4d37e0(&mut self, _: OrgId) -> aa_mind::Result<()> {
+    fn timed_list_4d37e0(&mut self, o: OrgId) -> aa_mind::Result<()> {
+        crate::combat::bombard_mind_update(self.host.world, crate::combat::TargetRef::Org(o));
         Ok(())
     }
 }

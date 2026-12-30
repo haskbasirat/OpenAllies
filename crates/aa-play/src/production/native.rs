@@ -238,9 +238,9 @@ pub(super) fn store(world: &mut World, building: ActorId, queue: &Queue, extras:
 }
 
 /// The queue context: GWorld+0xE0 (the begin time 0x589420 / 0x589F90
-/// read), the tick step, no instant production, PC53.
+/// read), the tick step, the recorded NoWait switch (0x588D68), PC53.
 pub(super) fn context(world: &World) -> Context {
-    Context { now_bits: world.clock.begin.0, delta_bits: world.clock.step.0, instant_production: false, precision: PRECISION }
+    Context { now_bits: world.clock.begin.0, delta_bits: world.clock.step.0, instant_production: world.film_no_wait, precision: PRECISION }
 }
 
 /// Run `f` on `building`'s queue with its host; the queue goes back to the
@@ -570,7 +570,7 @@ impl Reader<'_> {
     }
     /// The building's properties (definition, map) contain `name`, or a
     /// technology the kingdom applies to it.
-    fn has_property(&self, name: &str) -> bool {
+    pub(super) fn has_property(&self, name: &str) -> bool {
         let a = &self.world.actors[self.building as usize];
         let d = self.world.data.def(a.def);
         let extra = self.world.books.actor(self.building).map_or(&[][..], |b| b.properties.as_slice());

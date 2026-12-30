@@ -132,6 +132,19 @@ impl Selecting {
         self.drag = None;
         self.box_candidates.clear();
     }
+
+    /// A short click can arrive as both edges in one frame. Check release
+    /// even on the first frame so a later click cannot finish this move.
+    fn right_facing(&mut self, b: &mut Battle, issued: &mut Issued, marks: &mut PointVfx, f: FacingDrag, released: bool) {
+        if !released {
+            self.facing = Some(f);
+            return;
+        }
+        self.facing = None;
+        let aim = if f.dragging { f.aim } else { Vec2::ZERO };
+        debug!("order: default at {:?}, direction {aim:?}", f.at);
+        send_point_hot(b, issued, marks, f.at, Some(aim), f.alt, f.queue);
+    }
 }
 
 #[test]
@@ -1494,9 +1507,10 @@ pub fn battle_input(
                 }
             }
         }
-        sel.facing = Some(f);
         // 0x6886B0 -> 0x6210B0: flag 8 with the direction, or zero without a drag
-        if f.left && front.pointer.left_released {
+        if !f.left {
+            sel.right_facing(&mut b, &mut issued, &mut marks, f, front.pointer.right_released);
+        } else if front.pointer.left_released {
             sel.facing = None;
             sel.armed = None;
             let aim = if f.dragging { f.aim } else { Vec2::ZERO };
@@ -1513,11 +1527,8 @@ pub fn battle_input(
                     b.pending.push(Command::Hot { kingdom: local, units, command: Some(command), target: None, at: Some(f.at), aux: Some(aim), alt: false, queue: f.queue });
                 }
             }
-        } else if !f.left && front.pointer.right_released {
-            sel.facing = None;
-            let aim = if f.dragging { f.aim } else { Vec2::ZERO };
-            debug!("order: default at {:?}, direction {aim:?}", f.at);
-            send_point_hot(&mut b, &mut issued, &mut marks, f.at, Some(aim), f.alt, f.queue);
+        } else {
+            sel.facing = Some(f);
         }
     } else if front.pointer.right_pressed && !front.pointer_over_ui {
         if sel.armed.is_some() || sel.drag.is_some() {
@@ -1578,7 +1589,8 @@ pub fn battle_input(
                 } else if let (Some(g), Some(c)) = (ray.and_then(|r| ground_hit(&b, r)).map(|g| g.truncate()), cursor) {
                     if takes_direction(&b) {
                         // 0x620A90 -> 0x621230: the state holds it
-                        sel.facing = Some(FacingDrag { at: g, alt, queue: add, press: c, dragging: false, aim: Vec2::ZERO, left: false, command: None });
+                        let f = FacingDrag { at: g, alt, queue: add, press: c, dragging: false, aim: Vec2::ZERO, left: false, command: None };
+                        sel.right_facing(&mut b, &mut issued, &mut marks, f, front.pointer.right_released);
                     } else {
                         // 0x620A51: at once, then the marker. A lone own structure's is
                         // set_rally_point (16, 0x14 and no direction).
@@ -1783,6 +1795,48 @@ pub struct InputPlugin;
 mod selection_tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn right_click_and_held_drag_each_send_one_move_on_release() {
+        // MoverComponent and ElementComponent give the actor a directional Move.
+        let mover = aa_play::Def { components: (1 << 3) | (1 << 8), health: 10., speed_max: 2., ..Default::default() };
+        let data = aa_play::GameData { defs: vec![mover], ..Default::default() };
+        let map = aa_play::GameMap {
+            width: 32, height: 32, cell_size: 1., heights: vec![0.; 33 * 33], flags: vec![0; 32 * 32],
+            ..Default::default()
+        };
+        let mut world = aa_play::World::empty(Arc::new(data), Arc::new(map), 1);
+        let actor = world.spawn_actor(0, Some(0), Vec3::new(4., 4., 0.), 0.);
+        let mut battle = Battle::new(world, 0);
+        battle.selection.push(Unit::Actor(actor));
+        assert!(takes_direction(&battle));
+
+        let mut sel = Selecting::default();
+        let mut issued = Issued::default();
+        let mut marks = PointVfx::default();
+        let click = FacingDrag {
+            at: Vec2::new(12., 9.), alt: false, queue: true, press: Vec2::new(120., 90.),
+            dragging: false, aim: Vec2::ZERO, left: false, command: None,
+        };
+        // Both edges in this frame: no drag can leak into the next order.
+        sel.right_facing(&mut battle, &mut issued, &mut marks, click, true);
+        assert!(sel.facing.is_none());
+        assert!(matches!(battle.pending.as_slice(), [Command::Hot { at: Some(at), aux: Some(aim), queue: true, .. }]
+            if *at == click.at && *aim == Vec2::ZERO));
+        assert_eq!(marks.requests.len(), 1);
+        assert_eq!(marks.requests[0].at, click.at);
+
+        let press = FacingDrag { at: Vec2::new(21., 16.), queue: false, ..click };
+        sel.right_facing(&mut battle, &mut issued, &mut marks, press, false);
+        assert_eq!(battle.pending.len(), 1);
+        let drag = FacingDrag { dragging: true, aim: Vec2::Y, ..sel.facing.unwrap() };
+        sel.right_facing(&mut battle, &mut issued, &mut marks, drag, true);
+        assert!(sel.facing.is_none());
+        assert!(matches!(battle.pending.as_slice(), [_, Command::Hot { at: Some(at), aux: Some(aim), queue: false, .. }]
+            if *at == press.at && *aim == Vec2::Y));
+        assert_eq!(marks.requests.len(), 2);
+        assert_eq!(marks.requests[1].at, press.at);
+    }
 
     #[test]
     fn modified_double_click_and_group_recall_use_living_regiments() {

@@ -16,8 +16,7 @@
 //!
 //! Renditions, labelled: the class priority `+7C` is `Bind::class_priority` over the
 //! goal's fields (the curve `7ACF90` is `goals::cv_curve`); `+6C` (`7C9E90`, the hostile
-//! static on the route that gets an attack flare) is not played; travel time is the straight
-//! line over the speed where `7A1C10` asks the route; UNPACK takes no actor from pool 1 here,
+//! static on the route that gets an attack flare) is not played; UNPACK takes no actor from pool 1 here,
 //! its truck is its key.
 use super::data;
 use super::goals::{Assign, Ctx, Goal, Key, airfields, bombard_range, bombards, cv_curve, effective_cv};
@@ -54,7 +53,7 @@ fn category(g: &Goal) -> u32 {
     match g.kind {
         data::ATTACK_REGION | data::DEFEND_REGION => 2,
         data::EXPLORE if g.explore == Some(2) => 15,
-        data::EXPLORE => 1,
+        data::EXPLORE | data::CONSTRUCT => 1,
         data::REPAIR => 3,
         data::BOMBARD => 12,
         data::AIR_ATTACK => 13,
@@ -75,6 +74,69 @@ struct Bind<'a, 'b, 'w> {
 }
 
 impl Bind<'_, '_, '_> {
+    /// The linked attack score sums the benefit over all covered goals.
+    /// Two anchors covering exactly the same goals are indistinguishable
+    /// in that sum. For a fresh, single-regiment assignment break the tie
+    /// with its direct priority, including travel. This is an inference
+    /// from the recorded choices.
+    fn break_attack_ties(&mut self, ctl: &mut Controller, previous: &BTreeMap<usize, usize>) -> Result<()> {
+        let mut roster = std::mem::take(&mut self.roster);
+        let mut s = State { ctl, roster: &mut roster };
+        let result = self.rank_anchors(&mut s, previous);
+        self.roster = roster;
+        result
+    }
+
+    fn rank_anchors(&mut self, s: &mut State<'_>, previous: &BTreeMap<usize, usize>) -> Result<()> {
+        let mut assigned = std::collections::BTreeSet::new();
+        for i in 0..self.goals.len() {
+            let id = i as GoalId;
+            if !self.goals[i].attack || s.ctl.goal(id)?.status != 2 || s.roster.goal_list(id)?.count != 1 {
+                continue;
+            }
+            let actors = s.roster.goal_list(id)?.actors();
+            let [Some(actor)] = actors.as_slice() else { continue };
+            let actor = *actor;
+            if previous.contains_key(&(actor as usize)) || self.committed(actor, i) || !assigned.insert(actor) {
+                continue;
+            }
+            let group = self.linked(i);
+            if group.len() < 2 || group.iter().any(|&j| j != i && self.goals[j].sum_cv > 0.) {
+                continue;
+            }
+            let alternatives: Vec<_> = group.iter().copied().filter(|&j| {
+                j != i && self.goals[j].attack
+                    && s.ctl.goal(j as GoalId).is_ok_and(|g| g.status == 2)
+                    && s.roster.goal_list(j as GoalId).is_ok_and(|list| list.count == 0)
+                    && self.can_serve(s, actor, j as GoalId, false) && self.linked(j) == group
+            }).collect();
+            if alternatives.is_empty() {
+                continue;
+            }
+            // Exclude the current allocation from the other anchors' linked
+            // strength while pricing a move, so the regiment counts once.
+            let mut winner = id;
+            let mut best = goal_base::priority_with_actors(self, s, id, None, None, P)?;
+            for j in alternatives {
+                let cv = std::mem::take(&mut self.goals[i].sum_cv);
+                let value = goal_base::priority_with_actors(self, s, j as GoalId, Some(actor), None, P);
+                self.goals[i].sum_cv = cv;
+                let value = value?;
+                if value.compare(&best).is_gt() {
+                    best = value;
+                    winner = j as GoalId;
+                }
+            }
+            if winner != id {
+                AssignWorld::remove_actor(self, s, id, Some(actor), Resources::Null, false, true, false)?;
+                AssignWorld::add_actor(self, s, winner, Some(actor), Resources::Null, true, true)?;
+                let residual = goal_base::priority_with_actors(self, s, id, None, None, P)?;
+                s.ctl.goal_mut(id)?.current = residual.store_f32().map_err(|e| aa_mind::Error::World(format!("{e}")))?;
+            }
+        }
+        Ok(())
+    }
+
     fn org(&self, a: Id) -> Option<usize> {
         (a < AIR).then_some(a as usize)
     }
@@ -107,7 +169,10 @@ impl Bind<'_, '_, '_> {
         let actors = || list.iter().flatten().copied().filter(|a| Some(*a) != remove).chain(add);
         let delta = add.map_or(0.0, |a| self.cv_of(gi, a)) - remove.map_or(0.0, |a| self.cv_of(gi, a));
         match g.kind {
-            data::ATTACK_REGION | data::DEFEND_REGION => cv_curve(c.ego, g.base, g.sum_cv + delta + self.linked_cv(gi) + g.static_cv, g.target_cv, g.max_cv, g.attack, g.allied_cv),
+            data::ATTACK_REGION | data::DEFEND_REGION => {
+                let positions = actors().filter_map(|a| self.org(a)).map(|o| c.view.orgs[o].pos);
+                g.combat_priority(c.ego, g.sum_cv + delta + self.linked_cv(gi), positions)
+            }
             data::EXPLORE => {
                 if actors().next().is_none() {
                     return 0.0;
@@ -127,10 +192,29 @@ impl Bind<'_, '_, '_> {
                 if bc > 0.0 { g.base * (g.sum_cv + delta) / bc } else { 0.0 }
             }
             data::AIR_ATTACK => {
-                if actors().next().is_some() {
-                    g.base
+                // 7C55B0 gives the first flight full base priority, then
+                // discounts each additional plane's marginal contribution.
+                let n = actors().count();
+                if n == 0 {
+                    return 0.0;
+                }
+                let air = &c.ego.air;
+                let max = air.extra_planes_multiplier_max;
+                let decay = math::powi(air.extra_planes_multiplier_per_plane, (n - 1) as i32);
+                g.base * (max - (max - 1.0) * decay)
+            }
+            data::CONSTRUCT => {
+                let Key::Construct(_, def) = g.key else { return 0. };
+                let Some(cv) = super::goals::construction::crew_cv(c, def, actors().filter_map(|id| self.org(id))) else {
+                    return 0.;
+                };
+                // 7C1BC0 establishes the escort target. The intermediate
+                // weighting in 7C16F0 is still an estimate using this
+                // profile's offensive curve up to that target.
+                if g.target_cv > 0. {
+                    cv_curve(c.ego, g.base, cv, g.target_cv, g.target_cv, true, 0.)
                 } else {
-                    0.0
+                    g.base
                 }
             }
             // 7A3210 -> 7A31A0, with n actors: base * (max - (max - 1) / 2^(n - 1)).
@@ -149,7 +233,13 @@ impl Bind<'_, '_, '_> {
     /// goal type's case.
     fn can_serve(&self, s: &State<'_>, a: Id, goal: GoalId, flag: bool) -> bool {
         let g = &self.goals[goal as usize];
-        let Some(o) = self.org(a) else { return true };
+        // 7A25F0: aircraft bypass ground travel, but still need the
+        // requested ability. Goal trading also visits actors outside this
+        // goal's pool. A recon flight cannot replace a bomber or vice versa.
+        let Some(o) = self.org(a) else {
+            let cat = category(g);
+            return cat != NO_CATEGORY && s.roster.actor(Some(a)).is_ok_and(|x| x.categories & (1 << cat) != 0);
+        };
         let ov = &self.c.view.orgs[o];
         if ov.routing {
             return false;
@@ -173,6 +263,15 @@ impl Bind<'_, '_, '_> {
             return false;
         }
         match g.kind {
+            // 7A25F0 case 9: combat escorts become eligible only after
+            // the goal has a builder for its chosen definition.
+            data::CONSTRUCT => {
+                let Key::Construct(_, def) = g.key else { return false };
+                super::goals::construction::can_build(self.c, o, def)
+                    || (!self.c.ego.construction.disable_defense && ov.cv > 0.
+                        && s.roster.goal_list(goal).is_ok_and(|l| l.actors().iter().flatten()
+                            .any(|&id| self.org(id).is_some_and(|i| super::goals::construction::can_build(self.c, i, def)))))
+            }
             data::EXPLORE if !flag => s.roster.goal_list(goal).is_ok_and(|l| l.actors().iter().flatten().all(|x| *x == a)),
             data::BOMBARD => self.range[o] > 0.0 && ov.pos.distance(g.target) <= self.range[o],
             _ => true,
@@ -189,6 +288,7 @@ impl Bind<'_, '_, '_> {
         }
         let state = self.player.rai.states.get(&ov.id).map(|s| s.kind);
         match g.kind {
+            data::CONSTRUCT => g.target_actor.is_some() && matches!(g.key, Key::Construct(_, d) if super::goals::construction::can_build(self.c, o, d)),
             data::ATTACK_REGION | data::DEFEND_REGION => state == Some(StateKind::Attack) && self.c.regions.hops(self.c.region_of(ov.pos), g.region) as i32 <= self.c.ego.attack_commit_distance,
             data::RECOVER => state.is_none() || state == Some(StateKind::Recover),
             _ => false,
@@ -254,11 +354,9 @@ impl GoalBaseWorld for Bind<'_, '_, '_> {
         Ok(actor >= AIR)
     }
     fn travel_time(&mut self, _: &mut State<'_>, actor: Id, location: u32) -> Result<Binary> {
-        let t = self.org(actor).map_or(0.0, |o| {
-            let ov = &self.c.view.orgs[o];
-            self.c.travel_time(ov.pos, self.goals[location as usize].target, ov.speed)
-        });
-        b(t)
+        let Some(o) = self.org(actor) else { return b(0.0) };
+        let ov = &self.c.view.orgs[o];
+        self.c.regions.travel_time(self.c.region_of(ov.pos), self.goals[location as usize].region, ov.speed)
     }
     fn modifiers(&mut self, _: &mut State<'_>, goal_type: u32) -> Result<Option<Vec<u32>>> {
         let n = self.c.ego.goal(goal_type as usize).preferences.len() as u32;
@@ -332,10 +430,19 @@ impl AssignWorld for Bind<'_, '_, '_> {
     /// `7C54D0`): an actor. Without a pool it does not matter.
     fn satisfied(&mut self, s: &mut State<'_>, goal: GoalId) -> Result<bool> {
         let gi = goal as usize;
+        if let Key::Construct(r, def) = self.goals[gi].key {
+            use super::goals::construction::{crew_cv, escort_target};
+            let list = s.roster.goal_list(goal)?.actors();
+            let crew = list.iter().flatten().filter_map(|&id| self.org(id));
+            return Ok(crew_cv(self.c, def, crew).is_some_and(|cv| f64::from(cv) >= escort_target(self.c, r)));
+        }
+        // 7C5220 reads +40, but its linked CV bookkeeping differs from
+        // our dynamic sum. Keep the existing cap until transfers match.
         Ok(if self.goals[gi].combat() { self.goals[gi].sum_cv + self.linked_cv(gi) >= self.goals[gi].max_cv } else { s.roster.goal_list(goal)?.count > 0 })
     }
-    fn expired(&mut self, _: &mut State<'_>, _goal: GoalId) -> Result<bool> {
-        Ok(false)
+    fn expired(&mut self, _: &mut State<'_>, goal: GoalId) -> Result<bool> {
+        // 7A9155 and 7A7E35 both check expiry before reserving funds.
+        Ok(self.goals[goal as usize].retiring)
     }
     fn swap_value(&mut self, s: &mut State<'_>, goal: GoalId, gained: Option<Id>, lost: Option<Id>) -> Result<Binary> {
         goal_base::swap_value(self, s, goal, gained, lost, true, P)
@@ -418,8 +525,8 @@ impl EngineWorld for Bind<'_, '_, '_> {
     fn goal_type(&mut self, goal: GoalId, _: &mut Controller) -> Result<u32> {
         Ok(self.goals[goal as usize].kind as u32)
     }
-    fn expired(&mut self, _goal: GoalId, _: &mut Controller) -> Result<bool> {
-        Ok(false)
+    fn expired(&mut self, goal: GoalId, _: &mut Controller) -> Result<bool> {
+        Ok(self.goals[goal as usize].retiring)
     }
     fn destroy(&mut self, _goal: GoalId, _: &mut Controller) -> Result<()> {
         Ok(())
@@ -456,6 +563,9 @@ impl EngineWorld for Bind<'_, '_, '_> {
 fn mask(c: &Ctx<'_, '_>, o: usize) -> u64 {
     let ov = &c.view.orgs[o];
     let mut m = 0u64;
+    if ov.owner == c.view.me && ov.speed > 0. && ov.builder {
+        m |= (1 << 1) | (1 << 7);
+    }
     if ov.owner == c.view.me && ov.military {
         m |= 1 << 1;
         if ov.cv > 0.0 {
@@ -539,6 +649,7 @@ pub(super) fn select(c: &Ctx<'_, '_>, player: &Player, goals: &mut [Goal], air_o
     let mut held: Vec<(usize, Vec<usize>)> = Vec::new();
     for (gi, g) in goals.iter_mut().enumerate() {
         g.actors.clear();
+        g.airfields.clear();
         g.sum_cv = 0.0;
         g.sum_travel = 0.0;
         g.pref_add = 0.0;
@@ -621,7 +732,8 @@ pub(super) fn select(c: &Ctx<'_, '_>, player: &Player, goals: &mut [Goal], air_o
             }
         }
         bind.roster = roster;
-        engine::select_goals(&mut ctl, &economy, &mut bind, P)
+        engine::select_goals(&mut ctl, &economy, &mut bind, P)?;
+        bind.break_attack_ties(&mut ctl, &owner)
     })();
     let failed = outcome.is_err();
     if let Err(e) = outcome {
@@ -636,6 +748,16 @@ pub(super) fn select(c: &Ctx<'_, '_>, player: &Player, goals: &mut [Goal], air_o
         let current = |id: GoalId| ctl.goal(id).map_or(0.0, |s| f32::from_bits(s.current));
         execution_order(&ctl, current).into_iter().map(|id| id as usize).filter(|&gi| goals.get(gi).is_some_and(|g| g.base > 0.0)).collect()
     };
+    // The priority pass on the next think visits the lists in their
+    // actual controller order. Unassigned air and bombard targets can
+    // persist even when there is no actor to execute their orders.
+    if !failed {
+        for bucket in &ctl.buckets {
+            for (rank, &id) in bucket.lists.iter().flatten().flatten().enumerate() {
+                goals[id as usize].bucket_rank = Some(rank);
+            }
+        }
+    }
     let mut holding = BTreeMap::new();
     for (gi, g) in goals.iter_mut().enumerate() {
         let id = gi as GoalId;
@@ -650,9 +772,9 @@ pub(super) fn select(c: &Ctx<'_, '_>, player: &Player, goals: &mut [Goal], air_o
         let mut kept = Vec::new();
         for a in list.into_iter().flatten() {
             if a >= RECON {
-                g.airfield = recons.get((a - RECON) as usize).copied();
+                g.airfields.extend(recons.get((a - RECON) as usize).copied());
             } else if a >= AIR {
-                g.airfield = fields.get((a - AIR) as usize).copied();
+                g.airfields.extend(fields.get((a - AIR) as usize).copied());
             } else {
                 kept.push(a as usize);
             }

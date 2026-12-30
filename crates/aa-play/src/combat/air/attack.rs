@@ -12,7 +12,7 @@
 //! mana (7) and recharge (8) outcomes for these abilities.
 use super::*;
 use aa_mind::uai_thinks::aai_attack;
-use aa_numeric::math;
+use aa_movement::Result as MoveResult;
 
 /// [9FBDB8] 0.5, [9FD47C] -0.5, [A326B8] 1.75, [A326BC] 0.9.
 const HALF: f32 = 0.5;
@@ -35,15 +35,27 @@ impl Host<'_> {
     /// 0x4D4FF0(target, 1, 0) on an aircraft: 0 when one of its abilities
     /// may target it (its target filter), else 1.
     pub(super) fn relation_of(&self, a: ActorId, target: ActorId) -> i32 {
+        // Bodies retain their GTID until removal. Reject an existing corpse
+        // here so the attack Think can pick another member of the regiment
+        // before trying to release a weapon.
+        if !crate::combat::alive(self.world, target) {
+            return 1;
+        }
         let st = &self.world.combat;
         let def = self.def(a);
-        let usable = st.extras.is_some() && def.weapons.iter().any(|w| crate::combat::admits(self.world, st, a, w, target));
+        let usable = st.extras.is_some() && def.weapons.iter().any(|w| {
+            crate::production::ability_enabled(self.world, a, w) && crate::combat::admits(self.world, st, a, w, target)
+        });
         i32::from(!usable)
     }
 
-    /// Actor virtual +0 (a radius): the blocking footprint's bounding radius.
+    /// Actor virtual +0 reads the soft shape, which may extend well beyond
+    /// the blocking footprint. Test definitions may only supply the latter.
     fn radius(&self, a: ActorId) -> f32 {
         let d = self.def(a);
+        if d.soft_shape[1] != 0 {
+            return f(d.soft_shape[1]);
+        }
         match (d.blocking_shape.as_deref(), d.blocking_size) {
             (Some(s), Some([w, h])) if s.eq_ignore_ascii_case("CIRCLE") => w.max(h),
             (Some(_), Some([w, h])) => (Vec2::new(w, h) * 0.5).length(),
@@ -73,19 +85,17 @@ impl Host<'_> {
     /// `target` (+0x10, and +0x18 the target or, for an organization, its
     /// nearest usable member 0x518C40); a usable +0x18 sets +0x20, the move
     /// formation (0x516D70), the plan (0x51A920) and 0x52A810(mode).
-    pub(super) fn attack_actor(&mut self, arena: &mut Arena, a: ActorId, mode: u32, target: Option<ActorId>, formation: bool) -> Result<bool> {
+    pub(super) fn attack_actor(&mut self, arena: &mut Arena, a: ActorId, mode: u32, gtid: u32, formation: bool) -> Result<bool> {
         if !self.def(a).has_component("PerformerComponent") {
             return Ok(false);
         }
         self.init_attack(arena, a)?;
-        let gtid = target.map_or(0, |t| self.gtid(t));
         self.set_attack(arena, a, 0x10, gtid);
         self.set_attack(arena, a, 0x18, 0);
-        let Some(t) = self.lookup(gtid) else { return Ok(false) };
-        if self.def(t).has_component("OrganizationComponent") {
-            self.retarget(arena, a)?;
-        } else {
-            self.set_attack(arena, a, 0x18, gtid);
+        match self.world.ids.thing(gtid) {
+            Some(crate::ids::Thing::Org(_)) => self.retarget(arena, a)?,
+            Some(crate::ids::Thing::Actor(_)) => self.set_attack(arena, a, 0x18, gtid),
+            _ => return Ok(false),
         }
         let Some(t18) = self.lookup(self.attack_word(arena, a, 0x18)) else { return Ok(false) };
         if self.relation_of(a, t18) != 0 {
@@ -139,12 +149,11 @@ impl Host<'_> {
     /// aircraft may attack (squared planar distance, strictly less wins)
     /// becomes +0x18.
     fn retarget(&mut self, arena: &mut Arena, a: ActorId) -> Result<()> {
-        let Some(org_actor) = self.lookup(self.attack_word(arena, a, 0x10)) else { return Ok(()) };
+        let Some(crate::ids::Thing::Org(org)) = self.world.ids.thing(self.attack_word(arena, a, 0x10)) else { return Ok(()) };
         let me = self.world.actors[a as usize].pos.truncate();
-        let members: Vec<ActorId> = self.world.actors[org_actor as usize].org.map(|o| self.world.orgs[o as usize].members.clone()).unwrap_or_default();
         let mut best: Option<(ActorId, f32)> = None;
-        for m in members {
-            if self.world.actors.get(m as usize).is_none_or(|x| x.removed) || self.relation_of(a, m) != 0 {
+        for &m in &self.world.orgs[org as usize].members {
+            if !crate::combat::alive(self.world, m) || self.relation_of(a, m) != 0 {
                 continue;
             }
             let d = self.world.actors[m as usize].pos.truncate() - me;
@@ -170,19 +179,15 @@ impl Host<'_> {
         self.set_attack(arena, a, 0x40, py);
         let cruise = self.attack_word(arena, a, 0x38);
         if self.byte(a, 0x1d0) != 0 {
-            let target_is_air = self.def(t).has_component("AircraftComponent");
-            if target_is_air {
-                // Mode 2 (air-to-air dogfight): pursue target aircraft and match altitude.
-                let tp = self.world.actors[t as usize].pos;
-                self.set_attack(arena, a, 0x24, b(tp.x));
-                self.set_attack(arena, a, 0x28, b(tp.y));
-                self.set_attack(arena, a, 0x2c, b(tp.z));
+            if self.byte(a, off::ATTACK + 0x20) != 0 && self.def(t).has_component("AircraftComponent") {
+                // 0x51A9A5..0x51A9C6: only the move state follows the target.
+                // Attack +24..+2C remains the aim point used by 0x51B8C0
+                // for the next Think delay. Match the target's cruise height.
+                let target_cruise = self.definition_word_of(t, 0x414)?;
                 self.follow_object(arena, a, t)?;
-                let ground = self.world.map.height_at(tp.truncate());
-                let target_alt = (tp.z - ground).max(f(cruise) * HALF);
                 let fl = self.flight_mut(a)?;
-                fl.set_word(0x18, b(target_alt));
-                fl.set_word(0x80, b(target_alt));
+                fl.set_word(0x18, target_cruise);
+                fl.set_word(0x80, target_cruise);
                 return Ok(());
             }
             // Mode 1 (dogfighter strafing ground target): phases 0..4.
@@ -263,69 +268,11 @@ impl Host<'_> {
         Ok(true)
     }
 
-    /// 0x518A30(force) on the move state: the followed target's position
-    /// (+0x38 / +0x3C); when the goal is not on it, or forced, and the gap
-    /// (planar distance less both radii) is not negative, or forced, the
-    /// lead point (target + its heading * its speed * gap / own speed) is
-    /// the new goal (0x516BA0) once it moved 1 or more (or forced).
+    /// 0x518A30: update the move goal with the moving target's lead.
     pub(super) fn lead_target(&mut self, arena: &mut Arena, a: ActorId, force: bool) -> Result<()> {
-        let Some(t) = self.lookup(self.word(arena, a, off::MOVE + 0x14)) else { return Err(fail("0x518A30 without a target")) };
-        let tp = self.world.actors[t as usize].pos;
-        self.set_word(arena, a, off::MOVE + 0x38, b(tp.x));
-        self.set_word(arena, a, off::MOVE + 0x3c, b(tp.y));
-        let goal = (f(self.word(arena, a, off::MOVE + 0x18)), f(self.word(arena, a, off::MOVE + 0x1c)), f(self.word(arena, a, off::MOVE + 0x20)));
-        if !(goal.0 != tp.x || goal.1 != tp.y || goal.2 != 0.0 || force) {
-            return Ok(());
-        }
-        let me = self.world.actors[a as usize].pos;
-        let (dy, dx) = (me.y - tp.y, me.x - tp.x);
-        let gap = ((dy * dy + dx * dx).sqrt() - self.radius(a)) - self.radius(t);
-        if !(gap >= 0.0 || force) {
-            return Ok(());
-        }
-        let ts = self.speed_now(t);
-        let facing = self.world.actors[t as usize].facing;
-        let (lead_x, lead_y) = if ts != 0.0 {
-            let own = self.speed_now(a);
-            (ts * math::cos(facing) * gap * (1.0 / own) + tp.x, tp.y + ts * math::sin(facing) * gap * (1.0 / own))
-        } else {
-            (tp.x, tp.y)
-        };
-        let (ly, lx) = (f(self.word(arena, a, off::MOVE + 0x44)) - lead_y, f(self.word(arena, a, off::MOVE + 0x40)) - lead_x);
-        if 1.0 <= ly * ly + lx * lx || force {
-            self.move_goal(arena, a, b(lead_x), b(lead_y), Some(t))?;
-        }
-        Ok(())
-    }
-
-    /// 0x51B0C0: the attack point leads the target by its speed over the
-    /// time to reach it; a point moved more than half the formation speed
-    /// (squared, against +0x3C / +0x40) re-plans, as does an idle flight
-    /// without a pending retarget.
-    fn lead(&mut self, arena: &mut Arena, a: ActorId) -> Result<()> {
-        let Some(t) = self.attack_target(arena, a) else { return Ok(()) };
-        let tp = self.world.actors[t as usize].pos;
-        let me = self.world.actors[a as usize].pos;
-        let (dy, dx) = (tp.y - me.y, tp.x - me.x);
-        let speed = self.speed_now(a);
-        let time = if speed > 0.0 { (dy * dy + dx * dx).sqrt() / speed } else { 0.0 };
-        let ts = self.speed_now(t);
-        let facing = self.world.actors[t as usize].facing;
-        let px = ts * math::cos(facing) * time + tp.x;
-        let py = ts * math::sin(facing) * time + tp.y;
-        self.set_attack(arena, a, 0x24, b(px));
-        self.set_attack(arena, a, 0x28, b(py));
-        self.set_attack(arena, a, 0x2c, 0);
-        let (ey, ex) = (f(self.attack_word(arena, a, 0x40)) - py, f(self.attack_word(arena, a, 0x3c)) - px);
-        let moved = ey * ey + ex * ex;
-        if !(self.def(a).speed_max * HALF < moved) {
-            let fl = self.flight(a)?;
-            let flying = fl.byte(0x90).unwrap_or(0) == 0 && fl.word(0x34).unwrap_or(0) != 0;
-            if flying || self.byte(a, off::ATTACK + 0x14) != 0 {
-                return Ok(());
-            }
-        }
-        self.plan(arena, a)
+        aa_movement::aircraft_follow_target::follow_target(&mut Attack { host: self, arena, a }, force, PC)
+            .map(|_| ())
+            .map_err(|e| fail(format!("0x518A30: {e}")))
     }
 
     /// 0x51B4C0: the phase steps on (1 sets the retarget flag first); an
@@ -366,14 +313,14 @@ impl Host<'_> {
     /// +0x94 (a target), and +0xA4 the ability. False when no ability can
     /// ever be used (code 3).
     fn release_check(&mut self, arena: &mut Arena, a: ActorId) -> Result<(bool, u32)> {
-        aa_mind::aai_attack_release::release(&mut Release { host: self, arena, a }, PC)
+        aa_mind::aai_attack_release::release(&mut Attack { host: self, arena, a }, PC)
     }
 
     /// 0x51A260 GetValidAbility: every ability's 0x4C8F20 outcome as 0 use,
     /// 1 wait (recharging, or out of mana with mana regeneration), 2 move
     /// (out of range, with a Mover), 3 never; the best kept: a usable one
-    /// beats the rest, a moving one a waiting one; ties go to the sooner
-    /// recharge, then the longer range, then a world draw.
+    /// beats the rest, a moving one a waiting one. Pursuit favors longer
+    /// range. Other ties use ability priority, shorter range and a coin toss.
     pub(super) fn valid_ability(&mut self, a: ActorId, target: Option<ActorId>, point: Vec3, bombard_only: bool) -> (u32, Option<usize>) {
         let count = self.def(a).weapons.len();
         let mut best: Option<usize> = None;
@@ -413,26 +360,19 @@ impl Host<'_> {
                 }
                 continue;
             }
+            // 0x4C81C0 reads the local ability priority. Recharge has
+            // already been considered in the admission status above.
+            let previous = &self.def(a).weapons[b0];
+            let rn = crate::combat::effective_range(self.world, a, &w);
+            let rb = crate::combat::effective_range(self.world, a, previous);
             let pick_new = if s == 2 {
-                let (rn, rb) = (w.range, self.def(a).weapons[b0].range);
-                rn - rb < 0.0
+                rn > rb
+            } else if w.priority != previous.priority {
+                w.priority > previous.priority
+            } else if rn != rb {
+                rn < rb
             } else {
-                let left = |k: usize| self.world.actors[a as usize].combat.recharge.get(k).copied().unwrap_or(0.0);
-                let diff = left(i) - left(b0);
-                if diff > 0.0 {
-                    false
-                } else if diff < 0.0 {
-                    true
-                } else {
-                    let (rn, rb) = (w.range, self.def(a).weapons[b0].range);
-                    if rn < rb {
-                        false
-                    } else if rn > rb {
-                        true
-                    } else {
-                        self.world.random_u32_at(crate::trace::sites::AIRCRAFT_COIN) & 1 != 0
-                    }
-                }
+                self.world.random_u32_at(crate::trace::sites::AIRCRAFT_COIN) & 1 != 0
             };
             if pick_new {
                 best = Some(i);
@@ -444,6 +384,13 @@ impl Host<'_> {
 }
 
 impl aai_attack::AirAttackThinkWorld for Host<'_> {
+    fn is_organization(&mut self, gtid: u32) -> Result<Option<bool>> {
+        Ok(match self.world.ids.thing(gtid) {
+            Some(crate::ids::Thing::Org(_)) => Some(true),
+            Some(crate::ids::Thing::Actor(_)) => Some(false),
+            _ => None,
+        })
+    }
     fn attack_word(&mut self, state: StateId, offset: u32) -> Result<u32> {
         let (a, o) = self.owner(state)?;
         Ok(self.hosted.get(&a).and_then(|h| h.words.get(&(o + offset))).copied().unwrap_or(0))
@@ -482,7 +429,7 @@ impl aai_attack::AirAttackThinkWorld for Host<'_> {
     /// The object's Mind virtual +0x4C (0x5189B0): its attack state's +0x18
     /// target while that state runs.
     fn object_mind_4c(&mut self, object: u32) -> Result<Option<u32>> {
-        if self.attack_status.get(&object).copied() != Some(2) {
+        if !self.aircraft_status.get(&object).is_some_and(|s| s.attacking) {
             return Ok(None);
         }
         let g = self.hosted.get(&object).and_then(|h| h.words.get(&(off::ATTACK + 0x18))).copied().unwrap_or(0);
@@ -498,7 +445,7 @@ impl aai_attack::AirAttackThinkWorld for Host<'_> {
     }
     fn attack_51b0c0(&mut self, state: StateId, arena: &mut Arena) -> Result<()> {
         let (a, _) = self.owner(state)?;
-        self.lead(arena, a)
+        aa_mind::aai_attack_aim::aim(&mut Attack { host: self, arena, a }, PC)
     }
     fn attack_51b4c0(&mut self, state: StateId, arena: &mut Arena) -> Result<()> {
         let (a, _) = self.owner(state)?;
@@ -519,7 +466,10 @@ impl aai_attack::AirAttackThinkWorld for Host<'_> {
         num(self.speed_now(object))
     }
     fn object_virtual_104(&mut self, object: u32) -> Result<Binary> {
-        num(self.def(object).speed_max)
+        // 0x4CEEA0 reads Mover +0x28. The target's active formation,
+        // stance and upgrades affect the delay between attack checks
+        // even when the target is currently stationary.
+        num(crate::movement::actor_max_speed(self.world, object))
     }
     /// 0x516BA0(x, y, 0) on the move state.
     fn move_to_point(&mut self, mind: MindId, point: [u32; 3], arena: &mut Arena) -> Result<()> {
@@ -532,14 +482,119 @@ impl aai_attack::AirAttackThinkWorld for Host<'_> {
 #[allow(dead_code)]
 const CRUISE_SCALES: [f32; 3] = [HALF, MINUS_HALF, BACKOFF];
 
-/// The reads and calls of 0x51B290 for one aircraft.
-struct Release<'h, 'w> {
+/// Adapter for the aircraft's pursuit, aim and release. The three routines
+/// use the same mover and state, but store intermediate values differently.
+struct Attack<'h, 'w> {
     host: &'h mut Host<'w>,
     arena: &'h mut Arena,
     a: ActorId,
 }
 
-impl aa_mind::aai_attack_release::AttackReleaseWorld for Release<'_, '_> {
+impl Attack<'_, '_> {
+    fn xy(&self, actor: ActorId) -> [u32; 2] {
+        let [x, y, _] = self.host.position3(actor);
+        [x, y]
+    }
+    fn move_word(&self, offset: u32) -> u32 {
+        self.host.word(self.arena, self.a, off::MOVE + offset)
+    }
+}
+
+impl aa_movement::aircraft_follow_target::FollowTargetWorld for Attack<'_, '_> {
+    type Object = ActorId;
+    fn followed(&mut self) -> MoveResult<ActorId> {
+        self.host.lookup(self.move_word(0x14)).ok_or_else(|| aa_movement::Error::World("no aircraft follow target".into()))
+    }
+    fn object_position(&mut self, t: ActorId) -> MoveResult<[u32; 2]> {
+        Ok(self.xy(t))
+    }
+    fn set_followed_position(&mut self, xy: [u32; 2]) -> MoveResult<()> {
+        self.host.set_word(self.arena, self.a, off::MOVE + 0x38, xy[0]);
+        self.host.set_word(self.arena, self.a, off::MOVE + 0x3c, xy[1]);
+        Ok(())
+    }
+    fn destination(&mut self) -> MoveResult<[u32; 3]> {
+        Ok([0x18, 0x1c, 0x20].map(|k| self.move_word(k)))
+    }
+    fn owner_position(&mut self) -> MoveResult<[u32; 2]> {
+        Ok(self.xy(self.a))
+    }
+    fn owner_radius(&mut self) -> MoveResult<Binary> {
+        Ok(Binary::from_f32_bits(b(self.host.radius(self.a)))?)
+    }
+    fn object_radius(&mut self, t: ActorId) -> MoveResult<Binary> {
+        Ok(Binary::from_f32_bits(b(self.host.radius(t)))?)
+    }
+    fn object_speed(&mut self, t: ActorId) -> MoveResult<Binary> {
+        // An order may arrive before takeoff. The queued aircraft has no
+        // speed yet, so defer prediction until it resumes the order.
+        let speed = if self.host.speed_now(self.a) == 0.0 { 0.0 } else { self.host.speed_now(t) };
+        Ok(Binary::from_f32_bits(b(speed))?)
+    }
+    fn owner_speed(&mut self) -> MoveResult<Binary> {
+        Ok(Binary::from_f32_bits(b(self.host.speed_now(self.a)))?)
+    }
+    fn object_heading(&mut self, t: ActorId) -> MoveResult<[u32; 2]> {
+        Ok(self.host.heading(t))
+    }
+    fn commanded(&mut self) -> MoveResult<[u32; 2]> {
+        Ok([self.move_word(0x40), self.move_word(0x44)])
+    }
+    fn retarget(&mut self, xy: [u32; 2]) -> MoveResult<()> {
+        let t = self.host.lookup(self.move_word(0x14));
+        self.host.move_goal(self.arena, self.a, xy[0], xy[1], t)
+            .map(|_| ())
+            .map_err(|e| aa_movement::Error::World(format!("{e:?}")))
+    }
+}
+
+impl aa_mind::aai_attack_aim::AttackAimWorld for Attack<'_, '_> {
+    type Object = ActorId;
+    fn target(&mut self) -> Result<ActorId> {
+        self.host.attack_target(self.arena, self.a).ok_or_else(|| fail("0x51B0C0 without a target"))
+    }
+    fn object_position(&mut self, t: ActorId) -> Result<[u32; 2]> {
+        Ok(self.xy(t))
+    }
+    fn owner_position(&mut self) -> Result<[u32; 2]> {
+        Ok(self.xy(self.a))
+    }
+    fn owner_speed(&mut self) -> Result<Binary> {
+        num(self.host.speed_now(self.a))
+    }
+    fn object_speed(&mut self, t: ActorId) -> Result<Binary> {
+        num(self.host.speed_now(t))
+    }
+    fn object_heading(&mut self, t: ActorId) -> Result<[u32; 2]> {
+        Ok(self.host.heading(t))
+    }
+    fn set_aim_point(&mut self, point: [u32; 3]) -> Result<()> {
+        for (k, word) in [0x24, 0x28, 0x2c].into_iter().zip(point) {
+            self.host.set_attack(self.arena, self.a, k, word);
+        }
+        Ok(())
+    }
+    fn previous_point(&mut self) -> Result<[u32; 2]> {
+        Ok([0x3c, 0x40].map(|k| self.host.attack_word(self.arena, self.a, k)))
+    }
+    fn owner_reach(&mut self) -> Result<Binary> {
+        num(flight::top_speed(self.host.world, self.a))
+    }
+    fn flight_byte_90(&mut self) -> Result<u8> {
+        Ok(self.host.flight(self.a)?.circling)
+    }
+    fn flight_word_34(&mut self) -> Result<u32> {
+        Ok(self.host.flight(self.a)?.word(0x34).unwrap_or(0))
+    }
+    fn retarget_pending(&mut self) -> Result<u8> {
+        Ok(self.host.byte(self.a, off::ATTACK + 0x14))
+    }
+    fn plan(&mut self) -> Result<()> {
+        self.host.plan(self.arena, self.a)
+    }
+}
+
+impl aa_mind::aai_attack_release::AttackReleaseWorld for Attack<'_, '_> {
     type Object = ActorId;
     type Ability = usize;
     fn dogfighter(&mut self) -> Result<u8> {
@@ -595,4 +650,26 @@ impl aa_mind::aai_attack_release::AttackReleaseWorld for Release<'_, '_> {
         self.host.flight_mut(self.a)?.pending_ability = ability.map(|i| aa_movement::aircraft::AbilityKey(i as u32));
         Ok(())
     }
+}
+
+#[test]
+fn attack_delay_reads_a_stationary_targets_modified_speed_cap() {
+    use crate::data::{Def, GameData, Modifier, PropertyDef, StanceDef};
+    use aai_attack::AirAttackThinkWorld;
+
+    let mut data = GameData::default();
+    data.defs.push(Def {
+        health: 100., speed_max: 3.,
+        stances: vec![StanceDef { health: 1., property: Some("slow".into()), ..Default::default() }],
+        ..Default::default()
+    });
+    data.properties.insert("slow".into(), PropertyDef {
+        modifiers: vec![Modifier { kind: "MULTIPLY".into(), attribute: Some("SPEED_MAX".into()), amount: -0.25, ..Default::default() }],
+        ..Default::default()
+    });
+    let mut w = World::empty(data.into(), Default::default(), 1);
+    let t = w.spawn_actor(0, None, Vec3::ZERO, 0.);
+    assert_eq!(w.actors[t as usize].motion.speed, 0.);
+    let speed = with_host(&mut w, |_, host| host.object_virtual_104(t)).unwrap();
+    assert_eq!(speed.store_f32().unwrap(), 2.25f32.to_bits());
 }

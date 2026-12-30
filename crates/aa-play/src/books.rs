@@ -120,6 +120,15 @@ pub struct KingdomBooks {
     pub supply_sources: Vec<aa_actors::ActorId>,
 }
 
+/// Sources of the movement properties whose order changes during a battle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SpeedGrant {
+    Engage,
+    Targeted,
+    Formation,
+    Stance,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ActorBooks {
     /// `map.placed` index this actor was created from.
@@ -143,6 +152,14 @@ pub struct ActorBooks {
     /// An actor without an element Mind leaves this unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub element_engaged: Option<bool>,
+    /// Relative order in which these properties were granted. Replacing one
+    /// appends it, preserving the order of the other three.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_grants: Option<[SpeedGrant; 4]>,
+    /// GActor +0x100 bit 1. A member may bombard while its regiment
+    /// is in Engage, and the old state remains published through Enter.
+    #[serde(default)]
+    pub element_bombarding: bool,
     /// Actor state 19 (out_of_supply).
     pub out_of_supply: bool,
     /// SupplyComponent +18 relay stockpile (seconds of supply left when cut off).
@@ -207,6 +224,9 @@ pub struct ActorBooks {
     pub razed: bool,
     /// Battle time this actor was created (construction/unpack start).
     pub created_at: f32,
+    /// Last ownership transfer. A new actor or an older save uses creation time.
+    #[serde(default)]
+    pub acquired_at: Option<f32>,
     /// Properties added to this actor beyond its definition's (from the map:
     /// `PlacedThing::properties`); their modifiers apply to it.
     #[serde(default)]
@@ -238,6 +258,10 @@ pub struct ActorBooks {
 /// 0x56B720, InitCreate 0x568750, InitExisting 0x5687E0).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DenizenBooks {
+    /// +0x24 guard-zone entrants, newest first. TickGuard prunes each
+    /// actor separately at the operational radius.
+    #[serde(default, alias = "air_intruders", skip_serializing_if = "Vec::is_empty")]
+    pub guard_intruders: Vec<ActorId>,
     /// +0x18 inventory slots, head first.
     pub slots: Vec<DenizenSlot>,
     /// +0x20 sally_forth / recall and +0x21 escort_on / escort_off (0x56E730).
@@ -306,6 +330,8 @@ pub enum AirOrder {
     Recon(Vec2),
     /// 0x56E390's escort context of the mission.
     Escort(u32),
+    /// The aircraft picks a member after takeoff, when it can start its attack.
+    AttackOrganization(OrgId),
 }
 
 /// An actor with an AircraftComponent. Its Mind (home +0x28, mode +0x24,
@@ -430,6 +456,10 @@ pub struct Deployment {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct OrgBooks {
+    /// A production queue creates its layout before the first member attaches.
+    /// Consumed when the combat table first initializes the regiment's morale.
+    #[serde(skip)]
+    pub(crate) morale_before_members: bool,
     /// Organization actor +0x170, independent of the division badge.
     #[serde(default)]
     pub name_number: u32,

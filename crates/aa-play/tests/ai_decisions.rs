@@ -446,17 +446,17 @@ fn goal_engine_thinks_on_its_schedule() {
     building(&mut w, defs.corps, Some(1), Vec2::new(650.0, 650.0));
     building(&mut w, defs.corps, Some(2), Vec2::new(650.0, 100.0));
     // 79FC40 queues both new players at time 0 (never spaced), so both
-    // think at the SAI's first tick (the world's second, 0.125 s).
+    // think after the first world tick has updated visibility.
     run(&mut w, 0.2);
     assert_eq!(w.ai.stats.ge_thinks, 2, "both players at the first SAI tick");
     // 79EFF0 staggers the first reschedule by id / (players + 1): player 0
-    // next at 0.125 + 30 s, player 1 at 0.125 + 30 - 1/3 * 30 s.
+    // next at DT + 30 s, player 1 at DT + 30 - 1/3 * 30 s.
     let p0 = w.ai.players[0].ge_due;
     let p1 = w.ai.players[1].ge_due;
-    assert!((p0 - 30.125).abs() < 0.01, "{p0}");
-    assert!((p1 - 20.125).abs() < 0.01, "{p1}");
+    assert_eq!(p0, 30.0 + aa_play::DT);
+    assert_eq!(p1, 20.0 + aa_play::DT);
     run(&mut w, 61.0);
-    assert_eq!(w.ai.stats.ge_thinks, 6, "0.125 (both), 20.125, 30.125, 50.125, 60.125");
+    assert_eq!(w.ai.stats.ge_thinks, 6, "first tick (both), then staggered by 10 s");
     assert!(w.ai.stats.rai_thinks > 25);
 }
 
@@ -469,8 +469,11 @@ fn idle_truck_unpacks_next_to_the_base() {
     let o = org(&mut w, defs.hq_regiment, defs.hq_truck, 1, 1, corps_pos + Vec2::new(30.0, 0.0));
     let truck = w.orgs[o as usize].members[0];
     let cmds = run(&mut w, 1.0);
-    let deploy = cmds.iter().find_map(|c| if let Command::Deploy { truck: t, at, .. } = c { Some((*t, *at)) } else { None });
-    let (t, at) = deploy.unwrap_or_else(|| panic!("no deploy: {:#?}", w.ai.log));
+    let deploy = cmds.iter().find_map(|c| if let Command::Deploy { truck: t, at, facing, .. } = c { Some((*t, *at, *facing)) } else { None });
+    let (t, at, facing) = deploy.unwrap_or_else(|| panic!("no deploy: {:#?}", w.ai.log));
+    // OrderForm::Computer records only the position. A replay and a live
+    // game must therefore agree on the no-direction default.
+    assert_eq!(facing, aa_play::deploy::unpack_facing(None));
     assert_eq!(t, truck);
     // The friendly-building bonus keeps the site in the base's region or next to it.
     assert!(at.distance(corps_pos) < 120.0, "{at}");
@@ -570,7 +573,8 @@ fn reactive_defense_retries_the_next_target_when_the_first_is_ineligible() {
         let regions = w.ai.regions.as_ref().unwrap();
         let region = regions.region_at(at);
         let view = ai::view::View::build(w, &w.ai.bound, 1);
-        let mut player = ai::Player { kingdom: 1, ..Default::default() };
+        let mut player = ai::Player::default();
+        player.kingdom = 1;
         player.memory.assigned.insert(defender, ai::goals::Assignment {
             key: ai::goals::Key::Defend(region), target: at, target_actor: None, thing: None,
             region, since: 0.0, combat: true, hold: 0.0,
@@ -701,6 +705,64 @@ fn per_tick_cost_is_small() {
     let avg = w.ai.stats.total_ns as f64 / w.ai.stats.ticks as f64 / 1e6;
     eprintln!("3 computer players, 120 s: avg {avg:.3} ms/tick, max {:.3} ms, {} GE / {} RAI thinks", w.ai.stats.max_ns as f64 / 1e6, w.ai.stats.ge_thinks, w.ai.stats.rai_thinks);
     assert!(avg < 1.0, "average {avg} ms per tick");
+}
+
+#[test]
+fn occupied_corps_still_scores_recruits_and_research_without_sending_an_order() {
+    let (mut w, defs) = world();
+    Arc::get_mut(&mut w.data).unwrap().defs[defs.corps as usize].research.push(aa_play::data::ResearchItem {
+        property: "tech_special_forces".into(),
+        kind: "GLOBAL".into(),
+        research_time: 60.,
+        ..Default::default()
+    });
+    building(&mut w, defs.corps, Some(0), Vec2::new(100., 100.));
+    let corps = building(&mut w, defs.corps, Some(1), Vec2::new(650., 650.));
+    w.actors[corps as usize].queue.push((defs.hq_regiment, 25.));
+    let orders = run(&mut w, 1.);
+    for kind in ["RECRUIT", "RESEARCH"] {
+        assert!(w.ai.log.iter().any(|l| l.text.contains(&format!("csv {kind}|"))), "{:#?}", w.ai.log);
+    }
+    // A queued first HQ still receives its full first-HQ score. Only a
+    // registered regiment can supply the HQ to the kingdom's census.
+    let (mut idle, defs) = world();
+    building(&mut idle, defs.corps, Some(0), Vec2::new(100., 100.));
+    building(&mut idle, defs.corps, Some(1), Vec2::new(650., 650.));
+    run(&mut idle, 1.);
+    let label = format!("csv RECRUIT|{} ->", idle.data.def(defs.hq_regiment).id);
+    let score = |w: &World| w.ai.log.iter().find(|l| l.text.starts_with(&label))
+        .and_then(|l| l.text.split('|').nth(2)?.parse::<f32>().ok());
+    assert!(score(&idle).is_some());
+    assert_eq!(score(&w), score(&idle));
+    assert!(!orders.iter().any(|cmd| matches!(cmd, Command::Recruit { .. } | Command::Research { .. })));
+}
+
+#[test]
+fn paid_research_is_evaluated_one_last_time_but_never_issued_twice() {
+    let (mut w, defs) = world();
+    let def = &mut Arc::get_mut(&mut w.data).unwrap().defs[defs.corps as usize];
+    def.recruits.clear();
+    def.research = vec![aa_play::data::ResearchItem {
+        property: "tech_special_forces".into(),
+        kind: "GLOBAL".into(),
+        research_time: 60.,
+        ..Default::default()
+    }];
+    building(&mut w, defs.corps, Some(0), Vec2::new(100., 100.));
+    let corps = building(&mut w, defs.corps, Some(1), Vec2::new(650., 650.));
+    let orders = run(&mut w, 1.);
+    assert_eq!(orders.iter().filter(|c| matches!(c, Command::Research { .. })).count(), 1);
+    w.books.actor_mut(corps).queue.items.push(aa_play::books::QueueItem {
+        def: defs.corps,
+        research: Some("tech_special_forces".into()),
+        ..Default::default()
+    });
+    let scored = |w: &World| w.ai.log.iter().filter(|line| line.text.starts_with("csv RESEARCH|")).count();
+    assert_eq!(scored(&w), 1);
+    let later = run(&mut w, 61.);
+    assert_eq!(w.ai.stats.ge_thinks, 3);
+    assert_eq!(scored(&w), 2);
+    assert!(!later.iter().any(|c| matches!(c, Command::Research { .. })));
 }
 
 #[test]
@@ -941,6 +1003,55 @@ fn airfield_air_attacks_a_damaged_target_once_per_attack_delay() {
 }
 
 #[test]
+fn bomber_slots_produce_independent_strikes_and_escort_requests() {
+    use aa_play::books::{DenizenBooks, DenizenSlot};
+    use aa_play::data::{DenizenDef, DenizenGroup};
+    use aa_play::denizen::{AIR_ESCORT, AIR_OFFENSIVE};
+    let (mut w, defs) = world();
+    let data = Arc::get_mut(&mut w.data).unwrap();
+    let bomber = data.defs.len() as u32;
+    data.defs.push(Def { id: "bomber".into(), health: 100.0, ..Default::default() });
+    let field_def = data.defs.len() as u32;
+    data.defs.push(Def {
+        id: "rus_airfield".into(),
+        class: Some(DefClass::Building),
+        health: 2000.0,
+        air_attack_cost: Some(Vec::new()),
+        blocking_size: Some([20.0, 20.0]),
+        denizen: Some(DenizenDef {
+            groups: vec![DenizenGroup { actor: bomber, behavior: AIR_OFFENSIVE, size: [1., 1.], ..Default::default() }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let base = Vec2::new(650., 650.);
+    building(&mut w, defs.corps, Some(1), base);
+    let field = building(&mut w, field_def, Some(1), base + Vec2::new(0., 60.));
+    for x in [260., 340., 420.] {
+        let target = building(&mut w, defs.corps, Some(0), Vec2::new(x, 300.));
+        w.actors[target as usize].health = 1800.;
+    }
+    let ready = DenizenSlot { def: bomber, health: 100., ..Default::default() };
+    w.books.actor_mut(field).denizen = Some(DenizenBooks {
+        behaviors: AIR_OFFENSIVE | AIR_ESCORT,
+        ready: AIR_OFFENSIVE,
+        slots: vec![ready.clone(), ready.clone(), DenizenSlot { health: 0., ..ready }],
+        ..Default::default()
+    });
+    let cmds = run(&mut w, 1.0);
+    let mut count = 0;
+    for (i, c) in cmds.iter().enumerate() {
+        if matches!(c, Command::AirAttack { building, .. } if *building == field) {
+            assert!(i > 0 && matches!(&cmds[i-1], Command::Order {
+                units, order: ActorOrder::Escort { on: true }, ..
+            } if units == &[Unit::Actor(field)]));
+            count += 1;
+        }
+    }
+    assert_eq!(count, 2, "{cmds:?}");
+}
+
+#[test]
 fn air_goals_hold_nothing_back_while_no_aircraft_are_ready() {
     // A building with an air order's cost but no ready inventory must
     // not reserve the player's money or consume the goal cooldown.
@@ -1084,4 +1195,441 @@ fn unpacked_building_is_not_a_construction() {
     run(&mut w, 6.0);
     assert_eq!(w.ai.players[0].ge_due, due, "an unpacked building moved the goal-engine think");
     assert!(w.ai.players[0].flares.is_empty(), "{:?}", w.ai.players[0].flares);
+}
+
+#[test]
+fn think_queue_strict_tie_break_swaps_analysis_and_second_commander() {
+    let make = |launch_debt: f64| {
+        let (mut w, defs) = world();
+        w.kingdoms.push(kingdom(2, 1, Controller::Computer(1), 500.0));
+        w.kingdoms.push(kingdom(3, 1, Controller::Computer(1), 500.0));
+        building(&mut w, defs.corps, Some(0), Vec2::new(60.0, 60.0));
+        building(&mut w, defs.corps, Some(1), Vec2::new(650.0, 650.0));
+        building(&mut w, defs.corps, Some(2), Vec2::new(650.0, 100.0));
+        building(&mut w, defs.corps, Some(3), Vec2::new(100.0, 650.0));
+        if launch_debt > 0.0 {
+            w.ai.set_launch_debt(launch_debt);
+        }
+        w
+    };
+
+    // Case A (no launch debt): 3 computer players (ids 0, 1, 2 -> k1, k2, k3).
+    // `prepend` reverses insertion order so id 2 (k3) and id 1 (k2) run on
+    // tick 1 (0.0625 s) and id 0 (k1) runs on tick 2 (0.125 s). Analysis
+    // (id -1, freq 10.0, gap 2.0) reschedules 2.5625 -> 12.5625 -> 22.5625.
+    let mut a = make(0.0);
+    run(&mut a, 1.0);
+    assert_eq!(a.ai.players[1].ge_due, 22.5625);
+    assert_eq!(a.ai.players[2].ge_due, 15.0625);
+    assert_eq!(a.ai.ge_queue.due(-1), Some(2.5625));
+    // At 12.5625 s analysis schedules 22.5625 s; 0x79EFF0's strict `<` keeps
+    // k2 ahead at 22.5625 s and pushes analysis to 24.5625 s (+32 ticks).
+    run(&mut a, 13.0);
+    assert_eq!(a.ai.players[1].ge_due, 22.5625);
+    assert_eq!(a.ai.ge_queue.due(-1), Some(24.5625));
+    // k3 reschedules to 45.0625 s; analysis at 34.5625 s inserts 44.5625 s
+    // ahead of it, pushing k3 from 45.0625 s to 46.5625 s (+24 ticks).
+    run(&mut a, 35.0);
+    assert_eq!(a.ai.players[2].ge_due, 46.5625);
+
+    // Case B (launch_debt = 0.5): k2 starts 1 tick later (tick 2, 0.125 s) ->
+    // 22.625 s. At 12.5625 s analysis schedules 22.5625 s; strict `<` swaps
+    // them (22.5625 < 22.625), pushing k2 to 24.5625 s (+32 ticks from
+    // 22.5625 s) while analysis later hits 42.5625 s, leaving k3 at 45.0625 s.
+    let mut b = make(0.5);
+    run(&mut b, 1.0);
+    assert_eq!(b.ai.players[1].ge_due, 22.625);
+    assert_eq!(b.ai.players[2].ge_due, 15.0625);
+    assert_eq!(b.ai.ge_queue.due(-1), Some(2.5625));
+    run(&mut b, 13.0);
+    assert_eq!(b.ai.ge_queue.due(-1), Some(22.5625));
+    assert_eq!(b.ai.players[1].ge_due, 24.5625);
+    run(&mut b, 35.0);
+    assert_eq!(b.ai.players[2].ge_due, 45.0625);
+}
+
+#[test]
+fn fast_truck_in_native_skip_dead_zone_refuses_and_ai_marks_region_bad() {
+    use aa_mind::element_move::Payload;
+    use aa_mind::node_reached;
+    use aa_mind::{Arena, Mind, MindId, State, StateId};
+    use aa_navigation::low_path::{
+        ActorPose, ActorShape, ContinuationInput, ContinuationOutcome, ContinuationWorld, Environment,
+        LowPathSettings, LowPathSolver, LowPathWorld, ORIGINAL_DATA_WAIT_MINIMUM_BITS, Options,
+        SpatialHit, WindowConfig, continue_current,
+    };
+    use aa_navigation::result_plan::{self, CollisionContext, CollisionHit, Object, result_plan};
+    use aa_navigation::search::{SearchCell, SearchGrid};
+    use aa_navigation::{MoveState, OwnedPath, PathNode};
+    use aa_numeric::Precision;
+
+    struct NodeWorld {
+        pos: [u32; 2],
+        default_stance_called: bool,
+        scheduled_zero: bool,
+    }
+    impl node_reached::World for NodeWorld {
+        type Query = ();
+        fn actor(&self, _: u32) -> aa_mind::Result<node_reached::Actor> {
+            Ok(node_reached::Actor { position: self.pos, leader_mind: None })
+        }
+        fn world_step_bits(&self) -> aa_mind::Result<u32> {
+            Ok(aa_play::DT.to_bits())
+        }
+        fn kind54(&self, _: MindId) -> aa_mind::Result<u32> {
+            Ok(0)
+        }
+        fn leader_node_reached(&mut self, _: MindId, _: u32, _: &mut Payload, _: &mut Arena) -> aa_mind::Result<()> {
+            Ok(())
+        }
+        fn waypoint_offset(&mut self, _: StateId, _: &mut Payload, _: &mut Arena) -> aa_mind::Result<()> {
+            Ok(())
+        }
+        fn begin_query(&mut self, _: u32, _: &mut Payload, _: &mut Arena) -> aa_mind::Result<()> {
+            Ok(())
+        }
+        fn query_position(&mut self, _: &mut (), _: [u32; 2], _: &mut Payload, _: &mut Arena) -> aa_mind::Result<()> {
+            Ok(())
+        }
+        fn query_facing(&mut self, _: &mut (), _: [u32; 2], _: &mut Payload, _: &mut Arena) -> aa_mind::Result<()> {
+            Ok(())
+        }
+        fn query_ignore(&mut self, _: &mut (), _: u32, _: &mut Payload, _: &mut Arena) -> aa_mind::Result<()> {
+            Ok(())
+        }
+        fn query_kind2_flags(&mut self, _: &mut ()) -> aa_mind::Result<()> {
+            Ok(())
+        }
+        fn first_hit(&mut self, _: &mut (), _: &mut Payload, _: &mut Arena) -> aa_mind::Result<[u32; 4]> {
+            Ok([0; 4])
+        }
+        fn collision_response(&mut self, _: MindId, _: &mut Payload, _: &mut Arena) -> aa_mind::Result<bool> {
+            Ok(false)
+        }
+        fn default_stance(&mut self, _: u32, _: &mut Payload, _: &mut Arena) -> aa_mind::Result<()> {
+            self.default_stance_called = true;
+            Ok(())
+        }
+        fn schedule_zero(&mut self, _: MindId, _: &mut Payload, _: &mut Arena) -> aa_mind::Result<()> {
+            self.scheduled_zero = true;
+            Ok(())
+        }
+    }
+
+    let make_payload = |speed: f32, attempts: i32| {
+        let zero = 0.0f32.to_bits();
+        let one = 1.0f32.to_bits();
+        let ahead = 0.10f32.to_bits();
+        Payload {
+            plan: result_plan::State {
+                movement: MoveState {
+                    target_id: 0,
+                    destination_bits: [ahead, zero],
+                    auxiliary_bits: [zero, zero],
+                    requested_speed_bits: speed.to_bits(),
+                    phase: 1,
+                    mode: 1,
+                    waypoint_offset_bits: zero,
+                    path: OwnedPath {
+                        nodes: vec![
+                            PathNode { words: [zero, zero, one, zero, 0, 0, 0, 0] },
+                            PathNode { words: [ahead, zero, one, zero, 0, 0, 0, 0] },
+                        ],
+                        kind1_count: 0,
+                        kind2_count: 0,
+                        dirty: false,
+                        word18: 0,
+                    },
+                },
+                attempts,
+                previous_destination_bits: [zero, zero],
+            },
+            collision: [0; 4],
+            collision_vector: [zero, zero],
+            detached_time_bits: zero,
+            word78: 0,
+        }
+    };
+    let mut arena = Arena::default();
+    let mind = MindId(1);
+    let state = StateId(1);
+    arena.minds.insert(mind, Mind::base(1));
+    arena.states.insert(state, State { parent: mind, discard_on_suspend: false, status: 2 });
+
+    // 1) Native 0x530AE0 dead-zone skip: at 3.0 m/s, step = DT * 3.0 = 0.1875 m
+    // exceeds the 0.10 m waypoint distance, so both nodes are removed and the
+    // actor falls back to default stance. At 1.0 m/s (step = 0.0625 m < 0.10 m),
+    // the 0.10 m node is kept.
+    let mut fast_payload = make_payload(3.0, 0);
+    let mut nw_fast = NodeWorld { pos: [0, 0], default_stance_called: false, scheduled_zero: false };
+    assert!(!node_reached::apply(state, &mut fast_payload, &mut arena, Precision::Double53, &mut nw_fast).unwrap());
+    assert!(fast_payload.plan.movement.path.nodes.is_empty());
+    assert!(nw_fast.default_stance_called && nw_fast.scheduled_zero);
+
+    let mut slow_payload = make_payload(1.0, 0);
+    let mut nw_slow = NodeWorld { pos: [0, 0], default_stance_called: false, scheduled_zero: false };
+    assert!(!node_reached::apply(state, &mut slow_payload, &mut arena, Precision::Double53, &mut nw_slow).unwrap());
+    assert_eq!(slow_payload.plan.movement.path.nodes.len(), 1);
+    assert!(!nw_slow.default_stance_called && nw_slow.scheduled_zero);
+
+    // 2) Native 0x531520 LowPathingWaitMinimum wait before replanning.
+    struct WaitWorld {
+        stopped: bool,
+        anim_stopped: bool,
+        scheduled_delay: Option<u32>,
+    }
+    impl LowPathWorld for WaitWorld {
+        fn tile_blocked(&mut self, _: [i32; 2], _: &CollisionContext) -> aa_navigation::low_path::Result<bool> {
+            unreachable!("rate-limited wait must not enter low-path search")
+        }
+        fn set_context_position(&mut self, _: &mut CollisionContext, _: [u32; 2]) -> aa_navigation::low_path::Result<()> {
+            unreachable!()
+        }
+        fn first_hit(&mut self, _: &CollisionContext) -> aa_navigation::low_path::Result<SpatialHit> {
+            unreachable!()
+        }
+        fn sweep(&mut self, _: &CollisionContext, _: [u32; 2]) -> aa_navigation::low_path::Result<SpatialHit> {
+            unreachable!()
+        }
+        fn placement_result(&mut self, _: Option<Object>, _: &CollisionContext) -> aa_navigation::low_path::Result<u32> {
+            unreachable!()
+        }
+        fn resolve_actor(&mut self, _: u32) -> Option<Object> {
+            None
+        }
+        fn actor_virtual_b4(&mut self, _: Object) -> aa_navigation::low_path::Result<bool> {
+            unreachable!()
+        }
+        fn actor_word_90_present(&mut self, _: Object) -> aa_navigation::low_path::Result<bool> {
+            unreachable!()
+        }
+        fn actor_virtual_100(&mut self, _: Object) -> aa_navigation::low_path::Result<u32> {
+            unreachable!()
+        }
+        fn context_excludes(&mut self, _: &CollisionContext, _: Object) -> aa_navigation::low_path::Result<bool> {
+            unreachable!()
+        }
+        fn actor_pose(&mut self, _: Object) -> aa_navigation::low_path::Result<ActorPose> {
+            unreachable!()
+        }
+        fn source_virtual_0(&mut self, _: Object) -> aa_navigation::low_path::Result<u32> {
+            unreachable!()
+        }
+        fn actor_shape(&mut self, _: Object) -> aa_navigation::low_path::Result<ActorShape> {
+            unreachable!()
+        }
+        fn refresh_overlaps(&mut self, _: Object) -> aa_navigation::low_path::Result<()> {
+            unreachable!()
+        }
+    }
+    impl ContinuationWorld for WaitWorld {
+        fn collision_context(&mut self, _: &mut MoveState) -> aa_navigation::low_path::Result<CollisionContext> {
+            Ok(CollisionContext { words: [0; 22] })
+        }
+        fn replacement_actor(&mut self, o: Object, _: &mut MoveState) -> aa_navigation::low_path::Result<Object> {
+            Ok(o)
+        }
+        fn owner_word_54(&mut self, _: &mut MoveState) -> aa_navigation::low_path::Result<u32> {
+            Ok(0)
+        }
+        fn actor_position(&mut self, _: &mut MoveState) -> aa_navigation::low_path::Result<[u32; 2]> {
+            Ok([0, 0])
+        }
+        fn stop_action(&mut self, _: &mut MoveState) -> aa_navigation::low_path::Result<()> {
+            self.stopped = true;
+            Ok(())
+        }
+        fn actor_stop_animation(&mut self, _: &mut MoveState) -> aa_navigation::low_path::Result<()> {
+            self.anim_stopped = true;
+            Ok(())
+        }
+        fn schedule(&mut self, delay_bits: u32, _: &mut MoveState) -> aa_navigation::low_path::Result<()> {
+            self.scheduled_delay = Some(delay_bits);
+            Ok(())
+        }
+        fn path_failed(&mut self, _: &mut MoveState) -> aa_navigation::low_path::Result<()> {
+            unreachable!()
+        }
+        fn action_go(&mut self, _: u32, _: &mut MoveState) -> aa_navigation::low_path::Result<()> {
+            unreachable!()
+        }
+    }
+
+    let mut grid = SearchGrid {
+        width: 16,
+        height: 16,
+        coordinate_shift: 2,
+        cell_size_bits: 4.0f32.to_bits(),
+        epoch: 1,
+        cells: vec![SearchCell::default(); 16 * 16],
+    };
+    let mut solver = LowPathSolver::new(&grid, WindowConfig::NATIVE, Precision::Double53).unwrap();
+    let mut search_busy = false;
+    let mut env = Environment {
+        grid: &mut grid,
+        search_busy: &mut search_busy,
+        stats: None,
+        settings: LowPathSettings::ORIGINAL_DATA,
+        options: Options { precision: Precision::Double53, queue_limit: None },
+    };
+    let mut last_solve = 10.0f32.to_bits();
+    let mut wait_world = WaitWorld { stopped: false, anim_stopped: false, scheduled_delay: None };
+    let cont = continue_current(
+        ContinuationInput {
+            argument: 0,
+            world_time_bits: 11.0f32.to_bits(),
+            wait_minimum_bits: ORIGINAL_DATA_WAIT_MINIMUM_BITS,
+        },
+        &mut fast_payload.plan.movement,
+        &mut last_solve,
+        &mut solver,
+        &mut env,
+        &mut wait_world,
+    )
+    .unwrap();
+    assert_eq!(cont.outcome, ContinuationOutcome::Waited);
+    assert!(wait_world.stopped && wait_world.anim_stopped);
+    assert_eq!(wait_world.scheduled_delay, Some(1.0f32.to_bits()));
+
+    // 3) Native 0x5336B0 refusal when attempts reaches 3.
+    struct RefusalWorld {
+        failed: bool,
+    }
+    impl result_plan::World for RefusalWorld {
+        fn special_type(&mut self, _: Object, _: &mut result_plan::State, _: &mut result_plan::Actor) -> result_plan::Result<bool> {
+            unreachable!()
+        }
+        fn has_special_component(&self, _: Object) -> bool {
+            unreachable!()
+        }
+        fn region_at(&mut self, _: [u32; 2], _: &mut result_plan::State, _: &mut result_plan::Actor) -> result_plan::Result<i32> {
+            unreachable!()
+        }
+        fn collision_context(&mut self, _: Object, _: &mut result_plan::State, _: &mut result_plan::Actor) -> result_plan::Result<CollisionContext> {
+            unreachable!()
+        }
+        fn resolve_actor(&self, _: u32) -> Option<Object> {
+            None
+        }
+        fn replacement_actor(&self, o: Object) -> Object {
+            o
+        }
+        fn object_definition(&self, _: Object) -> u32 {
+            0
+        }
+        fn sweep(&mut self, _: &mut CollisionContext, _: [u32; 2], _: &mut result_plan::State, _: &mut result_plan::Actor) -> result_plan::Result<CollisionHit> {
+            unreachable!()
+        }
+        fn continue_turn(&mut self, _: bool, _: &mut result_plan::State, _: &mut result_plan::Actor) -> result_plan::Result<()> {
+            unreachable!()
+        }
+        fn continue_current(&mut self, _: u32, _: &mut result_plan::State, _: &mut result_plan::Actor) -> result_plan::Result<()> {
+            unreachable!()
+        }
+        fn property(&mut self, _: Object, _: &mut result_plan::State, _: &mut result_plan::Actor) -> result_plan::Result<u32> {
+            unreachable!()
+        }
+        fn property_active(&mut self, _: u32, _: &mut result_plan::State, _: &mut result_plan::Actor) -> result_plan::Result<bool> {
+            unreachable!()
+        }
+        fn solve(&mut self, _: &mut CollisionContext, _: aa_navigation::solver::Request, _: &mut result_plan::State, _: &mut result_plan::Actor) -> result_plan::Result<i32> {
+            unreachable!()
+        }
+        fn update_waypoint_offset(&mut self, _: &mut result_plan::State, _: &mut result_plan::Actor) -> result_plan::Result<()> {
+            unreachable!()
+        }
+        fn action_go(&mut self, _: u32, _: &mut result_plan::State, _: &mut result_plan::Actor) -> result_plan::Result<()> {
+            unreachable!()
+        }
+        fn failed(&mut self, _: &mut result_plan::State, _: &mut result_plan::Actor) -> result_plan::Result<()> {
+            self.failed = true;
+            Ok(())
+        }
+    }
+    let mut plan_state = make_payload(3.0, 3).plan;
+    let mut plan_actor = result_plan::Actor {
+        object: Object(1),
+        position_bits: [0, 0],
+        facing_bits: [1.0f32.to_bits(), 0],
+        turn_radius_bits: 1.0f32.to_bits(),
+    };
+    let mut rw = RefusalWorld { failed: false };
+    result_plan(&mut plan_state, &mut plan_actor, None, 0, Precision::Double53, &mut rw).unwrap();
+    assert!(rw.failed);
+
+    // 4) AI recovery: when a sent Deploy is refused (truck is no longer
+    // deploying on the next tick), `detect_refused_deploys` records the region
+    // in `memo.bad` and clears `ordered_at`/`sent_at`.
+    let (mut w, defs) = world();
+    building(&mut w, defs.corps, Some(0), Vec2::new(100.0, 100.0));
+    let corps_pos = Vec2::new(650.0, 650.0);
+    building(&mut w, defs.corps, Some(1), corps_pos);
+    let o = org(&mut w, defs.hq_regiment, defs.hq_truck, 1, 1, corps_pos + Vec2::new(30.0, 0.0));
+    let truck = w.orgs[o as usize].members[0];
+    // Step one AI tick (tick 1) so `Deploy` is dispatched without giving a
+    // subsequent tick a chance to trigger `detect_refused_deploys` yet.
+    w.tick = 1;
+    w.time = aa_play::DT;
+    let cmds = ai::think(&mut w);
+    assert!(cmds.iter().any(|c| matches!(c, Command::Deploy { truck: t, .. } if *t == truck)), "{:#?}", w.ai.log);
+    let planned_region = w.ai.players[0].memory.unpack[&truck].region;
+    assert!(w.ai.players[0].memory.unpack[&truck].sent_at > 0.0);
+    assert!(w.ai.players[0].memory.unpack[&truck].bad.is_empty());
+    // Advancing one more tick without applying the deploy mimics `Event::Refused`
+    // resetting the truck to Idle; the AI must blacklist that region and clear the memo.
+    w.tick = 2;
+    w.time = 2.0 * aa_play::DT;
+    ai::think(&mut w);
+    let memo = &w.ai.players[0].memory.unpack[&truck];
+    assert!(memo.bad.contains(&planned_region), "refused region not marked bad: {memo:?}");
+    assert_eq!(memo.ordered_at, 0.0);
+    assert_eq!(memo.sent_at, 0.0);
+    assert!(w.ai.log.iter().any(|l| l.text.contains("refused")), "{:#?}", w.ai.log);
+}
+
+#[test]
+fn opening_schedule_determinism_without_launch_debt() {
+    let run_opening = |start_tick: u64, count: usize, period: f32, speed: f32| {
+        let (mut w, defs) = world();
+        Arc::get_mut(&mut w.data).unwrap().rules.insert("SAITimeBetweenThinks".into(), period);
+        w.ai.set_order_speed(speed);
+        for id in 2..=count as u32 {
+            w.kingdoms.push(kingdom(id, 1, Controller::Computer(1), 500.0));
+        }
+        building(&mut w, defs.corps, Some(0), Vec2::new(60.0, 60.0));
+        for id in 1..=count as u32 {
+            building(&mut w, defs.corps, Some(id), Vec2::new(100.0 + id as f32 * 120.0, 650.0));
+        }
+        w.tick = start_tick;
+        w.time = start_tick as f32 * aa_play::DT;
+        let mut first_tick = vec![None; count];
+        while first_tick.iter().any(Option::is_none) {
+            ai::think(&mut w);
+            for (i, p) in w.ai.players.iter().enumerate() {
+                if first_tick[i].is_none() && p.ge_count > 0 {
+                    first_tick[i] = Some(w.tick);
+                }
+            }
+            w.tick += 1;
+            w.time = w.tick as f32 * aa_play::DT;
+        }
+        let dues: Vec<f32> = w.ai.players.iter().map(|p| p.ge_due).collect();
+        (first_tick, dues)
+    };
+
+    // Identical (start_tick, player_count, period, speed) produces identical
+    // opening think ticks and rescheduled goal-engine deadlines every time.
+    let r1 = run_opening(1, 4, 0.125, 1.0);
+    let r2 = run_opening(1, 4, 0.125, 1.0);
+    assert_eq!(r1, r2);
+    assert_eq!(r1.0, vec![Some(2), Some(1), Some(1), Some(1)]);
+    assert_eq!(r1.1, vec![30.125, 24.0625, 18.0625, 12.0625]);
+
+    // A different (start_tick, player_count, period, speed) tuple is equally
+    // deterministic and scales the opening window by `period * speed`.
+    let s1 = run_opening(5, 3, 0.25, 2.0);
+    let s2 = run_opening(5, 3, 0.25, 2.0);
+    assert_eq!(s1, s2);
+    assert_eq!(s1.0, vec![Some(10), Some(7), Some(5)]);
+    assert_eq!(s1.1, vec![30.625, 22.9375, 15.3125]);
 }

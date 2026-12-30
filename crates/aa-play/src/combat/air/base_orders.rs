@@ -16,17 +16,18 @@
 //!
 use crate::books::AirOrder;
 use crate::denizen::{COMMAND_AIR_ATTACK, COMMAND_AIR_RECON};
-use crate::world::{AbilityTarget, ActorId, KingdomId, Unit, World};
+use crate::world::{AbilityTarget, ActorId, KingdomId, OrgId, Unit, World};
+
+pub(crate) fn attack_organization(world: &mut World, kingdom: KingdomId, building: ActorId, target: OrgId) -> Result<(), String> {
+    if world.ids.org(target).is_none() {
+        return Err("no target for the air attack".into());
+    }
+    submit(world, kingdom, building, AirOrder::AttackOrganization(target))
+}
 
 /// 0x4D9B60 -> 0x56E730 for an air order of `kingdom` to `building`; Err is
 /// the refusal reason.
 pub(crate) fn apply(world: &mut World, kingdom: KingdomId, building: ActorId, target: AbilityTarget, attack: bool) -> Result<(), String> {
-    let index = if attack { COMMAND_AIR_ATTACK } else { COMMAND_AIR_RECON };
-    if !crate::orders::mask::takes(world, kingdom, Unit::Actor(building), index) {
-        // The mask (0x4D1350) refuses it: not the owner, not live, or no
-        // aircraft of the order ready.
-        return Err(if attack { "the air base does not take air_attack now" } else { "the air base does not take air_recon now" }.into());
-    }
     let order = if attack {
         match target {
             AbilityTarget::Actor(t) if world.ids.actor(t).is_some() => AirOrder::AttackActor(t),
@@ -39,6 +40,15 @@ pub(crate) fn apply(world: &mut World, kingdom: KingdomId, building: ActorId, ta
             AbilityTarget::Actor(_) => return Err("an air recon needs a location".into()),
         }
     };
+    submit(world, kingdom, building, order)
+}
+
+fn submit(world: &mut World, kingdom: KingdomId, building: ActorId, order: AirOrder) -> Result<(), String> {
+    let attack = !matches!(order, AirOrder::Recon(_));
+    let index = if attack { COMMAND_AIR_ATTACK } else { COMMAND_AIR_RECON };
+    if !crate::orders::mask::takes(world, kingdom, Unit::Actor(building), index) {
+        return Err(if attack { "the air base does not take air_attack now" } else { "the air base does not take air_recon now" }.into());
+    }
     let (paid, _) = crate::denizen::purchase(world, building, order);
     if paid { Ok(()) } else if attack { Err("cannot afford the air attack".into()) } else { Err("cannot afford the air recon".into()) }
 }

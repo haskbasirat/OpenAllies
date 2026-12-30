@@ -23,7 +23,7 @@
 //!   and the travel weight `4A7130`.
 use super::data::{self, AiData, Ego};
 use super::regions::{Influence, Regions};
-use super::value::{Census, Val};
+use super::value::{Census, Val, kingdom_center};
 use super::view::{View, has};
 use super::{Bound, Player, SaiRng, enqueue};
 use crate::data::{DefClass, DefId};
@@ -31,7 +31,10 @@ use crate::map::{BLOCKED, NOT_LAND_PASSABLE};
 use crate::world::{AbilityTarget, ActorId, Command, Order, OrgId, Unit};
 use aa_numeric::math;
 use glam::Vec2;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+pub(super) mod construction;
+mod destroy;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Key {
@@ -39,9 +42,13 @@ pub enum Key {
     Recover(OrgId),
     Defend(u32),
     Attack(u32),
+    /// attack_actor_flare identifies a target by its full generation and slot.
+    AttackThing(u32),
     Explore(u8, u8),
     /// Request index (`u32::MAX - n` for the n-th military request) and def.
     Recruit(u32, DefId),
+    /// Full target identifier, including its slot generation.
+    Destroy(u32),
     /// Researching building and the technology's index in its list.
     Research(ActorId, u32),
     Attach(OrgId),
@@ -49,8 +56,12 @@ pub enum Key {
     Bombard(ActorId),
     /// AIR_ATTACK on a target actor (goal `+3C`).
     AirAttack(ActorId),
+    /// A regiment keeps its air-strike cooldown when its leader changes.
+    AirAttackOrg(OrgId),
     /// REPAIR of a damaged actor (goal `+3C`).
     Repair(ActorId),
+    /// CONSTRUCT in a region with the chosen definition.
+    Construct(u32, DefId),
 }
 
 #[derive(Clone, Debug)]
@@ -75,6 +86,8 @@ pub struct UnpackMemo {
     pub ordered_at: f32,
     /// Battle time the Deploy command left the send queue (0 = not yet).
     pub sent_at: f32,
+    /// Limit in-place recovery to one attempt per planned destination.
+    pub retried_here: bool,
     pub bad: Vec<u32>,
 }
 
@@ -83,6 +96,11 @@ pub struct UnpackMemo {
 pub struct Memory {
     /// Goals selected by the last think (status 2) and their fuzzy amount.
     pub selected: BTreeMap<Key, f32>,
+    /// Prior list order for persistent goals, including unassigned targets.
+    bucket_order: BTreeMap<Key, usize>,
+    /// Research objects remain registered until their next eligibility
+    /// check even though paying has reset their selection status.
+    paid_research: BTreeSet<Key>,
     pub assigned: BTreeMap<OrgId, Assignment>,
     pub explore_region: BTreeMap<Key, u32>,
     pub explore_actor: BTreeMap<Key, OrgId>,
@@ -95,7 +113,7 @@ pub struct Memory {
     pub attacks: Vec<(f32, u32, usize)>,
     /// AIR_ATTACK goal `+40`: the battle time each target was last air
     /// attacked.
-    pub air_attacked: BTreeMap<ActorId, f32>,
+    pub air_attacked: BTreeMap<Key, f32>,
     /// The base priority (+38, `7C6640`) of each organization's RECOVER goal
     /// (record +3C) at the last think: none is 0.
     pub recover_base: BTreeMap<OrgId, f32>,
@@ -273,8 +291,9 @@ impl Ctx<'_, '_> {
         }
         math::powf((1.0 - t / e.max_travel_time * 0.8).clamp(0.2, 1.0), e.travel_time_exponent)
     }
-    pub fn travel_time(&self, from: Vec2, to: Vec2, speed: f32) -> f32 {
-        from.distance(to) / speed.max(0.1)
+    pub fn travel_time(&self, from: Vec2, region: u32, speed: f32) -> f32 {
+        self.regions.travel_time(self.region_of(from), region, speed)
+            .ok().and_then(|t| t.store_f32().ok()).map(f32::from_bits).unwrap_or(-1.0)
     }
     pub fn region_of(&self, p: Vec2) -> u32 {
         self.regions.region_at(p)
@@ -347,9 +366,10 @@ pub struct Goal {
     pub explore: Option<usize>,
     /// RESEARCH: building and technology property; ATTACH: organization and HQ.
     pub research: Option<(ActorId, String)>,
+    pub(super) retiring: bool,
     pub attach: Option<(OrgId, ActorId)>,
-    /// AIR_ATTACK: the airfield assigned to it.
-    pub airfield: Option<ActorId>,
+    /// One base per assigned flight. Several flights may share a runway.
+    pub airfields: Vec<ActorId>,
     // assignment state
     pub actors: Vec<usize>,
     pub sum_cv: f32,
@@ -358,6 +378,7 @@ pub struct Goal {
     pub pref_counts: Vec<u32>,
     pub current: f32,
     pub selected: bool,
+    pub(super) bucket_rank: Option<usize>,
 }
 
 impl Goal {
@@ -383,8 +404,9 @@ impl Goal {
             site: None,
             explore: None,
             research: None,
+            retiring: false,
             attach: None,
-            airfield: None,
+            airfields: Vec::new(),
             actors: Vec::new(),
             sum_cv: 0.0,
             sum_travel: 0.0,
@@ -392,11 +414,53 @@ impl Goal {
             pref_counts: Vec::new(),
             current: 0.0,
             selected: false,
+            bucket_rank: None,
         }
     }
     pub(super) fn combat(&self) -> bool {
         self.kind == data::ATTACK_REGION || self.kind == data::DEFEND_REGION
     }
+
+    /// 7C939F..7C9603. Linked regions contribute combat value, but only
+    /// actors assigned to this goal contribute approach directions.
+    pub(super) fn combat_priority(&self, ego: &Ego, cv: f32, positions: impl Iterator<Item = Vec2>) -> f32 {
+        let priority = cv_curve(ego, self.base, cv + self.static_cv, self.target_cv, self.max_cv, self.attack, self.allied_cv);
+        if !self.attack {
+            return priority;
+        }
+        let mut sum = glam::DVec2::ZERO;
+        let mut count = 0;
+        for pos in positions {
+            let delta = (self.target - pos).as_dvec2();
+            let len = delta.length();
+            if len > f64::from(0.0001f32) {
+                sum += (delta / len).as_vec2().as_dvec2();
+            }
+            count += 1;
+        }
+        let min = ego.congruency_min_multiplier;
+        if sum == glam::DVec2::ZERO {
+            return priority * min;
+        }
+        // The mean dot product with the group's normalized direction
+        // equals the length of the sum divided by the actor count.
+        let alignment = (sum.length() / f64::from(count)) as f32;
+        priority * (min + (1.0 - min) * math::powf(alignment, ego.congruency_power))
+    }
+}
+
+#[test]
+fn attack_uses_linked_strength_but_only_its_own_approach_directions() {
+    let mut goal = Goal::new(Key::Attack(0), data::ATTACK_REGION, 50., 0, Vec2::ZERO);
+    goal.attack = true;
+    goal.target_cv = 20.;
+    goal.max_cv = 100.;
+    let ego = Ego { congruency_min_multiplier: 0.6, congruency_power: 2., ..Default::default() };
+    let priority = |p: &[Vec2]| goal.combat_priority(&ego, 20., p.iter().copied());
+    assert!((priority(&[]) - 30.).abs() < 0.0001);
+    assert_eq!(priority(&[Vec2::X, 2. * Vec2::X]), 50.);
+    assert!((priority(&[Vec2::X, -Vec2::X]) - 30.).abs() < 0.0001);
+    assert!((priority(&[Vec2::X, Vec2::Y]) - 40.).abs() < 0.0001);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -421,31 +485,46 @@ pub fn think(
     let census = Census::build(&c);
     let val = Val::new(&c, &census);
     let mut goals = Vec::new();
-    unpack_goals(&c, player, rng, reach, &mut goals);
     recover_goals(&c, player, &mut goals);
     defend_goals(&c, &val, &mut goals);
     attack_goals(&c, &val, &mut goals);
     bombard_goals(&c, &val, player, &mut goals);
     air_attack_goals(&c, &val, player, &mut goals);
     repair_goals(&c, &val, &mut goals);
+    construction::offer(&c, &val, player, rng, reach, &mut goals);
     apply_flares(&c, player, &mut goals);
     explore_goals(&c, player, &mut goals);
-    recruit_goals(&c, &val, data, rng, &mut goals);
-    research_goals(&c, &mut goals);
+    recruit_goals(&c, &val, data, &player.memory, rng, &mut goals);
+    research_goals(&c, &mut player.memory, &mut goals);
     attach_goals(&c, &val, &mut goals);
     // 7A7700 -> goal +0x60 -> 7A67B0 -> 7A5200(economy, 1): 7A5200 first tests
     // 7A3860(economy, not relaxed); a goal the stock and saving_time_limit of
     // the rate do not cover gets priority 0 there and returns, with no fuzz
     // drawn and no goal CSV row.
     let stock = c.stock();
-    let covered: Vec<bool> = goals.iter().map(|g| c.affordable(&g.cost, &stock, false)).collect();
-    for (g, &covered) in goals.iter_mut().zip(&covered) {
-        if covered {
-            finalize(g, ego, &player.memory, rng);
+    let affordable = |g: &Goal| c.affordable(&g.cost, &stock, false);
+    // The site search itself draws from the shared stream in the UNPACK
+    // bucket. In the recorded goal log these draws fall after EXPLORE and
+    // before the truck's priority draw, even if it finds no usable site.
+    order_buckets(&mut goals, &player.memory);
+    let mut covered = Vec::with_capacity(goals.len());
+    for kind in [data::UNPACK, data::DESTROY] {
+        evaluate_before(&mut goals, kind, &mut covered, ego, &player.memory, rng, affordable);
+        let offered = goals.len();
+        if kind == data::UNPACK {
+            unpack_goals(&c, player, rng, reach, &mut goals);
         } else {
-            g.base = 0.0;
+            // The destroy value includes jitter even when the final raw
+            // priority is nonpositive and no CSV row is emitted.
+            destroy::offer(&c, &val, rng, &mut goals);
         }
+        let added = goals.len() - offered;
+        goals[covered.len()..].rotate_right(added);
     }
+    evaluate_before(&mut goals, data::GOAL_TYPES.len(), &mut covered, ego, &player.memory, rng, affordable);
+    // 7A7700 evaluates GENERAL_POWER after BOMBARD, while this player
+    // still has the shared SAI random stream.
+    crate::special_ops::sai::prepare_goal(&val, player, rng);
     if logging {
         // The original's own dump, 7A5200 under SAIDebug with GoalPriorityCSV.
         log.extend(goals.iter().zip(&covered).filter(|(_, covered)| **covered).filter_map(|(g, _)| goal_row(&c, g, &player.memory)));
@@ -477,7 +556,7 @@ pub fn think(
                 g.raw,
                 g.base,
                 g.current,
-                g.actors.len(),
+                g.actors.len() + g.airfields.len(),
                 g.sum_cv,
                 g.target_cv,
                 if g.selected { " selected" } else { "" }
@@ -485,8 +564,11 @@ pub fn think(
         }
     }
     player.memory.defend_things = goals.iter().filter(|g| g.kind == data::DEFEND_REGION).map(|g| (g.region, g.thing)).collect();
-    execute(&c, data, player, rng, &goals, &run, log);
+    execute(&c, data, player, rng, &mut goals, &run, log);
     player.memory.selected = goals.iter().filter(|g| g.selected).map(|g| (g.key, g.fuzzy)).collect();
+    player.memory.bucket_order = goals.iter()
+        .filter(|g| g.kind != data::RECRUIT && (g.selected || player.memory.paid_research.contains(&g.key) || matches!(g.kind, data::AIR_ATTACK | data::BOMBARD)))
+        .filter_map(|g| Some((g.key, g.bucket_rank?))).collect();
 }
 
 /// `7AD180`: keep the current ego while its filters hold, else `4A8910`.
@@ -587,7 +669,7 @@ fn update_flares(c: &Ctx<'_, '_>, player: &mut Player) {
 /// that lasts and is worth no more than the new one goes, and one that lasts and is worth at
 /// least as much leaves the new one out. So a newly captured city's flare ends the last one's,
 /// as the goal log shows (Vranje to 120 s, Prevenza from 150 to 180, Pisciotta at 210 alone).
-fn add_flare(player: &mut Player, key: Key, priority: f32, until: f32) {
+pub(crate) fn add_flare(player: &mut Player, key: Key, priority: f32, until: f32) {
     let mut i = 0;
     while i < player.flares.len() {
         let (_, p, u) = player.flares[i];
@@ -611,12 +693,31 @@ fn add_flare(player: &mut Player, key: Key, priority: f32, until: f32) {
 /// added.
 fn apply_flares(c: &Ctx<'_, '_>, player: &Player, goals: &mut [Goal]) {
     let reach = c.ego.linked_region_distance.max(0) as u32;
+    let world = c.view.world;
     for g in goals.iter_mut() {
         let mut max = 0.0f32;
         for (key, priority, _) in &player.flares {
             let matched = match *key {
                 Key::Defend(r) => g.kind == data::DEFEND_REGION && g.region == r,
                 Key::Attack(r) => g.kind == data::ATTACK_REGION && c.regions.hops(g.region, r) <= reach,
+                // 572810 uses a target flare's current region. The strike
+                // goals instead require the actual actor (5720C0), even if
+                // the regiment has changed its leader since the last think.
+                Key::AttackThing(id) => match world.ids.thing(id) {
+                    Some(crate::ids::Thing::Org(o)) if world.orgs[o as usize].alive => match g.key {
+                        Key::Attack(r) => c.view.orgs.iter().find(|ov| ov.id == o)
+                            .is_some_and(|ov| c.regions.hops(r, c.region_of(ov.pos)) <= reach),
+                        Key::AirAttackOrg(target) => target == o,
+                        Key::Bombard(t) => world.actors[t as usize].org == Some(o),
+                        _ => false,
+                    },
+                    Some(crate::ids::Thing::Actor(a)) => world.actor(a).is_some_and(|x| x.alive && !x.removed && match g.key {
+                        Key::Attack(r) => c.regions.hops(r, c.region_of(x.pos.truncate())) <= reach,
+                        Key::AirAttack(t) | Key::Bombard(t) => t == a,
+                        _ => false,
+                    }),
+                    _ => false,
+                },
                 _ => false,
             };
             // 571C60 / the largest-bonus update: a zero maximum or one
@@ -626,6 +727,26 @@ fn apply_flares(c: &Ctx<'_, '_>, player: &Player, goals: &mut [Goal]) {
             }
         }
         g.raw += max;
+    }
+}
+
+fn order_buckets(goals: &mut [Goal], memory: &Memory) {
+    // Stable for new offers. Reused goals keep the previous list order
+    // even when the current priority would put them in a different order.
+    goals.sort_by_key(|g| (g.kind, memory.bucket_order.get(&g.key).copied()));
+}
+
+/// Evaluate each bucket once, in registration order. The length of the
+/// affordability mask is also the start of the next unevaluated bucket.
+fn evaluate_before(goals: &mut [Goal], limit: usize, covered: &mut Vec<bool>, ego: &Ego, memory: &Memory, rng: &mut SaiRng, affordable: impl Fn(&Goal) -> bool) {
+    for g in goals[covered.len()..].iter_mut().take_while(|g| g.kind < limit) {
+        let can_pay = affordable(g);
+        if can_pay {
+            finalize(g, ego, memory, rng);
+        } else {
+            g.base = 0.0;
+        }
+        covered.push(can_pay);
     }
 }
 
@@ -652,9 +773,11 @@ fn finalize(g: &mut Goal, ego: &Ego, memory: &Memory, rng: &mut SaiRng) {
         && let Some(&fuzzy) = memory.selected.get(&g.key)
     {
         g.fuzzy = fuzzy;
-        g.base = p + fuzzy + inertia;
+        g.base = (f64::from(p) + f64::from(fuzzy) + f64::from(inertia)) as f32;
     } else {
-        g.fuzzy = rng.unit() * fuzziness;
+        // As in aa_mind::sai::goal_priority, the first binary32 store
+        // follows the multiply, not the conversion to a unit fraction.
+        g.fuzzy = (rng.unit_unstored() * f64::from(fuzziness)) as f32;
         g.base = p + g.fuzzy;
     }
 }
@@ -678,10 +801,12 @@ fn goal_row(c: &Ctx<'_, '_>, g: &Goal, memory: &Memory) -> Option<String> {
         data::EXPLORE => "EXPLORE",
         data::UNPACK => "UNPACK",
         data::RECRUIT => "RECRUIT",
+        data::DESTROY => "DESTROY",
         data::RESEARCH => "RESEARCH",
         data::BOMBARD => "BOMBARD",
         data::ATTACH => "ATTACH",
         data::REPAIR => "REPAIR",
+        data::CONSTRUCT => "CONSTRUCT",
         _ => "OTHER",
     };
     let inertia = if g.kind != data::RECRUIT && memory.selected.contains_key(&g.key) {
@@ -690,6 +815,10 @@ fn goal_row(c: &Ctx<'_, '_>, g: &Goal, memory: &Memory) -> Option<String> {
         0.0
     };
     let label = match g.kind {
+        data::CONSTRUCT => match g.key {
+            Key::Construct(r, def) => format!("{} -> region #{r}", c.def(def).id),
+            _ => String::new(),
+        },
         data::RECRUIT => g.recruit.map_or(String::new(), |(d, b)| format!("{} -> {}", c.def(d).id, c.def(c.view.world.actors[b as usize].def).id)),
         data::RESEARCH => g.research.as_ref().map_or(String::new(), |r| r.1.clone()),
         data::RECOVER => format!("region #{}", g.region),
@@ -711,66 +840,289 @@ fn spread_offset(i: usize) -> Vec2 {
     Vec2::new(math::cos(a), math::sin(a)) * (12.0 + 8.0 * (i as f32).sqrt())
 }
 
-/// `557010` -> `556940`: a place for a building of `def` in `region`. The search
-/// starts at the region's centre and walks rings of the definition's larger side
-/// (at least a tile): as many rings as `0.75 * 7AA180 / spacing` (rounded up),
-/// from a random ring on, `6 * ring` places each, from a direction of the
-/// `[B39AF8]` table (2048 entries), rotating by -2pi / places. The SAI's RNG gives
-/// the direction and the first ring; a second try draws both again. A place must
-/// lie on the map, out of hostile zones (`556480`, here the hostile supply radii),
-/// and fit (`5553E0`, here `deploy::spot_clear` and the movement owner's test); the
-/// truck must be able to drive there (`reach`, not the original's: its goal has no
-/// such test and a refused unpack would otherwise repeat).
+/// Computer unpack orders carry a position (0x44) without direction words.
+/// Validate the building exactly where it will snap when the truck arrives.
+/// The mover still needs to reach the unsnapped point in the order.
+fn unpack_placement(world: &crate::World, truck: ActorId, building: DefId, point: Vec2) -> (Vec2, f32) {
+    let truck_def = world.data.def(world.actors[truck as usize].def);
+    let origin = point - Vec2::from(truck_def.packed_position_offset);
+    crate::deploy::placement(world, building, origin, crate::deploy::unpack_facing(None))
+}
+
+fn unpack_site_clear(world: &crate::World, truck: ActorId, building: DefId, point: Vec2) -> bool {
+    let (at, facing) = unpack_placement(world, truck, building, point);
+    let direction = crate::deploy::placement_direction(world.data.def(building).axis_locked, facing);
+    crate::deploy::spot_clear_facing(world, building, at, direction, Some(truck)).is_ok()
+}
+
+/// A truck that stopped short may already be on the right construction
+/// tile. Recheck the footprint before requesting an unpack at its feet.
+pub(super) fn same_unpack_site(world: &crate::World, truck: ActorId, requested: Vec2) -> Option<Vec2> {
+    let actor = world.actor(truck)?;
+    let here = actor.pos.truncate();
+    let building = world.data.def(actor.def).unpacks_to?;
+    if here == requested || (here - requested).length_squared() >= 0.25
+        || unpack_placement(world, truck, building, requested) != unpack_placement(world, truck, building, here)
+    {
+        return None;
+    }
+    unpack_site_clear(world, truck, building, here).then_some(here)
+}
+
+#[test]
+fn ai_unpack_respects_the_snapped_padded_footprint_and_truck_offset() {
+    use crate::{Def, GameData, GameMap, World};
+    let building = |size: [f32; 2]| {
+        let shape = aa_rules::objects::shape(3, &size.map(f32::to_bits), aa_numeric::Precision::Double53).unwrap().words;
+        Def {
+            class: Some(DefClass::Building),
+            blocking_size: Some(size),
+            tile_locked: true,
+            thing_flags: 0x2000_0400,
+            blocking_words: shape,
+            soft_shape: shape,
+            ..Default::default()
+        }
+    };
+    let truck = Def { packed_position_offset: [2.0, 0.0], unpacks_to: Some(1), ..Default::default() };
+    let data = GameData { defs: vec![truck, building([6.0, 10.0]), building([4.0; 2])], ..Default::default() };
+    let map = GameMap { width: 64, height: 64, cell_size: 2.0, flags: vec![0; 64 * 64], ..Default::default() };
+    let mut w = World::empty(data.into(), map.into(), 1);
+    let truck = w.spawn_actor(0, Some(0), glam::Vec3::new(12.0, 50.0, 0.0), 0.0);
+    w.spawn_actor(2, Some(0), glam::Vec3::new(49.0, 50.0, 0.0), crate::deploy::unpack_facing(None));
+    assert_eq!(unpack_spacing(&w, 1), 5.0);
+    // The neighboring structure starts at x=47. The padded HQ extends
+    // five meters either side of its snapped center (42 or 43).
+    assert!(unpack_site_clear(&w, truck, 1, Vec2::new(44.4, 50.0)));
+    assert!(!unpack_site_clear(&w, truck, 1, Vec2::new(44.6, 50.0)));
+    w.actors[truck as usize].pos.x = 44.4;
+    assert_eq!(same_unpack_site(&w, truck, Vec2::new(44.2, 50.)), Some(Vec2::new(44.4, 50.)));
+    assert_eq!(same_unpack_site(&w, truck, Vec2::new(44.6, 50.)), None);
+    w.actors[truck as usize].pos.x = 44.6;
+    assert_eq!(same_unpack_site(&w, truck, Vec2::new(44.8, 50.)), None);
+}
+
+/// 55702B asks the definition for the same padded shape as unpack. The
+/// comparison at 557088 picks the smaller positive half extent of a box.
+fn unpack_spacing(world: &crate::World, def: DefId) -> f32 {
+    let shape = crate::deploy::padded_shape(world, world.data.def(def));
+    let radius = match shape.kind {
+        2 | 3 => f32::from_bits(shape.bounds[2]).min(f32::from_bits(shape.bounds[3])),
+        _ => f32::from_bits(shape.radius_bits),
+    };
+    radius.max(world.map.cell_size)
+}
+
+/// 0x55711B and 0x556DDC require friendly supply on the center tile
+/// when the unpacked definition's EconomyComponent requires it.
 fn find_site(c: &Ctx<'_, '_>, def: DefId, region: u32, truck: ActorId, from: Vec2, reach: &super::reach::Reach, rng: &mut SaiRng) -> Option<Vec2> {
     let w = c.view.world;
     let d = c.def(def);
-    let tile = w.map.cell_size;
-    let spacing = d.blocking_size.map_or(0.0, |s| s[0].max(s[1])).max(tile);
+    let pad = w.data.rule_ci("BuildingPaddingMeters").unwrap_or(2.0);
+    let radius = d.blocking_size.map_or(4.0, |s| s[0].max(s[1]) * 0.5);
+    region_site(c, def, region, rng, |p| {
+        if d.supply_required && !super::rai::friendly_supply(c, p) {
+            return false;
+        }
+        // 0x556480 checks guard and discovery zones on footprint tiles.
+        // Enemy supply coverage by itself does not block a site.
+        c.view.buildings.iter().all(|b| b.pos.distance(p) >= b.radius + radius + pad)
+            && crate::movement::deploy_spot_problem(w, truck, p).is_none()
+            && reach.reachable(from, p)
+            && unpack_site_clear(w, truck, def, p)
+    })
+}
+
+/// A recruiting airfield uses the same ring walk without an unpacking
+/// truck or ground route (557010 flags 0, 0).
+pub(super) fn air_recruit_site(c: &Ctx<'_, '_>, def: DefId, region: u32, rng: &mut SaiRng) -> Option<Vec2> {
+    let w = c.view.world;
+    region_site(c, def, region, rng, |p| {
+        let (at, facing) = crate::deploy::placement(w, def, p, crate::deploy::unpack_facing(None));
+        let direction = crate::deploy::placement_direction(w.data.def(def).axis_locked, facing);
+        crate::deploy::spot_clear_facing(w, def, at, direction, None).is_ok()
+    })
+}
+
+/// 0x55550B..0x55554B tests the placement point before accepting a site.
+/// region_at clamps off-map points, so the map check matters at edges.
+fn site_in_region(map: &crate::GameMap, regions: &Regions, region: u32, at: Vec2) -> bool {
+    map.cell_of(at).is_some() && regions.region_at(at) == region
+}
+
+#[test]
+fn unpack_ring_rejects_neighboring_regions_and_map_edges() {
+    let map = crate::GameMap { width: 16, height: 8, cell_size: 2.0, ..Default::default() };
+    let regions = Regions::squares(&map, 8);
+    assert!(site_in_region(&map, &regions, 0, Vec2::new(15.9, 8.)));
+    assert!(!site_in_region(&map, &regions, 0, Vec2::new(16., 8.)));
+    assert!(!site_in_region(&map, &regions, 0, Vec2::new(-0.1, 8.)));
+}
+
+#[test]
+fn unpack_region_uses_order_point_when_snapping_would_cross_a_boundary() {
+    let (mut world, _, inf, data, bound, _) = crate::ai::rai::tests::test_world_and_ai();
+    let mut regions = Regions::squares(&world.map, 8);
+    let point = Vec2::new(15.75, 8.);
+    regions.centers[0] = point;
+    let building = crate::Def { tile_locked: true, blocking_size: Some([6., 6.]), ..Default::default() };
+    let def = world.data.defs.len() as DefId;
+    std::sync::Arc::make_mut(&mut world.data).defs.push(building);
+    let (snapped, _) = crate::deploy::placement(&world, def, point, crate::deploy::unpack_facing(None));
+    assert_eq!(regions.region_at(snapped), 1);
+    let view = View::build(&world, &bound, 0);
+    let c = Ctx { view: &view, bound: &bound, ego: &data.egos[0], regions: &regions, inf: &inf, now: 0. };
+    let mut rng = SaiRng { state: 1 };
+    assert_eq!(region_site(&c, def, 0, &mut rng, |at| at == point), Some(point));
+}
+
+/// 557010 -> 556940. Two passes starting at a random ring, six places
+/// per ring number. The initial direction and turn use different tables.
+fn region_site(c: &Ctx<'_, '_>, def: DefId, region: u32, rng: &mut SaiRng, fits: impl Fn(Vec2) -> bool) -> Option<Vec2> {
+    let spacing = unpack_spacing(c.view.world, def);
     if spacing <= 0.0 {
         return None;
     }
-    let rings = (c.regions.max_rectangle_width as f32 * 0.75 / spacing).ceil() as i32;
-    let center = c.regions.centers[region as usize];
-    let pad = w.data.rule_ci("BuildingPaddingMeters").unwrap_or(2.0);
-    let radius = d.blocking_size.map_or(4.0, |s| s[0].max(s[1]) * 0.5);
-    let fits = |p: Vec2| -> Option<Vec2> {
-        if c.view.buildings.iter().any(|b| b.supply_range > 0.0 && b.owner.is_some_and(|o| c.view.hostile[o]) && b.pos.distance_squared(p) < b.supply_range * b.supply_range) {
-            return None;
-        }
-        if !c.view.buildings.iter().all(|b| b.pos.distance(p) >= b.radius + radius + pad) {
-            return None;
-        }
-        // The order names the place itself; the unpack snaps it (0x4F3640).
-        let (at, _) = crate::deploy::placement(w, def, p, 0.0);
-        (crate::deploy::spot_clear(w, def, at, Some(truck)).is_ok() && crate::movement::deploy_spot_problem(w, truck, at).is_none() && reach.reachable(from, at)).then_some(p)
-    };
+    let rings = (f64::from(c.regions.max_rectangle_width) * 0.75 / f64::from(spacing)).ceil() as i32;
+    let center = *c.regions.centers.get(region as usize)?;
     for _ in 0..2 {
-        let index = rng.next_u32() % 0x800;
-        let angle = (f64::from(index) * std::f64::consts::TAU / 2048.0) as f32;
-        let dir = Vec2::new(math::cos(angle), math::sin(angle)) * spacing;
+        let dir = Vec2::from(aa_movement::formation::random_direction(rng.next_u32())) * spacing;
         let start = if rings >= 1 { (rng.next_u32() % rings as u32) as i32 } else { 0 };
         for step in 0..rings {
             let ring = (start + step) % rings;
             let places = (ring * 6).max(1);
             let mut offset = dir * ring as f32;
-            let (sin, cos) = math::sin_cos(-std::f32::consts::TAU / places as f32);
+            let angle = (-std::f32::consts::TAU / places as f32).to_bits();
+            let pc = aa_numeric::Precision::Double53;
+            let sin = f64::from(f32::from_bits(aa_trig::lookup_sin(angle, pc).ok()?));
+            let cos = f64::from(f32::from_bits(aa_trig::lookup_cos(angle, pc).ok()?));
             for _ in 0..places {
-                if let Some(at) = fits(center + offset) {
+                let at = center + offset;
+                // 0x552FD6 clears the descriptor's +0x18, so 0x556C45
+                // and 0x556EF4 skip snapping during the region search.
+                // The unpack's footprint check still snaps the building.
+                if site_in_region(&c.view.world.map, c.regions, region, at) && fits(at) {
                     return Some(at);
                 }
-                offset = Vec2::new(offset.x * cos - offset.y * sin, sin * offset.x + offset.y * cos);
+                // 556EEC keeps both products wide until storing each coordinate.
+                let (x, y) = (f64::from(offset.x), f64::from(offset.y));
+                offset = Vec2::new((x * cos - y * sin) as f32, (sin * x + y * cos) as f32);
             }
         }
     }
     None
 }
 
-/// UNPACK goals (`7CBC40` with the `4A9AE0` value): the candidate regions
-/// are valued first and searched for a reachable spot best first.
+/// 0x7BBC70 walks the route graph from the candidate point. A region
+/// contributes buildings and expands to neighbors only when its center
+/// is within the radius, even if a building in it would be close enough.
+fn unpack_bonus_regions(regions: &Regions, site: Vec2, radius: f32) -> Vec<u32> {
+    let mut queue = vec![regions.region_at(site)];
+    let mut result = Vec::new();
+    let mut i = 0;
+    while i < queue.len() {
+        let r = queue[i];
+        i += 1;
+        let center = regions.centers[r as usize];
+        // The horizontal difference is stored before squaring at 0x7BBDDB.
+        let x = f64::from(center.x - site.x);
+        let y = f64::from(center.y) - f64::from(site.y);
+        if x * x + y * y > f64::from(radius * radius) {
+            continue;
+        }
+        result.push(r);
+        for next in regions.route_regions(r, 1) {
+            if !queue.contains(&next) {
+                queue.push(next);
+            }
+        }
+    }
+    result
+}
+
+#[test]
+fn unpack_bonus_limits_neighbor_search_by_region_center() {
+    let map = crate::GameMap { width: 16, height: 8, cell_size: 2.0, ..Default::default() };
+    let regions = Regions::squares(&map, 8);
+    let site = Vec2::new(14., 7.);
+    // The next region starts only two meters away, but its center is nine.
+    assert_eq!(unpack_bonus_regions(&regions, site, 8.), vec![0]);
+    assert_eq!(unpack_bonus_regions(&regions, site, 10.), vec![0, 1]);
+}
+
+/// 0x4A9AE0 scores the actual point. Building distance is stored before
+/// dividing by the radius, travel distance after multiplying by its weight.
+fn unpack_priority(
+    u: &data::Unpacking,
+    truck: Vec2,
+    site: Vec2,
+    buildings: impl Iterator<Item = Vec2>,
+    enemy: f32,
+    dynamic: f32,
+    rng: &mut SaiRng,
+) -> f32 {
+    let base = (f64::from(u.base_priority)
+        - f64::from(dynamic) * f64::from(u.enemy_dynamic_influence_mult)
+        - (f64::from(enemy) - f64::from(dynamic)) * f64::from(u.enemy_static_influence_mult)) as f32;
+    let mut bonus = 0.0f32;
+    if u.max_distance > 0.0 {
+        for at in buildings {
+            let distance = site.as_dvec2().distance(at.as_dvec2());
+            if distance < f64::from(u.max_distance) {
+                let fraction = f64::from(distance as f32) / f64::from(u.max_distance);
+                let term = math::powf(fraction, f64::from(u.distance_exponent));
+                bonus = (f64::from(bonus) + term * f64::from(u.max_friendly_building_bonus_per_building)) as f32;
+                if bonus >= u.max_friendly_building_bonus {
+                    bonus = u.max_friendly_building_bonus;
+                    break;
+                }
+            }
+        }
+    }
+    let distance = (site.as_dvec2().distance(truck.as_dvec2()) * f64::from(u.travel_distance_mult)) as f32;
+    let travel = math::powf(f64::from(distance), f64::from(u.travel_distance_exponent));
+    let fuzzy = rng.unit_unstored() * f64::from(u.fuzzy_factor);
+    (f64::from(base) + f64::from(bonus) - travel + fuzzy) as f32
+}
+
+#[test]
+fn unpack_priority_uses_point_distances_and_one_draw() {
+    // The truck and the site share a region, but the truck still travels
+    // 30.806 meters. The building bonus uses the distance from the site.
+    let u = data::Unpacking {
+        base_priority: 500.0,
+        max_friendly_building_bonus: 500.0,
+        max_friendly_building_bonus_per_building: 200.0,
+        max_distance: 30.0,
+        distance_exponent: 1.0,
+        travel_distance_mult: 5.0,
+        travel_distance_exponent: 1.0,
+        fuzzy_factor: 150.0,
+        ..Default::default()
+    };
+    let mut rng = SaiRng { state: 4_213_490_025 };
+    let priority = unpack_priority(
+        &u, Vec2::new(395., 395.), Vec2::new(377., 420.),
+        [Vec2::new(385., 395.)].into_iter(), 0., 0., &mut rng,
+    );
+    assert_eq!(priority.to_bits(), 0x4423_1f67);
+    assert_eq!(rng.state, 1_640_663_022);
+}
+
+/// 7AAAC6..7AAC45 appends saved regions to their island in reverse index
+/// order. Newly generated maps append regions as they are created.
+fn reverse_island_order(c: &Ctx<'_, '_>) -> bool {
+    c.regions.exact && c.view.world.map.saved_topology.as_ref().is_some_and(|s| s.enabled && !s.regions.is_empty())
+}
+
+/// 0x7CBC40 searches for one site per region and scores successful sites.
 fn unpack_goals(c: &Ctx<'_, '_>, player: &mut Player, rng: &mut SaiRng, reach: &super::reach::Reach, goals: &mut Vec<Goal>) {
     let u = &c.ego.unpacking;
     let mine: Vec<_> = c.view.buildings.iter().filter(|b| b.owner == Some(c.view.me)).collect();
-    let island_regions: Vec<u32> = (0..c.regions.len() as u32).filter(|&r| c.regions.passable[r as usize]).collect();
+    let mut island_regions: Vec<u32> = (0..c.regions.len() as u32).collect();
+    if reverse_island_order(c) {
+        island_regions.reverse();
+    }
     for t in c.view.trucks.iter().filter(|t| t.owner == c.view.me) {
         let memo = player.memory.unpack.entry(t.id).or_default();
         if t.deploying {
@@ -787,7 +1139,7 @@ fn unpack_goals(c: &Ctx<'_, '_>, player: &mut Player, rng: &mut SaiRng, reach: &
             memo.sent_at = 0.0;
         }
         let home = c.region_of(t.pos);
-        let mut candidates = c.regions.within(home, u.adjacent_region_depth.max(0) as u32);
+        let mut candidates = c.regions.route_regions(home, u.adjacent_region_depth.max(0) as u32);
         let same_island: Vec<u32> = island_regions.iter().copied().filter(|&r| c.regions.same_island(r, home)).collect();
         for _ in 0..u.num_random_regions.max(0) {
             if same_island.is_empty() {
@@ -798,8 +1150,10 @@ fn unpack_goals(c: &Ctx<'_, '_>, player: &mut Player, rng: &mut SaiRng, reach: &
                 candidates.insert(0, r);
             }
         }
-        if memo.region != 0 && !candidates.contains(&memo.region) {
-            candidates.insert(0, memo.region);
+        // Region zero is a valid island entry. A fresh memo has no site.
+        let previous = (memo.site != Vec2::ZERO).then_some(memo.region);
+        if let Some(region) = previous && !candidates.contains(&region) {
+            candidates.insert(0, region);
         }
         // 7CBC40: each candidate has its place (557010) and that place its value (4A9AE0);
         // the best above the others wins.
@@ -811,18 +1165,10 @@ fn unpack_goals(c: &Ctx<'_, '_>, player: &mut Player, rng: &mut SaiRng, reach: &
             }
             seen.push(r);
             let Some(site) = find_site(c, t.unpacks_to, r, t.id, t.pos, reach, rng) else { continue };
-            let mut bonus = 0.0;
-            for b in &mine {
-                let d = b.pos.distance(site);
-                if d < u.max_distance && u.max_distance > 0.0 {
-                    bonus += u.max_friendly_building_bonus_per_building * math::powf((u.max_distance - d) / u.max_distance, u.distance_exponent);
-                }
-            }
-            let bonus = bonus.min(u.max_friendly_building_bonus);
-            let enemy = u.enemy_static_influence_mult * (c.hostile(r, false) - c.hostile(r, true)) + u.enemy_dynamic_influence_mult * c.hostile(r, true);
-            let travel = math::powf((c.regions.hops(home, r) as f32 * u.travel_distance_mult).max(0.0), u.travel_distance_exponent);
-            let mut v = u.base_priority + bonus - enemy - travel + rng.unit() * u.fuzzy_factor;
-            if r == memo.region {
+            let nearby = unpack_bonus_regions(c.regions, site, u.max_distance);
+            let buildings = mine.iter().filter(|b| nearby.contains(&c.region_of(b.pos))).map(|b| b.pos);
+            let mut v = unpack_priority(u, t.pos, site, buildings, c.hostile(r, false), c.hostile(r, true), rng);
+            if previous == Some(r) {
                 v += u.inertia;
             }
             if best.is_none_or(|(b, _, _)| v > b) {
@@ -830,7 +1176,7 @@ fn unpack_goals(c: &Ctx<'_, '_>, player: &mut Player, rng: &mut SaiRng, reach: &
             }
         }
         let Some((value, region, site)) = best else { continue };
-        let facing = facing_toward_enemy(c, site);
+        let facing = crate::deploy::unpack_facing(None);
         let mut g = Goal::new(Key::Unpack(t.id), data::UNPACK, if value < 0.0 { 0.001 } else { value }, region, site);
         g.site = Some((site, facing, region));
         goals.push(g);
@@ -839,24 +1185,8 @@ fn unpack_goals(c: &Ctx<'_, '_>, player: &mut Player, rng: &mut SaiRng, reach: &
     player.memory.unpack.retain(|k, _| live.contains(k));
 }
 
-fn facing_toward_enemy(c: &Ctx<'_, '_>, from: Vec2) -> f32 {
-    let w = c.view.world;
-    let mut target = Vec2::new(w.map.width as f32, w.map.height as f32) * w.map.cell_size * 0.5;
-    let mut best = f32::MAX;
-    for b in c.view.buildings.iter().filter(|b| b.owner.is_some_and(|o| c.view.hostile[o])) {
-        let d = b.pos.distance(from);
-        if d < best {
-            best = d;
-            target = b.pos;
-        }
-    }
-    let v = target - from;
-    if v.length_squared() < 1e-6 { 0.0 } else { math::atan2(v.y, v.x) }
-}
-
 /// RECOVER goals (`7C6640`).
 fn recover_goals(c: &Ctx<'_, '_>, player: &mut Player, goals: &mut Vec<Goal>) {
-    let r = &c.ego.recover;
     player.memory.recover_base.clear();
     for (i, o) in c.view.orgs.iter().enumerate() {
         if o.owner != c.view.me || !o.military || o.routing {
@@ -864,13 +1194,7 @@ fn recover_goals(c: &Ctx<'_, '_>, player: &mut Player, goals: &mut Vec<Goal>) {
         }
         // 7C6640: under the maximum, or in the recover state (record +30 kind 2).
         let recovering = player.rai.recovering(o.id);
-        let mut need = 0.0f32;
-        if o.health < r.max_hp || recovering {
-            need = (1.0 - math::powf(o.health.max(0.0), r.exponent_hp)) * r.base_priority_hp;
-        }
-        if o.morale < r.max_morale || recovering {
-            need = need.max((1.0 - math::powf(o.morale.max(0.0), r.exponent_morale)) * r.base_priority_morale);
-        }
+        let need = super::rai::recovery_need(c, o, recovering);
         // 7A83A0: an actor registered with its RECOVER goal above zero is that goal's at once:
         // selected (the goal's fuzz never drawn, -1 in the original's log), and the record in
         // the recover state (7A1070, 7A0FC0). A rendition of when: natively a regiment registers
@@ -886,7 +1210,11 @@ fn recover_goals(c: &Ctx<'_, '_>, player: &mut Player, goals: &mut Vec<Goal>) {
         if first {
             player.memory.selected.insert(Key::Recover(o.id), -1.0);
             player.memory.holding.insert(Key::Recover(o.id), vec![o.id]);
-            player.rai.states.insert(o.id, super::rai::OrderState::new(super::rai::StateKind::Recover));
+            // Reactive retreat can precede the first goal evaluation. Keep
+            // its supply provider and destination when registering the unit.
+            if !recovering {
+                player.rai.states.insert(o.id, super::rai::OrderState::new(super::rai::StateKind::Recover));
+            }
         }
         player.memory.recover_base.insert(o.id, need);
         let Some(dest) = supply_point(c, o.pos) else { continue };
@@ -1044,8 +1372,8 @@ fn attack_goals(c: &Ctx<'_, '_>, val: &Val<'_, '_, '_>, goals: &mut Vec<Goal>) {
 /// ATTACK_REGION goal (region entry +2C) is selected (status 2) nor the
 /// target is under attack. The targets here: the hostile structures the view
 /// holds and the visible members of hostile organizations under attack. The
-/// goal's attack-flare scan (`572040` / `5720C0` on the target actor) is not
-/// played: flares here are by region.
+/// goal's attack-flare scan (`572040` / `5720C0` on the target actor) runs
+/// alongside the other goals in `apply_flares`.
 fn bombard_goals(c: &Ctx<'_, '_>, val: &Val<'_, '_, '_>, player: &Player, goals: &mut Vec<Goal>) {
     let w = c.view.world;
     let attacked = |t: ActorId| w.combat.actor(t).is_some_and(|s| s.targeted);
@@ -1087,23 +1415,20 @@ fn bombard_goals(c: &Ctx<'_, '_>, val: &Val<'_, '_, '_>, player: &Player, goals:
 /// ceiling, absolute_min_health_engaged/unengaged_mult at or below
 /// absolute_min_health, and support_ground_attack_bonus while the region's
 /// ATTACK_REGION goal is selected (else no_bonus_penalty when no other
-/// factor applied). Targets here: the hostile structures and the members
-/// of the hostile organizations the view holds. Not played (see
-/// [`AiState::air_orders`](super::AiState)): resupplying_mult, the flare scan
-/// and `7C55B0`'s extra planes.
+/// factor applied). Each hostile regiment has one target record, including
+/// HQs. The representative actor is resolved only to deliver the command.
 fn air_attack_goals(c: &Ctx<'_, '_>, val: &Val<'_, '_, '_>, player: &Player, goals: &mut Vec<Goal>) {
     let w = c.view.world;
     if w.data.rule_ci("UseAirAttacks").unwrap_or(1.0) == 0.0 {
         return;
     }
     let a = &c.ego.air;
-    let base = |t: ActorId, cv: f32, mobile: bool, pos: Vec2, owner: usize, health: f32| -> Option<(f32, u32)> {
-        let actor = w.actor(t).filter(|x| x.alive && !x.removed)?;
-        let def = c.def(actor.def);
+    let base = |key: Key, id: DefId, cv: f32, pos: Vec2, owner: usize, health: f32| -> Option<(f32, u32)> {
+        let def = c.def(id);
         if def.invulnerable {
             return None;
         }
-        if let Some(&last) = player.memory.air_attacked.get(&t)
+        if let Some(&last) = player.memory.air_attacked.get(&key)
             && a.min_time_between_attacks > 0.0
             && last >= 0.0
             && a.min_time_between_attacks + last > c.now
@@ -1111,9 +1436,14 @@ fn air_attack_goals(c: &Ctx<'_, '_>, val: &Val<'_, '_, '_>, player: &Player, goa
             return None;
         }
         let r = c.region_of(pos);
-        let mut p = val.actor_value(actor.def, Some(w.kingdoms[owner].id), cv, mobile, pos, true) + val.actor_priority(actor.def, false);
+        let mobile = matches!(key, Key::AirAttackOrg(_));
+        let mut p = val.actor_value(id, Some(w.kingdoms[owner].id), cv, mobile, pos, true) + val.actor_priority(id, false);
         let mut scaled = false;
-        let engaged = w.combat.actor(t).is_some_and(|s| s.targeted);
+        let engaged = match key {
+            Key::AirAttackOrg(o) => w.combat.org(o).is_some_and(|s| s.is_engaged()),
+            Key::AirAttack(t) => w.combat.actor(t).is_some_and(|s| s.targeted),
+            _ => return None,
+        };
         if engaged {
             p *= a.engaged_bonus;
             scaled = true;
@@ -1126,6 +1456,12 @@ fn air_attack_goals(c: &Ctx<'_, '_>, val: &Val<'_, '_, '_>, player: &Player, goa
             p *= if engaged { a.absolute_min_health_engaged_mult } else { a.absolute_min_health_unengaged_mult };
             scaled = true;
         }
+        // 7C7E90 reads the supply-used flag and the out-of-supply state.
+        if let Key::AirAttackOrg(o) = key
+            && def.supply_used && !w.books.org(o).is_some_and(|b| b.out_of_supply)
+        {
+            p *= a.resupplying_mult;
+        }
         if player.memory.selected.contains_key(&Key::Attack(r)) {
             p *= a.support_ground_attack_bonus;
         } else if !scaled {
@@ -1133,34 +1469,38 @@ fn air_attack_goals(c: &Ctx<'_, '_>, val: &Val<'_, '_, '_>, player: &Player, goa
         }
         Some((p, r))
     };
+    // An air target is added at the head of the pending list. When it
+    // survives selection the controller's bucket order takes precedence.
+    let start = goals.len();
     // A goal at priority 0 neither draws its fuzz (7A5200) nor takes an
     // actor; only the positive ones are kept.
-    let mut push = |t: ActorId, pos: Vec2, p: f32, r: u32| {
+    let mut push = |key: Key, t: ActorId, pos: Vec2, p: f32, r: u32| {
         if p <= 0.0 {
             return;
         }
-        let mut g = Goal::new(Key::AirAttack(t), data::AIR_ATTACK, p, r, pos);
+        let mut g = Goal::new(key, data::AIR_ATTACK, p, r, pos);
         g.target_actor = Some(t);
         goals.push(g);
     };
     for b in &c.view.buildings {
         let Some(o) = b.owner.filter(|&o| o != c.view.me && c.view.hostile[o]) else { continue };
-        if let Some((p, r)) = base(b.id, b.cv, false, b.pos, o, b.health) {
-            push(b.id, b.pos, p, r);
+        if w.actors[b.id as usize].org.is_some() {
+            continue;
+        }
+        let key = Key::AirAttack(b.id);
+        if let Some((p, r)) = base(key, b.def, b.cv, b.pos, o, b.health) {
+            push(key, b.id, b.pos, p, r);
         }
     }
     for ov in c.view.orgs.iter().filter(|o| c.view.hostile[o.owner]) {
-        for &m in &w.orgs[ov.id as usize].members {
-            let Some(x) = w.actor(m).filter(|x| x.alive && !x.removed) else { continue };
-            let max = w.combat.actor(m).filter(|s| s.initialized && s.max_health > 0.0).map_or(c.def(x.def).health, |s| s.max_health);
-            let health = if max > 0.0 { (x.health / max).clamp(0.0, 1.0) } else { 1.0 };
-            let pos = x.pos.truncate();
-            let cv = c.cv(x.def) * health;
-            if let Some((p, r)) = base(m, cv, true, pos, ov.owner, health) {
-                push(m, pos, p, r);
-            }
+        let key = Key::AirAttackOrg(ov.id);
+        let Some(actor) = crate::ids::target_actor(w, Unit::Org(ov.id)) else { continue };
+        // 4D0230(0) reads a body's health only. A regiment has no body.
+        if let Some((p, r)) = base(key, ov.def, ov.cv, ov.pos, ov.owner, 0.0) {
+            push(key, actor, ov.pos, p, r);
         }
     }
+    goals[start..].reverse();
 }
 
 /// REPAIR goals: `7A83A0` gives the player one per actor with the +9C component, its
@@ -1186,9 +1526,9 @@ fn repair_goals(c: &Ctx<'_, '_>, val: &Val<'_, '_, '_>, goals: &mut Vec<Goal>) {
     }
 }
 
-/// The player's airfields: its structures with an air-attack (or, with
-/// `recon`, air-recon) denizen purchase (DenizenComponent AirAttackCost /
-/// AirReconCost).
+/// 7A1680 puts aircraft into the selection pools individually. Return a
+/// base once per available flight, respecting the inventory group size
+/// used by denizen::create. An already deployed plane is unavailable.
 pub(super) fn airfields(c: &Ctx<'_, '_>, recon: bool) -> Vec<ActorId> {
     let w = c.view.world;
     c.view
@@ -1206,7 +1546,24 @@ pub(super) fn airfields(c: &Ctx<'_, '_>, recon: bool) -> Vec<ActorId> {
                 && w.books.actor(b.id).is_some_and(|bk| bk.deploy.is_none())
                 && crate::denizen::enabled(w, b.id, command)
         })
-        .map(|b| b.id)
+        .flat_map(|b| {
+            let mode = if recon { crate::denizen::AIR_RECON } else { crate::denizen::AIR_OFFENSIVE };
+            let count = c.def(b.def).denizen.as_ref().map_or(1, |d| {
+                let mut planes = BTreeSet::new();
+                let mut flights = 0;
+                for group in d.groups.iter().filter(|g| g.behavior & mode != 0) {
+                    let n = crate::denizen::ready_count(w, b.id, group.actor);
+                    let min = (group.size[0].ceil() as usize).max(1);
+                    let max = (group.size[1] as usize).max(min);
+                    if n >= min && planes.insert(group.actor) {
+                        flights += n / max + usize::from(n % max >= min);
+                    }
+                }
+                // Some behaviors come from the organization itself.
+                flights.max(usize::from(d.organization_behaviors.iter().any(|b| b & mode != 0)))
+            });
+            std::iter::repeat_n(b.id, count)
+        })
         .collect()
 }
 
@@ -1284,8 +1641,7 @@ pub(crate) fn city_target(c: &Ctx<'_, '_>, target_actor: Option<ActorId>) -> boo
 /// regions already explored.
 fn explore_goals(c: &Ctx<'_, '_>, player: &Player, goals: &mut Vec<Goal>) {
     let home = c.view.buildings.iter().find(|b| b.owner == Some(c.view.me)).map(|b| c.region_of(b.pos));
-    let mine: Vec<Vec2> = c.view.buildings.iter().filter(|b| b.owner == Some(c.view.me)).map(|b| b.pos).collect();
-    let center = (!mine.is_empty()).then(|| mine.iter().copied().sum::<Vec2>() / mine.len() as f32);
+    let center = kingdom_center(c);
     let island: Vec<u32> = (0..c.regions.len() as u32).filter(|&r| home.is_some_and(|h| c.regions.same_island(r, h))).collect();
     let explored = island.iter().filter(|&&r| player.scouted.get(r as usize).is_some_and(|t| t.is_finite())).count() as f32;
     // CloseGoals, DeepGoals and AirReconGoals (ego +464/+528/+5EC sets).
@@ -1309,12 +1665,85 @@ fn explore_goals(c: &Ctx<'_, '_>, player: &Player, goals: &mut Vec<Goal>) {
     }
 }
 
-/// RECRUIT goals (`7CFEA0`). The candidates are the things the player's
-/// recruiters list whose element requirements hold (`7B4380`: `4E65E0`,
-/// `5827B0`). In the planner's order:
+mod air_recruit;
+
+/// 7CF340 calls the company-template lottery (7CE0C0) before ranking
+/// candidates (7CF010). Even when the template list is empty, as it is
+/// for the shipped egos, 7CE2C9 draws once. The best value starts at zero.
+fn choose_recruit(
+    rng: &mut SaiRng,
+    candidates: impl IntoIterator<Item = DefId, IntoIter: DoubleEndedIterator>,
+    mut score: impl FnMut(DefId, &mut SaiRng) -> f32,
+) -> Option<DefId> {
+    rng.next_u32();
+    let mut best = None;
+    let mut highest = 0.0;
+    // 7CF0BB and 7CF1CB prepend each candidate before 7CF26A scores the
+    // list. Use the stable definition walk for discovery. The native
+    // hash buckets are keyed by addresses, which vary across processes.
+    for d in candidates.into_iter().rev() {
+        let value = score(d, rng);
+        if value > highest {
+            highest = value;
+            best = Some(d);
+        }
+    }
+    best
+}
+
+#[test]
+fn recruit_fuzz_is_assigned_in_prepend_order() {
+    let mut rng = SaiRng::from_seed(13);
+    let mut seen = vec![];
+    let selected = choose_recruit(&mut rng, [4, 7, 9], |d, _| {
+        seen.push(d);
+        1.0
+    });
+    assert_eq!(seen, [9, 7, 4]);
+    assert_eq!(selected, Some(9));
+}
+
+#[test]
+fn recruit_selection_draws_before_ranking_even_with_an_empty_template_list() {
+    let mut rng = SaiRng::from_seed(17);
+    let mut expected = rng;
+    expected.next_u32();
+    let selected = choose_recruit(&mut rng, [1, 2, 3], |d, rng| {
+        assert_eq!(rng.next_u32(), expected.next_u32());
+        if d == 2 { 1.0 } else { 0.0 }
+    });
+    assert_eq!(selected, Some(2));
+    assert_eq!(choose_recruit(&mut rng, [1], |_, _| 0.0), None);
+    expected.next_u32();
+    // A specific recruit with unmet requirements still reaches the
+    // lottery, but there is no eligible definition to score.
+    assert_eq!(choose_recruit(&mut rng, None, |_, _| unreachable!()), None);
+    expected.next_u32();
+    assert_eq!(rng.state, expected.state);
+}
+
+/// 581D20 checks the recruiting actor's SettlementComponent (+98).
+/// A division HQ is an ordinary recruiter even when its organization
+/// takes attachments. Any ordinary recruiter puts the definition in +C4.
+fn settlement_only<'a>(sites: impl IntoIterator<Item = &'a crate::Def>) -> bool {
+    sites.into_iter().all(|site| site.has_component("SettlementComponent"))
+}
+
+#[test]
+fn division_hq_keeps_unavailable_requests_in_the_ordinary_catalogue() {
+    let hq = crate::Def { components: (1 << 16) | (1 << 30), max_attachments: Some(4), ..Default::default() };
+    let settlement = crate::Def { components: (1 << 16) | (1 << 14), ..Default::default() };
+    assert!(!settlement_only([&hq]));
+    assert!(settlement_only([&settlement]));
+    assert!(!settlement_only([&settlement, &hq]));
+}
+
+/// RECRUIT goals (`7CFEA0`). Recruiters list candidates in `7B4380`.
+/// Settlements check element requirements immediately. Other buildings
+/// check prerequisites when the planner ranks each request.
 /// - `7CD330`: every SpecificRecruitRequest makes `number_to_request`
 ///   requests per matching candidate (`4A6EA0`), priority `7CC640`. Of what
-///   an HQ recruits (list `+104`) those not above zero are dropped, of what
+///   a settlement recruits (list `+104`) those not above zero are dropped, of what
 ///   the other recruiters list (hash `+C4`) none is;
 /// - `num_military_goals` placeholders of priority 0 join them, and the list
 ///   is sorted by priority, highest first (`7CC3B0`);
@@ -1328,13 +1757,13 @@ fn explore_goals(c: &Ctx<'_, '_>, player: &Player, goals: &mut Vec<Goal>) {
 ///   of them are looked at: one whose LIMITED_CONSUMED upkeep does not fit
 ///   the running limits (`7CC300`) counts and is dropped (`7CCF00`: its
 ///   company replacement is not played), the others are registered.
-fn recruit_goals(c: &Ctx<'_, '_>, val: &Val<'_, '_, '_>, data: &AiData, rng: &mut SaiRng, goals: &mut Vec<Goal>) {
+fn recruit_goals(c: &Ctx<'_, '_>, val: &Val<'_, '_, '_>, data: &AiData, memory: &Memory, rng: &mut SaiRng, goals: &mut Vec<Goal>) {
     let w = c.view.world;
     let rr = &c.ego.recruiting;
-    let queue_max = if c.ego.build_queue_max_items > 0 { c.ego.build_queue_max_items as usize } else { usize::MAX };
-    // Recruiting buildings with room in their queue, by recruitable def.
+    // An active queue limits orders at execution. The original still
+    // scores recruits while the first HQ is in production.
     let mut sites: BTreeMap<DefId, Vec<ActorId>> = BTreeMap::new();
-    for b in c.view.buildings.iter().filter(|b| b.owner == Some(c.view.me) && b.recruits && b.queue < queue_max) {
+    for b in c.view.buildings.iter().filter(|b| b.owner == Some(c.view.me) && b.recruits) {
         if w.books.actor(b.id).is_some_and(|bk| bk.deploy.is_some()) {
             continue;
         }
@@ -1413,15 +1842,15 @@ fn recruit_goals(c: &Ctx<'_, '_>, val: &Val<'_, '_, '_>, data: &AiData, rng: &mu
         c.view.trucks.iter().any(|t| t.owner == c.view.me && types.iter().any(|ty| has(c.props(t.def), ty)))
             || types.iter().any(|t| val.census.prop(t) > c.view.buildings.iter().filter(|b| b.owner == Some(c.view.me) && has(c.props(b.def), t)).count() as i32)
     };
-    // 7B4380: +C4 holds the things a recruiter without an HQ lists, +104 the
-    // companies an HQ recruits.
-    let hq_list = |d: DefId| -> bool { sites.get(&d).is_some_and(|l| l.iter().all(|&b| crate::production::hq_org(w, b).is_some())) };
-    let eligible: Vec<DefId> = sites.keys().copied().filter(|&d| requirements_met(d)).collect();
+    let eligible: std::collections::BTreeSet<DefId> = sites.keys().copied().filter(|&d| requirements_met(d)).collect();
     // 7CD330 and the placeholders: (priority, definition, request index);
     // None is a military placeholder.
     let mut requests: Vec<(f32, Option<DefId>, u32)> = Vec::new();
     for (index, req) in rr.requests.iter().enumerate() {
-        for &d in &eligible {
+        // 7B46BD checks prerequisites before listing a settlement's companies.
+        // Other sites register their catalogue first (7B4532). An infantry
+        // HQ can request engineers before their brigade is available.
+        for (&d, recruiters) in &sites {
             let id = c.def(d).id.to_ascii_lowercase();
             let (matched, count) = match (&req.recruit, &req.property) {
                 (Some(r), _) => (*r == id, val.census.def(d)),
@@ -1431,6 +1860,10 @@ fn recruit_goals(c: &Ctx<'_, '_>, val: &Val<'_, '_, '_>, data: &AiData, rng: &mu
             if !matched {
                 continue;
             }
+            let settlement = settlement_only(recruiters.iter().map(|&b| c.def(w.actors[b as usize].def)));
+            if settlement && !eligible.contains(&d) {
+                continue;
+            }
             let mut p = req.base_priority + val.def_value(d, true) * req.economic_value_multiplier - req.repeat_penalty * count as f32;
             if count < 1 {
                 p += req.one_time_bonus;
@@ -1438,7 +1871,7 @@ fn recruit_goals(c: &Ctx<'_, '_>, val: &Val<'_, '_, '_>, data: &AiData, rng: &mu
             if c.def(d).max_attachments.is_some() && !hq_available(d) {
                 p += req.hq_type_not_available_bonus;
             }
-            if p <= 0.0 && hq_list(d) {
+            if p <= 0.0 && settlement {
                 continue;
             }
             for n in 0..req.number_to_request.max(0) {
@@ -1461,12 +1894,19 @@ fn recruit_goals(c: &Ctx<'_, '_>, val: &Val<'_, '_, '_>, data: &AiData, rng: &mu
     for (priority, def, index) in requests {
         match def {
             Some(d) => {
-                if !room(d, &per_def) {
+                // A specific request still ranks its one match. The later
+                // 7CEE50 computes a fresh score after picking the building.
+                // 7CD781 tests the actual building's prerequisites during
+                // ranking, after the template lottery, even on a miss.
+                let candidate = (eligible.contains(&d) && room(d, &per_def)).then_some(d);
+                let Some(d) = choose_recruit(rng, candidate, |id, rng| val.recruit_value(id, false, true, rng)) else {
                     continue;
-                }
+                };
                 let Some(b) = location(d, rng) else { continue };
+                let target = air_recruit::destination(c, memory, goals, d, b, rng);
                 let base = priority + val.recruit_value(d, false, true, rng);
-                let mut g = Goal::new(Key::Recruit(index, d), data::RECRUIT, base, 0, Vec2::ZERO);
+                let Some(target) = target else { continue };
+                let mut g = Goal::new(Key::Recruit(index, d), data::RECRUIT, base, 0, target);
                 g.cost = c.cost_vector(d);
                 g.recruit = Some((d, b));
                 *per_def.entry(d).or_default() += 1;
@@ -1480,21 +1920,17 @@ fn recruit_goals(c: &Ctx<'_, '_>, val: &Val<'_, '_, '_>, data: &AiData, rng: &mu
                 let mut left = 10.0f32;
                 let mut k = index;
                 while left > 0.0 {
-                    let mut best: Option<(f32, DefId)> = None;
-                    for &d in &eligible {
+                    let companies = eligible.iter().copied().filter(|&d| {
                         let def = c.def(d);
-                        if def.class != Some(DefClass::Organization) || def.max_attachments.is_some() || has(&def.properties, "hq") || c.cv(d) <= 0.0 || !room(d, &per_def) {
-                            continue;
-                        }
-                        let v = val.recruit_value(d, true, true, rng);
-                        if best.is_none_or(|(bv, _)| v > bv) {
-                            best = Some((v, d));
-                        }
-                    }
-                    let Some((_, d)) = best else { break };
+                        def.class == Some(DefClass::Organization) && def.max_attachments.is_none()
+                            && !has(&def.properties, "hq") && c.cv(d) > 0.0 && room(d, &per_def)
+                    });
+                    let Some(d) = choose_recruit(rng, companies, |id, rng| val.recruit_value(id, true, true, rng)) else { break };
                     let Some(b) = location(d, rng) else { break };
+                    let target = air_recruit::destination(c, memory, goals, d, b, rng);
                     let base = val.recruit_value(d, true, true, rng);
-                    let mut g = Goal::new(Key::Recruit(k, d), data::RECRUIT, base, 0, Vec2::ZERO);
+                    let Some(target) = target else { break };
+                    let mut g = Goal::new(Key::Recruit(k, d), data::RECRUIT, base, 0, target);
                     g.cost = c.cost_vector(d);
                     g.recruit = Some((d, b));
                     *per_def.entry(d).or_default() += 1;
@@ -1573,13 +2009,13 @@ impl RunningLimits {
     }
 }
 
-/// RESEARCH goals (`7D0680`): every technology the player's buildings list
-/// that it neither owns nor researches, at a building with room in its queue
-/// (research shares the recruit queue); base priority the ego TechPriority
+/// RESEARCH goals (`7D0680`): offer each new technology at the first
+/// eligible building (research shares the recruit queue);
+/// base priority the ego TechPriority
 /// (`4A9A20`), cost the ResearchCost.
-fn research_goals(c: &Ctx<'_, '_>, goals: &mut Vec<Goal>) {
+fn research_goals(c: &Ctx<'_, '_>, memory: &mut Memory, goals: &mut Vec<Goal>) {
     let w = c.view.world;
-    let queue_max = if c.ego.build_queue_max_items > 0 { c.ego.build_queue_max_items as usize } else { usize::MAX };
+    let paid = std::mem::take(&mut memory.paid_research);
     let owned = w.books.kingdom(c.view.kingdom).map(|k| k.technologies.clone()).unwrap_or_default();
     let mut queued: Vec<String> = Vec::new();
     for b in c.view.buildings.iter().filter(|b| b.owner == Some(c.view.me)) {
@@ -1588,17 +2024,29 @@ fn research_goals(c: &Ctx<'_, '_>, goals: &mut Vec<Goal>) {
         }
     }
     let mut seen: Vec<String> = Vec::new();
-    for b in c.view.buildings.iter().filter(|b| b.owner == Some(c.view.me) && b.queue < queue_max) {
+    for b in c.view.buildings.iter().filter(|b| b.owner == Some(c.view.me)) {
         if w.books.actor(b.id).is_some_and(|bk| bk.deploy.is_some()) {
             continue;
         }
         for (i, item) in c.def(b.def).research.iter().enumerate() {
             let tech = item.property.to_ascii_lowercase();
-            if owned.iter().chain(queued.iter()).chain(seen.iter()).any(|t| t.eq_ignore_ascii_case(&tech)) {
+            let key = Key::Research(b.id, i as u32);
+            let unavailable = owned.iter().chain(queued.iter()).any(|t| t.eq_ignore_ascii_case(&tech));
+            // 7D05D0 expires an existing goal when research starts, but
+            // continues through its cost and priority calculation once.
+            // A different lab must not create a second offer for it.
+            if (unavailable && !paid.contains(&key)) || seen.contains(&tech) {
+                continue;
+            }
+            // Check before claiming the technology for this lab. A later lab
+            // may meet the requirements. Paid goals retiring above still
+            // receive their final evaluation even though production is blocked.
+            if !unavailable && crate::production::research_requirements(w, b.id, i).code != 0 {
                 continue;
             }
             seen.push(tech.clone());
-            let mut g = Goal::new(Key::Research(b.id, i as u32), data::RESEARCH, c.ego.tech_priority(&tech), c.region_of(b.pos), b.pos);
+            let mut g = Goal::new(key, data::RESEARCH, c.ego.tech_priority(&tech), c.region_of(b.pos), b.pos);
+            g.retiring = unavailable;
             // The item's cost vector in registry order.
             g.cost = (0..w.data.resources.len()).map(|r| item.cost.get(r).copied().unwrap_or(0.0)).collect();
             g.research = Some((b.id, item.property.clone()));
@@ -1749,7 +2197,7 @@ impl<'a, 'b, 'w> Assign<'a, 'b, 'w> {
         let mut adjust = |o: usize, sign: f32, this: &mut Self| {
             let ov = &c.view.orgs[o];
             cv += sign * effective_cv(c, ov, combat);
-            travel += sign * c.travel_time(ov.pos, g.target, ov.speed);
+            travel += sign * c.travel_time(ov.pos, g.region, ov.speed);
             n += sign;
             let (a, k) = this.pref(g.kind, o);
             pref_add += sign * a;
@@ -1779,7 +2227,8 @@ impl<'a, 'b, 'w> Assign<'a, 'b, 'w> {
         }
         let class = if g.combat() {
             let linked = self.linked(goals, gi);
-            cv_curve(c.ego, g.base, cv + linked + g.static_cv, g.target_cv, g.max_cv, g.attack, g.allied_cv)
+            let positions = g.actors.iter().copied().filter(|&o| Some(o) != remove).chain(add).map(|o| c.view.orgs[o].pos);
+            g.combat_priority(c.ego, cv + linked, positions)
         } else if g.kind == data::EXPLORE {
             let e = &c.ego.exploration[g.explore.unwrap_or(1)];
             let mut v = g.base;
@@ -1808,7 +2257,7 @@ impl<'a, 'b, 'w> Assign<'a, 'b, 'w> {
         let g = &mut goals[gi];
         let ov = &c.view.orgs[o];
         g.sum_cv += effective_cv(c, ov, g.combat());
-        g.sum_travel += c.travel_time(ov.pos, g.target, ov.speed);
+        g.sum_travel += c.travel_time(ov.pos, g.region, ov.speed);
         g.pref_add += a;
         if g.pref_counts.len() < k.len() {
             g.pref_counts.resize(k.len(), 0);
@@ -1824,7 +2273,7 @@ impl<'a, 'b, 'w> Assign<'a, 'b, 'w> {
         let g = &mut goals[gi];
         let ov = &c.view.orgs[o];
         g.sum_cv -= effective_cv(c, ov, g.combat());
-        g.sum_travel -= c.travel_time(ov.pos, g.target, ov.speed);
+        g.sum_travel -= c.travel_time(ov.pos, g.region, ov.speed);
         g.pref_add -= a;
         for (i, v) in k.iter().enumerate() {
             if let Some(slot) = g.pref_counts.get_mut(i) {
@@ -1983,12 +2432,15 @@ fn x87_sub(a: f32, b: f32) -> f32 {
     d.map_or(a - b, f32::from_bits)
 }
 
-fn execute(c: &Ctx<'_, '_>, data: &AiData, player: &mut Player, rng: &mut SaiRng, goals: &[Goal], run: &[usize], log: &mut Vec<String>) {
+fn execute(c: &Ctx<'_, '_>, data: &AiData, player: &mut Player, rng: &mut SaiRng, goals: &mut [Goal], run: &[usize], log: &mut Vec<String>) {
     let w = c.view.world;
     let me = c.view.kingdom;
     let mut commands = Vec::new();
     let mut stock = c.stock();
-    let mut used_buildings: Vec<ActorId> = Vec::new();
+    let mut used_buildings: Vec<ActorId> = c.view.buildings.iter()
+        .filter(|b| b.owner == Some(c.view.me) && c.ego.build_queue_max_items > 0 && b.queue >= c.ego.build_queue_max_items as usize)
+        .map(|b| b.id)
+        .collect();
     let mut assigned = BTreeMap::new();
     // 7A59C0: the selected goals run in `run` order (selection::select: the
     // buckets' selected lists merge-sorted by 7A3370 with the comparator
@@ -2007,13 +2459,20 @@ fn execute(c: &Ctx<'_, '_>, data: &AiData, player: &mut Player, rng: &mut SaiRng
     // saving_time_limit of the rate (7A3860 not relaxed) starts the saving.
     // Goals without a cost always run: a zero cost fits the stock, which the
     // economy tick 4E9C40 never leaves below zero.
-    let order = run.iter().copied().filter(|&i| goals.get(i).is_some_and(|g| g.selected));
     let kinds = c.purchase_kinds();
     let mut saving = false;
     let mut pay = |cost: &[f32], stock: &mut [f32]| -> bool { pay_7a39c0(cost, stock, &kinds, &mut saving, |k, h, r| c.affordable(k, h, r)) };
-    for gi in order {
-        let g = &goals[gi];
+    for &gi in run {
+        let Some(g) = goals.get(gi).filter(|g| g.selected) else { continue };
         match g.kind {
+            data::DESTROY => {
+                if let Some(target) = g.thing
+                    && let Some(order) = destroy::command(w, me, target)
+                {
+                    log.push(format!("destroy {target:?} (priority {:.0})", g.base));
+                    commands.push(order);
+                }
+            }
             data::RECRUIT => {
                 let Some((d, b)) = g.recruit else { continue };
                 // 7A39C0 pays first; then 7CDA10 sends the recruit order,
@@ -2022,18 +2481,26 @@ fn execute(c: &Ctx<'_, '_>, data: &AiData, player: &mut Player, rng: &mut SaiRng
                     continue;
                 }
                 used_buildings.push(b);
-                commands.push(Command::Recruit { kingdom: me, building: b, def: d });
+                commands.push(air_recruit::order(c, b, d, g.target));
                 player.memory.recruited.push((c.now, d));
                 log.push(format!("recruit {} at {} (priority {:.0})", c.def(d).id, c.def(w.actors[b as usize].def).id, g.base));
             }
             data::RESEARCH => {
                 let Some((b, tech)) = g.research.clone() else { continue };
-                // 7D0820: one order per building up to build_queue_max_items.
-                if !pay(&g.cost, &mut stock) || used_buildings.contains(&b) {
+                if !pay(&g.cost, &mut stock) {
+                    continue;
+                }
+                // 7D0840 resets the status before checking the queue. Once
+                // paid, even a blocked attempt loses its inertia. A goal
+                // still saving for the technology stays selected.
+                let priority = g.base;
+                player.memory.paid_research.insert(g.key);
+                goals[gi].selected = false;
+                if used_buildings.contains(&b) {
                     continue;
                 }
                 used_buildings.push(b);
-                log.push(format!("research {tech} at {} (priority {:.0})", c.def(w.actors[b as usize].def).id, g.base));
+                log.push(format!("research {tech} at {} (priority {priority:.0})", c.def(w.actors[b as usize].def).id));
                 commands.push(Command::Research { kingdom: me, building: b, property: tech });
             }
             data::ATTACH => {
@@ -2052,6 +2519,7 @@ fn execute(c: &Ctx<'_, '_>, data: &AiData, player: &mut Player, rng: &mut SaiRng
                 memo.site = at;
                 memo.ordered_at = c.now;
                 memo.sent_at = 0.0;
+                memo.retried_here = false;
                 player.memory.deployed.push((c.now, w.actors[truck as usize].def));
                 log.push(format!("deploy {} at ({:.0},{:.0}) (priority {:.0})", c.def(w.actors[truck as usize].def).id, at.x, at.y, g.base));
             }
@@ -2061,6 +2529,10 @@ fn execute(c: &Ctx<'_, '_>, data: &AiData, player: &mut Player, rng: &mut SaiRng
                 for &o in &g.actors {
                     let ov = &c.view.orgs[o];
                     assigned.insert(ov.id, Assignment { key: g.key, target: g.target, target_actor: None, thing: None, region: g.region, since: c.now, combat: false, hold: 0.0 });
+                    if ov.routing {
+                        // Keep the assignment. recover_think resumes it when the rout ends.
+                        continue;
+                    }
                     let order = super::rai::retreat_order(c, player, o, None, rng);
                     if let Some(s) = player.rai.states.get_mut(&ov.id) {
                         s.kind = super::rai::StateKind::Recover;
@@ -2088,6 +2560,9 @@ fn execute(c: &Ctx<'_, '_>, data: &AiData, player: &mut Player, rng: &mut SaiRng
                     log.push(format!("bombard {} with {} (priority {:.0})", c.def(w.actors[t as usize].def).id, c.def(ov.def).id, g.current));
                 }
             }
+            data::CONSTRUCT => {
+                construction::execute(c, player, g, rng, &mut assigned, &mut commands, || pay(&g.cost, &mut stock), log);
+            }
             data::REPAIR => {
                 // 7A40F0 (REPAIR +58): each live actor not routed that its RECOVER goal does
                 // not want (7C9CE0 with the goal's current priority) gets the goal's +5C
@@ -2111,20 +2586,38 @@ fn execute(c: &Ctx<'_, '_>, data: &AiData, player: &mut Player, rng: &mut SaiRng
                 // (7C7C30: the target when visible, else its record
                 // position), paid with the AirAttackCost; the goal's +40
                 // takes the attack time.
-                let (Some(t), Some(field)) = (g.target_actor, g.airfield) else { continue };
-                if !pay(&g.cost, &mut stock) {
+                let Some(t) = g.target_actor else { continue };
+                // AirAttackCost belongs to denizen::purchase at execution.
+                // The recorded Kursk orders include attempts made without
+                // funds. Charging per plane here would suppress those orders.
+                if g.airfields.is_empty() || !pay(&g.cost, &mut stock) {
                     continue;
                 }
-                let target = if crate::fog::actor_visible(w, t, Some(me)) { AbilityTarget::Actor(t) } else { AbilityTarget::Point(g.target) };
-                commands.push(Command::AirAttack { kingdom: me, building: field, target });
-                player.memory.air_attacked.insert(t, c.now);
-                log.push(format!("air attack {} from {} (priority {:.0})", c.def(w.actors[t as usize].def).id, c.def(w.actors[field as usize].def).id, g.current));
+                let visible = match g.key {
+                    Key::AirAttackOrg(o) => crate::fog::org_visible(w, o, Some(me)),
+                    _ => crate::fog::actor_visible(w, t, Some(me)),
+                };
+                let target = if visible { AbilityTarget::Actor(t) } else { AbilityTarget::Point(g.target) };
+                for &field in &g.airfields {
+                    // 7C7B34 reads the base's current escort setting for each
+                    // assigned plane, before the batched orders are delivered.
+                    if w.books.actor(field).and_then(|b| b.denizen.as_ref()).is_some_and(|d| !d.escort && d.behaviors & crate::denizen::AIR_ESCORT != 0) {
+                        commands.push(Command::Order {
+                            kingdom: me,
+                            units: vec![Unit::Actor(field)],
+                            order: crate::orders::ActorOrder::Escort { on: true },
+                        });
+                    }
+                    commands.push(Command::AirAttack { kingdom: me, building: field, target });
+                    player.memory.air_attacked.insert(g.key, c.now);
+                    log.push(format!("air attack {} from {} (priority {:.0})", c.def(w.actors[t as usize].def).id, c.def(w.actors[field as usize].def).id, g.current));
+                }
             }
-            data::EXPLORE if g.airfield.is_some() => {
+            data::EXPLORE if !g.airfields.is_empty() => {
                 // An air-recon goal (7C3440 with a recon denizen): the
                 // region from the airfield, the air_recon order there, paid
                 // with the AirReconCost.
-                let Some(field) = g.airfield else { continue };
+                let field = g.airfields[0];
                 if !pay(&g.cost, &mut stock) {
                     continue;
                 }
@@ -2166,11 +2659,14 @@ fn execute(c: &Ctx<'_, '_>, data: &AiData, player: &mut Player, rng: &mut SaiRng
                     let since = previous.filter(|p| p.key == g.key).map_or(c.now, |p| p.since);
                     assigned.insert(ov.id, Assignment { key: g.key, target: g.target, target_actor: g.target_actor, thing: g.thing, region: g.region, since, combat: true, hold: hold[&o] });
                 }
+                // A previously selected goal can still hold a routing regiment.
+                // Keep it in the roster but omit it from the transmitted order.
+                let ready = || g.actors.iter().copied().filter(|&o| !c.view.orgs[o].routing);
                 if kind == data::DEFEND_REGION {
                     // 7CA1D0: an actor its RECOVER goal wants is sent there (7C9CE0), the
                     // others hold the region (7A1070(1)); every actor holding one has
                     // the goal's +5C, guard (7C5C60).
-                    for &o in &g.actors {
+                    for o in ready() {
                         let ov = &c.view.orgs[o];
                         if super::rai::recover_wanted(c, player, o, hold[&o]) {
                             let order = super::rai::retreat_order(c, player, o, Some(g.region), rng);
@@ -2180,7 +2676,7 @@ fn execute(c: &Ctx<'_, '_>, data: &AiData, player: &mut Player, rng: &mut SaiRng
                         player.rai.states.entry(ov.id).or_insert_with(|| super::rai::OrderState { region: Some(g.region), ..super::rai::OrderState::new(super::rai::StateKind::Defend) });
                     }
                     let mut sent = 0;
-                    for &o in &g.actors {
+                    for o in ready() {
                         let ov = &c.view.orgs[o];
                         if player.rai.states.get(&ov.id).is_some_and(|s| s.kind == super::rai::StateKind::Defend) {
                             commands.push(super::rai::guard_order(c, ov.id, g.thing, g.region));
@@ -2195,7 +2691,7 @@ fn execute(c: &Ctx<'_, '_>, data: &AiData, player: &mut Player, rng: &mut SaiRng
                     // those going to recover; the rest come out of any state
                     // (7A1070(0)) and go as one group (7ADB80, 7AF220) at the target
                     // thing (4DDE60, move 0x59), or the region's centre (0x5C).
-                    let list = super::rai::retreat_check(c, player, g.region, |o| hold[&o], g.actors.clone(), rng, &mut commands);
+                    let list = super::rai::retreat_check(c, player, g.region, |o| hold[&o], ready().collect(), rng, &mut commands);
                     if list.is_empty() {
                         continue;
                     }
@@ -2217,7 +2713,11 @@ fn execute(c: &Ctx<'_, '_>, data: &AiData, player: &mut Player, rng: &mut SaiRng
         }
     }
     player.memory.assigned = assigned;
-    player.memory.air_attacked.retain(|&t, _| w.actor(t).is_some_and(|a| a.alive));
+    player.memory.air_attacked.retain(|&key, _| match key {
+        Key::AirAttackOrg(o) => w.orgs.get(o as usize).is_some_and(|o| o.alive),
+        Key::AirAttack(t) => w.actor(t).is_some_and(|a| a.alive),
+        _ => false,
+    });
     let profile = &data.profiles[player.profile];
     enqueue(player, data, c.now, c.ego.reaction_time, profile.max_ge_commands, commands);
 }
@@ -2310,10 +2810,7 @@ fn explore_region(c: &Ctx<'_, '_>, player: &Player, g: &Goal, from: Vec2, rng: &
         let r = island[rng.below(island.len())];
         raise(&mut bonus, r, e.random_candidate_bonus);
     }
-    let center = {
-        let pts: Vec<Vec2> = c.view.buildings.iter().filter(|b| b.owner == Some(c.view.me)).map(|b| b.pos).collect();
-        if pts.is_empty() { from } else { pts.iter().copied().sum::<Vec2>() / pts.len() as f32 }
-    };
+    let center = kingdom_center(c).unwrap_or(from);
     let mut best: Option<(u32, f32)> = None;
     for r in 0..n as u32 {
         let b = bonus[r as usize];
@@ -2418,6 +2915,235 @@ fn explored_share(c: &Ctx<'_, '_>, r: u32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn priority_draws_follow_type_buckets_then_insertion_order() {
+        let mut goals = [
+            Goal::new(Key::Defend(1), data::DEFEND_REGION, 50., 1, Vec2::ZERO),
+            Goal::new(Key::Attack(7), data::ATTACK_REGION, 5., 7, Vec2::ZERO),
+            Goal::new(Key::Attack(2), data::ATTACK_REGION, 15., 2, Vec2::ZERO),
+            Goal::new(Key::Attack(3), data::ATTACK_REGION, 25., 3, Vec2::ZERO),
+        ];
+        let ego = Ego { fuzziness: 200., ..Default::default() };
+        let mut rng = SaiRng::from_seed(4770);
+        let mut expected = rng;
+        order_buckets(&mut goals, &Memory::default());
+        let mut covered = Vec::new();
+        for limit in [data::DEFEND_REGION, data::UNPACK, data::DESTROY] {
+            evaluate_before(&mut goals, limit, &mut covered, &ego, &Memory::default(), &mut rng, |g| g.region != 2);
+        }
+        assert_eq!(covered, [true, false, true, true]);
+        assert_eq!(goals.each_ref().map(|g| g.region), [7, 2, 3, 1]);
+        assert_eq!(goals[1].base, 0.);
+        for i in [0, 2, 3] {
+            assert_eq!(goals[i].fuzzy, (expected.unit_unstored() * f64::from(ego.fuzziness)) as f32);
+        }
+        assert_eq!(rng.state, expected.state);
+    }
+
+    #[test]
+    fn fresh_goals_precede_the_previous_selected_list_in_each_bucket() {
+        let mut memory = Memory::default();
+        memory.bucket_order.insert(Key::Attack(2), 1);
+        memory.bucket_order.insert(Key::Attack(4), 0);
+        let mut goals = [2, 3, 4, 5].map(|r| Goal::new(Key::Attack(r), data::ATTACK_REGION, 1., r, Vec2::ZERO));
+        order_buckets(&mut goals, &memory);
+        assert_eq!(goals.map(|g| g.region), [3, 5, 4, 2]);
+    }
+
+    #[test]
+    fn unassigned_bombard_targets_keep_the_controllers_candidate_order() {
+        let (world, regions, inf, data, bound, player) = crate::ai::rai::tests::test_world_and_ai();
+        let view = View::build(&world, &bound, 0);
+        let c = Ctx { view: &view, bound: &bound, ego: &data.egos[0], regions: &regions, inf: &inf, now: 0. };
+        let mut goals = [
+            Goal::new(Key::Bombard(1), data::BOMBARD, 75., 0, Vec2::ZERO),
+            Goal::new(Key::Bombard(2), data::BOMBARD, 25., 0, Vec2::ZERO),
+        ];
+        let mut log = Vec::new();
+        super::super::selection::select(&c, &player, &mut goals, false, &mut log);
+        assert!(log.is_empty(), "{log:?}");
+        assert!(goals.iter().all(|g| !g.selected));
+        assert_eq!(goals.map(|g| g.bucket_rank), [Some(1), Some(0)]);
+    }
+
+    #[test]
+    fn first_goal_registration_keeps_an_active_retreat_destination() {
+        use crate::ai::rai::{OrderState, StateKind, tests::{spawn_org, test_world_and_ai}};
+        let (mut world, regions, inf, mut data, bound, mut player) = test_world_and_ai();
+        data.egos[0].recover.base_priority_hp = 50.;
+        data.egos[0].recover.exponent_hp = 1.;
+        let (org, _) = spawn_org(&mut world, 2, 0, 0, Vec2::splat(10.));
+        let provider = world.spawn_actor(1, Some(0), Vec2::splat(20.).extend(0.), 0.);
+        let mut view = View::build(&world, &bound, 0);
+        let member = view.orgs.iter_mut().find(|o| o.id == org).unwrap();
+        member.health = 0.5;
+        member.military = true;
+        let mut state = OrderState::new(StateKind::Recover);
+        state.target = Some(Unit::Actor(provider));
+        state.retreat = Some(Vec2::splat(20.));
+        player.rai.states.insert(org, state);
+        let c = Ctx { view: &view, bound: &bound, ego: &data.egos[0], regions: &regions, inf: &inf, now: 0. };
+        recover_goals(&c, &mut player, &mut Vec::new());
+        assert_eq!(player.memory.recover_base.get(&org), Some(&25.));
+        assert_eq!(player.rai.states[&org].target, Some(Unit::Actor(provider)));
+        assert_eq!(player.rai.states[&org].retreat, Some(Vec2::splat(20.)));
+    }
+
+    #[test]
+    fn research_skips_an_ineligible_lab_before_deduplicating_and_retires_once() {
+        use crate::data::{Requirements, ResearchItem};
+        let (mut world, regions, inf, data, bound, mut player) = crate::ai::rai::tests::test_world_and_ai();
+        let game = std::sync::Arc::make_mut(&mut world.data);
+        game.properties.insert("equipped".into(), Default::default());
+        game.defs[0].class = Some(DefClass::Building);
+        game.defs[0].research.push(ResearchItem {
+            property: "tech_test".into(),
+            requirements: Requirements { properties: vec!["equipped".into()], ..Default::default() },
+            ..Default::default()
+        });
+        let blocked = world.spawn_actor(0, Some(0), Vec2::splat(10.).extend(0.), 0.);
+        let ready = world.spawn_actor(0, Some(0), Vec2::splat(20.).extend(0.), 0.);
+        world.books.actor_mut(ready).properties.push("equipped".into());
+        assert_eq!(crate::production::research_requirements(&world, blocked, 0).code, 2);
+        assert_eq!(crate::production::research_requirements(&world, ready, 0).code, 0);
+        let offers = |world: &crate::world::World, memory: &mut Memory| {
+            let view = View::build(world, &bound, 0);
+            let c = Ctx { view: &view, bound: &bound, ego: &data.egos[0], regions: &regions, inf: &inf, now: 0. };
+            let mut goals = Vec::new();
+            research_goals(&c, memory, &mut goals);
+            goals.into_iter().map(|g| (g.key, g.retiring)).collect::<Vec<_>>()
+        };
+        let key = Key::Research(ready, 0);
+        assert_eq!(offers(&world, &mut player.memory), [(key, false)]);
+        player.memory.paid_research.insert(key);
+        world.books.kingdom_mut(0, 0).technologies.push("tech_test".into());
+        assert_eq!(offers(&world, &mut player.memory), [(key, true)]);
+        assert!(offers(&world, &mut player.memory).is_empty());
+    }
+
+    #[test]
+    fn research_loses_inertia_when_paid_even_if_the_queue_is_taken() {
+        let (mut world, regions, inf, mut data, bound, mut player) = crate::ai::rai::tests::test_world_and_ai();
+        data.profiles[0].max_ge_commands = 10;
+        world.kingdoms[0].stockpile[0] = 14.;
+        let pos = Vec2::splat(10.);
+        let base = world.spawn_actor(0, Some(0), pos.extend(0.), 0.);
+        let view = View::build(&world, &bound, 0);
+        let c = Ctx { view: &view, bound: &bound, ego: &data.egos[0], regions: &regions, inf: &inf, now: 0. };
+        let mut goals = [(0, 10.), (1, 2.), (2, 20.)].map(|(i, cost)| {
+            let mut goal = Goal::new(Key::Research(base, i), data::RESEARCH, 1., 0, pos);
+            goal.selected = true;
+            goal.cost = vec![cost];
+            goal.research = Some((base, format!("tech_{i}")));
+            goal
+        });
+        execute(&c, &data, &mut player, &mut SaiRng::from_seed(1), &mut goals, &[0, 1, 2], &mut Vec::new());
+        assert_eq!(goals.map(|g| g.selected), [false, false, true]);
+        assert_eq!(player.queue.len(), 1);
+        assert!(matches!(&player.queue[0].1, Command::Research { property, .. } if property == "tech_0"));
+        assert_eq!(world.kingdoms[0].stockpile[0], 14.);
+    }
+
+    #[test]
+    fn two_assigned_flights_queue_separately_even_when_only_one_is_affordable() {
+        let (mut world, regions, inf, mut data, bound, mut player) = crate::ai::rai::tests::test_world_and_ai();
+        data.profiles[0].max_ge_commands = 10;
+        let base = &mut std::sync::Arc::make_mut(&mut world.data).defs[0];
+        base.air_attack_cost = Some(vec![10.]);
+        world.kingdoms[0].stockpile[0] = 14.;
+        let pos = Vec2::splat(10.);
+        let field = world.spawn_actor(0, Some(0), pos.extend(0.), 0.);
+        let target = world.spawn_actor(1, Some(1), pos.extend(0.), 0.);
+        let view = View::build(&world, &bound, 0);
+        let c = Ctx { view: &view, bound: &bound, ego: &data.egos[0], regions: &regions, inf: &inf, now: 0. };
+        let mut strike = Goal::new(Key::AirAttack(target), data::AIR_ATTACK, 1., 0, pos);
+        strike.selected = true;
+        strike.target_actor = Some(target);
+        strike.airfields = vec![field, field];
+        execute(&c, &data, &mut player, &mut SaiRng::from_seed(1), &mut [strike], &[0], &mut Vec::new());
+        assert_eq!(player.queue.len(), 2);
+        assert!(player.queue.iter().all(|(_, cmd)| matches!(cmd, Command::AirAttack { building, .. } if *building == field)));
+        assert_eq!(world.kingdoms[0].stockpile[0], 14.);
+    }
+
+    #[test]
+    fn equivalent_attack_areas_keep_one_regiment_on_the_more_valuable_target() {
+        use crate::ai::rai::tests::{spawn_org, test_world_and_ai};
+        let (mut w, _, inf, mut data, bound, player) = test_world_and_ai();
+        let (org, _) = spawn_org(&mut w, 3, 1, 0, Vec2::splat(10.));
+        let mut view = View::build(&w, &bound, 0);
+        view.orgs[0].cv = 50.;
+        view.orgs[0].military = true;
+        view.orgs[0].speed = 3.;
+        let regions = Regions::squares(&w.map, 8);
+        let ego = &mut data.egos[0];
+        ego.linked_region_distance = 2;
+        ego.congruency_min_multiplier = 0.6;
+        ego.congruency_power = 2.;
+        ego.offensive.cv_exponent_under_target = 2.;
+        ego.offensive.cv_max_mult_over_target = 1.;
+        let c = Ctx { view: &view, bound: &bound, ego, regions: &regions, inf: &inf, now: 0. };
+        let attack = |at, base| {
+            let r = regions.region_at(at);
+            let mut goal = Goal::new(Key::Attack(r), data::ATTACK_REGION, base, r, at);
+            goal.attack = true;
+            goal.target_cv = 50.;
+            goal.max_cv = 200.;
+            goal
+        };
+        let a = Vec2::new(20., 10.);
+        let b = Vec2::new(36., 10.);
+        let winner = regions.region_at(a);
+        assert_ne!(winner, regions.region_at(b));
+        for flip in [false, true] {
+            let mut goals = [attack(a, 110.), attack(b, 100.)];
+            if flip { goals.reverse(); }
+            let mut log = Vec::new();
+            let (held, _) = super::super::selection::select(&c, &player, &mut goals, false, &mut log);
+            assert!(log.is_empty(), "{log:?}");
+            assert_eq!(held.get(&Key::Attack(winner)), Some(&vec![org]));
+            assert_eq!(held.values().map(Vec::len).sum::<usize>(), 1);
+        }
+    }
+
+    #[test]
+    fn moving_flare_tracks_the_regiment_and_only_boosts_strikes_on_the_marked_target() {
+        use crate::ai::rai::tests::{spawn_org, test_world_and_ai};
+        let (mut world, _, inf, data, bound, mut player) = test_world_and_ai();
+        let regions = Regions::squares(&world.map, 8);
+        let start = Vec2::splat(10.);
+        let end = Vec2::splat(90.);
+        let (o, gun) = spawn_org(&mut world, 2, 0, 1, start);
+        let (other, _) = spawn_org(&mut world, 2, 0, 1, end);
+        let field = world.spawn_actor(1, Some(1), start.extend(0.), 0.);
+        let org_flare = Key::AttackThing(world.ids.org(o).unwrap().raw());
+        let field_flare = Key::AttackThing(world.ids.actor(field).unwrap().raw());
+        let old = regions.region_at(start);
+        let new = regions.region_at(end);
+        let priorities = |w: &crate::world::World, p: &Player| {
+            let view = View::build(w, &bound, 0);
+            let c = Ctx { view: &view, bound: &bound, ego: &data.egos[0], regions: &regions, inf: &inf, now: 0. };
+            let mut goals = [
+                Goal::new(Key::Attack(old), data::ATTACK_REGION, 1., old, start),
+                Goal::new(Key::Attack(new), data::ATTACK_REGION, 1., new, end),
+                Goal::new(Key::AirAttackOrg(o), data::AIR_ATTACK, 1., new, end),
+                Goal::new(Key::AirAttackOrg(other), data::AIR_ATTACK, 1., new, end),
+                Goal::new(Key::AirAttack(field), data::AIR_ATTACK, 1., old, start),
+                Goal::new(Key::Bombard(gun), data::BOMBARD, 1., new, end),
+                Goal::new(Key::Bombard(field), data::BOMBARD, 1., old, start),
+            ];
+            apply_flares(&c, p, &mut goals);
+            goals.map(|g| g.raw)
+        };
+        add_flare(&mut player, org_flare, 6., 20.);
+        world.actors[gun as usize].pos = end.extend(0.);
+        assert_eq!(priorities(&world, &player), [1., 7., 7., 1., 1., 7., 1.]);
+        world.orgs[o as usize].alive = false;
+        assert_eq!(priorities(&world, &player), [1.; 7]);
+        add_flare(&mut player, field_flare, 8., 30.);
+        assert_eq!(priorities(&world, &player), [9., 1., 1., 1., 9., 1., 9.]);
+    }
 
     /// (engine +0x20 saving byte, ego saving_time_limit, per money/ammo/oil slot
     /// (resource word +0x18, books +0x1A0, +0x1B8, available), the goal's costs)

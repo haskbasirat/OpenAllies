@@ -155,6 +155,11 @@ impl FogState {
     pub fn enabled(&self) -> bool {
         self.mode != Some(FogMode::None)
     }
+
+    /// Each occupied detection slot belongs to one major kingdom.
+    pub(crate) fn remembered(&self, id: ActorId) -> bool {
+        self.engine.as_ref().is_some_and(|e| e.parts.memory.iter().any(|slots| slots.contains_key(&id)))
+    }
 }
 
 /// The world rule default: FogOfWar in Data/Game/world_rules_aa.tgi is
@@ -209,9 +214,9 @@ pub fn detection_delivery(world: &mut World, key: crate::zones::Key) {
     let Some(mut e) = take_engine(world) else { return };
     e.observe_update(world);
     e.observe_key(world, key);
-    if world.fog.enabled() {
-        e.detection_key_tick(world, key);
-    }
+    // FogOfWar NONE makes every tile visible. The Detection component
+    // still updates zone membership and the reveal mask on its own tick.
+    e.detection_key_tick(world, key);
     put_engine(world, e);
 }
 
@@ -512,8 +517,8 @@ pub fn tick(world: &mut World) {
     let mut supply_tiles_changed = false;
     if let Some(e) = st.engine.as_mut() {
         e.observe(world);
+        e.detection_tick(world);
         if enabled {
-            e.detection_tick(world);
             forget_gone(e, world);
         }
         supply_tiles_changed = e.refresh_supply_tiles();
@@ -553,7 +558,7 @@ fn forget_gone(e: &mut Engine, world: &World) {
         let shared = e.parts.kingdoms.get(k).map_or(0, |x| x.shared_mask);
         gone.clear();
         for (id, m) in &e.parts.memory[k] {
-            if world.actors.get(*id as usize).is_none_or(|a| a.removed) {
+            if world.actor_on_map(*id).is_none() {
                 let (x, y) = ((m.pos.x / tile).floor() as i32, (m.pos.y / tile).floor() as i32);
                 if x >= 0 && y >= 0 && x < g.width && y < g.height && e.tile_fog((y * g.width + x) as usize) & shared & VISIBLE_ALL != 0 {
                     gone.push(*id);
@@ -589,12 +594,18 @@ fn mask(world: &World, viewer: Option<KingdomId>) -> Option<(&Engine, u32, Kingd
 /// `0x4EA1D0`: the actor is visible to the viewer or a kingdom sharing its
 /// vision (an organization member answers for itself).
 pub fn actor_visible(world: &World, actor: ActorId, viewer: Option<KingdomId>) -> bool {
+    if world.actor_on_map(actor).is_none() {
+        return false;
+    }
     let Some((e, m, _)) = mask(world, viewer) else { return true };
     e.actor_word(actor) & m & VISIBLE_ALL != 0
 }
 
 /// `0x4EA0D0`: the actor has been seen by the viewer's side.
 pub fn actor_seen(world: &World, actor: ActorId, viewer: Option<KingdomId>) -> bool {
+    if world.actor_on_map(actor).is_none() {
+        return memory(world, actor, viewer).is_some();
+    }
     let Some((e, m, _)) = mask(world, viewer) else { return true };
     e.actor_word(actor) & m & EXPLORED_ALL != 0
 }
@@ -631,8 +642,10 @@ pub enum Sighting<'w> {
 /// drawn; static actors the viewer has seen are drawn as remembered; the
 /// rest is hidden. Unowned scenery is always drawn.
 pub fn sighting(world: &World, actor: ActorId, viewer: Option<KingdomId>) -> Sighting<'_> {
+    let Some(a) = world.actor_on_map(actor) else {
+        return memory(world, actor, viewer).map_or(Sighting::Hidden, Sighting::Remembered);
+    };
     let Some((e, m, _)) = mask(world, viewer) else { return Sighting::Visible };
-    let Some(a) = world.actors.get(actor as usize) else { return Sighting::Hidden };
     let Some(owner) = a.kingdom else { return Sighting::Visible };
     if let Some(k) = e.kingdom(owner)
         && k.nonmajor == 0
@@ -697,6 +710,37 @@ mod tests {
     use super::*;
     use crate::books::{DeployKind, Deployment};
     use crate::scheduler::{self, CONSTRUCTION_SLOT, EVERY_SECOND, Owner};
+
+    #[test]
+    fn detached_members_gain_sight_zones_even_with_fog_off() {
+        let mut data = crate::GameData::default();
+        data.defs.push(crate::Def {
+            class: Some(crate::data::DefClass::Member),
+            health: 10.0,
+            detection_range: 18.0,
+            remote_detection_range: 12.0,
+            ..Default::default()
+        });
+        let map = crate::GameMap { width: 32, height: 32, cell_size: 2.0, ..Default::default() };
+        let mut world = World::empty(data.into(), map.into(), 1);
+        set_mode(&mut world, FogMode::None);
+        ensure(&mut world);
+        let zone = |w: &World, a: ActorId| w.fog.engine.as_ref().unwrap().parts.actors[a as usize].zone(6);
+        for scheduled in [true, false] {
+            let a = world.spawn_actor_no_overlaps(0, None, glam::Vec3::new(31.0, 31.0, 0.0), 0.0);
+            member_created(&mut world, a);
+            assert!(zone(&world, a).is_none());
+            // Creation defers sight. No regiment has attached the member
+            // when its first Detection tick arrives.
+            if scheduled {
+                detection_delivery(&mut world, crate::zones::Key::Actor(a));
+            } else {
+                tick(&mut world);
+            }
+            assert_eq!(zone(&world, a).unwrap().radius_bits, 18.0f32.to_bits());
+            assert_eq!(tile_view(&world, Some(0), 0, 0), TileView::Visible);
+        }
+    }
 
     #[test]
     fn element_leaves_siege_to_construction_only_after_denizen_assembly() {

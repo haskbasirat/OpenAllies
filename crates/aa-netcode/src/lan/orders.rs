@@ -1996,7 +1996,14 @@ impl Orders<'_, '_, '_, '_> {
             }
         }
         if let lobby::JoinOutcome::Joined { link, host_completion: true, .. } = r.outcome {
-            st.pending_joins.push(PendingJoin { link, resume_bits, sync_a: snapshot, player: previous });
+            // The stream is still borrowed. Freeze the joiner's view at the
+            // same position as its resume cursor, before another join or
+            // country change can replace the player ID or alter the seats.
+            let directory = SnapshotDirectory::of(st);
+            st.pending_joins.push(PendingJoin {
+                link, resume_bits, sync_a: snapshot, player: previous,
+                session: st.session.clone(), directory,
+            });
         }
         st.events.push(LanEvent::PlayersChanged);
         Ok(())
@@ -2223,7 +2230,6 @@ pub(crate) fn host_execute(s: &mut Seams<'_, '_, '_>) -> Result<()> {
             admin_time: s.admin_time.0,
             decree_end: s.admin.decrees.end(),
         };
-        let dir = SnapshotDirectory::of(s.st);
         let st = &mut *s.st;
         let admin = &mut *s.admin;
         let mut view = crate::packets::NodeHistories {
@@ -2233,7 +2239,7 @@ pub(crate) fn host_execute(s: &mut Seams<'_, '_, '_>) -> Result<()> {
             backup_decrees: &mut st.spare.backup_decrees,
             backup_decree_next: &mut st.spare.backup_next,
         };
-        lobby::complete_host_join(&mut st.conns[ci].admin, &mut view, &st.session, &dir, &DataView { data: s.data }, &source, &j.sync_a, false)?;
+        lobby::complete_host_join(&mut st.conns[ci].admin, &mut view, &j.session, &j.directory, &DataView { data: s.data }, &source, &j.sync_a, false)?;
     }
     // 0x750BA0: the SyncFailure decree straight into the decree stream.
     for player in std::mem::take(&mut s.st.deferred.sync_failures) {

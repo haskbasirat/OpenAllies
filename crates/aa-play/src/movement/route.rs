@@ -30,6 +30,17 @@ const PC: Precision = PC53;
 /// `0x51EA20` and `0x5336B0` set this in the descriptor's +0x38.
 const NO_MOVER_FLAG: u32 = 0x2000_0000;
 
+/// Strategy +0x30 only controls the terrain speed penalty in 0x53CB70.
+/// Trailblazers cross slow tiles at full speed, so a slower surface must
+/// not add cost to their path. Collision and wall costs still apply.
+pub(super) fn terrain_cost_speed(ms: &mut MovementState, world: &World, id: ActorId) -> f32 {
+    if trailblazing_cached(&ms.speeds, world, id) {
+        0.0
+    } else {
+        max_speed(&mut ms.speeds, world, id)
+    }
+}
+
 /// `[B3652C]`: the SAI map, as far as the solvers read it. Its adjacency order and
 /// distance pairs are what the map saved (`0x7AA9B0`), or `0x7ACB00` for a generated
 /// map.
@@ -542,23 +553,52 @@ impl gp::NearestPlacementWorld for Host<'_, '_> {
     }
 }
 
+/// A read-only SAI view can borrow the same placement index used for a
+/// rout. Only the spatial query scratch and region cache need mutation.
+pub(crate) struct PlacementQueries {
+    space: std::cell::RefCell<Box<Space>>,
+    regions: std::cell::RefCell<Option<Box<Regions>>>,
+}
+
+impl PlacementQueries {
+    pub(crate) fn with<R>(world: &mut World, f: impl FnOnce(&World, Option<&Self>) -> R) -> R {
+        let Some(space) = world.movement.space.take() else { return f(world, None) };
+        let queries = Self { space: space.into(), regions: world.movement.regions.take().into() };
+        let result = f(world, Some(&queries));
+        world.movement.space = Some(queries.space.into_inner());
+        world.movement.regions = queries.regions.into_inner();
+        result
+    }
+
+    pub(crate) fn nearest(&self, world: &World, actor: ActorId, point: &mut [u32; 2], radius: u32) -> Option<bool> {
+        nearest_in(&world.movement, world, actor, point, radius, &mut self.space.borrow_mut(), &mut self.regions.borrow_mut())
+    }
+}
+
 /// `0x4F46E0(actor, &point, radius)` with `actor` the organization's leader. `None`
 /// when the map's things are not indexed.
 pub(super) fn nearest_placement(ms: &mut MovementState, world: &World, actor: ActorId, point: &mut [u32; 2], radius_bits: u32) -> Option<bool> {
-    let query = query_of(ms, world, actor, None, 0)?;
     let mut boxed = ms.space.take()?;
-    boxed.flush_all_dirty();
     let mut regions = ms.regions.take();
+    let result = nearest_in(ms, world, actor, point, radius_bits, &mut boxed, &mut regions);
+    ms.regions = regions;
+    ms.space = Some(boxed);
+    result
+}
+
+fn nearest_in(ms: &MovementState, world: &World, actor: ActorId, point: &mut [u32; 2], radius_bits: u32, space: &mut Space, regions: &mut Option<Box<Regions>>) -> Option<bool> {
+    let mut policy = Policy { ms, world };
+    let query = placement_query(space, &policy, actor, None, 0)?;
+    space.flush_all_dirty();
     if regions.is_none() {
-        regions = Regions::of(world);
+        *regions = Regions::of(world);
     }
     let result = {
-        let Space { index, geometry, .. } = &mut *boxed;
+        let Space { index, geometry, .. } = space;
         let extent = geometry.extent_bits;
         let g = index.grid().clone();
         let map = gp::GMapView { width: g.dimensions[0], height: g.dimensions[1], coordinate_shift: g.coordinate_shift, cell_size_bits: g.cell_size_bits, extent_bits: extent };
         let tile = TileGrid { width: g.dimensions[0], height: g.dimensions[1], coordinate_shift: g.coordinate_shift, cell_size_bits: g.cell_size_bits };
-        let mut policy = Policy { ms: &*ms, world };
         let mut host = Host {
             index,
             geometry,
@@ -576,8 +616,6 @@ pub(super) fn nearest_placement(ms: &mut MovementState, world: &World, actor: Ac
         };
         gp::nearest_placement(&map, Some(space::actor_key(actor)), point, radius_bits, PC, &mut host)
     };
-    ms.regions = regions;
-    ms.space = Some(boxed);
     result.ok()
 }
 
@@ -585,9 +623,13 @@ pub(super) fn nearest_placement(ms: &mut MovementState, world: &World, actor: Ac
 pub(super) fn query_of(ms: &mut MovementState, world: &World, actor: ActorId, ignore: Option<ActorKey>, word28: u32) -> Option<PreparedQuery> {
     let mut s = ms.space.take()?;
     let policy = Policy { ms: &*ms, world };
-    let query = space::query_for(&mut s, &policy, actor, false);
+    let query = placement_query(&mut s, &policy, actor, ignore, word28);
     ms.space = Some(s);
-    let mut query = query?;
+    query
+}
+
+fn placement_query(space: &mut Space, policy: &Policy<'_>, actor: ActorId, ignore: Option<ActorKey>, word28: u32) -> Option<PreparedQuery> {
+    let mut query = space::query_for(space, policy, actor, false)?;
     query.required_actor_flags |= NO_MOVER_FLAG;
     query.descriptor.ignore_actor = ignore;
     query.descriptor.collision_owner = (word28 != 0).then_some(word28);

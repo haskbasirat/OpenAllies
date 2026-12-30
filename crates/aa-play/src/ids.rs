@@ -302,6 +302,35 @@ impl NativeIds {
         !self.restore_scope
     }
 
+    /// Rebind an AA_STATE identity without allocating a new slot. The map
+    /// may already hold the actor as a placement under this same GTID.
+    fn restore_actor_slot(&mut self, raw: u32, thing: Thing) -> Option<Gtid> {
+        let id = Gtid::from_raw(raw);
+        if let Some(Thing::Placed(index)) = self.thing(raw) {
+            *self.registry.value_mut(id)? = thing;
+            set(&mut self.placed, index, None);
+            return Some(id);
+        }
+        // A runtime actor may have reused a freed slot since map load.
+        // Seeding and registration both refuse an occupied slot.
+        let _ = self.registry.seed_saved_generation(id);
+        self.register(raw, true, thing)
+    }
+
+    pub(crate) fn restore_actor(&mut self, actor: ActorId, raw: u32) {
+        if self.actor(actor).is_none() {
+            let id = self.restore_actor_slot(raw, Thing::Actor(actor));
+            set(&mut self.actors, actor as usize, id);
+        }
+    }
+
+    pub(crate) fn restore_trailer(&mut self, actor: ActorId, raw: u32) {
+        if self.trailer(actor).is_none() {
+            let id = self.restore_actor_slot(raw, Thing::Trailer(actor));
+            set(&mut self.trailers, actor as usize, id);
+        }
+    }
+
     /// 0x4D5EA0 -> 0x4EFB90: `new` and `old` exchange their GTIDs. `old` is
     /// destroyed by its caller (0x4F6760) and so gives the spare id back when
     /// it is swept. The swap runs at creation instead of after it, which
@@ -323,6 +352,12 @@ impl NativeIds {
     pub fn created_trailer(&mut self, actor: ActorId) {
         let id = self.allocate(true, Thing::Trailer(actor));
         set(&mut self.trailers, actor as usize, id);
+    }
+
+    pub(crate) fn removed_trailer(&mut self, actor: ActorId) {
+        if let Some(id) = self.trailers.get_mut(actor as usize).and_then(Option::take) {
+            self.remove(id);
+        }
     }
 
     /// The trailer of a generated truck: the map holds it as a placed thing under
@@ -348,6 +383,10 @@ impl NativeIds {
     /// slots after every shot, so each shot moves the cursor as it does there.
     pub fn created_transient(&mut self, def: crate::data::DefId) -> Option<Gtid> {
         self.allocate(true, Thing::Transient(def))
+    }
+    /// A saved projectile's periodic queue entry already names this ID.
+    pub(crate) fn restore_transient(&mut self, raw: u32, def: crate::data::DefId) -> Option<Gtid> {
+        self.restore_actor_slot(raw, Thing::Transient(def))
     }
     /// The thing is gone (0x4F6760): its id goes back.
     pub fn removed_transient(&mut self, id: Gtid) {
@@ -380,11 +419,8 @@ impl NativeIds {
                 self.remove(id);
                 self.actors[i] = None;
             }
-            if a.removed
-                && let Some(id) = get(&self.trailers, i)
-            {
-                self.remove(id);
-                self.trailers[i] = None;
+            if !a.on_map() {
+                self.removed_trailer(i as ActorId);
             }
         }
         for (i, o) in world_orgs.iter().enumerate() {
@@ -478,7 +514,7 @@ pub fn kingdom_by_index(world: &World, index: u32) -> Option<KingdomId> {
 /// member).
 pub fn target_actor(world: &World, unit: Unit) -> Option<ActorId> {
     match unit {
-        Unit::Actor(a) => world.actor(a).map(|_| a),
+        Unit::Actor(a) => world.actor_on_map(a).map(|_| a),
         Unit::Org(o) => {
             let org = world.orgs.get(o as usize)?;
             let leader = world.data.def(org.def).leader_slot;
@@ -490,6 +526,18 @@ pub fn target_actor(world: &World, unit: Unit) -> Option<ActorId> {
                 .or_else(|| org.members.iter().find(living))
                 .copied()
         }
+    }
+}
+
+/// 4F53D0: after physical destruction, +8C tests for an allocated detection
+/// array. 4EBB80 frees that array when its last memory slot is cleared.
+pub(crate) fn expire_actor(world: &mut World, id: ActorId) {
+    if world.fog.remembered(id) {
+        world.actors[id as usize].retained = true;
+        crate::supply::unregister_source(world, id);
+        crate::scheduler::release_actor(world, id);
+    } else {
+        world.actors[id as usize].removed = true;
     }
 }
 
@@ -505,5 +553,35 @@ pub fn sweep(world: &mut World) {
     for o in orgs {
         crate::scheduler::release_org(world, o);
     }
+    // The final World+110 pass follows queue 4 and the fog updates. A
+    // retained actor already left the queues at physical destruction.
+    for a in &mut world.actors {
+        if a.retained && !world.fog.remembered(a.id) {
+            a.retained = false;
+            a.removed = true;
+        }
+    }
     world.ids.sweep(&world.actors, &world.orgs);
+}
+
+#[test]
+fn restore_actor_reuses_a_placement_and_preserves_runtime_generations() {
+    let mut ids = NativeIds::default();
+    let placed = ids.register(0x20007, true, Thing::Placed(0)).unwrap();
+    ids.placed.push(Some(placed));
+    let cursor = ids.next_slot();
+    ids.restore_actor(0, placed.raw());
+    assert_eq!(ids.placed(0), None);
+    assert_eq!(ids.actor(0), Some(placed));
+    assert_eq!(ids.thing(placed.raw()), Some(Thing::Actor(0)));
+    let dynamic = Gtid::from_raw(0x30003);
+    ids.restore_actor(1, dynamic.raw());
+    assert_eq!(ids.actor(1), Some(dynamic));
+    assert_eq!(ids.thing(dynamic.raw()), Some(Thing::Actor(1)));
+    assert_eq!(ids.next_slot(), cursor);
+    assert!(ids.notes.is_empty());
+    ids.restore_actor(2, placed.raw());
+    assert_eq!(ids.actor(2), None);
+    assert_eq!(ids.thing(placed.raw()), Some(Thing::Actor(0)));
+    assert_eq!(ids.live(), 2);
 }

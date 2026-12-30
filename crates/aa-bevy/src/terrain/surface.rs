@@ -65,7 +65,7 @@ impl BuildingPad {
 /// Extract the visual terrain levelling pad for an actor if it is a live,
 /// visible, land-based structure carrying `flatten_terrain`.
 pub(crate) fn building_pad(world: &aa_play::World, actor: &aa_play::Actor) -> Option<BuildingPad> {
-    if actor.removed {
+    if !actor.on_map() {
         return None;
     }
     let def = world.data.def(actor.def);

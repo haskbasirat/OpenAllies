@@ -145,6 +145,10 @@ pub(super) fn fly_formation(world: &mut World, a: ActorId, group: u32, goal: Vec
 /// The Mover Tick of a base aircraft: 0x577E50 -> MoveTick 0x5612F0, at the
 /// path end Mind +0x144 (0x517DD0).
 pub fn tick(world: &mut World, a: ActorId) {
+    if crate::transport::is_falling(world, a) && world.actors.get(a as usize).is_some_and(|x| !x.alive && !x.removed) {
+        crash_tick(world, a);
+        return;
+    }
     if !world.actors.get(a as usize).is_some_and(|x| x.alive && !x.removed) {
         world.unschedule(Owner::Mover(a));
         return;
@@ -166,6 +170,86 @@ pub fn tick(world: &mut World, a: ActorId) {
     if exhausted {
         super::path_finished(world, a);
     }
+}
+
+/// 0x55ED00: the aircraft leaves its planned route and falls along its
+/// current velocity, with zero drag and its nose following the descent.
+pub(crate) fn begin_death(world: &mut World, a: ActorId) {
+    if !flies(world, a) || crate::transport::is_falling(world, a) {
+        return;
+    }
+    with_unit(world, a, |unit, host| {
+        aircraft::clear_path(&mut unit.aircraft.path);
+        let mut state = FallingState {
+            drag: 0.0, orient_to_motion: 0, direction: [0.0; 3], aimed: 0,
+            aim_point: [0.0; 3], aim_delta: [0.0; 3], outside_map: u8::from(host.outside_map),
+        };
+        let mut commit = Commit { world: host.world, a };
+        falling::begin_fall(&mut unit.mover, &mut state, &mut unit.motion, 0.0, 1, &mut commit)?;
+        host.world.books.actor_mut(a).fall = Some(crate::transport::Fall { speed: unit.mover.speed, state, facing: unit.motion.facing });
+        Ok(())
+    });
+}
+
+fn crash_tick(world: &mut World, a: ActorId) {
+    let Some(mut fall) = world.books.actor_mut(a).fall.take() else { return };
+    let context = falling::FallContext {
+        delta: f32::from_bits(world.clock.step.0),
+        gravity: crate::transport::gravity(world),
+        plane_fall_gravity_tweak: Some(world.data.rule_ci("PlaneFallGravityTweak").unwrap_or(f32::from_bits(0x3ba3_d70a))),
+        map: map_bounds(world),
+        precision: PC,
+    };
+    with_unit(world, a, |unit, host| {
+        unit.mover.falling = true;
+        unit.mover.speed = fall.speed;
+        unit.motion.facing = fall.facing;
+        let mut commit = Commit { world: host.world, a };
+        falling::fall_step(&mut unit.mover, &mut fall.state, &mut unit.motion, &context, &mut commit)?;
+        host.outside_map = fall.state.outside_map != 0;
+        host.world.actors[a as usize].motion.speed = unit.mover.speed;
+        if unit.mover.falling {
+            fall.speed = unit.mover.speed;
+            fall.facing = unit.motion.facing;
+            host.world.books.actor_mut(a).fall = Some(fall);
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn a_downed_aircraft_keeps_moving_until_touchdown_then_decays() {
+    use crate::data::{AircraftDef, Def, GameData};
+    use crate::map::GameMap;
+    let plane = Def {
+        components: (1 << 8) | (1 << 23),
+        aircraft: Some(AircraftDef { taxi_height: 1., ..Default::default() }),
+        speed_max: 11., health: 100., sink_time: 1., ..Default::default()
+    };
+    let data = GameData { defs: vec![plane], ..Default::default() };
+    let map = GameMap { width: 64, height: 64, cell_size: 2., ..Default::default() };
+    let mut world = World::empty(data.into(), map.into(), 1);
+    let a = world.spawn_actor_no_overlaps(0, None, Vec3::new(16., 16., 15.), 0.);
+    let i = a as usize;
+    registered(&mut world, a);
+    let book = world.books.actor_mut(a);
+    book.aircraft.as_mut().unwrap().denizen = true;
+    book.flight_mover.as_mut().unwrap().speed = 11.;
+    world.actors[i].alive = false;
+    let mut rng = world.native_rng;
+    rng.next_u32();
+    begin_death(&mut world, a);
+    assert_eq!(world.native_rng.state, rng.state);
+    for step in 1..=50 {
+        world.time = step as f32 / 16.;
+        tick(&mut world, a);
+        assert_eq!(crate::transport::is_falling(&world, a), step < 50);
+    }
+    assert_eq!(world.actors[i].pos.z, 1.);
+    assert!(world.actors[i].pos.x > 48.);
+    assert_eq!(world.actors[i].motion.speed, 0.);
+    assert_eq!(world.combat.actors[i].remove_at, world.time + 1.);
+    assert!(!world.is_scheduled(Owner::Mover(a)));
 }
 
 /// Mind virtual +0x1B0 = 0x51C1D0: 0x52A000 on aai_queued (Mind+0x188),
@@ -277,13 +361,22 @@ impl FlightWorld for Host<'_> {
 pub(super) fn ability_status(world: &World, a: ActorId, i: usize, target: Option<ActorId>, point: Vec3) -> u32 {
     let source = &world.actors[a as usize];
     let Some(w) = world.data.def(source.def).weapons.get(i) else { return 1 };
+    if !crate::production::ability_enabled(world, a, w) {
+        return 1;
+    }
     if let Some(t) = target
         && (world.actor(t).is_none_or(|x| !x.alive) || !crate::combat::admits(world, &world.combat, a, w, t))
     {
         return 1;
     }
-    let at = target.map_or(point, |t| world.actors[t as usize].pos);
-    if (at - source.pos).truncate().length() > w.range {
+    // 0x4C8F20 measures the two actor footprints when the descriptor
+    // names an actor. A ground location has no target shape.
+    let range = crate::combat::effective_range(world, a, w);
+    let in_range = match target {
+        Some(t) => crate::combat::in_range(world, a, t, range, false),
+        None => (point - source.pos).truncate().length() <= range,
+    };
+    if !in_range {
         return 5;
     }
     let mana = world.books.actor(a).and_then(|x| x.aircraft.as_ref()).map_or(0.0, |x| x.mana);
@@ -294,6 +387,52 @@ pub(super) fn ability_status(world: &World, a: ActorId, i: usize, target: Option
         return 8;
     }
     0
+}
+
+#[test]
+fn flight_weapon_waits_a_full_recharge_after_move_tick() {
+    use crate::data::{Def, GameData, Weapon};
+    let plane = Def {
+        components: 1 << 23, aircraft: Some(Default::default()), health: 100.,
+        weapons: vec![Weapon { recharge: 1., ..Default::default() }], ..Default::default()
+    };
+    let data = GameData { defs: vec![plane], ..Default::default() };
+    let mut w = World::empty(data.into(), Default::default(), 1);
+    let a = w.spawn_actor_no_overlaps(0, None, Vec3::ZERO, 0.);
+    registered(&mut w, a);
+    w.clock.advance_fragment();
+    let mut st = std::mem::take(&mut w.combat);
+    st.prepare(&mut w);
+    w.combat = st;
+    let desc = AttackDescriptor { flags: 1, source: ActorKey(a), target: aa_movement::aircraft::AttackTarget::Point([0.; 3]) };
+    with_unit(&mut w, a, |unit, host| host.fire_ability(Some(AbilityKey(0)), &desc, unit)).unwrap();
+    for elapsed in 0..=16 {
+        crate::combat::tick(&mut w);
+        assert_eq!(w.actors[a as usize].combat.recharge[0], 1. - elapsed as f32 / 16.);
+        w.clock.advance_fragment();
+    }
+}
+
+#[test]
+fn release_range_uses_the_target_shape_only_for_actor_orders() {
+    use crate::data::{Def, GameData, Weapon};
+    let bomber = Def {
+        health: 100.0,
+        weapons: vec![Weapon { range: 15.0, ..Default::default() }],
+        ..Default::default()
+    };
+    let mut tank = Def { health: 100.0, ..Default::default() };
+    tank.soft_shape[0] = 1;
+    tank.soft_shape[1] = 1.0f32.to_bits();
+    let data = GameData { defs: vec![bomber, tank], ..Default::default() };
+    let mut world = World::empty(data.into(), Default::default(), 1);
+    let bomber = world.spawn_actor(0, None, Vec3::Z * 19.0, 0.0);
+    let point = Vec3::X * 15.5;
+    let tank = world.spawn_actor(1, None, point, 0.0);
+    assert_eq!(ability_status(&world, bomber, 0, Some(tank), point), 0);
+    assert_eq!(ability_status(&world, bomber, 0, None, point), 5);
+    world.actors[tank as usize].pos.x = 16.5;
+    assert_eq!(ability_status(&world, bomber, 0, Some(tank), point), 5);
 }
 
 fn aim(world: &World, desc: &AttackDescriptor) -> (Option<ActorId>, Vec3) {
@@ -327,6 +466,9 @@ impl AircraftWorld for Host<'_> {
         let cost = self.world.data.def(self.world.actors[id].def).weapons[index as usize].mana_cost;
         let mut combat = std::mem::take(&mut self.world.combat);
         crate::combat::tasks::perform_aim(self.world, &mut combat, id, index as usize, target, point.truncate(), desc.flags);
+        // MoveTick runs before combat::fire. A weapon used this tick has
+        // not spent any part of its recharge when the aircraft Mind thinks.
+        combat.actors[id].start_recharge(index as usize, self.world.clock.tick);
         self.world.combat = combat;
         if let Some(air) = self.world.books.actor_mut(self.a).aircraft.as_mut() {
             air.mana -= cost;
@@ -389,26 +531,22 @@ impl AircraftWorld for Host<'_> {
     }
 }
 
-/// The calls of 0x576BB0 for a base aircraft. The other falling callbacks
-/// are not reached from a pose commit.
+/// The pose and fall callbacks for a base aircraft.
 struct Commit<'a> {
     world: &'a mut World,
     a: ActorId,
 }
 
-fn not_a_fall<T>(what: &str) -> aa_movement::Result<T> {
-    Err(aa_movement::Error::World(format!("{what} is not called by a pose commit")))
-}
-
 impl FallingWorld for Commit<'_> {
     fn has_aircraft(&mut self, _: &mut ActorMotion) -> aa_movement::Result<bool> {
-        not_a_fall("actor+0xBC")
+        Ok(true)
     }
     fn aircraft_height_offset(&mut self, _: &mut ActorMotion) -> aa_movement::Result<f32> {
-        not_a_fall("ActorData +0x40C")
+        let def = self.world.data.def(self.world.actors[self.a as usize].def);
+        Ok(def.aircraft.as_ref().map_or(0.0, |d| d.taxi_height))
     }
-    fn ground_height(&mut self, _: [f32; 2], _: &mut MoverState, _: &mut FallingState, _: &mut ActorMotion) -> aa_movement::Result<Binary> {
-        not_a_fall("0x4F0E50")
+    fn ground_height(&mut self, xy: [f32; 2], _: &mut MoverState, _: &mut FallingState, _: &mut ActorMotion) -> aa_movement::Result<Binary> {
+        Ok(Binary::from_f32_bits(self.world.map.height_at(Vec2::from_array(xy)).to_bits())?)
     }
     /// 0x4D04B0: actor flag +8 bit 30 (the aircraft's `hidden`). Its call of
     /// actor virtual +0x50(0) is not run: 0x4D4A10 -> 0x4EE840 sets or
@@ -449,16 +587,26 @@ impl FallingWorld for Commit<'_> {
         Ok(())
     }
     fn actor_state(&mut self, _: u32, _: bool, _: &mut ActorMotion) -> aa_movement::Result<()> {
-        not_a_fall("0x4D64F0")
+        // State 24 is represented by the Fall in the actor's books.
+        Ok(())
     }
     fn schedule_immediate(&mut self, _: &mut ActorMotion) -> aa_movement::Result<()> {
-        not_a_fall("0x50AC00")
+        let owner = Owner::Mover(self.a);
+        self.world.unschedule(owner);
+        self.world.schedule_periodic_at("queue 0 from 576786", EVERY_TICK, owner, 0);
+        Ok(())
     }
     fn cancel_scheduled(&mut self, _: &mut ActorMotion) -> aa_movement::Result<()> {
-        not_a_fall("0x50B250")
+        self.world.unschedule(Owner::Mover(self.a));
+        Ok(())
     }
     fn landed(&mut self, _: &mut ActorMotion) -> aa_movement::Result<()> {
-        not_a_fall("0x4D64A0")
+        // The body starts decaying on impact, after its last pose commit.
+        let def = self.world.data.def(self.world.actors[self.a as usize].def);
+        let body = &mut self.world.combat.actors[self.a as usize];
+        body.dead_at = self.world.time;
+        body.remove_at = self.world.time + def.rot_time + def.sink_time;
+        Ok(())
     }
 }
 

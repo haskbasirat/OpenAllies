@@ -3231,7 +3231,7 @@ impl FxState {
         };
         for a in &frame.world.actors {
             let i = a.id as usize;
-            if a.removed {
+            if !a.on_map() {
                 if self.seen[i] {
                     self.seen[i] = false;
                     self.actor_state_mask[i] = 0;

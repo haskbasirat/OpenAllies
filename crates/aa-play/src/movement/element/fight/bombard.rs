@@ -4,7 +4,7 @@ use super::*;
 use crate::world::AbilityTarget;
 use aa_mind::uai_thinks::uai_bombard::BombardThinkWorld;
 
-const TARGET: u32 = offsets::BOMBARD + 0x10;
+pub(super) const TARGET: u32 = offsets::BOMBARD + 0x10;
 const X: u32 = offsets::BOMBARD + 0x18;
 const Y: u32 = offsets::BOMBARD + 0x1c;
 
@@ -48,7 +48,23 @@ pub(in crate::movement) fn bombard_in(
         host.set_word(X, point[0]);
         host.set_word(Y, point[1]);
         let state = host.state(offsets::BOMBARD)?;
-        aa_mind::activate(state, 2, a, &mut Stack { host, p })
+        let direct = host.is_current(a, offsets::SLEEP)? && host.ms.actors[id as usize].left_engage_at.take()
+            .is_some_and(|at| at == host.world.clock.begin.0 || at == host.world.clock.end.0);
+        let started = aa_mind::activate(state, 2, a, &mut Stack { host: &mut *host, p })?;
+        if direct && started && host.world.actors[id as usize].org
+            .and_then(|o| host.world.combat.org(o)).is_some_and(|o| o.targeted_state)
+        {
+            // A mortar switching directly from Engage to Bombard sees the
+            // new formation and Targeted, but still had its personal Engage
+            // grant at the last Performer notification. Its live Mover
+            // already uses the lower cap (Kursk, T8045–8051). Without
+            // Targeted there is no overlapping grant (LastFilm_0, T5054).
+            let before = max_speed_with(&mut host.ms.speeds, host.world, id, MemberProperties::LeavingEngage);
+            if let Some(c) = host.world.combat.actors.get_mut(id as usize) {
+                c.credit_speed_before_removal = Some(before);
+            }
+        }
+        Ok(started)
     });
     after_mind(ms, world, id, unpack, died);
     result
@@ -203,6 +219,87 @@ mod tests {
     }
 
     #[test]
+    fn engage_exit_distinguishes_a_direct_handoff_from_an_embedded_order() {
+        for (child, active, ordered) in [
+            (offsets::KILL, true, true),
+            (offsets::MOVE, true, true),
+            (offsets::KILL, false, true),
+            (offsets::MOVE, true, false),
+        ] {
+            let (mut world, mut ms, _, id) = setup();
+            let target = world.spawn_actor(0, None, Vec3::X, 0.);
+            ms.ensure(&world);
+            let rules = ms.prepare(&world);
+            assert!(engage_event(&mut ms, &mut world, rules, id, TargetRef::Actor(target)));
+            let mut arena = std::mem::take(&mut world.books.minds.arena);
+            let state = world.books.minds.state(id, child).unwrap();
+            arena.state_mut(state).unwrap().status = if active { 2 } else { 0 };
+            if child == offsets::KILL && ordered {
+                world.books.minds.set_word(id, KILL_TARGET, thing_gtid(target));
+                world.actors[id as usize].combat.target = Some(target);
+            } else if child == offsets::MOVE {
+                ms.actors[id as usize].mover.active = ordered;
+            }
+            regiment_left_engage(&mut ms, &mut world, rules, id, &mut arena);
+            world.books.minds.arena = arena;
+            assert_eq!(world.books.minds.top_offset(id), Some(offsets::SLEEP));
+            assert_eq!(ms.actors[id as usize].left_engage_at.is_some(), !(active && ordered));
+        }
+    }
+
+    #[test]
+    fn direct_engage_to_bombard_keeps_only_the_pending_credit_speed() {
+        use crate::data::{ActorStateDef, Modifier, PropertyDef};
+        for (targeted, later) in [(true, false), (true, true), (false, false)] {
+            let (mut world, mut ms, _, id) = setup();
+            let data = std::sync::Arc::make_mut(&mut world.data);
+            data.actor_states.insert("mind_engaged".into(), ActorStateDef {
+                properties: vec!["engaged".into()], ..Default::default()
+            });
+            data.properties.insert("engaged".into(), PropertyDef {
+                id: "engaged".into(), modifiers: vec![Modifier {
+                    kind: "MULTIPLY".into(), attribute: Some("SPEED_MAX".into()), amount: 0.25, ..Default::default()
+                }], ..Default::default()
+            });
+            data.actor_states.insert("targeted".into(), ActorStateDef {
+                properties: vec!["targeted".into()], ..Default::default()
+            });
+            data.properties.insert("targeted".into(), PropertyDef {
+                id: "targeted".into(), modifiers: vec![Modifier {
+                    kind: "MULTIPLY".into(), attribute: Some("SPEED_MAX".into()), amount: -0.1, ..Default::default()
+                }], ..Default::default()
+            });
+            world.orgs.push(Organization {
+                id: 0, kingdom: 0, def: 0, members: vec![id], anchor: Vec2::ZERO, hq: None,
+                order: crate::world::Order::Idle, heading: 0., morale: 1., experience: 0., alive: true,
+            });
+            world.actors[id as usize].org = Some(0);
+            let mut st = std::mem::take(&mut world.combat);
+            st.prepare(&mut world);
+            world.combat = st;
+            ms.ensure(&world);
+            let rules = ms.prepare(&world);
+            let (answer, _, _) = with_mind(&mut ms, &mut world, rules, id, |host, p, a| {
+                let state = host.state(offsets::ENGAGE)?;
+                aa_mind::activate(state, 2, a, &mut Stack { host, p })
+            });
+            assert!(answer.unwrap());
+            let mut a = std::mem::take(&mut world.books.minds.arena);
+            super::super::regiment_left_engage(&mut ms, &mut world, rules, id, &mut a);
+            world.books.minds.arena = a;
+            world.clock.advance_fragment();
+            if later {
+                world.clock.advance_fragment();
+            }
+            world.combat.orgs[0].targeted_state = targeted;
+            world.combat.actors[id as usize].reset_credit_snapshot();
+            order(&mut ms, &mut world, rules, id, AbilityTarget::Point(Vec2::X));
+            assert_eq!(max_speed(&mut ms.speeds, &world, id), if targeted { 1.8 } else { 2. });
+            assert_eq!(world.combat.actors[id as usize].credit_speed_before_removal, (targeted && !later).then_some(2.3));
+        }
+    }
+
+    #[test]
     fn leaving_bombard_waits_for_the_timed_action_before_waking_the_mind() {
         let (mut world, mut ms, rules, id) = setup();
         order(&mut ms, &mut world, rules, id, AbilityTarget::Point(Vec2::new(4.0, 3.0)));
@@ -256,6 +353,25 @@ mod tests {
         assert!(!world.combat.actors[id as usize].performer.running());
         assert!(world.is_scheduled(Sched::Mind(id)), "wait for the remaining recharge");
         assert_eq!(world.combat.projectiles.len(), 1);
+    }
+
+    #[test]
+    fn replacing_a_current_bombard_releases_tracking_but_keeps_the_new_position() {
+        let (mut world, mut ms, rules, id) = setup();
+        let first = world.spawn_actor(0, Some(1), Vec3::X * 15.0, 0.0);
+        let next = world.spawn_actor(0, Some(1), Vec3::Y * 10.0, 0.0);
+        ms.ensure(&world);
+        let target = AbilityTarget::Actor(first);
+        order(&mut ms, &mut world, rules, id, target);
+        order(&mut ms, &mut world, rules, id, target);
+        assert_eq!(world.books.minds.word(id, TARGET), thing_gtid(first));
+        order(&mut ms, &mut world, rules, id, AbilityTarget::Actor(next));
+        assert_eq!(world.books.minds.word(id, TARGET), 0);
+        world.actors[next as usize].pos = Vec3::X * 12.0;
+        tick(&mut ms, &mut world, rules, id);
+        let shot = world.combat.actors[id as usize].performer.state.as_ref().unwrap();
+        assert_eq!(shot.target_id, 0);
+        assert_eq!(shot.target_position.map(|x| x.0), bits(Vec2::Y * 10.0));
     }
 
     #[test]

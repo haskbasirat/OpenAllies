@@ -34,7 +34,7 @@ use super::guess;
 use crate::combat::TargetRef;
 use crate::ids::Gtid;
 use crate::scheduler::Owner;
-use crate::world::{AbilityTarget, Command, KingdomId, Order, Unit, World};
+use crate::world::{AbilityTarget, ActorId, Command, KingdomId, Order, Unit, World};
 use aa_numeric::{Precision, math};
 use aa_rules::native::actor_command::PREDEFINED_ACTOR_COMMANDS as COMMANDS;
 use aa_spatial::tile_walk::{TileGrid, TileWalk};
@@ -134,6 +134,23 @@ pub struct Request {
 }
 
 impl Request {
+    fn resolve_attack_target(&mut self, world: &World) {
+        // The attack command uses a member to identify its target. Keep the
+        // group's facing, zone and offsets on the regiment's own moving anchor.
+        if let Command::Attack { target, .. } = &mut self.command {
+            if let Some(unit @ Unit::Org(_)) = self.target {
+                // The command packet names a member, but the stored objective
+                // is its regiment. A group leader change can replay the packet
+                // after that member has been killed or detached.
+                if let Some(current) = crate::ids::target_actor(world, unit) {
+                    *target = current;
+                }
+            } else if let crate::combat::TargetRef::Org(o) = crate::combat::target_ref(world, *target) {
+                self.target = Some(Unit::Org(o));
+            }
+        }
+    }
+
     /// The command as 0x4ED360 sees it; None for one that names no selection.
     pub fn of(command: &Command) -> Option<Self> {
         use super::ActorOrder as A;
@@ -255,7 +272,29 @@ fn resting(world: &World, unit: Unit) -> bool {
 }
 /// Actor state 15 mind_reforming.
 fn reforming(world: &World, unit: Unit) -> bool {
-    matches!(unit, Unit::Org(o) if world.combat.org(o).is_some_and(|c| c.reform.is_some()))
+    // The live Mind can be reforming with auto_order = Some(Idle) while
+    // the older OrgCombat::reform timer is empty.
+    matches!(unit, Unit::Org(o) if crate::morale::regiment_state(world, o) == crate::morale::RegimentState::Reform)
+}
+
+fn member_busy(world: &World, unit: Unit) -> bool {
+    use crate::combat::tasks::PendingOrder;
+    if !alive(world, unit) {
+        return false;
+    }
+    if !reforming(world, unit) {
+        return !resting(world, unit);
+    }
+    // A reforming member normally counts as done. A deferred attack
+    // can still hold a destroyed actor until its wreck leaves the map.
+    // Let the Mind resolve that order before sending a formation move.
+    let Unit::Org(o) = unit else { return false };
+    matches!(
+        world.combat.org(o).and_then(|c| c.pending_order),
+        Some(PendingOrder::Kill { target: TargetRef::Actor(id), .. }
+            | PendingOrder::MoveOnto { target: TargetRef::Actor(id), .. })
+            if world.actor_on_map(id).is_some_and(|target| !target.alive)
+    )
 }
 /// Actor state 4 mind_engaged or 20 under_siege, for 0x4DED00.
 fn under_attack(world: &World, unit: Unit) -> bool {
@@ -555,6 +594,16 @@ fn schedule(world: &mut World, key: u32, delay: f32) {
     world.schedule_after(crate::scheduler::THINK, Owner::Group(key), 0, delay);
 }
 
+/// A single unpack can arrive as Deploy, bypassing selection's generic
+/// actor order. Only an accepted individual command breaks group membership.
+pub(crate) fn deploy_accepted(world: &mut World, truck: ActorId) {
+    if world.orders.groups.delivering || world.orders.groups.live.is_empty() {
+        return;
+    }
+    let unit = world.actors[truck as usize].org.map_or(Unit::Actor(truck), Unit::Org);
+    leave(world, unit);
+}
+
 /// 0x4DFF30: `unit` leaves its group; the last one out destroys it (0x4F6760).
 pub(crate) fn leave(world: &mut World, unit: Unit) {
     let Some(key) = world.orders.groups.live.iter().find(|(_, g)| g.entry(unit).is_some()).map(|(k, _)| *k) else { return };
@@ -706,13 +755,7 @@ pub(super) fn formed(world: &mut World, kingdom: KingdomId, units: &[Unit]) {
 
 /// 0x4DF840.
 fn run(world: &mut World, key: u32, mut request: Request) -> bool {
-    // The attack command uses a member to identify its target. Keep the
-    // group's facing, zone and offsets on the regiment's own moving anchor.
-    if let Command::Attack { target, .. } = request.command {
-        if let crate::combat::TargetRef::Org(o) = crate::combat::target_ref(world, target) {
-            request.target = Some(Unit::Org(o));
-        }
-    }
+    request.resolve_attack_target(world);
     let (center, had_command) = {
         let g = &world.orders.groups.live[&key];
         (if g.command.is_some() { g.center(world) } else { g.position }, g.command.is_some())
@@ -732,12 +775,7 @@ fn run(world: &mut World, key: u32, mut request: Request) -> bool {
         let leader = g.members.iter().find(|m| m.near && alive(world, m.unit) && has_command(world, m.unit, request.kind)).map(|m| m.unit);
         world.orders.groups.live.get_mut(&key).expect("live").leader = leader;
         if leader.is_none() {
-            let g = world.orders.groups.live.get_mut(&key).expect("live");
-            if g.zone.is_some() {
-                g.zone = Some(zone::Area::new(&world.map, center, g.radius));
-            }
-            g.command = None;
-            finish(world, key, center, true);
+            finish_without_target(world, key, center);
             return false;
         }
     }
@@ -755,9 +793,7 @@ fn run(world: &mut World, key: u32, mut request: Request) -> bool {
             None => request.target.and_then(|t| position(world, t)).map(|p| clamp_552640(world, p)),
         };
         let Some(destination) = destination else {
-            let g = world.orders.groups.live.get_mut(&key).expect("live");
-            g.command = None;
-            finish(world, key, center, true);
+            finish_without_target(world, key, center);
             return false;
         };
         let g = world.orders.groups.live.get_mut(&key).expect("live");
@@ -867,6 +903,17 @@ fn member_handler(world: &World, command: Command) -> Command {
         }
     }
     command
+}
+
+/// Re-anchor the slot walk at the group center when starting a command
+/// fails or a fixed formation loses its target.
+fn finish_without_target(world: &mut World, key: u32, center: Vec2) {
+    let g = world.orders.groups.live.get_mut(&key).expect("live");
+    if g.zone.is_some() {
+        g.zone = Some(zone::Area::new(&world.map, center, g.radius));
+    }
+    g.command = None;
+    finish(world, key, center, true);
 }
 
 /// 0x4DEE40: the group rests at `at`; with `reform` and nothing queued the members
@@ -1010,6 +1057,19 @@ fn update_idle(world: &mut World, key: u32) {
     schedule(world, key, ONE_SECOND);
 }
 
+/// Only a hostile guard zone (slot 5) gets a stand-off distance. A denizen
+/// without a guard radius has no such zone, even when the buffer rule is set.
+fn target_buffer(world: &World, kingdom: KingdomId, target: Unit) -> f32 {
+    if let Some(rep) = crate::ids::target_actor(world, target)
+        && super::hostile_to(world, kingdom, rep)
+        && let Some(denizen) = world.data.def(world.actors[rep as usize].def).denizen.as_ref()
+        && denizen.guard_range > 0.0
+    {
+        return denizen.guard_range + world.data.rule_ci("GroupSupplyZoneBuffer").unwrap_or(0.0);
+    }
+    0.0
+}
+
 /// 0x4E0330.
 fn update_commanded(world: &mut World, key: u32) {
     let (fight, center) = {
@@ -1034,34 +1094,35 @@ fn update_commanded(world: &mut World, key: u32) {
         run(world, key, command);
         return;
     }
-    let busy = g.members.iter().any(|m| alive(world, m.unit) && !reforming(world, m.unit) && !resting(world, m.unit));
+    let busy = g.members.iter().any(|m| member_busy(world, m.unit));
     if !busy {
         // Every member rests: the command is over. 0x4DDCD0, a stop rests where it
         // stands.
-        let at = match command.position {
-            Some(p) => clamp_552640(world, p),
-            None => command.target.and_then(|t| position(world, t)).map_or(center, |p| clamp_552640(world, p)),
+        let at = match (command.position, command.target) {
+            (Some(p), _) => clamp_552640(world, p),
+            (None, Some(t)) => match position(world, t) {
+                Some(p) => clamp_552640(world, p),
+                // Relative places come from the members' old positions.
+                // Clip those walks against the last command zone until
+                // finish has issued them. A shared formation instead
+                // rebuilds its predefined slots around the new center.
+                None if g.formation.is_none() => center,
+                None => return finish_without_target(world, key, center),
+            },
+            (None, None) => center,
         };
         let g = world.orders.groups.live.get_mut(&key).expect("live");
         g.command = None;
         finish(world, key, at, command.kind != 6);
         return;
     }
-    // 0x4E0330's target: the zone goes with it, and an enemy target (vt+140) has
-    // its guard zone (slot 5) and GroupSupplyZoneBuffer kept off.
+    // 0x4E0330's target: the group's zone follows the target.
     let mut buffer = 0.0f32;
     if let Some(t) = command.target {
         let target_position = position(world, t);
         let g = world.orders.groups.live.get(&key).expect("live");
-        let kingdom = g.kingdom;
         let radius = g.radius;
-        if let Some(rep) = crate::ids::target_actor(world, t)
-            && super::hostile_to(world, kingdom, rep)
-        {
-            if let Some(denizen) = world.data.def(world.actors[rep as usize].def).denizen.as_ref() {
-                buffer = denizen.guard_range + world.data.rule_ci("GroupSupplyZoneBuffer").unwrap_or(0.0);
-            }
-        }
+        buffer = target_buffer(world, g.kingdom, t);
         if let Some(p) = target_position {
             let at = clamp_552640(world, p);
             world.orders.groups.live.get_mut(&key).expect("live").zone = Some(zone::Area::new(&world.map, at, radius));
@@ -1524,6 +1585,80 @@ mod tests {
     use serde_json::Value;
 
     #[test]
+    fn group_speed_only_accounts_for_an_existing_enemy_guard_zone() {
+        use crate::data::{Def, DenizenDef, GameData};
+        let base = |guard_range| Def {
+            denizen: Some(DenizenDef { guard_range, inventory: guard_range > 0.0, ..Default::default() }),
+            ..Default::default()
+        };
+        let data = GameData {
+            defs: vec![base(0.0), base(10.0)],
+            rules: [("GroupSupplyZoneBuffer".into(), 5.0)].into(),
+            ..Default::default()
+        };
+        let mut w = World::empty(data.into(), Default::default(), 2);
+        w.books.relations = vec![vec![crate::books::SELF, crate::books::ENEMY]];
+        let hq = Unit::Actor(w.spawn_actor(0, Some(1), glam::Vec3::ZERO, 0.0));
+        let guarded = Unit::Actor(w.spawn_actor(1, Some(1), glam::Vec3::X, 0.0));
+        assert_eq!(target_buffer(&w, 0, hq), 0.0);
+        assert_eq!(target_buffer(&w, 0, guarded), 15.0);
+        assert_eq!(target_buffer(&w, 1, guarded), 0.0);
+    }
+
+    #[test]
+    fn reissuing_a_group_attack_follows_the_regiment_after_its_leader_dies() {
+        use crate::data::{Def, GameData};
+        use crate::world::Organization;
+        let data = GameData { defs: vec![Def::default()], ..Default::default() };
+        let mut w = World::empty(data.into(), Default::default(), 2);
+        let first = w.spawn_actor(0, Some(1), glam::Vec3::ZERO, 0.);
+        let second = w.spawn_actor(0, Some(1), glam::Vec3::X, 0.);
+        for id in [first, second] {
+            w.actors[id as usize].org = Some(0);
+        }
+        w.orgs.push(Organization {
+            id: 0, def: 0, kingdom: 1, members: vec![first, second], hq: None, order: Order::Idle,
+            anchor: Vec2::ZERO, heading: 0., morale: 1., experience: 0., alive: true,
+        });
+        let mut order = Request::of(&Command::Attack { kingdom: 0, units: vec![], target: first }).unwrap();
+        order.resolve_attack_target(&w);
+        assert_eq!(order.target, Some(Unit::Org(0)));
+        w.actors[first as usize].alive = false;
+        w.actors[first as usize].org = None;
+        order.resolve_attack_target(&w);
+        assert!(matches!(order.command, Command::Attack { target, .. } if target == second));
+        assert_eq!(order.target, Some(Unit::Org(0)));
+    }
+
+    #[test]
+    fn accepted_solo_deploy_leaves_group_but_rejected_and_group_orders_do_not() {
+        use crate::data::{Def, GameData};
+        use crate::world::Organization;
+        let data = GameData { defs: vec![Def::default()], ..Default::default() };
+        let mut w = World::empty(data.into(), Default::default(), 1);
+        let truck = w.spawn_actor(0, Some(0), glam::Vec3::ZERO, 0.);
+        let lone = w.spawn_actor(0, Some(0), glam::Vec3::X, 0.);
+        w.actors[truck as usize].org = Some(0);
+        w.orgs.push(Organization {
+            id: 0, def: 0, kingdom: 0, members: vec![truck], hq: None, order: Order::Idle,
+            anchor: Vec2::ZERO, heading: 0., morale: 1., experience: 0., alive: true,
+        });
+        let key = form(&mut w, 0, &[Unit::Org(0), Unit::Actor(lone)]).unwrap();
+        let invalid = Command::Deploy { kingdom: 1, truck, at: Vec2::X, facing: 0. };
+        assert!(crate::deploy::command(&mut w, &invalid).is_err());
+        assert_eq!(w.orders.groups.live[&key].members.len(), 2);
+        w.orders.groups.delivering = true;
+        deploy_accepted(&mut w, truck);
+        assert_eq!(w.orders.groups.live[&key].members.len(), 2);
+        w.orders.groups.delivering = false;
+        deploy_accepted(&mut w, truck);
+        assert_eq!(w.orders.groups.live[&key].members.len(), 1);
+        assert!(in_group(&w, Unit::Actor(lone)));
+        deploy_accepted(&mut w, lone);
+        assert!(!w.orders.groups.live.contains_key(&key));
+    }
+
+    #[test]
     fn a_group_uses_the_selected_layout_across_active_state_changes() {
         use crate::data::{Def, Formation, GameData};
         use crate::world::Organization;
@@ -1723,6 +1858,41 @@ mod tests {
     fn the_center_of_a_tight_group_is_the_mean() {
         let c = robust_center(vec![Vec2::new(0.0, 0.0), Vec2::new(4.0, 0.0)], 18.0);
         assert_eq!(c, Vec2::new(2.0, 0.0));
+    }
+
+    #[test]
+    fn group_completion_recognizes_a_live_reform_state_without_a_timer() {
+        use aa_mind::{Mind, MindId, StateId};
+        use crate::combat::tasks::PendingOrder;
+        use crate::data::{Def, GameData};
+        use crate::world::{Order, Organization};
+        let data = GameData { defs: vec![Def { health: 100., ..Default::default() }], ..Default::default() };
+        let mut world = World::empty(data.into(), Default::default(), 2);
+        let actor = world.spawn_actor(0, Some(1), glam::Vec3::X, 0.);
+        world.orgs.push(Organization {
+            id: 0, def: 0, kingdom: 0, members: vec![], hq: None, order: Order::Idle,
+            anchor: Vec2::ZERO, heading: 0., morale: 50., experience: 0., alive: true,
+        });
+        world.combat.orgs[0].auto_order = Some(Order::Idle);
+        let owner = crate::minds::ORGANIZATION_MIND;
+        let mut mind = Mind::base(owner);
+        mind.stack.push_front(Some(StateId(1)));
+        world.books.minds.arena.minds.insert(MindId(owner), mind);
+        world.books.minds.owners.insert(StateId(1), (owner, 0x1b8));
+        assert!(!resting(&world, Unit::Org(0)));
+        assert!(reforming(&world, Unit::Org(0)));
+        assert!(!member_busy(&world, Unit::Org(0)));
+        let target = TargetRef::Actor(actor);
+        world.combat.orgs[0].pending_order = Some(PendingOrder::MoveOnto { kingdom: 0, target });
+        assert!(!member_busy(&world, Unit::Org(0)));
+        world.actors[actor as usize].alive = false;
+        assert!(member_busy(&world, Unit::Org(0)));
+        world.combat.orgs[0].pending_order = Some(PendingOrder::Kill { kingdom: 0, target });
+        assert!(member_busy(&world, Unit::Org(0)));
+        world.actors[actor as usize].removed = true;
+        assert!(!member_busy(&world, Unit::Org(0)));
+        world.books.minds.owners.insert(StateId(1), (owner, 0x1cc));
+        assert!(!reforming(&world, Unit::Org(0)));
     }
 
     #[test]

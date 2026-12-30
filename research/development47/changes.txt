@@ -1,0 +1,17 @@
+Modern graphics bring out ground textures, light on the water and the detail in fire and smoke.
+Engineers, anti-aircraft units and mobile guns now have distinct flags.
+Flame and smoke trails follow each shot and fade after impact. Wrecks no longer flicker when the fog of war changes. Long battles draw fewer unused models.
+Recordings keep the direction you chose when you dragged a move order in multiplayer.
+Each launcher update uses its own backup. A locked file left over from an earlier update no longer blocks the next one.
+Two players joining at the same time now get separate seats and ready buttons. A simultaneous join could previously leave the match stuck in the lobby.
+Cancel a LAN join or let it time out and you can retry or refresh the game list immediately. Locked games ask for the password before connecting.
+A late Epic lobby search error no longer replaces the password prompt. Pause and speed controls follow the confirmed multiplayer session.
+Lost orders can retry sooner. Delayed duplicate packets no longer restart the disconnect countdown, and a failed server-list reply no longer interrupts the host.
+A quick right-click now issues one move order even if you press and release within the same frame. Dragging to set direction and queuing moves still work.
+AI trucks that stop just short of a building site can retry once if the building will occupy the same clear footprint. Fast game speeds no longer make the AI mistake a pending deployment for a refusal.
+AI commanders can choose a second lab when the first lacks a research requirement. They also check special ability targets and availability before sending follow-up forces.
+Replay checks matched 5,274 of 5,274 checkpoints in four historical battles and 197 of 197 in the separate Kursk heavy-combat test.
+In the wider 16.1 comparison, 13 of 16 compatible films matched throughout. Three Berlin recordings still diverge.
+The AI matched 19 of 76 recorded orders exactly with the starting seeds alone. We're still working on decision timing, research choices and deployment.
+All 24 AI skirmishes repeated their sampled results with a different worker count. All eight longer games saw combat and three ended in victory within an hour.
+On Windows, three game processes stayed in sync with simulated packet loss. Epic device login and lobby search passed. Internet matches between separate machines still need verification.

@@ -189,7 +189,7 @@ impl BuildActorWorld for Host<'_> {
 /// refusal is a `Notice::ConstructRefused`).
 pub fn build_actor(world: &mut World, builder: ActorId, def: DefId, at: Vec2, facing: f32) -> Option<ActorId> {
     let location = [at.x.to_bits(), at.y.to_bits()];
-    let dir = [math::cos(facing).to_bits(), math::sin(facing).to_bits()];
+    let dir = crate::deploy::placement_direction(false, facing).to_array().map(f32::to_bits);
     let mut host = Host { world, builder, created: None };
     match aa_production::construction::build_actor(def, location, dir, 0, &mut host) {
         Ok(Some(_)) => host.created,

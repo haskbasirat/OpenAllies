@@ -319,6 +319,14 @@ fn detection_parent(world: &World, key: Key) -> Option<DefId> {
 /// one of its required_properties. None without a PropertiesComponent (no
 /// context: the raw range).
 pub fn modifier_add(world: &World, key: Key, attribute: &str) -> Option<f32> {
+    modifier_add_in(world, key, attribute, true)
+}
+
+pub(crate) fn modifier_add_before_technology(world: &World, key: Key, attribute: &str) -> Option<f32> {
+    modifier_add_in(world, key, attribute, false)
+}
+
+fn modifier_add_in(world: &World, key: Key, attribute: &str, include_technology: bool) -> Option<f32> {
     let (def, kingdom, extra): (DefId, Option<KingdomId>, &[String]) = match key {
         Key::Actor(a) => {
             let x = world.actors.get(a as usize)?;
@@ -359,7 +367,7 @@ pub fn modifier_add(world: &World, key: Key, attribute: &str) -> Option<f32> {
             sum += m.amount;
         }
     }
-    if let Some(k) = kingdom.filter(|_| !stale) {
+    if let Some(k) = kingdom.filter(|_| !stale && include_technology) {
         for m in crate::production::technology_modifiers(world, k, &props).filter(matches) {
             sum += m.amount;
         }
@@ -1019,7 +1027,13 @@ impl Engine {
 
     /// What the zones' enter callbacks asked since the last call, in order.
     pub fn take_entered(&mut self) -> Vec<Entered> {
-        std::mem::take(&mut self.parts.entered)
+        let entries = std::mem::take(&mut self.parts.entered);
+        // A queue-1 ZOC rescan can add an engager between two Detection
+        // deliveries in the same bucket. The later one reads the new list.
+        if entries.iter().any(|e| matches!(e, Entered::Organization(..) | Entered::Defender(..))) {
+            self.parts.reveal_tick = None;
+        }
+        entries
     }
 
     /// `0x5147C0` on the ZOC of `key` (`0x57C8E0` when the organization's
@@ -1126,7 +1140,7 @@ impl Engine {
         self.parts.fog_changes += 1;
         self.parts.fog_on = !(explored && visible);
         for i in 0..world.actors.len() {
-            if self.parts.actors[i].gone || world.actors[i].removed {
+            if self.parts.actors[i].gone || !world.actors[i].on_map() {
                 continue;
             }
             let key = actor_key(i as ActorId);
@@ -1218,7 +1232,7 @@ impl Engine {
                     return true;
                 }
                 let a = &world.actors[i];
-                if a.removed || s.owner != Some(a.kingdom) || s.reassembly || s.tile.is_none() {
+                if !a.on_map() || s.owner != Some(a.kingdom) || s.reassembly || s.tile.is_none() {
                     return false;
                 }
                 let pose = [a.pos.x.to_bits(), a.pos.y.to_bits(), a.facing.to_bits()];
@@ -1296,7 +1310,7 @@ impl Engine {
             return;
         }
         let a = &world.actors[i];
-        if a.removed {
+        if !a.on_map() {
             self.destroy(world, key);
             return;
         }
@@ -1774,6 +1788,7 @@ impl Engine {
         let tiles = self.slot_mut(key).map(|s| std::mem::take(&mut s.tiles)).unwrap_or_default();
         if let Some(s) = self.slot_mut(key) {
             s.shape.clear();
+            s.comp = None;
         }
         for t in tiles {
             if let Some(l) = self.parts.lists.get_mut(t) {
@@ -2256,6 +2271,18 @@ fn engagements_into(world: &World, reverse: bool, actors: &mut Vec<u32>, orgs: &
         }
     }
     // A bombardment reveals the unit that fired to the hit side (0x56EE27).
+    for e in &world.combat.trailer_bombards {
+        if !crate::combat::trailer_body_present(world, &world.combat.actors, e.truck) {
+            continue;
+        }
+        let mask = match e.source {
+            crate::combat::TargetRef::Actor(a) => actors.get_mut(a as usize),
+            crate::combat::TargetRef::Org(o) => orgs.get_mut(o as usize),
+        };
+        if let Some(m) = mask {
+            *m |= bit(world.actor(e.truck).and_then(|truck| truck.kingdom));
+        }
+    }
     for (a, c) in world.combat.actors.iter().enumerate() {
         for e in &c.bombarding {
             if let Some(m) = actors.get_mut(a) {
@@ -2934,6 +2961,28 @@ mod creation_tests {
         other.team = 1;
         world.kingdoms.push(other);
         world
+    }
+
+    #[test]
+    fn later_detection_in_the_same_bucket_sees_a_new_engager() {
+        use crate::combat::{EngageTarget, TargetRef};
+
+        let mut world = detection_world();
+        Arc::make_mut(&mut world.data).defs[0].targetable = true;
+        let pos = Vec3::new(31., 31., 0.);
+        let target = world.spawn_actor(0, Some(1), pos, 0.);
+        add_org(&mut world, 1, pos.truncate());
+        let mut engine = Engine::new(&world).unwrap();
+        engine.observe_update(&world);
+        let _ = engine.take_entered();
+        engine.detection_key_tick(&world, Key::Org(0));
+        engine.zoc_effects(&world, Key::Org(0));
+        assert!(engine.take_entered().contains(&Entered::Organization(0, Key::Actor(target))));
+        world.combat.orgs[0].engage.push(EngageTarget { target: TargetRef::Actor(target), priority: 0 });
+        engine.detection_key_tick(&world, Key::Actor(target));
+        let slot = &engine.parts.actors[target as usize];
+        assert_eq!(slot.comp.unwrap().reveal_mask, 1);
+        assert!(slot.zone(1).unwrap().active());
     }
 
     #[test]

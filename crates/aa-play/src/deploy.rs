@@ -47,6 +47,7 @@ pub fn command(world: &mut World, command: &Command) -> Result<(), String> {
                 world.orgs[o as usize].order = order;
             }
             crate::movement::begin_deploy(world, truck, at, facing);
+            crate::orders::group::deploy_accepted(world, truck);
             Ok(())
         }
         Command::Pack { kingdom, building } => {
@@ -174,7 +175,7 @@ fn shape_of(words: [u32; 6]) -> aa_spatial::collision::Shape {
 /// (flags 0x20000400) grown by `BuildingPaddingMeters` (GameData +0x44): a circle's
 /// radius, each half extent of a box, rebuilt as a rectangle. The walls `0x49BD10` leaves
 /// alone have no truck.
-fn padded_shape(world: &World, def: &crate::data::Def) -> aa_spatial::collision::Shape {
+pub(crate) fn padded_shape(world: &World, def: &crate::data::Def) -> aa_spatial::collision::Shape {
     let clearance = f64::from(world.data.rule_ci("BuildingPaddingMeters").unwrap_or(2.0));
     pad_shape(shape_of(def.blocking_words), def.thing_flags, clearance)
 }

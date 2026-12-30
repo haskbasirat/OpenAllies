@@ -5,10 +5,10 @@
 //! `result_plan` over [`MovementState`]. Census cause M4 (and M2, M3).
 //!
 //! Hosted states: Move (Mind+7C), Sleep (+68, `uai_sleep`), Deploy (+48), Unpack
-//! (+188), Reattach (+178, `uai_reattach`), Engage (+12C), Bombard (+10C) and Kill (+F8) ([`fight`]), and the
+//! (+188), Reattach (+178, `uai_reattach`), Engage (+12C), Bombard (+10C), Repair (+148) and Kill (+F8) ([`fight`]), and the
 //! commands Move and Stop through `0x52C320` (`aa_mind::command`, `element_command`), which a
-//! state of a higher priority defers. The element states of other systems (Repair,
-//! Join, Unload) still live in `crate::combat` and reach the Mind as plain moves.
+//! state of a higher priority defers. Join and Unload still live in
+//! `crate::combat` and reach the Mind as plain moves.
 //!
 //! **Renditions, each marked at its place.** `0x5709D0`'s Element +1C byte is read
 //! from the zones engine (census F2); the overlap escape (`0x4D1820`) skips a map
@@ -133,8 +133,10 @@ pub(super) fn restore(ms: &mut MovementState, world: &mut World, id: ActorId, sa
     if world.books.minds.sleep_unless_hosted(id, hosted, offsets::SLEEP) {
         ms.note(format!("element {id}: the saved Mind state is not hosted, it sleeps"));
     }
-    let engaged = matches!(world.books.minds.top_offset(id), Some(offsets::KILL | offsets::ENGAGE));
-    world.books.actor_mut(id).element_engaged = Some(engaged);
+    let top = world.books.minds.top_offset(id);
+    let book = world.books.actor_mut(id);
+    book.element_engaged = Some(matches!(top, Some(offsets::KILL | offsets::ENGAGE)));
+    book.element_bombarding = top == Some(offsets::BOMBARD);
     let minds = &world.books.minds;
     let word = |offset: u32| minds.word(id, offset);
     let nodes = applied.element_path.unwrap_or_default();
@@ -233,6 +235,7 @@ pub(super) fn ensure_mind(ms: &mut MovementState, world: &mut World, id: ActorId
                 }
             }
             world.books.actor_mut(id).element_engaged = Some(false);
+            world.books.actor_mut(id).element_bombarding = false;
             ms.actors[id as usize].resting = true;
             // Mind +8 `0x529EC0` -> +0x1A0 at creation: the Sleep thinks in this pass.
             if !world.is_scheduled(Sched::Mind(id)) {
@@ -315,6 +318,21 @@ struct Stack<'h, 'w> {
     p: &'h mut Payload,
 }
 impl Stack<'_, '_> {
+    /// 0x52E900 compares the slot with the embedded Move, including its
+    /// mode. Enter can convert a nearby goal into an exact-point move.
+    /// A later Engage update then restarts it with a fresh path budget.
+    fn move_to_slot(&mut self, mv: StateId, to: Vec2, a: &mut Arena) -> aa_mind::Result<()> {
+        if a.state(mv)?.status != 2 {
+            self.host.activate_embedded_move(to, 0, self.p, a)?;
+        }
+        let m = &self.p.plan.movement;
+        if m.mode != 0 || vec2(m.destination_bits) != to {
+            aa_mind::World::leave(self, mv, a)?;
+            self.host.activate_embedded_move(to, 0, self.p, a)?;
+        }
+        Ok(())
+    }
+
     /// While a Mind runs, its live Move payload is out of ActorMove.
     /// Publish the request for +0x118 (0x52D620), then keep its adjusted
     /// value before mirror() copies the payload back over the actor.
@@ -384,7 +402,7 @@ impl aa_mind::World for Stack<'_, '_> {
                 }
                 Ok(())
             }
-            offsets::ENGAGE | offsets::KILL => {
+            offsets::ENGAGE | offsets::KILL | offsets::REPAIR => {
                 let offset = self.host.offset_of(state);
                 fight::enter(self, state, offset, a).map(|_| ())
             }
@@ -419,7 +437,7 @@ impl aa_mind::World for Stack<'_, '_> {
                 }
                 Ok(())
             }
-            offsets::ENGAGE | offsets::KILL | offsets::BOMBARD => {
+            offsets::ENGAGE | offsets::KILL | offsets::BOMBARD | offsets::REPAIR => {
                 let offset = self.host.offset_of(state);
                 fight::leave(self, state, offset, a).map(|_| ())
             }
@@ -466,6 +484,9 @@ impl aa_mind::World for Stack<'_, '_> {
         let engaged = matches!(top, Some(offsets::KILL | offsets::ENGAGE));
         let id = self.host.id;
         let resting = top == Some(offsets::SLEEP);
+        // The Character reads the previous bit during Sleep::enter. Publish
+        // the new bit here (+B8), even when the Engage bit did not change.
+        self.host.world.books.actor_mut(id).element_bombarding = top == Some(offsets::BOMBARD);
         let was_resting = std::mem::replace(&mut self.host.am().resting, resting);
         if self.host.world.books.actor(id).and_then(|b| b.element_engaged) != Some(engaged) {
             self.with_move_speed(|h| update_element_engagement(h.ms, h.world, id, engaged));
@@ -478,8 +499,7 @@ impl aa_mind::World for Stack<'_, '_> {
             && world.data.actor_states.get("mind_resting").is_some_and(|s| !s.properties.is_empty())
             && let Some(c) = world.combat.actors.get_mut(id as usize)
         {
-            c.credit_speed_before_removal = None;
-            c.credit_terrain_dv = None;
+            c.reset_credit_snapshot();
         }
         Ok(())
     }
@@ -820,16 +840,33 @@ impl Host<'_> {
         if same {
             return Ok(0);
         }
-        let (dx, dy) = (f64::from(f32::from_bits(to[0])) - f64::from(f32::from_bits(position[0])), f64::from(f32::from_bits(to[1])) - f64::from(f32::from_bits(position[1])));
-        let length = (dx * dx + dy * dy).sqrt();
-        let dir = if length > f64::from(EPSILON) { [(dx * (1.0 / length)) as f32, (dy * (1.0 / length)) as f32] } else { [0.0, 0.0] };
-        let node = &mut p.plan.movement.path.nodes[0];
-        node.words[0] = to[0];
-        node.words[1] = to[1];
-        node.words[2] = dir[0].to_bits();
-        node.words[3] = dir[1].to_bits();
+        move_path_node(&mut p.plan.movement.path.nodes[0], position, to)?;
         Ok(2)
     }
+}
+
+/// 0x531135 and 0x531137 store both deltas as binary32 in the node
+/// before 0x409230 normalizes them. Later turns reuse this direction.
+fn move_path_node(node: &mut PathNode, position: [u32; 2], to: [u32; 2]) -> aa_mind::Result<()> {
+    let mut direction = (vec2(to) - vec2(position)).to_array();
+    aa_movement::transport_drop::normalize2(&mut direction, PC).map_err(err)?;
+    node.words[..2].copy_from_slice(&to);
+    node.words[2..4].copy_from_slice(&direction.map(f32::to_bits));
+    Ok(())
+}
+
+#[test]
+fn moved_waypoint_rounds_both_deltas_before_normalizing() {
+    // Extending either subtraction through the normalization produces
+    // 0x3e8070d7 in Y, shifting the return to the path after avoidance.
+    let position = [0x42b0_9beb, 0x4104_1fba];
+    let to = [0x4373_c768, 0x4242_31bc];
+    let mut node = node_words(Vec2::new(244., 48.), Vec2::X, 1);
+    let original = node.words;
+    move_path_node(&mut node, position, to).unwrap();
+    assert_eq!(node.words[..2], to);
+    assert_eq!(node.words[2..4], [0x3f77_d05d, 0x3e80_70d8]);
+    assert_eq!(node.words[4..], original[4..]);
 }
 
 /// [`Host::with_space`] for callers without a Mind in hand.
@@ -1078,7 +1115,9 @@ impl Host<'_> {
             let o = thing & !ORG;
             (self.world.orgs.get(o as usize).map_or([0; 6], |x| self.world.data.def(x.def).soft_shape), self.ms.orgs.get(o as usize).map_or(Vec2::ZERO, |x| x.facing))
         } else {
-            (self.world.actors.get(thing as usize).map_or([0; 6], |x| self.world.data.def(x.def).soft_shape), self.ms.actors.get(thing as usize).map_or(Vec2::ZERO, |x| x.mover.facing))
+            self.world.actors.get(thing as usize).map_or(([0; 6], Vec2::ZERO), |actor| {
+                (self.world.data.def(actor.def).soft_shape, live_actor_facing(self.ms, self.world, actor))
+            })
         };
         let mut radius = f32::from_bits(shape[1]);
         let mut point = position;
@@ -1327,9 +1366,11 @@ impl Host<'_> {
         // 0x537839: a truck with no organization cannot reach its Unpack's point:
         // tai_error_unpack, the order ends. A member's goes through its regiment.
         if self.is_current(a, offsets::UNPACK)? && self.org().is_none() {
-            let actor = &mut self.world.actors[id as usize];
-            actor.order = Order::Idle;
-            let kingdom = actor.kingdom;
+            // The pop below already returns the truck to Sleep. Keep the
+            // movement mirror in sync so the next tick doesn't issue a
+            // second Stop and postpone its group's pending update.
+            set_order(self.world, self.ms, Owner::Actor(id), Order::Idle);
+            let kingdom = self.world.actors[id as usize].kingdom;
             if let Some(kingdom) = kingdom {
                 self.world.events.push(crate::world::Event::Refused { kingdom, reason: "the deploy spot cannot be reached".into() });
             }
@@ -1536,19 +1577,15 @@ impl aa_navigation::TryActionWorld for GoHost<'_, '_> {
     }
     /// `0x52E6A0`: the point lies inside one of the two turning circles.
     fn single_node_placement(&mut self, waypoint: [u32; 2], _: &mut MoveState, _: &mut ActorState) -> aa_navigation::Result<bool> {
-        let radius = f64::from(turn_radius(def_of(self.host.world, self.host.id)));
-        let pos = self.host.position();
-        let f = self.host.am().mover.facing;
-        let (fx, fy) = (radius * f64::from(f.x), radius * f64::from(f.y));
-        let (wx, wy) = (f64::from(f32::from_bits(waypoint[0])), f64::from(f32::from_bits(waypoint[1])));
-        let (px, py) = (f64::from(pos.x), f64::from(pos.y));
-        let reach = radius * radius + f64::from(EPSILON);
-        let (a, b) = (wy - (py - fx), wx - (px + fy));
-        if a * a + b * b < reach {
-            return Ok(true);
-        }
-        let (a, b) = (wy - (fx + py), wx - (px - fy));
-        Ok(a * a + b * b < reach)
+        // A combat order can turn the actor after the last movement pass.
+        // 52E6A0 reads the actor's current facing and rounds both circle
+        // tests at the stores modelled by the navigation routine.
+        let id = self.host.id;
+        take_over_facing(self.host.ms, self.host.world, id);
+        let radius = turn_radius(def_of(self.host.world, id));
+        aa_navigation::turn_circle::within_turning_circles(
+            radius.to_bits(), bits(self.host.position()), bits(self.host.am().mover.facing), waypoint, PC,
+        )
     }
     fn actor_is_moving(&mut self, _: &mut MoveState, _: &mut ActorState) -> aa_navigation::Result<bool> {
         Ok(self.host.am().mover.active)
@@ -2094,8 +2131,7 @@ impl element_move::World for Host<'_> {
             return Ok(Some(thing));
         }
         if space::is_trailer(thing) {
-            let truck = space::trailer_truck(thing);
-            return Ok(Some(thing).filter(|_| alive(self.world, truck) && self.ms.space.as_ref().is_some_and(|s| s.index.member(thing + 1).is_ok())));
+            return Ok(trailer_present(self.ms, self.world, thing).then_some(thing));
         }
         Ok(Some(thing).filter(|&a| alive(self.world, a)))
     }
@@ -2396,15 +2432,15 @@ impl result_plan::World for PlanHost<'_, '_> {
         }
         let thing = id - 1;
         if thing & ORG != 0 {
-            return None;
+            // ResultPlan ignores the same representative as the probe
+            // and low-path continuation when a member is reattaching.
+            return self.host.ignored_thing(id).map(result_plan::Object);
         }
         if space::is_scenery(thing) {
             return Some(result_plan::Object(id));
         }
         if space::is_trailer(thing) {
-            let truck = space::trailer_truck(thing);
-            return (alive(self.host.world, truck) && self.host.ms.space.as_ref().is_some_and(|s| s.index.member(id).is_ok()))
-                .then_some(result_plan::Object(id));
+            return trailer_present(self.host.ms, self.host.world, thing).then_some(result_plan::Object(id));
         }
         alive(self.host.world, thing).then_some(result_plan::Object(id))
     }
@@ -2444,7 +2480,7 @@ impl result_plan::World for PlanHost<'_, '_> {
         let id = host.id;
         let def = def_of(host.world, id);
         let class = mover_class(def);
-        let max = host.max();
+        let max = route::terrain_cost_speed(host.ms, host.world, id);
         // `0x53E1F0`, on the map's regions and tile lists ([`route`]).
         let penalty = host.rules.path.terrain_change_penalty;
         let query = uai::query_from_context(context);
@@ -2501,6 +2537,13 @@ impl result_plan::World for PlanHost<'_, '_> {
         self.after = After::Failed;
         Ok(())
     }
+}
+
+// A trailer has its own spatial entry. The truck can be dying while
+// its trailer is still blocking a move that was queued this tick.
+fn trailer_present(ms: &MovementState, world: &World, thing: u32) -> bool {
+    let truck = space::trailer_truck(thing);
+    world.ids.trailer(truck).is_some() && ms.space.as_ref().is_some_and(|s| s.index.member(thing + 1).is_ok())
 }
 
 impl cont::World for Host<'_> {
@@ -3140,7 +3183,8 @@ impl aa_mind::regiment_update::BaseWorld for Update<'_, '_> {
     fn mind_virtual1a8(&mut self, _: MindId) -> aa_mind::Result<()> {
         Ok(())
     }
-    fn timed_list_4d37e0(&mut self, _: ActorId) -> aa_mind::Result<()> {
+    fn timed_list_4d37e0(&mut self, a: ActorId) -> aa_mind::Result<()> {
+        crate::combat::bombard_mind_update(self.host.world, crate::combat::TargetRef::Actor(a));
         Ok(())
     }
 }
@@ -3258,18 +3302,19 @@ impl ThinkWorld for Stack<'_, '_> {
     }
     fn mind_virtual_140(&mut self, _: MindId, _: u32, a: &mut Arena) -> aa_mind::Result<()> {
         let Stack { host, p } = self;
-        if host.is_current(a, offsets::BOMBARD)? {
+        if host.is_current(a, offsets::BOMBARD)? || host.is_current(a, offsets::REPAIR)? {
             return host.target_lost_52d9c0(p, a).map(|_| ());
         }
         host.completed(p, a).map(|_| ())
     }
     fn current_performer(&mut self, _: MindId) -> aa_mind::Result<Option<u32>> {
-        Ok(None)
+        Ok(self.host.am().mover.active.then_some(self.host.id))
     }
     fn locomotion(&mut self, _: MindId) -> aa_mind::Result<Option<u32>> {
         Ok(Some(self.host.id))
     }
-    fn locomotion_follow(&mut self, _: u32, _: u32, _: u32) -> aa_mind::Result<()> {
+    fn locomotion_follow(&mut self, _: u32, target: u32, range: u32) -> aa_mind::Result<()> {
+        fight::locomotion_follow(self.host, target, f32::from_bits(range));
         Ok(())
     }
 }
@@ -3415,6 +3460,161 @@ impl Update<'_, '_> {
 }
 
 #[test]
+fn reattachment_plans_ignore_the_regiment_leader() {
+    use aa_navigation::low_path::LowPathWorld;
+    let def = Def { health: 100., speed_max: 2.5, ..Default::default() };
+    let data = GameData { defs: vec![def], ..Default::default() };
+    let map = crate::map::GameMap { width: 8, height: 8, cell_size: 2., flags: vec![0; 64], ..Default::default() };
+    let mut world = World::empty(data.into(), map.into(), 1);
+    let id = world.spawn_actor(0, Some(0), glam::Vec3::new(8., 8., 0.), 0.);
+    let leader = world.spawn_actor(0, Some(0), glam::Vec3::new(9., 7., 0.), 0.);
+    let mut ms = MovementState::default();
+    let rules = ms.prepare(&world);
+    ms.orgs.push(OrgMove { leader: Some(leader), ..Default::default() });
+    ensure_mind(&mut ms, &mut world, id);
+    let (result, ..) = with_mind(&mut ms, &mut world, rules, id, |host, p, a| {
+        let plan = PlanHost { host, a, after: After::None };
+        let representative = Some(result_plan::Object(space::actor_key(leader)));
+        assert_eq!(result_plan::World::resolve_actor(&plan, ORG + 1), representative);
+        host.uai(p, a, |_, _, nav| {
+            assert_eq!(nav.resolve_actor(ORG + 1), representative);
+            assert_eq!(nav.resolve_actor(ORG + 2), None);
+            Ok(())
+        })
+    });
+    result.unwrap();
+}
+
+#[test]
+fn chase_projects_onto_the_targets_box_after_a_turn_in_the_same_tick() {
+    let def = Def {
+        health: 100., speed_max: 4.5,
+        soft_shape: [3, 1.25f32.to_bits(), (-0.75f32).to_bits(), (-1f32).to_bits(), 0.75f32.to_bits(), 1f32.to_bits()],
+        ..Default::default()
+    };
+    let data = GameData { defs: vec![def], ..Default::default() };
+    let mut world = World::empty(data.into(), Default::default(), 1);
+    let id = world.spawn_actor(0, None, glam::Vec3::new(10., 0., 0.), 0.);
+    let target = world.spawn_actor(0, None, glam::Vec3::ZERO, 0.);
+    world.combat.actors.resize_with(world.actors.len(), Default::default);
+    let mut ms = MovementState::default();
+    ms.ensure(&world);
+    let rules = ms.prepare(&world);
+    with_mind(&mut ms, &mut world, rules, id, |host, _, _| {
+        assert_eq!(host.project_5317a0(target, None), (Vec2::X, 1.25));
+        // Aiming turns the target before its Mover's next delivery. The
+        // closest point is now a corner, so the chase uses the center.
+        let aim = (std::f32::consts::FRAC_PI_4, Vec2::splat(std::f32::consts::FRAC_1_SQRT_2));
+        host.world.actors[target as usize].facing = aim.0;
+        host.world.combat.actors[target as usize].pending_facing = Some(aim);
+        assert_eq!(host.project_5317a0(target, None), (Vec2::ZERO, 1.25));
+        assert_eq!(host.world.combat.actors[target as usize].pending_facing, Some(aim));
+    });
+}
+
+#[test]
+fn one_waypoint_turn_uses_the_facing_written_by_combat() {
+    use aa_navigation::TryActionWorld;
+    let def = Def { health: 100., speed_max: 4.5, turn_type: 2, turn_radius: 2., ..Default::default() };
+    let data = GameData { defs: vec![def], ..Default::default() };
+    let mut world = World::empty(data.into(), Default::default(), 1);
+    let id = world.spawn_actor(0, None, glam::Vec3::ZERO, 0.);
+    let mut ms = MovementState::default();
+    ms.ensure(&world);
+    let rules = ms.prepare(&world);
+    ensure_mind(&mut ms, &mut world, id);
+    let (result, ..) = with_mind(&mut ms, &mut world, rules, id, |host, p, _| {
+        let mut actor = host.action_actor();
+        let mut go = GoHost { host, after: After::None };
+        let point = bits(Vec2::Y);
+        assert!(go.single_node_placement(point, &mut p.plan.movement, &mut actor)?);
+        go.host.world.actors[id as usize].facing = std::f32::consts::FRAC_PI_2;
+        assert!(!go.single_node_placement(point, &mut p.plan.movement, &mut actor)?);
+        Ok::<_, aa_navigation::Error>(())
+    });
+    result.unwrap();
+}
+
+#[test]
+fn blocked_engage_slot_retries_the_point_while_an_ordinary_move_replans() {
+    let def = Def { health: 100.0, speed_max: 2.5, ..Default::default() };
+    let data = GameData { defs: vec![def], ..Default::default() };
+    let map = crate::map::GameMap { width: 32, height: 32, cell_size: 2., ..Default::default() };
+    let mut world = World::empty(data.into(), map.into(), 1);
+    let id = world.spawn_actor(0, Some(0), glam::Vec3::new(12., 12., 0.), 0.);
+    let mut ms = MovementState::default();
+    ms.ensure(&world);
+    let rules = ms.prepare(&world);
+    ensure_mind(&mut ms, &mut world, id);
+    let (ret, ..) = with_mind(&mut ms, &mut world, rules, id, |host, p, a| -> aa_mind::Result<()> {
+        let mv = host.state(offsets::MOVE)?;
+        let near = Vec2::new(12.2, 12.);
+        host.activate_embedded_move(near, 0, p, a)?;
+        for _ in 0..4 {
+            assert_eq!(p.plan.movement.mode, 1);
+            p.plan.attempts = 1;
+            host.blocked_response(p);
+            assert_eq!(p.plan.movement.phase, 1);
+            Stack { host, p }.move_to_slot(mv, near, a)?;
+            assert_eq!(p.plan.movement.phase, 0);
+            assert_eq!(p.plan.attempts, 0);
+        }
+        let far = Vec2::new(22., 12.);
+        Stack { host, p }.move_to_slot(mv, far, a)?;
+        assert_eq!(p.plan.movement.destination_bits, bits(far));
+        assert_eq!(p.plan.movement.mode, 0);
+        p.plan.attempts = 1;
+        host.blocked_response(p);
+        Stack { host, p }.move_to_slot(mv, far, a)?;
+        assert_eq!(p.plan.movement.phase, 1);
+        assert_eq!(p.plan.attempts, 1);
+        Ok(())
+    });
+    ret.unwrap();
+}
+
+#[test]
+fn bombard_to_sleep_uses_the_last_ability_idle_until_state_change() {
+    use crate::data::{AnimSet, CharacterDef, Weapon};
+    let def = Def {
+        health: 100., speed_max: 2.,
+        character: Some(CharacterDef {
+            base: AnimSet { first_idle: 1., ..Default::default() },
+            idle_loops: [1, 2], ..Default::default()
+        }),
+        weapons: vec![Weapon { flags: crate::combat::tasks::BOMBARD_FLAG, idle_length: 3., ..Default::default() }],
+        ..Default::default()
+    };
+    let data = GameData { defs: vec![def], ..Default::default() };
+    let mut world = World::empty(std::sync::Arc::new(data), Default::default(), 1);
+    let id = world.spawn_actor(0, None, glam::Vec3::ZERO, 0.);
+    let mut st = std::mem::take(&mut world.combat);
+    st.prepare(&mut world);
+    st.actors[id as usize].performer.last_ability = Some(0);
+    world.combat = st;
+    let mut ms = MovementState::default();
+    ms.ensure(&world);
+    let rules = ms.prepare(&world);
+    let (result, ..) = with_mind(&mut ms, &mut world, rules, id, |host, p, a| -> aa_mind::Result<()> {
+        let bombard = host.state(offsets::BOMBARD)?;
+        aa_mind::activate(bombard, 2, a, &mut Stack { host, p })?;
+        assert!(host.world.books.actor(id).unwrap().element_bombarding);
+        crate::character::mover_started(host.world, id);
+        let seed = host.world.native_rng.state;
+        host.target_lost_52d9c0(p, a)?;
+        assert!(host.is_current(a, offsets::SLEEP)?);
+        assert!(crate::character::active(host.world, id));
+        assert_eq!(host.world.native_rng.state, seed, "Bombard's idle clip needs no idle-loop draw");
+        assert!(!host.world.books.actor(id).unwrap().element_bombarding);
+        crate::character::mover_started(host.world, id);
+        crate::character::mover_stopped(host.world, id);
+        assert_ne!(host.world.native_rng.state, seed, "later stops use the ordinary idle");
+        Ok(())
+    });
+    result.unwrap();
+}
+
+#[test]
 fn completed_reschedules_engage_in_point_six_and_pops_bombard() {
     let def = Def { health: 100.0, speed_max: 2.0, ..Default::default() };
     let data = GameData { defs: vec![def], ..Default::default() };
@@ -3469,6 +3669,32 @@ fn begin_unpack_defers_while_deploying() {
     assert_eq!(world.books.minds.top_offset(id), Some(offsets::SLEEP));
     assert!(begin_unpack(&mut ms, &mut world, rules, id, Vec2::new(12.0, 0.0)));
     assert_eq!(world.books.minds.top_offset(id), Some(offsets::UNPACK));
+}
+
+#[test]
+fn failed_unpack_keeps_the_trucks_next_think() {
+    let truck = Def { health: 100.0, speed_max: 2.0, ..Default::default() };
+    let data = GameData { defs: vec![truck], ..Default::default() };
+    let mut world = World::empty(data.into(), Default::default(), 1);
+    let id = world.spawn_actor(0, Some(0), glam::Vec3::ZERO, 0.0);
+    let mut ms = MovementState::default();
+    ms.ensure(&world);
+    let rules = ms.prepare(&world);
+    ensure_mind(&mut ms, &mut world, id);
+    world.actors[id as usize].order = Order::Deploy { at: Vec2::new(12.0, 0.0), facing: 0.0 };
+    sync_orders(&mut ms, &mut world);
+    assert_eq!(world.books.minds.top_offset(id), Some(offsets::UNPACK));
+
+    let (failed, ..) = with_mind(&mut ms, &mut world, rules, id, |host, p, a| host.failed(p, a));
+    assert!(failed.unwrap());
+    assert_eq!(world.actors[id as usize].order, Order::Idle);
+    assert_eq!(world.books.minds.top_offset(id), Some(offsets::SLEEP));
+    flush(&mut ms, &mut world);
+    let scheduled = world.sched.entries(crate::scheduler::THINK);
+    sync_orders(&mut ms, &mut world);
+    flush(&mut ms, &mut world);
+    assert_eq!(world.sched.entries(crate::scheduler::THINK), scheduled);
+    assert_eq!(ms.actors[id as usize].seen, Some(Order::Idle));
 }
 
 #[test]

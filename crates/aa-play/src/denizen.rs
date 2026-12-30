@@ -186,8 +186,6 @@ pub fn tick(world: &mut World, a: ActorId, dt: f32) {
     values(world, a);
     update_deployed(world, a);
     tick_guard(world, a);
-    // State 20 (under_siege) scales the regeneration by
-    // DenizenResupplyRateUnderSiege; keep native rate unless under siege.
     regenerate(world, a, dt);
     refresh_ready(world, a);
 }
@@ -225,8 +223,8 @@ fn prune_dead_occupants(world: &mut World, a: ActorId) {
     }
 }
 
-/// 0x569300: live hostile targetable actors within `base`'s guard zone
-/// (`guard_range`, or `guard_operational_range` if larger for active pursuit).
+/// Candidates inside the outer pursuit radius. An actor in this set
+/// still has to enter the guard zone before it can be pursued.
 /// Deterministic order by `ActorId`; performs zero RNG draws.
 pub fn threats(world: &World, base: ActorId) -> Vec<ActorId> {
     let Some(b) = world.actors.get(base as usize).filter(|x| x.alive && !x.removed) else {
@@ -236,28 +234,70 @@ pub fn threats(world: &World, base: ActorId) -> Vec<ActorId> {
         return Vec::new();
     };
     let range = dd.guard_range.max(dd.guard_operational_range);
-    if !(range > 0.0) {
-        return Vec::new();
+    intruders(world, b, range).collect()
+}
+
+fn active_guard(world: &World, base: ActorId) -> bool {
+    world.actors.get(base as usize).is_some_and(|a| a.alive && !a.removed)
+        && world.books.actor(base).is_some_and(|b| b.denizen.is_some() && !b.constructing && !b.disabled && !b.razed)
+}
+
+fn eligible_intruder(world: &World, base: &crate::world::Actor, actor: &crate::world::Actor) -> bool {
+    if !actor.alive || actor.removed || actor.id == base.id
+        || crate::setup::relation(world, base.kingdom, actor.kingdom) != crate::books::ENEMY
+    {
+        return false;
     }
+    let def = world.data.def(actor.def);
+    !def.invulnerable && def.targetable
+}
+
+/// 0x569300 reads the recorded entrants. A dead or allied actor ceases
+/// to be a target immediately. The periodic TickGuard owns range pruning.
+pub(crate) fn guard_intruders(world: &World, base: ActorId) -> impl Iterator<Item = ActorId> + '_ {
+    books(world, base)
+        .filter(|_| active_guard(world, base))
+        .into_iter()
+        .flat_map(|d| d.guard_intruders.iter().copied())
+        .filter(move |&id| {
+            world.actors.get(id as usize).is_some_and(|x| eligible_intruder(world, &world.actors[base as usize], x))
+        })
+}
+
+/// Guard Think can run between two TickGuard passes. Include entrants
+/// already inside the inner radius, keeping the older entries until the
+/// next periodic prune at the outer radius.
+pub(crate) fn observe_guard_entries(world: &mut World, base: ActorId) {
+    if !active_guard(world, base) {
+        return;
+    }
+    let Some(dd) = denizen_def(world, base) else { return };
+    let Some(d) = books(world, base) else { return };
+    let new: Vec<_> = intruders(world, &world.actors[base as usize], dd.guard_range)
+        .filter(|t| !d.guard_intruders.contains(t))
+        .collect();
+    if !new.is_empty() && let Some(d) = books_mut(world, base) {
+        d.guard_intruders.splice(..0, new.into_iter().rev());
+    }
+}
+
+/// A new zone-5 entrant can be seen before the base's next TickGuard.
+/// Siege from damage or another entrant never enlarges its entry radius.
+pub(crate) fn guard_alert(world: &World, base: ActorId) -> bool {
+    let Some(dd) = denizen_def(world, base) else { return false };
+    if dd.guard_range <= 0.0 || !active_guard(world, base) {
+        return false;
+    }
+    guard_intruders(world, base).next().is_some()
+        || intruders(world, &world.actors[base as usize], dd.guard_range).next().is_some()
+}
+
+fn intruders<'a>(world: &'a World, b: &'a crate::world::Actor, range: f32) -> impl Iterator<Item = ActorId> + 'a {
     let origin = b.pos.truncate();
     let r2 = range * range;
-    let mut out = Vec::new();
-    for x in &world.actors {
-        if !x.alive || x.removed || x.id == base {
-            continue;
-        }
-        if crate::setup::relation(world, b.kingdom, x.kingdom) != crate::books::ENEMY {
-            continue;
-        }
-        let d = world.data.def(x.def);
-        if d.invulnerable || !d.targetable {
-            continue;
-        }
-        if x.pos.truncate().distance_squared(origin) <= r2 {
-            out.push(x.id);
-        }
-    }
-    out
+    world.actors.iter()
+        .filter(move |x| range > 0.0 && x.pos.truncate().distance_squared(origin) <= r2 && eligible_intruder(world, b, x))
+        .map(|x| x.id)
 }
 
 /// Check whether `def` has at least one weapon that can engage any actor in `targets`
@@ -299,28 +339,35 @@ pub fn tick_guard(world: &mut World, a: ActorId) {
     if !(dd.guard_range > 0.0) {
         return;
     }
-    if world
-        .books
-        .actor(a)
-        .is_some_and(|b| b.constructing || b.disabled || b.razed)
-    {
+    if !active_guard(world, a) {
+        if let Some(d) = books_mut(world, a) {
+            d.guard_intruders.clear();
+        }
         return;
     }
-    let Some((behaviors, ready, sally)) = books(world, a).map(|d| (d.behaviors, d.ready, d.sally)) else {
-        return;
-    };
+    // 0x568D80 prepends new entrants. 0x56A7E0 prunes them at the
+    // outer radius, even before a fighter is available.
+    let origin = world.actors[a as usize].pos.truncate();
+    let r2 = dd.guard_range * dd.guard_range;
+    let nearby = threats(world, a);
+    let intruders: Vec<_> = nearby.iter().copied()
+        .filter(|&t| world.actors[t as usize].pos.truncate().distance_squared(origin) <= r2)
+        .collect();
+    let Some(d) = books_mut(world, a) else { return };
+    let (behaviors, ready, sally) = (d.behaviors, d.ready, d.sally);
+    let tracked = &mut d.guard_intruders;
+    tracked.retain(|id| nearby.contains(id));
+    for &t in &intruders {
+        if !tracked.contains(&t) {
+            tracked.insert(0, t);
+        }
+    }
     let can_air_def = behaviors & ready & AIR_DEFENSIVE != 0;
     let can_militia = behaviors & ready & MILITIA_DEFENSIVE != 0;
     if !can_air_def && !can_militia {
         return;
     }
     // Check strict guard_range for initial scramble trigger (0x56A7E0).
-    let origin = world.actors[a as usize].pos.truncate();
-    let r2 = dd.guard_range * dd.guard_range;
-    let intruders: Vec<ActorId> = threats(world, a)
-        .into_iter()
-        .filter(|&t| world.actors[t as usize].pos.truncate().distance_squared(origin) <= r2)
-        .collect();
     if intruders.is_empty() {
         return;
     }
@@ -691,7 +738,10 @@ fn heal_slot(world: &mut World, a: ActorId, kingdom: Option<KingdomId>, i: usize
     let shortage = kingdom.and_then(|k| world.books.kingdom(k)).map_or(0.0, |k| k.shortage_ratio);
     let factor = if shortage > 0.0 { 1.0 - shortage } else { 1.0 };
     let Some(def) = books(world, a).and_then(|d| d.slots.get(i)).map(|s| s.def) else { return };
-    let rate = world.data.def(def).resupply_rate;
+    let mut rate = world.data.def(def).resupply_rate;
+    if world.books.actor(a).is_some_and(|b| b.saved_siege) {
+        rate *= world.data.rule_ci("DenizenResupplyRateUnderSiege").unwrap_or(1.0);
+    }
     let full = full_health(world, def);
     if let Some(s) = books_mut(world, a).and_then(|d| d.slots.get_mut(i)) {
         s.health += full * rate * factor * dt;
@@ -925,7 +975,7 @@ impl Denizen for Host<'_> {
 /// new mission when there is one.
 pub fn purchase(world: &mut World, base: ActorId, order: AirOrder) -> (bool, Option<u32>) {
     let kind = match order {
-        AirOrder::AttackActor(_) => DenizenPurchase::AirAttackTarget,
+        AirOrder::AttackActor(_) | AirOrder::AttackOrganization(_) => DenizenPurchase::AirAttackTarget,
         AirOrder::AttackPoint(_) => DenizenPurchase::AirAttackLocation,
         _ => DenizenPurchase::AirRecon,
     };
@@ -1207,6 +1257,79 @@ mod tests {
     }
 
     #[test]
+    fn airfield_guard_alert_slows_resupply_until_intruders_depart() {
+        let (mut world, base, bomber, fighter, _) = air_test_world();
+        Arc::make_mut(&mut world.data).rules.insert("DenizenResupplyRateUnderSiege".into(), 0.25);
+        assert!(building_completed(&mut world, base));
+        let intruder = world.spawn_actor(fighter, Some(1), Vec3::new(80.0, 40.0, 20.0), 0.0);
+        // The field at (40, 40) has a 35m guard radius and a 45m pursuit radius.
+        assert!(!guard_alert(&world, base));
+        world.actors[intruder as usize].pos.x = 70.0;
+        assert!(crate::supply::siege_now(&world, &world.combat, base));
+        tick_guard(&mut world, base);
+        crate::movement::update_actor_siege(&mut world, base, true);
+        world.actors[intruder as usize].pos.x = 80.0;
+        assert!(guard_alert(&world, base));
+        for _ in 0..12 {
+            tick(&mut world, base, 1.0);
+        }
+        assert_eq!(ready_count(&world, base, bomber), 0);
+        world.actors[intruder as usize].pos.x = 90.0;
+        tick_guard(&mut world, base);
+        assert!(!guard_alert(&world, base));
+        crate::movement::update_actor_siege(&mut world, base, false);
+        for _ in 0..7 {
+            tick(&mut world, base, 1.0);
+        }
+        assert_eq!(ready_count(&world, base, bomber), 1);
+    }
+
+    #[test]
+    fn guard_tracks_each_entrant_until_its_own_pursuit_expires() {
+        let (mut world, base, bomber, fighter, _) = air_test_world();
+        let dd = Arc::make_mut(&mut world.data).defs[0].denizen.as_mut().unwrap();
+        dd.guard_range = 30.;
+        dd.guard_operational_range = 48.;
+        assert!(building_completed(&mut world, base));
+        let first = world.spawn_actor(fighter, Some(1), Vec3::new(70., 40., 20.), 0.);
+        let last = world.spawn_actor(bomber, Some(1), Vec3::new(80., 40., 18.), 0.);
+        let passing = world.spawn_actor(fighter, Some(1), Vec3::new(81., 40., 20.), 0.);
+        let rng = world.native_rng.state;
+        tick_guard(&mut world, base);
+        assert_eq!(guard_intruders(&world, base).collect::<Vec<_>>(), [first]);
+        world.actors[last as usize].pos.x = 65.;
+        tick_guard(&mut world, base);
+        tick_guard(&mut world, base);
+        assert_eq!(guard_intruders(&world, base).collect::<Vec<_>>(), [last, first]);
+
+        // Kursk v16.1: at T7733 the last bomber is 46.5 m away. It
+        // leaves the 48 m radius at T7737, before TickGuard at T7751.
+        world.actors[first as usize].pos.x = 90.;
+        world.actors[last as usize].pos.x = 86.5;
+        tick_guard(&mut world, base);
+        assert_eq!(guard_intruders(&world, base).collect::<Vec<_>>(), [last]);
+        world.actors[last as usize].pos.x = 88.1;
+        assert!(guard_alert(&world, base));
+        tick_guard(&mut world, base);
+        // An existing siege must not admit the plane that only passed
+        // through the outer ring, even if it remains closer than 48 m.
+        world.books.actor_mut(base).saved_siege = true;
+        assert!(!guard_alert(&world, base));
+        assert!(!guard_intruders(&world, base).any(|id| id == passing));
+        assert_eq!(world.native_rng.state, rng);
+    }
+
+    #[test]
+    fn guard_list_loads_previous_aircraft_and_absent_lists() {
+        let mut data = serde_json::to_value(DenizenBooks::default()).unwrap();
+        let empty: DenizenBooks = serde_json::from_value(data.clone()).unwrap();
+        assert!(empty.guard_intruders.is_empty());
+        data["air_intruders"] = serde_json::json!([2, 5]);
+        let restored: DenizenBooks = serde_json::from_value(data).unwrap();
+        assert_eq!(restored.guard_intruders, [2, 5]);
+    }
+
+    #[test]
     fn newly_completed_airfield_resupplies_one_slot_at_a_time() {
         let (mut world, base, bomber, fighter, _) = air_test_world();
         assert_eq!(ready_count(&world, base, bomber), 1);
@@ -1273,8 +1396,57 @@ mod tests {
     }
 
     #[test]
+    fn air_attack_on_a_regiment_selects_the_nearest_member_after_takeoff() {
+        use aa_mind::uai_thinks::aircraft::ATTACK;
+        use crate::combat::air;
+        use crate::orders::ActorOrder;
+        use crate::player_orders::native::{self, Outbox, Replay, Tables};
+        use crate::world::{Command, Unit};
+        let (mut world, base, _, _, tank) = air_test_world();
+        let org = crate::production::new_organization(&mut world, tank, 1, Vec2::new(80.0, 40.0), 0.0, None);
+        let first = world.spawn_actor(tank, Some(1), Vec3::new(70.0, 40.0, 0.0), 0.0);
+        let second = world.spawn_actor(tank, Some(1), Vec3::new(90.0, 40.0, 0.0), 0.0);
+        for id in [first, second] {
+            world.actors[id as usize].org = Some(org);
+            world.orgs[org as usize].members.push(id);
+        }
+        let order = Command::Order {
+            kingdom: 0,
+            units: vec![Unit::Actor(base)],
+            order: ActorOrder::AirAttackOrganization { target: org },
+        };
+        let tables = Tables::default();
+        let requests = native::requests(&world, &tables, &mut Outbox::default(), &order).unwrap();
+        let mut replay = Replay::default();
+        assert_eq!(requests.len(), 2);
+        native::commands(&world, &tables, &mut replay, Some(0), 1, native::SELECTION_SET_DECREE, &requests[0].1).unwrap();
+        let decoded = native::commands(&world, &tables, &mut replay, Some(0), 1, native::TELL_SELECTED_DECREE, &requests[1].1).unwrap();
+        assert_eq!(decoded, [order]);
+        crate::orders::command(&mut world, &decoded[0]).unwrap();
+        let bomber = group_members(&world, missions(&world, base)[0])[0];
+        // The other tank moves closer while the bomber waits on the runway.
+        world.actors[second as usize].pos.x = 60.0;
+        world.time = 1.0;
+        runway_release(&mut world, base);
+        air::path_finished(&mut world, bomber);
+        air::think(&mut world, bomber);
+        assert_eq!(air::current_state(&world, bomber), Some(ATTACK));
+        assert_eq!(world.books.minds.word(bomber, ATTACK + 0x10), world.ids.org(org).unwrap().raw());
+        assert_eq!(world.books.minds.word(bomber, ATTACK + 0x18), world.ids.actor(second).unwrap().raw());
+        // The hull stays registered after death, but the flight must
+        // retarget a living member without waiting for the hull to sink.
+        world.actors[second as usize].alive = false;
+        world.orgs[org as usize].members.retain(|&m| m != second);
+        air::think(&mut world, bomber);
+        assert!(world.ids.actor(second).is_some());
+        assert_eq!(world.books.minds.word(bomber, ATTACK + 0x18), world.ids.actor(first).unwrap().raw());
+    }
+
+    #[test]
     fn air_defense_scramble_and_dogfight_engagement() {
-        let (mut world, airfield, _, fighter_def, _) = air_test_world();
+        use aa_mind::uai_thinks::aircraft::{ATTACK, MOVE};
+
+        let (mut world, airfield, bomber_def, _, _) = air_test_world();
         let rng_before = world.native_rng.state;
 
         // With no enemy inside guard_range, tick_guard does nothing and draws zero RNG.
@@ -1282,8 +1454,8 @@ mod tests {
         assert_eq!(world.native_rng.state, rng_before);
         assert!(missions(&world, airfield).is_empty());
 
-        // Spawn an enemy fighter inside guard_range (35m).
-        let intruder = world.spawn_actor(fighter_def, Some(1), Vec3::new(55.0, 40.0, 20.0), std::f32::consts::PI);
+        // Spawn an enemy aircraft below its normal cruise height inside guard_range.
+        let intruder = world.spawn_actor(bomber_def, Some(1), Vec3::new(55.0, 40.0, 9.0), std::f32::consts::PI);
         crate::combat::air::flight::registered(&mut world, intruder);
 
         // TickGuard scrambles our AIR_DEFENSIVE fighter.
@@ -1304,7 +1476,12 @@ mod tests {
             crate::combat::air::current_state(&world, interceptor),
             Some(aa_mind::uai_thinks::aircraft::GUARD)
         );
-        // Guard think detects intruder via threats() and activates dogfight ATTACK without error!
+        // A dogfight follows the intruder without replacing the aim point
+        // used when scheduling the next attack Think.
+        let aim = [12.0f32, 21.0, 3.0].map(f32::to_bits);
+        for (off, word) in [0x24, 0x28, 0x2c].into_iter().zip(aim) {
+            world.books.minds.set_word(interceptor, ATTACK + off, word);
+        }
         crate::combat::air::think(&mut world, interceptor);
         assert!(
             world.books.minds.notes.is_empty(),
@@ -1318,15 +1495,31 @@ mod tests {
             .state(interceptor, aa_mind::uai_thinks::aircraft::ATTACK)
             .unwrap();
         assert_eq!(world.books.minds.arena.states[&atk_state].status, 2);
+        assert_eq!(world.books.minds.word(interceptor, MOVE + 0x14), world.ids.actor(intruder).unwrap().raw());
+        assert_eq!([0x24, 0x28, 0x2c].map(|off| world.books.minds.word(interceptor, ATTACK + off)), aim);
+        let flight = &world.books.actor(interceptor).unwrap().aircraft.as_ref().unwrap().flight;
+        assert_eq!((flight.cruise_altitude, flight.path.altitude), (18.0, 18.0));
 
         // Second tick_guard while defensive mission is already deployed must not double-scramble.
         tick_guard(&mut world, airfield);
         assert_eq!(missions(&world, airfield).len(), 1);
+
+        // A wrecked base can still resolve through its GTID. The fighter
+        // tries to return, then falls when there is no surviving runway.
+        world.actors[airfield as usize].alive = false;
+        world.actors[interceptor as usize].health = 11.;
+        crate::combat::air::think(&mut world, interceptor);
+        assert_eq!(world.books.minds.top_offset(interceptor), Some(aa_mind::uai_thinks::aircraft::JOIN));
+        crate::combat::air::think(&mut world, interceptor);
+        let plane = &world.actors[interceptor as usize];
+        assert!(!plane.alive && !plane.removed);
+        assert_eq!(plane.health, 11.);
+        assert!(crate::transport::is_falling(&world, interceptor));
     }
 
     #[test]
     fn air_escort_assignment_engages_attacker_and_returns_when_mission_ends() {
-        let (mut world, airfield, bomber_def, fighter_def, _) = air_test_world();
+        let (mut world, airfield, bomber_def, fighter_def, enemy_def) = air_test_world();
         // Enable escort toggle on the airfield (+0x21).
         world.books.actor_mut(airfield).denizen.as_mut().unwrap().escort = true;
 
@@ -1356,6 +1549,17 @@ mod tests {
             Some(aa_mind::uai_thinks::aircraft::ESCORT)
         );
 
+        // A passing enemy is in range but has not attacked the flight. The
+        // ground combat pass must not assign it or draw a reaction delay.
+        let passing = world.actors[escort as usize].pos + Vec3::X * 8.0;
+        let bystander = world.spawn_actor(enemy_def, Some(1), passing, 0.0);
+        assert!(crate::combat::air::dogfighter(&world, escort));
+        assert_eq!(crate::combat::admission_with(&world, &world.combat, escort, 0, bystander, true), 0);
+        let before = world.native_rng.state;
+        crate::combat::tick(&mut world);
+        assert_eq!(world.actors[escort as usize].combat.target, None);
+        assert_eq!(world.native_rng.state, before);
+
         // When an enemy fighter damages the escorted bomber, escort acquires the attacker!
         let enemy = world.spawn_actor(fighter_def, Some(1), Vec3::new(60.0, 45.0, 20.0), 0.0);
         let mut st = std::mem::take(&mut world.combat);
@@ -1371,11 +1575,14 @@ mod tests {
         let atk_state = world.books.minds.state(escort, aa_mind::uai_thinks::aircraft::ATTACK).unwrap();
         assert_eq!(world.books.minds.arena.states[&atk_state].status, 2);
 
-        // Once attacker is dead and bomber finishes its mission (removed), escort switches to JOIN.
+        // Once the attacker is dead the escort waits for the bomber to turn
+        // home, then joins while the bomber is still alive and in the air.
         world.actors[enemy as usize].alive = false;
         world.actors[enemy as usize].removed = true;
-        world.actors[bomber as usize].alive = false;
-        world.actors[bomber as usize].removed = true;
+        crate::combat::air::think(&mut world, escort);
+        assert_eq!(world.books.minds.top_offset(escort), Some(aa_mind::uai_thinks::aircraft::ESCORT));
+        let join = world.books.minds.state(bomber, aa_mind::uai_thinks::aircraft::JOIN).unwrap();
+        world.books.minds.arena.mind_mut(crate::minds::mind_id(bomber)).unwrap().stack.push_front(Some(join));
         assert!(mission_finished(&world, bomber_mid));
         crate::combat::air::think(&mut world, escort);
         assert_eq!(
