@@ -18,30 +18,35 @@ Final Windows x86-64 release build; Intel i7-11700KF and RTX3080
  GBR Corps, Corps Pack, Oil Depot, tutorial map and disabled-artillery-bunker
  clip on Vulkan, plus GBR Corps on Direct3D12. The renderer modules were also
  compared byte-for-byte against the source backup. No visual change is claimed.
--Nine independent review reports passed; current files matched94 review pins
- including repeated dependency pins. The broader original/v14 instruction
- windows are bound by their individual reports.
+-Nine independent review reports passed. The current files matched 94
+ review checks, including repeated dependencies. The individual reports
+ document the scope of the original and v14 comparisons.
 
-Native component coverage
--Actor registry:33 native transition cases and the separate capacity gate;
- component initialization:85 native scenarios and31 enumeration entries.
--Body:270 original-instruction cases covering the bounded health/healing/death
- dispatch operations across three explicit precision modes.
--Numeric layer:234 synthetic x87 arithmetic cases plus range/error checks.
--Orders:357 native registrations,45 movement serializer cases,5 process-guard
- cases and6 complete descriptor-dispatch samples, in addition to prior tests.
--RNG:11345 original-instruction cases for construction, bounded draws and the
- explicit binary32 conversion boundary. Seed/draw ownership remains missing.
--Trig:1452 lookup and480 rotation samples, including2/8 native out-of-table
- accesses that Rust explicitly rejects. Angle checks cover168 clean-status and
-1608 supplied-status cases. Actual host FSIN/FCOS matched all8192 entries in
- each of three precision modes (24576 comparisons). Caller FP-state preservation
- and nonfinite rejection checks passed. This is not proof for every CPU model.
--Movement:276 comparisons over223 unique native cases:186 order/straight cases
- across three modes and90 full PC53 ground-step cases. The extended oracle has
-297 executions; its PC24/PC64 turning rows are not accepted provider coverage.
- The PC53 wrapper rejects other modes before state/callback mutation. Collision,
- terrain/spatial updates and actor events remain explicit required boundaries.
+Component coverage
+- Unit identity covered 33 reference transitions and a separate capacity
+  check. Component initialization covered 85 scenarios and 31 entries.
+- Health checks covered 270 cases of health changes, healing and the start
+  of death handling at three precision settings.
+- Numerical checks included 234 synthetic arithmetic cases and further
+  range and error checks.
+- Orders covered 357 registrations, 45 movement message cases, 5 checks
+  on processing conditions and 6 complete delivery samples.
+- Random numbers covered 11,345 cases of starting a sequence, drawing values
+  within limits and converting to 32-bit numbers. The source of seeds and
+  control of the sequence remained unverified.
+- Direction checks covered 1,452 lookups and 480 rotations. The reported 2/8
+  out-of-range cases were explicitly rejected. Angle tests
+  covered 168 cases with a clean starting state and 1,608 with a supplied
+  state. On this PC, all 8,192 sine and cosine entries matched at each of
+  three precision settings (24,576 comparisons). Tests for preserving the
+  caller's numeric settings and rejecting nonfinite values passed. Results
+  on other CPU models remain unverified.
+- Movement covered 276 comparisons over 223 distinct cases, including 186
+  checks of ordering and straight movement across three modes and 90 full
+  ground steps at 53-bit precision. The larger reference set had 297 runs.
+  Turns at 24- and 64-bit precision were excluded from accepted coverage.
+  The 53-bit test rejected other settings before changing state. Collision,
+  terrain, spatial updates and unit events still needed separate tests.
 
 Packaging and preservation
 The packaging script requires the successful final logs, exact executable hash,

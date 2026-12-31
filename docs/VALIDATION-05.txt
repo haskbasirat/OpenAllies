@@ -26,16 +26,16 @@ Visual/native checks
 
 Engine coverage added
 - 282 native base constructor/identity cases and6144 startup direction vectors.
-- 255 original navigation executions,252 Rust operation comparisons plus three
- native self-copy contract rows. Required route/world callbacks remain explicit.
+- Navigation checks covered 255 reference runs, 252 Rust comparisons and
+  three self-copy cases. Route finding and world updates remained separate.
 - 504 spatial query/commit cases and735 nearest/interpolated heightfield cases.
 - 345 generic command/context records; native registry resolution still external.
 - 1027 CPU terrain planner cases,161 mask entries and33 source texture hashes.
  This planner is not yet used by the GPU; terrain blending is not claimed fixed.
-- 3267 extended/host square-root cases and3696 actual-host remainder cases.
- The raw emulator observations are retained, including 1,188 incorrect extreme-
- ratio remainder results. Hardware plus exact integer arithmetic are the accepted
- references. Original failed logs are preserved and explained in the peer review.
+- Numerical checks covered 3,267 square-root cases and 3,696 remainder cases.
+  The initial reference had 1,188 incorrect remainder results at extreme
+  ratios. Hardware results and exact integer arithmetic were accepted.
+  The peer review explains the original failures, which remain on record.
 
 Independent review and packaging
 Eleven independent reviews cover the new engine, diagnostics and visual changes.

@@ -33,11 +33,10 @@ does not establish full original gameplay or visual parity.
 
 What remains unavailable
 ------------------------
-Playable complete battles, complete initialization/publication, campaign
-progression, compatible whole-game saves, and multiplayer are not finished.
-Original per-record Init/PostCreate and later services remain explicit
-diagnostic boundaries. The original AA.exe, saves and previous release are
-unchanged by this package. User preferences live in
+Complete battles, campaign progression, compatible whole-game saves and
+multiplayer are unfinished. The diagnostic stops before each object's setup
+and registration are complete. The original AA.exe, saves and previous
+release are unchanged by this package. User preferences live in
 %APPDATA%/AxisAlliesRust/settings.json.
 
 Build evidence
@@ -50,10 +49,9 @@ a hash snapshot, not the complete source tree or independent build attestation.
 manifest.json lists packaged file hashes. The ZIP's CRC and every payload
 SHA256 are checked before sealing.
 
-New source in this build also includes the native saved Economy/load-lifecycle
-work since Development-08, borrowed Organization combat values, real saved
-storage bindings, member-state checks and verified Actor/Object Init(NULL)
-coordinators. Several real world services are still unbound; these source
-additions do not enable a playable battle. Read CHECKPOINT.txt for details.
+Additional checks since Development-08 covered the saved economy, formation
+combat values, membership and the order of unit and object initialization.
+Several required map updates remain incomplete, so the build cannot start
+a playable battle. Read CHECKPOINT.txt for details.
 No artificial RAM, VRAM, disk or network cap was added. Hardware and OS limits
 still exist. No overall completion percentage is established.

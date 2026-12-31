@@ -30,17 +30,17 @@ Native component and review scope
 465 explicit file/evidence pins with no stale or missing pins. One terrain
 report has no explicit file hashes itself and links its separately pinned source
 report; historical prior hashes are preserved but not compared to current files.
-Reports distinguish original instruction execution, intercepted callbacks,
-Rust library comparisons, source corpora and actual GPU tests.
+Reports distinguish reference results, controlled test responses, Rust
+library comparisons, original game data and actual GPU tests.
 
 New evidence covers native definitions/construction/load shells, map/header/
 Team/Kingdom/actor/recruitment decoding, tile/region paths and costs, dynamic
 collision, height binding, weapon-to-Body damage, periodic effects, corpse/credit/
 experience routing, production/economy sequences, and world queues. These are
-bounded components, not full-match acceptance. Independent review caught and
-fixed experience routing after a promotion callback mutates an ancestor.
-All249 experience cases pass, including both new mutation regressions in all
-three tested precision modes.
+individual systems. They do not establish a full match. Independent review
+caught an error in experience awards when a promotion also affected an
+earlier unit in the chain. All 249 experience cases passed after the fix,
+including both new failure cases at each of the three precision settings.
 
 Rendering evidence includes native terrain masks/transforms/blend decisions,
 geometry transparency keys/policy/order,888 water color cases,4608 selectors,

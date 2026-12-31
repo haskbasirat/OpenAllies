@@ -85,109 +85,18 @@ exclusive end. Use full decimal game IDs, including generation bits, for
 the watched units. The observer reads simulation state before the player
 discards each tick's log. It cannot edit the recording or the world.
 
-Each checkpoint covers the records before its own record. Compare its
-expected entry count and hash with the local boundary, and inspect the
-local hash at the expected index separately when the counts differ. The
-residual counts entries after subtracting clocks and command markers.
-The per-site breakdown comes from the Rust simulation. The recording
-does not identify the original call sites. A matching count or hash
-alone cannot establish that the same decisions occurred.
+Each checkpoint covers the orders that came before it. If two runs disagree,
+compare the number of entries and the checksum at the same point in each run.
+A matching count or checksum alone cannot establish that both players made
+the same decisions.
 
-## Compare the simulation with a local original playback
+## Compare a complete battle
 
-The original ran each film to the end on a private desktop with a separate
-profile. The game and rule files were checked against Expanded 16.1. The
-local sampler recorded world updates and random draws. Keep the recordings,
-raw sample files, game logs and personal settings out of version control.
-After a new capture, preserve its film pair before a skirmish rotates it.
-Store the original pair in the capture folder's `hold` directory if necessary.
+Use the same recording, edition, settings and seed in both runs. Keep the original files, any recordings and personal settings local. The comparison set includes two short battles and a longer recording spanning 15,353 updates.
 
-```powershell
-$local = 'target/fidelity/native-36'
-python -B research/fidelity/native.py $local 0 "$local/full0.log" "$local/full0.txt"
-python -B research/fidelity/native.py $local 1 "$local/full1.log" "$local/full1.txt"
-$receipts = 'full0', 'full1'
-foreach ($i in 0,1) {
-    cargo run --locked --offline -p aa-parity -- trace "$films/LastFilm_$i.RFM" --compare-native "$local/$($receipts[$i]).json" --out "target/fidelity/paired-$i.jsonl"
-}
-python -B research/fidelity/report.py $client $views $short --comparisons target/fidelity/paired-0.comparison.json target/fidelity/paired-1.comparison.json
-```
+Report the first differing order or event and the number of consecutive matching checkpoints. If the recording ends, distinguish a verified end from a test that stopped early. A missing sample cannot count as a match.
 
-The comparison checks the recording, text table, seed, release, and
-sample hash before playback. It observes real simulation updates without
-feeding recorded values into the world. Include the last record even
-when it has no commands. A sample at update N closes the window through record
-N−1. A sparse trace can help find an error, but the viewer requires every
-update. Caller classification relies on a stack scan and is reported
-separately from numeric draw order. A matching draw sequence alone can
-miss two actors exchanging actions. Use the per-object fields to check it.
-
-## Longer follow-up recording
-
-The longer Southern Europe recording shipped in the local Expanded 16
-profile. It has 15,353 updates. Play it through the verified **16.1**
-executable in a separate profile with its own film and text table. Keep the
-two 16.1 recordings intact. Do not substitute an older executable or treat
-the old game's log as proof of how 16.1 plays it.
-
-With the completed, isolated playback and its matching sampler output
-already under `target/fidelity/native-40`, run the following in PowerShell.
-
-```powershell
-$local = 'target/fidelity/native-40'
-$inputFilm = "$local/game/Profile/data/Films/LastFilm_1.RFM"
-python -B research/fidelity/native.py $local 1 "$local/full2.log" "$local/full2.txt" --extended
-cargo run --locked --offline -p aa-parity -- trace $inputFilm --compare-native "$local/full2.json" --out target/fidelity/extended.jsonl
-python -B research/fidelity/capture.py $client --extended
-```
-
-The extended check pins its own input hashes, seed and tick count. It also
-requires the 16.1 data, a clean end-of-film log and a complete trace. Report
-its result separately. With a client that logs its consumed record count,
-add `--extended $extraView target/fidelity/extended.comparison.json` to
-the report command alongside the two primary comparisons. Use the folder
-printed by the last command as `$extraView`.
-
-## Compare recorded events
-
-The two current game logs provide additional observations of the matches.
-Keep their original files local. Use a new output name for each trace and
-report, then run both films to completion.
-
-```powershell
-foreach ($i in 0,1) {
-    cargo run --locked --offline -p aa-parity -- trace "$films/LastFilm_$i.RFM" --out "target/fidelity/trace-$i.jsonl"
-}
-python -B research/fidelity/events.py target/fidelity/trace-0.jsonl target/fidelity/trace-1.jsonl --out target/fidelity/events.json
-```
-
-For the separate longer recording, add
-`--extended target/fidelity/extended.jsonl target/fidelity/native-40/full2.json`
-to the events command and use a new output name. Keep the native log, text
-trace and receipt together with the same base name. This adds a third result
-without changing the two primary counts. Report the common prefix and the
-extra and missing events even when only an individual category differs.
-To include the event table in the local viewer, pass the resulting file to
-`report.py --events` along with the corresponding comparisons. Keep each
-`.jsonl` trace adjacent to its `.comparison.json` file so the viewer can
-check its digest and reject results from a different run.
-
-The reader checks the original log and recording hashes, edition, seed,
-record sequence and checkpoint totals. It checks all three map analyses
-for agreement on navigation rectangles, regions and islands. It compares
-ownership transfers, truck conversions, member reattachments and responses
-to attacks from outside the unit's operating range. Reattachments use the
-one decimal place printed by the native log. The reporter lists the exact
-common prefix, then the longest ordered set of one-to-one matches and any
-unpaired events on either side. A zero count on both sides gives no
-coverage for that event type. Original log line numbers are not timestamps.
-An ordered match provides no guarantee that the simulation ticks agree.
-
-If the sampler stays attached into the first update after the last film
-record, the trace command checks the observed post-film prefix separately.
-Only the draws through the final recorded update count toward the battle.
-The viewer rejects an incorrect post-film value, caller, update number or
-unaccounted draw. The extra update never changes the replay summary.
+Compare event order and timing separately. A matching event sequence can still occur at different times. When an event never occurs in either run, mark it untested. Only updates covered by the recording belong in the replay score.
 
 ## Additional tests
 

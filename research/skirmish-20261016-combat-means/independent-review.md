@@ -1,7 +1,19 @@
-# Independent borrowed combat-mean review
+# Independent review of combat value averages
 
-Accepted the bounded borrowed `4BBF90` coordinator. A fresh native replay reproduced the frozen fixture byte for byte: 210 original/v14 rows across PC24/53/64, comprising 150 returns, 54 declared dependency stops and six empty-trim prefixes stopped before unsupported division. Six focused Rust tests passed: two new coordinator tests and four existing native combat-value regressions. The separate instruction audit checked 52 instructions in three byte-identical ranges.
+The repeat run matched all 210 recorded cases across the original and v14
+releases at three precision settings.
 
-The review checked lazy source reads, current linked-list and ability slots, captured count/definition/reload, independent repeated getters, progressive six-word initialization, sorted trimmed reductions, one discard read, assertion ordering, extended lifetime arithmetic and current-value diagnostic logs. The count-capture probe was strengthened to two abilities plus slot replacement. The direct base-power memory mutation is explicitly a synthetic external intervention.
+| Outcome | Cases |
+| --- | ---: |
+| Returned a result | 150 |
+| Stopped at a required dependency | 54 |
+| No values remained after trimming, so the test stopped before division | 6 |
 
-This is a coordinator with required host storage/getters. It does not bind the complete shared source graph, certify observed native startup/FP/profile context, compute ActorData+1E4 or make a battle playable. Finite arithmetic, explicit seams, allocation/SEH exclusions and the ten-definition subset limitation remain material. See `independent-review.json` for hashes, commands and full qualifications.
+Six focused tests passed, including four earlier combat value checks. The
+review tested how ability changes affect the calculation, which values are
+discarded and when invalid inputs stop processing. One test deliberately
+changed base power during the calculation. That change was synthetic.
+
+The sample covered ten definitions and finite numbers. It cannot establish
+averages for the full game, final values for individual units, startup
+settings or battle readiness.

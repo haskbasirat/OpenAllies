@@ -44,7 +44,7 @@ results with their build identity.
 4. Review the first frame, transition and settled frame of each action side
    by side, at actual size, in a wipe view and as a sequence at native speed.
    Inspect the worst local regions along with every small required feature.
-   Repeat reference captures before attributing animated noise to the port.
+   Repeat the same scene to tell normal variation in animations from a reproducible difference in OpenAllies.
 5. Fix the first supported cause. Retest the small case, the full recording,
    other maps and the broader inventory. Reject a change that hides an input,
    skips a command, trades one verified match for another or introduces a crash.

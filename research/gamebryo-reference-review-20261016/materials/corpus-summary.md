@@ -1,42 +1,42 @@
 # Original authored material census
 
-The read-only inventory parsed all **1,847** models named by `research/phase6-material/model-materials.json`. Every original source SHA-256, historical exported mesh ordinal, hierarchy, name and vertex/triangle count matched that audited sidecar. The population contains 11,035 exported ordinary mesh rows, of which the sidecar retains 10,699 and marks 7,113 retained rows as non-team-color meshes. Counts below are mesh rows, not unique property objects or models.
+All **1,847 models** in `research/phase6-material/model-materials.json` matched the recorded source hashes, mesh order, hierarchy, names and geometry counts. The export contained **11,035 mesh rows**. Of the 10,699 retained rows, 7,113 belonged to the non-team-color group. The table counts mesh rows. Shared materials can occur more than once.
 
-The script is [inventory_original_materials.py](inventory_original_materials.py), and complete counts, first examples, source hashes and limits are in [original-material-census.json](original-material-census.json). The census reuses the existing PyFFI reader and historical static export traversal, including its nearest-LOD selection. It does not execute native rendering or establish parser/native visual equivalence. The population includes effects, cutscenes and marker meshes that happen to be in the model export; “retained” does not mean visible in a particular map or drawn through the ordinary runtime path.
+The [inventory script](inventory_original_materials.py) uses PyFFI and the nearest level of detail selected for the historical export. The full local results are in `original-material-census.json`. Repeating the census requires a local copy of the original game. Effects, cutscenes and marker meshes are included. A retained mesh may never appear on a given map or use the ordinary model renderer.
 
-| Authored effective state | All retained meshes | Retained non-team meshes | Meaning for current review |
+| Authored effective state | All retained meshes | Retained non-team meshes | Interpretation |
 | --- | ---: | ---: | --- |
 | Texture apply=MODULATE (2) | 10,503 | 6,919 | Current ordinary shader assumes modulation |
-| Texture apply=REPLACE (0) | 58 | 58 | Apply-mode data is actually exposed and discarded |
-| No texturing property | 138 | 136 | No invented map/default included in the count |
+| Texture apply=REPLACE (0) | 58 | 58 | Ordinary export drops this setting |
+| No texturing property | 138 | 136 | Count excludes fallback values |
 | Base map only | 10,559 | 6,975 | Dominant authored map combination |
-| Base plus glow map | 2 | 2 | Non-base map input is exposed and discarded |
+| Base plus glow map | 2 | 2 | Ordinary export drops glow input |
 | Base clamp both axes (0) | 941 | 285 | Current fixed repeat addressing differs from retained authored metadata |
 | Base wrap both axes (3) | 9,620 | 6,692 | Dominant addressing mode |
 | Base NEAREST, no mipmaps (0) | 1 | 1 | Current fixed linear/trilinear sampler cannot represent this authored choice |
 | Base BILERP, no mipmaps (1) | 821 | 165 | Current fixed mip-enabled sampler discards this distinction |
-| Base TRILERP (2) | 9,739 | 6,811 | Dominant filter choice; exact mip/filter parity still unproven |
+| Base TRILERP (2) | 9,739 | 6,811 | Dominant filter choice; appearance at each mip level remains unverified |
 | Base map with a texture-transform descriptor | 7 | 5 | Descriptor presence alone does not prove a visible static transform |
-| Transform with identity static components | 6 | 4 | No static transform effect established |
+| Transform with identity static components | 6 | 4 | No static change established |
 | Transform with nonidentity static components | 1 | 1 | Raw V translation 1, with wrap addressing; visual impact is not established |
 | Authored vertex-color array present | 5,920 | 2,754 | Array is dropped by ordinary export, but source-routing controls whether it is used |
 | Effective source routing=IGNORE (0) | 10,310 | 6,930 | Every **present** effective routing property in this population selects IGNORE |
-| Effective source-routing property absent | 389 | 183 | Native default still needs its own evidence |
-| Lighting=E/A/D (1) | 10,237 | 6,857 | Current fixed illumination is not complete native E/A/D proof |
-| Lighting=emissive-only (0) | 73 | 73 | A concrete mode combination that the ordinary material schema drops |
-| Effective stencil draw=BOTH (3) | 5,660 | 3,393 | Current Boolean can represent this observed authored value |
-| Effective stencil property absent | 5,039 | 3,720 | Default-mode native rendering is a separate question |
+| Effective source-routing property absent | 389 | 183 | Game default unconfirmed |
+| Lighting=E/A/D (1) | 10,237 | 6,857 | Full emissive, ambient and diffuse lighting remains unconfirmed |
+| Lighting=emissive-only (0) | 73 | 73 | Ordinary export drops this setting |
+| Effective stencil draw=BOTH (3) | 5,660 | 3,393 | Preview supports two-sided drawing |
+| Effective stencil property absent | 5,039 | 3,720 | Default face visibility remains unconfirmed |
 | Effective stencil enabled | 0 | 0 | No active stencil-buffer use found in this population |
 | Effective shade property present | 0 | 0 | No authored flat-shading case found in this population |
 | Material ambient is not white | 10,573 | 6,989 | Authored ambient is not exported; nonwhite is not evidence it is visibly used |
-| Material specular is nonzero | 3,017 | 2,256 | Authored specular is not exported; native enable/lighting path matters |
+| Material specular is nonzero | 3,017 | 2,256 | Authored specular is not exported; visible use remains unconfirmed |
 | Material emissive is nonzero | 680 | 680 | Emissive RGB is already retained, but lighting/apply order needs proof |
 
-No retained ordinary exported mesh in this census has a dark, detail, gloss, bump, decal or shader map, a second UV stream, an authored base UV index other than zero, an explicit CCW-only/CW-only draw mode, or an effective source-color route other than IGNORE. These remain representation gaps, but the census does **not** establish a currently affected retained asset for those cases. All 10,699 retained rows have an effective material property, so the converter's white missing-material fallback is not exposed by this population either. Full original NIFs, discarded LODs, particles, external effects and runtime material changes are outside these negative results.
+Every retained row had a material. None had a dark, detail, gloss, bump, decal or shader map, a second UV stream, a nonzero base UV index, an explicit clockwise-only or counterclockwise-only draw mode, or an explicit vertex-color setting other than IGNORE. These results cover only the retained rows. Other levels of detail, particles, external effects and runtime changes can differ.
 
 ## Concrete original examples
 
-Each example below is present in the retained non-team group. Full source SHA-256, hierarchy and source-node ordinal are available in the JSON; mesh index uses the existing converted-mesh order.
+The examples below belong to the retained non-team group. Mesh numbers follow the converted model order. The local census includes the source hierarchy and original node number.
 
 | Lead | Model / mesh | What the census establishes |
 | --- | --- | --- |
@@ -49,10 +49,12 @@ Each example below is present in the retained non-team group. Full source SHA-25
 | Emissive-only mode | `Effects/Explosions/Temperate/Medium/TemperateMed_01.NIF`, mesh 5 `Scene Root/Editable Mesh` | Lighting 0 with source routing IGNORE; source SHA-256 `8b618ab553f4816728268593107e20dedbaaa63180e1515df21759aadb1bbe95` |
 | Authored colors | `Buildings/Campaign/AmmoBunker/AmmoBunker.nif`, mesh 0 `Scene Root/ResouceAmmo` | Authored color array present; source SHA-256 `85c248d97e678d9b95a0c7f753e8b881f64f7d9b6836e3c45c2bcd1b984ec72b`; color-array presence alone is not proof the original used it |
 
-Material alpha is also not confined to [0,1] in authored input: examples include `Effects/MortarShot/MortarShot.nif` at -4 and `Effects/TransportUnits/RUSTransportTruckSolid.nif` at 2. The SDK material documentation describes the expected range but says it is not error-checked. Preserve these raw observations and validate native packing/clamping before adding a blanket import clamp. They do not supersede the existing rule that material opacity alone must not enable blending when authoritative alpha flags are present.
+## Interpreting unusual values
 
-Six of the seven retained texture-transform descriptors have translation (0,0), scale (1,1), rotation 0, method 1 and center (0.5,0.5). The seventh is `Effects/Waypoints/WaypointUnpack.nif`, mesh 0 `Scene Root/Arrow01`, source SHA-256 `480197c1e7d4439a7ca373609169b37cfccd4d2e4c3077b8e7c5d1f61adafb07`: it differs only by translation (0,1), with wrap/wrap and trilinear sampling. Its nonidentity components alone do not establish a visible static mismatch because whole-period translation can be equivalent under wrapping. Animated texture-transform controllers and actual native matrix/UV behavior remain separate validation targets.
+Authored alpha can fall outside the expected 0–1 range. `Effects/MortarShot/MortarShot.nif` has a value of -4 and `Effects/TransportUnits/RUSTransportTruckSolid.nif` has a value of 2. The SDK documents the range without enforcing it. The visual effect remains unverified. Material opacity alone should not enable blending when the material specifies explicit alpha flags.
 
-## Priority implication
+Six of the seven texture transforms have translation (0,0), scale (1,1), rotation 0, method 1 and center (0.5,0.5). The exception is `Effects/Waypoints/WaypointUnpack.nif`, mesh 0 `Scene Root/Arrow01`, SHA-256 `480197c1e7d4439a7ca373609169b37cfccd4d2e4c3077b8e7c5d1f61adafb07`. Its translation is (0,1) with wrap on both axes and trilinear sampling. A whole-period shift can leave a repeating texture visually unchanged. Animation remains untested.
 
-The strongest concrete follow-up is authored **sampler state**, followed by the exposed replace-apply and emissive-only modes through their actual AA runtime paths. The single nearest-filter bunker mesh supplies a building example that does not depend on a cutscene/particle route. Optional glow has two known marker inputs. Merely retaining the thousands of dropped vertex colors is not a justified visual fix while every observed explicit route ignores them. No observed CW-only, flat-shade or active stencil case supports prioritizing a broad culling/stencil rewrite this turn.
+## What to test first
+
+The nearest-filter bunker is the simplest sampling example outside cutscenes and effects. Next, compare replace mode, emissive-only lighting and the two glow-map markers in their actual scenes. No retained mesh required clockwise-only drawing, flat shading or active stencil testing. Every explicit vertex-color setting ignored the authored colors, so the discarded arrays alone cannot explain a lighting difference.

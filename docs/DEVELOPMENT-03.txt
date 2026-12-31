@@ -20,15 +20,12 @@ Visible additions
   selects an exact binding for diagnostics. This avoids silently selecting the
   wrong enabled/disabled bunker animation when both are named Recoil1.
 
-Selection implementation
-The inspector reuses corrected visible model geometry and rendering transforms.
-One acceleration structure per unique model is shared by its placed instances;
-terrain blocks objects behind it. Near/far clipping and deterministic ties are
-handled. Logical UI coordinates are converted once, using the physical render
-target only for camera aspect. CPU projection tests cover 100/150/225/300% scale.
-This does not reproduce native gameplay selection or collision. Transparent
-texture texels are not considered in picking. Live laptop UI testing was not
-performed during this pass.
+Selection checks
+The inspector checks visible model shapes, takes terrain obstruction and
+camera distance into account, and handles tied results consistently. Tests
+covered pointer positions at 100/150/225/300% scale. Selection still ignores
+texture transparency. The checks did not cover gameplay selection, collision
+or live laptop use.
 
 Original rule-data progress
 Native grammar mode now parses 1,845 of 1,847 original TGI files. It recognizes
@@ -40,14 +37,11 @@ operations remain unresolved. Native registry order, expression evaluation,
 template type validation and runtime actor construction remain missing.
 
 Command/history progress
-The new aa-orders source library reproduces native scalar bit packing, registry
-width decoding, ordered descriptor dispatch with opaque payload handlers,
-history-ring growth/retirement and one-entry client consumption. Native dispatch
-can stop after reading a descriptor; history consumption retains its packet and
-rereads the current index before advancing. Native fixtures cover these details.
-This is not a lobby, complete command protocol, replay loader or game scheduler.
-Actual registry registration order, payload handlers and their gameplay effects
-must be reconstructed before this can drive a match.
+The aa-orders checks covered reading command records, keeping them in order
+and retaining or retiring history entries. They included interrupted reads
+and a client processing one entry at a time. The checks did not establish
+the full set of commands, their registration order or their gameplay effects.
+A working lobby, replay loader and match scheduler were still missing.
 
 Animation integrity
 New exports carry original converted-mesh indices and static JSON hashes, in

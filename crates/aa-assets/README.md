@@ -37,15 +37,14 @@ reductions. No random model variant selection is introduced.
 
 ## Limits of these recovered intermediates
 
-- `NativeConditional` uses the reviewed terrain metadata sidecar and native
-  render-query 0x122 control flow: current/neighbor mountain or water permits
-  the extra height grid; the current mountain tile also adds deterministic
-  authored noise. Grid vertices avoid fractional sampling ambiguity. Missing
-  active metadata falls back to base-only with explicit warnings; commented
-  aliases are not revived. All retail/campaign maps have resolved metadata.
-  The JSON exporter rounded float32 heights to five decimal places, and f64
-  intermediates do not promise x87 bit equivalence. Arbitrary-position queries
-  are inspection interpolation, not exact native collision queries.
+- `NativeConditional` uses the extra height grid when the current tile or a
+  neighbour is mountain or water. A mountain tile also adds deterministic
+  authored noise. Missing active metadata triggers a warning and a fallback
+  to base height. Commented aliases stay disabled. The retail and campaign
+  maps have resolved metadata.
+- The JSON export rounds heights to five decimal places. Sampling at grid
+  vertices avoids fractional interpolation, but the inspector cannot
+  guarantee bit-exact results for gameplay collision queries.
   `BaseOnly` and `BasePlusMountain` remain diagnostic alternatives.
 - Native terrain blending and per-tile orientation flags are not reproduced.
   Texture repetition uses the recovered palette dimensions with an eight-unit
@@ -65,14 +64,14 @@ or JSON-file-size limit. Larger-than-u32 terrain meshes would require a future
 chunked representation. JSON reads use one opened file and its recorded length,
 rejecting short reads or growth; large output reservations are fallible.
 
-Source tools: `reconstruction/tools/map_catalog.py`,
-`reconstruction/tools/archive_map_actors.py`, and
-`reconstruction/tools/convert_models.py`. Native height-query evidence is
-documented separately in `rust-rebuild/research/engine-baseline`. That reviewed
-terrain sidecar is included at compile time; native-executed height fixtures
-cover the control flow used by the Rust tests.
+The source tools are `reconstruction/tools/map_catalog.py`,
+`reconstruction/tools/archive_map_actors.py` and
+`reconstruction/tools/convert_models.py`. The build includes the terrain
+metadata sidecar. The height tests use reference cases documented in
+`rust-rebuild/research/engine-baseline`.
 
-Run focused tests with `cargo test -p aa-assets`. To run the local recovered
+With the local build tables and test fixtures in place, run
+`cargo test -p aa-assets`. To run the local recovered
 asset integration test explicitly, set `AA_ASSET_ROOT` to the recovered root,
 then `cargo test -p aa-assets -- --ignored`. The `inspect` example reports a
 scene without launching a game or graphics API.

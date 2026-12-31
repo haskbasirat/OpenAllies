@@ -1,125 +1,109 @@
-SKIRMISH / MULTIPLAYER SOURCE CHECKPOINT -- 2026-10-16
+SKIRMISH AND MULTIPLAYER CHECKPOINT     2026-10-16
 
-USER PRIORITY
-Skirmish battles first, multiplayer second, campaign last. Campaign-specific
-feature work is deferred. Shared data compatibility checks still cover the
-metagame crate to avoid regressions; that is not campaign development.
-Read docs/NATIVE-PORT-RULES.md and docs/SKIRMISH-MILESTONES-20261016.txt.
-There is no new reliable game-completion percentage or promised finish date.
-Planning estimate remains weeks of sustained work for a faithful playable
-skirmish, then further multiplayer integration/testing. The first real world
-tick and complete battle are not achieved at this checkpoint.
+This historical check followed Development 08. Its executable and both
+stock and Expanded 14 copies of AA.exe remained unchanged. The tests
+preserved game data, profiles and saves.
+No external services changed. The team prioritized skirmish, multiplayer
+and campaign in that order. Metagame checks covered shared data only.
+See docs/NATIVE-PORT-RULES.md and docs/SKIRMISH-MILESTONES-20261016.txt.
 
-RELEASE STATUS
-Development08 remains unchanged. These source changes are NOT in that EXE.
-No new release was requested after08. Original and v14 AA.exe are unchanged.
-No original profiles, saves, game data or external services were modified.
+The first world tick and complete battle were still open. The planning
+estimate for a playable skirmish was weeks of work, followed by additional
+multiplayer integration. There was no firm completion date or percentage.
 
-COMPLETED THIS PASS
-- Dedicated original Firefight StopOnError regression: 2,386 registered objects,
-  all29 saved Actor owners, six authored major slots plus independent Kingdom,
-  no record failures, no class conversions/skips, exact PostLoad RNG3627657861.
-  Source resource_ammo/oil aliases correctly resolve ammo_bunker/oil_refinery.
-  It remains a template with starting-unit placeholders, not a running battle.
-- Native world-start tracking/snapshots58F010/58F530/58F420 and owned4F1E10
-  orchestration now bind actual ActorStore and KingdomEconomyLoad storage.
-  load_tail_world::World accepts explicit WorldStartFacts and calls that adapter.
-  Caller must supply actual +154 Kingdom order, +274 start state and source
-  formulas. Fresh-object publication, Settlement/Wall owners and full mission
-  startup are not supplied by this adapter. Staged::init_for_loaded_map remains
-  explicitly unavailable; do not mark runtime_publication_ready=true.
-- Fixed integration errors found by tests:45F240 appends snapshot chronology;
-  Kingdom+218 is owned RecruitItemTable.singles.len(), not a scalar shadow.
-  StatisticsSnapshotEntry keeps one chronological list of Loaded/Live entries;
-  new snapshots have growable resource/derived arrays. Saved wire layout remains.
-- Saved Mind+B4 action contribution now uses actual owned core/states/commands,
-  Performer/Properties data and source-correct MobileDeployment and Recruit
-  adapters. Error paths return the same owned Mind, not a cloned substitute.
-- Effective FogOfWar uses the separate RULES chunk and definition defaults,
-  not MAP_HEADER or the bare SVar default. RULES is retained with its hash.
-  Native mode must be explicit when required: Catalog.native_load_mode and
-  Attempt::load_with_native_mode. Legacy callers retain None and fail when
-  mode-dependent behavior is reached. The value survives Attempt -> Staged.
-  CString lookups correctly stop at the first NUL before decoding/lookup.
-- Native Recruit582C40 and MobileDeployment575FB0/575BB0/575C00 are source-bound.
-  Eligibility5827B0 and actual recruitment/packing execution remain unbound.
-- Saved Regiment Mind versions0..21 decode; only versions0/1 apply through
-  the contextless owner API. Versions2+ require real world time, formation/
-  ActorData refs and collection owners. Saved::base() supports both subclasses.
-- Native4FDA70 map preparation coordinator preserves placeholder/random
-  traversal and callback order. It still requires Nation substitution, actual
-  weighted selection, replacement batch capture/drain and ActorStore creation.
-- Multiplayer SnapshotOwner rebuilds constructor-owned companion fields after
-  decoding even equal-count/reordered Kingdom entries, preserves other private
-  fields and invalidates the owner on partial failure. Native wire formats are
-  unchanged. Dispatcher/client/world integration and real internet play remain.
+What the checks established
 
-VALIDATION
-All-workspace/all-target compilation passed on frozen production; client retains
-13 existing dead-code warnings (8 in its test target). Full workspace tests were
-not run. Full aa-rules real-data/include-ignored:124passed; aa-metagame:39passed,
-including read-only data export comparisons. Logs:
+- Firefight passed StopOnError with 2,386 registered objects, all 29
+  actor-owner links, six major slots and one independent kingdom. There
+  were no record failures, conversions or skips. PostLoad ended at random
+  state 3627657861. resource_ammo resolved to ammo_bunker and resource_oil
+  to oil_refinery. Starting units remained placeholders.
+- load_tail_world::World accepted WorldStartFacts and used ActorStore and
+  KingdomEconomyLoad for tracking and snapshots. The caller supplied the
+  kingdom order, start state and formulas. Loaded and new snapshots shared
+  one chronological list. Recruit counts used RecruitItemTable.singles.len().
+  The work did not cover fresh objects, Settlement or Wall ownership, or
+  complete startup. Staged::init_for_loaded_map remained unavailable.
+- Saved Mind actions used current commands, abilities, properties and
+  recruitment and deployment information. Errors preserved the same Mind.
+  Action availability alone could not establish eligibility or execution.
+- The effective FogOfWar setting came from RULES and definition defaults.
+  Keep RULES and its hash. Use Catalog.native_load_mode and
+  Attempt::load_with_native_mode for mode-dependent behaviour. Staged
+  retains the supplied setting. Omitting it can cause a later error.
+  String lookup stops at the first NUL.
+- Saved Regiment Mind versions 0 through 21 decoded. Only versions 0 and 1
+  worked without context. Later versions still needed world time,
+  formations, actor references and collection ownership. Saved::base()
+  worked with both subclasses.
+- Map preparation visited placeholders and random entries in order. Nation
+  selection, weighted choices, replacement and actor creation still needed
+  integration.
+- Multiplayer SnapshotOwner kept companion settings with the correct
+  kingdom after reordering even when list lengths matched. Partial failure
+  invalidated the owner. Session, client and world integration remained open.
+
+Validation
+
+Compilation passed across all workspace targets. The client retained
+13 dead-code warnings, eight in the test target. The full workspace test
+suite did not run. The 124 aa-rules and 39 aa-metagame passes included
+local data and read-only export checks.
+
   qa-output/resume-20261016/skirmish-frozen-workspace-check.log
   qa-output/resume-20261016/skirmish-rules-compatibility.log
   qa-output/resume-20261016/skirmish-metagame-compatibility.log
-Additional scoped acceptance (counts overlap, do not add into game completion):
-  Firefight1 and load-tail7 tests, including explicit connected world-start gate;
-  world-start runtime6 tests:240native tracking,132valid-owned snapshot,
-    360coordinator rows, actual source formulas and partial failures;
-  aa-economy23 tests and strict scoped Clippy;
-  saved action runtime7, attachment/layout6, existing Mind-mask2 (219oracle rows);
-  12source-observed original/v14 Element Mind executions;
-  Recruit5 tests with951native source/contributor executions;
-  MobileDeployment10 tests with552action and49pairing native cases;
-  Regiment2 new tests plus5existing saved-Mind regressions,266native cases;
-  map preparation1test replaying96native cases;
-  multiplayer10selected tests incl two UDP loopback modes,24native snapshots
-    and2constructor probes, strict scoped Clippy; independent review passed.
-Native replay proofs and exact limits live under:
+
+The following checks overlap.
+
+- One Firefight and seven load-tail tests covered the world-start guard.
+- Six world-start tests covered 240 tracking, 132 snapshot and 360
+  coordination cases, including partial failures.
+- The 23 aa-economy tests and scoped strict Clippy checks passed.
+- Saved actions had seven runtime tests, six attachment and layout checks
+  and two Mind checks with 219 reference cases. Twelve additional Element
+  Mind cases covered stock and Expanded 14.
+- Five recruitment tests covered 951 cases. Ten mobile deployment tests
+  covered 552 actions and 49 pairings.
+- Two new Regiment tests and five earlier Mind regressions covered
+  266 cases. One map preparation test covered 96 cases.
+- Ten multiplayer checks included two UDP loopback modes, 24 snapshots
+  and two creation cases. Scoped strict Clippy and independent review passed.
+
+Test records and reviews
   research/skirmish-20261016-{world-start,recruit-actions,mobile-actions,
     regiment-load,map-prepare}/
   research/resume-20261016-saved-mind-actions/
   research/phase8-net-integration/findings-snapshot.json
   research/review-20261016-snapshot-companions/
-World-start and saved-Mind independent reviews are in their respective folders;
-Recruit independent review is independent-review-actor-name-lists.json.
+  independent-review-actor-name-lists.json (recruitment review)
 
-FINAL COMBINED MAP CENSUS
+Partial inspection of 80 maps
+
 qa-output/resume-20261016/skirmish-mode1-inventory.json and its log passed.
-Explicit diagnostic native load mode1 / PC53 / InspectPartial; the earlier
-baseline had no explicit native mode, so this is not same-session acceptance.
-Qualified comparison: skirmish-mode1-qualified-comparison.json in that folder.
-20/80 maps still complete record+PostLoad; failed-record total remains796.
-All old Mind/Recruit/MobileDeployment stop categories have advanced to:
-  647 Organization578A30 ActorData class-reference group bindings;
-  109 Research583FC0 action contributors;
-  40 Structure589A60 action contributors.
-Unchanged:7,879 queued class conversions;3,912 missing-definition drops;
-399 native LoadException drops. Later diagnostic failures can be cascades.
-Do not call these20 maps battle-ready or infer a rewrite percentage.
+This run used InspectPartial, mode 1 and 53-bit precision. The preceding
+run omitted the mode. See skirmish-mode1-qualified-comparison.json before
+comparing the two. Inspection continues after errors, so failures can
+cascade.
 
-NEXT IMPLEMENTATION
-1. Bind578A30 from actual layout group+D locked flags and ordered ActorData
-   +1EC ActorClass refs/+54 flags; existing has_attack_class coordinator exists.
-   Then bind actual4E1430/4E1E40 owner recruitment predicates if reached.
-2. Port/bind Research583FC0 and Structure589A60 contributors; preserve native
-   stores/callback order. Other action contributors/Economy refresh/SAI and
-   presentation remain explicit at their exact boundaries.
-3. Complete actual skirmish session load-task and StartMission4FDCE0:
-   chosen nations, original placeholders, original starting actors, resources,
-   creation/publication, actual major Kingdom lists and world-start state.
-4. Connect verified world/admin ticks, order execution, movement/combat/RTS AI,
-   victory and actual HUD to the client. Only then enable a skirmish button.
-5. Connect the same deterministic world to multiplayer; use loopback tests
-   before real LAN/two-PC/separate-connection acceptance. No second-PC or
-   internet gameplay was tested here. Campaign remains deferred.
+Twenty maps completed record loading and PostLoad. There were 796 failed
+records. The earlier Mind, recruitment and mobile deployment stops advanced
+to 647 organization group checks, 109 research actions and 40 structure
+actions. SKIRMISH-CONTINUED-20261016.txt corrects the initial interpretation
+of the group check. The totals of 7,879 pending conversions, 3,912 missing
+definitions and 399 LoadException drops stayed unchanged.
 
-BACKUPS / KNOWN LIMITS
-Root baseline backups: backups/before-skirmish-root-20261016-162434/.
-Agents also backed up assigned files; saved-Mind frozen-source.zip and source
-pins are in its evidence folder. Existing Development08/source backups remain.
-Do not assume Git recovery (this workspace is not a Git repository).
-World-start unsupported metadata/component preflight does not claim native
-fault-side-effect ordering; relation identities are scoped to this startup.
-Saved-Mind malformed descriptor access ordering is unclaimed. Allocation
-failures, full runtime publication, full saves and real multiplayer remain open.
+Work remaining at this checkpoint
+
+Resolve the group and action checks, owner recruitment, economy and AI
+observers. Mission startup needs actual nations, player assignments,
+starting units, resources and world state. Before enabling a skirmish,
+verify world ticks, orders, movement, combat, AI, victory and HUD controls
+together. Test local multiplayer before LAN and separate Internet sessions.
+The team had no second-PC or Internet gameplay result.
+
+Startup checks covered only the tested relationships and valid inputs.
+Malformed commands, unsupported components, allocation failures, complete
+save compatibility and world startup remained open. The workspace was
+outside Git. Local backups included backups/before-skirmish-root-20261016-162434/
+and the saved-Mind frozen-source.zip alongside its test records.

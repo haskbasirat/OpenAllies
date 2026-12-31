@@ -1,7 +1,14 @@
-# Independent Builder source review
+# Independent review of Builder definitions
 
-Accepted the bounded native Builder source projection. Fresh native replay matched all 252 synthetic rows and six actual-source rows across original/v14 and PC24/53/64. Five focused Rust tests passed, including the real 1084-definition census (five Builder owners and 15 references). Nine independent instruction ranges and three native vtable predicate slots also passed byte/decoded-instruction checks.
+All 252 synthetic cases and six cases using game data matched across the
+original and v14 releases at three precision settings. Five focused tests
+passed. Of 1,084 definitions, five contained builder information with 15
+references.
 
-The review caught and repaired the initial exclusion of `RANDOM_ACTOR` kind19: it inherits ActorData construction/loading and is accepted by native FindActor. Both owner and target classification now include it. Source owners remain provenance-bound; authored references translate once; stable nodes preserve duplicates, head/tail order and earlier callback effects at first failure.
+The review caught an omission. Random actors can be builders or appear among
+their choices. The corrected checks cover both roles, duplicate entries,
+list order and which earlier changes survive a failed lookup.
 
-This accepts a Builder callback subsequence with explicit lookup/allocation seams. It does not certify complete global deferred resolution, full historical source loading, arbitrary allocator reentry/failure, exact diagnostic formatting or a playable battle. See `independent-review.json` for commands, pins and precise qualifications.
+The review covered builder choices in isolation. It did not verify all game
+data loading, unusual allocation failures, exact error messages or a playable
+battle.

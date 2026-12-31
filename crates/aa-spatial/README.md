@@ -1,58 +1,48 @@
 # aa-spatial
 
-Recovered native ground-position sequencing, with explicit world interfaces.
-This crate does not provide a collision solver, tile-lock owner, pathfinder or
-complete map heightfield implementation.
+Use `aa-spatial` to calculate ground heights, snap a candidate to a grid,
+commit an actor position and find overlaps. The caller supplies the actual
+terrain, collision responses, tile updates and navigation policy.
 
-Operations:
+## Position updates
 
-- `query_actor_height`: original `4F0E50` height-source selection, cell clamping,
-  eight-neighbor check, deterministic kind1 offset and binary32 store points.
-- `snap_half_cell`: original `46EE00` snapping, including its different X/Y
-  reciprocal precision. Positive finite cell sizes and i32 floor results only.
-- `commit_position`: original `4EE5C0` shape snapshots, tile-update boundary,
-  position store and ordered notifications, for a distinct candidate buffer.
-- `move_ground`: original `4EEB40` composition of those operations. The height
-  query uses the actor's **old** XY, before candidate snapping or position commit.
+- `query_actor_height` selects a height source, clamps the cell, checks its
+  eight neighbours and applies the deterministic offset for kind 1.
+- `snap_half_cell` snaps X and Y with different reciprocal precision. It
+  requires a positive finite cell size and floor results that fit in `i32`.
+- `commit_position` takes a distinct candidate buffer, snapshots shapes,
+  updates tiles, stores the position and sends notifications in order.
+- `move_ground` combines the three steps. It queries height at the actor's
+  **old XY position** before snapping or committing the candidate.
 
-`Actor` and `Cell` store float32 bits as `u32`; use `f32::to_bits/from_bits` at
-integration boundaries. `Precision` is always supplied explicitly. No game-wide
-x87 precision default is assumed. Native map/definition data must supply the
-`TerrainGrid`; it has no invented default cells or heights.
+`Actor` and `Cell` carry binary32 values as `u32`. Use `f32::to_bits` and
+`f32::from_bits` at API boundaries. Supply `Precision` and prepare the
+`TerrainGrid` from the actual map and definitions.
 
-Implement `World` for the actual game world. Its required leaves are the native
-heightfield samplers, shape getters, tile update, position notification and
-presentation update. Height callbacks return `aa_numeric::Binary`, retaining the
-native extended value until this crate's explicit store. Actor mutations are
-re-read in native order; the grid/settings snapshot stays stable for one call.
+Implement `World` for height samples, shapes, tile changes, position
+notifications and presentation updates. Height callbacks return
+`aa_numeric::Binary` to preserve intermediate precision. Callbacks may
+change actor state. Keep grid and settings stable for one call.
 
-The native bit12-without-bit21 branch reads uninitialized height. `move_ground`
-rejects it explicitly. Invalid numeric/grid domains also return typed errors.
-An error may follow earlier state changes or callbacks: these operations do not
-roll back, and callers must not automatically retry a failed operation.
+`move_ground` returns an error for an undefined height when flag 12 is set
+without flag 21. Invalid numeric values and grids also return errors.
+Propagate them through `aa_movement::GroundWorld`, including
+`move_on_ground`, and stop scheduling on failure. Prior state changes and
+callbacks remain in place. Do not automatically retry a failed update.
 
-`aa_movement::GroundWorld` now propagates `Result` from every required boundary,
-including `move_on_ground`, and stops later scheduling after a failure. A world
-adapter must propagate this crate's errors; do not `unwrap`, discard the error,
-or continue scheduling as though a partially applied position update succeeded.
-Mapping motion fields to this crate's actor fields must also preserve the
-native offsets and callback rereads. No direct command-to-movement connection is
-supplied here.
+## Terrain, traversal and overlap
 
-`height_layers::HeightLayers` binds actual native base/overlay samplers while
-preserving extended returns. `tile_walk::TileWalk` reproduces the original
-candidate-cell order, floating-point boundary decisions and bounds filtering,
-with caller-owned work budgets. It supplies line traversal for collision and
-navigation implementations; it does not answer whether a cell is passable.
+- `height_layers::HeightLayers` connects the base and overlay samplers.
+- `tile_walk::TileWalk` visits candidate cells in order within the caller's
+  budget, handles boundaries and filters out-of-bounds cells. The caller
+  decides passability.
+- `overlaps` finds overlapping shapes and refreshes an actor's overlap list.
 
-The 504 original-x86 fixtures span PC24/53/64, query flags and boundaries,
-neighbor/own-cell distinctions, extended arithmetic, callback mutations,
-shape snapshots, presentation suppression and half-cell floor behavior. The
-original executable, native runtimes and assets are read-only inputs.
+## Tests
 
-See `research/phase5-spatial/README.md` for addresses, byte provenance and the
-precise validation boundary.
-
-Phase 8: `overlaps` ports the all-overlaps query `0x555620` (shape tile iterator
-`0x554dd0`/`0x5541f0`) and the actor overlapping-thing list refresh `0x4d67f0`.
-Evidence: `research/phase8-movement/README.txt` (2304 queries, 576 refreshes).
+The 504 ground-position cases cover 24, 53 and 64 bits of precision, query
+flags, boundaries, current and neighbouring cells, callback mutations,
+shape snapshots, presentation suppression and half-cell rounding. Original
+game files are read-only inputs. The overlap checks cover 2,304 queries
+and 576 refreshes. See `research/phase5-spatial/README.md` and
+`research/phase8-movement/README.txt`.

@@ -7,19 +7,15 @@ game assets are required; the executable alone is not the complete game.
 Overall completion is a rough engineering estimate of 15–20%.
 
 Movement and collision
-Endpoint adjustment, tile search, uncached region graph search, region-route
-preprocessing, waypoint construction and movement-result control are now
-implemented from the original routines. The search preserves first-discovery
-closure, heap tie order, diagonal collision-query order, native partial-route
-results and distinct floating-point store boundaries. Wall-entry health cost
-and terrain-change penalties are implemented with required world inputs.
+Route checks covered endpoint adjustment, tile and region searches, waypoints,
+partial routes and choices between equally promising paths. They included
+diagonal collisions, the health cost of entering walls and penalties for
+changing terrain.
 
-Native cell traversal, selected dynamic collision/descriptor/shape predicates,
-moving-state graph queries and ground-update error propagation extend those
-components. Original height chunks are bound to both map height layers, and
-raw terrain tile decoding preserves source variation identities and native
-passability fields. Coverage includes the original 80-map corpus, with sampled
-original-instruction checks distinguished from whole-corpus source comparisons.
+The checks also covered moving obstacles, failed ground updates, both height
+layers and the terrain types units can cross. All 80 original maps were
+included in the data comparison. Only selected cases were checked against
+reference behavior.
 
 Region topology construction and publication, actual-map world-to-region lookup,
 dynamic actor membership and the complete live movement adapter remain open.
@@ -27,48 +23,38 @@ The whole-Solve reference cases use static collision masks with no actor objects
 and disable the region pather. They do not establish live battlefield routing.
 
 Definitions, map loading and ownership
-Typed inherited scalar inputs, native category descriptors, standard definition
-flags/component masks, new-object constructor stages and separate saved-load
-shells are available. Unknown expressions, unsupported factories and ambiguous
-definitions produce explicit errors rather than guessed gameplay defaults.
+The build reads inherited values and component information and distinguishes
+new objects from saved ones. Unknown expressions, unsupported object types
+and ambiguous definitions produce errors.
 
-The map layer decodes source-bound archives, map headers, indexed placements,
-world/identity prefixes and bounded actor component payloads. Team, kingdom and
-recruitment-list readers retain versioned wire fields and source spans. Saved
-owner references use exact generation-bearing identities and native flag gates.
-This is meaningful progress toward restoration, but it does not create complete
-live actors, kingdoms, teams or a running saved match. Full ActorInitCreate,
-derived component factories, runtime ownership registration and remaining saved
-component tails are still required.
+The checks covered map archives, headers, placements, unit identities and
+parts of saved units. Team, kingdom and recruitment records keep their
+version and source information. Saved owner references are checked for
+outdated identities. Units still need to finish loading and register with
+their owners before a saved match can run.
 
 Combat and unit lifecycle
-The native weapon-hit calculation now passes an exact damage request into the
-real reconstructed Body implementation. It preserves offensive/defensive flags,
-type modifiers, source/allegiance identity and minimum-damage store order.
-Periodic property expiry, duplicate reenabling, modifier rebuilding boundaries
-and ordered healing/damage dispatch are implemented. Damage-type presentation
-loading is separate from the damage equation.
+Tests followed a weapon hit through the damage calculation, including attack
+and defense settings, damage type, allegiance and minimum damage. They also
+covered expiring and repeated effects, changes to modifiers, and the order
+of healing and damage. Showing a damage effect is a separate check.
 
-Body damage/health feedback, linked and wall damage dispatch boundaries, corpse
-initialization, kill-credit sequencing, actor-value calculation and bounded
-experience distribution have independent evidence. Native thresholds, callback
-ordering and earlier effects on failure are retained. Actual ability effects,
-promotion effects, graph/owner lookups, death queues and the live combat world
-remain required services. Attack selection, range, weapon cadence, projectiles
-and complete battle behavior are not implemented by these callers.
+Further tests covered health feedback, linked units, walls, corpses, kill
+credit, unit values and some experience awards. Earlier changes can remain
+after a later failure. Ability and promotion effects, owner relationships,
+death handling and live combat remain incomplete. Target choice, range,
+firing rate, projectiles and an entire battle were outside these checks.
 
 Production and scheduling
-The new production component implements recruitment admission, separate quote
-and payment reads, organization accounting, queue insertion, timing, pause/resume,
-completion, failure refunds and cancellation. Its tests use the real economy
-library. Actor/research fulfillment, authored pricing and supply/capacity checks
-remain explicit callbacks; no fabricated unit-spawn behavior is installed.
+Recruitment checks covered admission, price quotes, payment, organization costs,
+queues, timing, pause and resume, completion, refunds and cancellation. The tests
+used the economy library. Actual unit creation, research outcomes, prices from
+game data and supply or capacity checks still need separate work.
 
-Native periodic/deferred scheduling preserves ordering, randomized initial
-buckets, owner cancellation, cursor effects and native timing rules. It supplies
-the queue mechanism, not the complete world/admin update loop. Both production
-and scheduling document callback/reentrancy limits and propagate errors without
-claiming rollback of earlier effects.
+Tests of scheduled events covered timing, order, randomized starting times
+and cancellation. The production and scheduling tests report failures and
+allow earlier changes to remain. They cover limited cases of new requests
+during an update. The full sequence of world updates remains unfinished.
 
 Roads, terrain and transparency
 The prior planar road/object heading correction remains in both rendering and
@@ -82,10 +68,9 @@ scope. Border cells and unresolved/equal-priority material cases retain explicit
 counted fallbacks. Modern linear/sRGB composition does not reproduce every
 original intermediate target, filtering, gamma or lighting detail.
 
-Transparency now follows recovered native queue policy, geometry sort keys,
-tie behavior and submission order. Static model sphere centers come from the
-source material sidecar. Animated bounds, complete scenegraph traversal and
-live original floating-point state remain outside that preview guarantee.
+The preview now accounts for the order of transparent surfaces, including
+ties. The comparison covered static models. Animated bounds, the complete
+scene hierarchy and numeric settings during live play remain unverified.
 Extra terrain passes and ordered transparent draws can increase command counts;
 no frame-rate improvement is claimed without comparable measurement.
 
@@ -96,11 +81,10 @@ Do not treat this as completed animated water: texture animation, scrolling,
 runtime shoreline-cache regeneration and full native lighting remain unfinished.
 
 Evidence, validation and delivery
-The Phase 6 research folders contain original/v14 byte pins, native instruction
-fixtures, Rust comparisons, declared callback boundaries and independent review
-reports. This includes stateful sequences and real library-to-library calls;
-it is not evidence of a fully integrated game. Finite numeric domains and
-explicit precision are documented separately from a live game-thread FPU mode.
+The Phase 6 research folders contain original and v14 comparisons, test
+results, limits and independent reviews. The checks include sequences of
+events and interactions between components. They do not establish complete
+gameplay or the actual precision used in a running match.
 
 docs/VALIDATION-06.txt records workspace tests, executable diagnostics, visual
 checks and package verification. These do not establish live-match parity.

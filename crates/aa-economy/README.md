@@ -1,92 +1,79 @@
 # aa-economy
 
-Native-proven kingdom economy for the Rust rebuild: resource mutation functions,
-the complete GKingdom economy Tick (`tick` module, phase 8) and kingdom resource
-transfers (`transfers` module, phase 8). It is not a scheduler, a world, or a
-presentation layer: events, victory checks and actor/kingdom resolution are
-explicit callbacks or caller responsibilities.
+This crate manages a kingdom's resource balances, transfers, statistics
+and economy updates. The caller schedules each tick, resolves actors and
+kingdoms, and handles events and victory checks.
 
-`Economy::new(Catalog, State, Limits, X87Precision)` takes a caller-provided resource
-registry order, four exact binary32 arrays, the provided-resource cap (100 in the
-expanded build), and the stock maximum resolved from rules (99999 in v14).
-`F32Bits` preserves raw bits, including signed zero and subnormals. The constructor
-does not invent balances, actor production, map starting resources, or an initial
-tick. In a snapshot, `State::consumed` already contains the native shortage charges.
+## Set up a kingdom
 
-The implemented operations are:
+Pass `Economy::new(Catalog, State, Limits, X87Precision)` the resources in
+registry order, the raw and effective capacity, consumption and stockpile
+arrays, and the limits for the active rules. The expanded build uses a
+provided-resource cap of 100. The v14 stock maximum is 99,999.
 
-| API | Reference address | Scope |
-| --- | --- | --- |
-| `adjust_provider` | `0x4E3940` + complete `0x4E1F60` | Remove old shortage charges, update raw/effective capacity, apply new charges. |
-| `adjust_providers` | `0x4E4930` | Complete ascending vector loop, including a full rebalance for every zero delta. |
-| `adjust_consumption` | `0x4E48C0` | Remove/mutate/apply for each ascending resource, rather than one rebalance around the vector. |
-| `credit_stockpiles` | `0x4E39D0` | Add and clamp each row to zero/stock maximum. |
-| `debit_stockpiles` | `0x4E1690` | Subtract all rows without an affordability check or zero clamp. |
-| `can_afford` | `0x4E20A0` | Compare only STOCKPILED rows; no purchase or debit. |
-| `flow_arithmetic` | `0x4E9C40..0x4E9DA6` | Seconds × stored float32 `1/60`, gross/net vectors, then reverse-order STOCKPILED updates/clamps and the negative-stock flag. |
-| `tick` (phase 8) | complete `0x4E9C40` + `0x4E12D0`, `0x4CDFD0`, `0x4E37D0`, `0x58ED00` | Flow, upkeep-shortage ratio events 3/4, recruit-single regeneration, Commander XP income, victory-check seams, statistics. |
-| `transfers::*` (phase 8) | `0x4E2080`/`0x4E1630`, `0x4E16D0`, `0x4CA680`, `0x509840` types 3/4 (`0x509440` tribute), `0x4E24B0`, `0x4E0FD0` | Row add/subtract, steal resources, give primary resource, faction ability affordability, Commander XP with multiplier. |
-| `statistics` (phase 8) | `0x58E870`, `0x58D950`, `0x58D8C0`, `0x564ED0`, `0x564E10`, `0x58EAB0`, `0x58EE00` | Authoritative kingdom statistics (+0x32C scores/production, +0x340 ten keyed relation slots) and construction/upgrade completion counters. |
-| `supply` (phase 8) | `0x58AE10`, `0x58ADB0`, `0x58ACE0`, `0x58AC70`, `0x4D0A80`, `0x4D0C90`, `0x4D7CE0`, `0x56F2B0` | Supply component tick (relays, stockpile drain/recharge, zones) and EconomyComponent::Tick. |
-| `kingdom_registry` (phase 8) | `0x4E6180`, `0x4E44E0`, `0x4E2A60`, `0x4E2CB0`, `0x4E4C30` | Kingdom actor membership and recruit item table used by ChangeKingdom `0x4D8450`. |
-| `kingdom_start` (phase 8) | `0x4E6DB0`, `0x4CDF10`, `0x4730D0` | Start-mission stockpile reset, credits, technology grants (callback), faction check, Commander starting experience. |
-| `restrictions` (phase 8) | `0x4E1910`, `0x4E1810`, `0x4E1890` | Kingdom/team actor and technology restriction profiles (ASCII case-insensitive, last entry wins). |
-| `kingdom_load` + `statistics` load (phase 8) | `0x58EE80`, `0x58DBE0`, `0x4E3690`, `0x58EA00`, `0x4E8A09` loop | Economy semantics of GKingdom::Load not applied by the aa-mapworld wire decoders, statistics promotion at world start. |
-| `world_start` (phase 8) | `0x4F1E10` | World-start statistics promotion/reset, owner statistics tracking walk, forced initial snapshots. |
-| `x87::Register` (phase 8) | n/a | Public finite x87 register (load/add/sub/mul/compare/round_f64/floor/store_f32) for ports in other crates. |
+Use `F32Bits` to retain binary32 values, including signed zero and subnormals.
+A saved `State::consumed` already includes shortage charges. Supply starting
+balances and production explicitly. `aa-rules` exposes declarations, list
+positions and costs by ID. Check registry order before using these lists,
+especially with mods.
 
-Phase 8 evidence, cases and gaps: `research/phase8-economy/README.txt`
-(fixtures `tests/fixtures/native-tick-fixtures.json`,
-`tests/fixtures/native-transfer-fixtures.json`).
+## Operations
 
-Shortage handling visits definitions in registry order. For an UPKEEP deficit it
-updates only STOCKPILED consumption rows using that upkeep's cost coefficient.
-The difference spills to binary32 before multiplication. Multiplication and the
-destination add/subtract stay at the selected x87 precision until their final
-binary32 store. Combining charges, skipping zeros, using unordered parallel
-updates, or rounding every expression to `f32` changes some native results.
+| API | Behaviour |
+| --- | --- |
+| `adjust_provider` | Remove old shortage charges, update raw and effective capacity, then apply new charges. |
+| `adjust_providers` | Update every row in ascending order, including zero changes. |
+| `adjust_consumption` | Rebalance each resource separately in ascending order. |
+| `credit_stockpiles` | Add stock and clamp each balance between zero and the maximum. |
+| `debit_stockpiles` | Subtract all rows without checking affordability or clamping to zero. |
+| `can_afford` | Check stockpiled resources without charging them. |
+| `flow_arithmetic` | Convert seconds to minutes, compute gross and net flows, update stockpiles in reverse order and report negative balances. |
+| `tick` | Process flows, upkeep shortage events, recruit regeneration, commander experience, victory callbacks and statistics. |
+| `transfers` | Handle resource transfers, theft, tribute, faction ability costs and commander experience multipliers. |
+| `statistics` | Track scores, production, ten relationship entries and completed construction and upgrades. |
+| `supply` | Update supply relays, stockpile drain and recharge, zones and economic production. |
+| `kingdom_registry` | Maintain actor membership and recruit items when a kingdom changes. |
+| `kingdom_start` | Reset stockpiles, apply credits, call technology grants, check factions and set starting commander experience. |
+| `restrictions` | Apply kingdom and team actor and technology restrictions. Keys ignore ASCII case. The last entry wins. |
+| `kingdom_load` and `statistics` | Apply economy and statistics state after `aa-mapworld` decodes a save. |
+| `world_start` | Promote or reset statistics, track owners and take initial snapshots. |
+| `x87::Register` | Provide finite arithmetic and rounding for callers that need intermediate precision. |
 
-The implementation therefore uses finite dyadic integer arithmetic, explicitly
-rounding at each x87 instruction/store boundary. Select `Single24` (`0x007f`),
-`Double53` (`0x027f`), or `Extended64` (`0x037f`), all round-to-nearest/ties-even.
-There is **no default assertion that the complete original process always uses
-one control word**: graphics initialization and other native code can change it.
-The simulation thread itself runs at `Double53` (Windows initial control word on
-its own TGC_Thread; see research/phase8-tick/fpu-precision.md), so game callers
-should pass `Double53`; the oracles still prove all three modes.
-This implementation neither reads nor changes the host process's FPU mode.
+Use `tick` for the full economy update. `flow_arithmetic` stops before
+bankruptcy ratios, event delivery, attrition, experience and actor effects.
+Its shortage snapshots are diagnostics. `suppress_overdrawn` controls the
+overdrawn check only. Its wider gameplay meaning is undetermined.
 
-Nonfinite inputs, nonfinite binary32 results and other rounding modes are outside
-the supported domain. Invalid operations return errors without committing a
-partial Rust state; that transactional error behavior is a laboratory safety
-contract, not a claim about the native engine's NaN/exception handling.
+## Precision and limits
 
-`flow_arithmetic` intentionally stops before bankruptcy ratio calculation/event
-dispatch, attrition, experience and actor effects later in `0x4E9C40`. Its
-`suppress_overdrawn` argument corresponds only to the observed economy+0x10
-nonzero guard; its wider gameplay meaning is not guessed. The function does not
-schedule itself or claim to implement the native economy tick. Returned shortage
-snapshots are diagnostic observations, not fabricated gameplay events.
+Supply `Double53` for simulation updates. The arithmetic also supports
+`Single24` and `Extended64` with ties rounded to even. The crate leaves the
+process floating-point mode unchanged. A shortage charges stockpiled
+resources in registry order at the upkeep resource's cost rates. Combining
+charges, skipping zeros or rounding every step to `f32` can change results.
 
-Resource order is explicit. `aa-rules` exposes resource declarations, ResourceList
-positions and cost rows by ID separately. Native insertion assigns an incrementing
-index, but the caller must establish the loader's visitation order before treating
-an authored-order projection as the actual native registry. Synthetic oracle
-fixtures also exercise layouts beyond the stock catalog; they do not validate
-general TGI loading or arbitrary mod registration.
+The arithmetic requires finite inputs and finite binary32 results.
+Unsupported operations return errors before committing partial arithmetic
+state. This guarantee does not cover external callbacks.
 
-Validation uses unchanged original x86 instructions under Unicorn, checking every
-function range against the accepted v14 image. There are 150 scenarios / 960
-operations over the three precision modes, including coupled ammo/oil charges,
-expanded capacity transitions, vector ordering, two stock destinations, fractional
-costs, subnormal/signed-zero values, a 53-vs-64-bit double-rounding boundary, and a
-signed integer cap above the binary32 exact-integer range. Every resulting array
-and every complete shortage-helper return snapshot is compared bit for bit.
-Only the flow prefix's two temporary allocations are mocked; no arithmetic or
-branch decision is replaced. No native game is launched or modified.
+## Tests
 
-```powershell
-python rust-rebuild/research/evidence/economy-phase2-oracle.py
-cargo test --manifest-path rust-rebuild/Cargo.toml -p aa-economy
-cargo clippy --manifest-path rust-rebuild/Cargo.toml -p aa-economy --all-targets -- -D warnings
+The full suite requires local test fixtures excluded from Git. Once they
+are available, run these commands from the workspace root.
+
+```sh
+cargo test -p aa-economy
+cargo clippy -p aa-economy --all-targets -- -D warnings
 ```
+
+The arithmetic checks compare every output array and shortage snapshot
+bit for bit across 150 scenarios and 960 operations in three precision modes.
+Cases include coupled ammo and oil charges, capacity changes, ordering, two
+stock destinations, fractional costs, subnormals, signed zero, double
+rounding and a large integer cap. The flow tests substitute two temporary
+allocations. Synthetic resource lists exercise additional arrangements
+without validating general TGI loading or arbitrary mod registration.
+
+For tick and transfer coverage, see `research/phase8-economy/README.txt`,
+`tests/fixtures/native-tick-fixtures.json` and
+`tests/fixtures/native-transfer-fixtures.json`.

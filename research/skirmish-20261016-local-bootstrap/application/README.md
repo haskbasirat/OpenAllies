@@ -1,17 +1,7 @@
-# Retained GameAppState
+# Application mode during startup
 
-`application_mode.rs` retains the allocation returned by 40D960,
-Application+FC, installed by40CB40 from651810. It is distinct from SessionE4,
-SessionF8, MapResourceA8 and the saved World mode. The same owner must pass
-through the real784220 launch-notification transition before mission start.
+The application starts in mode 1 with no pending change. It tracks this mode separately from session, map and saved-world settings. When a requested change fails during a service reset, the new mode can already be visible. The change flag is set only after both optional resets have been handled.
 
-The native constructor projection initializes base4=0, changed8=false,
-modeC=1 and10/11=false.651840 stores mode first, then lazily tests and posts
-both optional manager resets, then sets changed8. A service failure preserves
-the prior stores. This does not infer absent managers or provide no-op posts.
+The comparison covered 270 cases across the original and v14 at three precision settings. Both tests passed, covering startup values, mode changes and the state left after a failure.
 
-`native_application_mode.py` runs270 original/v14/all-three-precision rows.
-The two Rust tests replay the native constructor/getter/setter and partial
-error ordering; `rust-tests.log` passed. Successful allocation, manager-post
-seams and no arbitrary callback reentry are the qualified domain. This proof
-does not certify that the current client has executed784220.
+The checks excluded memory allocation failures and changes requested while another change was in progress. They did not establish that the client completed the launch notification or started a mission.

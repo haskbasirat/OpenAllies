@@ -21,11 +21,11 @@ Passed on this Windows PC with an RTX 3080:
   arithmetic sample; provider caps clamp 150 to 100. These are labelled test inputs.
 
 Important scope
-The animation reference uses decoded original NIF/KF data and independent PyFFI
-skinning math, not a pixel comparison to the running original engine. Native
-instruction fixtures have explicitly documented leaf/environment seams and
-precision modes. The renderer's complete lighting, color-space, LOD, optional
-texture stages and runtime animation-state behavior are not yet native parity.
+The animation comparison used original NIF/KF data and independent PyFFI
+calculations. It did not compare pixels against the running game. The other
+reference cases used controlled responses and specified precision settings.
+Full lighting, color reproduction, levels of detail, optional textures and
+animation behavior during play remained unverified.
 
 The active preview was being used by the user, so final checks ran headlessly.
 The current earlier preview was not closed or overwritten. Development 02 is

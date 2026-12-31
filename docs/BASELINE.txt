@@ -40,96 +40,78 @@ Twenty-three loose Data files are active overrides: eighteen replace existing
 members and five are additions. Full old/new hashes and sizes are in the ledger.
 No existing user profile, preference, credential or save was read or imported.
 
-Exact rule and control differences to preserve
+Expanded 14 rules and controls
 
-* EconomyLimitedResourceMax: stock20 -> v14 100, in Game/SVars_AA.tgi.
-  This caps provided unit/building capacity; it does not grant 100 earned
-  regiment slots. Existing HQ requirements, attachment limits and prices remain.
-* Start-location building_limit_provided: stock20 ->100, in
-  Special/Things/thing_start_location.tgi. This supplies building capacity.
-* KingdomsMax: stock8 ->16. AVars MultiplayerMaxNumPlayers12 ->16.
-  Broadband connection type maxplayers12 ->16; Modem remains4. Observers consume
-  network connection capacity; do not equate16 sides with proven16 human LAN QA.
-* Template RMC AAAllRMC retains320,384,448,512,576,640 and adds768/1024 square maps;
-  adds optional playable side09..side16 definitions and corresponding labels.
-  Added768 recommends8..12 sides;1024 recommends12..16. Stock staging defaults and
-  campaign/strategic templates were not rewritten by that data modification.
-* Gameplay camera maximum changes native float1.4 ->2.1 (1.5x maximum distance).
-  Min0.7/default1.0 and separate editor/strategic ranges remain native. End/Home
-  and the original wheel/key routes are retained. This is an executable change,
-  not a value recoverable from the stock asset catalog alone.
-* Tactical W/A/S/D joins the original arrow camera controls. Displaced tactical
-  actions move to Alt+the same letter: exactly81 insertions across three action
-  profiles (standard76, visual4, visual_dvorak1). Menu/file-dialog and custom
-  strategic hotkeys remain original; strategic A/D must not be remapped.
-* The later input repair preserves owned, still-held directions across transient
-  native clear/right-click activity. Text/modal/focus/MetaGame guards remain.
-  Native sequence tests cover this; sustained held-key plus right-click was not
-  substantiated by the old GUI tap-only tests. Do not relabel that as live proof.
-* Native simulation remains16 game ticks/second. Expanded transport priorities
-  and larger file-transfer packets do not change game speed or simulation rate.
+* EconomyLimitedResourceMax rises from 20 to 100 in Game/SVars_AA.tgi.
+  This changes capacity. Players still need HQs to earn regiment slots,
+  and attachment limits and prices still apply.
+* Special/Things/thing_start_location.tgi raises building_limit_provided
+  from 20 to 100 at the start location.
+* KingdomsMax rises from 8 to 16. MultiplayerMaxNumPlayers and Broadband
+  maxplayers rise from 12 to 16. Modem stays at 4. Observers use connection
+  capacity. Separate tests are needed to establish support for 16 people
+  in a LAN game.
+* AAAllRMC retains square maps of 320, 384, 448, 512, 576 and 640 units,
+  adds 768 and 1024, and offers optional side09 through side16. Recommended
+  ranges are 8 to 12 sides for 768 and 12 to 16 for 1024. Staging defaults,
+  campaign templates and strategic templates keep their previous values.
+* Maximum gameplay zoom distance increases from 1.4 to 2.1. Minimum 0.7,
+  default 1.0, editor and strategic camera ranges, End/Home and mouse-wheel
+  controls remain unchanged. Check the camera separately from rule data.
+* W/A/S/D pan the tactical camera alongside the arrow keys. Alt plus the
+  same letter takes over displaced tactical actions. This affected 81
+  bindings across standard (76), visual (4) and visual_dvorak (1).
+  Menu, file-dialog and strategic hotkeys stay unchanged, including
+  strategic A and D.
+* A held direction should remain active across a right-click. Text entry,
+  modal dialogs, focus and strategic-mode guards still apply. Input
+  sequence tests covered this case. The old GUI tests tapped keys and
+  did not verify holding a direction while right-clicking.
+* Simulation speed remains 16 game ticks per second. Transport priorities
+  and larger transfer packets do not change the simulation rate.
 
-Other active Data changes
+Other changes in Expanded 14
 
-AVars_ClientCadence.tgi adds NetworkBroadcastUseMoreBandwidthThreshold=0
-(compiled stock2). Native fresh-history/file-ready priority and exact-block-tail
-repairs are also needed; that one flag alone was historically insufficient.
+AVars_ClientCadence.tgi sets NetworkBroadcastUseMoreBandwidthThreshold to 0
+(stock 2). Checking that value alone cannot verify timely packet history,
+file readiness or correct transfers when the file ends on a block boundary.
 
-AVars_version.tgi omits four startup-logo definitions while retaining their
-video archives and all campaign/menu videos. It also redirects legacy stats/map
-endpoints to OpenSpy and sets unavailable rank URL to typed null.
-AVars_Locale.tgi uses account.openspy.net and typed null for the obsolete MOTD.
-Login UI/localization identifies free unranked OpenSpy; native endpoint/catalog
-logic is a separate patch. The preserved evidence does not certify end-to-end
-Internet authentication/hosting/joining. Do not fabricate those services in Rust.
+AVars_version.tgi omits four startup logos but keeps the video archives
+and campaign and menu videos. It directs legacy statistics and map services
+to OpenSpy and disables the unavailable rank URL. AVars_Locale.tgi sets
+account.openspy.net and disables the obsolete message of the day. The
+login screen describes free, unranked OpenSpy play. These checks did not
+verify Internet authentication, hosting or joining a session end to end.
 
-Five font TGIs replace16 GulimChe references with Malgun Gothic. Latin A&A/Arial
-references remain. The native cmap and pixel-font/DPI fixes are executable logic.
-The options UI adds a Fullscreen checkbox and localized instructions; native
-preview/confirm/timeout/Cancel/persistence logic supplies its behavior.
+Five font files replace 16 GulimChe references with Malgun Gothic. Latin
+A&A and Arial references remain. Check glyphs, font sizing and DPI on screen.
+The Fullscreen option includes localized instructions. Verify preview,
+confirmation, timeout, cancellation and persistence separately.
 
-UVars_Restored.tgi applies initial1024x768 windowed display configuration before
-renderer creation and enables RendererMultithreaded. User UVars load later and
-override display choices. Initial defaults are not existing user preferences.
+UVars_Restored.tgi starts with a 1024 by 768 window and enables
+RendererMultithreaded. Later user preferences override these defaults.
+Expanded 14 removes the HD artwork pack and its mode selector. The standard
+High Detail Textures and terrain options remain available.
 
-HD artwork is completely retired in v14: no HDArt payload and no added HD mode
-control or loading hook. Original High Detail Textures/terrain options remain
-stock settings and are not an optional enhanced texture pack.
+The old package changed dgVoodoo.conf's VRAM setting from 256 to 2048
+and used D3D11 feature level 11.0 for D3D9 rendering. These settings and
+the old process's 4 GiB address limit do not determine game rules. Compare
+artwork, layout, effects, controls and gameplay separately.
 
-Native-only preservation evidence
-The ledger pins accepted source proposals for zoom, repaired WASD, text-reset
-dependency rebuilding, Original-only retirement, fullscreen, DPI, LAN discovery
-and OpenSpy. Earlier file-transfer/history fixes and profile isolation remain
-inside the exact accepted native image. A Rust implementation must recreate
-the intended behavior safely. Check pointer safety and compare the actual
-behavior before claiming a match. A matching menu alone is insufficient.
+Using the historical baseline
 
-dgVoodoo.conf changes only VRAM256 ->2048 from v13. D3D9 is translated to D3D11
-FL11.0 in that old native package. These are renderer implementation settings,
-not combat/economy rules. A new64-bit Rust renderer may use modern GPU APIs;
-matching original artwork, layouts, effects and gameplay still needs validation.
-LAA/up-to4GiB old-process address-space allowance is not a gameplay mechanic.
+1. Start with verified archive members from your own installation.
+2. Replace the 18 matching files in full and add the five new files listed
+   below. Preserve resource paths, load order and template inheritance.
+3. Check the resulting rules against the v14 ledger. An asset preview alone
+   cannot validate resource, unit, nation or economy settings. The historical
+   aa-simulation tests exercise caps of 20 and 100 to cover both profiles.
+4. Test zoom, held keys, text reset, fullscreen, DPI, LAN discovery, file
+   transfers and online play separately from the data checks.
+5. Keep credentials, preferences and saves separate. Reading the rules
+   does not establish RSG save compatibility.
 
-Loading policy for a future Rust rules catalog
-1. Read verified original archive members.
-2. Replace matching file bytes with the exact declared v14 loose Data files and
-   add the five declared new files, respecting native resource paths/stages.
-3. Parse inherited templates and native ordering. Do not merge independently
-   named fields as a substitute for whole-file replacement or native inheritance.
-4. Apply independently ported native behavior (zoom/input/transport/UI lifecycle)
-   using its own evidence/tests; the Data overlay does not implement it.
-5. Keep user preferences and saves separate; do not import credentials or claim
-   native RSG compatibility before that decoder/state graph is actually ported.
-
-Current aa-assets loads original terrain/placements/static converted models and
-textures, not gameplay resource/unit/nation/economy rules. That viewer path does
-not itself reset the rule baseline, but a future rule loader must use this ledger.
-Current aa-simulation exposes an explicit provider maximum; v14 callers must
-eventually supply100. Its tests include20 and100 because native arithmetic is
-tested independently of profile selection. The default16Hz evidence is shared.
-
-Current implementation remains a foundation. See PARITY.txt for missing native
-systems. There is no claim that the complete v14 game has already been rebuilt.
+See docs/PARITY.txt for the scope and limitations of the historical checks.
 
 Exact loose Data identity appendix (full SHA256; stock absent means addition)
 

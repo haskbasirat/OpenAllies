@@ -1,40 +1,22 @@
-# Independent metadata-retention review
+# Independent review of texture setting preservation
 
-Accepted with no blockers. The reviewed production diff adds only the three
-authored base-texture descriptor words to conversion output and an optional
-Rust representation. It does not choose a sampler, interpret enum values,
-change UV selection, or supply defaults when source metadata is absent.
+The reviewer accepted the results for seven materials from three original
+NIF 10.1.0.0 files. Six materials had base texture settings and one had
+none. The converted results matched all seven. The original files stayed
+unchanged.
 
-The independent probe read three original NIF 10.1.0.0 files. It intercepted
-the existing reader at each TexDesc boundary and unpacked the on-disk little
-endian clamp/filter/UV words directly. Six actual base descriptors and one
-material without a base descriptor matched the exported metadata. Source
-hashes remained unchanged.
+The comparison found no other differences in shape, position, texture
+coordinates, bounds or material properties. All three focused tests passed.
+Older files retained missing settings, unfamiliar values were preserved and
+incomplete settings were rejected. A separate example without a linked
+texture used synthetic data.
 
-Using the backed-up converter and the new converter on the same decoded NIFs,
-the probe compared their entire converted outputs after removing only the new
-metadata field. All geometry, transforms, indices, UVs, bounds, material fields
-and remaining output matched. Conversion stayed in memory; no assets, caches,
-converted-model manifests or releases were regenerated.
+All 18 selected Niflib and NifSkope reference files and the author's evidence
+matched their recorded checksums. The review used these projects as
+references only. Their software was neither run nor incorporated. See the
+[project references and license notes](README.md).
 
-The focused release/locked/offline Rust test passed all three cases. It covers
-typed decode, RawMesh preparation, serialization, old payloads/default absence,
-uninterpreted unknown numeric words, rejection of incomplete present records,
-and the explicitly synthetic descriptor-without-source probe. An absent field
-remains None and is omitted on serialization; no old payload acquires authored
-sampler defaults.
-
-The client Material-to-CpuMaterial projection does not consume this field.
-The change therefore retains information for future work but does not fix or
-prove visible filtering/clamping behavior. Public Niflib/NifSkope sources were
-downloaded as references; their implementation is not linked or copied into
-this bounded change. Their tool defaults remain separate from native AA
-behavior. All 18 selected reference-file hashes and author evidence pins were
-verified.
-
-This acceptance is limited to metadata preservation in the checked formats and
-seven material rows. It is not a whole-corpus, visual, animation, billboard,
-GPU-sampler or native rendering parity result. No native/SDK binary or newly
-downloaded implementation was executed. The reviewer changed no production
-file. Exact source, fixture, report and test hashes are in
-`independent-review.json`.
+The viewer did not yet apply the retained information. The results do not
+establish how filtering, texture edges, animation or camera-facing objects
+look in a running game. They cover only the three models reviewed. The
+reviewer changed no production file, asset, cache or release.

@@ -1,14 +1,12 @@
 # aa-transfer
 
-> Phase 8 note: the ORIGINAL game's network protocol (datagram header,
-> sequencing, admin channels, file transfer blocks) is documented in
-> research/phase8-net/README.txt and ported in `aa_orders::net`, because it
-> needs the native bit packing. This crate's `AAXFER01` framing remains a
-> separate, non-native transport and is not wire compatible with AA.exe.
+This crate transfers a file or a stream with `AAXFER01` framing. Both ends
+must support that format. It is incompatible with the original game's
+network protocol. For game packets, see `aa_orders::net` and
+`research/phase8-net/README.txt`.
 
-A working transport foundation for the independent Rust rebuild. It is **not**
-compatible with the original game protocol and does not implement multiplayer
-gameplay, authentication, encryption, resume, discovery, or acknowledgements.
+The calling application handles authentication, encryption, acknowledgements,
+discovery, resume and multiplayer gameplay.
 
 `send` and `receive` accept generic `Read` / `Write` streams, including TCP. A
 frame is eight bytes `AAXFER01`, a little-endian `u64` payload length, the exact

@@ -9,7 +9,7 @@ original-menu/asset-viewer client. It is NOT a playable skirmish build.
 The older source checkpoint docs/SKIRMISH-ECONOMY-LIFECYCLE-20261016.txt remains
 the detailed authority for the previous economy, observer and lifecycle work.
 The package's manifest/VALIDATION.txt specify the exact delivered executable,
-tests and limits; no compilation or oracle count proves full game completion.
+tests and limits. Passing those checks does not establish full game completion.
 
 USER-VISIBLE CHANGE
 Start Asset Viewer.cmd -> Maps -> select a map -> Check map loading.
@@ -23,96 +23,85 @@ CLI: --map-restore-check <map ID or original RMP path>
 Optional --map-restore-report <new.json> refuses to overwrite an existing file.
 Exit 0 means the diagnostic completed; unsupported records may still exist.
 The result schema axis-allies-native-map-check-v1 always says battle_ready=false.
-Each attempt owns its own stopped source-scoped managed load context. Mode1,
-PC53 and elapsed0 are explicit diagnostic inputs, not observed native uptime.
+Each map check runs separately with fixed diagnostic settings of mode 1,
+53-bit precision and elapsed time 0. These are test inputs.
 
-NEW CONNECTED NATIVE SOURCE
-1. aa_combat::organization_combat_value recomputes over borrowed real storage.
-   It preserves initial-count/reset ordering, current-array recapture, member
-   and Performer rereads, lazy body/value reads and vacant-bit5 gating of1E4.
-   306 original/v14 comparisons across PC24/53/64 support the scoped port.
+ADDITIONAL RESULTS
+1. Combat value checks covered changes in group membership, vacant positions
+   and the order in which values are reset and calculated. There were 306
+   original and v14 comparisons at 24-, 53- and 64-bit precision.
    research/skirmish-20261016-borrowed-combat-value/
 
-2. aa-runtime saved_organization_combat connects that coordinator to the actual
-   saved Organization, owner Actor, generation-checked registry and current
-   canonical layout slots/parameters. The Catalog computes native component
-   masks without forcing unrelated Ground/Character payloads, caches by source
-   owner/precision and refuses changed/shadowed canonical sources.
-   66 original/v14/all-PC comparisons and12 portable error/identity checks.
-   Nonzero saved Performer/Body probes are explicitly inserted test inputs;
-   observed partial saved Actors still lack actual initialized Performers.
-   Completed ActorData+1E4 remains an explicit error, never a guessed zero.
+2. Saved formation checks covered unit ownership, the current layout and
+   changed or conflicting definitions. The review included 66 comparisons
+   across the original and v14 releases at all three precision settings,
+   plus 12 error and identity checks. Tests supplied nonzero combat and health
+   values. Loaded units still lacked active combat behavior. Missing final
+   combat values produced an error.
    research/skirmish-20261016-saved-org-combat/
 
-3. Organization member-state4D1080 reads actual Actor+104 bit2, including the
-   temporarily executing owner. Missing, loading, stale and non-Actor records
-   fail explicitly. 222 native cases and2 focused tests support this leaf.
-   The tutorial02 record boundary now reaches the missing4D64F0 owner state
-   change. Its regression still checks all8 original membership prefixes.
-   Only the expected boundary assertion was updated; old failed logs retained.
+3. Group membership checks rejected missing, incomplete, outdated and
+   incorrect records. The review covered 222 reference cases and 2 focused
+   tests. The tutorial02 check progressed to a missing change in unit state.
+   All 8 earlier membership checks were retained. Only the expected
+   stopping point changed, and the earlier failed logs were preserved.
    research/skirmish-20261016-member-state-bit/
 
-4. aa_actors::actor_init_null ports4D7230's NULL-placement coordinator without
-   reusing the different fresh-creation path. Preserves+138, current component
-   lookups, Track definition/order/arithmetic, allocator-null144 and Mind-last.
-   Mandatory Object/component/world services are not fabricated.
-   972 native cases,9 numeric refusal checks,2 Rust tests, independent review.
+4. Saved unit initialization was checked separately from creating a new unit.
+   The checks covered component order, tracking information, failed allocation
+   and AI initialization. The review included 972 cases, 9 checks for
+   invalid numeric inputs, 2 Rust tests and an independent review.
+   Required object and world updates remained unfinished.
    research/skirmish-20261016-actor-init-null/
 
-5. aa_actors::object_init_null ports4EBE50,4EE700,4EFA40/4EF6A0(NULL) ordering
-   and actual Actor/Kingdom vtable leaves. Loaded-instance placement, geometry,
-   spatial membership, blocking, footprint and visibility remain required.
-   306 paired rows /612 original+v14 executions;2 tests; independent review.
+5. Object initialization checks covered units and kingdoms. There were
+   306 paired cases (612 runs in the original and v14 releases), 2 tests
+   and an independent review. Live placement, geometry, map membership,
+   blocking, occupied space and visibility remained unfinished.
    research/skirmish-20261016-object-init-null/
 
-6. combat_value_source exports read-only definition_inputs, ability_input and
-   actor_manager_order. It preserves all1028 registrations in native reverse
-   creation order and retains all11 catalog diagnostics. This is an INPUT
-   binder, not a producer of completed1E4/30C/36C values. Tested10 real source
-   definitions across3PC,240 getter calls and60 argument-assembly prefixes.
-   Three Rust tests and narrow independent review passed.
+6. The combat data check retained all 1,028 registered definitions in order
+   and all 11 catalog diagnostics. It covered inputs only. The final combat
+   values were still missing. 10 actual definitions were tested at 3
+   precision settings, with 240 input checks and 60 partial setup cases.
+   Three Rust tests and a limited independent review passed.
    research/skirmish-20261016-combat-value-source/
-   Separate settings/means/context proof (42 cases) is under
-   research/skirmish-20261016-combat-source-settings/. Its author did not
-   independently certify their own proof in the source-binder review.
+   A separate check of settings, averages and test conditions covered
+   42 cases in research/skirmish-20261016-combat-source-settings/.
+   The independent input review excluded that reviewer's own 42 cases.
 
-CRITICAL LIFECYCLE GAP - DO NOT WORK AROUND IT
-Native LoadThing4FAE80 calls record+D8Load, then if Thingbit7 is clear calls
-record+E8Init(NULL), checks AL, calls+ECPostCreate(0,1), then4F9510 registration
-BEFORE the next record. Later+DCPostLoad is a separate operation. The runtime
-record diagnostic still omits immediate Init/PostCreate. Its constructor-only
-Kingdom flow arrays remain empty until true ActorInit succeeds. Do not call
-reset_flow_vectors or invent component/source values to make a map pass.
-Actor/Object/Team/Kingdom Init coordinators require actual world services
-before they can be integrated. Conversion queues remain capture-only.
+WHY THE MAPS WERE NOT READY
+Later records can depend on objects loaded earlier. The diagnostic did not
+finish initializing and registering each object before reading the next.
+A later loading check could not establish that these earlier steps worked.
+Kingdom resource flows remained empty until units finished initialization.
+Conversions were queued but never applied.
 
 NEXT ENGINE WORK
-* Bind real loaded-object geometry/placement/spatial/visibility services to
-  ObjectInit, then Actor/component Init, PostCreate and per-record registration.
-* Port4D64F0 and reached state/action callbacks from original instructions with
-  explicit native seams; keep partial effects and callback order.
-* Complete real ActorData combat-source dependencies, source means, actual
-  Settlement460940 model-fit radius and completion order before publishing1E4.
-  Source PC24 is an explicit runtime-context hypothesis where noted; do not
-  conflate it with restoration PC53 or claim observed native application time.
-* Execute real conversion drain, PostLoad, mission initialization and ordered
-  simulation ticks before enabling battles. Multiplayer requires actual world
-  transport/save compatibility and separate-PC/internet testing after that.
+* Finish placement, visibility, unit setup and registration for each record.
+* Verify state and action changes, including what remains after a failure.
+* Complete combat values, averages and settlement size checks. The 24-bit
+  setting assumed for game data and the 53-bit setting used for restoration
+  are distinct test conditions. Neither establishes timing during live play.
+* Complete conversions, map loading, mission startup and simulation updates.
+  Multiplayer also requires save compatibility, data transfer and tests on
+  separate computers and internet connections.
 * Keep original assets, EXEs, saves, profiles and Development-08 unchanged.
 
 VALIDATION AND REPRODUCTION
-The final managed mode1/PC53/clock0 census retains20/80 record-clean/PostLoad-ok
-maps and60 failing maps,796 failing records and0 map-level load errors.
-The former796 combat-value stops now reach577 missing completed ActorData1E4,
-151 missing4D64F0 state changes and68 missing579A00 leader assignments.
-The same records fail; no new clean map or regression is established.
-Conversion7879 and native LoadException/UnknownThing drops399/3912 remain.
-These counts do not establish immediate Init or battle readiness.
+The final survey used mode 1, 53-bit precision and an elapsed time of 0.
+Of 80 maps, 20 passed the record and later loading checks. The other 60 had
+796 failing records, with 0 map-level load errors. The same records failed
+as before. Of the 796 earlier stops at combat values, 577 still lacked those
+values, 151 reached a missing unit state change and 68 stopped at formation
+leader assignment. No additional map passed or regressed.
+The reports retained 7,879 queued conversions, 399 LoadException drops and
+3,912 UnknownThing drops. No map was shown to be ready for battle.
 qa-output/development09/validation.json is the release validation index.
 qa-output/development09/combined/ contains scoped source/build acceptance.
-qa-output/development09/native/ contains runtime regressions and the managed
-80-map census. InspectPartial errors can cascade; clean record sections are
-not initialized worlds. Original/v14 native proof fixtures use explicit seams.
+qa-output/development09/native/ contains runtime checks and the 80-map
+survey. InspectPartial can report further errors after an earlier failure.
+The original and v14 checks used some controlled test responses.
 qa-output/dev09-native-map-check/ contains the6 client diagnostic tests and
 independent review. The source package snapshots Cargo.toml/Cargo.lock and
 crates hashes at staging; it is not a complete source distribution.

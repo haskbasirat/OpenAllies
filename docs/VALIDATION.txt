@@ -19,9 +19,9 @@ Passed
   pixel-identical (mean absolute channel difference 0.487/255 in this sample).
 - Scoped GPU validation error capture; a rejected scene upload leaves the
   previous scene/statistics intact. Real GPU out-of-memory was not induced.
-- Original x86 oracle: 217 cases for narrow RNG/clock/provider primitives,
-  plus 21 independent native terrain-height-query cases. Simulation laboratory
-  snapshots/receipts match across one, two, four and eight worker threads.
+- Reference checks covered 217 random number, clock and related input cases
+  and 21 independent terrain height cases. The simulation results matched
+  across one, two, four and eight worker threads.
 - All 23 accepted v14 loose-data overlays verified by size/hash. Exact expanded
   cap/side/map declarations checked. TGI corpus: 1,834 parsed, 13 explicit errors.
 - Streaming transfer: exact bytes/checksum over local ephemeral TCP, including

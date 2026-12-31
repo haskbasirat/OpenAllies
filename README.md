@@ -96,7 +96,6 @@ The launcher:
 - [How we check gameplay](#how-we-check-gameplay)
 - [Project status](#project-status)
 - [Matching the original](#matching-the-original)
-- [Architecture](#architecture)
 - [Building and running](#building-and-running)
 - [Repository layout](#repository-layout)
 - [Contributing](#contributing)
@@ -160,7 +159,7 @@ See the [comparison plan and rating criteria](docs/parity-plan.md) and
 | Original .RSG battle saves | 🚧 | Three tests failed when reopening a rewritten save. Import and export remain unavailable. |
 | Cross-platform testing | 🚧 | Gameplay on ARM64 and macOS still needs testing, as do full Internet matches between computers. |
 
-Each system lists the behaviours still to be compared with the original game; dated progress notes live in [`HANDOFF.txt`](HANDOFF.txt) and [`docs/`](docs/).
+See the [gameplay comparison checklist](docs/NATIVE-PORT-RULES.md) and [dated test reports](docs/) for the scope of each check.
 
 ## Matching the original
 
@@ -285,29 +284,6 @@ For other scenarios, set `AA_FRAME_PROFILE` to a new CSV path before launching. 
 | `(2v2)Comrades` (combat) | `151 / 951` (tick 2,584) | **`234 / 951` (tick 3,995)** | **`+1,411` ticks** |
 | `Saved battle` (`F36`) | `1 / 3,204` (tick 19) | **`11 / 3,204` (tick 235); `91 / 91` sampled ticks, 8/8 lanes `0` diffs** | **`+216` ticks, 8/8 lanes exact** |
 
-## Architecture
-
-A Cargo workspace of focused crates, roughly bottom to top:
-
-| Crate | Purpose |
-|---|---|
-| `aa-formats`, `aa-assets`, `aa-resources` | Readers for the original archives and formats (including the Gamebryo NIF reader); asset access |
-| `aa-rules` | The original TGI rules language and the native data-loading order |
-| `aa-mapworld` | Original map loading |
-| `aa-play` | **The playable battle:** game data, maps, custom setup, economy, recruiting, supply, movement, combat, morale, the computer opponent, the random map generator |
-| `aa-bevy` | **The game application** uses Bevy 0.20.1 for menus, the HUD, camera, selection, orders, battle rendering and effects. It has its own Cargo workspace. |
-| `aa-ui` | Menus and HUD elements that use the layout files in your game folder |
-| `aa-animation` | Original model animation playback |
-| `aa-numeric`, `aa-trig` | Arithmetic and trigonometry for repeatable simulation results |
-| `aa-world`, `aa-simulation`, `aa-runtime` | World state, update queues and simulation scheduling |
-| `aa-actors`, `aa-body`, `aa-combat`, `aa-movement`, `aa-navigation`, `aa-spatial`, `aa-heightfield`, `aa-zones`, `aa-mind`, `aa-economy`, `aa-production`, `aa-triggers` | Units, combat, movement, AI, production and scenario events |
-| `aa-orders`, `aa-transfer`, `aa-netcode` | Player commands and the multiplayer protocol |
-| `aa-eos` | Online play through Epic Online Services: sign-in, lobbies and a datagram link; the SDK is loaded at run time. Its own Cargo workspace |
-| `aa-metagame` | The World War II strategic mode |
-| `aa-editor` | The editor, from its first piece: the map file writer and the original's zlib 1.1.4 deflater |
-| `aa-parity` | Films: reading, playing and recording them, and comparing a replay with the original |
-| `aa-client` | The earlier wgpu client and asset viewer |
-
 ## Building and running
 
 **Requirements**
@@ -345,7 +321,7 @@ cargo test -p aa-play --release
 crates/      the Rust workspace
 docs/        design notes, test plans, progress records, screenshots
 research/    comparison scripts, test cases and results
-HANDOFF.txt  running continuation log for developers
+HANDOFF.txt  earlier project milestones
 ```
 
 ## Contributing

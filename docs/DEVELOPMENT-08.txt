@@ -30,12 +30,10 @@ not mean every original graphics, network or gameplay option is connected to
 an implemented runtime. Read VALIDATION.txt for this exact build's checks.
 
 NEW ENGINE WORK AND ITS LIMITS
-Additional original-machine-code ports and regression repairs exist in the
-source workspace, including runtime restoration and metagame systems. They
-are not connected as a playable game mode in this client. Do not interpret
-backend tests or a rendered map as proof of a complete match or original-game
-parity. Remaining animation, lighting, water, shadows and renderer parity gaps
-also remain under development.
+Additional checks and fixes covered restoring saved game data and strategic
+campaign systems. These features are not available as playable modes in this
+client. The tests and rendered maps do not establish that a full match works.
+Animation, lighting, water, shadows and other visual differences remain open.
 
 ASSET REQUIREMENTS
 Keep this release folder inside the existing Axis & Allies installation and

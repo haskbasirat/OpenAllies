@@ -5,63 +5,55 @@ The existing asset browser, model/material corrections, terrain orientation and
 animation coverage are preserved. This pass primarily advances simulation code.
 The original game, saves, profiles and previous release folders are unchanged.
 
-Native actor identity and lifecycle
-aa-actors implements the original generation-bearing GTID registry: allocation,
-saved-ID registration, invalidation, stale-reference checking and ordered
-iteration. It also implements the31 component slots, dependencies and exact
-create/existing/post-initialize order; Mind is deliberately initialized last.
-It does not infer component masks from authored child names or convert map
-placement IDs into live GTIDs. Full definition evaluation, actor construction,
-owner publication and spatial registration remain required.
+Unit identity and initialization
+Tests covered assigning and restoring unit IDs, detecting outdated references
+and keeping units in the expected order. They also covered dependencies
+among 31 components and checked that AI initialized last. A map placement
+ID alone does not identify a live unit. Full definition evaluation, creating
+units and registering their owners and positions remain unfinished.
 
 Health and healing
-aa-body ports bounded health/max-health updates, ordinary healing, threshold
-effects and death dispatch with synchronous required callbacks and native
-rereads. Linked-body propagation and damage-converting healers are explicit
-unsupported branches. Weapons, armor, projectiles, capture, kill credit and
-the full death lifecycle are not implemented by this component.
+Health checks covered current and maximum health, ordinary healing, threshold
+effects and the start of death handling. Linked health changes and healers
+that convert damage remain unsupported. These checks exclude weapons, armor,
+projectiles, capture, kill credit and the full sequence after death.
 
 Ground movement and turning
-aa-movement ports begin/stop motion and ground-step ordering: turn, accelerate,
-terrain speed cap, destination crossing, target range, collision callback,
-position commit and Mind/Character notifications. Acceleration delta remains
-distinct from the world's turn/displacement delta. Actual collision, route
-solving, terrain height and spatial commits must be supplied by the native-
-compatible world. Falling/aircraft paths and the outer scheduler remain absent.
+Ground movement checks covered starting, stopping, turning, accelerating,
+terrain speed limits, passing a destination and reaching a target. They also
+checked when position changes and notifications occur. Collision detection,
+route selection, terrain height and movement on a live map still require
+separate work. Falling, aircraft and scheduling remain outside these tests.
 
-aa-trig preserves the4096-entry original sine/cosine tables and quantized
-rotation, using explicit x87 precision and native stores. Signed angle uses a
-small isolated x86_64 x87 block that restores the calling thread's FP state.
-The concrete ground-step adapter only enables PC53, whose native CRT angle
-branch is independent of inherited precision flags. Other modes require more
-status tracking in the preceding movement arithmetic; no global PC default is
-assumed. Standalone angle/rotation functions have separate precision contracts.
+Checks covered the 4,096 direction entries and rotations. Full ground steps
+were supported only at 53-bit precision. Standalone angle and rotation tests
+covered additional settings. These checks establish no default precision
+for a running game.
 
-The original tiny-negative-angle lookup can read index4096 outside its table.
-Rust reports that unsupported access rather than reproducing undefined memory
-contents. Nonfinite, malformed or unrepresentable inputs are also checked.
+A very small negative angle could select entry 4,096, outside the valid
+range. The build reports an error for that case. It also checks for
+nonfinite, malformed or unrepresentable inputs.
 
 Commands and random numbers
-The full357-entry command registration order is recovered, preserving duplicate
-names as distinct ordinals. Explicit actor-move request47 and decree66 decode
-their complete UTF-16 selector and three raw words. Process guards and command5
-delivery are reproduced with required actor callbacks. Other355 payloads are
-explicit errors. This is not a full normal right-click command implementation.
+The review recorded 357 command registrations, retaining separate entries
+for duplicate names. The build could read the movement request (47) and
+decree (66), including UTF-16 text selectors and three values per message.
+Tests also covered when command 5 could be delivered. The remaining 355
+command formats produced explicit errors.
 
-Command5 must pass through the native component/UAI path and path-node producer
-before it starts Mover. Directly connecting a packet to a straight walk would
-change gameplay, so this release does not make that connection.
+A move request still needed a unit decision and a valid route before
+movement could start. Right-click movement was unavailable in this build.
 
-NativeRng now distinguishes raw state restoration from native seed mixing.
-Bounded modulo draws and unsigned-to-binary32 conversion preserve separately
-rounded native operations, including PC24 behavior. RNG ownership, seed sources
-and authoritative draw order are still missing.
+Random number checks distinguished restoring a saved sequence from starting
+one with a seed. They covered bounded draws and rounding to 32-bit values,
+including 24-bit precision. The actual seed sources, ownership of sequences
+and order of draws during play remained unverified.
 
 Executable integration and acceptance
---mechanics-check runs a small embedded set of original-instruction samples
-before asset discovery. It compares output state and callback traces and emits
-JSON with its scope. Its diagnostic actor/world callbacks are clearly labeled;
-passing it does not establish an actual match, save or multiplayer session.
+--mechanics-check runs a small set of reference cases before asset discovery.
+It reports the resulting state and sequence of events in JSON. The checks
+use controlled unit and world responses. Passing them does not establish
+that a match, save or multiplayer session works.
 The wider source tests and independent review reports carry the full coverage.
 See VALIDATION-04.txt for the exact final build checks.
 

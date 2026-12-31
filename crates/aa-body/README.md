@@ -1,78 +1,67 @@
 # aa-body
 
-Original-instruction-backed BodyComponent health, damage sequencing and corpse
-initialization. This is not a completed combat world or death/ownership system.
+Use this crate to update health, apply damage and start the death sequence.
+The world supplies actor relationships, terrain, ownership and scheduling.
+`aa-combat` handles weapon and armour calculations before damage reaches
+the body.
 
-Implemented native boundaries:
+## Health
 
-- `from_resolved`: body field initialization from561960 after the actor base
-  constructor and derived maximum-health/defense getters supplied their values.
-- `set_health`:561E50 clamp, unchanged-value early return, optional actor stance
-  refresh, disabled-state request, all four health-condition comparisons, first
-  matching health-effect trigger, and newly-full recovery callback.
-- `set_health_and_maximum`:562200 with the original0.0001 maximum lower bound.
-- `update_resolved_maximum`:561D40 with the actual intermediate binary32 ratio
-  store and original below-one early return. This accepts the binary32 derived
-  getter result of the null-kingdom path, not an unverified authored field.
-- `heal_plain`:562BA0 ordinary-healer branch, including notification before
-  adding health and the world-time read after setter callbacks.
-- `check_death`:561C20 dispatch order. The host owns actor destruction semantics.
-- `sink_fraction_f32`:5617E0 observed through a binary32 caller store; elapsed
-  time, rot delay and actual sink duration are inputs. Progress is not capped1.
-- `set_health_from_source`:561E50 linked setter dispatch and directional health
-  effects. The host resolves the source and extended derived maximum at their
-  native read points; XY is normalized/scaled while Z remains the raw difference.
-- `damage::deal_damage`:5625C0 damage propagation, modifier multiplication,
-  damage history, health subtraction, component responses, capture-health and
-  death queue selection in original order. Every world service is required.
-- `dying::start_dying`:562380 ability lifetime, corpse timestamp, terrain-adjusted
-  sink duration, decay scheduling and allegiance-removal order.
-- `credit::credit_kill`:4D57C0 credit eligibility, native classifications,
-  ordinary/relative statistics, notifications, experience amount and reward
-  callback order. Cached identities and post-callback rereads are preserved.
-- `experience::actor_value`:4D01E0(actor,0) extended component-value aggregation.
-- `experience_amounts`:571820 value ratio and its callers571960 (kill),
-  5719E0 (capture),5718E0 (rout) and5718B0 (engagement); phase8 oracle
-  research/phase8-combat/native-experience-amount-fixtures.json.
-- `credit::World::add_statistic`: kingdom statistics are written only through
-  this callback, bound to aa-economy's single `Statistics` (`add_score`).
-- `experience::award`:4CE770 and578710 member/leader routing, including fresh
-  regiment length/member reads and the current experience component after a
-  leader callback. Actual promotion application571A60 remains required.
+- `from_resolved` initializes a body from the actor's resolved maximum health
+  and defence after base construction.
+- `set_health` clamps the value and returns early if it is unchanged.
+  It can request a stance refresh or disabled state, checks four health
+  conditions, triggers the first matching effect and reports full recovery.
+- `set_health_and_maximum` keeps maximum health at or above 0.0001.
+  `update_resolved_maximum` uses the derived value for an actor without a
+  kingdom, preserves the binary32 ratio and returns early below one.
+- `set_health_from_source` handles linked bodies and directional effects.
+  The host resolves the source and derived maximum when requested. The
+  direction uses normalized, scaled XY and the unscaled Z difference.
+- `heal_plain` notifies the host before adding health and reads world time
+  after the setter callbacks. It rejects damage-converting healers.
 
-All scalar fields use exact binary32 bits. Every arithmetic operation chooses
-an explicit `aa_numeric::Precision`; no process-wide FPU default is assumed.
-The full original x86 routines execute in isolated fixtures with no game
-process or file mutation. Host leaves are recorded seams, and selected fixtures
-mutate state inside callbacks to test the original reread/order behavior.
+## Damage, death and rewards
 
-`Host` callbacks are **synchronous**. A host may mutate body and environment.
-Failures are nontransactional: prior health changes and callback side effects
-remain, so a caller must not automatically retry. Events identify actual native
-call boundaries; emitting them alone does not implement stance, actor-state,
-effects, recovery, death abilities, scheduling, or removal.
+- `damage::deal_damage` propagates damage, applies modifiers, records
+  history, subtracts health and invokes component responses in order.
+  The world supplies linked bodies, wall and ability effects, modifier
+  context, capture eligibility and transfer, and the death queue.
+- `check_death` dispatches the death checks. The host owns destruction.
+  `dying::start_dying` handles ability lifetime, corpse time, terrain-based
+  sinking, decay scheduling and allegiance removal.
+- `sink_fraction_f32` takes elapsed time, rot delay and sink duration.
+  Progress can exceed 1.
+- `credit::credit_kill` checks eligibility and classification, updates
+  ordinary and relative statistics, and orders notifications and rewards.
+  Connect `credit::World::add_statistic` to `aa-economy`'s
+  `Statistics::add_score` so the kingdom has a single statistics owner.
+- Bind the actor-value callback to `experience::actor_value` with live
+  component data. `experience_amounts` calculates awards for kills,
+  captures, routs and engagements. Route awards through `experience::award`
+  with current organization and actor data. It rechecks membership and
+  experience after leader callbacks.
 
-The domain is finite values and positive current maximum. Plain helpers retain
-their no-linked/no-attacker contract. The new source-aware setter and damage
-entry dispatch linked bodies through required host operations. The plain healer
-still rejects damage-converting healers. NaN/infinity, unsupported arithmetic,
-missing host services and invalid callback state reject; there are no inferred
-defaults or automatic retries.
+The host still applies rewards, promotions, effects and resource losses.
+It also provides timers, queues, save serialization and actor removal.
 
-The actual graph, organization/wall/ability effects, modifier context, capture
-eligibility and transfer, terrain service, ownership, timers and death queues
-must come from the world runtime. Upstream weapon/armor derivation is provided
-separately by aa-combat. Actual reward application, promotions, resource loss
-and save serialization remain world dependencies.
-The damage operation is not a substitute for those services.
+## Integration and tests
 
-Phase6 source windows, callback contracts, arithmetic/store details and evidence:
-`research/phase6-combat/README.txt`.
-Credit and experience scope/evidence are under `research/phase6-credit` and
-`research/phase6-experience` respectively. Connect a credit World's actor-value
-callback to `experience::actor_value` using its actual component fields, and
-its AwardExperience callback to `experience::award` using live actor/organization
-data; these adapters must still provide real promotion/effect services.
+`Host` callbacks run synchronously and may change the body or environment.
+Later steps read updated state. Errors leave earlier health changes and
+callback effects in place. **Do not retry a partial operation automatically.**
+A notification alone cannot apply the requested change in the game world.
 
-Actor IDs are opaque native-width `u32` values here. `aa-actors` owns generation
-and lifetime validation; convert explicitly using its `ActorId::raw()`.
+Use finite binary32 values, a positive current maximum and an explicit
+`aa_numeric::Precision`. Plain helpers assume no links or attacker. For
+linked bodies, supply the source-aware setter or damage callbacks. Missing
+services, invalid callback state and unsupported arithmetic return errors.
+Pass opaque `u32` IDs through `aa_actors::ActorId::raw()`. The actor registry
+validates generations and lifetimes.
+
+The tests include callbacks that mutate state during an operation to check
+notification order and subsequent reads. They do not launch the game or
+change its files. See `research/phase6-combat/README.txt`,
+`research/phase6-credit`, `research/phase6-experience` and
+`tests/native_experience_amounts.rs` for coverage. The latter requires the
+local fixture `research/phase8-combat/native-experience-amount-fixtures.json`.

@@ -1,127 +1,110 @@
-SKIRMISH CONTINUATION -- 2026-10-16 -- READ AFTER NATIVE-PORT-RULES.md
+SKIRMISH CONTINUATION     2026-10-16
 
-PRIORITY / RELEASE
-Build faithful skirmish battles, then multiplayer, then campaign. No invented
-simulation or revival of aa-game/aa-net. Development08 and the original/v14
-executables remain unchanged. This is source progress, not a new game EXE.
-The client still does not run a complete battle. No rewrite percentage is
-established by test counts, map counts or the number of ported functions.
+See docs/NATIVE-PORT-RULES.md for project guidance. Development 08 and
+the stock and Expanded 14 installations stayed unchanged. This checkpoint
+did not produce a new executable or a completed match. The priorities were
+skirmish, multiplayer and campaign. Test counts cannot measure completion.
 
-COMPLETED IN THIS CONTINUATION
-1. Organization578A30 now reads its actual ordered local AbilityData list and
-   AbilityDefinition+54 BOMBARD bit3. The earlier checkpoint's ActorClass
-   description was incorrect. Reuses completed Performer definitions and native
-   layout locked bytes; it skips unlocked null groups before dereferencing and
-   stops at the first match. Reached shared-definition translation/shadow
-   mismatches remain errors. Real Kursk herd_horse has two unlocked null groups
-   and now reaches a later SAI lifecycle stop. Artillery-positive coverage is
-   explicitly source-derived, not claimed to be a saved Kursk actor.
-2. Added/bound native Research583FC0, Structure589A60, Denizen569C70 action
-   contributors; bound existing Construction565140/565090 to actual restored
-   Structure/Properties, source flags and Settings. Native order/short circuits,
-   state bits, action-mask changes and completed failure prefixes are retained.
-   This is command availability, not research/construction/garrison execution.
-3. Kingdom4E1430/4E1E40 recruitment scans read the actual owned HQ vector.
-   Empty vectors return natively; present HQ573E50 and574BF0/574810 services
-   remain explicit dependencies. No HQ payload or eligibility was invented.
-4. Saved Economy refresh binds only4CF0F0 absent component and570020 null-owner
-   return. Actual nonnull owners still require their initialized Kingdom
-   resource/value owner. Tutorial02 naturally has29 such actors and17 without
-   Economy; the test-injected null case is labeled, not a natural map claim.
-5. Regiment Mind versions2..21 now bind actual GWorld+E0, current Organization
-   formations and ActorData references. Owned path/tracked/engage/join/text
-   state moves once into ActorStore.regiment_owned, with commands preserved.
-   Contextless v0/1 remains supported. RestoredMindParts.mind is Option<Mind>:
-   both Load and action contribution move the actual core into the Arena and
-   return it before propagating errors; no core clone or dummy replacement.
-   Tests verify actual allocated buffers and state nodes survive apply errors.
-   This supports fresh successful Load/staging; native abort/allocator-error
-   partial-store equivalence and live Regiment state execution are unclaimed.
-6. skirmish_start binds original Nation placeholder pairs and RandomData
-   weighted choices with the shared native RNG/explicit precision. Installed
-   source:1,959 Things,5 Nations,56 populated random tables. Canonical source
-   provenance prevents a second Thing translation. Immediate forward/ambiguous
-   historical alias cases are refused. Nation replacement fixups remain
-   deferred in native order. Actual ActorStore owner/Kingdom+234 is required;
-   selected nations are never inferred from Firefight's blank header slots.
-   Replacement destruction/creation/property transfer/publication still errors.
+Changes since SKIRMISH-CHECKPOINT-20261016.txt
 
-VALIDATION
-Root's final selected tests:12 actors,10 Mind,26 runtime-lib,28 runtime
-integration tests passed. One initial integration test had two expected command
-bytes reversed; production decoding matched native. The failed log remains,
-the assertion now compares native fixture fields, and its final7-test target
-passes. Unaffected earlier integration targets were not needlessly repeated.
-All workspace/all targets compilation passed, including the client; its13
-existing dead-code warnings remain (8 repeated in its test target).
-No cargo test --workspace was run. Strict Clippy was not globally green:
-existing aa-rules/aa-actors/aa-mind style lints stopped scoped attempts, recorded
-in the respective evidence. No generic rules parser/source loader changed,
-so no new whole aa-rules/metagame compatibility run was needed this pass.
+1. The organization group check uses ordered abilities and the BOMBARD
+   setting. The earlier ActorClass description was incorrect. It skips
+   unlocked empty groups and stops at the first match. Conflicting names
+   remain errors. The actual Kursk herd_horse case has two unlocked empty
+   groups and reached a later AI observer issue. The positive artillery
+   case used definition data, separate from the saved Kursk sample.
+2. Research, Structure, Denizen and Construction contributed to the
+   available actions. The checks preserved earlier changes on failure.
+   Executing research, construction or garrison orders was outside scope.
+3. Kingdom recruitment used the saved HQ list. The empty-list case worked.
+   Checking a present HQ still needed eligibility and world services.
+4. Economy refresh handled a missing component or absent owner. A present
+   owner required initialized kingdom resources. tutorial02 had 29 actors
+   with such owners and 17 without Economy. The absent-owner example was
+   an injected test case.
+5. Regiment Mind versions 2 through 21 now used world time, formation and
+   actor references. Versions 0 and 1 still worked without context.
+   ActorStore.regiment_owned retained paths, tracked and engagement state,
+   joining information and text. RestoredMindParts.mind used Option<Mind>.
+   Tests checked that command state and buffers survived errors. They did
+   not establish allocation-failure behaviour or live regiment execution.
+6. skirmish_start covered nation placeholders and weighted choices using
+   the shared random stream. The installed data included 1,959 Things,
+   five Nations and 56 populated random tables. Names resolved once.
+   Ambiguous or forward references remained unsupported. Firefight's
+   blank nation fields could not supply a player choice. Removing and
+   creating replacements, transferring properties and starting play
+   remained open.
 
-Root logs in qa-output/resume-20261016:
-  continued-actors.log; continued-mind.log; continued-runtime-lib.log;
-  continued-runtime-integration.log (includes the initial test-only failure);
-  continued-runtime-final-integration.log (corrected+remaining targets);
-  continued-workspace-check.log.
-Firefight StopOnError still restores2,386 objects and29 actor-owner links with
-no record/conversion/drop errors; PostLoad RNG still ends3627657861. It remains
-a starting-placeholder template, not a playable army or published battle.
+Validation
 
-Native evidence and precise limitations:
+The 76 selected passes comprised 12 actor, ten Mind, 26 runtime library
+and 28 runtime integration tests. One earlier test reversed two expected
+command bytes. After correcting the assertion, all seven tests in that
+target passed. Other unaffected targets were not repeated.
+
+Compilation passed across all workspace targets. The client retained 13
+dead-code warnings, including eight in its test target. The full workspace
+test suite did not run. Existing style warnings in aa-rules, aa-actors and
+aa-mind prevented a clean strict Clippy run. The rule and metagame sources,
+root manifest and lockfile stayed unchanged. The team did not repeat the
+complete rules and metagame checks.
+
+Logs in qa-output/resume-20261016
+
+  continued-actors.log
+  continued-mind.log
+  continued-runtime-lib.log
+  continued-runtime-integration.log (initial test failure)
+  continued-runtime-final-integration.log (corrected and remaining cases)
+  continued-workspace-check.log
+
+Firefight again passed StopOnError with 2,386 objects, 29 actor-owner
+links, zero failures, conversions or drops and final random state
+3627657861. It remained a template with starting placeholders.
+
+Test records and independent reviews
   research/skirmish-20261016-group-classes/INTEGRATION.txt
   research/skirmish-20261016-owner-recruitment/
   research/skirmish-20261016-{research,structure,denizen,construction}-actions/
   research/skirmish-20261016-saved-economy-entry/
   research/skirmish-20261016-regiment-context/
   research/skirmish-20261016-start-bindings/
-Independent group/recruitment/research/structure/Denizen/Regiment/start reviews
-are recorded there. Native-case totals overlap old fixtures; do not add them
-into a game-completion percentage.
 
-FINAL DIAGNOSTIC CENSUS
-See continued-mode1-inventory.json and continued-mode1-comparison.json under
-qa-output/resume-20261016. Both compared inputs use explicit native mode1,
-PC53 and InspectPartial; this fixes the old unspecified-mode comparison caveat.
-InspectPartial continues after errors, so later stops may be cascades. A clean
-map is not publication/gameplay acceptance. Frozen result:20/80 maps complete
-record loading and PostLoad;796 failed records remain. Every previous group/
-Research/Structure stop advanced to728 nonnull-owner Economy570020 callbacks
-and68 unknown SAI observer lifecycle callbacks. The number of clean maps and
-failed records did NOT improve this pass; only their reached dependencies did.
-Pending conversions7,879, missing-definition drops3,912, native LoadException
-drops399 are unchanged. The diagnostic census test passed in107.73 seconds.
-continued-acceptance.json pins the76 selected passing tests, this one census
-test, source changes and comparison. No aa-rules/metagame source or root
-manifest/lock changed, verified against the previous source hashes.
+Partial inspection of 80 maps
 
-NEXT REQUIRED WORK
-- Bind actual initialized saved Kingdom flows/value services for570020, using
-  their one canonical owner; do not create zero arrays or refresh owners early.
-- Carry an actual managed-session SAI observer owner through load tasks.
-  Normal native managed load is PRESENT INACTIVE, not absent. Standalone
-  Attempt lacks that proof and must keep Unknown. native_load_mode alone
-  cannot establish observer lifetime. Follow-up owner/API evidence:
+See continued-mode1-inventory.json, continued-mode1-comparison.json and
+continued-acceptance.json in qa-output/resume-20261016. Both comparison
+runs used mode 1, 53-bit precision and InspectPartial. Later errors may
+still be consequences of earlier ones. The separate census test passed
+in 107.73 seconds.
+
+Twenty of 80 maps completed record loading and PostLoad. The same 796
+records failed, now at 728 economy updates with an owner and 68 unknown
+AI observer states. The previous organization, research and structure
+checks had advanced. Pending conversions (7,879), missing-definition drops
+(3,912) and LoadException drops (399) were unchanged.
+
+Remaining work
+
+- Use initialized kingdom balances and flows. Resetting them early changes
+  the result. A fresh managed session has an inactive strategic AI observer.
+  Standalone Attempt must retain Unknown without a session. A load mode
+  alone cannot establish this. See
   research/resume-20261016-element-attach/observer/owner-binding-followup.json.
-- Finish local launch assignment/task and4FDCE0 StartMission. Compose4FDA70
-  coordinator and skirmish_start helpers with4FD7F0/4FD8C0 replacement capture,
-  4FC500/4FC4A0/4FBA50 destruction, actual fresh creation, property transfer and
-  publication. Supply actual selected Nations, major Kingdom order and start
-  state, resource profiles and the remaining native callbacks.
-- Connect complete world/admin ticks, orders, movement, combat, RTS AI,
-  victory and HUD before enabling skirmish. Concrete Settlement/Wall/HQ,
-  nonempty Structure queue codecs and other required services remain open.
-- Then connect that deterministic world to multiplayer. Existing loopback
-  session tests are not real battle/internet acceptance. No second-PC or
-  separate-connection multiplayer was tested in this continuation.
+- Complete local launch, nation and player setup, mission startup, object
+  replacement, resources and world publication. Settlement, Wall, HQ and
+  nonempty Structure queues remained open.
+- Check ticks, commands, movement, combat, AI, victory and the HUD together.
+  A loopback session alone cannot demonstrate a multiplayer battle. The
+  team did not test separate PCs or Internet connections.
 
-BACKUPS / CONTINUATION
-Each author backed up assigned files; root backups include
+Backups and reproduction
+
+The contributors retained their assigned files. Local backups included
 backups/before-owner-recruitment-20261016/ and
 backups/before-continued-checkpoint-20261016/.
-Final source/evidence archive and hashes are recorded by
-qa-output/resume-20261016/continued-checkpoint-<tag>.json. The archive contains
-source and this continuation's evidence; original assets and older native
-fixtures remain external dependencies. It is not a standalone game package.
-Reproduction scripts:research/resume-20261016/validate_continued.ps1 and
-seal_continued_checkpoint.py. No active child work should remain at handoff.
+qa-output/resume-20261016/continued-checkpoint-<tag>.json records the
+archive and hashes. The archive needs game assets and earlier test files.
+The recorded scripts were research/resume-20261016/validate_continued.ps1
+and seal_continued_checkpoint.py.

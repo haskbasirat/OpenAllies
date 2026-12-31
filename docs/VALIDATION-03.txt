@@ -16,10 +16,11 @@ Final Windows build, RTX 3080
 - ZIP payload hashes/CRC and copied-executable checks accompany packaging.
 
 Independent evidence
-- Native command packet/history implementation: 935 original-x86 cases and
-  scenarios, 21 checked native ranges; six Rust tests and peer review.
-- Terrain UV: 34 original-instruction cases / 136 corners, with actual palette
-  data from three maps. Repeat-equivalent UVs, not bit-exact x87 GPU rendering.
+- Command records and history covered 935 reference cases and scenarios,
+  21 checked ranges, six Rust tests and peer review.
+- Terrain texture coordinates covered 34 cases and 136 corners, with actual
+  palettes from three maps. Repetition matched, but exact GPU results were
+  not established.
 - Rules: 20 native cases, 23 Rust tests; native grammar coverage 1845/1847,
   1645 authored Thing rows and 6535 raw field values. Two syntax gaps remain.
 - Animation: 471 independent original-data reference poses across old/new

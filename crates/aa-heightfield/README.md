@@ -1,29 +1,30 @@
 # aa-heightfield
 
-Original terrain heightfield sampling, with exact finite dyadic arithmetic:
+`Heightfield::sample_nearest` returns the closest terrain sample.
+`Heightfield::sample_interpolated` accepts an explicit precision and
+handles nearest, single-axis average and interpolated queries.
 
-- `Heightfield::sample_nearest`: original `0x550190`.
-- `Heightfield::sample_interpolated`: original `0x550210`, including its nearest
-  and two axis-average branches, CRT remainder, and extended return value.
+Both functions return `aa_numeric::Binary`. Keep this value until the caller
+needs to store the result. Converting it to `f32` early loses precision.
 
-The caller supplies an explicit precision for interpolation. The `binding`
-module now constructs the native grid from actual world extent bits and the
-authored resolution SVar, and loads lossless version1 height chunks. It retains
-limits, defaults, per-sample byte flags, source SHA256 and unread chunk tails.
-The native reader is `0x551E60`; `0x5500F0` is its writer. Version0 requires a
-world-dependent flag rebuild and is explicitly unsupported. Dimensions/counts
-are checked before allocation; rounded preview JSON is not an input.
+## Loading a grid
 
-Choosing base/overlay sources and the native thread precision remain explicit.
-This crate does not substitute the preview renderer's terrain geometry for the
-game's authoritative heightfield.
+Give `binding` the world extents and the authored resolution setting.
+It validates dimensions and counts before allocation and loads version 1
+height chunks without rounding. It retains limits, defaults, per-sample
+flags, the source SHA-256 and unread trailing data.
 
-Both functions return `aa_numeric::Binary`. The caller must preserve that value
-until its native store boundary; preemptively converting it to `f32` loses bits.
-Finite samples and defined coordinate conversions are required. Invalid storage,
-nonfinite arithmetic, zero interpolation cell size, and out-of-range integer
-conversions return explicit errors. Nearest sampling does not use cell size.
+Choose the base and overlay layers explicitly. Use the game's heightfield
+data for gameplay. Rounded preview JSON and renderer geometry cannot supply
+the required precision. Version 0 needs a world-dependent flag rebuild and
+remains unsupported.
 
-Evidence: `research/phase5-heightfield/README.md`.
-Native construction, actual-map loading and sampling evidence:
-`research/phase6-spatial/README.txt`.
+## Limits and tests
+
+Samples must be finite and coordinates must fit the supported integer range.
+Invalid storage, nonfinite arithmetic and coordinate overflow return errors.
+Interpolation requires nonzero cell size. Nearest sampling ignores cell size.
+
+The sampling checks are documented in `research/phase5-heightfield/README.md`.
+See `research/phase6-spatial/README.txt` for grid construction, map loading
+and sampling tests.
