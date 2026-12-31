@@ -14,7 +14,7 @@ def main():
    a=int(row['start'],16);z=int(row['end'],16);b=P.range(a,z-a)
    assert H(b)==row['sha256'] and b==V.range(a,z-a)
  # These are static boundaries for explicit unported leaves, not emulated
- # constructors. Complete-image pins and exact windows avoid decompiler drift.
+ # constructors. Image hashes and exact byte ranges keep these checks reproducible.
  static=[]
  for name,a,n in [('actor_selector',0x4f8e90,101),('base_identity_init',0x4ee460,81),('world_create',0x4f9c10,0x420),('actor_ctor',0x4d6bb0,0x35e),('object_ctor',0x4ea5e0,0x100),('thing_ctor',0x4ef2a0,0x270),('actor_create_init',0x4d6f10,0x31e),('actor_existing_init_prefix',0x4d7230,0xc3),('post_create',0x4cf300,0xa1)]:
   b=P.range(a,n);assert b==V.range(a,n),name

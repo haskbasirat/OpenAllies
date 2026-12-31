@@ -1,7 +1,7 @@
 //! Strategic save format of the metagame: the payload of the `METAGAME`
 //! chunk of a saved game, and the army MetaGame component record stored in
-//! the army actor record of `DYNAMIC_THINGS`. Ported from the original
-//! AA.exe; every layout keeps its original 32-bit form (little endian `u32`
+//! the army actor record of `DYNAMIC_THINGS`. Layouts retain the 32-bit
+//! format used by AA.exe (little endian `u32`
 //! counts and handles, `u8` flags, strings as a `u16` UTF-16 unit count
 //! followed by the units, no terminator).
 //!

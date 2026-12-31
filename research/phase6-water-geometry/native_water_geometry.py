@@ -1,4 +1,4 @@
-"""Execute original region stream loops and saved water cache reader.
+"""Check the region stream loops and the saved water cache reader.
 
 Heap/vector allocation, version framing and byte I/O are seams. Region-grid
 publication/postload rebuilding are skipped after all serialized reads.

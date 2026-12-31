@@ -1,7 +1,7 @@
 """Original AA.exe drag-box selection geometry.
 
-Runs, in both pinned images (original AA.exe and the v14 runtime) and at the
-three x87 precisions, the ORIGINAL code of:
+The tests cover both pinned images (original AA.exe and the v14 runtime)
+at all three x87 precisions for the following operations:
   0x436310  normalize(a x b) (the plane normal helper)
   0x436DD0  release-box planes between two events' world points (+0xC)
             from the current camera *B40048 (+0x90 eye, +0x114 direction,

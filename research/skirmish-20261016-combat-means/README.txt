@@ -31,7 +31,7 @@ Recovered behavior
 - Maintain five independent descending sorted columns. Equal values insert
   after existing equals. There is no ability-count-derived gameplay cap.
 - Load discard SVar 87 (+15C) ONCE at 4BC2E8 and retain its extended value
-  across both native _ftol2 count calculations. The decompiler omits this
+  across both native _ftol2 count calculations. The pseudocode omits this
   retained-stack dependency; its apparent second getter must not be invented.
 - Sum each selected value through a binary32 store, interleaving attack/rate
   and then defense/movement/health stores. Keep each reciprocal extended.

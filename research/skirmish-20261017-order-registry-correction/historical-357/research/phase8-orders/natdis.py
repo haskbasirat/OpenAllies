@@ -1,6 +1,6 @@
-"""Read-only disassembly helper for the original AA.exe (never modified).
+"""List instructions in the original AA.exe without modifying the file.
 
-python natdis.py <hex-va> [count]     linear disassembly from VA
+python natdis.py <hex-va> [count]     list instructions from VA in order
 python natdis.py fn <hex-va>          whole function using functions.tsv body size
 """
 from pathlib import Path

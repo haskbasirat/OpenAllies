@@ -144,8 +144,8 @@ research/phase6-production, phase6-queues, phase6-terrain, phase6-material
 research/phase6-water, phase6-water-geometry, phase6-water-review
 Earlier phase reports retain their historical scopes. A source-pinned oracle
 records which original instructions executed and which leaves were intercepted.
-Matching scoped fixtures is stronger than decompiler reading alone, but does
-not test every game system or a live match. Full-game acceptance still requires
+Matching scoped fixtures verifies only the cases covered by those tests.
+It cannot establish the result of a live match. Full-game acceptance still requires
 native-versus-Rust replay/state comparisons across the completed systems.
 
 Resource and preservation policy

@@ -7,7 +7,7 @@ base actor class) or 0xA29490 (the other non-Kingdom class whose +B4 is
 true); both resolve virtual +0 to 0x4D1E30 (-> +10 0x4EA020, the f32 at
 definition +54) and +14 to 0x4EA030 (definition +68 when the byte at
 definition +80 is set, else definition +50). The shape operation 0x46E150
-and the normalize 0x409230 run as original code. Inputs: every shape type
+and normalization at 0x409230 both run unchanged. Inputs include every shape type
 (0..4), both shape selections, boxes that clamp on each side or not, short
 scaled facings (the 1e-4 length gate), random finite positions, facings,
 scales and definition +1DC heights, at PC24, PC53 and PC64.

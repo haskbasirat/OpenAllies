@@ -7,7 +7,7 @@
 * 0x4DEE40  the group rests: state, position, the reform of 0x4DEA20, the
             member formation flags, the slot-7 zone and the 1e-4 reschedule
 
-Original code runs for these three and for the command constructors 0x4D9E20,
+The tests cover all three and the command constructors 0x4D9E20,
 0x4CA760, 0x4DDE60, 0x4D9BF0, the handle lookups 0x4DE1F0 / 0x530F10, the
 type mask tests 0x496F10 / 0x496EF0 and the reference setter 0x4B9C20.
 Recorded seams (each records its arguments and the command words it sees and

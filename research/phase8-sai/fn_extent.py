@@ -1,4 +1,4 @@
-"""Linear disassembly of an original AA.exe function up to its int3/next-function
+"""List AA.exe instructions in order up to the function's int3/next-function
 padding, following in-function jump targets (read-only helper).
 usage: fn_extent.py <start-hex> [--calls]"""
 from pathlib import Path

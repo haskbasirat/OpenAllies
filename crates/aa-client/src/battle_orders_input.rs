@@ -1,5 +1,5 @@
 //! In-battle selection and ordering input: the client side of
-//! `aa_runtime::player_order_input` (ported from AA.exe's WndProc 0x6FD4A0,
+//! `aa_runtime::player_order_input` (AA.exe references: WndProc 0x6FD4A0,
 //! KKC_Input 0x59A5C0/0x59A6E0, the UI manager dispatch 0x5C1B80, the game
 //! UI states and the game UIWorldState).
 //!

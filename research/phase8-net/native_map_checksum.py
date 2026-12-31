@@ -1,5 +1,5 @@
 """AA.exe 0x858030 (TGC_File::ComputeChecksum, the map checksum of
-SetSessionLoadMap 0x75EEB0 and SendUpdateMapStatus 0x770B70) under Unicorn,
+SetSessionLoadMap 0x75EEB0 and SendUpdateMapStatus 0x770B70) tested in Unicorn
 over a stand-in TGC_File whose virtuals serve a byte vector (+0x34 seek,
 +0x30 size, +0 read). Compares it with the rule of
 crates/aa-netcode/src/file.rs map_checksum (crc = crc * 7 + byte, 32-bit) and

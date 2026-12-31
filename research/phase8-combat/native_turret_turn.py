@@ -1,6 +1,6 @@
 """Native oracle for the Performer (component +74) turret turn and aim.
 
-Original code runs: the static initializer 0x9C8660 that builds the arctangent
+The tests exercise the static initializer 0x9C8660 that builds the arctangent
 table (0x408F80 / 0x408DE0 with the fpatan virtual 0x409000), the table
 arctangent 0x85D9F0 / 0x85D8D0 (with the CRT float-to-integer 0x96CC4C), the
 turn step 0x57DEE0, the aim 0x57E730 (with 0x4C76A0, 0x529C30 and the turret

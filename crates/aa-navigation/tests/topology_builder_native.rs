@@ -214,9 +214,9 @@ fn real_map_grids_match_original_static_map_analysis() {
     }
 }
 
-/// Rust builder on the analysis classes recovered from each shipped map versus
-/// the TERRAIN topology the original map ships, decoded by the existing port of
-/// the original loader. Load normalization only: 7AA9B0 rebuilds each region's
+/// Compare the Rust builder's results for each shipped map's analysis classes
+/// with its TERRAIN topology as decoded by the map loader. The only change
+/// on load is that 7AA9B0 rebuilds each region's
 /// rectangle list by head insertion in rectangle order (descending ids).
 #[test]
 #[ignore = "requires original local maps; run with AA_GAME_ROOT and --include-ignored"]

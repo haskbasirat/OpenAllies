@@ -1,7 +1,7 @@
 # Public AI architecture reference review
 
 Reviewed October 16, 2026. This task downloaded reference material and inspected
-existing Rust/decompiled code. It made no production edits, builds, installs or
+existing Rust code and exported pseudocode. It made no production edits, builds, installs or
 native AI execution claims. The actual AI crate is `aa-mind`; there is no
 `aa-ai` crate in this workspace.
 
@@ -50,7 +50,7 @@ evidence remain authoritative if prose is broader or the two games differ.
 | --- | --- | --- |
 | Strategic/reactive layers, 33-35 | `crates/aa-mind/src/sai/manager.rs`: constructor `7A0AA0`, Think `7A0080`, goal-engine continuation `79F660`, RAI `79EF60`, MGAI `79E830`, yield `79DF70`. `sai/mod.rs` documents the split. `007a0080.c` was inspected. | Native deadlines and continuation services must be supplied. The saved-load inactive-SAI capability deliberately cannot stand in for an active initialized player. Do not hardcode the paper's approximate cycle times. |
 | Priorities and inertia, 34 | `sai/goal_priority.rs`: affordability `7A3860`, finalization `7A5200`, per-type ego records and SAI RNG draws. `007a5200.c` was inspected. `sai/base_priority*.rs` contains actual class-specific formulas. | Current source/profile/goal ownership and reached child services are required. Native binary32 stores, explicit precision and the existing separate SAI RNG take precedence over a generic utility implementation. |
-| Goal lifecycle, 34 | `sai/engine.rs`: `7A7700` reevaluation, `7A93B0` selection, native comparator `7A30B0` and CRT qsort; both exported decompiles were inspected. The controller has 23 authored goal-type buckets. | Real goal construction/destruction, current actor/goal lists, costs, and yielding remain required host ownership. The paper's simplified goal list must not replace the actual native enum. |
+| Goal lifecycle, 34 | `sai/engine.rs`: `7A7700` reevaluation, `7A93B0` selection, native comparator `7A30B0` and CRT qsort; the review examined both pseudocode exports. The controller has 23 authored goal-type buckets. | Real goal construction/destruction, current actor/goal lists, costs, and yielding remain required host ownership. The paper's simplified goal list must not replace the actual native enum. |
 | Resource/actor allocation, 34-35 | `sai/assign.rs`: evaluate `7A9150`, assign `7A7E30`, gather `7A7EB0`, lower/higher-goal transfers `7A3E10/7A3F30`, trade `7A50E0`, swap `7A33E0`. `sai/goal_base.rs`: `7A3B00`, `7A6930/7A6A90`, travel weighting `4A7130`. | Caller-owned native-order actor pools, current goals, class virtuals and route services are not replaced by paper pseudocode. `sai/bridge.rs` explicitly refuses linked actor-list conversion; list nodes cannot be invented. |
 | Egos/profiles, 35-36 | `sai/profile.rs`, `ego.rs`, `ego_lists.rs`, `rules_data.rs`: profile `4AE3E0`, ego `4B0560`, filters `4AD980`, per-goal priorities `4AF500`, actor preferences and data references. Existing `research/phase8-ai` records shipped profile/ego fixtures. | Resolve the real inherited TGI/provenance/profile state and delayed references, preserving loader errors and source order. No new profile defaults or balance tuning were introduced by this review. |
 | Influence/exploration, 36-37 | `sai/map_analysis.rs`: `7AC0D0`, region propagation `7AA620`, learning `7AE350`, static/mobile spreads `7ABA70/7AB940`; `base_priority_misc.rs` contains native exploration formulas. | Bind real topology, kingdom slots, actor CV, visibility and source ego fields. The paper alone does not authorize adding omniscience or changing fog behavior. Use native loops and source fields to determine what AA actually reads. |
@@ -85,7 +85,7 @@ with Poppler (`paper-page1.png` here). Poppler reported missing Symbol and
 ArialUnicode display-font warnings, but the inspected author/title/notice text
 is legible. No PDF was edited or executed; it reports no PDF JavaScript.
 
-`reference-manifest.json` pins downloads, local source/decompile leads, preserved
+`reference-manifest.json` pins downloads, local source and pseudocode leads, preserved
 native images/release artifacts and this report. The companion
 `FOV-REVIEW.md` covers the separately downloaded public camera fix. The review
 script `review_native_fov.py` only reads PE bytes; ordinary replay verifies its

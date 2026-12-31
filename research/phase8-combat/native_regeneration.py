@@ -1,6 +1,6 @@
 """Native oracle for organization regeneration 0x57B5A0 and regroup 0x57AEB0.
 
-Original code runs for the slot choice, 0x5617C0, 0x4CF110, 0x45D5B0 (with
+The tests exercise the slot choice, 0x5617C0, 0x4CF110, 0x45D5B0 (with
 the 0x5014E0 modifier multiply), 0x45D730, the member iterator 0x4364C0 and
 all x87 arithmetic, at all three precisions. Seams (recorded, never
 executed): 0x562BA0 plain heal, 0x50C380 regeneration presentation,

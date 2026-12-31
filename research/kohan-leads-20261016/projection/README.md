@@ -1,6 +1,6 @@
 # Bounded original-AA projection producer
 
-This is a new native-AA port authorized after the separate Kohan source lead
+This AA projection work was authorized after the separate Kohan source lead
 review. **No Kohan patch or vendor SDK implementation was copied.**
 
 Production changes are limited to `crates/aa-runtime/src/camera_projection.rs`,

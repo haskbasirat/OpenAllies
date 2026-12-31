@@ -32,8 +32,8 @@ stores check extended results beyond their first binary32 rounding.
 Total399 new original executions. Six focused Rust tests passed: five new and
 one existing admission regression. Strict scoped Clippy passed.
 
-All visited original instruction windows and complete directly ported routine
-ranges match the accepted v14 executable. Visited hook entry instructions
+All visited original instruction windows and the full ranges of implemented
+routines match the accepted v14 executable. Visited hook entry instructions
 are not evidence that their intercepted bodies executed. Native stack/callee
 register assertions belong to the original harness, not Rust ABI claims.
 

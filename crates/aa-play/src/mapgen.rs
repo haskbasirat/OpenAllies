@@ -3,7 +3,7 @@
 //! (Data/RandomMap/rmc_*.tgi on the Templates/template_rmc*.tgi templates).
 //! Owner: mapgen.
 //!
-//! A port of the original's stages on its world stream and x87 arithmetic; the
+//! Stages follow the original world stream and x87 arithmetic. The
 //! parity gate is `crates/aa-parity/tests/rmg_gate.rs`. Parity probes, as the
 //! RmgProbe sampler logs the original's: `AA_RMG_CG` (every creation, stderr),
 //! `AA_RMG_CM` / `AA_RMG_CM_DETAIL` (terrain commits), `AA_RMG_BR` (height

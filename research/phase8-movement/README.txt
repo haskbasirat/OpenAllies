@@ -8,7 +8,7 @@ saves and releases were not modified.
 
 Inventory
 ---------
-inventory.json (build_inventory.py) lists the decompiler-recognized functions in
+inventory.json (build_inventory.py) lists functions in the pseudocode index for
 the movement/navigation source clusters (CAI.cpp, Mind/TAI, UAI.cpp,
 FloodFill/LowPathSolver/PathSolver/ZoneSolver, Sim/Map, AirCraft.cpp, Mover,
 Organization.cpp, Element tail, SAIRegion.cpp) plus helpers they call.
@@ -18,7 +18,7 @@ cited in a crate (auto, read the citation before relying on it), "boundary"
 fixtures that executed >= 2 instructions inside the function (auto) or the
 phase8 oracle files (manual). Cluster bounds are by address and approximate
 (e.g. 0x53cb70/0x53cf40 fall inside the LowPathSolver range but belong to the
-path solver). The decompiler's call table misses calls from undefined code regions
+path solver). The generated call table omits calls from undefined code regions
 (0x55e62d -> 0x576b20, 0x55ed97 -> 0x5767f0, 0x55eda6 -> 0x576740,
 0x4fe282 -> 0x576c70); callers are a lower bound.
 Counts at the final rebuild (2026-10-15): 1233 functions; yes 229, cited 380,
@@ -467,8 +467,8 @@ Round 2 and 3 ports (all with original-x86 Unicorn oracles, PC24/PC53/PC64)
    QueryGeometry::cell_shape; tested equal to uai_collision::square_shape
    at all precisions), probe (0x531170 / 0x5312C0: 0x554350 context,
    0x552250, 0x5522B0, ignore actor, 0x553CE0 to current_actor_goal /
-   explicit_origin_goal, composed from the disassembly), ignore_thing
-   (0x4D6940 tail append to the +0x110 list, from the disassembly) and
+   explicit_origin_goal, per the instruction listing), ignore_thing
+   (0x4D6940 tail append to the +0x110 list, per the instruction listing) and
    actor_moving (0x4CEDE0 -> moving_state::excluded). The probe and
    ignore-list compositions are compiled, not oracle-run end to end.
 

@@ -1,7 +1,7 @@
 """Native oracle for the denizen slot health 0x5690F0: a slot {+0 handle,
 +8 binary32 health} reads the live denizen's Body (+60) +10, else its own +8.
 
-Original code runs, all of it, with the handle table at [0xB364C0]; there
+The full path uses the handle table at [0xB364C0]. There
 are no seams. The x87 result is read back as an 80-bit register image.
 
 Usage: native_denizen_slot.py [AA.exe] (checked against the accepted SHA-256).

@@ -1,5 +1,5 @@
 """Oracle: actor entering a tile (0x54EF10 -> zone-set slot +0x54, leaf
-0x515620 / union 0x514FC0) executed by the ORIGINAL code.
+0x515620 / union 0x514FC0) in the reference build.
 
 Real KKC_Zone objects (types 2, 3, 4, 5, 8 and others) sit in their actors'
 zone vectors and in tile sets (built through 0x54FA10). Executed natively:

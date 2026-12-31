@@ -21,8 +21,8 @@
 //!    approach point (0x518260); the path end starts the landing (0x5184C0);
 //!    the landing's path end enters the base (0x519F30 -> 0x4CE9C0).
 //!
-//! The Thinks are aa-mind's exact ports. Their services and the activations
-//! they call are ported here from AA.exe. The flight (AircraftComponent,
+//! aa-mind supplies the Thinks. This module handles the services and
+//! activations they call. The flight (AircraftComponent,
 //! actor+0xBC) is the movement owner's `books.actor(a).aircraft.flight`,
 //! read and written through its native word accessors and the
 //! `crate::movement` flight entry points.
@@ -333,7 +333,7 @@ impl Host<'_> {
         [b(p.x), b(p.y), b(p.z)]
     }
 
-    // ---- the Mind activations and move-state calls ported from AA.exe ----
+    // ---- Mind activations and move-state calls (AA.exe reference) ----
 
     /// 0x52A810 on the embedded state at `offset`.
     fn activate(&mut self, arena: &mut Arena, a: ActorId, offset: u32, mode: u32) -> Result<bool> {

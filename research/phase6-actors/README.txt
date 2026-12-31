@@ -36,7 +36,7 @@ array append. Descriptor runtime class is independent of an untrusted serialized
 class. Native kind+18, runtime class+1C, view type+20 and registry index+C are
 distinct. User category registry overrides are not implemented.
 
-native_base_flags ports the complete4BB310 base flag loop using actual18-entry
+native_base_flags handles the full 4BB310 base flag loop using the 18-entry
 native flag table. native_component_mask uses the30 actual child-presence
 branches (Mind has no node bit), preserves the final Performer filter, and
 requires the caller's completed Performer Ability count where that filter needs
@@ -55,7 +55,7 @@ flag adjustments at468995..468A43 are covered by162 original executions. Other
 derived classes, including DynamicDoodad9, return an explicit unsupported
 finalizer error. Do not feed native_base_flags to a caller requiring final flags.
 
-aa-actors loading::construct_shell(Thing/Object/Actor, definition) ports the
+aa-actors loading::construct_shell(Thing/Object/Actor, definition) implements the
 separate saved-load constructors4EF020 ->4EA690 ->4D6D70. Position/facing/name
 begin empty, while Thing+1C is explicitly None because native leaves it
 uninitialized until Load. Object fields and Actor's31 empty component slots,
@@ -70,7 +70,7 @@ generation tail with Reset zeros. Saved objects then call register_saved directl
 without reseeding. Six native metadata cases from phase6-mapworld compare every
 generation slot. The normal completed-world checkpoint validator remains strict.
 
-creation::construct_actor ports new construction4EF2A0 ->4EA5E0 ->4D6BB0.
+creation::construct_actor handles new construction at 4EF2A0 ->4EA5E0 ->4D6BB0.
 It preserves facing RNG then aspect-variant RNG, explicit variant behavior,
 record owner mutation when not ownable, native initialized Actor class fields,
 and the creation record's word30 copy. initialize_object ports4E9FC0: identity

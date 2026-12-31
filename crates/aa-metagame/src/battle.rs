@@ -1,6 +1,6 @@
 //! Quick-battle resolution and loser-army selection of the metagame.
 //!
-//! Ported instruction-by-instruction from the original AA.exe:
+//! Quick-battle calculations and their AA.exe reference addresses:
 //!
 //! | native | role |
 //! |---|---|

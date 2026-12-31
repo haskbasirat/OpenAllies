@@ -1,8 +1,8 @@
 Native combat callers and periodic Properties reconstruction
 ===========================================================
 
-This component ports the finite-input weapon hit and periodic property paths
-into aa-combat. It dispatches real aa-body healing and damage in tests. It does
+The aa-combat component handles finite-input weapon hits
+and periodic property effects. It dispatches real aa-body healing and damage in tests. It does
 not claim a playable combat world, attack selection, range/cadence/projectile
 simulation, complete properties registration, or automatic scheduler wiring.
 

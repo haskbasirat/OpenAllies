@@ -74,7 +74,7 @@ a) Wire encodings of all 357 descriptors   [order-traces.json, tests/order_trace
    native end position (bit 8 kept), byte-identical re-encoding, and for
    requests every original decree-stream write and the decree bytes after
    payload::reserialize (resolution normalisation).
-   Schemas: payload/complex.rs (hand-ported from the native decoders,
+   Schemas: payload/complex.rs (handwritten schemas for the native decoders,
    data-dependent: command wire, team command, faction ability, file header
    0x5A1E90 family, world rules 0x511E50, RMC settings, MG command, trigger
    0x6B7E80 family, editor GThing, load-film, host load map) and

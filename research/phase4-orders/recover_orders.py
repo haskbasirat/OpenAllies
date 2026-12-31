@@ -1,4 +1,4 @@
-"""Original x86 registry initialization and real movement-order payload fixtures.
+"""Reference x86 registry initialization and movement-order payload fixtures.
 
 No native process. Non-order CRT initializers, allocation and logging are seams.
 Original registry constructor/append and the actual CRT initializer loop run.
@@ -134,7 +134,7 @@ def packet_cases(m):
    orders.append({'selector':m.units(m.r(source+4)),'words':words})
   end=m.position(m.reader);bits=end['byte']*8+end['bit'];length=(bits+7)//8
   # Same three-bit end padding contract proven in Phase3. Packet finalizer itself
-  # is not claimed here; serializer bytes above are original x86 output.
+  # is outside this check. The preceding bytes are the x86 serializer output.
   raw=bytearray(m.u.mem_read(p,length));raw[0]|=length*8-bits
   actual=m.packet(raw,refs=2)
   m.call(0x74d710,[actual,-1,-1,0],callee_pop=16)
@@ -143,7 +143,7 @@ def packet_cases(m):
 
 def proofs(m):
  # Bind every original instruction visited, including constructors/name getters,
- # rather than assuming decompiler body lengths are contiguous.
+ # without assuming the reported function lengths describe contiguous ranges.
  intervals=[]
  for a,size in sorted(m.visited.items()):
   if not PE0.base<=a<PE0.base+PE0.image_size:continue

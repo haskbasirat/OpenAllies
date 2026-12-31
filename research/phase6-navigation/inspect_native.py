@@ -1,4 +1,4 @@
-"""Reproduce navigation disassembly and original/v14 code/data identity pins."""
+"""List navigation instructions and verify the original/v14 code and data hashes."""
 from pathlib import Path
 import hashlib,json,struct,sys
 ROOT=Path(__file__).resolve().parents[2];OUT=Path(__file__).parent

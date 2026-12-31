@@ -1,5 +1,5 @@
 """Oracle: KKC_Zone move/release with the ZoneSolver fast circle builder
-(original code, three x87 precisions).
+in the reference build at three x87 precisions.
 
 Entry points executed: 0x516640 (constructor), 0x515F40 (move to world
 position: 0x552640 clamp, _ftol 0x96CC4C, sar), 0x515970 (KKC_Zone::Move),

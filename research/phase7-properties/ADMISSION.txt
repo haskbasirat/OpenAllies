@@ -1,6 +1,6 @@
 Actor property admission and trigger technology grant
 
-property_admission.rs ports original4CEF10 and541FE0. It does not duplicate
+property_admission.rs covers 4CEF10 and 541FE0. It does not duplicate
 the separately proven recursive5035E0 applicability algorithm in aa-actors.
 The runtime must bind that predicate to the same ActorStore and bind insertion
 to Instance::new plus actual property_flags::insert on the canonical state.

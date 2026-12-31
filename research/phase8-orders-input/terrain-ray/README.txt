@@ -5,9 +5,9 @@ Code
   crates/aa-runtime/src/player_order_input/terrain_ray_tests.rs  (replays)
 
 STATUS
-  Ported instruction by instruction from the AA.exe disassembly (Capstone):
-  every reached child, x87 operation order, PC rounding of register values and
-  binary32 rounding exactly where the native code stores. Both native oracles
+  The AA.exe instruction listing (Capstone) provides the reference for
+  all reached callees, x87 operation order, PC rounding of register values and
+  binary32 rounding at each native store. Both native oracles
   replay with no mismatch at PC24, PC53 and PC64:
     v3 (accepted, research/skirmish-20261017-terrain-ray/native-ray-v3.json):
         480/480 rows (Single24 160/160, Double53 160/160, Extended64 160/160)
@@ -35,7 +35,7 @@ NATIVE ADDRESSES PORTED (image base 0x400000)
   42ED60  plane intersection (AL=0 with no store on zero dot; flag accepts t<0)
   71C930  margin rectangle clip; 53A3A0 segment parameter (reused:
           aa_navigation::low_path::segment_parameter_53a3a0, checked against
-          the disassembly); static epsilon B40420 = 0x38D1B717 (guarded once)
+          the instruction listing); static epsilon B40420 = 0x38D1B717 (guarded once)
   71AB10  clamp; 53A7D0 rectangle containment
   42EE20 / 42EE70 block column/row (+ inline copies 71DDE2..71DE71),
           860680 shift-based binary32 truncation (exact shr-cl wrap)
@@ -86,7 +86,7 @@ MUTATION SENSITIVITY (scratch only; 25 single-line mutants of the port)
   effects), the forward edge sum at PC24 and the minor start stored (both
   exact integers). Not reached by any row: length exactly 1e-6 (436310
   threshold equality). Masked by later binary32 stores: 71C930 dy stored,
-  875610 r0 stored. The port follows the disassembly in each case.
+  875610 r0 stored. Rust matches the instruction listing in each case.
 
 PUBLIC API (terrain_ray.rs)
   pub trait Terrain { type Block: TerrainBlock;

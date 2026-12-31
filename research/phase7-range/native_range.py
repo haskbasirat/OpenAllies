@@ -1,4 +1,4 @@
-"""Execute original finite range helpers and actor-wrapper capture ordering."""
+"""Test finite range helpers and the order of actor-wrapper captures."""
 from pathlib import Path
 import json,random,struct,sys
 HERE=Path(__file__).resolve().parent;ROOT=HERE.parents[1]

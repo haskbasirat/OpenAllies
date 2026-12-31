@@ -1,8 +1,8 @@
-"""Root's scoped independent review after replaying five original-code producers.
+"""Root's scoped independent review after replaying five reference producers.
 
 The replay is independent execution, not a claim of comparison with a pre-replay
-golden: no pre-replay digest was recorded. Rust tests compare the newly executed
-original instructions to the implementation. Whole live worlds remain unready.
+golden: no pre-replay digest was recorded. Rust tests compare fresh reference
+results with the implementation. Whole live worlds remain unready.
 """
 from pathlib import Path
 import hashlib

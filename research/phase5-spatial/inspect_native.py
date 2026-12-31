@@ -1,4 +1,4 @@
-"""Hash and disassemble immutable original/v14 spatial function/data ranges."""
+"""Check hashes and list instructions in read-only original/v14 spatial ranges."""
 from pathlib import Path
 import hashlib,json,struct,sys
 ROOT=Path(__file__).resolve().parents[2]

@@ -1,4 +1,4 @@
-"""Execute original target parser, Ability default filters and effect flags/power."""
+"""Test target parsing, Ability default filters and effect flags and power."""
 from pathlib import Path
 import sys,json,struct,itertools
 HERE=Path(__file__).resolve().parent

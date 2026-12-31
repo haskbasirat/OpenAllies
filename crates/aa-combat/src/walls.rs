@@ -1,5 +1,5 @@
 //! Wall component (actor `+98`) siege/ownership helpers and the Denizen
-//! component (actor `+88`) ownership transfer, ported from the original:
+//! component (actor `+88`) ownership transfer. Reference behaviour:
 //! `0x585160` completeness predicate, `0x585AE0` actor flag 13, `0x586370`
 //! under-siege propagation, `0x585A20` wall ownership transfer, `0x56ACB0`
 //! component-88 transfer and `0x569540` intruder predicate (with the list

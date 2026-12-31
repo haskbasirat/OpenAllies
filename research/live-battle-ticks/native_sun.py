@@ -1,6 +1,6 @@
 """Unicorn oracle: original 4EDB10 Sun::SetColors and 4EDDC0 Sun deferred update.
 
-Runs the ORIGINAL AA.exe code (image unchanged) on generated Sun objects at
+Tests generated Sun objects in the unchanged AA.exe image at
 PC24/PC53/PC64. Seam: 50ACC0 (Updatable::AddAfter on World+1E8) is recorded,
 links a nonzero event at Sun+4 exactly as the original does, and returns (ret 8). 4EDA30/4EDD30/428170/
 428430 run natively. Output: native-sun.json (consumed by the Rust replay test

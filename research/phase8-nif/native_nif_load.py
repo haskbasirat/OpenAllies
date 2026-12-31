@@ -1,4 +1,4 @@
-"""Native NiStream load oracle: run the ORIGINAL AA.exe NIF stream reader.
+"""Test NiStream loading with the AA.exe NIF stream reader.
 
 The original image is mapped unchanged. The loader registry is populated by
 the native static initializer 881600 (map + post-process list) and the native
@@ -8,7 +8,7 @@ NiStream is built by its constructor 8816B0 and the file bytes are loaded by
 NiStream::Load(char*,int) 87FEF0, which wraps them in the native NiMemStream
 (vtable ABF284) and calls LoadStream 881BD0.
 
-Explicit seams (never counted as executed original code):
+Explicit seams excluded from the reference execution counts:
   6F7810 game allocator  -> bump allocation in a private heap
   6F7430 game free       -> recorded, memory not reused
 Any execution of the CRT heap (_malloc/_free/_realloc/_calloc/_aligned_malloc)

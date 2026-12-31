@@ -13,7 +13,7 @@ Runtime callers (native)
   7xxxxx, 4E1540, 56F960, ...) read the identities only and are bound through
   aa_rules::native_mobile_deployment (stored/saved actions adapters).
 
-Native functions ported (all original and v14 bytes identical)
+Implemented functions (all original and v14 bytes identical)
   ObjectData vf18 49BB00: 4BB050, +104 vf18, +134 46C7D0, aspects 469BB0
     (count +110 reread), +EC/+F0 vf14, +138 vf14, 428900 x6 (+BC+8i).
   ObjectData vf1C 49BBB0: 4BB060, +104 vf1C, +134 46C800, aspects 469C50

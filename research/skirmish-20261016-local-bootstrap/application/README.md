@@ -1,6 +1,6 @@
 # Retained GameAppState
 
-`application_mode.rs` ports the allocation actually returned by40D960:
+`application_mode.rs` retains the allocation returned by 40D960,
 Application+FC, installed by40CB40 from651810. It is distinct from SessionE4,
 SessionF8, MapResourceA8 and the saved World mode. The same owner must pass
 through the real784220 launch-notification transition before mission start.

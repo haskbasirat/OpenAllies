@@ -1,4 +1,4 @@
-//! In-battle selection and ordering input, ported from AA.exe.
+//! In-battle selection and ordering input.
 //!
 //! Native pipeline (all addresses are AA.exe, image base 0x400000):
 //!

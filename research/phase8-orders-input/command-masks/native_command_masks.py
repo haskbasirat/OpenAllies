@@ -1,7 +1,7 @@
 """Oracle producer for the UIWorldState command masks 0x437EB0, the research
 availability test 0x5845A0 and the selectable actors' virtual +0x154.
 
-Runs ORIGINAL code in the original AA.exe and in the pinned v14 image at
+The tests compare the original AA.exe and the pinned v14 image at
 PC24/PC53/PC64 (research/phase8-ai/native_machine.py, page-0 guard, every
 executed instruction byte-checked against both images). Three suites:
 

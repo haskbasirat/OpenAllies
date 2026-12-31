@@ -1,6 +1,6 @@
 //! Battle resolution of the metagame (`KKC_MGBattleResolver`,
 //! `KKC_MGCommand::ResolveBattle`, quick battles) and the deferred waypoint
-//! mover, ported from the original AA.exe.
+//! mover. Reference addresses in AA.exe:
 //!
 //! | native | role |
 //! |---|---|

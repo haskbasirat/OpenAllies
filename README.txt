@@ -1,9 +1,9 @@
 OPENALLIES  /  CURRENT LOCAL BASELINE
 
-Use Expanded 16.1, game 1.0.5.16. Read README.md for current status,
-docs/BASELINE.txt for the installation and research/fidelity/README.md
-for replay checks and visual comparisons. The following notes describe
-an archived preview only.
+For current downloads and setup, see README.md. Select the folder containing
+Data.rwd from your own copy of Axis & Allies (2004). See docs/BASELINE.txt
+for test versions and research/fidelity/README.md for replay checks and
+visual comparisons. The following notes describe an archived preview only.
 
 AXIS & ALLIES RUST — DEVELOPMENT 07 TEST BUILD
 

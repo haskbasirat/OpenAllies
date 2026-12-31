@@ -5,7 +5,7 @@
 //!
 //! Every value is read from the original data through the aa-rules
 //! inherited-node resolver (the same template binding the native loaders
-//! `4AA430` profile / `4B0560` ego use, ported exactly in `aa_mind::sai`).
+//! `4AA430` profile / `4B0560` ego use, also in `aa_mind::sai`).
 //! Here the values are plain `f32` for the behaviour-faithful opponent.
 //! Field names follow the TGI keys; the native ego offsets are listed in
 //! research/phase8-ai/ego-fields.json.

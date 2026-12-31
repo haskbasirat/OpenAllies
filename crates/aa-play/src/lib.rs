@@ -1,10 +1,10 @@
 //! Playable Axis & Allies battle simulation.
 //!
-//! Behaviour-faithful, not byte-exact: every system follows the original
-//! game's logic (as read from AA.exe and the exact ports in the other crates)
-//! and every number comes from the original rules data, but the arithmetic is
-//! plain `f32` and the data layout is our own. Nothing the original does not
-//! have is added. A system can later be replaced by an exact port.
+//! The battle simulation targets the original game's behaviour and uses
+//! its rules data. AA.exe and the other crates provide references for
+//! individual systems. This layer uses plain `f32` arithmetic and its
+//! own data layout, so results may differ at the byte level. Individual
+//! systems can adopt more precise routines from the other crates.
 //!
 //! Coordinates are native: X/Y on the ground, Z up, metres. Angles are radians
 //! measured like the original facing (see `world::Facing`).

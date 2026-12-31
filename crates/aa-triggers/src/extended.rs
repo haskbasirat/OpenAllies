@@ -1,6 +1,6 @@
 //! 546AF0 element cases that no campaign mission uses (developer, trailer and
-//! custom maps), ported from the ORIGINAL TriggerElement leaves in round 2 and
-//! proven by research/phase8-triggers/native-extended.json.
+//! custom maps). The round 2 checks for these TriggerElement cases
+//! use research/phase8-triggers/native-extended.json.
 //!
 //! Argument registers are evaluated in the native right-to-left order. Every
 //! deeper engine call is an [`Effects`] method naming its native address.

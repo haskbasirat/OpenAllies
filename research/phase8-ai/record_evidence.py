@@ -1,6 +1,6 @@
 """Regenerate every phase8 AI oracle fixture and the inventory, then pin hashes.
 
-Read-only with respect to the game: each producer runs original AA.exe code in
+Read-only with respect to the game. Each producer tests AA.exe behavior in
 Unicorn. Writes the fixture JSON files, inventory.json, ego-fields.json and
 findings.json in this directory. Rust tests are run separately (README.txt).
 The SAIData oracles read answers recorded from the shipped data by the Rust

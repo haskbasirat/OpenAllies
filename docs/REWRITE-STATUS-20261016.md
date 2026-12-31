@@ -10,8 +10,8 @@ simulation. Many individual functions are ported and tested, but their required
 world services and owners are not all connected. A successful isolated test
 does not stand in for those connections.
 
-The original TimeGate game source is unavailable. Decompiled machine code,
-original data and differential tests provide the behavior evidence. The
+The original TimeGate game source is unavailable. Compare observed behavior
+and matching inputs in both games and record any differences. The
 matching Gamebryo headers/docs help identify graphics types and interfaces;
 they do not provide the game's combat, AI, object lifecycle or session logic.
 Agents can work on independent ports and reviews, while dependencies still

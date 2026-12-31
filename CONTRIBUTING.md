@@ -6,12 +6,12 @@ By taking part you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## The ground rules
 
-1. **The original is the specification.** Every rule, number, screen and behaviour comes from the original game: its program (`AA.exe`) and its data files. If you don't know what the original does, find out before you write the code.
-2. **Show your evidence.** Cite the native function addresses (for example `0x4CA400`) your change follows, in a short code comment next to the code and in the pull request. For visible behaviour, a screenshot or a short description of the running original helps a lot.
-3. **Never commit the original game's files.** That means no art, audio, video, maps, rules data, executables, decompiled or disassembled code, memory dumps, traces or recordings of the original program, and no data extracted or converted from them. Tests and tools that need such files read them from the player's own installed copy, or from local, git-ignored folders made from it. `python research/check_public.py` scans for all of this: run it before every push.
-4. **Keep the game playable.** Each change should leave the game building and running. Large ports can land behind a switch until they work end to end.
+1. **Describe the expected behaviour.** Give the game version, map, starting conditions and orders needed to reproduce the difference.
+2. **Show your evidence.** Cite the test case or reference in your pull request. For visual changes, include comparable screenshots when possible.
+3. **Keep original files local.** Do not submit game assets, archives, rules, programs, code in any form, memory dumps, traces, recordings or data extracted or converted from the original game. Tests that need these files use your own copy or a local, ignored directory. Run `python research/check_public.py` before every push.
+4. **Keep the game playable.** Each change should leave the game building and running. Keep unfinished features behind a switch.
 
-The detailed porting rules are in [`docs/NATIVE-PORT-RULES.md`](docs/NATIVE-PORT-RULES.md).
+See the [gameplay comparison checklist](docs/NATIVE-PORT-RULES.md) and [test criteria](docs/parity-plan.md).
 
 ## Getting set up
 
@@ -38,22 +38,22 @@ Some tests need locally generated research data that isn't in the repository. Ru
 ## Finding something to work on
 
 - [`research/byte-exact/NEXT-ROUND.md`](research/byte-exact/NEXT-ROUND.md) lists the open items of each part of the game.
-- [`research/byte-exact/ROADMAP.md`](research/byte-exact/ROADMAP.md) explains how each system becomes byte-for-byte identical to the original.
+- [`research/byte-exact/ROADMAP.md`](research/byte-exact/ROADMAP.md) lists the comparisons planned for each system.
 - Issues labelled as differences from the original are a good start: each describes something that should look or behave like the original and doesn't yet.
 
 If you plan a large change, open an issue first so the work isn't duplicated.
 
 ## Writing a change
 
-- **Follow the original's steps.** Use its order of operations, iteration order, random number draws and arithmetic. The `aa-numeric` crate reproduces the original's floating-point behaviour; use it where the result must match bit for bit.
+- **Keep the simulation repeatable.** Check the order of updates and random draws. Use the `aa-numeric` crate when floating-point results must match bit for bit.
 - **Match the surrounding code.** Keep its naming, comment density and idiom. Keep each file's line endings (LF or CRLF): `git diff --stat` and `git diff --stat --ignore-cr-at-eol` should show the same thing.
-- **Test against the original where you can.** The exact ports in the `aa-*` crates are checked against fixtures recorded from the original code. New ports should be too.
+- **Test against the original where you can.** Check the same inputs in both games. Include a regression test for the first difference.
 - **Say what is left.** Note anything that still has to be compared with the running original.
 
 ## Pull requests
 
 - Keep one topic per pull request.
-- Describe the original behaviour your change matches, with its addresses.
+- Describe the expected behaviour and provide a reproducible test case.
 - Add screenshots for visible changes, ideally ours next to the original's.
 - List the tests you ran.
 - Fill in the pull request template's checklist, including the Contributor Agreement.

@@ -1,4 +1,4 @@
-"""Run original tile list insertion/removal and world membership update bodies."""
+"""Test tile list insertion, removal and world membership updates."""
 from pathlib import Path
 import json,struct,sys,hashlib,random
 HERE=Path(__file__).parent;ROOT=HERE.parents[1]

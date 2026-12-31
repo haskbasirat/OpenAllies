@@ -3,7 +3,7 @@
 //! and supply words, the detection component and the actor detection word)
 //! running over the battle world. Owner: supplyfog.
 //!
-//! aa-zones is the oracle-proven port of AA.exe (research/phase8-zones). This
+//! Tests compare aa-zones with AA.exe (research/phase8-zones). This
 //! module implements its world traits over [`World`] and calls it at the
 //! native points, at PC53 (the simulation thread):
 //!

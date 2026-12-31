@@ -4,7 +4,7 @@ DIAGNOSTIC / UNFINISHED
 WHAT THIS IS
 The Rust recreation of the original Axis & Allies, drawn with Bevy, using
 the original menus, HUD, maps, models, animations, sounds and rules from
-your installed game. It follows the original game's code and data closely,
+your installed game. It closely follows the original game's behavior and data formats,
 and more of it becomes byte-for-byte identical with each build.
 
 NEW SINCE DEVELOPMENT 21
@@ -66,8 +66,8 @@ NEW SINCE DEVELOPMENT 21
   yet the same.
 - Fog and supply areas come from the original's own rules for every building,
   regiment and city. Corps HQs and bunkers now capture and hold villages.
-- The computer plays closer to the original: its thinking, recruiting and
-  general powers follow the original's code. Its early army is still smaller.
+- The computer's decisions, recruiting and general powers now match
+  the original more closely. Its early army is still smaller.
 - The look: the original's lighting, sun and shadows, the start view on your
   own start location, the camera at your saved zoom, and map colours fixed on
   developer and campaign maps.
@@ -102,8 +102,8 @@ NEW SINCE DEVELOPMENT 20
 NEW SINCE DEVELOPMENT 19
 - Byte-for-byte work has started: the random numbers, the game clock, unit
   numbering, fog of war, supply areas, the economy, the production queue,
-  research, pathfinding and formations now run the original game's exact
-  code, on the original's own timing. A recorded game of the original
+  research, pathfinding and formations now follow the original game's
+  rules and timing. A recorded game of the original
   (Berlin) replays identically in this build for its first 28 seconds.
   Battles can play out a little differently from Development 19: closer
   to the original.

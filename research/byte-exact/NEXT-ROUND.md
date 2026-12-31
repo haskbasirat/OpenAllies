@@ -4,7 +4,7 @@ What each owner left open when the 2026-10-25 round stopped. Addresses are AA.ex
 
 ## HUD (aa-bevy ui/, input.rs, aa-ui)
 
-Built on 2026-11-02, from the original's code; none of it has a side-by-side check with the original yet, because mouse clicks do not reach it on a hidden desktop.
+The 2026-11-02 HUD work used the AA.exe routines listed below as references. A side-by-side check is still pending because mouse clicks do not reach the original on a hidden desktop.
 
 - **Right press** (0x620760): the default order, `Command::Hot`, with no command named; each unit guesses its own (0x4DA570) in the mapper, on every machine. A selected object with a hot location command that takes a direction (0x620A00) sends it to the facing state (GameInterface+0xE4): `facing_arrow_vfx` past the drag threshold (0x688AA0), the direction from the press point to the cursor (0x688990), sent at the release (0x6210B0). An action button's Move, Run, Guard and Explore go through the same state with the left button, naming their command (flags 0x5C).
 - **What is under the cursor** (0x43D240): the model's box in model space, and of everything the ray meets the nearest by the distance from the eye to the object's **position**, not to where the ray enters the box. A single selected object the ray still meets stays hovered (0x43DC70); a click on it goes to the nearest behind it (0x437B20). `Unit`s in `Selecting` keep it. 0x5E05D0's preference for an object without a live +0x94 link is not read: aa-play has no such link.
@@ -21,7 +21,7 @@ Then:
 
 A transport flies since 2026-11-02 (`crate::transport`: its host of `aa_movement::aircraft` is the place to grow the others from; it refuses formations and abilities). The other aircraft do not: only a transport's Mover is on the queue, and `movement::fly_to` is a no-op for them. Air orders are still refused. B1 (the hosted aircraft Mind) is done. B2 (attack) is written behind the temporary `air-b2` feature in crates/aa-play/Cargo.toml.
 
-1. **Wire the flight ports into aa-play** (movement owner). The ports in aa-movement are exact and fixture-proven: fly_to 0x560DB0, replace_path 0x560ED0, fly_formation 0x560F10, join/leave_formation 0x55EB30 / 0x55EDC0. aa-play still has no-op stubs. Use an adapter over `books.actor(a).aircraft.flight` and `books.groups`. Then:
+1. **Connect the flight functions to aa-play** (movement owner). The aa-movement fixtures confirm exact matches for fly_to 0x560DB0, replace_path 0x560ED0, fly_formation 0x560F10, join/leave_formation 0x55EB30 / 0x55EDC0. aa-play still has no-op stubs. Use an adapter over `books.actor(a).aircraft.flight` and `books.groups`. Then:
    - put MoveTick 0x5612F0 on the queue-0 Mover;
    - start that Mover at actor init: 0x4D7287 calls the aircraft's vf+8, 0x55E600, which calls 0x576B20. This runs before the Mind's InitExisting 0x517C60;
    - on death, run 0x55ED00 (vf+0x34): leader handover, path clear, then the fall;
@@ -31,7 +31,7 @@ A transport flies since 2026-11-02 (`crate::transport`: its host of `aa_movement
 3. **Combat** (combat.rs owner): skip actors where `combat::air::is_aircraft` in lone_think and fire.
 4. **Finish B2:**
    - turn `air-b2` on and remove the feature;
-   - port the dog-fight branches of 0x51A920;
+   - support the dog-fight cases at 0x51A920;
    - do a real run: a bomber takes off, bombs, returns and lands. Only then stop refusing AirAttack / AirRecon.
 5. **Readings to check against the original:**
    - slot health at InitCreate ignores creation mode 4;
@@ -117,7 +117,7 @@ Note: SVars.tgi sets `RMGBalanceMarkerNudgeStepDelta`, but the game registers `R
 What exists and how it is proven: research/phase8-net/README.txt section 13. The order of the next steps:
 
 1. **A session with the original.** Section 13 says how far it goes today and what stopped it. Host on 127.0.0.1 with `tests/lan_original.rs`, let the QA copy join with `map <key> LobbyMenu "LobbyJoinDirectExecute 127.0.0.1 7290"` in its test profile's hotkeys. Our node never binds beyond loopback in a test (`AA_LAN_BIND`).
-2. **The connect checks.** The client's `LanConfig` sends the depot string read from the archive headers (0x5AF810), the version and application strings, and the data checksum [0xB36530]+8 as a constant measured from the original on the stock data (`STOCK_DATA_CHECKSUM`). Port the function that computes it, and the mod string 0x5AF970, so that other data sets get the right refusal.
+2. **The connect checks.** The client's `LanConfig` sends the depot string read from the archive headers (0x5AF810), the version and application strings, and the data checksum [0xB36530]+8 as a constant measured from the original on the stock data (`STOCK_DATA_CHECKSUM`). Compute the checksum and the mod string (0x5AF970) for each data set so mismatches produce the correct refusal.
 3. **The snapshot and the launch settings as the original writes them.** `GameSettings` of a session comes from `Data::header`: the name and the flags of each record, and only the fields staging needs. A native 0x5A1E90 header has the names, the pairs, the kingdom words and the file time. Native peers read all of it.
 4. **Synchronizer A writers.** Without the 785 int sites, the world dump 0x4F6280 and the launch dump 0x76D6C0 (research/byte-exact/SYNC_LOG.md) an original peer's hash never matches ours, so the sync check would end a mixed session at the first report.
 5. **Heartbeat 0x75B820 with the proven `crate::heartbeat`.** `LanNode::liveness` is the short rule. The real path needs the lag flags, the votes, backup mode (which stops the host's admin ticks) and DisconnectLostPlayers 0x75A2C0. Its dialog: `csd_*` strings, CSD panel. The owner of a lagging peer sees nothing today.

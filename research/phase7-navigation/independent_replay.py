@@ -11,7 +11,7 @@ def main():
     ledger=json.loads((HERE/'topology-evidence.json').read_text())
     pins={k:H(ROOT/k)for k in ledger['source_sha256']|ledger['dependency_sha256']}
     # Module globals redirect output without changing producer identity or
-    # overwriting frozen author fixtures. Replays still execute original code.
+    # overwriting frozen author fixtures. Replays still exercise the reference routines.
     sys.path.insert(0,str(HERE))
     reports=[]
     for name,output in [('topology_oracle','native-topology.json'),('synthetic_topology','synthetic-topology.json'),

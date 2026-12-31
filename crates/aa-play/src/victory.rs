@@ -1,8 +1,8 @@
 //! Defeat when a kingdom has no buildings and no forces left; the
 //! winning team. Owner: core.
 //!
-//! Behaviour-faithful port of the GKingdom victory checks every kingdom's
-//! economy tick runs once world time (GWorld+0xE0) >= 1.0 (0x4E9C40, called
+//! Each kingdom's economy tick runs the GKingdom victory checks
+//! once world time (GWorld+0xE0) >= 1.0 (0x4E9C40, called
 //! from `crate::economy`):
 //! - 0x4E9960: a kingdom's counted actors (+0x2F4, predicate 0x4E1540) are
 //!   its living organizations, its living actors that can recruit

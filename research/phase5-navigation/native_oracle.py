@@ -1,4 +1,4 @@
-"""Execute original owned-path/event/ActionGo instructions with explicit seams.
+"""Test owned-path, event and ActionGo behavior with explicit seams.
 
 Only allocation, UAI/world callbacks and the one wide RNG draw are fixture
 boundaries. Native FSQRT, all x87 stores and 45D400 normalization execute.

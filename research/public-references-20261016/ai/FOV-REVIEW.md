@@ -80,7 +80,7 @@ identity or compatibility claim. Existing v14 interception/lifecycle behavior
 still needs deliberate coexistence testing before any native patch is changed.
 
 No original camera routine or transcendental was executed in this review.
-`006fe920.c` is an indexing aid; its decompiler program-SHA header is not used
+`006fe920.c` is an indexing aid; the program-SHA in its pseudocode header is not used
 as the native executable identity. The actual original and v14 files are pinned
 by the project's established SHA256 values.
 

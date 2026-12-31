@@ -813,7 +813,7 @@ impl<A: ActorReader> soft_range::World for SoftView<'_, A> {
 /// | 19, 20 | +0x4C / +0x50 | position (`0x552250`) | `placement.position` |
 /// | 21 | +0x54 | orientation cache valid (cleared by `0x5522B0`) | none: computed on use |
 ///
-/// Offsets are read from the original `0x552340` filter and the `0x552DD0`
+/// Offsets match the `0x552340` filter and the `0x552DD0`
 /// constructor. Actor-bearing words hold `aa_spatial` [`ActorKey`]s (0 = null)
 /// and definition words hold definition ids, so `aa_navigation` `Object(u32)`
 /// values are spatial actor keys in this adapter.
@@ -952,7 +952,7 @@ pub mod low_path_world {
 
     /// `aa_navigation::low_path::LowPathWorld` over the authoritative spatial
     /// index (GWorld+0x30 lists), its native query geometry and collision
-    /// policy. Spatial services are the ported originals:
+    /// policy. The spatial operations and their reference addresses are:
     /// 0x54F370 `CollisionView::blocked`, 0x552250
     /// `PreparedQuery::set_position`, 0x553BA0 `query::first_hit`, 0x553CE0
     /// `sweep::sweep`, 0x552340 `collision::excluded`, 0x4D67F0

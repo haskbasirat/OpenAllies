@@ -3,9 +3,9 @@
 //! regeneration and member replacement, and the city capture. Owner:
 //! supplyfog.
 //!
-//! The supply rules run on the exact port of AA.exe (aa-economy `supply`,
-//! proven against the native code, x87 arithmetic at PC53), bound to the
-//! battle world by [`Binding`] and to the exact zones of [`crate::zones`]:
+//! The supply rules use aa-economy `supply` (checked against AA.exe
+//! with x87 arithmetic at PC53). [`Binding`] connects the rules to the
+//! battle world and the zones in [`crate::zones`]:
 //! - SupplyComponent Tick 0x58AE10 ([`supplier_tick`], queue 1: one second in
 //!   its bucket; InitExisting 0x58B0E0 runs it with 0 s when the supplier
 //!   first appears): a relay (division HQ, depot, HQ truck) collects the

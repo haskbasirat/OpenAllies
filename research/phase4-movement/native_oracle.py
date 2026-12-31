@@ -1,4 +1,4 @@
-"""Execute original full Mover order/ground-step routines with explicit world seams.
+"""Test full Mover order and ground-step behavior with explicit world seams.
 
 Original arithmetic/control flow, vector equality and facing setter execute.
 Activation, spatial collision, target shape tests, scheduler/Mind notifications

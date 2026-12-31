@@ -1,5 +1,5 @@
 """Native oracle for the special-operation activation and effect Apply
-virtuals (round 5). Original code runs; recorded seams are listed per case.
+virtuals (round 5). Each case lists the calls recorded as seams.
 
 * faction: KKC_Faction::UseAbility 4CDE00 with 4C8300 and 4C9EF0 executing;
   seams 4C8F20 (admission: context bytes, check_range; result per case),

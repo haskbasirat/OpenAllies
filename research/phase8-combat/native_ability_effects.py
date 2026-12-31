@@ -1,6 +1,6 @@
 """Native oracle for ability-definition effect loading (round 4).
 
-Original code executed in Unicorn (byte-pinned like every phase8 oracle):
+The Unicorn tests cover these byte-verified phase8 paths:
 * enum registrations: effect types 497AF0, FXC types 497A40 (add 4976B0),
   modifier types 4C1060 and attributes 4C11E0 (add 4C0F50), heal types inside
   the table constructor 4CC1D0 (add 4CAC40). The add functions are recorded

@@ -1,4 +1,4 @@
-"""Run original endpoint adjustment and clamp; collision leaves are fixtures."""
+"""Test endpoint adjustment and clamping with fixtures for collision leaves."""
 from pathlib import Path
 import copy,hashlib,json,random,struct,sys
 ROOT=Path(__file__).resolve().parents[2];OUT=Path(__file__).parent

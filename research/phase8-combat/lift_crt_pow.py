@@ -1,13 +1,13 @@
-"""Generate crates/aa-numeric/src/crt_pow.rs from the original AA.exe bytes.
+"""Generate crates/aa-numeric/src/crt_pow.rs using the original AA.exe image.
 
-Mechanical, instruction-by-instruction translation of the MSVC CRT SSE2 pow
-body 0x977A29 (entered from _CIpow 0x96D890 -> 0x977A10) into Rust. Each
-basic block becomes a match arm; every SSE2 instruction maps to the IEEE
-binary64/integer operation it performs under the default MXCSR (round to
-nearest, no FTZ/DAZ). The coefficient tables are copied verbatim from the
-read-only data at 0xAD0BA0..0xAD44C8. The generated file is a port of the
-original machine code, verified by native_crt_pow.py fixtures; it is not a
-reimplementation of pow.
+The Rust output models MSVC CRT SSE2 pow at 0x977A29, reached via _CIpow
+0x96D890 -> 0x977A10. Each match arm represents one basic block. The
+SSE2 operations use IEEE binary64 and integer arithmetic with the
+default MXCSR settings (round to nearest, no FTZ/DAZ). Coefficients
+come directly from the read-only table at 0xAD0BA0..0xAD44C8 in AA.exe.
+The native_crt_pow.py fixtures check the generated results against
+this specific implementation. The generated routine uses the CRT
+algorithm for pow.
 """
 from pathlib import Path
 import hashlib

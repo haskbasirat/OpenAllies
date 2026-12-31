@@ -1,7 +1,7 @@
 //! Recruiting: queues on buildings/HQs, cost, recruit time, spawning the
 //! organization's members in their layout slots. Owner: core.
 //!
-//! Behaviour-faithful port of the original structure production queue
+//! Recruiting follows the original structure production queue
 //! (aa-production `request_recruit` 0x5836E0/0x582AE0/0x589E00, `duration`
 //! 0x588D60, `start_head` 0x589420, `process` 0x589F90, `remove` 0x5894C0,
 //! `cancel` 0x589BD0) and the recruit spawn of KKC_GWorld::CreateOrganization

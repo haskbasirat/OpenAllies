@@ -50,7 +50,7 @@
    (fpu-precision.md). The tick runs on the net TGC_Thread (CW 0x027F, PC53);
    only the main/render thread is switched to PC24 by Direct3D. Please adopt
    `Precision::Double53` for the authoritative World/Queues/Driver and
-   `Single24` only for code ported from the render/UI thread, pending the
+   `Single24` only for render/UI thread behavior, pending the
    dynamic check described in fpu-precision.md section 6 (needs the original
    game running on a test machine; I did not run it).
 

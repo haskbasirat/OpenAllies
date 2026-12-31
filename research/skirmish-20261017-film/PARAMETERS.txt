@@ -1,6 +1,6 @@
 Supplement to findings.json; 2026-10-17
 
-The new film_parameters storage ports the native 50F890 empty active counts
+The new film_parameters storage handles the empty active counts at 50F890
 and the full Team phase of 510EB0 through 511020. Actual World+16C slots are
 read in their existing order; null slots are skipped. Thing+18 and BOTH words
 of Team's localized value (+3C/+40) are copied. The native capacity eight is

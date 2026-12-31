@@ -2,7 +2,7 @@
 //! lands on (UI+0x60), and so whether the press reaches the world (VWorld,
 //! `0xB36538`), the minimap or a HUD widget.
 //!
-//! Native path, read in the original machine code and replayed under Unicorn
+//! The following input path was replayed under Unicorn
 //! (research/development10/hud-orders/native_press_pick.py, every executed
 //! instruction byte-identical in the original and the v14 image):
 //!

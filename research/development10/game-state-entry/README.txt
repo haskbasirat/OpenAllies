@@ -140,8 +140,8 @@ Game interface update 612010 (aa-ui src/game_interface_update.rs)
   laboratory interface whose fields hold the Init 6182B0 widgets; 308
   inputs x 2 images x PC24/53/64 = 1848 executions, 452 pins; 26 inputs
   have precision-dependent banner alpha. aa-ui tests/native_game_update.rs
-  replays all 924 original rows exactly. Field map from the Init
-  disassembly: +190 TimeMessage (attached while UVar ViewShowElapsedGameTime
+  replays all 924 original rows exactly. The Init instruction listing identifies these
+  fields. +190 TimeMessage (attached while UVar ViewShowElapsedGameTime
   +8C), +144/+148 Group/FactionAbilities floaters (attached while 5C0E30
   has a local Kingdom), +170 DeveloperModeLabel (40EAA0), +174
   CameraInformationLabel (AppState node 7 current and UVar CameraInformation

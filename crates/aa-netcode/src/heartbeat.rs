@@ -1,5 +1,5 @@
-//! TGC_AdminNode async heartbeat and TGC_AdminConn::Update (network part),
-//! ported from the original AA.exe. Oracle: research/phase8-net/
+//! TGC_AdminNode async heartbeat and TGC_AdminConn::Update (network part).
+//! AA.exe reference cases: research/phase8-net/
 //! native_heartbeat.py -> native-heartbeat.json, replayed by
 //! tests/heartbeat.rs.
 //!

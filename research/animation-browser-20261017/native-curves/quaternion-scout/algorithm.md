@@ -36,7 +36,7 @@ The following describe finite ordinary inputs. NaN/exception flags need a separa
 - `870E80`: thiscall `ECX=left`, stack `(out,right)`, callee pops 8. Hamilton left*right; returns out. Each component is stored as Float32.
 - `870DF0`: thiscall `ECX=left`, stack `(out,right)`, callee pops 8. Component addition, machine instruction order `right + left`.
 - `870E20`: same ABI, component `left - right`.
-- `8B7DD0`: cdecl `(out,Float32 scale,q)`, returns out. Multiplies every component by scale, stores Float32. Despite the decompiler's CRect type, there is no float-to-integer conversion.
+- `8B7DD0`: cdecl `(out,Float32 scale,q)`, returns out. Multiplies every component by scale, stores Float32. The inferred CRect label is misleading. The operations retain floating-point values.
 - `870FB0`: cdecl `(out,q)`, returns out. Quaternion log described below.
 - `8B7EE0`: cdecl `(out,q)`, returns out. Quaternion exp described below.
 - `8B7F80`: cdecl `(out,Float32 t,left,right)`, returns out. Polynomial normalized blend described below.

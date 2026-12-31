@@ -1,5 +1,5 @@
 """Native oracle for the Performer (component +74) turret intention 0x57DD90
-and its clear 0x57DEA0. Original code runs, including 0x4C81E0, 0x529C30,
+and its clear 0x57DEA0. The test covers 0x4C81E0, 0x529C30,
 0x45DD30 and 0x4C8300; recorded seams: 0x4C8F20 (ability admission: the
 context bytes and check_range are recorded, the case decides the result, and
 the hook scribbles the context to show the per-ability reinitialisation) and

@@ -194,7 +194,7 @@ def produce(producer, doc, fixture, cases, machine, ranges):
 
 
 def body_instructions(lo, hi):
-    """Count of instructions of the original function body [lo, hi)."""
+    """Count instructions within the reference range [lo, hi)."""
     from capstone import Cs, CS_ARCH_X86, CS_MODE_32
     from native_machine import original
     md = Cs(CS_ARCH_X86, CS_MODE_32)

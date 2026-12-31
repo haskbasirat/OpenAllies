@@ -21,8 +21,7 @@ fixtures with the older game files. Never count that result as a current pass.
 HISTORICAL REFERENCE  /  EXPANDED 14  /  GAME 1.0.5.0
 The original preservation notes below describe that earlier target.
 
-The earlier Rust builds used the modified v14 rules. Original archives and
-decompiled code provided lower-level evidence. Loading only the stock rules
+The earlier Rust builds used the modified v14 rules. Loading only the stock rules
 would lose expanded caps, sides, maps and later control changes.
 
 Accepted identities
@@ -102,8 +101,8 @@ The ledger pins accepted source proposals for zoom, repaired WASD, text-reset
 dependency rebuilding, Original-only retirement, fullscreen, DPI, LAN discovery
 and OpenSpy. Earlier file-transfer/history fixes and profile isolation remain
 inside the exact accepted native image. A Rust implementation must recreate
-the intended behavior safely; it must not copy native pointer bugs, blindly
-transpile decompiler output, or label a recreated menu as full behavioral parity.
+the intended behavior safely. Check pointer safety and compare the actual
+behavior before claiming a match. A matching menu alone is insufficient.
 
 dgVoodoo.conf changes only VRAM256 ->2048 from v13. D3D9 is translated to D3D11
 FL11.0 in that old native package. These are renderer implementation settings,

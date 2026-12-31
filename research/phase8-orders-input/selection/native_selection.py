@@ -1,4 +1,4 @@
-"""Original AA.exe battle selection manager (game UIWorldState) under Unicorn.
+"""Unicorn tests for the AA.exe battle selection manager (game UIWorldState).
 
 The REAL game UIWorldState vtable 0xA61E40 (base 0x9FD648) is installed on a
 fresh object with its 0x438E10/0x640640 constructor field values; VWorld

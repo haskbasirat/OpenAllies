@@ -5,7 +5,7 @@ that InitCreate does not create, at their native offsets, and the seams the
 MGAI calls into the engine. Nothing here claims native behaviour; it builds
 inputs and reads outputs.
 
-Objects built here (layouts read from the original code):
+Fixture objects use layouts observed in the reference image:
 - MGAI data (960510 layout), one per AI definition, referenced from the
   campaign kingdom data +0x14: ints +0x24 additional_attack_occupied_importance,
   +0x28 additional_attack_unoccupied_importance, +0x2C additional_defense_importance,

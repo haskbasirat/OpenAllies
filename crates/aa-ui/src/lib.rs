@@ -1,7 +1,7 @@
-//! Port of the original AA.exe user-interface system: TGI interface/template
+//! User-interface behaviour (AA.exe reference): TGI interface/template
 //! loading, view elements, widgets, layout units, focus/input and command
-//! dispatch, reconstructed from native code. Rendering goes through a
-//! renderer-neutral draw list.
+//! dispatch. The UI builds a renderer-neutral draw list
+//! for each screen.
 #![forbid(unsafe_code)]
 
 pub mod control_load;

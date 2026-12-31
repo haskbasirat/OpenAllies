@@ -1,4 +1,4 @@
-"""Execute original WaterInfo interpolation and retain authored water inputs."""
+"""Test WaterInfo interpolation while retaining the authored water inputs."""
 from pathlib import Path
 import json, re, struct, sys, random
 HERE=Path(__file__).resolve().parent

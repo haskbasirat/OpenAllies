@@ -1,4 +1,4 @@
-"""Disassemble original AA.exe functions (function bounds from functions.tsv).
+"""List instructions in AA.exe using the function bounds from functions.tsv.
 
 Usage: python disasm.py <hexaddr> [<hexaddr> ...]
 Reads <game root>/AA.exe; prints Capstone x86-32 listings and the

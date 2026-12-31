@@ -1,6 +1,6 @@
 # Native region search and prepass
 
-`aa_navigation::region::prepass` ports complete non-diagnostic `53DC00` behavior.
+`aa_navigation::region::prepass` covers all non-diagnostic `53DC00` behavior.
 It consumes the result of the required `53F320` region graph service and produces
 the native kind-2 path nodes used ahead of tile routing. It does not invent a
 region graph, infer connectivity from renderer meshes, or treat the graph

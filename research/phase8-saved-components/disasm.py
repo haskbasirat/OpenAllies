@@ -1,4 +1,4 @@
-"""Linear disassembly helper for the saved-component research (Capstone over
+"""List saved-component instructions in address order (Capstone over
 the original AA.exe image). Usage: python disasm.py <va> [<end-va>|+<bytes>]
 Stops at the first int3 run after a ret when no end is given."""
 from pathlib import Path

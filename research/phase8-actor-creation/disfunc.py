@@ -1,4 +1,4 @@
-"""Recursive-descent disassembly of one AA.exe function (read-only).
+"""Follow branches within one AA.exe function in read-only mode.
 Usage: disfunc.py ADDR [ADDR...]  -> prints instructions in address order,
 following jumps (not calls) until ret/jmp-out; annotates wide strings."""
 import sys, struct

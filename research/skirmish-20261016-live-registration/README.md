@@ -1,6 +1,6 @@
 # Saved object registration and publication
 
-This ports the original AA `4F9510` registration coordinator and the insert
+This implementation combines the `4F9510` registration coordinator and the insert
 branch of `4F4C40` into one owned runtime state. It is a concrete bridge from the
 held, in-progress `RestoredRecord` allocation to persistent world registration
 storage. It does **not** make a partially restored actor ready for play.

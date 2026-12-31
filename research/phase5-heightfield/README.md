@@ -1,6 +1,6 @@
 # Original terrain heightfield sampling
 
-This crate ports the original complete nearest (`0x550190..0x550205`) and
+This crate implements the full nearest (`0x550190..0x550205`) and
 interpolated (`0x550210..0x55042f`) routines. It supplies two previously required
 `aa-spatial::World::sample_height` operations, but does not wire them into a
 world or infer how authored map height data creates the native grid.

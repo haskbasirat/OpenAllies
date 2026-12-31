@@ -1,4 +1,4 @@
-//! Turn advance of the metagame, ported from the original AA.exe.
+//! Metagame turn advance and its AA.exe reference addresses.
 //!
 //! | native | role |
 //! |---|---|

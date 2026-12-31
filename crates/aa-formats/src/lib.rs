@@ -1,7 +1,7 @@
 //! Checked, read-only readers for the locally recovered game formats.
 //!
 //! This crate implements the **uncompressed TGCK version 2 RWD** container
-//! and, in [`nif`], a port of AA.exe's NiStream NIF reader.
+//! and, in [`nif`], the NiStream conventions used by AA.exe to read NIF files.
 
 #![forbid(unsafe_code)]
 

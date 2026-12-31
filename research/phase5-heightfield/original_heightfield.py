@@ -1,4 +1,4 @@
-"""Run original terrain samplers with real CRT fmod/truncation and x87 state.
+"""Test terrain samplers with the reference CRT fmod/truncation and x87 state.
 No native callback or arithmetic is replaced; only synthetic grid storage and
 return observation are supplied. Original/v14 images remain read-only.
 """

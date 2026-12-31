@@ -1,4 +1,4 @@
-//! KKC_UI in-game camera controls (UI.cpp, KKC_Input B39B18) ported from AA.exe.
+//! KKC_UI in-game camera controls (UI.cpp, KKC_Input B39B18 in AA.exe).
 //!
 //! Native input path (all addresses in the original image, base 0x400000):
 //! - WndProc 6FD4A0 -> KKC_Input 59A5C0/59A6E0 events -> hotkey 5EFC70/40A610

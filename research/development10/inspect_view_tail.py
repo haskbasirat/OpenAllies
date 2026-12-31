@@ -1,4 +1,4 @@
-"""Read-only disassembly of native43F0A0 resource call arguments."""
+"""Inspect the resource call arguments at native43F0A0 without changing the image."""
 from pathlib import Path
 import sys
 ROOT=Path(__file__).resolve().parents[2]

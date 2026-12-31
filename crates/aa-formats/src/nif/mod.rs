@@ -1,5 +1,5 @@
-//! Port of the NIF stream reader statically linked into AA.exe (Gamebryo
-//! NiStream, engine 10.1.0.0). Addresses are AA.exe virtual addresses.
+//! NIF stream reader for Gamebryo NiStream (engine 10.1.0.0), as linked
+//! statically into AA.exe. Addresses are AA.exe virtual addresses.
 //!
 //! * `NiStream::Load(char*, int)` 87FEF0 wraps the bytes in NiMemStream and
 //!   calls `LoadStream` 881BD0 through `Load(NiBinaryStream*)` 87FF30.

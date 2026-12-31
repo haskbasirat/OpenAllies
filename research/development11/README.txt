@@ -4,7 +4,7 @@ BATTLE STATUS: NOT PLAYABLE YET
 
 The battlefield now loads quickly and is drawn, but HQs, units and the
 in-game HUD do not appear yet, and you cannot play a battle. This build is
-for testing how far the faithful port of the original game has come.
+for comparing startup and rendering with the original game.
 
 WHAT IS NEW SINCE DEVELOPMENT 10
 - Much faster startup. Berlin reaches its battlefield about 25 seconds after
@@ -14,9 +14,9 @@ WHAT IS NEW SINCE DEVELOPMENT 10
   the start of Development 10).
 - Every object view is created: 7,970 on Berlin, 2,361 on Firefight.
 - The loading screen shows the real map title and briefing text.
-- All 1,900 original 3D models load through a port of the original model
+- All 1,900 original 3D models load through the OpenAllies model
   reader, including the older file versions.
-- Ported and tested against the original code, but not visible yet because
+- Tested against the original, but still hidden because
   startup stops before the game screen: camera controls, unit selection and
   orders, the in-game HUD and its Ready button, the battle clock (economy,
   unit minds, triggers, sun), terrain visibility for mouse clicks.

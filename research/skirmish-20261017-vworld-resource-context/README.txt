@@ -30,7 +30,7 @@ CString construction value. There is no Default or public raw-state setter.
 
 Closed current cache scope
 --------------------------
-5ACA50 really DOES traverse Manager+60; the exported decompile incorrectly
+5ACA50 traverses Manager+60. The exported pseudocode
 omits its main loop. Actual class chain target is B3D990, KKC_NiAVObjResource
 (CRT9D06E0/name A46588). It only reads flags+8 and signed count+4 after matching
 that ancestry, selecting bit5 set and signed count<=0 for5ABFF0.

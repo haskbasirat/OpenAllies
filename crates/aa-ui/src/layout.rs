@@ -1,7 +1,7 @@
 //! View-element bounds: the L/T/R/B unit grammar and the layout arithmetic of
 //! the original UI (`TGC_ViewElement`, `.\Source\Ui\System\ViewElement.cpp`).
 //!
-//! Ported from AA.exe (image base 0x400000):
+//! Layout operations and AA.exe addresses (image base 0x400000):
 //! * `0x5E3150` bounds parse: four strings -> four floats + unit flags;
 //! * `0x5E3370` bounds resolve against a parent rectangle;
 //! * `0x5E2460` degenerate clamp and "inside parent" test;

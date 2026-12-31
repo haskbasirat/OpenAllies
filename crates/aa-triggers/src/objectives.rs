@@ -1,6 +1,6 @@
 //! Kingdom objective list (Kingdom+300/+304) and mission result (Kingdom+19C).
 //!
-//! Ported from the original Kingdom methods used by trigger elements:
+//! Trigger elements use these Kingdom methods:
 //! 4F1AD0 World objective lookup, 4E7050 gain (optional SortObjectives
 //! ordering), 4E2120 lose, 4E2020 find, 4E21F0/4E2250/4E22B0 state changes and
 //! 4E9720 SetMissionResult.  Notifications (42D4B0), UI flashes and the game

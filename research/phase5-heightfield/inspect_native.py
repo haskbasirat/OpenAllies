@@ -1,4 +1,4 @@
-"""Reproduce complete sampler/fmod disassembly with original/v14 byte checks."""
+"""List the sampler and fmod instructions and compare original/v14 bytes."""
 from pathlib import Path
 import hashlib,json,sys
 ROOT=Path(__file__).resolve().parents[2];OUT=Path(__file__).parent

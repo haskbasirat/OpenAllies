@@ -38,7 +38,7 @@ def main():
  h.P=P
  for a,b in pins.items():assert P.range(a,len(b))==V.range(a,len(b))==b
  #Actual enclosing getter obtains child View and retains its pointer in ESI.
- #The authoritative decompile and raw preceding block accompany this leaf;
+ # The function analysis and preceding instruction block accompany this case.
  #no transfer of an actor-root source pointer is authorized by the fixture.
  doc=dict(schema=1,scope=__doc__,producer_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),rows=rows,executions=len(rows)*2,instructions=[dict(va=hex(a),bytes=b.hex())for a,b in sorted(pins.items())],typed_integer_vtable=dict(va='0xa487c8',bytes=P.range(0xa487c8,0x14).hex()),source_path='View.idle_loops_min / View.idle_loops_max',observed_cutoffs=['0x49e965','0x5b4f03'],seam='0x5b4750 typed node lookup')
  raw=(json.dumps(doc,indent=1)+'\n').encode();path=HERE/'native-idle-bounds-source.json'

@@ -1,6 +1,6 @@
 """Original simple Mind state callbacks and real Element scheduling wrapper.
 World state/effects and queue admission are explicit leaves; activation, default
-reset, stack manipulation, command release and timer unlink run original code.
+reset, stack operations, command release and timer unlink use the reference routines.
 """
 from pathlib import Path
 import copy,hashlib,json,sys,struct

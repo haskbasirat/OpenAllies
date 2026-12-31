@@ -1,4 +1,4 @@
-"""Execute original 0x779F00 and all value-copy descendants, without copy seams.
+"""Test 0x779F00 and all nested value copies without copy seams.
 
 Allocator, CString manager and logging seams are inherited from phase8-net.
 Page-zero accesses fault except fs:[0]. No floating arithmetic is involved.

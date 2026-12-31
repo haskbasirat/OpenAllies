@@ -3,7 +3,7 @@ PHASE 5: BASE THING CREATION AND ACTOR DEFINITION PREREQUISITES
 
 Implemented boundary
 --------------------
-aa-actors::creation ports the complete successful finite numerical domain of
+aa-actors::creation covers all successful finite inputs for
 GThing constructor 4EF2A0 and the valid-record identity branch 4EE460. The latter
 uses the previously verified GTID manager. This is a base Thing, not a fully
 constructed GActor, deployed unit, initialized owner, or published world entity.

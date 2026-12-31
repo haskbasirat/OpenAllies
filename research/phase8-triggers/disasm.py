@@ -1,4 +1,4 @@
-"""Disassemble original AA.exe ranges (read-only research helper).
+"""List instructions in the requested AA.exe ranges (read-only research helper).
 usage: python dis.py ADDR [ADDR...] (hex); stops at first ret unless --n N instructions."""
 import sys
 from pathlib import Path

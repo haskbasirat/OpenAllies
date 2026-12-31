@@ -2,7 +2,7 @@
 the given actor, e.g. an aircraft landing or rearming).
 
 Nothing is hooked. The object and the actor carry real AA.exe vtables, so
-the virtuals run as original code: the actor's +108 (0x4D1E80: word +E8, or
+the tests exercise the actor's +108 (0x4D1E80: word +E8, or
 0x4C9FA0: zero) and the object's +134 (0x4D1E90 for vtables 0xA273F0 and
 0xA29490: own word +E8 nonzero and equal; 0x4E5240 for 0xA299D8: the object
 itself equals the argument). The three object vtables are every vtable in

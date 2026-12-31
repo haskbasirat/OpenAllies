@@ -1,7 +1,7 @@
 """Original AA.exe pure leaves of the battle picking/order input path.
 
-Runs, in both pinned images (original AA.exe and the v14 runtime) and at the
-three x87 precisions, the ORIGINAL code of:
+The tests cover both pinned images (original AA.exe and the v14 runtime)
+at all three x87 precisions for the following operations:
   0x875700 ray-sphere, 0x8707E0 3x3 inverse, 0x870720 3x3*vector,
   0x715430 ray-AABB, 0x436480 distance, 0x42D750 normalize3,
   0x44B600 normalize2, 0x640A90 XY centroid of a view list.

@@ -1,5 +1,5 @@
-//! LAN multiplayer session of the original AA.exe, composed from the ported
-//! admin layer of this crate (research/phase8-net/README.txt):
+//! LAN multiplayer session using this crate's admin layer.
+//! See research/phase8-net/README.txt for AA.exe session behaviour.
 //!
 //! * hosting, TGC_AdminNode::Host 0x75AEE0: the UDP socket on the first free
 //!   port of `HostPortDefault .. + NetworkNumPortsToTry` (0x7641E0), the

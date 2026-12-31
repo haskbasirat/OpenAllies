@@ -1,5 +1,5 @@
-//! The original gameplay camera (AA.exe, ported in aa-runtime
-//! native_camera*.rs; behaviour-faithful f32 here):
+//! Gameplay camera behaviour in f32. For the AA.exe reference
+//! calculations, see aa-runtime native_camera*.rs.
 //! * yaw -45 deg (CameraYaw, forced while UVar CameraRotate is false,
 //!   0x6FEA20) and pitch 40 deg (CameraPitch, pinned), FOV 15 deg on a
 //!   frustum whose aspect stays 4:3 (Camera+0x230 = 0.75, 0x6FDF80), near

@@ -52,7 +52,7 @@ no cap is invented.
 ## 4. Capture and ownership change (assigned to me; next round)
 
 `capture::attempt` (4D5230) is proven; its ownership change is the actor
-virtual +0x160 = 0x4D8450 `KKC_GActor::ChangeKingdom` (364 decompiled lines;
+virtual +0x160 = 0x4D8450 `KKC_GActor::ChangeKingdom` (364 lines of pseudocode;
 callees include 0x4E2A60, 0x4E2CB0, 0x4E44E0, 0x4E4C30, 0x4E6180, 0x4ECB90 kingdom
 economy/registration, 0x589050/0x589CC0 research/queues, 0x565400/0x565700
 construction, 0x5714D0 organization, 0x7A0A40 SAI). Porting it will need the
@@ -187,8 +187,8 @@ taken by me.
    - Enchantment modifier kinds other than FLAG/ADD/RESIST_DAMAGE/
      PERIODIC_DAMAGE (MULTIPLY, ENCHANTMENT_IMMUNITY, ABILITY_EFFECT,
      PERIODIC_HEAL, REVERSE_ABILITY, RESOURCE_PRODUCTION): not used by
-     enchantment properties in the data. They would be ported from 4C4030 on
-     demand.
+     enchantment properties in the data. If support becomes necessary, use
+     the behavior of 4C4030 as the reference.
    - Non-empty EnchantmentProperty `required_properties`, and quoted
      required-property tokens (tokenizer 424FA0/412480): not used in the data.
    - Validation of FXC kinds other than CREATE_VFX (only the permanent-VFX

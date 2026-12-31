@@ -1,6 +1,6 @@
 //!5A7230 KKC_NiSeqResource::LoadSequence and 5A5650
 //!KKC_NiSeqResource::ComputeLatestTimeController over the selected KF bytes,
-//!through the aa-formats port of NiStream::Load (proven on every shipped KF:
+//!through aa-formats' NiStream::Load (tested on every shipped KF:
 //!research/phase8-nif native-kf-corpus.tsv / native-kf-fields.tsv).
 //!
 //!5A7230: the shared stream (B36510+0x74) loads the bytes; a failed load,

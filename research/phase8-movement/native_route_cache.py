@@ -1,6 +1,6 @@
 """Original SAI route cache, cached-route region search and region path cost.
 
-Executes UNCHANGED original AA.exe instructions through harness.py (every
+Tests the unmodified AA.exe image through harness.py (every
 executed instruction byte-checked against v14, page-0 null traps, unseamed
 allocator traps, nonvolatile-register checks) on native-layout memory:
 

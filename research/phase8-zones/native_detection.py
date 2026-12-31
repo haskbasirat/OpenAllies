@@ -1,4 +1,4 @@
-"""Oracle: actor detection state (GObject.cpp) executed by the ORIGINAL code.
+"""Reference test for actor detection state (GObject.cpp).
 
 Actors carry real code in their vtables: +0x64 0x4EC010 (reveal), +0x68
 0x4EC1B0 (hide), +0x6C 0x4EA0C0 (unexplore), +0x70 0x4D3B80 (visible to),

@@ -2,7 +2,7 @@ PHASE 8 - METAGAME (World War II strategic mode) - native port, rounds 1-3
 Crate: crates/aa-metagame      Research: research/phase8-metagame
 Original image: <game root>\AA.exe (sha256 5d2548a2...0d26),
 every executed instruction byte-checked against the v14 AA.exe (3bda77d7...c5c1).
-Rule: port from the machine code, prove with Unicorn, explicit Unsupported for
+Verification uses machine code in Unicorn. The policy requires Unsupported for
 anything unproven (docs/NATIVE-PORT-RULES.md). Addresses are cited per item in
 the Rust sources and in inventory.json.
 
@@ -243,7 +243,7 @@ KEY FINDINGS (round 2)
     41DFB0); event states are read and dropped; the territory record (+08) is
     not restored; each kingdom's territory list is rebuilt in territory order;
     re-saving a loaded state differs in 25 of 35 rounds (Rust reproduces it).
-  - RMC settings +0x1C is an INTEGER midpoint (max-min)/2+min (the decompiler shows a
+  - RMC settings +0x1C is an INTEGER midpoint (max-min)/2+min (the pseudocode shows a
     float). Attackers look up their session player by kingdom actor name with
     no NULL check (native crash), defenders by campaign kingdom IDS with one.
   - 93A990 with an empty winner name: local-side rule, else one SolveBattle.
@@ -329,7 +329,7 @@ ROUND 3 (2026-10-15)
     launch::RmcSliders::from_rmc feeds 506370 from it (LaunchEnv keeps the
     input for the oracle's synthetic sliders). NOT oracle-proven: the loader
     has no Unicorn replay (it needs native TGI node objects and the engine
-    registries); ported from the listing and checked on all shipped data.
+    registries); the listing is the reference. Checks cover all shipped data.
 
 GAPS / NOT DONE (explicit)
   - RMC loader: no native oracle (above); WorldRule registry, [Stockpile]
@@ -349,7 +349,7 @@ GAPS / NOT DONE (explicit)
   - Kingdom relation virtuals are inputs (KingdomRelations), backlog.
   - Map-table props 939230 in InitCreate are not ported (seamed in every oracle).
   - Native crash / hang paths return Unsupported; launch's 315 NULL faults
-    are oracle-proven, the others are ported from the listing.
+    have oracle evidence. The remaining cases rely on the listing alone.
 
 TEST RESULTS (2026-10-15, after the guarded re-run of every oracle)
   cargo test -p aa-metagame ...                     -> 19 passed, 10 ignored

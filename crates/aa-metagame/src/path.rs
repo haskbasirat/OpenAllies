@@ -2,8 +2,8 @@
 //! and attack validation/processing and by the MGAI, plus the army entry
 //! points 93FDC0 / 93FCC0 / 93FAD0 and the moves-used count 93EAE0.
 //!
-//! Ported from the original machine code (addresses of the 32-bit AA.exe);
-//! proven by `tests/native_path.rs` against `research/phase8-metagame/
+//! Addresses refer to the 32-bit AA.exe. The pathfinder is
+//! checked by `tests/native_path.rs` against `research/phase8-metagame/
 //! native-path.json` (original code under Unicorn at x87 PC24/PC53/PC64).
 //!
 //! Native objects (the search framework is generic; only the metagame

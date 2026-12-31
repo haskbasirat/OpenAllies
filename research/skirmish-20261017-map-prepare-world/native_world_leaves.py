@@ -69,7 +69,7 @@ def inspected():
   jump=ORIGINAL.u32(0x4bd028+4*kind);raw=ORIGINAL.range(jump,55)
   assert raw==V14.range(jump,55)
   # Locate the actual vtable store inside the known constructor by exact
-  # bytes; keep a narrow bounded search, independent of disassembler labels.
+  # bytes. Keep the search narrow and independent of generated labels.
   windows={1:(0x49c760,0x160),2:(0x4624b0,0x170),18:(0x49cc20,0x60),
            19:(0x469980,0x60),20:(0x49cc80,0x90),21:(0x491ef0,0x37)}
   start,size=windows[kind];needle=b'\xc7\x06'+struct.pack('<I',table)

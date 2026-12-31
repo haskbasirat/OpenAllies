@@ -15,7 +15,7 @@ def main():
  if len(sys.argv)>1:
   start=int(sys.argv[1],16);length=int(sys.argv[2],16) if len(sys.argv)>2 else 0x100
   print('\n'.join(show(start,length)));return
- # Locate LEA world-vector arguments hidden by decompiler thiscall recovery.
+ # Locate LEA world-vector arguments missing from the inferred thiscall signature.
  for _,r,size,off in original.sections:
   if original.base+r!=0x401000:continue
   raw=original.b[off:off+size]

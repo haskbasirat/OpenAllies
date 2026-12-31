@@ -1,4 +1,4 @@
-"""Read-only original x86 renderer-facing matrix audit; no game process is run."""
+"""Read-only checks of renderer matrices in x86 without starting the game."""
 from pathlib import Path
 import hashlib
 import json

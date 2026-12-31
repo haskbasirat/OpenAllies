@@ -75,7 +75,7 @@ pub(crate) fn prepare(input:&Input,store:&AssetStore,pc:Precision)->Result<Paylo
  let filename=input.resource_ids().to_vec();let source=input.source_context().cloned();
  input.prepare_with(|raw,selected|{
   if digest(raw)!=input.sha256(){return Err("selected NIF byte allocation digest differs".into())}
-  //The actual bytes through the aa-formats port of AA.exe's NiStream reader
+  //The aa-formats NiStream reader follows AA.exe's stream behaviour
   //(every shipped NIF version, native LinkObject list order and child
   //re-parenting). The source graph is built from that native object graph
   //at load time; the paired material audit binds the converted render

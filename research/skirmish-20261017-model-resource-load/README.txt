@@ -1,6 +1,6 @@
 MODEL RESOURCE LOADING CHECKPOINT
 
-5A99C0 is ported as a field/order kernel and a same-Manager adapter. The
+A field/order kernel and a same-Manager adapter handle 5A99C0. The
 adapter retains the actual selected Input and graph Payload on failure,
 restores its call owner, and publishes Model+40 only after graph processing,
 selection, bounds, wrapping and update complete. It reads reached live FP

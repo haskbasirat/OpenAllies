@@ -1,56 +1,35 @@
-# Native port rules (read before any work)
+# Gameplay comparison checklist
 
-## Goal (from the user)
+Check OpenAllies against a specific version of Axis & Allies (2004). Identify
+the reference using [the baseline](BASELINE.txt) and report the results using
+[the comparison criteria](parity-plan.md). Use the same game files, scenario,
+settings and initial state in both runs. Never modify a player's installation.
 
-Rewrite the ORIGINAL Axis & Allies 2004 game (`<game root>\AA.exe`,
-Expanded 16.1 target, see `docs/BASELINE.txt` and `docs/parity-plan.md`) in Rust, so it:
+## What to check
 
-- behaves like the original: every gameplay behaviour is ported from the
-  original machine code, never designed by us;
-- is 64-bit (x86_64), with no 32-bit address-space ceiling;
-- is multithreaded wherever that cannot change results;
-- has no artificial engine limits: no fixed memory pools, VRAM/texture
-  budgets, disk/streaming caps, bandwidth or buffer caps. Hardware and network
-  limits still exist; never promise "unlimited".
+1. Record the reference version, test case, inputs and conditions. State
+   whether you checked an isolated operation, a replay or a live game.
+2. Compare simulation timing, rounding, random draws, update order, error
+   paths and partial failures where they can affect the result.
+3. Save a repeatable test with its inputs, expected result and the first
+   mismatch, if any. Keep local game files and captures out of Git.
+4. Recheck the smallest failing case, then the complete recording and other
+   scenarios that use the same behaviour. A passing case establishes only
+   the behaviour exercised by that test.
+5. Record the scope, supporting references, environment, untested branches
+   and outstanding differences alongside the test. Keep existing identifiers
+   and reference addresses so the findings can be checked later.
 
-An earlier interim simulation (`aa-game`, `aa-net`) was written from data files
-instead of from the original code. The user rejected it. It is archived in
-`backups/removed-crates-20261014/`. Do not copy from it or revive it.
+Never invent defaults, report a missing callback as a success or claim a
+match without evidence. Leave unsupported cases explicit and documented.
 
-## Sources of truth
+## Reference material for existing tests
 
-| What | Where |
-|---|---|
-| Current executable (never modify) | `reconstruction/release/Expanded-v16.1/game/AA.exe` (game 1.0.5.16) |
-| Current loose data | `reconstruction/release/Expanded-v16.1/game/Data` |
-| Historical stock executable | `<game root>\AA.exe` (image base 0x400000) |
-| Decompiled pseudocode, one file per function | `reconstruction/research/native-aa/pseudocode/<addr>.c` (42,171 files) |
-| Inventories | `reconstruction/research/native-aa/{functions,calls,symbols,strings,string-references}.tsv`, `findings.json`, `object-serialization.json` |
-| Unicorn/Capstone/Keystone for Python | `PYTHONPATH="<game root>\reconstruction\tools\python-packages"` |
-| Native oracle harness pattern | `research/phase6-kingdoms/native_teams.py` (`Machine`), `research/phase7-restoration/native_*.py` |
-| Original data (TGI rules, UI, maps, art, audio) | `reconstruction/assets/original/Data`, converted art in `reconstruction/assets/converted` |
-| Prior native port and its limits | `HANDOFF.txt`, `research/phase2..phase7-*`, crate docs |
-
-Pseudocode is decompiler output, not source: check stack/x87/float handling
-against the instructions wherever it matters.
-
-## Method for every behaviour
-
-1. Locate the native function(s): strings and TGI keys -> `string-references.tsv`
-   -> callers in `calls.tsv` -> vtables/constructors. Record addresses.
-2. Read the pseudocode and the instructions. Note binary32/x87 precision, RNG
-   draws, iteration order, error paths and partial-failure side effects.
-3. Port to Rust with the same order, arithmetic width, RNG consumption and
-   failure behaviour. Cite native addresses in doc comments.
-4. Prove it: run the ORIGINAL code under Unicorn on generated inputs (seams
-   hooked explicitly) and save JSON fixtures under `research/phase8-<area>/`.
-   Add Rust tests that replay every fixture. No oracle means no parity claim.
-5. Write `research/phase8-<area>/README.txt` and `findings.json` with addresses,
-   cases, what is proven, and the open gaps.
-
-Never invent defaults, never turn a missing callback or payload into success,
-never "simplify" a native rule. If something cannot be proven yet, leave an
-explicit unsupported error and record it.
+- Current baseline and historical controls are listed in `docs/BASELINE.txt`.
+- Existing test examples include `research/phase6-kingdoms/native_teams.py`
+  and the reference checks under `research/phase7-restoration/`.
+- The earlier interim simulation in `backups/removed-crates-20261014/` is
+  archived. Do not revive it or use it as the reference for new tests.
 
 ## Emulator (Unicorn 2.1.4) caveats — check your harness
 
@@ -69,7 +48,7 @@ Found by the phase-8 agents; each can silently corrupt an oracle:
   wrong operand when both inputs are different NaNs. Follow hardware behaviour
   in Rust and mark such rows.
 - Rewriting code at an address that already executed runs the stale
-  translation: write each stub to a fresh address.
+  cached instructions. Write each stub to a fresh address.
 
 ## Precision
 
@@ -125,11 +104,11 @@ precision of every later renderer call. See
 The repository is public. `python research/check_public.py` scans every tracked
 file for what must stay out of it and fails the push when it finds any:
 
-- No instruction listings, raw code bytes, decompiled code or automatic decompiler
-  labels. Keep the conclusions, addresses and field meanings; write an address as
+- No instruction listings, raw code bytes, recovered code or generated tool
+  labels. Keep the conclusions, addresses and field meanings. Write an address as
   `0x4F3C40`. An idiom of a few instructions in a comment is fine. A pin of a code
   window is an address, a size and a digest.
 - No original files, text from them, recordings of the original, or logs that dump
   its rules data. They stay on disk, git-ignored.
-- No names of decompiler tools, no player names from films, no personal paths or
+- No names of binary analysis tools, no player names from films, no personal paths or
   email. Docs say `<game root>`; code, tests and scripts read `AA_GAME_ROOT`.

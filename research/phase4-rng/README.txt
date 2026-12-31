@@ -1,6 +1,6 @@
 RNG NATIVE RECOVERY
 
-The original RNG's integer transition was already ported. This pass implements
+The RNG already handled integer state transitions. This pass adds
 85D870 default construction,85D880/85D8A0 seed mixing,40C8A0 bounded integer
 draws and the isolated4F62AC..DF binary32 float conversion boundary.
 

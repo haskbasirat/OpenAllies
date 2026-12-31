@@ -11,10 +11,10 @@
 //!   original profile: the caller persists [`UVars::overrides`] in its own
 //!   settings file instead.
 //!
-//! Code defaults and ranges below come from the registration calls
-//! (research/phase8-ui/scratch-options/uvars.tsv); float range registers
-//! the disassembly left symbolic (`ebp` = 1.0, `ebx` = 0) follow the
-//! options-dialog research.
+//! Registration calls supply the defaults and ranges below
+//! (research/phase8-ui/scratch-options/uvars.tsv). For float ranges,
+//! the options-dialog research supplies values for the registers
+//! that remained symbolic (`ebp` = 1.0, `ebx` = 0).
 
 use crate::tgi::TgiStore;
 use std::collections::{BTreeMap, HashMap};

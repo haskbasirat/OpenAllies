@@ -1,5 +1,5 @@
 """Original TGC_DataFileParser (5BD080 and its 18-handler table 5BCC80 /
-lexer table 5BEFD0) executed under Unicorn on whole source texts.
+lexer table 5BEFD0) tested in Unicorn with complete source texts.
 
 Only the line source is a seam: 857210 returns the next physical line of the
 supplied bytes (each byte widened to UTF-16, terminating LF kept) and the

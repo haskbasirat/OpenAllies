@@ -1,4 +1,4 @@
-"""Print original AA.exe disassembly for function addresses (read-only)."""
+"""List instructions at the requested AA.exe function addresses in read-only mode."""
 from pathlib import Path
 import csv, struct, sys
 ROOT = Path(__file__).resolve().parents[2]

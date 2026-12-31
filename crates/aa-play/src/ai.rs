@@ -1,6 +1,6 @@
 //! Computer opponent: plays through the same commands as a human, following
-//! the original strategic AI (`Source/Sai`, AA.exe 79D300..7D0A70; exact ports
-//! of its pieces live in `aa_mind::sai`). Owner: opponent.
+//! the original strategic AI (`Source/Sai`, AA.exe 79D300..7D0A70).
+//! See `aa_mind::sai` for the individual routines. Owner: opponent.
 //!
 //! Behaviour-faithful, plain `f32`. Structure, as in the original:
 //! - `KKC_SAI::Think` (`7A0080`) runs the reactive AI fiber, then the goal

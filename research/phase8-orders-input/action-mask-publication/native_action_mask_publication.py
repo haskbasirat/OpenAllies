@@ -1,6 +1,6 @@
 """Oracle producer for the action-mask publication 0x4CFCC0 branches 2 and 3.
 
-Runs ORIGINAL code in the original AA.exe and in the pinned v14 image at
+The tests compare the original AA.exe and the pinned v14 image at
 PC24/PC53/PC64 (research/phase8-ai/native_machine.py, page-0 guard, every
 executed instruction byte-checked against both images). Four suites:
 

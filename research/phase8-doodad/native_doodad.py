@@ -1,7 +1,7 @@
 """Oracle: the DynamicDoodad deferred updates of the original AA.exe.
 
-Runs the ORIGINAL code under Unicorn (research/phase8-ai/native_machine.py, the
-accepted image mapped unchanged) on generated inputs and writes
+The tests use Unicorn (research/phase8-ai/native_machine.py) with the
+accepted image mapped unchanged. Generated inputs produce
 native-doodad.json, which crates/aa-play/tests/doodad_native.rs replays.
 
 Functions run: 0x5902C0 (Disturbable +18) and 0x58FA30 (Breakable +18).

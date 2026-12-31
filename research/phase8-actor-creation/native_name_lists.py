@@ -57,8 +57,8 @@ def cases():
     out.append(('template_list', snippet('[Name]\nname = "First"\n[Name]\nname = "Second"', 'NameList template=NL', template), {}))
     root = ROOT.parent / 'reconstruction/assets/original/Data'
     path = root / 'Namelists/namelist_ukraine.tgi'
-    # Dictionary values are explicit test inputs, not a substitute for a port of
-    # the localization manager. The real source file itself is hash pinned.
+    # The dictionary supplies explicit test inputs. These cases do not cover
+    # the localization manager. The source file is checked against its hash.
     lookup = {'namelist_ukraine_name': 'Ukraine list'}
     for i in range(1, 31):
         key = 'namelist_ukraine_Name_name' + ('' if i == 1 else '_' + str(i))

@@ -1,6 +1,6 @@
 """Oracle producer for KKC_GActorCommand::GuessCommandData 0x4DA570.
 
-Runs the ORIGINAL 0x4DA570 (and, natively inside it, 0x4D44E0, 0x579FD0,
+Tests 0x4DA570 (including the nested calls to 0x4D44E0, 0x579FD0,
 0x579F70, 0x4364C0, 0x4D1490, 0x763B90, 0x497220, 0x405030, 0x96CAD6) in the
 original AA.exe and in the pinned v14 image, at PC24/PC53/PC64, over
 generated inputs:

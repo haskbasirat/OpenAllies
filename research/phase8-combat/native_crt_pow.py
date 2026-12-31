@@ -1,7 +1,7 @@
 """Native oracle for the CRT pow (_CIpow 0x96D890 -> SSE2 body 0x977A10/0x977A29)
 and ___libm_error_support 0x977111 (default _matherr 0x84D110, both native).
 
-Runs UNCHANGED original instructions in Unicorn with MXCSR 0x1F80 and x87 CW
+The Unicorn test uses the reference image with MXCSR 0x1F80 and x87 CW
 0x27F. The SSE2 body is integer/binary64 arithmetic, which Unicorn computes
 exactly, with two documented emulator deviations that are detected per case
 instead of being trusted:
@@ -22,7 +22,7 @@ instead of being trusted:
     rows only exercise direct SNaN inputs.
 Seam: _errno (0x9710F1, CRT per-thread data) returns a scratch cell; its writes
 are recorded. Everything else (dispatch, body, error support, _matherr, the
-security cookie check) is original code.
+security cookie check) runs unchanged.
 Incoming XMM register contents are randomised twice per case and must not
 change the result.
 """

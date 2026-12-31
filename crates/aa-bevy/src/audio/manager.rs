@@ -1,5 +1,5 @@
-//! The original audio manager [B36548] (TGC_MilesAudioManager, ported
-//! byte-exact in aa-runtime audio_manager*.rs), here behaviour-faithful in
+//! Audio manager [B36548] (TGC_MilesAudioManager). See aa-runtime
+//! audio_manager*.rs for byte-exact behaviour. Here the manager uses
 //! plain f32 over the software mixer:
 //! - PlaySound 7474F0 / looping 747630: CanPlay 7471E0 = ShouldPlayLocally
 //!   746300 (who_flags against the owner's relation to the local player),

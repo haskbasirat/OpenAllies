@@ -82,7 +82,7 @@ def run(row,image,pc):
  def clamp(mm):events.append('clamp');raise Boundary('missing_clamp')
  # All captured clamps are deliberately unavailable. Preserve all earlier writes.
  m.observe(0x50252f,clamp)
- # Multiply general/special clamp sites are added from disassembly below.
+ # The instruction ranges below identify the general and special multiply clamp sites.
  for address in [0x57f4c0,0x584f80]:
   def unavailable(mm,address=address):
    name={0x57f4c0:'performer',0x5787f0:'organization',0x584f80:'settlement'}[address];events.append(name);raise Boundary(name)

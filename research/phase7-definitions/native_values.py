@@ -1,4 +1,4 @@
-"""Execute original typed integer/point field assignment."""
+"""Test typed integer and point field assignments."""
 from pathlib import Path
 import sys,json,struct
 HERE=Path(__file__).resolve().parent;ROOT=HERE.parents[1]

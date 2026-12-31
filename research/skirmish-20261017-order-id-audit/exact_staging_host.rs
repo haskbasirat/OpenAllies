@@ -1,13 +1,13 @@
 pub use aa_netcode::{lobby,session,Error,Result};
 pub mod staging{
-// KKC_Session staging and launch logic, ported from the original AA.exe:
+// KKC_Session staging and launch checks against AA.exe:
 // player readiness, the launch countdown order processes, KKC_Session::
 // Launch, ChangeToState and AutoAssignKingdomToPlayer. Oracle:
 // research/phase8-net/native_launch.py ->
 // research/skirmish-20261017-order-id-audit/native-launch-registry358.json, replayed by
 // tests/staging.rs.
 //
-// Ported functions (native order kept):
+// Functions in reference order:
 // * 0x765FC0 [`player_ready`], 0x76C960 [`all_ready`];
 // * TGC_StartLaunchCountdownOrder process 0x75DB90 -> 0x774A50
 //   [`start_countdown`] (ordering-client test 0x74B3C0 + 0x74B900, migrated

@@ -1,4 +1,4 @@
-"""Execute original Actor/Kingdom/Team diplomacy lookups with no behavior hooks."""
+"""Test Actor/Kingdom/Team diplomacy lookups without behavior hooks."""
 from pathlib import Path
 import json,hashlib,random,sys
 HERE=Path(__file__).resolve().parent

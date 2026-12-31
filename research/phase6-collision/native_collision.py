@@ -1,4 +1,4 @@
-"""Isolated original x86 cell-collision/filter/shape executions, not game calls."""
+"""Test cell collisions, filters and shapes in x86 isolation without game calls."""
 from pathlib import Path
 import copy,hashlib,json,struct,sys
 HERE=Path(__file__).resolve().parent;ROOT=HERE.parents[1]

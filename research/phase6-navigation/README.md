@@ -1,7 +1,7 @@
 # Native routing and ResultPlan, Phase 6
 
 This phase computes actual routes on a supplied native-compatible tile grid.
-It ports endpoint adjustment `53D340`, interior clamping `552640`, path
+It handles endpoint adjustment `53D340`, interior clamping `552640`, path
 materialization `53D500/53CF40`, Solve orchestration `53E1F0`, and the ResultPlan
 controller `5336B0`. The concrete search/heap/neighbor implementation is owned
 by `research/phase6-pathsearch`; exact grid ray traversal is owned by

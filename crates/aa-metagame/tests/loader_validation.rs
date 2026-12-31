@@ -1,7 +1,7 @@
-//! Loader validations ported from the native metagame loaders, exercised by
-//! patching single authored values in the shipped sources (requires the local
-//! installation). These check the Rust port's behaviour against the native
-//! messages and conditions read from the code; they are not Unicorn oracles.
+//! Metagame loader validation cases. Each test changes one authored
+//! value in the shipped inputs (requires the local installation).
+//! Expected messages and conditions come from a static review of the
+//! native loaders. These cases have no Unicorn reference run.
 use aa_metagame::Error;
 use aa_metagame::battle::DestroyBehavior;
 use aa_metagame::data::MetaGameData;

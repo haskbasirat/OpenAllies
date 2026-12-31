@@ -330,7 +330,7 @@ fn supply_zones_equal_a_direct_aa_zones_replay() {
     assert!(checked > 10_000, "{checked}");
 }
 
-/// A refusal kept from the native code: a flood zone started on an
+/// Expected refusal in the original game. A flood zone started on an
 /// impassable tile holds no tile (`0x5402E0` returns at once), and its
 /// release walks from that tile and removes the zone from it (`0x53F890`)
 /// on a null zone set: the original dereferences null (`0x54FA80`). The

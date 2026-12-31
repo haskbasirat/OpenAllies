@@ -1,6 +1,6 @@
 Shared World name table and concrete trigger field bindings
 
-names.rs ports the observable World+F0 name operations. Original4F7D00 starts
+names.rs implements the observable World+F0 name operations. Original4F7D00 starts
 59 buckets/count0 with automatic growth. Alias4F94D0 skips an empty name, then
 prepends without deduplication. Publication4F9510 clears Thing.flags bit31,
 skips an empty name, removes only the first equal name and prepends the new ID.

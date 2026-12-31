@@ -16,7 +16,7 @@ target/
 /assets-cache/
 
 # --- Data taken from the original game never goes in the repository --------
-# Recorded results of running the original code (oracle fixtures) are
+# Reference results from the original game (test fixtures) are
 # regenerated locally by the research scripts from your own AA.exe.
 crates/**/tests/fixtures/
 crates/aa-client/src/vfx/textures/
@@ -34,7 +34,7 @@ crates/aa-client/src/vfx/nif_effects.json
 !/research/**/Cargo.toml
 !/research/**/findings.json
 !/research/**/inventory.json
-# ...except disassembly listings, logs and copied third-party or snapshot code.
+# ...except instruction listings, logs and copied third-party or snapshot code.
 /research/**/*asm*.txt
 /research/**/*disasm*.txt
 /research/**/*.log
@@ -51,7 +51,7 @@ desktop.ini
 __pycache__/
 *.pyc
 
-# Disassembly / decompiled listings and memory traces of the original program.
+# Code listings and memory traces of the original program.
 /research/**/*assembly*.txt
 /research/**/*pseudo*.txt
 /research/**/*listing*.txt
@@ -59,7 +59,7 @@ __pycache__/
 /research/**/pseudocode/
 /research/**/scratch-*/
 
-# Further listings found by content scan (disassembly or decompiler output).
+# Additional local listings identified by the content scan.
 /research/development10/application-state-menus/node4-writer-leads.txt
 /research/development10/application-state-menus/user-ready-xrefs.txt
 /research/development10/world-ready-7757f0/native-task-class-references.txt
@@ -95,7 +95,7 @@ __pycache__/
 /research/skirmish-20261017-svar-field-order/source-construct-prefix.txt
 /research/skirmish-20261017-vworld-resource-context/instructions.txt
 
-# Disassembly with byte columns, found by a second content scan.
+# Listings with byte columns found by a second content scan.
 /research/development10/actor-timed-list/children.txt
 /research/development10/view-object-init/replacement-color-registration.txt
 /research/kohan-leads-20261016/projection/aa-projection-instructions.txt

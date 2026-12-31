@@ -1,7 +1,7 @@
 //! The original metagame AI (`KKC_MGAIPlayer`, MGAIPlayer.cpp of AA.exe):
 //! map analysis, goals and actor assignment, purchasing, attack decision,
-//! movement orders and the PlayTurn driver, ported from the machine code of
-//! the 32-bit original (addresses cited per item).
+//! movement orders and the PlayTurn driver. Each item cites its
+//! reference address in the 32-bit original.
 //!
 //! Proven by `tests/native_mgai.rs` against `research/phase8-metagame/
 //! native-mgai-c*.json` (the original code under Unicorn on perturbed

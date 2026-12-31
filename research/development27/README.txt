@@ -4,7 +4,7 @@ DIAGNOSTIC / UNFINISHED
 WHAT THIS IS
 The Rust recreation of the original Axis & Allies, drawn with Bevy, using
 the original menus, HUD, maps, models, animations, sounds and rules from
-your installed game. It follows the original game's code and data closely,
+your installed game. It closely follows the original game's behavior and data formats,
 and more of it becomes byte-for-byte identical with each build.
 
 NEW SINCE DEVELOPMENT 26

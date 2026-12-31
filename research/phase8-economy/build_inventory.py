@@ -1,7 +1,7 @@
 """Build research/phase8-economy/inventory.json (read-only over native exports).
 
 Discovery is reproducible and conservative:
-  1. curated roles below (read from pseudocode/instructions in this phase);
+  1. curated roles below (based on the instruction analysis in this phase)
   2. every caller of the Kingdom stockpile/flow primitives;
   3. every function referencing an economy gameplay string;
   4. GKingdom/economy-updatable vtable slots from the constructor 0x4E4DC0;

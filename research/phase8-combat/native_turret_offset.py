@@ -1,7 +1,7 @@
 """Native oracle for 0x4C76A0, the turret definition's mount offset (+24, +28)
 turned by a unit facing vector (cos, sin), at PC24, PC53 and PC64.
 
-The original body runs unchanged; nothing is hooked. Inputs are random
+The reference routine runs without hooks. Inputs are random
 binary32 values over several magnitudes plus edge patterns: signed zeros,
 subnormals, exact and near cancellation, and mixed large/small products. All
 inputs stay finite and every result fits binary32 (the port's finite domain).

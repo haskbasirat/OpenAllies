@@ -1,4 +1,4 @@
-//! Class-changed saved-record conversion, ported from the original AA.exe.
+//! Convert saved records when their definitions change runtime class.
 //!
 //! A saved record whose definition now has a different runtime class is not a
 //! load failure. `KKC_GWorld` record load `4FAE80` (called by the section

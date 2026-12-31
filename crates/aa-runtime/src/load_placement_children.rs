@@ -391,8 +391,8 @@ impl Actors<'_, '_, '_, '_> {
         )
     }
     ///4D1120, preserving reached component/field order. Native+98 is the
-    ///Settlement slot (14), and+D4 the City slot (29); component names must
-    ///not be inferred from older decompiler labels.
+    ///Settlement slot (14), and+D4 the City slot (29). Older labels
+    ///are unreliable for identifying these components.
     fn capture_eligible(&self, id: ActorId) -> collision::Result<bool> {
         let (shell, _) = self.shell(id)?;
         let actor = shell

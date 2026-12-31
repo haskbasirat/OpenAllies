@@ -1,4 +1,4 @@
-This checkpoint ports Application+10C/+110 and40CE10 SetState. These fields are
+This checkpoint covers Application+10C/+110 and 40CE10 SetState. These fields are
 distinct from GameAppState+C and Session+E4/+F8. The actual application retains
 one move-only State; no mutable current-state setter exists.
 

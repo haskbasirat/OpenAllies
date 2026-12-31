@@ -184,10 +184,9 @@ historical. Development07 did not complete a playable match.
 
 UPDATE 2026-10-14 — NATIVE PORT RESTARTED IN PARALLEL (READ FIRST)
 After Development07 an interim simulation (crates aa-game, aa-net and the
-client's game/, worldwar_ui, save modules) was written from data files
-instead of from AA.exe. The user rejected it: the goal is a rewrite of the
-ORIGINAL game, 64-bit, multithreaded where results cannot change, with no
-artificial engine limits. It was removed from the workspace and archived in
+client's game/, worldwar_ui, save modules) fell short of the project goals.
+The goal was a 64-bit game matching the original behaviour, with parallel
+work where results are unaffected and no artificial engine limits. It was removed from the workspace and archived in
 backups/removed-crates-20261014/ (plus
 backups/source-interim-aa-game-removed-20261014-170707.zip). Do not revive it.
 Rules for all work: docs/NATIVE-PORT-RULES.md. Phase-8 parallel work areas

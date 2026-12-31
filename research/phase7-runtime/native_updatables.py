@@ -1,4 +1,4 @@
-"""Execute original table construction, fresh Updatable registration and removal."""
+"""Test table construction, fresh Updatable registration and removal."""
 from pathlib import Path
 import sys,struct,json,hashlib
 HERE=Path(__file__).resolve().parent;ROOT=HERE.parents[1]

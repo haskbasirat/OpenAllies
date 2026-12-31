@@ -177,7 +177,7 @@ So record r runs right before update r + 1, the rule `aa_parity::replay` already
 4. 0x74D710 runs the packet's decrees.
 5. Session+0x24 = 0. Admin+0x288 = Admin+0x284. Admin+0x284 = 0.
 
-`aa_orders::net::admin::AdminNode::play_film_record*` is the port of this function.
+`aa_orders::net::admin::AdminNode::play_film_record*` handles this sequence in OpenAllies.
 
 **Decree loop, 0x74D710.** [C] Decodes each decree (0x766F20) and runs it (0x766CE0). While Session+0x24 is set and Admin+0x2E5 is set, it stops. 
 
@@ -240,7 +240,7 @@ The film runs in **app state 8**, class vtable 0xA6559C (ctor 0x651640, slot at 
 | +0x1C | **0x652020** | 0x414620 | notification handler |
 | +0x24 | 0x652880 | 0x60A8D0 | finish path |
 
-0x652020 and 0x651E00 are not in `functions.tsv` and have no pseudocode file: the decompiler missed them. Read them with a disassembler.
+Neither 0x652020 nor 0x651E00 appears in `functions.tsv` or has a pseudocode file. The instruction listing is the reference for both.
 
 ### 7.2 Handler 0x652020 (type 0x13 only) [O] [P] [C]
 
@@ -437,7 +437,7 @@ The native rule is not in doubt; what follows is a decision for the lead.
 
 | option | what the player sees | what it costs | verdict |
 |---|---|---|---|
-| **A. Native: stop at the first mismatch.** Port 0x752F60 as it is. | "Out of Sync with Film" after about 30 seconds on Berlin, Ok to Scoring. | Nothing. Honest. | This is the end state. Required path for tests. Unusable as the default until parity. |
+| **A. Native: stop at the first mismatch.** Match the behavior of 0x752F60. | "Out of Sync with Film" after about 30 seconds on Berlin, Ok to Scoring. | Nothing. Honest. | This is the end state. Required path for tests. Unusable as the default until parity. |
 | **B. Report and continue.** Run the same check; on the first mismatch log `FILM OUT OF SYNC(n)` once, keep a count, do not stop. Decrees that no longer resolve are logged and skipped. The natural end still shows "End of Film". | The film plays to the end, but the battle diverges more and more: units idle, orders fail. No sign on screen. | A deliberate, temporary departure from the original, and an invisible one to a player. | **Recommended as the interim default, behind one explicit setting whose other value is A.** Needs the lead's sign-off, since it is not native behaviour. Remove it when the stock films pass. |
 | **C. Report, continue, and re-base the hash.** B, but after each mismatch set S to the film's {index, hash}, so each interval is judged alone. | Same as B. | A little harness code. | Useful in `aa-parity` for counting bad intervals. Adds nothing for players. Not needed in the client. |
 | **D. Refuse.** Show a refusal when a film cannot match, such as any random-map film until the generator is exact. | The film cannot be played; a message says why. | No native string says this, so the text would be ours; the lead should choose it. | Fits the "explicit refusal" rule, and should apply to random-map films if B is rejected. Under B they load but show a wrong map, so D is still the better default for them. |
@@ -500,7 +500,7 @@ Each item is playable on its own. Numbers are the order to build in.
 - Natively: 0x4F61A0, 0x5C0E50, 0x5C0E90, 0x5F8E00, 0x5F7E50, 0x5F7150, 0x5F4780, 0x5F4750, 0x4F96D0.
 - Data: kingdom colours, `Actions/hotkeys_standard_aa.txt` lines 531 to 542, `ObserverGameMusic`.
 - Build: `Battle.observer = true` already exists (`session.rs:83`) and clears selection and commands. Add `view_kingdom: Option<KingdomId>` and use it where `ui/fog.rs`, `ui/minimap.rs` and `ui/hud.rs` now pass `Some(b.local)`; `aa_play::fog::shade` and `sighting` already take an Option. Hide the resource bar and experience when None. Action panel buttons. Camera at the map centre.
-- `Session+0x168` rule for campaign films: read and port with the [I] above verified.
+- `Session+0x168` rule for campaign films: verify the [I] above before implementing the rule.
 
 **F7. Speed and pause.**
 - Natively: 0x76B360, 0x76B3A0, 0x76F530, 0x76F370.

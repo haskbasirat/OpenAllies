@@ -26,7 +26,7 @@ def scan(targets):
     for t, nb in needles.items():
         i = code.find(nb)
         while i != -1:
-            # disassemble a window before the hit to find the instruction containing it
+            # Check preceding instruction boundaries to find the instruction containing this hit.
             for back in range(1, 12):
                 a = start + i - back
                 ins = next(md.disasm(P.range(a, 16), a), None)

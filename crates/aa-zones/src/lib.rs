@@ -1,8 +1,8 @@
-//! Port of the original AA.exe zone, detection and fog-of-war systems
+//! Zone, detection and fog-of-war behaviour in AA.exe
 //! (`.\Source\Sim\Zones.cpp` KKC_Zone, `.\Source\Sim\Solver\ZoneSolver.cpp`,
 //! the GMap tile zone/fog words, and the zone-type tile queries the AI uses:
-//! ZOS supply, ZOC control, ZOG guard, ZOD detection), reconstructed from the
-//! native code and proven with Unicorn oracle fixtures under
+//! ZOS supply, ZOC control, ZOG guard, ZOD detection).
+//! Unicorn tests check these behaviours against the fixtures in
 //! `research/phase8-zones/`.
 //!
 //! Module map (native addresses in each module):

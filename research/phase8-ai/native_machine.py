@@ -1,4 +1,4 @@
-"""Shared Unicorn harness for phase8 AI oracles (original AA.exe code only).
+"""Shared Unicorn test harness for phase8 AI cases using the original AA.exe.
 
 The ORIGINAL image is mapped unchanged at 0x400000. Test objects live in a
 separate heap; explicit seams are Python callbacks at either original call

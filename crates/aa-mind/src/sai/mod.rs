@@ -1,6 +1,6 @@
-//! Ports of the original strategic AI (`Source/Sai/*.cpp`, AA.exe 79D300..7D0A70).
+//! Strategic AI behaviour (`Source/Sai/*.cpp`, AA.exe 79D300..7D0A70).
 //!
-//! Architecture facts from the original code (see research/phase8-ai):
+//! Scheduling, random numbers and orders (see research/phase8-ai):
 //! - `KKC_SAI::Think` (`7A0080`) runs the goal engine, RAI and MGAI in Win32
 //!   fibers with wall-clock budgets from `QueryPerformanceCounter` (`59ABA0`).
 //! - The SAI RNG (`[B36528]+2C`) is seeded from that counter in the SAI

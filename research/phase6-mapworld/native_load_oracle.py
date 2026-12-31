@@ -1,4 +1,4 @@
-"""Execute original x86 GThing::Load and GTIDManager::Load against bounded streams.
+"""Test GThing::Load and GTIDManager::Load against bounded streams in x86.
 
 Only stream virtual read/write-mode and CString storage are seams. Native version
 helper, field copies, flags merge and GTID dimension checks execute unmodified.

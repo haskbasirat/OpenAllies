@@ -1,10 +1,9 @@
 PHASE 8 - ORIGINAL AA.EXE ARTIFICIAL INTELLIGENCE (rounds 1 to 3)
 ================================================================
 
-Scope: port the original AI of AA.exe (image base 0x400000, SHA256 5d2548a2...).
-Every Rust routine below was ported from the original machine code and replayed
-against the ORIGINAL code executed under Unicorn (also byte-checked against the
-accepted v14 image). Nothing here comes from the rejected aa-game simulation.
+AI behavior in AA.exe (image base 0x400000, SHA256 5d2548a2...).
+Replay compares each Rust result with an AA.exe run in Unicorn (byte-checked against
+the accepted v14 image). Nothing here comes from the rejected aa-game simulation.
 
 Files
 -----
@@ -24,7 +23,7 @@ native_*.py / native-*.json   oracle producers and fixtures (below).
 record_evidence.py      regenerates all fixtures + inventory + findings.json.
 findings.json           fixture counts/hashes, producer and Rust source pins.
 disasm.py               capstone listing helper for original functions.
-loader_listing.py,      call listing / getter-store lifting helpers for the
+loader_listing.py,      call listing / getter-store analysis tools for the
 lift_loader.py          SAIData loaders (read-only).
 native_data.py          SAIData oracle base: emulated ATL CStringW manager,
                         seamed data-node getters answering from recorded
@@ -45,12 +44,12 @@ MGAIData          95FD70..960E00        21      3957        0           9       
 MGAI (campaign)   962700..96AD80       158     32414        1          53      85      13
 MindStateMetadata 9CDF00..9D0100        42      7898        0           0      41       0
 * code referenced only from vtables, absent from functions.tsv (no
-  pseudocode exported): disassemble with disasm.py.
+  pseudocode exported): see the instruction listing from disasm.py.
 "proven" = cited in crates/*/src, executed by an oracle fixture that a Rust
 test replays (all agents' crates are scanned: MGAI rows are the metagame
 agent's work; several Tai/SAI rows are phase7 or movement-agent work).
 
-Architecture facts established from the original code
+Architecture observations from the reference executable
 -----------------------------------------------------
 * KKC_SAI::Think 7A0080 runs the goal engine (79F660), RAI (79EF60) and MGAI
   (79E830) as Win32 fibers with wall-clock budgets from QueryPerformanceCounter

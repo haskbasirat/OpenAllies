@@ -31,8 +31,8 @@ request is re-serialized); the allocator seam was present in every run.
 Evidence tags used below
   [ORACLE]  original instructions executed under Unicorn, fixture replayed by
             a Rust test (file named next to the claim).
-  [MC]      read in the original machine code (capstone) during this phase.
-  [PC]      Decompiled pseudocode only (reconstruction/research/native-aa/pseudocode).
+  [MC]      static instruction review (capstone) during this phase.
+  [PC]      Generated pseudocode only (reconstruction/research/native-aa/pseudocode).
   [INF]     inference; not proven.
 Static reading was split across three read-only research passes plus my own;
 everything marked [MC]/[PC] still needs an oracle before it is a parity claim.
@@ -587,9 +587,9 @@ Two of our clients: two copies on their own hidden desktops, loopback, scratch
   now sets own_admin_clock = false (one checkpoint per 17 world ticks); a film of
   that build has not been run yet.
 
-Development 24: what a person meets on the way in (no oracle of their own; the
-  native functions named are read from the decompiled code, and every one was
-  run in two of our clients on this machine, screenshots in the lane's notes):
+Development 24 entry flow. These checks have no dedicated oracle.
+  The function references come from pseudocode. We exercised each case
+  in two local clients. The lane notes include screenshots.
   * the datagram path is a trait, aa_netcode::udp::Transport: UdpTransport for a
     LAN and a direct address, LanNode::host_on / join_on for any other path
     (EOS P2P). Everything above it is unchanged.

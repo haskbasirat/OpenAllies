@@ -1,5 +1,5 @@
-//! Port of the original AA.exe World War II strategic layer (metagame),
-//! reconstructed from native code with Unicorn oracle tests.
+//! World War II strategic layer (metagame). Tests compare the results
+//! with reference cases from the original AA.exe under Unicorn.
 //!
 //! Scope of this crate (see `research/phase8-metagame/README.txt` for the
 //! address inventory, proofs and open gaps):

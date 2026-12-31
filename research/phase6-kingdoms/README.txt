@@ -41,7 +41,7 @@ Native proof:
   Version0 strategic wire has60 words; version1 has66. Raw words retain order;
   no uninitialized/gap runtime fields are fabricated.
 - 4FCDC6 verifies Kingdom.word188 equals source slot. word18C remains separately
-  preserved and may be FFFFFFFF. The decompilation incorrectly removed
+  preserved and may be FFFFFFFF. The exported pseudocode omits
   several genuine v12/v15/v16 loops; original x86 control flow is authoritative.
 - native_leaves.py executes23 synthetic variable-count/version cases for
   Properties0..3, Ability0..1, Tactical0..2 and Strategic0..1. These fixtures

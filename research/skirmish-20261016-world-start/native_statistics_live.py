@@ -1,6 +1,6 @@
 """Execute unchanged original AND v14 live statistics + complete snapshots.
 Only seam is Actor virtual+100. All bookkeeping, class selection, resource
-snapshot arithmetic and weighted formulas execute their original instructions.
+snapshot arithmetic and weighted formulas run unchanged in the reference image.
 """
 from pathlib import Path
 import json, random, sys

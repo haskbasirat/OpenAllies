@@ -1,7 +1,7 @@
 """Native oracle for the Defender component (towers, bunkers, anti-air):
 the update 0x567960, the best intruder 0x567530 and the threat rank 0x566D40.
 
-Original code runs, including 0x4C8300 (context), 0x45E790 (distance),
+The tests cover 0x4C8300 (context), 0x45E790 (distance),
 0x4C81D0 / 0x4BE520 / 0x4C81E0 (ability turret) and the handle table at
 [0xB364C0]. Recorded seams (arguments recorded, the case decides results):
 0x515F40 (radius refresh), 0x4C8F20 (ability admission; it also writes the

@@ -1,6 +1,6 @@
 Saved MISC_DATA owner, 2026-10-16
 
-aa-runtime::saved_misc ports GWorld::Load4FC600's4FD017..4FD3B3 body. It owns
+aa-runtime::saved_misc handles the GWorld::Load4FC600 case at 4FD017..4FD3B3. It owns
 the actual ordered NameList counter vector(+268/+26C), pre-cutscene speed+278,
 WeatherData reference+290, head-to-tail UTF16 string list+294/+298, and optional
 two-word allocation+27C. The input version originally read by4FC600 governs

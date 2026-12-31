@@ -1,4 +1,4 @@
-"""Read-only linear disassembly of AA.exe for functions missing from the
+"""List AA.exe instructions in order for functions missing from the
 inventory (virtual-only entries). Stops after the last ret not followed by a
 jump target inside the window. Usage: dis.py ADDR [MAXBYTES] [--strings]."""
 from pathlib import Path

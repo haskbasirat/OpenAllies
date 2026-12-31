@@ -6,7 +6,7 @@ Team Load and before PostCreate/4F9510/next record. The global+DC PostLoad
 pass is a different phase and cannot replace this operation. See the separate
 reviewer's ../skirmish-20261016-saved-flows/lifecycle-proof/README.txt and
 static-proof.json for the complete caller order and real vtable pins.
-This addition ports Team4E68C0 and its base4EFA40 NULL-parameter coordinator.
+This addition handles Team 4E68C0 and its base 4EFA40 NULL-parameter coordinator.
 It does not mark generic restoration complete or insert guessed successful
 world callbacks. Nonnull creation blocks remain outside this API.
 

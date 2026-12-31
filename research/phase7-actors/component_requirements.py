@@ -1,4 +1,4 @@
-"""Execute original vtable+20 ground component requirement getters."""
+"""Test the vtable+20 getters for ground component requirements."""
 from pathlib import Path
 import sys,json
 HERE=Path(__file__).resolve().parent;ROOT=HERE.parents[1]

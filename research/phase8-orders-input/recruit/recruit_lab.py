@@ -1,4 +1,4 @@
-"""Shared laboratory for the recruit order oracles (original AA.exe code only).
+"""Shared test environment for recruit orders in the original AA.exe image.
 
 native_machine.Machine over either pinned image (original AA.exe or the v14
 runtime image), a zeroing laboratory heap, MSVC CString laboratory headers

@@ -1,5 +1,5 @@
-//! Ground tracks: tire tracks, tread tracks and footprints, ported from the
-//! original's view-side Track objects and its track decal list.
+//! Tire tracks, tread tracks and footprints use the original view-side
+//! Track objects and track decal list as their behavioural reference.
 //!
 //! Data (ActorData::LoadData 0x464BD0, MoverComponent `TrackInfo` children,
 //! template_tracks.tgi): track_type DISCRETE (footprints) or CONTINUOUS

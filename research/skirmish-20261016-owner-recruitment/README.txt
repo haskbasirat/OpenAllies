@@ -9,7 +9,7 @@ Both routines snapshot the count once but reread the current vector pointer
 per iteration. Definition pointers in the second loop are reloaded each time.
 Duplicates are preserved. The port uses owned growable vectors/typed IDs.
 
-aa-actors::organization_recruitment ports those loops with explicit leaf
+aa-actors::organization_recruitment implements those loops with explicit leaf
 services. saved_owner_recruitment binds the actual SpecialShell.vectors[2DC]
 of the registered saved Kingdom. Empty constructed vectors return false/zero
 without inventing any HQ payload. A present HQ still fails explicitly at

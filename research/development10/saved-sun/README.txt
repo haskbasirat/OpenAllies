@@ -1,6 +1,6 @@
 Saved Sun owner, 2026-10-16
 
-The new aa-runtime::sun_state module ports the fields of GWorld+4C's single
+The new aa-runtime::sun_state module handles the fields of GWorld+4C's single
 Sun owner: constructor4EE0A0 (Updatable base50AB90, vtableA2A578) and saved
 Load4EDBD0. It is not a second renderer, scheduler, or world-ready flag.
 The constructor takes the three actual B2814C/B28150/B28154 words explicitly.

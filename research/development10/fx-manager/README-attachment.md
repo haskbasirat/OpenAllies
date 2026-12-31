@@ -1,4 +1,4 @@
-The additive fx_manager::State::attach_view ports actual50CAB0 over the same
+The new fx_manager::State::attach_view (reference 50CAB0) uses the same
 World130 presentation queue. It stores the actual attached view first and
 removes each original node through50C510 BEFORE delivering43B870 or destroying
 428350/freeing its payload. A required child failure keeps the detached actual

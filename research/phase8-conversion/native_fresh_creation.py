@@ -30,7 +30,7 @@ Seams (recorded with their arguments; each is another owner's subsystem):
   4F5490           destroy a created object whose initialization failed
   404EA0 / 404F60  debug logs; 5A1040 map warning; 4B9F40 text lookup
 Fixture objects (GWorld, GMap, settings, definition, parameter block) record
-every read offset (`reads`), so each input is one the original code consumed.
+every read offset (`reads`), so each input corresponds to an observed read.
 """
 import json, struct, sys, time
 from pathlib import Path

@@ -5,7 +5,7 @@ Reuses the restoration agent's whole-parser harness
 with line-source/heap/mutex seams) and adds:
 - a wider fixture heap so whole original data files can be parsed;
 - hook-implemented stub functions (fixture leaves) at fixed addresses;
-- a C++ exception dispatch seam: when the original code reaches
+- a C++ exception dispatch seam: when the tested path reaches
   _CxxThrowException (96BEF5) and a registered frame is in a try state whose
   handler type is among the thrown object's catchable types (MSVC ThrowInfo),
   the ORIGINAL catch funclet runs with that frame's EBP, and execution resumes

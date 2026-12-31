@@ -15,7 +15,7 @@ its own TGC_Thread with the Windows initial control word
 port below is still proven at all three precisions (PC53 0x027F, PC24 0x007F,
 PC64 0x037F) and every Rust API takes the precision from the caller (nothing is
 defaulted). No pinned range executes FPATAN/FSIN/FCOS/FYL2X or another
-transcendental x87 instruction (checked by disassembling every pin; the CRT
+transcendental x87 instruction (checked against each pinned instruction listing; the CRT
 floor pin 0x96D5E0..0x96D7D4 overlaps acos bytes with an FPATAN at 0x96D7C4
 that the visited ledger shows is never executed: floor takes its x87 path at
 0x977575), so the Unicorn 2.1.4 binary64 transcendental shortcut does not
@@ -30,8 +30,8 @@ their non-utility callees and every function start pinned by an oracle here.
 Status: phase8-port 168, ported+oracle-referenced (earlier phases) 197, seam 28
 (deliberate external callbacks), research-only 130, referenced-in-crates without
 located oracle 5, missing 136 (most are "unclassified" call-graph neighbours
-whose role was not analysed). The decompiler missed two construction function starts:
-0x5667F0 (command dispatch) and 0x566880 (ConstructionComponent::Tick).
+whose role was not analysed). Two construction entry points were missing from the function listing.
+They are 0x5667F0 (command dispatch) and 0x566880 (ConstructionComponent::Tick).
 
 Round 1 ports (proven at PC53 (game), PC24, PC64)
 -------------------------------------------------

@@ -6,7 +6,7 @@ and source texture154 handle. Scene118 remains a separate allocation. No local
 transform, world transform, projection, plane or D0 counter is copied back from
 a second effect instance.
 
-The constructor ports the fields reached by this fresh update. Its local/world
+The constructor initializes the fields reached by this fresh update. Its local/world
 transforms use the actual8751C0 immediate identity stores and nine ordered
 current B43CF8/B43CFC/B43D00 reads (including the bounding-center reads whose
 values this numeric projection does not expose). Constructor refusal returns

@@ -1,6 +1,6 @@
 """Execute unchanged native RNG constructors/helpers and the inline float conversion.
 
-Only isolated original x86 is run. No game process, map or user state is changed.
+The x86 test runs in isolation. No game process, map or user state is changed.
 The diagnostic GetFRand store boundary is not a claim of whole-engine FPU state.
 """
 from pathlib import Path

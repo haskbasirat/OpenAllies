@@ -98,7 +98,7 @@ CRITICAL PATH / ACCEPTANCE CHECKLIST
     Remaining host calls: 775DB0, 770500, 776B20, 775EE0, timer/freeze/order-version
     transitions and actual Kingdom assignment. lobby_staging.rs only supplies
     the settings copy; its Effects::launch_step/load still require real work.
-    Decompiler leads: 776B20 FinalizeLaunchSettings supplies selected seed and
+    Launch details to verify: 776B20 FinalizeLaunchSettings supplies selected seed and
     setup, 775EE0 CreateLaunchTask selects the map task, and 76BE80 constructs
     the load-game task via 59E6F0. Trace the selected task/vtable for this
     skirmish mode before choosing any application/map mode or host flags.

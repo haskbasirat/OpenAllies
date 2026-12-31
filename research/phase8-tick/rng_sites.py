@@ -204,7 +204,7 @@ def main():
                           **{f'reachable_{k}': caller in v for k, v in reached.items()}})
     getter = sorted({c for c, cs_ in GRAPH.items() if GETRNG in cs_})
     # Raw E8 rel32 scan of executable sections: call sites outside any
-    # decompiled function body (e.g. the periodic queue add 0x50B2C0).
+    # recorded function range (e.g. the periodic queue add 0x50B2C0).
     import bisect
     starts = sorted(FUNCS)
     def inside(va):

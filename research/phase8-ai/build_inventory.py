@@ -473,7 +473,7 @@ def main():
                                     'think_slot_c': '%08x' % entries[3],
                                     'slots': ['%08x' % e for e in entries]})
     # Code addresses referenced from AI vtables but absent from functions.tsv
-    # (the decompiler did not create functions for some vtable-only targets).
+    # (some targets only appear in vtables and have no inventory entry).
     vt_only = set()
     lists = [c['slots'].values() for cls in goal_classes.values() for c in cls] + [st['slots'] for st in mind_states]
     for es in lists:

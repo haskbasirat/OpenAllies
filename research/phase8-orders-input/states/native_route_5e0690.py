@@ -1,6 +1,6 @@
 """Original AA.exe 0x5E0690, the default state's widget routing.
 
-Runs the ORIGINAL 0x5E0690 (both pinned images, PC53; no x87 arithmetic) on
+Tests 0x5E0690 (both pinned images, PC53, no x87 arithmetic) on
 a state object (+4 pressed widget) and the UI manager 0xB3653C (+0x60
 pressed widget, +0x74 root, +0x8C focus list). Seam: 0x5EFFF0 (the widget
 chain), which records the widget it is called on and returns a scripted

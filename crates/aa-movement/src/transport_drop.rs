@@ -4,8 +4,8 @@
 //! (`0x58B130`).
 //!
 //! The control flow, the branch order, every read of plane, thing,
-//! definition and layout memory, and the binary32 store points follow the
-//! original instructions. The arithmetic it does itself is ported here:
+//! definition and layout memory, and the binary32 stores keep the
+//! original order. This module computes:
 //! the drop offset rotation `0x46DA80`, the vector2 normalisation
 //! `0x409230`, the fall carry `0x577380` ([`launch_carry`]: its NaN exit around
 //! `crate::mover::launch_speed`), the

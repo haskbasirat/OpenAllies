@@ -1,6 +1,6 @@
 """Original AA.exe OrganizationLayoutData / FormationData producer oracle.
 
-Every case executes ORIGINAL instructions under Unicorn:
+The Unicorn cases exercise these reference routines:
   * the original TGI parser 5BD080 builds the node trees from the shipped
     files (or the synthetic case texts) after the template files are parsed;
   * the original 48D660 root dispatch runs every file through the GameData

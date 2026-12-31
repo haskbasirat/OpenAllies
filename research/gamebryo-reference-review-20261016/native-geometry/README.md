@@ -27,12 +27,12 @@ TimeGate changes. The SDK 1.2 source RAR was not inspected in this geometry
 review; no compatibility with that later SDK is assumed.
 
 `native-evidence.json` records both current native image identities, hashes of
-seven inspected native function byte ranges and decompiler exports, exact
+seven inspected native function byte ranges and exported pseudocode, exact
 constant words, static instruction observations, and exported string xrefs.
 All seven function ranges are byte-identical between current original AA.exe
 and the accepted v14 image. This is static byte comparison, not a new oracle
 or arithmetic parity proof. Direct PE disassembly corroborates the central
-findings below. The decompiler files' embedded program hash differs from the
+findings below. The program hash in the pseudocode files differs from the
 current original image; it was not treated as the current image identity.
 
 The CHM member `Documentation/HTML/Gamebryo_1_1.chm` was inventoried and hashed,

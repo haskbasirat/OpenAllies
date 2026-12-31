@@ -1,4 +1,4 @@
-"""Execute original NiTimeController clock over ordered frame/rate changes.
+"""Test the NiTimeController clock over ordered frame and rate changes.
 No clock/application services are stubbed: bit0 external application-time mode is
 excluded. The caller's f32 result-store boundary is explicit. Global timing cache
 is initialized with unmatched mode then retained across the sequence.

@@ -1,6 +1,6 @@
-//! The original user interface on Bevy: aa-ui (the ported AA.exe UI engine
-//! with the original TGI layouts) builds every screen and emits a draw
-//! list; this module feeds it input, runs the screen state machine and
+//! The original user interface on Bevy. Using the original TGI layouts,
+//! aa-ui builds each screen and emits a draw list. This module
+//! feeds it input, runs the screen state machine and
 //! paints the list. Owner: UI.
 pub mod abilities;
 pub mod banners;

@@ -34,8 +34,8 @@ NATIVE FUNCTIONS
 Organization (0xDC bytes, vtable A3D434; component factory slot 7):
   ctor 579BD0 (already ported: ground_states::OrganizationState::new, phase7
   oracle; re-checked here before every Load case)
-  Load 57D130 (vtable +2C; no decompiled function there, decoded from the
-  instructions; writer 579170):
+  Load 57D130 (vtable +2C, instruction listing only, no pseudocode
+  entry, writer 579170):
     50BCD0 Updatable (version <= 1, id, GWorld+284 table, 858AD0 on bad or
       duplicate id) / 50B250
     8589B0 version <= 10 (41DFB0 "Bad data version")
@@ -78,7 +78,7 @@ Organization (0xDC bytes, vtable A3D434; component factory slot 7):
     (4D49B0 group 4, 57BF50 with 4CEF80/4CEF70/4CEF10/57BEF0/4D1900/4B2830,
     577F30 for +8C/+8D/+8E)
 Transport (0x60 bytes, vtable A40100; slot 24): ctor 58B9A0, Load 58C810
-  (no decompiled function there), writer 58B380. No Updatable record. +8/+18
+  (no pseudocode entry there), writer 58B380. No Updatable record. +8/+18
   cost/upkeep ResourceVectors (4CD440; Load 4CD3F0 -> 4CD0F0), +28 ActorData
   (4C2E60), flag byte -> +2C reference-counted KKC_OrganizationLayout (4C3050,
   4C2110, virtual Load 4C3180), +30 8 bytes, +38/+39, +3C, +40, version-0

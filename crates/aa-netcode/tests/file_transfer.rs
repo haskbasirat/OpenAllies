@@ -392,7 +392,7 @@ fn explicit_errors_instead_of_native_faults() {
 }
 
 /// Receiver open failure: Catch@0x761BCD logs and continues; data blocks are
-/// skipped because the file is not open (pseudocode + machine code only).
+/// skipped because the file is not open (static analysis only, no replay).
 #[test]
 fn receiver_open_failure_is_logged_and_transfer_continues() {
     struct Refuse(MemoryFile);

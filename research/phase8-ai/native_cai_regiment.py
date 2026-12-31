@@ -1,5 +1,5 @@
 """Shared Unicorn harness for the regiment (CAI) Mind-state Think oracles
-(native_cai_<name>.py). Original AA.exe code only; nothing here writes game
+(native_cai_<name>.py). The tests use AA.exe without writing to game
 files.
 
 An emulated regiment Mind holds every embedded state at its real offset

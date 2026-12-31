@@ -1,6 +1,6 @@
 # Ground position and terrain-query recovery
 
-This component ports `4EEB40 -> 4F0E50 -> 4EE5C0`, plus the `46EE00`
+This component covers `4EEB40 -> 4F0E50 -> 4EE5C0`, plus the `46EE00`
 half-cell snap and the `4CF210`/`4EA0F0` shape-placement construction sequence.
 It leaves terrain heightfield sampling, tile ownership, collision and rendering
 as required boundaries. It does not connect command5 straight to a Mover or
@@ -43,7 +43,7 @@ aliasing between an external candidate pointer and actor fields is outside scope
 
 All three position words are committed before actor virtual+0xC8. Then `50C250`
 checks current GWorld+0xD8 against6 and manager+4 against null before calling
-`43B760`. **The manager is `[GWorld+0x130]`; this is not actor+4.** The decompiler's
+`43B760`. **The manager is `[GWorld+0x130]`; this is not actor+4.** The pseudocode's
 fastcall inference omits this distinction; the actual caller passes actor on the
 stack and the manager in ECX. Mutation fixtures cover phase/target changes during
 the position callback as well as changes to actor position/facing/flags.

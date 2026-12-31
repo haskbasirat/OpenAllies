@@ -93,7 +93,7 @@ class World:
         self.mp = DATA['maps'][ctx['c']['map']]
         self.defs = ctx['defs']
         self.tdef = [t['definition'] for t in self.snap['territories']]
-        # trig tables: original static init under Unicorn vs aa-trig
+        # Compare the trig tables from the Unicorn initialization test with aa-trig.
         trig = TRIG_BIN.read_bytes()
         cos_p, sin_p = m.r32(0xb39a48 + 8), m.r32(0xb39a60 + 8)
         emulated = bytes(m.u.mem_read(cos_p, 0x4000)) + bytes(m.u.mem_read(sin_p, 0x4000))

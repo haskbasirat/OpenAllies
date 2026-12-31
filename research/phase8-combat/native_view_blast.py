@@ -5,7 +5,7 @@ own virtual +38 radius squared, is under the blast radius squared, gets
 0x455510 with the falloff-scaled unit direction (0x43A970) times the
 strength.
 
-Original code runs for 0x43B910, 0x42EEC0, 0x43A970 and the table builder
+The tests cover 0x43B910, 0x42EEC0, 0x43A970 and the table builder
 0x869DC0 / 0x8693B0 (its allocation 0x6F7810 answered from the laboratory
 heap). Recorded seams: object virtual +9C (answers the case's byte),
 virtual +38 (returns the case's binary64 radius as the x87 value) and

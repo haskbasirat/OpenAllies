@@ -1,4 +1,4 @@
-"""Execute original Body health routines, with explicit synchronous host seams.
+"""Test Body health behavior with explicit synchronous host seams.
 
 No gameplay process/GUI. No guessed damage formula. Native setters, clamps,
 health-condition predicates, arithmetic, heal and death dispatch run unchanged.

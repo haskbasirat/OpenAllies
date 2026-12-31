@@ -2,7 +2,7 @@
 
 Usage: python xref.py <hex address> [...]
   Lists rel32 CALL/JMP sites and absolute dword references (vtables,
-  push imm32, mov imm32) to each target, and disassembles a function window
+  push imm32, mov imm32) to each target, and lists nearby instructions
   when invoked with --dis <start> <count>.
 """
 from pathlib import Path

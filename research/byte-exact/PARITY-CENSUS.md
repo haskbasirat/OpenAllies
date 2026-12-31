@@ -114,7 +114,7 @@ Files: `ids.rs`, `deploy.rs`, `creation.rs`, `production*.rs`, `setup.rs`, `map.
 
 * **What an unpacking thing assembles.** State bit 26 keeps out everything but Construction, Body, Properties, Wall, Structure, Detection, Element, Economy, MobileDeployment and City (`aa_actors` `assemble_initial`); the rest comes with the deferred end, 0x576319 -> 0x4D21A0(1), in slot order. The code named only the Supply. A depot has a Lair too: 563FD0 at the end, not at creation, so two draws at the end (Kursk 1352, Farmhouses 1209). `creation::assembled_while_unpacking`, `creation::unpack_end`.
 * **The map's saved Minds.** Every Campaign map, the trailer maps and the herd maps (Kursk, Moscow) save placed organizations whose members are records inside them, each with its Mind: 31 organizations and 151 Minds on allies01, 7 and 17 on (2v2)Kursk. `minds::install_saved` runs the Load over the constructed Mind (element `apply_with_commands`, regiment `regiment_load::apply_stores`, stack, stores, the current command by its definition's IDS), `element::restore` also takes the Move state's fields into the payload, the Mover and the Character (`actor+0xE4` from the record's current component). Nothing is scheduled there: the queue Load names the Updatables. **A saved state this host does not run** (the combat lane's kill, engage and the like) falls back to Sleep with a note, a labelled rendition; aircraft Minds keep a fresh Mind.
-* **The rampage.** `KKC_CAIStateRampage` at Mind +0x54 is hosted: `aa_mind::cai_thinks::rampage` over the regiment (`movement/regiment/rampage.rs`), with a port of the wander point 0x525100 and the placement 0x4F46E0 through `gworld_placement::nearest_placement`. The Mind's arrival and failure arms for it: 0x52241E (leave the Move, think in 1e-4) and 0x5274B9 (leave, think in 1 s). A hunting config (`rampage_aggressive`) is an explicit error: it needs the kill state, and no ambient organization sets it. 0x525100 has no oracle of its own: it is checked by the Kursk trace only. A freshly created herd (a random map's) still starts in Sleep; 0x51E3A0's +0x310 branch is not taken.
+* **The rampage.** `KKC_CAIStateRampage` at Mind +0x54 is hosted: `aa_mind::cai_thinks::rampage` over the regiment (`movement/regiment/rampage.rs`), with the wander point calculation (0x525100) and the placement 0x4F46E0 through `gworld_placement::nearest_placement`. The Mind's arrival and failure arms for it: 0x52241E (leave the Move, think in 1e-4) and 0x5274B9 (leave, think in 1 s). A hunting config (`rampage_aggressive`) is an explicit error: it needs the kill state, and no ambient organization sets it. 0x525100 has no oracle of its own: it is checked by the Kursk trace only. A freshly created herd (a random map's) still starts in Sleep; 0x51E3A0's +0x310 branch is not taken.
 * **Data cache.** `AA_PLAY_DATA_CACHE` holds a whole `GameData`: delete it after `data.rs` changes. A stale one gave a zero rampage config, which looks like a wander every tick.
 
 Open: see `open_items` of the lane's report; the Kursk row above is where the herds' own movement differences begin.
@@ -248,11 +248,11 @@ Three more things decide those branches, and with them the first battle getter s
 
 ### Movement lane
 
-Files: `movement.rs`, `path.rs`, `formation.rs`, `minds.rs`, `aa-movement`, `aa-navigation`. Today `movement.rs` is a plain f32 reimplementation that follows the ports but calls none of them except the solver and `formation`. This lane owns **6200 of the 6986 getters** (the Mover registration and ActionGo pairs).
+Files: `movement.rs`, `path.rs`, `formation.rs`, `minds.rs`, `aa-movement`, `aa-navigation`. Today `movement.rs` uses plain f32 arithmetic and calls only the solver and `formation` from the shared modules. This lane owns **6200 of the 6986 getters** (the Mover registration and ActionGo pairs).
 
 The order is M1, then M2 and M3, then M4, then the rest. In forced-rng every window up to tick 551 is equal (76 getters), so the structure holds that far and geometry is what breaks it first.
 
-**Status 2026-11-02 (parity-movement lane), first round; the next round's is below the table.** M1, M2, M3, M4 and M6 are in; M5 and M7 are not. The element Mind runs on the exact ports (`crates/aa-play/src/movement/element.rs`, `HostedKind::Element`, queue 4). In the free run the trucks now match the original bit for bit, position and direction, up to the first collision query that goes wrong. What each step gave, read from this census:
+**Status 2026-11-02 (parity-movement lane), first round; the next round's is below the table.** M1, M2, M3, M4 and M6 are in; M5 and M7 are not. The element Mind uses the shared movement functions (`crates/aa-play/src/movement/element.rs`, `HostedKind::Element`, queue 4). In the free run the trucks now match the original bit for bit, position and direction, up to the first collision query that goes wrong. What each step gave, read from this census:
 
 | step | gate | first difference | what it showed |
 |---|---|---:|---|
@@ -267,7 +267,7 @@ Read against the original while doing this, and not as M2 first described it: th
 
 **A finding for K3:** `movement::org_moving` keeps only the first half of `0x4CEDE0`'s organization branch (the regiment's Move with a moving leader). With the second half, the banner away from its goal, a Disturbable near the first HQ draws at 599 where the original does not (35 of 266, first difference 612); the banner does still walk then, so the code as read says it should. Unexplained: either the organization is not in that scan or something else differs.
 
-**Status of the next round, same day (parity-movement lane).** M7's regiment Mind, M5's queries and the route solver are on the exact ports. `crates/aa-play/src/movement/`: `regiment.rs` (`company_move`, `cai_sleep`, unpack), `space.rs` and `uai.rs` (`SpatialIndex`, `first_hit`, `sweep`, `0x534A40`, `0x536AD0`, `0x531520`, `0x53C170`), `route.rs` (`0x53E1F0` with `0x53DC00`, `0x53D8D0`, `0x53D500`, the map's saved regions). Measured on the census (fast profile, gate-equivalent `free` run):
+**Status of the next round, same day (parity-movement lane).** M7's regiment Mind, M5's queries and the route solver now use the shared modules. `crates/aa-play/src/movement/`: `regiment.rs` (`company_move`, `cai_sleep`, unpack), `space.rs` and `uai.rs` (`SpatialIndex`, `first_hit`, `sweep`, `0x534A40`, `0x536AD0`, `0x531520`, `0x53C170`), `route.rs` (`0x53E1F0` with `0x53DC00`, `0x53D8D0`, `0x53D500`, the map's saved regions). Measured on the census (fast profile, gate-equivalent `free` run):
 
 | step | gate | first difference | what it showed |
 |---|---|---:|---|
@@ -420,7 +420,7 @@ The first-death column counts anything that reaches zero health, so two of its n
 
 **Renditions left:** `combat::decide` and `combat::choose` are `0x5340C0` and `0x534700` in f32 with the original's stores, not the ports' traits, and the candidates are the engage list, not the cached list of `0x57A780`; a Bombard, Repair and Construct are `combat::tasks`, on no Mind state; the Siege state has no site (no wall thing is hosted); a lone actor fires from `combat::fire`; the denizen's threat list is read as who stands in its range; a model's animation set is the first; group following (Organization +0x164) in Explore has no host.
 
-**Status 2026-11-02, fourth round: the fight is hosted on the Minds.** The states the combat code stood in for are now the original's, on the stack of the hosted Mind, through the ports:
+**Status 2026-11-02, fourth round: the fight is hosted on the Minds.** The hosted Mind now keeps the combat states on its stack. The table identifies the shared module for each state.
 
 | what | where | port |
 |---|---|---|

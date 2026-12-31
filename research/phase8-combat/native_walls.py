@@ -1,6 +1,6 @@
 """Native oracle for the wall / denizen / membership seams (round 4):
 0x585160, 0x585AE0, 0x586370, 0x585A20, 0x56ACB0, 0x569540 (+0x569300) and
-0x570670. Original code runs; recorded seams: 0x4D64F0, 0x42D490 (actor
+0x570670. The tests record the following seams: 0x4D64F0, 0x42D490 (actor
 virtuals +24/+108), 0x4D1350, 0x517FA0, 0x5859C0, 0x4D7960, 0x473300,
 component +70 virtuals +40/+18C, link virtual 0, 0x585280, 0x567650,
 0x4CF0F0, 0x7A0C20, heap. GTIDs resolve through the real registry layout.

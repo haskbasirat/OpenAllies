@@ -2,7 +2,7 @@
 
 Only source/Organization vector getters, provider predicate, allegiance and
 parent refresh are external world seams. Resource ctor/copy/equality/clear and
-4E48C0/4E4930/shortage arithmetic execute from original bytes.
+4E48C0/4E4930/shortage arithmetic run unchanged in the reference image.
 """
 from pathlib import Path
 import copy,csv,hashlib,importlib.util,itertools,json,random,struct,sys

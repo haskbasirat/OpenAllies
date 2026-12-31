@@ -5,8 +5,8 @@
 //! `7BC470` (additions, growing the table first) and `7ADFF0` (the record
 //! owner's +0x4C list: push at the head, or remove).
 //!
-//! The branch order, the argument checks and the list effects follow the
-//! original instructions: `4D0900` pushes a node at the head (the tail takes
+//! List updates preserve the original branch order and argument checks.
+//! `4D0900` pushes a node at the head (the tail takes
 //! it when the list was empty) and `4F1430` removes the first node holding
 //! the value. The region lookup `4CF010` (`7AA3D0` on `[B3652C]`), `79F390`,
 //! the watcher updates `7BCDB0` / `7BB120` and the actor virtual +0x108 are

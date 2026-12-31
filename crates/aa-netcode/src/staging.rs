@@ -1,4 +1,4 @@
-//! KKC_Session staging and launch logic, ported from the original AA.exe:
+//! KKC_Session staging and launch behaviour (AA.exe):
 //! player readiness, the launch countdown order processes, KKC_Session::
 //! Launch, ChangeToState and AutoAssignKingdomToPlayer. Oracle:
 //! research/phase8-net/native_launch.py ->

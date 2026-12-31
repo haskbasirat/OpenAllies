@@ -1,7 +1,7 @@
 """Native oracle for the Defender component reach test 0x5673B0 and the
 radius setter 0x566F80.
 
-Original code runs, including 0x4C8300 (context) and 0x529C30. Recorded
+The tests cover 0x4C8300 (context) and 0x529C30. Recorded
 seams (arguments recorded, the case decides results): actor virtual +B4,
 0x4364C0 (organization member iteration, scripted order), 0x4C8740,
 0x4C84B0 and 0x4C8460 (ability checks), 0x4CF110 (owner modifiers),

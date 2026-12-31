@@ -20,7 +20,7 @@ not clear a currently published native world's raw pointers. Its graph remains
 
 ## Actual outer startup
 
-`aa_navigation::startup::initialize(&mut State,&mut World)` ports `7A0D40`.
+`aa_navigation::startup::initialize(&mut State,&mut World)` implements the startup behavior at `7A0D40`.
 State preserves ready, world revision and the two native +6C/+70 words. Every
 World service is required; no successful no-op substitutes for an unimplemented
 Kingdom/AI/actor effect. Root's actual runtime must bind these to live owned data.

@@ -1,7 +1,7 @@
 """Native oracle for the kingdom-change component callbacks 0x589050,
 0x579F10, 0x584F10 and 0x585FF0.
 
-Original code runs, including the handle table at [0xB364C0]. Recorded
+The tests exercise the handle table at [0xB364C0]. Recorded
 seams: the actor virtual +160 (arguments recorded; for 0x584F10 some calls
 shrink the Settlement +1C / +28 counts, as a kingdom change may, to show the
 counts are reread), 0x4364C0 (member hash iteration, scripted order) and

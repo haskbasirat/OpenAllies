@@ -1,6 +1,6 @@
 """Native oracle for the structure statistics 0x58EF60 and 0x584B70.
 
-Original code runs, including 0x4CEEC0 and 0x58E870 (score add). Recorded
+The tests include 0x4CEEC0 and 0x58E870 (score add). Recorded
 seams: 0x58EBA0 (leave category) and 0x58E8B0 (join category), arguments
 recorded, and the owner virtual +108 (its kingdom, scripted).
 

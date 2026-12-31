@@ -1,5 +1,5 @@
-//! Lobby file transfer (map/save): TGC_FileSender and TGC_FileReceiver of
-//! the original AA.exe, ported instruction by instruction and replayed against
+//! Lobby map and save transfer (TGC_FileSender and TGC_FileReceiver).
+//! Tests replay the transfer behaviour of AA.exe recorded in
 //! research/phase8-net/native-file-transfer.json (tests/file_transfer.rs).
 //!
 //! Native objects (embedded in TGC_AdminConn, ctor 0x756BC0):

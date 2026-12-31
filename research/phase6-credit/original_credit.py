@@ -1,8 +1,8 @@
-"""Run original kill-credit, classifications, score and experience arithmetic.
+"""Test kill credit, classification, scoring and experience arithmetic.
 
 Registry/actor virtuals, player iteration, strings, derived actor value, rewards
 and world notifications are explicit seams. Classification, score increments,
-relative-score comparison and experience formula execute native instructions.
+relative-score comparison and the experience formula use the native routines.
 """
 from pathlib import Path
 import copy,hashlib,json,struct,sys

@@ -1,4 +1,4 @@
-//! The AA.exe NiStream loader registry and the ported class loaders.
+//! NiStream class loaders and their registry in AA.exe registration order.
 //!
 //! `REGISTERED` is every (name, create function) pair the original start-up
 //! registers with RegisterLoader 880490 (NiMain 8C3ED0, NiAnimation 865CA0,

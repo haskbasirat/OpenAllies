@@ -6,7 +6,7 @@ to native Animator data: elapsed is the start timestamp (Character+14), resumed_
 is pause timestamp (+18), rate is +1C, animation is +20, and active is the paused
 byte (+24). These fields are not an independent simulation clock.
 
-Native routines ported:
+Implemented animation behavior
 - 4DAF20 pause, 4DAF40 resume, 4DB120 ordinary animation start, and 4DB170 movement
   rate/start. Float operations use explicit PC24/53/64 and original f32 stores.
 - 563770 Character start includes pending variant remap, minimum movement speed

@@ -1,6 +1,6 @@
 """Native oracle for Actor BeginDeath 0x4D7960.
 
-The original function runs unchanged; every callee is a recorded seam:
+The test exercises the full function and records each callee as a seam:
 kill credit 4D57C0, zone release 514CE0 (514CD0 and 58CB30 run natively),
 wall check 5853B0, announcement 42D490 (with actor virtuals +24/+108),
 state 4D64F0, siege refresh 4D6660, component virtual +34, 568B70,

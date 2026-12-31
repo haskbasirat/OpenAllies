@@ -2,7 +2,7 @@
 
 For every registered trigger element (115): kind, usage in the 26 campaign
 missions and all decodable maps, the native 546AF0 case address and the leaf
-calls it makes, the Rust module that dispatches it, and how many ORIGINAL-code
+calls it makes, the Rust module that dispatches it, and how many reference
 oracle cases prove it (phase7 core/world corpora + phase8 native-elements).
 Status: proven (ported + oracle cases), ported (no oracle), missing.
 Round 2 adds the extended module (native-extended.json) and decodes the 32

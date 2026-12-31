@@ -545,7 +545,7 @@ A battle on a folder also reads, from the folder first: the effect tables of its
 
 **Closed sides of a random map.** Some creators list more sides than the session plays: a film with `side01`, `side02`, `side03`, `side05`. A kingdom's +0x188 is its place in the RMC's list, so the header's order is wrong for these films. The generator now takes the session's sides by name (`WorldSpec::present`) and the film's players give the indices. The creator's other sides still make their world-start draws. Whether the original also generates them and then leaves them out is not known yet.
 
-**A film of a saved game (creator mode 2).** `aa_mapworld::saved_world` walks every record of a save with the original's readers, an organization's embedded members included. `aa_play::saved_world::restore` builds the world from it, and a Load Game can use the same function later. Its `Restored::notes` say what is left out, and the film keeps them (`FilmPlayer::notes`).
+**A film of a saved game (creator mode 2).** `aa_mapworld::saved_world` reads every record in the original save format, including an organization's embedded members. `aa_play::saved_world::restore` builds the world from it, and a Load Game can use the same function later. Its `Restored::notes` say what is left out, and the film keeps them (`FilmPlayer::notes`).
 
 Restored:
 

@@ -72,6 +72,6 @@ See VALIDATION-05.txt for final executable, render and package checks.
 No full-game parity or performance improvement is claimed. Complete combat,
 AI, production/supply, campaign/strategic mode, original UI/audio, saves/replays
 and multiplayer remain outstanding. Overall completion is still a rough
-engineering estimate around 10%, not a measured percentage of original code.
+engineering estimate around 10%. No percentage was measured.
 The source/cache checkpoint before the visual changes is
 backups/phase5-before-visual-fixes.zip.

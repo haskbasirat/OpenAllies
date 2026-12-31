@@ -1,13 +1,13 @@
 //! The SAI map: regions, their neighbours and the dynamic influence analysis.
 //!
 //! Saved maps supply the region IDs, rectangles, centres and distances in
-//! TERRAIN (`7AA9B0`), shared with the movement solver. Other maps run
-//! `KKC_SAIMap::StaticMapAnalysis` (`7ACB00`, ported exactly in
+//! TERRAIN (`7AA9B0`), shared with the movement solver. For other maps,
+//! `KKC_SAIMap::StaticMapAnalysis` (`7ACB00`, see
 //! `aa_navigation::topology_builder`) partitions the tiles into rectangles
 //! grown from squares of `StaticMapStartingSquareSize` tiles, groups them
 //! into regions and islands, and gives every region its centre and the
 //! distances to its neighbours (`7BC590`, the region `+5C` hash).
-//! `DynamicMapAnalysis` (`7AC0D0`, ported exactly in
+//! `DynamicMapAnalysis` (`7AC0D0`, see
 //! `aa_mind::sai::map_analysis`) spreads every live actor's combat value
 //! over the regions every `dynamic_map_analysis_think_frequency` seconds
 //! with the recursive propagation `7AA620` over those neighbour distances,

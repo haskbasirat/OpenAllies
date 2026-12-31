@@ -1,7 +1,7 @@
 //! The chunk-file container of saved games ("TGCK"), the framing around the
-//! `METAGAME` payload ([`crate::save`]) and every other map chunk. Ported from
-//! the original AA.exe base chunk file class (vtable AB4E38, ctor 8584A0);
-//! proven by `research/phase8-metagame/native-chunks.json`
+//! `METAGAME` payload ([`crate::save`]) and every other map chunk. The reference
+//! is AA.exe's base chunk file class (vtable AB4E38, ctor 8584A0).
+//! `research/phase8-metagame/native-chunks.json` supplies the test cases
 //! (`tests/native_chunks.rs`).
 //!
 //! | native | role |

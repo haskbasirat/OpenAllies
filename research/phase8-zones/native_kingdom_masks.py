@@ -1,5 +1,5 @@
 """Oracle: kingdom shared-vision and supply masks (0x4E0F90 -> 0x54EBA0 +
-0x559600) executed by the ORIGINAL code. Kingdom virtual +0x138 (allied) is a
+0x559600) in the reference build. Kingdom virtual +0x138 (allied) is a
 recorded seam answered from a random alliance matrix. Recorded per call: the
 kingdom's +0x228 / +0x22C words and the ordered +0x138 calls.
 Writes native-kingdom-masks.json."""

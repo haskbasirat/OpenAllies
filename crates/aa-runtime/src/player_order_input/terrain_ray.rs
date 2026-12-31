@@ -1,5 +1,5 @@
 //! Native TerrainMap ray query 0x71D840 (AA.exe, image base 0x400000) and
-//! every child it reaches, ported instruction by instruction with the
+//! every child it reaches. Calculations preserve the
 //! original x87 order, precision-control rounding and binary32 stores.
 //!
 //! `thiscall 0x71D840(eye*, dirX, dirY, dirZ, point*, secondary*, margin)`,

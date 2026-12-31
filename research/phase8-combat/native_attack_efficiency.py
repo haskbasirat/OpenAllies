@@ -3,7 +3,7 @@ organization attack efficiency (actor +80 membership, +10 organization
 actor, its +7C component +84), else the actor's modifier offense preference
 (0x4CF110 -> 0x501530: +58, then +5C, then 1.0).
 
-Original code runs, all of it (0x57DBF0, 0x4CF110, 0x501530); there are no
+The tests exercise 0x57DBF0, 0x4CF110 and 0x501530 without
 seams. The x87 result is read back as an 80-bit register image.
 
 Usage: native_attack_efficiency.py [AA.exe] (checked against the accepted SHA-256).

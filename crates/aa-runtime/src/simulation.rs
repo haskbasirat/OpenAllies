@@ -1,6 +1,6 @@
 //! Authoritative frame scheduler: the original admin/world tick driver.
 //!
-//! Ported from AA.exe (image base 0x400000); evidence and oracle fixtures are in
+//! Addresses use AA.exe's image base 0x400000. Evidence and fixtures are in
 //! `research/phase8-tick` (`native-tick-driver.json`, README.txt).
 //!
 //! Native structure (one call of [`Driver::frame`] == one 0x75CA70 call made by

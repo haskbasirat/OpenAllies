@@ -27,7 +27,7 @@ The original AA.exe and accepted modified v14 executable are read-only. Each pro
 
 The full InitCreate corpus caught and fixed the linked-child Y rotation sign and the owner-callback ordering: store rotated XY offsets first, invoke owner, then read parent position and current facing. The temporary child creation record stores parent GTID at +48. Anchor Z is ignored, actual parent Z is retained.
 
-Mind native fixture producers are maintained by visual_audit in `research/phase7-mind`; 72 constructor executions and 41 registered metadata initializers underlie this constructor port. Constant template fields are compared byte for byte including untouched poison bytes, and native pointer values are reconstructed only in tests.
+Mind native fixture producers are maintained by visual_audit in `research/phase7-mind`; 72 constructor executions and 41 registered metadata initializers provide the evidence for this constructor. Constant template fields are compared byte for byte including untouched poison bytes, and native pointer values are reconstructed only in tests.
 
 ## Scope and limits
 

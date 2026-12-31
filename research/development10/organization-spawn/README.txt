@@ -14,8 +14,8 @@ Seams: CString manager and its nil string, virtual108,4F9C10,4CEA60,
 57CBA0 and578040. The property-named input field in the frozen fixture is
 actually Organization+34's recruit-item pointer: native4CEA60 is called on
 the new member with that item, pairs it, and applies saved health/experience.
-The initial decompiler-only 'remove property' reading was corrected against
-the real push/ECX/callee instructions BEFORE this fixture or passing test.
+The initial 'remove property' reading relied only on pseudocode. Checking
+the push/ECX/callee instructions corrected it BEFORE this fixture or passing test.
 The failed producer console output was not accepted evidence.
 
 The two Rust tests pass:504 exact fixture replays and every ordered child

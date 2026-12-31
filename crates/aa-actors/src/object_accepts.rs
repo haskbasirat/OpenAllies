@@ -3,7 +3,7 @@
 //! the object's own virtual +134.
 //!
 //! Every vtable in the image whose slot +174 is `4D1EE0` resolves the two
-//! virtuals as follows (read from AA.exe):
+//! virtuals as follows in AA.exe:
 //!
 //! | vtable   | +108 (owner)          | +134 (owner test)                    |
 //! |----------|-----------------------|--------------------------------------|

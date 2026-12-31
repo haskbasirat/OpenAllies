@@ -4,7 +4,7 @@ DIAGNOSTIC / UNFINISHED
 WHAT THIS IS
 The Rust recreation of the original Axis & Allies, drawn with Bevy, using
 the original menus, HUD, maps, models, animations, sounds and rules from
-your installed game. It follows the original game's code and data closely,
+your installed game. It closely follows the original game's behavior and data formats,
 and more of it becomes byte-for-byte identical with each build.
 
 NEW SINCE DEVELOPMENT 25
@@ -47,7 +47,7 @@ NEW SINCE DEVELOPMENT 24
   last difference was a formation order to a single regiment, which in the original
   takes it out of its group. This film has little fighting; films with real fighting
   still drift, but stay exact a little longer.
-- Much more of the battle now runs on the original's exact code: how a soldier picks
+- Battle behavior now matches the original more closely. Changes cover how a soldier picks
   his target and from which nearby enemies, a unit that bumps into an enemy attacking
   it, turrets turning and aiming, hits on targets that moved while a shot was in the
   air, morale, city capture, towers, bunkers and anti-aircraft guns choosing targets,
@@ -122,7 +122,7 @@ NEW SINCE DEVELOPMENT 22
 - Multiplayer: LAN between two copies of this game (see MULTIPLAYER below).
 - The computer gives orders like the original's: it guards, retreats, explores, moves
   in groups and changes formation. Its decisions are still not the original's.
-- Fights run on the original's own unit logic. Results are close but not the same,
+- Unit behavior in combat now follows the original more closely. Results still vary,
   and battles can play out differently from Development 22.
 - World War II: buying an army works (press the small square at the left of its row),
   rows have icons and tooltips, the selected army shows its arrow, and there is a
@@ -192,8 +192,8 @@ NEW SINCE DEVELOPMENT 21
   yet the same.
 - Fog and supply areas come from the original's own rules for every building,
   regiment and city. Corps HQs and bunkers now capture and hold villages.
-- The computer plays closer to the original: its thinking, recruiting and
-  general powers follow the original's code. Its early army is still smaller.
+- The computer's decisions, recruiting and general powers now match
+  the original more closely. Its early army is still smaller.
 - The look: the original's lighting, sun and shadows, the start view on your
   own start location, the camera at your saved zoom, and map colours fixed on
   developer and campaign maps.
@@ -228,8 +228,8 @@ NEW SINCE DEVELOPMENT 20
 NEW SINCE DEVELOPMENT 19
 - Byte-for-byte work has started: the random numbers, the game clock, unit
   numbering, fog of war, supply areas, the economy, the production queue,
-  research, pathfinding and formations now run the original game's exact
-  code, on the original's own timing. A recorded game of the original
+  research, pathfinding and formations now follow the original game's
+  rules and timing. A recorded game of the original
   (Berlin) replays identically in this build for its first 28 seconds.
   Battles can play out a little differently from Development 19: closer
   to the original.

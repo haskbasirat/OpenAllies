@@ -43,7 +43,7 @@ draw advances the world stream before the S reset.
 | S int wrapper 0x40C970 | 100 | S |
 | S text wrapper 0x40F950 | 201 | S |
 | A text wrapper 0x40F8D0 | 377 | A |
-| world-RNG getter 0x4F02B0 (logs to A then S) | 105 (58 functions + 10 sites outside decompiled functions) | ecx = `[0xB36534]` GWorld at 100 sites; 5 pass ecx in a register (RMG 0x591D43/0x5933C4/0x539372, rout 0x5212C7, CreateGWorld 0x76AB2B) |
+| world-RNG getter 0x4F02B0 (logs to A then S) | 105 (58 functions + 10 sites outside functions covered by the pseudocode listings) | ecx = `[0xB36534]` GWorld at 100 sites; 5 pass ecx in a register (RMG 0x591D43/0x5933C4/0x539372, rout 0x5212C7, CreateGWorld 0x76AB2B) |
 
 **Markers, bools and every dump (world 0x4F6280, things 0x4EE310/0x4F0DB0, rules 0x5118A0,
 RMC settings 0x505EA0, creator 0x5128F0, …) go to A only.** They matter for multiplayer

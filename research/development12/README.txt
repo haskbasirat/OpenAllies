@@ -31,7 +31,7 @@ The frame rate is shown at the top left (about 120 FPS on an RTX 3080 with
 shadows on).
 
 WHAT TO COMPARE
-Development 11 is the faithful port with our own renderer. This build draws
+Development 11 uses our own renderer. This build draws
 the same original data through Bevy. If Bevy is the way to go, the gameplay
 already ported (rules, economy, orders, movement, combat) stays as it is and
 only the drawing moves to Bevy.

@@ -1,6 +1,6 @@
 //! Native OrganizationComponent morale and attack-efficiency rules.
 //!
-//! Ported routines (original AA.exe addresses):
+//! Morale operations and their reference addresses in AA.exe:
 //! - `578140` morale state classification (0 exhausted, 1 wavering, 2 steady),
 //! - `5786D0` gain, `579660` loss, `579750` signed modify,
 //! - `578F10` slayer gain and its dispatcher `4CEB40` (selection only, see

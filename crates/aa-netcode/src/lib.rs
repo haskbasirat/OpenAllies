@@ -1,10 +1,10 @@
-//! Port of the original AA.exe multiplayer session layer: the
+//! Multiplayer session behaviour (AA.exe reference), including the
 //! `aa_runtime::simulation::NetworkSeams` adapter, admin channels, message
 //! history, file transfer, connect/join/launch and heartbeat, built on the
 //! proven aa-orders transport, synchronizer and decree flow.
 //!
-//! Evidence and addresses: research/phase8-net/README.txt. Every module cites
-//! the original functions it ports; oracle fixtures live in research/phase8-net.
+//! Each module cites the relevant AA.exe functions. For details, see
+//! research/phase8-net/README.txt and the fixtures in research/phase8-net.
 #![forbid(unsafe_code)]
 
 pub mod channel;

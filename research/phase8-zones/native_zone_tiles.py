@@ -1,4 +1,4 @@
-"""Oracle: zone tile callbacks and fog/supply tile routines (original code).
+"""Test zone tile callbacks and fog/supply tile routines in the reference build.
 
 Real KKC_Zone objects (0x516640, vtable 0xA3229C) of all nine types are added
 to and removed from tiles through 0x54FA10 / 0x54FA80, which run the zone

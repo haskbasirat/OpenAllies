@@ -5,7 +5,7 @@ original ATL CString code: 856370 returns a fake IAtlStringMgr whose five
 methods (Allocate/Free/Reallocate/GetNilString/Clone) are implemented here
 with real CStringData headers.  Heap 6F7810/6F7430, logging, timers and
 Win32 entry points are explicit seams.  Code hooks are installed only on seam
-addresses; visited original code is pinned per basic block.
+addresses. Each visited basic block has its own byte check.
 """
 from pathlib import Path
 import hashlib, struct, sys

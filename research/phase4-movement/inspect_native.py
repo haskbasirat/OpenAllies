@@ -1,4 +1,4 @@
-"""Hash-pinned read-only disassembly for original mover recovery."""
+"""Inspect movement instructions in the hash-verified image without modifying it."""
 from pathlib import Path
 import hashlib, json, struct, sys
 

@@ -68,7 +68,7 @@ Insertion and a reached blocking query remain required services. An early
 address-label mistake during investigation was corrected against these bytes
 before any production gate used it; no false +B0 behavior was implemented.
 
-The opt-in `memory_eligible` helper ports `4EB490 -> 4EA350`, including actual
+The opt-in `memory_eligible` helper covers `4EB490 -> 4EA350`, including actual
 class +A8 semantics: false for Object/Actor (`6A71F0`, `32 C0 C3`), true for
 Kingdom (`6A71D0`, `B0 01 C3`). It preserves ordered/lazy reads of Sim+F8,
 ActorData+174, current object flags, and late definition byte +16D. The phase

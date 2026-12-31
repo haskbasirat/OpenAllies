@@ -1,7 +1,7 @@
 """Native oracle for the Performer's leave virtual 0x57DCB0 (another
 component takes over) and the Mover activation 0x576790.
 
-Original code runs, including 0x529C30. Recorded seams: 0x50B250 (cancel
+The tests include 0x529C30. Recorded seams: 0x50B250 (cancel
 the Updatable's events, on component +8), 0x50AC00 (activate, on +8), the
 owner's Mind (+70) virtual +13C and 0x42A590 (the ActorData +24C trigger
 list, arguments recorded).

@@ -1,7 +1,7 @@
 """Oracle: interned zone sets (KKC_Zone sets, .\\Source\\Sim\\Zones.cpp) through the
 tile entry points 0x54FA10 (add a zone's flags to a tile) and 0x54FA80 (remove).
 
-Executes the ORIGINAL leaf/union classes (vtables 0xA323E8 / 0xA32388):
+The tests exercise the leaf and union classes (vtables 0xA323E8 / 0xA32388):
 516360 leaf intern, 5162D0, 515FA0, 514EF0 (leaf rehash), 516410/516480 add,
 516460/516560 remove, 516290 rebuild, 5161C0/515FF0 union intern, 515DE0 +
 5154E0 + 514960 structural equality, 514E90/514800 union insert/rehash,

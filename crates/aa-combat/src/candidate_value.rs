@@ -6,8 +6,8 @@
 //! intermediate is rounded to binary32 (the `+98` sum stored to the local the
 //! Performer term is added to); every other step is an x87 operation at the
 //! caller's precision control. The `0.0` start is `[9F32DC]` and the `1.0`
-//! health ratio of a Performer without a Body is `[9F32E0]` (both read from
-//! AA.exe).
+//! health ratio of a Performer without a Body is `[9F32E0]`. Both addresses
+//! refer to constants in AA.exe.
 use crate::Result;
 use aa_body::F32;
 use aa_numeric::{Binary, Precision};

@@ -33,7 +33,7 @@ both local delta float stores, existing46E150, and ordered world-coordinate
 addition. Only rectangle/square uses it here, so unused default-point input
 cannot invent a point-geometry fallback. Earlier surface functions are unchanged.
 
-aa_combat::admission::maximum_range ports complete57EC80 enabled-ability scan.
+aa_combat::admission::maximum_range performs the full 57EC80 enabled-ability scan.
 Each enabled ability reads its current modifier, compares an extended4C8270
 result against the stored maximum, then calls4C8270 a second time on a winner
 before storingf32. The caller supplies a stable owned ability table. This

@@ -1,4 +1,4 @@
-"""Synthetic native world for the zone/fog oracles (layout from the original code).
+"""Synthetic world for zone/fog tests using layouts from the reference image.
 
 GWorld ([0xB36534]):
   +0x30  GMap*            +0x130 presentation object (50C4C0 this)

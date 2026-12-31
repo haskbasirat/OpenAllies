@@ -1,7 +1,7 @@
-"""Lift the straight-line getter/store sequences of an original SAIData
-loader into Rust statements (read-only helper; the generated text is pasted
-into crates/aa-mind/src/sai/ego*.rs and the irregular blocks it marks are
-ported by hand).
+"""Report the field reads and stores recognized in the original SAIData
+loader. This read-only helper emits Rust statements for
+crates/aa-mind/src/sai/ego*.rs and flags irregular blocks that require
+manual handling.
 
 usage: lift_loader.py <start-hex> [this-register]
 

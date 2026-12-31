@@ -1,13 +1,13 @@
 PHASE 8 - ORIGINAL AA.EXE ZONES, DETECTION AND FOG OF WAR (round 1)
 ====================================================================
 
-Scope: port the original zone system (.\Source\Sim\Zones.cpp KKC_Zone and the
+Coverage includes the original zone system (.\Source\Sim\Zones.cpp KKC_Zone and the
 interned per-tile zone sets), the ZoneSolver (.\Source\Sim\Solver\
 ZoneSolver.cpp, fast circle builder and flood-fill paths), the GMap tile fog
 and supply words, the zone-type tile queries the AI uses (ZOC/ZOG/ZOS), and the
-actor detection state (GObject.cpp: who sees whom, detection memory). Every
-routine below was ported from the original machine code and replayed against
-the ORIGINAL code executed under Unicorn 2.1.4 (every executed instruction is
+actor detection state (GObject.cpp: who sees whom, detection memory).
+Each Rust result was compared with a reference run of AA.exe in
+Unicorn 2.1.4 (every executed instruction is
 byte-checked against the accepted v14 image). Nothing comes from aa-game.
 
 Crate: crates/aa-zones (deps aa-numeric, serde, serde_json, thiserror; the
@@ -25,7 +25,7 @@ inventory.json         247 identified native functions (address, size, cluster,
                        role, status proven/ported/seam/partial/not-ported, Rust
                        path, fixtures that execute it, crate citations, notes),
                        plus the removed/kept caps. build_inventory.py rebuilds it.
-tools.py               read-only helpers: disassembly, vtables, xrefs, callers,
+tools.py               read-only helpers: instruction listings, vtables, xrefs, callers,
                        vtable starts and constructors.
 zones_machine.py       Unicorn harness (copied from phase8-ai, page-0 null
                        guard admitting only FS-prefixed fs:[0], allocator seams

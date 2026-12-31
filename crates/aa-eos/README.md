@@ -56,7 +56,7 @@ friends and presence notifications without prompting for login. To test live
 data, sign in from the launcher with an account authorized for the deployment,
 check a consenting friend's name and status, refresh, and sign out.
 
-## How it is built
+## Online components
 
 - `api.rs` resolves the SDK's functions at run time. The compiler checks
   signatures declared by `eos-sys`. Additional Friends, User Info and Presence

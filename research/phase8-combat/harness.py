@@ -1,6 +1,6 @@
 """Shared Unicorn harness for phase8 combat oracles.
 
-Executes UNCHANGED original AA.exe instructions in an isolated 32-bit Unicorn
+Tests the unmodified AA.exe image in an isolated 32-bit Unicorn
 address space. No game process, file, save or profile is touched. Every executed
 instruction inside the image is pinned and compared against the accepted v14
 executable. Seams (hooks) are explicit: a hooked address never executes; its

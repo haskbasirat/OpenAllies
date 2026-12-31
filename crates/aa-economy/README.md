@@ -15,7 +15,7 @@ tick. In a snapshot, `State::consumed` already contains the native shortage char
 
 The implemented operations are:
 
-| API | Original code | Scope |
+| API | Reference address | Scope |
 | --- | --- | --- |
 | `adjust_provider` | `0x4E3940` + complete `0x4E1F60` | Remove old shortage charges, update raw/effective capacity, apply new charges. |
 | `adjust_providers` | `0x4E4930` | Complete ascending vector loop, including a full rebalance for every zero delta. |

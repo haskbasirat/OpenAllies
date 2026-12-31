@@ -1,5 +1,5 @@
 //! The drag-box screen rectangle the KKC_UI box state attaches to the current
-//! camera, and the camera's NiScreenPolygon array (Camera+168), from AA.exe.
+//! camera, and the camera's NiScreenPolygon array (Camera+168 in AA.exe).
 //!
 //! - 5CD850 (GameInterface+E0 box state, entered from the click state's
 //!   5CDBE0): 5E0780 push, 599870 press copy to +8 (both the state machine's),

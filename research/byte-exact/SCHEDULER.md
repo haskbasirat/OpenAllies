@@ -9,7 +9,7 @@ Evidence:
 * `docs/WORLD-ORDER.txt` and `crates/aa-world` (the update order and the queue
   containers, proven against the original x86 in research/phase2-world-order,
   phase6-queues and phase8-tick);
-* the 2026-10-25 disassembly census in this file (`bx_regsites`: every direct call
+* the 2026-10-25 instruction listing census in this file (`bx_regsites`: every direct call
   of 0x50AC00 / 0x50AC60 / 0x50ACC0 / 0x50AD20 / 0x50AD80);
 * the live NativeSampler runs on the Berlin film (`SYNC_LOG.md` §10–11): queue
   bucket counts and cursors per update, and every 589F90 call with its update.
@@ -50,7 +50,7 @@ and a loaded map restores each queue's cursor, count and entries (0x50B8B0 Load 
 chunk). On Berlin the sampler reads q0 (cursor 0, 1 bucket), q1 (cursor = update mod 16, 16),
 q2 (cursor = update mod 80, 80).
 
-Rules, all ported in `aa_world::queues` and proven against the original:
+Checks against the original confirmed the following rules in `aa_world::queues`.
 * **Periodic add 0x50B2C0**: one world-RNG getter (0x50B2DF) + one draw (0x50B2E5), bucket =
   draw % buckets, **head insertion** into the bucket and into the owner's own list. Even the
   1-bucket queue 0 draws.
@@ -75,7 +75,7 @@ cursor skip is what delays the ger recruit to update 403.
 ## 3. Registration sites (2026-10-25 census, direct calls)
 
 Names come from aa-actors `component_virtuals::leaves` (InitCreate +4 / InitExisting +8), the
-crate docs that already port the function, or the vtable. Unnamed sites are marked.
+documentation for the crate implementing the function, or the vtable. Unnamed sites are marked.
 
 **Queue 0 (every update)** via 0x50AC00:
 

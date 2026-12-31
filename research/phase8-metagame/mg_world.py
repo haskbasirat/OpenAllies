@@ -1,7 +1,7 @@
 """Synthetic native metagame objects laid out at their native offsets in a
 Unicorn Machine (mg_machine.py), shared by the phase8 oracles.
 
-Only layouts read from the original code are used (offsets cited in the
+The fixtures use only layouts observed in the reference image (offsets in the
 README / inventory). Engine-side objects (kingdom actors, army actors, their
 virtual calls) are explicit seams with recorded calls. Nothing here claims
 native behaviour; it only builds inputs and reads outputs.

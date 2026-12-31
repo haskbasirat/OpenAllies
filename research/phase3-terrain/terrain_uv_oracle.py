@@ -1,4 +1,4 @@
-"""Run original terrain compositor instruction slices; never starts the game.
+"""Test selected terrain compositor operations without starting the game.
 
 The fixtures cover source UVs and normal-mode modulation, not final lighting,
 texture filtering, blend masks, offscreen target rasterization, or water.
@@ -93,8 +93,8 @@ def fixture(pe, origin, size, dimensions):
     m.uc.reg_write(UC_X86_REG_ECX, 0x3f800000)
     m.run(0x72b2b3, 0x72b2e2)
     base_uv = [m.read(uv + i * 8, 2) for i in range(4)]
-    # Normal mode has tile+0xC bit0 clear. Execute original branch and all
-    # original color/quad-position stores, stopping before resource selection.
+    # Normal mode has tile+0xC bit0 clear. Follow the reference branch through
+    # all color and quad-position writes, stopping before resource selection.
     tile, grid = 0x2000400, 0x2000500
     m.put(grid, 3, 7)
     m.put(0x3008000, 0, tile, grid, 0)

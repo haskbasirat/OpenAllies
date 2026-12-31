@@ -1,5 +1,5 @@
 """Native oracle for the settlement (wall) component random segment pick
-0x5853E0. Original code runs, including the world RNG getter 0x4F02B0, the
+0x5853E0. The test covers the world RNG getter 0x4F02B0, the
 LCG 0x85D840 and 0x529C30; recorded seam: 0x77DA70 (the two sync-log lines
 of 0x4F02B0, arguments recorded).
 

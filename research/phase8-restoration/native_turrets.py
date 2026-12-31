@@ -1,6 +1,6 @@
 """Original ActorData Turret definition loader (constructor 4C7660 + LoadData 4C7820).
 
-Runs the unmodified x86 of AA.exe under Unicorn. Only the TGI node getters
+The Unicorn test uses the unmodified AA.exe image. Only the TGI node getters
 (5B54D0 string, 5B5130 fixed, 5B5380 flag, 5B4D80 point2), the Bone registry
 lookup 42C070 (b36530+580, "Bone") and the throwing data-error reporter 410C40
 are seams; CString copy/refcount, every comparison, multiply, x87 store and the

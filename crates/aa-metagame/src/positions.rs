@@ -1,8 +1,8 @@
 //! Army display positions on the strategic map: `KKC_TerritoryPositionSolver`
 //! (`.\Source\Sim\TerritoryPositionSolver.cpp`) and its callers.
 //!
-//! Ported from the original machine code (addresses of the 32-bit AA.exe) and
-//! proven by `tests/native_positions.rs` against `research/phase8-metagame/
+//! Addresses refer to the 32-bit AA.exe. The solver is
+//! checked by `tests/native_positions.rs` against `research/phase8-metagame/
 //! native-positions.json` (original code under Unicorn at x87 PC53, PC24 and
 //! PC64) and the InitCreate positions of `native-init.json`.
 //!

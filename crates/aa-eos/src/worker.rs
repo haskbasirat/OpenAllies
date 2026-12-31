@@ -651,8 +651,8 @@ impl Worker {
         options.MaxLobbyMembers = if spec.observers { sys::EOS_LOBBY_MAX_LOBBY_MEMBERS } else { spec.max_players.clamp(1, sys::EOS_LOBBY_MAX_LOBBY_MEMBERS) };
         options.PermissionLevel = sys::EOS_ELobbyPermissionLevel_EOS_LPL_PUBLICADVERTISED;
         options.BucketId = bucket.as_ptr();
-        // The session ends with its host (a port of the original's backup server
-        // is not built), and a lobby without its host has nobody to reach.
+        // The original game's backup server is unavailable here. The session
+        // ends with its host, so a lobby without its host has nobody to reach.
         options.bDisableHostMigration = sys::EOS_TRUE as i32;
         self.pending_spec = Some(spec);
         self.created_reported = false;

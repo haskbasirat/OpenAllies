@@ -2,7 +2,7 @@
 
 Trigger camera/video/banner commands are built with CString::Format and parsed
 back by the UI command interpreter, so the exact text is gameplay-visible.
-This executes the ORIGINAL _vswprintf on generated binary64 inputs and records
+This tests the reference _vswprintf on generated binary64 inputs and records
 the produced text.  Writes native-format.json.
 """
 from pathlib import Path

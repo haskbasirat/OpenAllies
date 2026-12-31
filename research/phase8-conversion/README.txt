@@ -2,9 +2,8 @@ PHASE 8: CLASS-CHANGED SAVED-RECORD CONVERSION (2026-10-15)
 
 Inventory group 1 ("source class # differs from definition class #",
 7,879 records on 27 maps, inventory-round2) is NOT a load failure in the
-original game. AA.exe converts these records. This folder ports that
-conversion from the original machine code and checks it against the original
-code running under Unicorn.
+original game. AA.exe converts these records. This folder documents
+how the Rust conversion compares with AA.exe running under Unicorn.
 
 Rust: crates/aa-mapworld/src/class_conversion.rs (new module)
 Tests: crates/aa-mapworld/tests/class_conversion.rs (replays the oracle

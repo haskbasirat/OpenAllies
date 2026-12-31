@@ -1,7 +1,7 @@
 //! Remaining element (UAI) and aircraft (AAI) Mind-state Thinks, one
 //! submodule per Think in `src/uai_thinks/` (owned by the UAI/AAI helper).
 //!
-//! Every Think is ported from the original instructions and replayed against
+//! Each Think is checked against the original behaviour by replaying
 //! a Unicorn oracle fixture (`research/phase8-ai/native-uai-*.json`,
 //! `native-aai-*.json`). Embedded states are addressed by their native offset
 //! inside the Mind ([`ThinkWorld`]); unported callees are explicit world

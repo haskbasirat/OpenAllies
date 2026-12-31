@@ -1,6 +1,6 @@
 """Native oracle for the round-5 definition loading used by special operations.
 
-Original code executed in Unicorn (byte-pinned through harness.py):
+The Unicorn tests cover these paths with byte checks in harness.py:
 * modifier loading 4C4030 for every modifier type, with the real 4FE840
   construction and each LoadData: MULTIPLY 4FED70, ENCHANTMENT_IMMUNITY
   5010A0, ABILITY_EFFECT 501150 (nested 4CA880 effect and its LoadData),

@@ -1,6 +1,6 @@
 Bounded height brush checkpoint (2026-10-17)
 
-The real 551140 same-endpoint mode0/1 path is ported over the retained base
+The 551140 same-endpoint mode0/1 path works on the retained base
 HeightMap. Temporary pending samples are processed in native order before any
 height word commits. Committed height/dirty-prefix writes survive notification
 errors. Geometry, terrain slope, caller scratch and notification are reached

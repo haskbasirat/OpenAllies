@@ -1,6 +1,6 @@
 //! Original data index expansion: which TGI files AA.exe loads, in what order.
 //!
-//! Port of the original loader chain, not a directory walk:
+//! The game follows index files to load data in this order:
 //! - 48DB60 (GameData init, 4901DC..49024C): enumerates root resources matching
 //!   `index*.LST` (85BD30 with full-path, non-recursive flags) and calls
 //!   48D970 LoadIndex for each, in the sorted order.

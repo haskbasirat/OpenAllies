@@ -1,5 +1,5 @@
 """Oracle: zone-set queries and the GMap tile wrappers (the AI's ZOC/ZOG/ZOS
-queries) executed by the ORIGINAL code.
+queries) in the reference build.
 
 Tile wrappers: 54EF40, 54EF80, 54EFC0, 54EFF0, 54F020, 54F870 (+559530),
 54F8B0 (+5595D0), 54F8F0. Direct set slots (leaf/union): +0x2C has-actor,

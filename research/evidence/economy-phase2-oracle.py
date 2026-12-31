@@ -1,4 +1,4 @@
-"""Execute original resource functions, with real coupled arrays, in isolated x86.
+"""Test resource behavior with coupled arrays in an isolated x86 environment.
 
 No game launch/process writes. Arithmetic/branch decisions are never hooked.
 Flow runs only through 4E9DA6; its two temporary allocations are the sole mocked

@@ -4,9 +4,9 @@ Phase 8: native trigger system for the campaign and tutorial missions
 Scope
 -----
 Every trigger element (event, condition, action) registered by the ORIGINAL
-AA.exe (115 types) is ported and proven against the original machine code
+AA.exe (115 types) has a Rust implementation verified against the machine code
 under Unicorn; every original map (80 RMP files: campaign, tutorial, trailer,
-developer) loads its TRIGGERS and MAPSTRINGS chunks through ported code that
+developer) loads its TRIGGERS and MAPSTRINGS chunks through Rust code that
 is proven against the original loaders.
 
   campaign missions                         26

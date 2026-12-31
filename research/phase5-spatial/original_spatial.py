@@ -1,4 +1,4 @@
-"""Original x86 position/query/snap routines with explicit world leaves.
+"""Reference x86 position, query and snap tests with explicit world leaves.
 
 No game process, source archive or native image is modified. Height sampling,
 virtual shape access, tile ownership and presentation leaves are fixture seams.

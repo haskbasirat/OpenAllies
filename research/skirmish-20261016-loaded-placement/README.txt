@@ -6,7 +6,7 @@ API
 aa_spatial::loaded_object_placement::check(request, precision, &mut world)
 aa_spatial::loaded_object_placement::check_saved(object, precision, &mut world)
 
-This ports original 4F4590, the mandatory placement service reached by saved
+This implements 4F4590, the mandatory placement service reached by saved
 Object Init4EF6A0(NULL). check_saved supplies the actual null position/facing
 arguments and two zero words. The general wrapper also retains optional live
 vector references. Object, definition, vector and temporary-name handles are

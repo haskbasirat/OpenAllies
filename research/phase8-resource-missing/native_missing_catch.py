@@ -1,6 +1,6 @@
 """Unicorn oracle: the two caught missing-source paths of the Resource factories.
 
-Original AA.exe code only (bytes checked against the accepted v14 image):
+Reference paths with bytes checked against the accepted v14 image:
   5A80D0 KKC_NiSeqResource::GetNiSeqResource   try{5A7750(name,1)} catch(TGC_MissingResourceException&)
   59B4B0 Sound factory                           try{59B1F0(name,1)} catch(TGC_MissingResourceException&)
   59B280 KKC_AudioResource::GetDefaultResource   (reached from the 59B4B0 handler)
@@ -9,7 +9,7 @@ Static part (from the image): FuncInfo/try maps/handler types, the ThrowInfo of
 the 425210 "Unable to find" throw (TGC_MissingResourceException) and of the
 4252A0 "Not a" throw (TGC_CorruptResourceException), and the strings.
 
-Executed part: each function runs under Unicorn with explicit seams:
+The Unicorn harness exercises each function with the following seams:
   5A7750 / 59B1F0  -> return a resource pointer, or raise the C++ exception
   405D20 / 405370  -> current DataMissingResourceWarning cell (B3994C table)
   404FC0           -> recorded log call

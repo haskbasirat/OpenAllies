@@ -47,7 +47,7 @@ SOURCES = {
     "original": PE(GAME / "AA.exe", "5d2548a24f0c6597008bd6c83e88bfa64f7d1e00e8e1e7126c4e10d20d160d26"),
     "v14": PE(GAME / "reconstruction/native-game/runtime-expanded-v14/AA.exe", "3bda77d7e516121f7c8904cf73cf72a23efe04b5c1d04ef273284695c8efc5c1"),
 }
-# Selected linear windows, not claims that decompiled function bodyBytes define
+# Selected linear windows. The reported function bodyBytes need not define
 # contiguous bounds. In particular Session::OnGWorldReadyForState has EH gaps.
 WINDOWS = [
     ("load_game_task_constructor", 0x59E6F0, 0x40),

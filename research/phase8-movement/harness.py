@@ -1,6 +1,6 @@
 """Shared Unicorn harness for phase8 movement oracles.
 
-Executes UNCHANGED original AA.exe instructions. Every executed in-image
+Tests the unmodified AA.exe image. Every executed in-image
 instruction is compared with the accepted v14 executable and recorded. Only
 explicitly registered seams (allocation, world callbacks, virtual services)
 are intercepted; a seam entry address appears in the visited list but its body

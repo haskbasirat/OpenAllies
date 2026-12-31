@@ -1,6 +1,6 @@
 """Write native-route-cache-findings.json from native-route-cache.json.
 
-Static facts below were read from the original instructions (capstone over
+The static observations below come from instruction checks (Capstone over
 AA.exe, cross-checked against v14 by harness.py when executed); the case
 statistics and branch coverage are computed from the oracle fixture.
 """

@@ -1,7 +1,7 @@
 """Original signed angle with explicit incoming sticky precision-exception flag.
 
 Uses a pinned local copy of the root machine; no original source mutation. The
-original angle/CRT executes without decision hooks. Extra code hooks observe
+reference angle and CRT paths run without decision hooks. Extra hooks observe
 the CRT qword rounding branch only.
 """
 from pathlib import Path

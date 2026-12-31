@@ -1,6 +1,6 @@
-"""Execute original Animator arithmetic, Character dispatch and animation selection.
+"""Test Animator arithmetic, Character dispatch and animation selection.
 FX/scheduler/actor virtuals are explicit mutable fixture leaves; arithmetic and
-Character/selection branches execute original instructions unchanged.
+Character/selection branches run unchanged.
 """
 from pathlib import Path
 import copy,json,struct,sys,random

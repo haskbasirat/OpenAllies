@@ -64,7 +64,7 @@ GWORLD_GLOBAL = 0xB36534
 
 
 class NativeFault(Exception):
-    """The original code dereferenced null / ran off a seam (a native crash)."""
+    """The reference run crashed on a null dereference or an unhandled seam."""
 
 
 class Machine:

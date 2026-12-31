@@ -2,7 +2,7 @@
 
 This is a read-only source audit of the current Development-09 continuation.
 No SDK implementation, game files, production Rust, tests or releases were
-changed. Native addresses identify original AA.exe behavior. Decompiled files
+changed. Native addresses identify original AA.exe behavior. Pseudocode exports
 were read as leads; this audit adds no arithmetic or native execution proof.
 
 The main delay is integration of the original object's complete lifecycle,
@@ -66,7 +66,7 @@ including return codes 5, 6 and 7. Calling `SpatialPlacement::verdict` directly
 would lose behavior. Similarly, supplying a fresh-creation GACD block instead
 of the original NULL wrapper would change inputs and writebacks. The wrapper's
 own parameter order and source rereads require an instruction/oracle check;
-the exported pseudocode alone is not a completed port.
+the exported pseudocode alone does not establish an implementation.
 
 The ObjectInit trait documents **11 mandatory service groups**: snapping,
 placement, diagnostics, spatial membership, terrain height, blocking

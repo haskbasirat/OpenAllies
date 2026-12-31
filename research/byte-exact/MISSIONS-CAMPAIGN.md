@@ -6,7 +6,7 @@ the code's doc comments.
 
 ## Scripted missions
 
-The triggers run on the exact aa-triggers port over aa-play (`aa-play/src/triggers.rs`,
+aa-play runs triggers through aa-triggers (`aa-play/src/triggers.rs`,
 its module doc lists every seam). Readers:
 
 | Native | Where | State |
@@ -90,7 +90,7 @@ script's waits:
   went through the sourceless zero-health pass, which clears the damage record. Now
   `combat::script_kill`; 4D57C0's KillCreditTimeout applies to the event's attacker.
 - T 03.130, T 05.060 "finishes construction" of what a truck unpacks: the end of the unpacking
-  raises 54C050 itself (0x57634D, in code the decompiled listing cuts off at a function boundary),
+  raises 54C050 itself (0x57634D, past the function boundary where the pseudocode listing ends),
   not through 565B00. `Event::Deployed` now queues it.
 
 ### How far each mission's script goes

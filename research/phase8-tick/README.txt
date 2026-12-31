@@ -175,8 +175,8 @@ RUN
 5. AUTHORITATIVE RNG DURING A TICK
   World RNG = GWorld+0xD4 (m_rng), accessor GetRNG 0x4F02B0; primitive
   0x85D840 (cdecl, state pointer on the stack), bounded 0x40C8A0.
-  rng-sites.json: 209 direct draw sites in decompiled functions; 66 use the
-  world RNG via 0x4F02B0; 25 further call sites lie outside decompiled function
+  rng-sites.json: 209 direct draw sites in the listed functions. Of these, 66 use the
+  world RNG via 0x4F02B0. Another 25 call sites fall outside the pseudocode function
   bodies (10 of them call 0x4F02B0, including the periodic queue add
   0x50B2C0). Other RNG objects (presentation, NOT authoritative):
   [0xB3653C]+0xD4 (interface/view object, ctor 0x5CAE30, 36 sites),

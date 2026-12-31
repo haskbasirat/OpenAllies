@@ -1,7 +1,7 @@
 """Oracle producer for the arithmetic of KKC_GGroup (Source/Sim/GGroup.cpp).
 
-Runs the ORIGINAL code under Unicorn at PC53 (the simulation thread), and proves the
-executed bytes equal in the pinned v14 image:
+The Unicorn test uses PC53 (the simulation thread) and checks that the
+executed bytes match the pinned v14 image:
 
 * 0x4DD590  the robust centre of a list of things
 * 0x4DD860  a thing's offset from a centre, near or on the edge of the range

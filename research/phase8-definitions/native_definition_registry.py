@@ -1,6 +1,6 @@
 """Original AA.exe definition registry/index oracles (phase 8 definitions).
 
-Every case executes ORIGINAL instructions under Unicorn. Seams are listed per
+Unicorn exercises the reference routines in every case. Seams are listed per
 section in the fixture. Output: native-definition-registry.json.
 
 Sections

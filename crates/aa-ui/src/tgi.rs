@@ -1,7 +1,7 @@
 //! Native TGI loading for UI data: lexer, scope stack, template registry and
 //! the load-time merge of templates into nodes.
 //!
-//! Ported from AA.exe (research/phase8-ui/README.txt, "TGI semantics"):
+//! Loading rules (AA.exe reference, research/phase8-ui/README.txt, "TGI semantics"):
 //! * statement lexer `0x5BE9D0` (table 0x5BEC24): `;` or end of line ends a
 //!   statement (the rest of the line is a comment), `/*` opens a block
 //!   comment, `[` a header, `{`/`}` braces; key scan `0x5BE8A0` stops at the

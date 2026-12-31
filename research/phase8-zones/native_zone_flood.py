@@ -1,4 +1,4 @@
-"""Oracle: the ZoneSolver / flood-solver paths (original code, three precisions).
+"""Test the reference ZoneSolver and flood-solver paths at three precisions.
 
 Real solver objects are built by the original constructors: the ZoneSolver at
 GWorld+0x248 (0x5402A0: vtable 0xA36954, open list 0x53CDF0 with its native

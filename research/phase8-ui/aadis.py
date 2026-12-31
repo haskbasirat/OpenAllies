@@ -1,4 +1,4 @@
-"""Disassemble AA.exe ranges with Capstone (read-only helper).
+"""List AA.exe instructions by address range with Capstone (read-only helper).
 usage: python aadis.py <va_hex> [count|end_hex]
 """
 from pathlib import Path

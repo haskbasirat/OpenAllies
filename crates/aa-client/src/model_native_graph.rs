@@ -1,5 +1,5 @@
 //!The selected Model's source graph, built at load time from the native
-//!object graph of the same bytes (the aa-formats port of NiStream::Load,
+//!object graph of the same bytes (aa-formats handles NiStream::Load,
 //!with NiNode::LinkObject 8678D0 child re-parenting).
 //!
 //!The root is what the model loader 5A7120 takes: the stream's first

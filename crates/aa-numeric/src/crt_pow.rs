@@ -9,7 +9,7 @@
 //! tables are the original read-only data `0xAD0BA0..0xAD44C8` (SHA-256
 //! e36452f607bdaaf1093d05153d9d4dd96c8b47ed5bd046087bf4bb01ae2b8adb). Do not edit the generated part by hand; regenerate.
 //!
-//! Verified against the original code in Unicorn by
+//! Verified against the AA.exe reference in Unicorn by
 //! `research/phase8-combat/native_crt_pow.py` (SSE2 is integer/binary64
 //! arithmetic, which the emulator computes exactly).
 //!

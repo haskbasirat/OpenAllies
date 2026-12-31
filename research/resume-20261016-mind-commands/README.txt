@@ -2,7 +2,7 @@ Saved Mind command restoration -- 2026-10-16
 
 Scope
 -----
-Ported the actual saved-map actor command Load, and connected its decoded
+Implemented saved-map actor command Load and connected its decoded
 values to the existing Mind saved Load. This is restoration work; it does not
 implement a new command simulation or claim a playable battle.
 

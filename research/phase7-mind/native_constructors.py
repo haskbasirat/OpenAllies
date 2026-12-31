@@ -1,4 +1,4 @@
-"""Execute original concrete Mind constructors and retain exact initialized bytes."""
+"""Test concrete Mind constructors and retain the exact initialized bytes."""
 from pathlib import Path
 import hashlib,json,struct,sys
 HERE=Path(__file__).resolve().parent;ROOT=HERE.parents[1]

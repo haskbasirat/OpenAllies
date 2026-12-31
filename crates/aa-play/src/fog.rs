@@ -2,11 +2,11 @@
 //! zones, the actors' detection words and the detection memory (ghost
 //! records of static actors seen earlier). Owner: fog (UI developer).
 //!
-//! The fog runs on the exact port of the original (aa-zones, bound to the
-//! battle in [`crate::zones`]): the tile fog words, the detection component
-//! zones and the actor words are AA.exe's, computed with its x87 arithmetic
-//! at PC53 and its tie and order rules. This module keeps the battle-facing
-//! API (the queries the renderers, the minimap and the AI use) over it.
+//! [`crate::zones`] connects aa-zones to the battle. It computes the
+//! tile fog words, detection component zones and actor words using
+//! AA.exe's x87 arithmetic at PC53, including tie-breaking and
+//! evaluation order. This module exposes those results through the
+//! queries used by the renderers, minimap and AI.
 //!
 //! * The FogOfWar world rule (Data/Game/world_rules_aa.tgi, enum NONE 0,
 //!   EXPLORED 1 = the default, FULL 2) is GWorld `[[B39AB0]+0x108]`. At the

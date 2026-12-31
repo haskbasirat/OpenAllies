@@ -3,7 +3,7 @@ DIAGNOSTIC / UNFINISHED
 
 WHAT THIS IS
 The first playable custom battle of the Rust recreation, drawn with Bevy.
-It follows the original game's code and data closely (not byte for byte),
+It closely follows the original game's behavior and data formats (not byte for byte),
 using the original menus, HUD, maps, models, animations and rules from your
 installed game.
 

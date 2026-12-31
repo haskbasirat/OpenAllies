@@ -7,7 +7,7 @@
 //! `((y + dy) * width + x + dx) * 0x30 + base` in 32-bit wrapping
 //! arithmetic.
 
-/// `0xB322E0`: (dx, dy) per direction 0..=8 (read from AA.exe).
+/// `0xB322E0` in AA.exe: (dx, dy) per direction 0..=8.
 pub const NEIGHBOUR_DELTAS: [[i32; 2]; 9] = [
     [0, 0],
     [-1, -1],

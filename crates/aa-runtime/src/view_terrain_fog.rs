@@ -1,5 +1,5 @@
-//! Terrain fog of war: the per-TerrainBlock fog pixel grids of AA.exe
-//! (image base 0x400000), ported from the original machine code.
+//! Terrain fog of war uses a fog pixel grid per TerrainBlock.
+//! Reference addresses use the AA.exe image base 0x400000.
 //!
 //! Native owners and order (one VWorld update 0x43EC60):
 //!

@@ -1,4 +1,4 @@
-"""Class-changed record conversion oracle: the ORIGINAL AA.exe code under
+"""Class-changed record conversion test using the AA.exe image in
 Unicorn (native_machine.py; seams listed in native_machine.SEAM_DOC).
 
 Sections (written to native-conversion.json; `real` to

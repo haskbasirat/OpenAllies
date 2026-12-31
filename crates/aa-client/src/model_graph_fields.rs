@@ -1,5 +1,5 @@
 //!Native source fields of the selected NIF, computed at load time from the
-//!actual bytes by the aa-formats port of AA.exe's NiStream reader (stream
+//!actual bytes by the aa-formats NiStream reader (AA.exe stream
 //!reads, version branches and LinkObject list order). There is no
 //!precomputed sidecar: every model the scene selects gets the same projection.
 //!This is source projection only. No native processing/default-state receipt.

@@ -5,7 +5,7 @@ its frame/tick code, from AA.exe alone (SHA256 5d2548a2...0d26). Tools:
 `fpu_scan.py` -> `fpu-sites.json` (every FLDCW/FNINIT/FLDENV/FRSTOR/FXRSTOR/
 LDMXCSR/FNCLEX, every `_controlfp`/`_control87` call, every
 IDirect3D9::CreateDevice call, with direct-call reachability), pseudocode and
-disassembly. No original process was run.
+instruction listings. No original process was run.
 
 ## Verdict
 
@@ -25,7 +25,7 @@ static evidence**, with one OS-level assumption left to confirm dynamically:
 
 Recommended policy: `Precision::Double53` for the authoritative simulation
 (`World::clock_precision`, `Queues::precision`, `Driver::precision`), and
-`Precision::Single24` for presentation code ported from the main thread
+`Precision::Single24` for presentation code associated with the main thread
 (render interpolation, UI). Precision stays an explicit input everywhere until
 the dynamic check below confirms it. The oracles cover PC24, PC53 and PC64;
 the interleaving case `host_third_rate` already differs between PC24 and

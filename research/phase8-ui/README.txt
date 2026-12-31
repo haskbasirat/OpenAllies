@@ -1,16 +1,16 @@
 PHASE 8 - ORIGINAL USER-INTERFACE ENGINE (crates/aa-ui)
 =========================================================
 
-Goal: every menu, dialog and HUD screen is built from the original
-Data/UI/*.tgi files by a port of AA.exe's UI engine (TGC_Widget /
-TGC_ViewElement, .\Source\Ui\System\*.cpp), laid out exactly where the
-original puts it, and emitted as a renderer-neutral draw list.
+The goal is to build each menu, dialog and HUD screen from the original
+Data/UI/*.tgi files. AA.exe's UI engine is the layout reference (TGC_Widget /
+TGC_ViewElement, .\Source\Ui\System\*.cpp). The renderer-neutral draw list
+should place each element at the same coordinates.
 
 Status legend used below
   NATIVE-PROVEN  original x86 executed under Unicorn on generated inputs,
                  Rust replays every fixture bit-exactly (both x87 PC24/PC53)
-  PORTED         translated from the instructions/pseudocode (addresses
-                 cited in the code), not executed under an oracle
+  PORTED         The code cites addresses from the instructions or pseudocode.
+                 No oracle ran for these cases.
   SCREENSHOT     verified against qa-output/original-ui/*.png (2560x1440)
   MISSING        not ported; explicit gap
 
@@ -129,7 +129,7 @@ Paths (PORTED)
   Skins: in-game art comes from Skins/<NATION> (KKC_UI::Reskin 0x5C3DC0);
     the layer order skin > v14 loose overrides > Data.rwd is INFERRED (the
     04-ingame screenshot shows Skins/USA's control panel).
-TGI semantics (PORTED, from instructions; 0 diagnostics over all UI lists)
+TGI semantics (PORTED, instruction listing as reference; 0 diagnostics over all UI lists)
   lexer 0x5BE9D0 (key ends at '=', ';' or '/', one char skipped:
     `texture /UI/x` is texture = UI/x; `string justify ; LEFT, ...` has the
     value "LEFT, CENTER, or RIGHT"), header 0x5BC0A0 (Template/Inherit/

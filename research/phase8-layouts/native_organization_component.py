@@ -1,11 +1,11 @@
 """Original ActorData OrganizationComponent block (464BD0 466C4F..46707C)
-and the deferred element link 460000 under Unicorn.
+and the deferred element link 460000 in the Unicorn test harness.
 
 For every case the ORIGINAL 48D660 first loads the case's Property /
 GroupFormation / Formation / OrganizationLayout files exactly as in
 native_layout_data.py (same machine, same seams). Then:
 
-* fragment: the original 464BD0 code from 466C4F to 46707C runs on a
+* fragment: the test covers 466C4F through 46707C within 464BD0 using a
   fixture ActorData object (0x600 bytes, 0xA5 fill; +8 IDS, +174 = 0,
   +314 = 0x20-byte block) with EDI = the actor root node from the original
   parser, EBX = 0 and a frame whose [esp+2C] holds an empty CString; it
