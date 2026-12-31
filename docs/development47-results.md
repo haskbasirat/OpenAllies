@@ -1,6 +1,6 @@
 # OpenAllies · Battlefield detail, multiplayer and AI
 
-Development 47 preview · Windows tests, 30 December 2026
+Development 47 · Windows tests, 30 December 2026
 
 Two players who join a lobby together now get their own seats. In the failing games both guests thought they were player 3, so player 2 could never vote ready. The host now saves the lobby and the next command to process together for each new guest.
 
@@ -25,14 +25,15 @@ In three consecutive Berlin tests, a host and two guests joined with a fourth se
 | --- | --- |
 | Simultaneous joins before the fix | 3 of 3 attempts stalled |
 | Same three attempts after the fix | 3 of 3 started and stayed in sync through the test, with 457 dropped packets in total |
-| Final repeat after gameplay changes | 2,088 shared ticks per guest, 172 packets dropped, 0 scripted player orders refused |
+| Repeat after gameplay changes | 2,088 shared ticks per guest, 172 packets dropped, 0 scripted player orders refused |
+| Combined release source | 2,088 shared ticks per guest, 174 packets dropped, 129 scripted orders accepted, no synchronization failures |
 | Separate two-process test | 340 shared ticks with no mismatches |
 | Loss and reordering test | 488 packets dropped, 176 delayed, 155 orders replayed and 30 synchronization checks passed |
 | Lobby and session tests | 19 passed, including separate ready votes and country selection |
 | Map transfers | 10 passed, including loading a received scenario and retrying after a rejected download |
 | Epic Online Services | Live device sign-in and lobby search passed |
 
-The battle tests used separate processes on a single Windows PC over local UDP. The Epic test ended after the lobby search. We still need full Internet matches between separate computers, including mixed Windows, Linux and macOS games.
+The packet loss tests used separate processes on a single Windows PC over local UDP. The Windows x64 and Linux x64 downloads took turns hosting a locked Internet room on one PC. Both rejected a wrong password and accepted the corrected one. Both games stayed in sync for all 342 shared ticks with Windows hosting and 343 with Linux hosting. Linux ran under WSL. We still need full matches on separate computers and gameplay checks on macOS.
 
 ## How closely does it match the original?
 
@@ -75,4 +76,6 @@ We extended eight of those games to a limit of one simulated hour each. Every ga
 
 ## Test scope
 
-The local Windows test runs passed 425 desktop tests, 405 simulation tests, 10 AI comparison tests and 37 Epic integration unit tests. These counts exclude tests skipped by default. The live Epic check and the extended battle tests were run separately. No public builds were changed by testing.
+On the combined release source, 509 game tests, 52 launcher tests, 42 updater tests, 405 simulation tests, 155 networking tests and 10 AI comparison tests passed. The launcher-to-game graphical test and a network-dependent updater test were skipped. Six fresh recordings matched all 591 checkpoints in the viewer.
+
+OpenAllies save and resume passed. Three optional tests failed while reloading original-format .RSG saves rewritten after play. Original battle save import and export remain unavailable.

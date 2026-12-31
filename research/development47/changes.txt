@@ -14,4 +14,4 @@ Replay checks matched 5,274 of 5,274 checkpoints in four historical battles and 
 In the wider 16.1 comparison, 13 of 16 compatible films matched throughout. Three Berlin recordings still diverge.
 The AI matched 19 of 76 recorded orders exactly with the starting seeds alone. We're still working on decision timing, research choices and deployment.
 All 24 AI skirmishes repeated their sampled results with a different worker count. All eight longer games saw combat and three ended in victory within an hour.
-On Windows, three game processes stayed in sync with simulated packet loss. Epic device login and lobby search passed. Internet matches between separate machines still need verification.
+On Windows, three game processes stayed in sync with simulated packet loss. Windows and Linux also took turns hosting a locked Internet room on one PC. Both games stayed in sync for all 342 and 343 shared ticks. Internet matches between separate machines still need verification.
