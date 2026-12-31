@@ -404,7 +404,6 @@ pub enum SettingsAction {
     ToggleBloom,
     ToggleNightLights,
     ToggleRayTracing,
-    ToggleAtmosphere,
     // Audio
     ToggleUnitAck,
     ToggleEventChatSound,
@@ -576,7 +575,6 @@ fn hash_settings_sig(
     settings.bloom.hash(&mut h);
     settings.dynamic_shadows.hash(&mut h);
     settings.night_lights.hash(&mut h);
-    settings.volumetric_atmosphere.hash(&mut h);
     settings.aa_mode.hash(&mut h);
     settings.vsync.hash(&mut h);
     settings.fps_limit.hash(&mut h);
@@ -991,10 +989,6 @@ pub fn handle_settings_interactions(
                 }
                 SettingsAction::ToggleRayTracing => {
                     settings.ray_tracing_reflections = !settings.ray_tracing_reflections;
-                    dirty_visual = true;
-                }
-                SettingsAction::ToggleAtmosphere => {
-                    settings.volumetric_atmosphere = !settings.volumetric_atmosphere;
                     dirty_visual = true;
                 }
                 // Audio
@@ -1447,7 +1441,6 @@ fn columns(tab: SettingsTab, s: &VisualSettings, front: &Front, largest: f32) ->
                     switch("HDR physical bloom", s.bloom, Do::ToggleBloom),
                     switch("Night lights and headlights", s.night_lights, Do::ToggleNightLights),
                     switch("Reflections (SSR)", s.ray_tracing_reflections, Do::ToggleRayTracing),
-                    switch("Volumetric atmosphere", s.volumetric_atmosphere, Do::ToggleAtmosphere),
                 ])],
                 vec![("Advanced", vec![
                     switch("Footsteps", on("RenderDrawFootsteps"), Do::ToggleFootsteps),
@@ -1858,8 +1851,8 @@ mod tests {
             }
         }
         assert!(seen.values().all(|n| *n == 1), "{seen:?}");
-        // 54 switches, 9 lists (the three styles stand above), 15 sliders and the LAN name.
-        assert_eq!(seen.len(), 54 + 9 + 15 + 1, "{seen:?}");
+        // 53 switches, 9 lists (the three styles stand above), 15 sliders and the LAN name.
+        assert_eq!(seen.len(), 53 + 9 + 15 + 1, "{seen:?}");
     }
 
     #[test]
@@ -2001,7 +1994,6 @@ mod tests {
         src.bloom = false;
         src.night_lights = false;
         src.ray_tracing_reflections = false;
-        src.volumetric_atmosphere = false;
         src.wasd_camera_pan = false;
         src.clamp_mouse = true;
         src.modern_fov_deg = 48.0;

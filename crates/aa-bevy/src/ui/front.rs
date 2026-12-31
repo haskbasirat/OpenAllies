@@ -1863,7 +1863,6 @@ pub(crate) fn visual_to_openallies(
         bloom: vs.bloom,
         night_lights: vs.night_lights,
         ray_tracing_reflections: vs.ray_tracing_reflections,
-        volumetric_atmosphere: vs.volumetric_atmosphere,
         wasd_camera_pan: vs.wasd_camera_pan,
         clamp_mouse: vs.clamp_mouse,
         modern_fov_deg: vs.modern_fov_deg,
@@ -1918,7 +1917,6 @@ pub(crate) fn apply_openallies_to_visual(
     vs.bloom = oa.bloom;
     vs.night_lights = oa.night_lights;
     vs.ray_tracing_reflections = oa.ray_tracing_reflections;
-    vs.volumetric_atmosphere = oa.volumetric_atmosphere;
     vs.wasd_camera_pan = oa.wasd_camera_pan;
     vs.clamp_mouse = oa.clamp_mouse;
     vs.modern_fov_deg = oa.modern_fov_deg;

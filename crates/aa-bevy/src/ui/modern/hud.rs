@@ -412,7 +412,8 @@ pub fn sync_modern_hud(
     }
 
     update_minimap_frustum(&draw, &refs.frustum_segments, field::map_side(s), s.f(2.0), &mut node_q, &mut ui_tf_q);
-    update_drag_box(&mut commands, &mut refs, selecting.as_deref(), to_logical, &mut node_q);
+    let stroke = drag_stroke(window.min_element() / to_logical) * to_logical;
+    update_drag_box(&mut commands, &mut refs, selecting.as_deref(), to_logical, stroke, &mut node_q);
     // While an operation is aimed its card stays open, and says what to do next.
     let aiming = selecting.as_deref().and_then(|sel| {
         let Some(crate::ui::hud::TargetOrder::Ability(i)) = sel.armed else { return None };
@@ -787,11 +788,17 @@ fn update_minimap_frustum(
     }
 }
 
+/// Physical pixels, independent of the interface scale. The dark outer rim is half as wide.
+fn drag_stroke(short_side: f32) -> f32 {
+    (short_side / 540.0).round().clamp(2.0, 6.0)
+}
+
 fn update_drag_box(
     commands: &mut Commands,
     refs: &mut ModernHudRefs,
     selecting: Option<&Selecting>,
     to_logical: f32,
+    stroke: f32,
     node_q: &mut Query<(&mut Node, &mut Visibility)>,
 ) {
     let drag = selecting.and_then(|s| s.drag);
@@ -804,11 +811,10 @@ fn update_drag_box(
                     top: Val::Px(0.0),
                     width: Val::Px(0.0),
                     height: Val::Px(0.0),
-                    border: UiRect::all(Val::Px(1.0)),
                     ..default()
                 },
-                BackgroundColor(look::WEB.with_alpha(0.06)),
-                BorderColor::all(look::WEB),
+                BackgroundColor(Color::srgba(0.18, 0.84, 0.88, 0.07)),
+                BorderColor::all(Color::srgba(0.52, 1.0, 0.95, 0.78)),
                 Visibility::Hidden,
                 GlobalZIndex(45),
                 Pickable::IGNORE,
@@ -817,6 +823,15 @@ fn update_drag_box(
     });
     if let Ok((mut node, mut vis)) = node_q.get_mut(entity) {
         if let Some((a, b)) = drag {
+            let border = UiRect::all(Val::Px(stroke));
+            if node.border != border {
+                node.border = border;
+                commands.entity(entity).insert(Outline {
+                    width: Val::Px(stroke * 0.5),
+                    offset: Val::Px(0.0),
+                    color: Color::srgba(0.02, 0.08, 0.12, 0.68),
+                });
+            }
             let lo = a.min(b) * to_logical;
             let hi = a.max(b) * to_logical;
             node.left = Val::Px(lo.x);
@@ -1114,6 +1129,13 @@ fn battle_chat_display_text(front: &Front) -> (String, Color) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drag_outline_scales_with_resolution() {
+        assert_eq!(drag_stroke(720.0), 2.0);
+        assert_eq!(drag_stroke(1080.0), 2.0);
+        assert_eq!(drag_stroke(2160.0), 4.0);
+    }
 
     #[test]
     fn signed_rate_formats_cleanly() {

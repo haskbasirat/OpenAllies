@@ -70,7 +70,6 @@ pub const GFX_FLAG_SSAO: u32 = 1 << 2;
 pub const GFX_FLAG_BLOOM: u32 = 1 << 3;
 pub const GFX_FLAG_SOFT_SHADOWS: u32 = 1 << 4;
 pub const GFX_FLAG_NIGHT_LIGHTS: u32 = 1 << 5;
-pub const GFX_FLAG_ATMOSPHERE: u32 = 1 << 6;
 pub const GFX_FLAG_IS_NIGHT: u32 = 1 << 7;
 
 const MODERN_POST_SHADER: Handle<Shader> = uuid_handle!("c8a1f402-3e71-4b5a-9d60-112233445566");
@@ -119,7 +118,7 @@ pub struct ModernSceneGpu {
     pub camera_pos_time: [f32; 4],
     /// `rgb = physical sun tint`, `w = night_factor (0.0 day .. 1.0 deep night)`.
     pub sun_tint_night: [f32; 4],
-    /// `rgb = atmospheric horizon scattering color`, `w = haze density`.
+    /// Horizon color for water reflections and foam. The fourth lane is padding.
     pub sky_horizon: [f32; 4],
     /// `rgb = sky zenith indirect GI fill`, `w = brightness exposure multiplier`.
     pub sky_zenith: [f32; 4],
@@ -142,7 +141,7 @@ impl Default for ModernSceneGpu {
             flags: [0; 4],
             camera_pos_time: [0.0; 4],
             sun_tint_night: [1.0, 0.96, 0.88, 0.0],
-            sky_horizon: [0.58, 0.67, 0.78, 0.0020],
+            sky_horizon: [0.58, 0.67, 0.78, 0.0],
             sky_zenith: [0.24, 0.34, 0.52, 1.0],
             ground_bounce: [0.22, 0.19, 0.14, 1.5],
             material_tune: [0.24, 1.0, 1.0, 1.0],
@@ -356,9 +355,8 @@ fn is_headlight_vehicle(def: &aa_play::Def) -> bool {
         || model.contains("veh")
 }
 
-/// Compute physical atmosphere, sun tint, hemisphere sky/ground GI colors, and night factor
-/// directly from the map's current `SceneSun` (preserving distinct day/dusk/night moods!).
-pub fn atmosphere_for_sun(sun: &crate::look::SceneSun) -> (f32, [f32; 3], [f32; 3], [f32; 3], [f32; 3], f32) {
+/// Derive sunlight, reflected sky, indirect fill and night intensity from the map sun.
+pub fn lighting_for_sun(sun: &crate::look::SceneSun) -> (f32, [f32; 3], [f32; 3], [f32; 3], [f32; 3]) {
     let diff = sun.diffuse;
     let sum = (diff[0] + diff[1] + diff[2]) * sun.dimmer;
     // Axis & Allies `sun_night` uses diffuse ~ [0.4, 0.4, 0.7] (sum = 1.50, just below
@@ -380,7 +378,7 @@ pub fn atmosphere_for_sun(sun: &crate::look::SceneSun) -> (f32, [f32; 3], [f32; 
     };
     let sun_tint = lerp3(lerp3(day_sun, dusk_sun, dusk_factor), night_sun, night_factor);
 
-    // Horizon aerial scattering color & haze density.
+    // Horizon reflected by water.
     let day_horizon = [0.48, 0.60, 0.74];
     let dusk_horizon = [0.78, 0.47, 0.30];
     let night_horizon = [0.064, 0.114, 0.204];
@@ -398,8 +396,7 @@ pub fn atmosphere_for_sun(sun: &crate::look::SceneSun) -> (f32, [f32; 3], [f32; 
     let night_bounce = [0.068, 0.086, 0.135];
     let ground_bounce = lerp3(lerp3(day_bounce, dusk_bounce, dusk_factor), night_bounce, night_factor);
 
-    let haze_density = 0.00115 + dusk_factor * 0.00045 + night_factor * 0.00135;
-    (night_factor, sun_tint, sky_horizon, sky_zenith, ground_bounce, haze_density)
+    (night_factor, sun_tint, sky_horizon, sky_zenith, ground_bounce)
 }
 
 /// Build `GFX_FLAG_*` bitmask from `VisualSettings` and active night state.
@@ -422,9 +419,6 @@ pub fn build_gfx_flags(settings: &VisualSettings, is_night: bool) -> u32 {
     }
     if settings.night_lights {
         f |= GFX_FLAG_NIGHT_LIGHTS;
-    }
-    if settings.volumetric_atmosphere {
-        f |= GFX_FLAG_ATMOSPHERE;
     }
     if is_night {
         f |= GFX_FLAG_IS_NIGHT;
@@ -656,8 +650,7 @@ fn clear_modern_battle_state(
     mut scene_data: ResMut<ModernSceneData>,
     mut buffers: ResMut<Assets<ShaderBuffer>>,
 ) {
-    // The battle's haze and lights are not for what is drawn after it: the
-    // World War II campaign's map uses the same materials.
+    // The World War II map shares these materials. Clear the battle's lights before drawing it.
     scene_data.gpu = ModernSceneGpu::default();
     if let Some(mut buf) = buffers.get_mut(crate::look::CLOUD_OFFSET.id()) {
         buf.clear();
@@ -706,8 +699,8 @@ fn update_modern_scene_buffer(
         .map(|s| s.current(battle.as_deref()))
         .unwrap_or_else(|| crate::look::vars().sun);
     let is_night = crate::look::is_night();
-    let (night_factor, sun_tint, sky_horizon, sky_zenith, ground_bounce, haze_density) =
-        atmosphere_for_sun(&active_sun);
+    let (night_factor, sun_tint, sky_horizon, sky_zenith, ground_bounce) =
+        lighting_for_sun(&active_sun);
 
     let mut gpu = ModernSceneGpu::default();
     gpu.cloud_offset = [cloud_uv.x, cloud_uv.y, elapsed, night_factor];
@@ -715,7 +708,7 @@ fn update_modern_scene_buffer(
     gpu.flags = [gfx_flags, settings.graphics_preset as u32, 0, 0];
     gpu.camera_pos_time = [cam_pos.x, cam_pos.y, cam_pos.z, elapsed];
     gpu.sun_tint_night = [sun_tint[0], sun_tint[1], sun_tint[2], night_factor];
-    gpu.sky_horizon = [sky_horizon[0], sky_horizon[1], sky_horizon[2], haze_density];
+    gpu.sky_horizon = [sky_horizon[0], sky_horizon[1], sky_horizon[2], 0.0];
     gpu.sky_zenith = [
         sky_zenith[0],
         sky_zenith[1],
@@ -1939,7 +1932,6 @@ mod tests {
         assert_ne!(modern_flags & GFX_FLAG_BLOOM, 0);
         assert_ne!(modern_flags & GFX_FLAG_SOFT_SHADOWS, 0);
         assert_ne!(modern_flags & GFX_FLAG_NIGHT_LIGHTS, 0);
-        assert_ne!(modern_flags & GFX_FLAG_ATMOSPHERE, 0);
         assert_ne!(modern_flags & GFX_FLAG_IS_NIGHT, 0);
 
         s.graphics = StyleMode::Legacy;
@@ -1954,7 +1946,7 @@ mod tests {
     }
 
     #[test]
-    fn atmosphere_distinguishes_day_dusk_and_night() {
+    fn lighting_distinguishes_day_dusk_and_night() {
         let day = crate::look::SceneSun {
             direction: Vec3::new(1.0, 1.0, -2.0).normalize(),
             diffuse: [1.0, 1.0, 1.0],
@@ -1972,9 +1964,9 @@ mod tests {
             ..day.clone()
         };
 
-        let (nf_day, _, hor_day, _, _, _) = atmosphere_for_sun(&day);
-        let (nf_dusk, sun_dusk, hor_dusk, _, _, _) = atmosphere_for_sun(&dusk);
-        let (nf_night, _, hor_night, zen_night, _, _) = atmosphere_for_sun(&night);
+        let (nf_day, _, hor_day, _, _) = lighting_for_sun(&day);
+        let (nf_dusk, sun_dusk, hor_dusk, _, _) = lighting_for_sun(&dusk);
+        let (nf_night, _, hor_night, zen_night, _) = lighting_for_sun(&night);
 
         assert!(nf_day < 0.05);
         assert!(nf_night > 0.55);

@@ -65,7 +65,7 @@ impl ActorEntityMap {
     }
 
     #[inline]
-    fn get(&self, id: ActorId) -> Option<Entity> {
+    pub(crate) fn get(&self, id: ActorId) -> Option<Entity> {
         self.0.get(id as usize).copied().flatten()
     }
 }
@@ -2519,6 +2519,20 @@ pub struct ActorView {
 }
 
 impl ActorView {
+    /// The exact actor-local transform already applied to the drawn barrel.
+    /// Non-instanced models may have no part state to read it from.
+    pub(crate) fn turret_pose(&self, i: usize) -> Option<Mat4> {
+        let t = self.look.turrets.get(i)?.as_ref()?;
+        if !t.shown.is_finite() {
+            return None;
+        }
+        let tf = match self.part_states.get(*t.parts.first()?) {
+            Some(part) => part.local_tf,
+            None => t.transform(t.shown, t.shown_pitch),
+        };
+        Some(tf.to_matrix())
+    }
+
     /// A trailer has its own wheel tracks but no independent ActorView.
     pub(crate) fn trailer_track_positions(&self) -> Option<(Vec3, Vec2)> {
         Some(self.look.trailer.as_ref()?.state.track_positions())
@@ -2863,6 +2877,36 @@ fn active_building_aspect<'a>(world: &World, actor: &aa_play::Actor, fx: &'a cra
         return BuildingAspect { ids: "aspect_normal", path: normal, skin: a.skin.as_deref() };
     }
     BuildingAspect { ids: "aspect_normal", path: normal, skin: None }
+}
+
+/// A Defender assigns targets per weapon. A building's anti-air turret
+/// can be tracking a plane while the actor has no general combat target.
+fn turret_target(world: &World, actor: &aa_play::Actor, index: usize) -> Option<Vec3> {
+    let live_position = |id| world.actor(id).filter(|a| a.alive).map(|a| a.pos);
+    let combat = world.combat.actor(actor.id);
+    if let Some(c) = combat.filter(|c| !c.defender.targets.is_empty()) {
+        let weapons = &world.data.def(actor.def).weapons;
+        let mut defender_mount = false;
+        for &(weapon, target) in &c.defender.targets {
+            if weapons.get(weapon).and_then(|w| usize::try_from(w.turret).ok()) != Some(index) {
+                continue;
+            }
+            defender_mount = true;
+            if let Some(pos) = target.and_then(live_position) {
+                return Some(pos);
+            }
+        }
+        if defender_mount {
+            return None;
+        }
+    }
+    actor.combat.target.and_then(live_position).or_else(|| {
+        use aa_play::combat::tasks::Aim;
+        match combat?.aim? {
+            Aim::Actor(id) | Aim::Repair(id) => live_position(id),
+            Aim::Point(p) => Some(p.extend(world.map.height_at(p))),
+        }
+    })
 }
 
 /// Once the effect tables are loaded: the view data of a drawn actor
@@ -3830,20 +3874,17 @@ pub fn sync_actors(
             let tdefs = &world.data.def(actor.def).turrets;
             for (i, t) in view.look.turrets.iter_mut().enumerate() {
                 let Some(t) = t else { continue };
-                let rel = view::turret_turn(world, actor.id, i, alpha).unwrap_or(0.0);
+                let yaw = view::turret_turn(world, actor.id, i).unwrap_or(0.0);
+                let rel = t.sample_turn(world.tick, yaw, alpha);
+                let target = turret_target(world, actor, i);
                 if let Some(td) = tdefs.get(i) {
-                    // The pitch toward the combat target from the turret's pivot.
-                    let want = actor.combat.target.and_then(|tg| world.actors.get(tg as usize)).map(|tg| {
-                        let pivot = model.transform_point3(t.pivot());
-                        let d = tg.pos - pivot;
-                        d.z.atan2(d.truncate().length().max(1e-4))
-                    });
+                    let want = target.map(|pos| t.pitch_to(model, pos));
                     t.step_pitch(td, want, frame_dt);
                 }
                 let pitch_moved = (t.pitch - t.shown_pitch).abs() > 1e-4;
-                if log_now && actor.combat.target.is_some() {
-                    let target = actor.combat.target.and_then(|t| world.actors.get(t as usize)).map(|t| t.pos.truncate() - actor.pos.truncate());
-                    let want = target.map(|d| (d.y.atan2(d.x) - actor.facing).to_degrees().rem_euclid(360.0));
+                if log_now && let Some(pos) = target {
+                    let d = pos.truncate() - actor.pos.truncate();
+                    let want = (d.y.atan2(d.x) - actor.facing).to_degrees().rem_euclid(360.0);
                     info!("turret: actor {} {} turret {i} at {:.1} deg from the hull, target at {:?} deg, {:?}", actor.id, world.data.def(actor.def).id, rel.to_degrees().rem_euclid(360.0), want, actor.activity);
                 }
                 if (rel - t.shown).abs() > 1e-4 || t.shown.is_nan() || pitch_moved {
@@ -4548,6 +4589,26 @@ mod blend_tests {
         let mut world = World::empty(Arc::new(data), Default::default(), 1);
         world.spawn_actor(0, None, Vec3::ZERO, 0.0);
         world
+    }
+
+    #[test]
+    fn turret_pitch_uses_the_defender_weapon_target_for_each_mount() {
+        let weapon = |turret| aa_play::data::Weapon { defender: true, turret, ..Default::default() };
+        let mut world = actor_world(aa_play::Def {
+            weapons: vec![weapon(-1), weapon(1), weapon(0), weapon(1)], ..Default::default()
+        });
+        let air = Vec3::new(8.0, 16.0, 25.0);
+        let ground = Vec3::new(4.0, 3.0, 0.0);
+        let plane = world.spawn_actor(0, None, air, 0.0);
+        let tank = world.spawn_actor(0, None, ground, 0.0);
+        world.combat.actors[0].defender.targets = vec![(1, None), (2, Some(tank)), (3, Some(plane))];
+        assert_eq!(turret_target(&world, &world.actors[0], 1), Some(air));
+        world.actors[0].combat.target = Some(tank);
+        assert_eq!(turret_target(&world, &world.actors[0], 0), Some(ground));
+        assert_eq!(turret_target(&world, &world.actors[0], 1), Some(air));
+        assert_eq!(turret_target(&world, &world.actors[0], 2), Some(ground));
+        world.actors[plane as usize].removed = true;
+        assert_eq!(turret_target(&world, &world.actors[0], 1), None);
     }
 
     #[test]

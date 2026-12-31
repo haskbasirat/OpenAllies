@@ -181,8 +181,7 @@ impl OpenAlliesAaMode {
     }
 }
 
-/// All 20 OpenAllies visual, display, camera, graphics, and UI settings exposed
-/// through 100% native Legacy `.tgi` widgets in `OptionsDialog`.
+/// OpenAllies settings shown by the native Legacy widgets in `OptionsDialog`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OpenAlliesSettings {
     pub ui: OpenAlliesStyle,
@@ -200,7 +199,6 @@ pub struct OpenAlliesSettings {
     pub bloom: bool,
     pub night_lights: bool,
     pub ray_tracing_reflections: bool,
-    pub volumetric_atmosphere: bool,
     pub wasd_camera_pan: bool,
     pub clamp_mouse: bool,
     pub modern_fov_deg: f32,
@@ -225,7 +223,6 @@ impl Default for OpenAlliesSettings {
             bloom: true,
             night_lights: true,
             ray_tracing_reflections: true,
-            volumetric_atmosphere: true,
             wasd_camera_pan: true,
             clamp_mouse: false,
             modern_fov_deg: 40.0,
@@ -256,7 +253,6 @@ impl OpenAlliesSettings {
                 self.bloom = false;
                 self.dynamic_shadows = true;
                 self.night_lights = true;
-                self.volumetric_atmosphere = false;
                 self.aa_mode = OpenAlliesAaMode::Off;
             }
             OpenAlliesQuality::Medium => {
@@ -265,7 +261,6 @@ impl OpenAlliesSettings {
                 self.bloom = true;
                 self.dynamic_shadows = true;
                 self.night_lights = true;
-                self.volumetric_atmosphere = true;
                 self.aa_mode = OpenAlliesAaMode::Fxaa;
             }
             OpenAlliesQuality::High | OpenAlliesQuality::Ultra => {
@@ -274,7 +269,6 @@ impl OpenAlliesSettings {
                 self.bloom = true;
                 self.dynamic_shadows = true;
                 self.night_lights = true;
-                self.volumetric_atmosphere = true;
                 self.aa_mode = OpenAlliesAaMode::Smaa;
             }
         }
@@ -445,7 +439,6 @@ const OA_SSAO_TOGGLE: &str = "VideoPage/OpenAlliesOptionsPanel/ToggleOaSsao";
 const OA_BLOOM_TOGGLE: &str = "VideoPage/OpenAlliesOptionsPanel/ToggleOaBloom";
 const OA_NIGHT_LIGHTS_TOGGLE: &str = "VideoPage/OpenAlliesOptionsPanel/ToggleOaNightLights";
 const OA_REFLECTIONS_TOGGLE: &str = "VideoPage/OpenAlliesOptionsPanel/ToggleOaReflections";
-const OA_ATMOSPHERE_TOGGLE: &str = "VideoPage/OpenAlliesOptionsPanel/ToggleOaAtmosphere";
 const OA_UI_SCALE_SLIDER: &str = "GamePlayPage/OpenAlliesGameplayPanel/OaUiScaleSlider";
 const OA_WASD_PAN_TOGGLE: &str = "GamePlayPage/OpenAlliesGameplayPanel/ToggleOaWasdCameraPan";
 const OA_CLAMP_MOUSE_TOGGLE: &str = "GamePlayPage/OpenAlliesGameplayPanel/ToggleOaClampMouse";
@@ -823,7 +816,7 @@ impl Options {
     }
 
     /// Clone authentic loaded `.tgi` widgets from `OptionsDialog` (titles, silver-framed
-    /// dropdowns, mechanical lever toggles, and advanced sliders) and mount all 22 OpenAllies
+    /// dropdowns, mechanical lever toggles, and advanced sliders) and mount the OpenAllies
     /// controls cleanly into the empty metal bays of `VideoPage` and `GamePlayPage`.
     fn inject_openallies_widgets(dlg: &mut Widget) {
         let Some(title_proto) = dlg.find("VideoPage/BasicTitle").cloned() else { return };
@@ -1170,7 +1163,7 @@ impl Options {
                 10.0,
             ));
 
-            // Bay 6 (Bottom-Right, "Modern FX"): all 6 Modern HDR/PBR feature toggles (y = 368..568)
+            // Bay 6 (bottom right) holds the Modern graphics controls.
             widgets.push(make_toggle(
                 "ToggleOaDynamicShadows",
                 "Dynamic Soft Shadows",
@@ -1211,20 +1204,12 @@ impl Options {
                 598,
                 504,
             ));
-            widgets.push(make_toggle(
-                "ToggleOaAtmosphere",
-                "Volumetric Atmosphere",
-                "OptionsOaChanged",
-                "Enable aerial perspective haze, sun scattering, and atmospheric depth.",
-                598,
-                538,
-            ));
 
             let oa_panel = make_container_panel("OpenAlliesOptionsPanel", threshold, view_children, widgets);
             video.add_child(oa_panel);
             video.add_child(make_title("OpenAlliesTitle", "OpenAllies", 645, 51));
             video.add_child(make_title("OpenAlliesDisplayTitle", "Display", 354, 316));
-            video.add_child(make_title("OpenAlliesFxTitle", "Modern FX", 645, 316));
+            video.add_child(make_title("OpenAlliesFxTitle", "Graphics", 645, 316));
         }
 
         // ---- GamePlayPage: place UI Scale in empty lower UI bay and Camera/Input extras in empty lower Auxiliaries bay ----
@@ -1936,7 +1921,6 @@ impl Options {
         Self::set_toggle(ui, OA_BLOOM_TOGGLE, s.bloom);
         Self::set_toggle(ui, OA_NIGHT_LIGHTS_TOGGLE, s.night_lights);
         Self::set_toggle(ui, OA_REFLECTIONS_TOGGLE, s.ray_tracing_reflections);
-        Self::set_toggle(ui, OA_ATMOSPHERE_TOGGLE, s.volumetric_atmosphere);
         ui.slider_set_value(
             &p(OA_UI_SCALE_SLIDER),
             (s.ui_scale * 100.0).clamp(OA_UI_SCALE_PCT_RANGE.0, OA_UI_SCALE_PCT_RANGE.1),
@@ -2003,9 +1987,6 @@ impl Options {
         }
         if ui.widget(&p(OA_REFLECTIONS_TOGGLE)).is_some() {
             s.ray_tracing_reflections = Self::toggle_on(ui, OA_REFLECTIONS_TOGGLE);
-        }
-        if ui.widget(&p(OA_ATMOSPHERE_TOGGLE)).is_some() {
-            s.volumetric_atmosphere = Self::toggle_on(ui, OA_ATMOSPHERE_TOGGLE);
         }
         if let Some(v) = ui.slider_value(&p(OA_UI_SCALE_SLIDER)) {
             s.ui_scale = (v / 100.0).clamp(OA_UI_SCALE_PCT_RANGE.0 / 100.0, OA_UI_SCALE_PCT_RANGE.1 / 100.0);
@@ -2243,7 +2224,6 @@ impl Options {
                     Self::set_toggle(ui, OA_BLOOM_TOGGLE, next.bloom);
                     Self::set_toggle(ui, OA_NIGHT_LIGHTS_TOGGLE, next.night_lights);
                     Self::set_toggle(ui, OA_REFLECTIONS_TOGGLE, next.ray_tracing_reflections);
-                    Self::set_toggle(ui, OA_ATMOSPHERE_TOGGLE, next.volumetric_atmosphere);
                     self.openallies = next;
                     self.queue_oa_preview();
                 }
@@ -2380,7 +2360,7 @@ mod tests {
     }
 
     #[test]
-    fn all_22_native_openallies_widgets_load_non_overlapping_above_footer_and_untruncated() {
+    fn native_openallies_widgets_load_non_overlapping_above_footer_and_untruncated() {
         for (sw, sh) in [(1024, 768), (1600, 900), (1920, 1080)] {
             let Some(mut ui) = make_ui(sw, sh) else { return };
             let mut opts = Options::new(&mut ui);
@@ -2418,7 +2398,7 @@ mod tests {
             // Bottom metal shelf top sits at y=655/768 (~85.3%); keep every control strictly above 86%.
             let max_allowed_b = (sh as f32 * 0.86).min(footer_top - 4.0);
 
-            // Verify VideoPage native titles + all 18 VideoPage OpenAllies widgets
+            // Verify the native titles and OpenAllies widgets on the Video tab.
             assert!(ui.widget(&p(OA_VIDEO_PANEL)).is_some());
             for title in [
                 "VideoPage/OpenAlliesTitle",
@@ -2449,7 +2429,6 @@ mod tests {
                 OA_BLOOM_TOGGLE,
                 OA_NIGHT_LIGHTS_TOGGLE,
                 OA_REFLECTIONS_TOGGLE,
-                OA_ATMOSPHERE_TOGGLE,
             ];
             let mut video_rects: Vec<(&str, Rect)> = Vec::new();
             for &rel in &video_widgets {
@@ -2509,8 +2488,8 @@ mod tests {
             let last_video_idx = dl
                 .commands
                 .iter()
-                .rposition(|c| c.widget.contains("ToggleOaAtmosphere"))
-                .expect("ToggleOaAtmosphere missing from draw list");
+                .rposition(|c| c.widget.contains("ToggleOaReflections"))
+                .expect("ToggleOaReflections missing from draw list");
             assert!(last_lb_idx > last_video_idx, "dropdown popup must draw on top of all bay controls");
             ui.dropdown_close(&p(OA_STYLE_PRESET_DD));
 
@@ -2565,7 +2544,6 @@ mod tests {
                 "HDR Physical Bloom",
                 "Night Lights & Headlights",
                 "Reflections (SSR)",
-                "Volumetric Atmosphere",
                 "WASD Camera Pan",
                 "Clamp Mouse",
             ] {
@@ -2660,7 +2638,6 @@ mod tests {
             bloom: true,
             night_lights: false,
             ray_tracing_reflections: true,
-            volumetric_atmosphere: false,
             wasd_camera_pan: false,
             clamp_mouse: true,
             modern_fov_deg: 46.0,
@@ -2670,7 +2647,7 @@ mod tests {
         opts.show(&mut ui, "Video");
         ui.update(100);
 
-        // Initial read matches all 22 controls
+        // Initial read matches all controls.
         assert_eq!(Options::dropdown_param(&ui, OA_STYLE_PRESET_DD).as_deref(), Some("legacy"));
         assert_eq!(Options::dropdown_param(&ui, OA_UI_MODE_DD).as_deref(), Some("legacy"));
         assert_eq!(Options::dropdown_param(&ui, OA_GRAPHICS_MODE_DD).as_deref(), Some("legacy"));
@@ -2688,7 +2665,6 @@ mod tests {
         assert!(Options::toggle_on(&ui, OA_BLOOM_TOGGLE));
         assert!(!Options::toggle_on(&ui, OA_NIGHT_LIGHTS_TOGGLE));
         assert!(Options::toggle_on(&ui, OA_REFLECTIONS_TOGGLE));
-        assert!(!Options::toggle_on(&ui, OA_ATMOSPHERE_TOGGLE));
         assert_eq!(ui.slider_value(&p(OA_UI_SCALE_SLIDER)), Some(120.0));
         assert!(!Options::toggle_on(&ui, OA_WASD_PAN_TOGGLE));
         assert!(Options::toggle_on(&ui, OA_CLAMP_MOUSE_TOGGLE));
@@ -2729,7 +2705,6 @@ mod tests {
         assert!(!Options::toggle_on(&ui, OA_BLOOM_TOGGLE));
         assert!(Options::toggle_on(&ui, OA_NIGHT_LIGHTS_TOGGLE));
         assert!(!Options::toggle_on(&ui, OA_REFLECTIONS_TOGGLE));
-        assert!(!Options::toggle_on(&ui, OA_ATMOSPHERE_TOGGLE));
 
         // 4) Slider value updates Brightness / Modern FOV / UI Scale
         opts.value(&p(OA_BRIGHTNESS_SLIDER), 130.0).unwrap();

@@ -1662,6 +1662,8 @@ struct Frame<'a> {
     /// so convert a transform to a matrix only when an effect requests it.
     drawn: &'a [(u64, Transform)],
     drawn_gen: u64,
+    /// Delta actually applied to the barrel this frame, sampled when a socket is used.
+    turret_pose: &'a dyn Fn(ActorId, usize) -> Option<Mat4>,
     local: u32,
     /// Whose supply the player may know, by kingdom (`Battle::knows_supply`).
     supply_told: Vec<bool>,
@@ -1765,9 +1767,18 @@ impl FxState {
                     if !source.under(name, tnode) {
                         continue;
                     }
-                    let (Some(g), Some(rel)) = (source.node(tnode, actor, a.activity, a.activity_since, frame.world.time, death), view::turret_turn(frame.world, actor, i, 1.0)) else { continue };
-                    let c = view::to_render_basis();
-                    m = g * (c * Mat4::from_rotation_z(rel) * c.inverse()) * g.inverse() * m;
+                    // The muzzle dummy is in bind space. Apply exactly the same model-local
+                    // transform as the drawn barrel, including elevation and interpolated yaw.
+                    if let Some(pose) = (frame.turret_pose)(actor, i) {
+                        m = pose * m;
+                    } else if let (Some(g), Some(rel)) = (
+                        source.node(tnode, actor, a.activity, a.activity_since, frame.world.time, death),
+                        view::turret_turn(frame.world, actor, i),
+                    ) {
+                        // The actor may not have drawn any parts yet (e.g. off screen).
+                        let c = view::to_render_basis();
+                        m = g * (c * Mat4::from_rotation_z(rel) * c.inverse()) * g.inverse() * m;
+                    }
                 }
                 base * m
             }
@@ -4290,7 +4301,7 @@ fn run(
     mut stats: ResMut<FxStats>,
     cameras: Query<(&GlobalTransform, &crate::camera::NativeCamera, Option<&Frustum>, Option<&Projection>)>,
     windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
-    drawn: Query<(&ActorView, &Transform)>,
+    (drawn, actor_map): (Query<(&ActorView, &Transform)>, Res<crate::battle_view::ActorEntityMap>),
     mut transforms: Query<(&mut Transform, Option<&mut Mesh3d>), Without<ActorView>>,
     (mut meshes, mut materials, mut images): (
         ResMut<Assets<Mesh>>,
@@ -4359,6 +4370,10 @@ fn run(
         surface: terrain.as_deref().and_then(|q| q.surface.as_ref()),
         drawn: drawn_map,
         drawn_gen: dgen,
+        turret_pose: &|id, i| {
+            let (view, _) = drawn.get(actor_map.get(id)?).ok()?;
+            view.turret_pose(i)
+        },
         local: battle.local,
         supply_told: battle.world.kingdoms.iter().map(|k| battle.knows_supply(Some(k.id))).collect(),
     };

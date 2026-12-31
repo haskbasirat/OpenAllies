@@ -3,7 +3,7 @@
 // `(modern.flags.x & GFX_FLAG_MODERN) == 0u`, and activates Unreal-grade
 // Modern PBR (micro-normals, Cook-Torrance GGX, Fresnel sky reflections,
 // hemisphere GI, soft shadows, dynamic point/spot lights, realistic animated
-// water, aerial perspective haze, and HDR bloom emissives) when enabled.
+// water, and HDR bloom emissives) when enabled.
 import bevy_pbr::render::{
     pbr_fragment::{pbr_input_from_standard_material, pbr_input_from_vertex_output},
     pbr_bindings,
@@ -20,7 +20,6 @@ const GFX_FLAG_MODERN: u32 = 1u << 0u;
 const GFX_FLAG_REFLECTIONS: u32 = 1u << 1u;
 const GFX_FLAG_SOFT_SHADOWS: u32 = 1u << 4u;
 const GFX_FLAG_NIGHT_LIGHTS: u32 = 1u << 5u;
-const GFX_FLAG_ATMOSPHERE: u32 = 1u << 6u;
 const PI: f32 = 3.14159265;
 
 struct Look {
@@ -366,8 +365,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
                 let refl = reflect(-v, n_w);
                 let sky = mix(modern.sky_horizon.rgb, modern.sky_zenith.rgb, clamp(refl.y, 0.0, 1.0));
                 let fresnel = 0.047 + 0.87 * pow(1.0 - ndv, 3.6);
-                let visibility = cloud_light(in.world_position.xyz) * lit_shadow;
-                let sun_rad = to_linear(clamp(sun_diffuse, vec3<f32>(0.0), vec3<f32>(1.0))) * modern.sun_tint_night.rgb * visibility;
+                let sun_rad = to_linear(clamp(sun_diffuse, vec3<f32>(0.0), vec3<f32>(1.0))) * modern.sun_tint_night.rgb * lit_shadow;
                 let sun_glint = ggx_brdf(n_w, v, to_sun, vec3<f32>(0.024), 0.21);
                 // The bright band around the horizon breaks into small
                 // glints where a crest turns toward the sky.
@@ -382,7 +380,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
                 let foam = foam_band * smoothstep(-0.01, 0.15, n_w.z + base_luma * 0.10) * 0.42;
                 let ambient_w = water_body * (modern.sky_zenith.rgb * 0.78 + sun_rad * ndl * 0.86);
                 let scatter = mix(ambient_w, sky, fresnel) + dyn_water + glint * sun_rad * ndl;
-                let hdr = aerial_light(scatter + foam * sky, in.world_position.xyz, v, to_sun, cam_dist);
+                let hdr = scatter + foam * sky;
                 let fog_lin = to_linear(vec3<f32>(fog_keep));
                 let edge = smoothstep(0.0, 0.28, depth_m + n_w.z * 0.18);
                 let water_a = edge * clamp(0.42 + body_t * 0.60 + fresnel * 0.24, 0.0, 0.985);
@@ -422,11 +420,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             // Apply `lirp` tint (flashes, selection/damage highlights) in linear space.
             if look.lirp.a > 0.001 {
                 hdr = mix(hdr, to_linear(look.lirp.rgb) * 1.4, look.lirp.a);
-            }
-
-            // Atmospheric aerial perspective haze + subtle Mie forward sun scattering.
-            if !is_add {
-                hdr = aerial_light(hdr, in.world_position.xyz, v, to_sun, cam_dist);
             }
 
             let fog_lin = to_linear(vec3<f32>(fog_keep));

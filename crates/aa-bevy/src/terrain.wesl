@@ -1,8 +1,8 @@
 // Lean terrain shader using up to two Texture2DArrays for diffuse tiles
 // (bit 31 of `layer` selects array B). Preserves exact D3D9 lighting in Legacy
 // mode and upgrades to Modern PBR micro-normals, hemisphere GI, soft shadows,
-// dynamic point/spot lights (lampposts, headlights, fires, explosions), and
-// atmospheric aerial perspective when `(modern.flags.x & GFX_FLAG_MODERN) != 0u`.
+// and dynamic point/spot lights (lampposts, headlights, fires, explosions)
+// when `(modern.flags.x & GFX_FLAG_MODERN) != 0u`.
 import bevy_pbr::render::{
     mesh_functions,
     mesh_view_bindings as view_bindings,
@@ -14,7 +14,6 @@ import bevy_pbr::render::{
 const GFX_FLAG_MODERN: u32 = 1u << 0u;
 const GFX_FLAG_SOFT_SHADOWS: u32 = 1u << 4u;
 const GFX_FLAG_NIGHT_LIGHTS: u32 = 1u << 5u;
-const GFX_FLAG_ATMOSPHERE: u32 = 1u << 6u;
 const PI: f32 = 3.14159265;
 
 struct TerrainParams {
@@ -417,7 +416,7 @@ fn fragment(in: TerrainVertexOutput) -> @location(0) vec4<f32> {
         let dry_rough = 0.84 + 0.07 * meadow - 0.14 * snow - 0.07 * sand;
         let rough = clamp(mix(dry_rough, 0.38, wetness) + relief * 0.1 - (surf_luma - 0.5) * 0.11, 0.32, 0.96);
 
-        let sun_rad = to_linear(clamp(sun_diffuse, vec3<f32>(0.0), vec3<f32>(1.0))) * modern.sun_tint_night.rgb * (3.55 - night_f * 1.86) * cloud_light(in.world_position.xyz);
+        let sun_rad = to_linear(clamp(sun_diffuse, vec3<f32>(0.0), vec3<f32>(1.0))) * modern.sun_tint_night.rgb * (3.55 - night_f * 1.86);
         let ndl = max(dot(n, to_sun), 0.0);
         let soft_vis = select(select(1.0, 0.0, lit_shadow < 0.5), clamp(lit_shadow, 0.0, 1.0), (modern.flags.x & GFX_FLAG_SOFT_SHADOWS) != 0u);
         let shadow_tint = mix(vec3<f32>(0.06, 0.09, 0.14), vec3<f32>(1.0), soft_vis);
@@ -435,7 +434,7 @@ fn fragment(in: TerrainVertexOutput) -> @location(0) vec4<f32> {
         let grazing = 1.0 - clamp(dot(n, v), 0.0, 1.0);
         let film = wetness * (0.034 + 0.32 * grazing * grazing * grazing);
         let reflected = modern.sky_zenith.rgb * film * (0.54 + 0.46 * soft_vis);
-        let hdr = aerial_light(direct + indirect + reflected + dyn_lights, in.world_position.xyz, v, to_sun, cam_dist);
+        let hdr = direct + indirect + reflected + dyn_lights;
 
         let fog_lin = to_linear(vec3<f32>(fog_keep));
         return vec4<f32>(hdr * fog_lin, select(1.0, base.a, params.flags.x > 0.5));

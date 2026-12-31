@@ -302,6 +302,7 @@ pub struct TurretView {
     a: Mat4,
     a_inv: Mat4,
     r0t: Mat4,
+    turn: TurretTurn,
     /// The turn last applied (radians from the hull's forward).
     pub shown: f32,
     /// The view's own pitch (453130: toward the target inside the pitch
@@ -310,16 +311,53 @@ pub struct TurretView {
     pub shown_pitch: f32,
 }
 
+/// Performer.prev is the start of its last *turn*, which can be several
+/// ticks old during recharge or the wait before a reset. Interpolate the
+/// yaw observed on consecutive simulation ticks, never the previous frame.
+#[derive(Default)]
+struct TurretTurn {
+    tick: Option<u64>,
+    end: f32,
+    delta: f32,
+}
+
+impl TurretTurn {
+    fn sample(&mut self, tick: u64, yaw: f32, alpha: f32) -> f32 {
+        if self.tick != Some(tick) {
+            // On first sight or after culling, do not sweep through missed turns.
+            self.delta = if self.tick.is_some_and(|last| last.checked_add(1) == Some(tick)) && yaw != self.end {
+                let turn = (yaw - self.end).rem_euclid(std::f32::consts::TAU);
+                if turn > std::f32::consts::PI { turn - std::f32::consts::TAU } else { turn }
+            } else {
+                0.0
+            };
+            self.tick = Some(tick);
+            self.end = yaw;
+        }
+        self.end - (1.0 - alpha) * self.delta
+    }
+}
+
 impl TurretView {
     pub fn new(info: &ModelInfo, node: &str) -> Option<Self> {
         let b = info.nodes.get(node)?;
         let parts: Vec<usize> = info.parts.iter().enumerate().filter(|(_, p)| p.path.iter().any(|n| n == node)).map(|(i, _)| i).collect();
-        (!parts.is_empty()).then(|| TurretView { node: node.to_owned(), parts, a: b.pivot, a_inv: b.pivot.inverse(), r0t: Mat4::from_mat3(b.r0.transpose()), shown: f32::NAN, pitch: 0.0, shown_pitch: 0.0 })
+        (!parts.is_empty()).then(|| TurretView {
+            node: node.to_owned(), parts, a: b.pivot, a_inv: b.pivot.inverse(), r0t: Mat4::from_mat3(b.r0.transpose()),
+            turn: TurretTurn::default(), shown: f32::NAN, pitch: 0.0, shown_pitch: 0.0,
+        })
     }
 
-    /// The turret node's pivot in model space (native frame).
-    pub fn pivot(&self) -> Vec3 {
-        self.a.w_axis.truncate()
+    pub fn sample_turn(&mut self, tick: u64, yaw: f32, alpha: f32) -> f32 {
+        self.turn.sample(tick, yaw, alpha)
+    }
+
+    /// Aim in the turret parent's frame, so the hull's slope is not
+    /// added a second time to the barrel's elevation.
+    pub fn pitch_to(&self, model: Mat4, target: Vec3) -> f32 {
+        let delta = target - model.transform_point3(self.a.w_axis.truncate());
+        let local = self.a_inv.transform_vector3(Mat3::from_mat4(model).transpose() * delta);
+        local.z.atan2(local.truncate().length().max(1e-4))
     }
 
     /// The parts' transform (actor-local render space) for a turn of `rel`
@@ -342,12 +380,53 @@ impl TurretView {
     }
 }
 
-/// The turn of turret `i` from the hull's forward (radians, counter-
-/// clockwise) the view draws: the sim's turret yaw interpolated between the
-/// last two ticks (453130), plus pi/2.
-pub fn turret_turn(world: &aa_play::World, actor: aa_play::ActorId, i: usize, alpha: f32) -> Option<f32> {
+/// Current turret turn relative to hull forward (counter-clockwise radians).
+pub fn turret_turn(world: &aa_play::World, actor: aa_play::ActorId, i: usize) -> Option<f32> {
     let s = world.combat.actor(actor)?.turrets.get(i)?;
-    Some(s.yaw * alpha + (1.0 - alpha) * s.prev + std::f32::consts::FRAC_PI_2)
+    Some(s.yaw + std::f32::consts::FRAC_PI_2)
+}
+
+#[cfg(test)]
+mod turret_tests {
+    use super::*;
+
+    #[test]
+    fn turret_holds_after_a_turn_without_replaying_the_last_step() {
+        let mut turn = TurretTurn::default();
+        assert_eq!(turn.sample(7, 1.0, 0.0), 1.0);
+        assert_eq!(turn.sample(8, 1.5, 0.25), 1.125);
+        assert_eq!(turn.sample(8, 1.5, 0.75), 1.375);
+        for tick in 9..16 {
+            for alpha in [0.0, 0.25, 0.75, 1.0] {
+                assert_eq!(turn.sample(tick, 1.5, alpha), 1.5);
+            }
+        }
+        assert_eq!(turn.sample(40, 3.0, 0.2), 3.0, "re-entry after culling");
+        assert_eq!(turn.sample(0, 0.0, 0.2), 0.0, "rewind");
+    }
+
+    #[test]
+    fn turret_crosses_zero_by_the_short_arc_both_ways() {
+        let mut turn = TurretTurn::default();
+        let left = std::f32::consts::TAU - 0.1;
+        turn.sample(0, left, 1.0);
+        for (tick, yaw) in [(1, 0.1), (2, left)] {
+            let middle = turn.sample(tick, yaw, 0.5);
+            assert!(Vec2::from_angle(middle).distance(Vec2::X) < 1e-5);
+        }
+    }
+
+    #[test]
+    fn turret_elevation_is_relative_to_the_mount() {
+        let mut info = ModelInfo::default();
+        let pivot = Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0));
+        info.nodes.insert("gun".into(), NodeBind { pivot, r0: Mat3::IDENTITY, global: pivot });
+        info.parts.push(PartInfo { path: vec!["gun".into()], ..Default::default() });
+        let gun = TurretView::new(&info, "gun").unwrap();
+        let hull = Mat4::from_rotation_translation(Quat::from_rotation_x(0.3), Vec3::splat(9.0));
+        let aircraft = (hull * pivot).transform_point3(Vec3::new(0.0, -10.0, 10.0));
+        assert!((gun.pitch_to(hull, aircraft) - std::f32::consts::FRAC_PI_4).abs() < 1e-5);
+    }
 }
 
 impl Running {

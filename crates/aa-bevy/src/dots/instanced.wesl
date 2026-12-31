@@ -3,7 +3,7 @@
 // (`(modern.flags.x & GFX_FLAG_MODERN) == 0u`) and Unreal-level Modern PBR mode
 // (micro-normals, Cook-Torrance GGX, metallic sheen, hemisphere GI, soft 9-tap
 // Vogel-disk PCF cascaded shadows, real-time 64 point + 32 spot dynamic lights,
-// aerial perspective haze, and HDR emissive bloom!).
+// and HDR emissive bloom).
 
 @if(BINDLESS_TEXTURES)
 enable wgpu_binding_array;
@@ -21,7 +21,6 @@ const NO_TEXTURE: u32 = 0xffffffffu;
 const GFX_FLAG_MODERN: u32 = 1u << 0u;
 const GFX_FLAG_SOFT_SHADOWS: u32 = 1u << 4u;
 const GFX_FLAG_NIGHT_LIGHTS: u32 = 1u << 5u;
-const GFX_FLAG_ATMOSPHERE: u32 = 1u << 6u;
 const PI: f32 = 3.14159265;
 
 struct CascadeGpuData {
@@ -505,10 +504,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @locatio
         );
         if inst.tint_lirp.a > 0.001 {
             hdr = mix(hdr, to_linear(inst.tint_lirp.rgb) * 1.4, inst.tint_lirp.a);
-        }
-
-        if !is_additive {
-            hdr = aerial_light(hdr, in.world_position, v, to_sun, cam_dist);
         }
 
         let fog_lin = to_linear(vec3<f32>(fog_keep));

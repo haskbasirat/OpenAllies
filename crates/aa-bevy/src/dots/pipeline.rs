@@ -56,7 +56,7 @@ pub fn register_shaders(app: &mut App) {
     );
     let _ = shaders.insert(
         DOTS_INSTANCED_SHADER.id(),
-        Shader::from_wesl(concat!(include_str!("instanced.wesl"), "\n", include_str!("../atmosphere.wesl"), "\n", include_str!("../look/surface.wesl")), "aa_bevy/dots/instanced.wesl"),
+        Shader::from_wesl(concat!(include_str!("instanced.wesl"), "\n", include_str!("../look/surface.wesl")), "aa_bevy/dots/instanced.wesl"),
     );
     let _ = shaders.insert(
         DOTS_PREPASS_SHADER.id(),

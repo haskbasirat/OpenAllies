@@ -1,0 +1,5 @@
+Turrets follow their targets smoothly and hold their aim between shots.
+Anti-aircraft guns track their own targets. Barrels account for slopes, and muzzle flashes follow the barrel tips as they move.
+Modern troop selection has a subtle mint tint and a two-tone outline that scales with screen resolution. Legacy keeps the original translucent blue box.
+Modern graphics no longer add distance haze or drifting cloud shadows. Night lighting, headlights, reflections and fog of war remain.
+The Volumetric Atmosphere option is gone from both settings menus. Existing settings files still load.

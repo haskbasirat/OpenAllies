@@ -27,7 +27,7 @@ pub(crate) mod ground_shadow;
 mod wind;
 use breakables::clear_doodads;
 
-pub const TITLE: &str = "OpenAllies - Development 47";
+pub const TITLE: &str = "OpenAllies - Development 48";
 /// Team colours mixed into team-masked textures: the direct start's player
 /// colour when the kingdom colour table is missing (display choice), and
 /// the replacement colour of a thing without a kingdom colour: AVar 30
@@ -2258,7 +2258,7 @@ mod tests {
 
     #[test]
     fn title_is_development_47() {
-        assert_eq!(TITLE, "OpenAllies - Development 47");
+        assert_eq!(TITLE, "OpenAllies - Development 48");
     }
 
     #[test]

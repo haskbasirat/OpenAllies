@@ -1,5 +1,18 @@
 // Shared material response for ordinary and GPU-instanced models. The
 // caller supplies explicit derivatives taken before cutout/visibility tests.
+
+// Smooth value noise for fine paint grain on vehicle surfaces.
+fn paint_noise(p: vec2<f32>) -> f32 {
+    let c = floor(p);
+    let q = fract(p);
+    let t = q * q * (3.0 - 2.0 * q);
+    let h = dot(c, vec2<f32>(1.0, 47.0)) + vec4<f32>(0.0, 1.0, 47.0, 48.0);
+    let k = fract(h * 0.1031);
+    let a = k * (k + 33.33);
+    let b = fract(a * (a + a));
+    return mix(mix(b.x, b.y, t.x), mix(b.z, b.w, t.x), t.y);
+}
+
 fn surface_normal(
     n: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>,
     du: vec2<f32>, dv: vec2<f32>, slopes: vec2<f32>,
@@ -70,7 +83,7 @@ fn model_lighting(
                 let footprint = max(length(du), length(dv));
                 let grain = fade * (1.0 - smoothstep(0.0009, 0.0038, footprint));
                 let grain_uv = vec2<f32>(uv.x * 0.8 - uv.y * 0.6, uv.x * 0.6 + uv.y * 0.8);
-                let pores = vec2<f32>(sky_cells(grain_uv * 650.0), sky_cells(uv * 411.0)) - 0.5;
+                let pores = vec2<f32>(paint_noise(grain_uv * 650.0), paint_noise(uv * 411.0)) - 0.5;
                 let wear = (pores.x + pores.y * 0.52) * grain;
                 slopes += pores * (0.22 * grain);
                 rough = clamp(rough - 0.16 * wear, 0.32, 0.97);
@@ -96,7 +109,7 @@ fn model_lighting(
     }
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
     let sun_rad = to_linear(clamp(sun_diffuse, vec3<f32>(0.0), vec3<f32>(1.0)))
-        * modern.sun_tint_night.rgb * (3.55 - modern.sun_tint_night.w * 1.86) * clouds * cloud_light(p);
+        * modern.sun_tint_night.rgb * (3.55 - modern.sun_tint_night.w * 1.86) * clouds;
     let ndl_raw = dot(n, to_sun);
     let ndl = max(ndl_raw, 0.0);
     let soft = (modern.flags.x & GFX_FLAG_SOFT_SHADOWS) != 0u;

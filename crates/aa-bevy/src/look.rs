@@ -261,8 +261,8 @@ impl Plugin for LookPlugin {
             MaterialPlugin::<ShadowOnlyMaterial>::default(),
         ));
         let _ = app.world_mut().resource_mut::<Assets<ShadowOnlyMaterial>>().insert(SHADOW_ONLY_MATERIAL.id(), ShadowOnlyMaterial::default());
-        let _ = app.world_mut().resource_mut::<Assets<Shader>>().insert(LOOK_SHADER.id(), Shader::from_wesl(concat!(include_str!("original.wesl"), "\n", include_str!("waves.wesl"), "\n", include_str!("atmosphere.wesl"), "\n", include_str!("look/surface.wesl")), "aa_bevy/original.wesl"));
-        let _ = app.world_mut().resource_mut::<Assets<Shader>>().insert(TERRAIN_SHADER.id(), Shader::from_wesl(concat!(include_str!("terrain.wesl"), "\n", include_str!("atmosphere.wesl")), "aa_bevy/terrain.wesl"));
+        let _ = app.world_mut().resource_mut::<Assets<Shader>>().insert(LOOK_SHADER.id(), Shader::from_wesl(concat!(include_str!("original.wesl"), "\n", include_str!("waves.wesl"), "\n", include_str!("look/surface.wesl")), "aa_bevy/original.wesl"));
+        let _ = app.world_mut().resource_mut::<Assets<Shader>>().insert(TERRAIN_SHADER.id(), Shader::from_wesl(include_str!("terrain.wesl"), "aa_bevy/terrain.wesl"));
         let _ = app.world_mut().resource_mut::<Assets<Shader>>().insert(WIND_SHADER.id(), Shader::from_wesl(include_str!("scene/wind.wesl"), "aa_bevy/scene/wind.wesl"));
         // The first battle sets the actual dimensions using the map extent.
         let mut image = Image::new(

@@ -351,8 +351,6 @@ pub struct VisualSettings {
     pub dynamic_shadows: bool,
     /// Dynamic point & spot lights on lampposts, buildings, vehicle headlights, fire & explosions (default `true`).
     pub night_lights: bool,
-    /// Aerial perspective haze, sun Mie scattering & atmospheric depth (default `true`).
-    pub volumetric_atmosphere: bool,
     /// Anti-aliasing mode in Modern Graphics (`Off`, `Fxaa`, `Smaa`, `Msaa4x`).
     pub aa_mode: AaMode,
     /// Vertical sync enabled.
@@ -386,7 +384,6 @@ impl Default for VisualSettings {
             bloom: true,
             dynamic_shadows: true,
             night_lights: true,
-            volumetric_atmosphere: true,
             aa_mode: AaMode::Smaa,
             vsync: false,
             fps_limit: 0,
@@ -509,7 +506,6 @@ impl VisualSettings {
                 self.bloom = false;
                 self.dynamic_shadows = true;
                 self.night_lights = true;
-                self.volumetric_atmosphere = false;
                 self.aa_mode = AaMode::Off;
             }
             GraphicsPreset::Medium => {
@@ -518,7 +514,6 @@ impl VisualSettings {
                 self.bloom = true;
                 self.dynamic_shadows = true;
                 self.night_lights = true;
-                self.volumetric_atmosphere = true;
                 self.aa_mode = AaMode::Fxaa;
             }
             GraphicsPreset::High => {
@@ -527,7 +522,6 @@ impl VisualSettings {
                 self.bloom = true;
                 self.dynamic_shadows = true;
                 self.night_lights = true;
-                self.volumetric_atmosphere = true;
                 self.aa_mode = AaMode::Smaa;
             }
             GraphicsPreset::Ultra => {
@@ -536,7 +530,6 @@ impl VisualSettings {
                 self.bloom = true;
                 self.dynamic_shadows = true;
                 self.night_lights = true;
-                self.volumetric_atmosphere = true;
                 self.aa_mode = AaMode::Smaa;
             }
         }
@@ -785,9 +778,19 @@ mod tests {
         assert_eq!(s.ui_scale, 1.0);
         assert_eq!(s.modern_fov_deg, 40.0);
         assert_eq!(s.graphics_preset, GraphicsPreset::Ultra);
-        assert!(s.ray_tracing_reflections && s.ssao && s.bloom && s.dynamic_shadows && s.night_lights && s.volumetric_atmosphere);
+        assert!(s.ray_tracing_reflections && s.ssao && s.bloom && s.dynamic_shadows && s.night_lights);
         assert_eq!(s.aa_mode, AaMode::Smaa);
         assert_eq!(s.brightness, 1.0);
+    }
+
+    #[test]
+    fn earlier_visual_prefs_keep_lighting_and_omit_retired_keys_on_save() {
+        let raw = "volumetric_atmosphere = true\nnight_lights = false\nground_marks = true\nbrightness = 1.15\n";
+        let settings: VisualSettings = toml::from_str(raw).unwrap();
+        assert!(!settings.night_lights && settings.ground_marks);
+        assert_eq!(settings.brightness, 1.15);
+        let saved = toml::to_string_pretty(&settings).unwrap();
+        assert!(!saved.contains("volumetric_atmosphere"));
     }
 
     #[test]
