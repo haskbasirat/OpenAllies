@@ -6,7 +6,7 @@
   <img alt="Language: Rust" src="https://img.shields.io/badge/language-Rust-b7410e?logo=rust&logoColor=white">
   <img alt="Edition 2024" src="https://img.shields.io/badge/edition-2024-6e5523">
   <img alt="Engine: Bevy 0.20.1" src="https://img.shields.io/badge/engine-Bevy%200.20.1-232326">
-  <a href="#download-development-48"><img alt="Download for Windows, macOS and Linux on x64 and ARM64" src="https://img.shields.io/badge/platforms-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-2f6f9f"></a>
+  <a href="#download-development-49"><img alt="Download for Windows, macOS and Linux on x64 and ARM64" src="https://img.shields.io/badge/platforms-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-2f6f9f"></a>
   <a href="LICENSE"><img alt="License: MPL-2.0" src="https://img.shields.io/badge/license-MPL--2.0-3b7f2f"></a>
   <img alt="Status: playable test build" src="https://img.shields.io/badge/status-playable%20test%20build-c77d00">
 </p>
@@ -18,29 +18,51 @@
 > [!IMPORTANT]
 > OpenAllies is a **work in progress**. You can play custom battles, campaign missions and the World War II strategic game, record films and watch original recordings. Long recordings can still diverge during playback. See [Project status](#project-status) and [Matching the original](#matching-the-original).
 
-## Download Development 48
+## Download Development 49
 
 Choose your operating system and processor below. You need your own **Axis & Allies (2004)** game files. The original game folder is enough.
 
 | System | x64 | ARM64 | Start the launcher |
 |---|---|---|---|
-| **Windows** | [Intel or AMD ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-48/OpenAllies-Development-48-windows-x64.zip) | [Windows on ARM ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-48/OpenAllies-Development-48-windows-arm64.zip) | `Start.cmd` |
-| **macOS** | [Intel Mac ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-48/OpenAllies-Development-48-macos-x64.zip) | [Apple silicon ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-48/OpenAllies-Development-48-macos-arm64.zip) | `Start.command` |
-| **Linux** | [Intel or AMD ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-48/OpenAllies-Development-48-linux-x64.zip) | [Linux ARM64 ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-48/OpenAllies-Development-48-linux-arm64.zip) | `./start.sh` |
+| **Windows** | [Intel or AMD ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-49/OpenAllies-Development-49-windows-x64.zip) | [Windows on ARM ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-49/OpenAllies-Development-49-windows-arm64.zip) | `Start.cmd` |
+| **macOS** | [Intel Mac ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-49/OpenAllies-Development-49-macos-x64.zip) | [Apple silicon ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-49/OpenAllies-Development-49-macos-arm64.zip) | `Start.command` |
+| **Linux** | [Intel or AMD ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-49/OpenAllies-Development-49-linux-x64.zip) | [Linux ARM64 ZIP](https://github.com/haskbasirat/OpenAllies/releases/download/development-49/OpenAllies-Development-49-linux-arm64.zip) | `./start.sh` |
 
 1. Extract the **entire ZIP** into a writable folder. Open the launcher using the script above or run `OpenAllies.exe` on Windows.
 2. Select the original game folder containing `Data.rwd`. Keep the music, speech, video and skin archives with it. On macOS or Linux, you can copy the folder over without running the Windows game.
 3. Choose **Start setup** and then **Play**. If you have an earlier version, use **Updates** in the launcher to install the new version.
 
-[Release notes and SHA-256 checksums](https://github.com/haskbasirat/OpenAllies/releases/tag/development-48) · [Platform requirements](docs/releases.md#packages) · [Privacy](https://playopenallies.com/privacy)
+[Release notes and SHA-256 checksums](https://github.com/haskbasirat/OpenAllies/releases/tag/development-49) · [Platform requirements](docs/releases.md#packages) · [Privacy](https://playopenallies.com/privacy)
 
 ### Play together
 
-Use Development 48 on every computer. Select **Multiplayer → Internet**, read the online terms and choose **Yes** to continue. Epic Online Services signs you in automatically with a device ID. One player creates a game. The others select it in the list and choose **Join**. The ZIP includes the online components. You don’t need an Epic account or the Epic Games Launcher. **LAN** and **Join Direct** work even if you decline the online terms.
+Use Development 49 on every computer. Select **Multiplayer → Internet**, read the online terms and choose **Yes** to continue. Epic Online Services signs you in automatically with a device ID. One player creates a game. The others select it in the list and choose **Join**. The ZIP includes the online components. You don’t need an Epic account or the Epic Games Launcher. **LAN** and **Join Direct** work even if you decline the online terms.
 
 **Development 47 multiplayer checks.** A host, two guests and an AI played on a single Windows PC. We dropped 174 packets, and both guests matched the host for all 2,088 shared ticks. All 129 scripted orders were accepted. The Windows x64 and Linux x64 downloads took turns hosting a locked Internet room on one PC. Both rejected a wrong password and accepted the corrected one. Both games stayed in sync for all 342 shared ticks with Windows hosting and 343 with Linux hosting. Full matches on separate computers still need testing.
 
-### What’s new in Development 48
+### What’s new in Development 49
+
+**Smoother battles on large maps.** In our 15-minute Southern Europe test, the Development 49 preview averaged **5.81 times the frame rate** of Development 48.
+
+| Measurement | Development 48 | Development 49 |
+| --- | ---: | ---: |
+| Average FPS | 68.2 | **396.3** |
+| Final minute FPS | 18.5 | **312.7** |
+| Average game speed at 400% | 321% | **400%** |
+| Frames longer than 50 ms | 3,584 | **2** |
+
+We repeated the same test with the **final Windows x64 download**. It averaged **390.6 FPS** at **400% game speed**, with **267 FPS** in the last minute.
+
+We ran each build once on the same Windows PC at 1440p with Modern Ultra graphics, one idle player and 15 AI commanders. The camera stayed at the starting base. In a separate free-for-all, we averaged 380% speed and 359.3 FPS during 15 seconds with camera movement. Performance varies with hardware and battle conditions.
+
+- **Controls.** The mouse can move during a long frame. Quick selections use the release point. Modern camera panning stops when you let go.
+- **Battlefield motion.** Walking units, turning turrets and shadows move between simulation updates. Flags and selection rings follow the units on screen.
+- **Modern minimap.** See individual soldiers and vehicles as coloured dots.
+- **Truck placement.** A red preview warns when a site is blocked. In new single-player Custom Games, your truck can finish unpacking within half a metre of a valid site. Existing saves, AI opponents, campaigns and multiplayer keep their previous arrival rules.
+
+[Compare performance and see the changes](https://playopenallies.com/history#dev-49) · [Test results](docs/development49-results.md)
+
+### Development 48 highlights
 
 [Watch the anti-aircraft gun on Crete in slow motion](https://playopenallies.com/openallies#development-48). The barrels follow the aircraft and the muzzle flashes stay at the tips as the gun turns.
 
@@ -91,7 +113,7 @@ The launcher:
 
 ## Contents
 
-- [Download Development 48](#download-development-48)
+- [Download Development 49](#download-development-49)
 - [Goals](#goals)
 - [How we check gameplay](#how-we-check-gameplay)
 - [Project status](#project-status)
@@ -108,7 +130,7 @@ The launcher:
 |---|---|
 | **Gameplay** | Keep combat, movement, AI and the economy consistent with the original game. |
 | **Two interfaces** | Choose the original menu and HUD layouts in Legacy or the updated controls in Modern. |
-| **Desktop platforms** | [Test builds](#download-development-48) for Windows, macOS and Linux on x64 and ARM64. |
+| **Desktop platforms** | [Test builds](#download-development-49) for Windows, macOS and Linux on x64 and ARM64. |
 | **Performance** | In earlier tests, 150 regiments took about 5 ms per simulation tick and 2,000 moving soldiers took 23 to 45 ms. The game allows 62.5 ms per tick. |
 | **Scale** | Let larger battles use available memory while respecting the unit limits in the selected rules. |
 
@@ -215,6 +237,7 @@ Comrades is a two-against-two battle. See [earlier combat comparisons](docs/film
 | 25 Dec 2026 | Development 45 | Modern interface, camera and graphics beside Legacy; all three Expanded 16.1 recordings still match every checkpoint (`134 / 134`, `57 / 57`, `249 / 249`) and every random draw; automated play wins `10 / 26` campaign missions |
 | 27 Dec 2026 | Development 46 | New Modern interface in the original's battle layout with its own icons, city names and flags; new launcher in the same style; the recorded Comrades battle now matches the original to its end (`951 / 951` checkpoints), and all three Expanded 16.1 recordings still match (`134 / 134`, `57 / 57`, `249 / 249`) |
 | 30 Dec 2026 | Development 47 | Four historical battles and the separate Kursk heavy-combat test matched throughout. Simultaneous joins, move orders, AI construction and research, and update recovery improved. |
+| 1 Jan 2027 | Development 49 | Large battle performance, individual minimap dots and clearer truck placement. |
 | 30 Dec 2026 | Development 48 | Turrets hold their aim and muzzle flashes follow the barrels. Modern selection is easier to see on light and dark ground. Modern graphics drop the extra haze and moving cloud shadows. |
 
 #### Before and after: Development 41 → Development 42 (15 December 2026)
@@ -307,7 +330,7 @@ Both programs compile with Epic Online Services by default. Source builds need t
 `aa-bevy` has its own Cargo workspace and lockfile so the game can update its graphics dependencies independently of the launcher and the older wgpu client. The rest of the workspace builds with `cargo build --release`.
 
 > [!NOTE]
-> If you just want to play, [download the launcher and game together](#download-development-48). The launcher guides you through preparing your local game files.
+> If you just want to play, [download the launcher and game together](#download-development-49). The launcher guides you through preparing your local game files.
 
 Run the game logic tests (the real-data tests need `AA_GAME_ROOT` pointing at your installed game):
 
