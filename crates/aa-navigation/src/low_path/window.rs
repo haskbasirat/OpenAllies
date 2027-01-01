@@ -5,7 +5,7 @@
 //! +0x34 cells of 0xC bytes (world tile pointer, visit stamp, predecessor).
 use super::{Error, HALF, ONE, Result, TWO_POW_32, ZERO, f, ftol, st};
 use crate::search::SearchGrid;
-use aa_numeric::{Binary, Precision};
+use aa_numeric::{Fast as Binary, Precision};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
@@ -51,6 +51,83 @@ pub struct Window {
 
 fn less(a: &Binary, b: &Binary) -> bool {
     a.compare(b) == Ordering::Less
+}
+
+/// For one placement and precision, each center coordinate depends only on
+/// its own axis. Reuse the original binary32 results across line tests,
+/// heuristics, costs and reconstruction. No successful store can yield NaN.
+pub(super) struct Centers {
+    x: [u32; 64],
+    y: [u32; 64],
+}
+
+impl Centers {
+    const EMPTY: u32 = u32::MAX;
+
+    pub(super) fn new() -> Self {
+        Self {
+            x: [Self::EMPTY; 64],
+            y: [Self::EMPTY; 64],
+        }
+    }
+
+    #[inline]
+    pub(super) fn get(
+        &mut self,
+        window: &Window,
+        grid: &SearchGrid,
+        cell: [i32; 2],
+        p: Precision,
+    ) -> Result<[u32; 2]> {
+        let (x, y) = (cell[0] as usize, cell[1] as usize);
+        if x >= self.x.len() || y >= self.y.len() {
+            return window.center(grid, cell, p);
+        }
+        if self.x[x] == Self::EMPTY || self.y[y] == Self::EMPTY {
+            let point = window.center(grid, cell, p)?;
+            self.x[x] = point[0];
+            self.y[y] = point[1];
+        }
+        Ok([self.x[x], self.y[y]])
+    }
+}
+
+#[test]
+fn low_path_centers_match_extended_math_at_all_precisions() {
+    use aa_numeric::Binary as Exact;
+    let grid = SearchGrid {
+        width: 1024, height: 1024, coordinate_shift: 1, cell_size_bits: 2.1f32.to_bits(),
+        epoch: 0, cells: Vec::new(),
+    };
+    let load = |bits| Exact::from_f32_bits(bits).unwrap();
+    for p in [Precision::Single24, Precision::Double53, Precision::Extended64] {
+        let mut window = Window::new(&grid, WindowConfig::NATIVE, p).unwrap();
+        window.origin_tile = [912, 11];
+        window.offset_bits = [(-0.1523f32).to_bits(), 0.1765f32.to_bits()];
+        let inverse = load(ONE).div(&Exact::from_i32(4), p).unwrap();
+        let mut centers = Centers::new();
+        for i in -8i32..64 {
+            let cell = [i, 63 - i];
+            let expected = [0usize, 1].map(|axis| {
+                let corner = Exact::from_i32((window.origin_tile[axis] + (cell[axis] >> 2)) << 1);
+                let part = Exact::from_i32(cell[axis] & 3).add(&load(HALF), p).unwrap()
+                    .mul(&load(grid.cell_size_bits), p).unwrap().mul(&inverse, p).unwrap()
+                    .add(&corner, p).unwrap();
+                let part = if axis == 0 { load(part.store_f32().unwrap()) } else { part };
+                part.add(&load(window.offset_bits[axis]), p).unwrap().store_f32().unwrap()
+            });
+            assert_eq!(window.center(&grid, cell, p).unwrap(), expected);
+            assert_eq!(centers.get(&window, &grid, cell, p).unwrap(), expected);
+        }
+        // Combine coordinates first encountered in different cells.
+        for i in 0..64 {
+            let cell = [i, i];
+            assert_eq!(
+                centers.get(&window, &grid, cell, p).unwrap(),
+                window.center(&grid, cell, p).unwrap()
+            );
+        }
+    }
 }
 
 impl Window {

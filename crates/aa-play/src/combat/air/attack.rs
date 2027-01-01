@@ -429,7 +429,7 @@ impl aai_attack::AirAttackThinkWorld for Host<'_> {
     /// The object's Mind virtual +0x4C (0x5189B0): its attack state's +0x18
     /// target while that state runs.
     fn object_mind_4c(&mut self, object: u32) -> Result<Option<u32>> {
-        if !self.aircraft_status.get(&object).is_some_and(|s| s.attacking) {
+        if self.attacking_leader != Some(object) {
             return Ok(None);
         }
         let g = self.hosted.get(&object).and_then(|h| h.words.get(&(off::ATTACK + 0x18))).copied().unwrap_or(0);

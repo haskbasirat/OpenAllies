@@ -41,7 +41,7 @@
 //! (8092) entries (`0x53CDF0` +0x10); [`SolverState::queue_limit`] keeps it as
 //! an explicit option (`None` in production, `Some(0x1F9C)` to replay native).
 use crate::fpu;
-use crate::solver::{tile_add, tile_has_zone_entry, tile_remove};
+use crate::solver::{tile_add, tile_remove};
 use crate::tile::{ZoneMap, hide, reveal};
 use crate::tile::ZoneWorld;
 use crate::zone::{Zone, tile_actor_effects};
@@ -67,10 +67,6 @@ const PREVIOUS: [u32; 9] = [0, 8, 1, 2, 3, 4, 5, 6, 7];
 const NEXT2: [u32; 9] = [0, 3, 4, 5, 6, 7, 8, 1, 2];
 const PREVIOUS2: [u32; 9] = [0, 7, 8, 1, 2, 3, 4, 5, 6];
 const OPPOSITE: [u32; 9] = [0, 5, 6, 7, 8, 1, 2, 3, 4];
-/// `*0xB322D8` / `*0xB322DC` (indexed by dx/dy + 1) and `0xAB78D0`.
-const DX_MASK: [u32; 3] = [1, 0, 4];
-const DY_MASK: [u32; 3] = [2, 0, 8];
-const MASK_DIRECTION: [u32; 16] = [0, 2, 8, 1, 6, 0, 7, 0, 4, 3, 0, 0, 5, 0, 0, 0];
 
 /// Tile +0x24 scratch word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,56 +154,53 @@ fn finite(bits: u32) -> Result<()> {
 struct Ops {
     p: Precision,
     tile_bits: u32,
-    half: Binary,
+    steps: [f64; 2],
 }
 
 impl Ops {
+    fn new(tile_bits: u32, p: Precision) -> Result<Self> {
+        finite(tile_bits)?;
+        let tile = f64::from(f32::from_bits(tile_bits));
+        // Each input has <=24 significand bits. Both step products are
+        // exact in binary64 and stay in its normal range for nonzero tiles.
+        let steps = [tile, tile * f64::from(f32::from_bits(DIAGONAL_BITS))];
+        Ok(Self { p, tile_bits, steps })
+    }
+
     fn pc53(&self) -> bool {
         self.p == Precision::Double53
     }
 
     /// `0x53C5C0`: `fstp(factor * tile + cost)`.
-    fn step(&self, factor: u32, cost: u32) -> Result<u32> {
-        use fpu::pc53;
-        if self.pc53()
-            && let Some(v) = (|| pc53::store(pc53::add(pc53::mul(pc53::load(factor)?, pc53::load(self.tile_bits)?)?, pc53::load(cost)?)?))()
-        {
-            return Ok(v);
+    fn step(&self, diagonal: bool, cost: u32) -> Result<u32> {
+        if self.pc53() {
+            let sum = self.steps[diagonal as usize] + f64::from(f32::from_bits(cost));
+            if let Some(v) = fpu::pc53::store(sum) {
+                return Ok(v);
+            }
         }
+        let factor = if diagonal { DIAGONAL_BITS } else { fpu::ONE_BITS };
         fpu::f32_store(&fpu::add(&fpu::mul(&f(factor)?, &f(self.tile_bits)?, self.p)?, &f(cost)?, self.p)?)
     }
 
     /// `d + 1e-4 < old`.
     fn eps_less(&self, d: u32, old: u32) -> Result<bool> {
-        use fpu::pc53;
-        if self.pc53()
-            && let Some(v) = (|| Some(pc53::add(pc53::load(d)?, pc53::load(EPSILON_BITS)?)? < pc53::load(old)?))()
-        {
-            return Ok(v);
+        if self.pc53() {
+            finite(old)?;
+            let value = f64::from(f32::from_bits(d)) + f64::from(f32::from_bits(EPSILON_BITS));
+            return Ok(value < f64::from(f32::from_bits(old)));
         }
         Ok(fpu::less(&fpu::add(&f(d)?, &f(EPSILON_BITS)?, self.p)?, &f(old)?))
     }
 
     /// `tile / 2 + d < radius`.
     fn half_less(&self, d: u32, radius: u32) -> Result<bool> {
-        use fpu::pc53;
-        if self.pc53()
-            && let Some(v) = (|| Some(pc53::add(pc53::half_tile(self.tile_bits)?, pc53::load(d)?)? < pc53::load(radius)?))()
-        {
-            return Ok(v);
+        if self.pc53() {
+            let value = self.steps[0] * 0.5 + f64::from(f32::from_bits(d));
+            return Ok(value < f64::from(f32::from_bits(radius)));
         }
-        Ok(fpu::less(&fpu::add(&self.half, &f(d)?, self.p)?, &f(radius)?))
-    }
-
-    /// `fstp(a + b)`.
-    fn sum(&self, a: u32, b: u32) -> Result<u32> {
-        use fpu::pc53;
-        if self.pc53()
-            && let Some(v) = (|| pc53::store(pc53::add(pc53::load(a)?, pc53::load(b)?)?))()
-        {
-            return Ok(v);
-        }
-        fpu::f32_store(&fpu::add(&f(a)?, &f(b)?, self.p)?)
+        let half = fpu::half_tile(self.tile_bits, self.p)?;
+        Ok(fpu::less(&fpu::add(&half, &f(d)?, self.p)?, &f(radius)?))
     }
 }
 
@@ -228,7 +221,9 @@ impl Queue {
         self.entries.push(e);
         while i > 0 {
             let parent = (i - 1) / 2;
-            if fpu::compare_bits(e.priority, self.entries[parent].priority)? == std::cmp::Ordering::Greater {
+            // Only finite priorities enter this private heap. Numeric order
+            // (including equal signed zeros) is exact for the stored values.
+            if f32::from_bits(e.priority) > f32::from_bits(self.entries[parent].priority) {
                 break;
             }
             self.entries[i] = self.entries[parent];
@@ -248,20 +243,17 @@ impl Queue {
         let out = self.entries[0];
         let n = self.entries.len() - 1;
         let last = self.entries[n];
-        finite(last.priority)?;
         let mut hole = 0usize;
         let mut child = 1usize;
         if n > 1 {
             loop {
                 let right = 2 * hole + 2;
-                let pick = if right < n && fpu::less_bits(self.entries[child].priority, self.entries[right].priority)? {
-                    child
-                } else if right < n {
+                let pick = if right < n && f32::from_bits(self.entries[child].priority) >= f32::from_bits(self.entries[right].priority) {
                     right
                 } else {
                     child
                 };
-                if fpu::compare_bits(last.priority, self.entries[pick].priority)? != std::cmp::Ordering::Greater {
+                if f32::from_bits(last.priority) <= f32::from_bits(self.entries[pick].priority) {
                     break;
                 }
                 self.entries[hole] = self.entries[pick];
@@ -290,14 +282,6 @@ fn linear(map: &ZoneMap, cell: [i32; 2]) -> Result<usize> {
     Ok(i as usize)
 }
 
-fn direction(from: [i32; 2], to: [i32; 2]) -> Result<u32> {
-    let d = [to[0].wrapping_sub(from[0]), to[1].wrapping_sub(from[1])];
-    if d.iter().any(|v| !(-1..=1).contains(v)) {
-        return Err(Error::World("solver direction outside the 3x3 tables".into()));
-    }
-    Ok(MASK_DIRECTION[(DX_MASK[(d[0] + 1) as usize] | DY_MASK[(d[1] + 1) as usize]) as usize])
-}
-
 /// Functor flags used by `0x554ED0` / `0x4F2000`.
 #[derive(Clone, Copy)]
 struct Functor {
@@ -318,25 +302,28 @@ struct Functor {
 #[derive(Clone, Debug, Default)]
 struct Visits {
     stamp: u32,
-    marks: Vec<(u32, u8)>,
+    // High 28 bits identify the solve. The remaining nibble stores direction 0..8.
+    marks: Vec<u32>,
 }
 
 impl Visits {
     /// A new solve: no tile is marked.
     fn begin(&mut self, tiles: usize) {
-        self.stamp = self.stamp.wrapping_add(1);
+        self.stamp = self.stamp.wrapping_add(16);
         if self.stamp == 0 || self.marks.len() != tiles {
             self.marks.clear();
-            self.marks.resize(tiles, (0, 0));
-            self.stamp = 1;
+            self.marks.resize(tiles, 0);
+            self.stamp = 16;
         }
     }
     /// The arrival direction of tile `t` in this solve.
     fn came(&self, t: usize) -> Option<u32> {
-        self.marks.get(t).filter(|m| m.0 == self.stamp).map(|m| u32::from(m.1))
+        let mark = *self.marks.get(t)?;
+        (mark & !15 == self.stamp).then_some(mark & 15)
     }
     fn insert(&mut self, t: usize, dir: u32) {
-        self.marks[t] = (self.stamp, dir as u8);
+        debug_assert!(dir <= 8);
+        self.marks[t] = self.stamp | dir;
     }
 }
 
@@ -364,7 +351,13 @@ enum Blocked<'z> {
     LacksZone(&'z Zone),
 }
 
-fn blocked<W: FloodWorld + ?Sized>(map: &ZoneMap, w: &mut W, b: &Blocked<'_>, t: usize) -> Result<bool> {
+#[inline]
+fn tile_has_zone_entry(map: &mut ZoneMap, t: usize, z: &Zone) -> Result<bool> {
+    let Some(set) = map.tile(t)?.set else { return Ok(false) };
+    map.pool.contains_during_solve(set, z.actor, z.flags)
+}
+
+fn blocked<W: FloodWorld + ?Sized>(map: &mut ZoneMap, w: &mut W, b: &Blocked<'_>, t: usize) -> Result<bool> {
     match b {
         Blocked::Impassable => Ok(w.tile_flags(t)? & 1 != 0),
         Blocked::LacksZone(z) => Ok(!tile_has_zone_entry(map, t, z)?),
@@ -378,10 +371,11 @@ fn offset(c: [i32; 2], dir: u32) -> [i32; 2] {
 
 /// `0x4F2000`.
 fn neighbour_valid<W: FloodWorld + ?Sized>(
-    map: &ZoneMap,
+    map: &mut ZoneMap,
     w: &mut W,
     fu: Functor,
     b: &Blocked<'_>,
+    visits: &Visits,
     origin: [i32; 2],
     came: u32,
     dir: u32,
@@ -400,17 +394,26 @@ fn neighbour_valid<W: FloodWorld + ?Sized>(
     if fu.skip_blocked {
         return Ok(true);
     }
-    if blocked(map, w, b, linear(map, n)?)? {
+    let tile = linear(map, n)?;
+    if matches!(b, Blocked::LacksZone(_)) && visits.came(tile).is_some() {
+        // The FIFO will skip this neighbour. Preserve stale-chain errors
+        // without searching the set for an actor whose result is unused.
+        map.pool.iter(map.tile(tile)?.set)?;
+        return Ok(false);
+    }
+    if blocked(map, w, b, tile)? {
         return Ok(false);
     }
     if !fu.corners || dir & 1 == 0 {
         return Ok(true);
     }
     let mut count = 0;
-    if blocked(map, w, b, linear(map, offset(origin, PREVIOUS[dir as usize]))?)? {
+    let previous = linear(map, offset(origin, PREVIOUS[dir as usize]))?;
+    if blocked(map, w, b, previous)? {
         count += 1;
     }
-    if blocked(map, w, b, linear(map, offset(origin, NEXT[dir as usize]))?)? {
+    let next = linear(map, offset(origin, NEXT[dir as usize]))?;
+    if blocked(map, w, b, next)? {
         count += 1;
     }
     Ok(match count {
@@ -422,7 +425,7 @@ fn neighbour_valid<W: FloodWorld + ?Sized>(
 
 /// `0x554ED0` + `0x4F2760`: the valid directions from `origin`, in order.
 fn neighbours<W: FloodWorld + ?Sized>(
-    map: &ZoneMap,
+    map: &mut ZoneMap,
     w: &mut W,
     fu: Functor,
     b: &Blocked<'_>,
@@ -452,7 +455,7 @@ fn neighbours<W: FloodWorld + ?Sized>(
         return Ok(out);
     }
     let first = dir;
-    if neighbour_valid(map, w, fu, b, origin, came, dir)? {
+    if neighbour_valid(map, w, fu, b, visits, origin, came, dir)? {
         out.push(dir);
     }
     // 0x4F2760 repeatedly: advance until valid, the end, or a full turn.
@@ -465,7 +468,7 @@ fn neighbours<W: FloodWorld + ?Sized>(
         if dir == start_of_scan {
             break;
         }
-        if neighbour_valid(map, w, fu, b, origin, came, dir)? {
+        if neighbour_valid(map, w, fu, b, visits, origin, came, dir)? {
             out.push(dir);
         }
     }
@@ -547,21 +550,19 @@ fn dijkstra<W: FloodWorld + ?Sized>(
     let start = [zone.x, zone.y];
     let ts = linear(map, start)?;
     visits.insert(ts, 0);
-    let zero = fpu::f32_store(&fpu::add(&f(0)?, &f(0)?, p)?)?;
-    if !queue.push(Entry { cell: start, priority: zero, cost: 0 })? {
+    if !queue.push(Entry { cell: start, priority: 0, cost: 0 })? {
         st.busy = false;
         return Ok(0);
     }
     finite(zone.radius_bits)?;
-    let tile = f(map.geometry.tile_size_bits)?;
-    let ops = Ops { p, tile_bits: map.geometry.tile_size_bits, half: fpu::mul(&tile, &f(fpu::HALF_BITS)?, p)? };
+    let ops = Ops::new(map.geometry.tile_size_bits, p)?;
     while let Some(node) = queue.pop()? {
         let cur = node.cell;
         let dirs = neighbours(map, w, fu, &Blocked::Impassable, visits, cur)?;
         for &dir in dirs.as_slice() {
             let n = offset(cur, dir);
             let nt = linear(map, n)?;
-            visit_dijkstra(map, st, w, zone, queue, visits, node, cur, n, nt, moved, &ops)?;
+            visit_dijkstra(map, st, w, zone, queue, visits, node, dir, n, nt, moved, &ops)?;
         }
     }
     st.busy = false;
@@ -578,27 +579,25 @@ fn visit_dijkstra<W: FloodWorld + ?Sized>(
     queue: &mut Queue,
     visits: &mut Visits,
     node: Entry,
-    cur: [i32; 2],
+    dir: u32,
     n: [i32; 2],
     nt: usize,
     moved: bool,
     ops: &Ops,
 ) -> Result<()> {
     let radius = zone.radius_bits;
+    let cur = node.cell;
     // Functor +0x30 (0x53F970): FLT_MAX priority stays unreached; else
     // 0x53C5C0: (diagonal ? sqrt2 : 1) * tile + entry cost (+0x10).
     let mut d = if node.priority == UNREACHED_BITS {
         UNREACHED_BITS
     } else {
-        let dir = direction(cur, n)?;
-        let factor = if dir & 1 != 0 { DIAGONAL_BITS } else { fpu::ONE_BITS };
-        ops.step(factor, node.cost)?
+        ops.step(dir & 1 != 0, node.cost)?
     };
     let mut had_zone = false; // [esp+0x12]
     let mut within_before = false; // [esp+0x13]
-    let first_reach = direction(cur, n)?;
     if visits.came(nt).is_none() {
-        visits.insert(nt, first_reach);
+        visits.insert(nt, dir);
         if moved {
             had_zone = tile_has_zone_entry(map, nt, zone)?;
         }
@@ -635,8 +634,8 @@ fn visit_dijkstra<W: FloodWorld + ?Sized>(
         }
     }
     let mut reached = pass;
-    if pass && direction(cur, n)? & 1 != 0 {
-        let dir = direction(cur, n)? as usize;
+    if pass && dir & 1 != 0 {
+        let dir = dir as usize;
         let side = |c: [i32; 2]| -> Option<usize> {
             (c[0] >= 0 && c[0] < map.geometry.width && c[1] >= 0 && c[1] < map.geometry.height)
                 .then(|| c[1] as usize * map.geometry.width as usize + c[0] as usize)
@@ -673,7 +672,8 @@ fn visit_dijkstra<W: FloodWorld + ?Sized>(
             return Ok(());
         }
     }
-    let priority = ops.sum(d, 0)?;
+    // Adding +0 to a stored finite cost only canonicalizes a negative zero.
+    let priority = if d == (-0.0f32).to_bits() { 0 } else { d };
     queue.push(Entry { cell: n, priority, cost: d })?;
     Ok(())
 }
@@ -792,9 +792,12 @@ fn walk_tiles<W: FloodWorld + ?Sized>(
             if visits.came(nt).is_some() {
                 continue;
             }
-            visits.insert(nt, direction(cur, n)?);
+            visits.insert(nt, dir);
             st.scratch[nt] = Scratch::Bits(0);
-            if blocked(map, w, &blocked_rule, nt)? {
+            // All returned neighbours passed the membership check. A FIFO
+            // action modifies only its own tile, never a later neighbour.
+            // Retain the second check if the pool has a damaged chain.
+            if !map.pool.intact() && blocked(map, w, &blocked_rule, nt)? {
                 continue;
             }
             fifo_apply(map, w, zone, action, nt)?;
@@ -828,5 +831,65 @@ pub fn effects_pass<W: FloodWorld + ?Sized>(map: &mut ZoneMap, st: &mut SolverSt
         return Ok(0);
     }
     walk(map, st, w, zone, FifoAction::Effects)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step_and_reach_tests_agree_with_register_math() -> Result<()> {
+        let p = Precision::Double53;
+        for tile in [1, 0x3f80_0001, 2.0f32.to_bits(), 0x7812_3456] {
+            let ops = Ops::new(tile, p)?;
+            let half = fpu::half_tile(tile, p)?;
+            for cost in [0, (-0.0f32).to_bits(), EPSILON_BITS, DIAGONAL_BITS, 0x4c00_0000] {
+                for (diagonal, factor) in [(false, fpu::ONE_BITS), (true, DIAGONAL_BITS)] {
+                    let product = fpu::mul(&f(factor)?, &f(tile)?, p)?;
+                    let d = fpu::f32_store(&fpu::add(&product, &f(cost)?, p)?)?;
+                    assert_eq!(ops.step(diagonal, cost)?, d);
+                    let radius_edge = fpu::add(&half, &f(d)?, p)?;
+                    let eps_edge = fpu::add(&f(d)?, &f(EPSILON_BITS)?, p)?;
+                    for edge in [fpu::f32_store(&radius_edge)?, fpu::f32_store(&eps_edge)?] {
+                        for limit in [edge.saturating_sub(1), edge, edge + 1] {
+                            assert_eq!(ops.half_less(d, limit)?, fpu::less(&radius_edge, &f(limit)?));
+                            assert_eq!(ops.eps_less(d, limit)?, fpu::less(&eps_edge, &f(limit)?));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn heap_preserves_equal_priority_order_and_capacity() -> Result<()> {
+        let mut queue = Queue { entries: Vec::new(), limit: Some(4) };
+        for i in 0..5 {
+            let priority = if i % 2 == 0 { 0 } else { (-0.0f32).to_bits() };
+            assert_eq!(queue.push(Entry { cell: [i, 0], priority, cost: 0 })?, i < 4);
+        }
+        for x in [3, 0, 1, 2] {
+            assert_eq!(queue.pop()?.unwrap().cell, [x, 0]);
+        }
+        assert!(queue.pop()?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn arrival_directions_expire_at_rollover_and_resize() {
+        let mut visits = Visits::default();
+        visits.begin(9);
+        for dir in 0..=8 {
+            visits.insert(dir as usize, dir);
+            assert_eq!(visits.came(dir as usize), Some(dir));
+        }
+        visits.stamp = u32::MAX & !15;
+        visits.begin(9);
+        assert!((0..9).all(|t| visits.came(t).is_none()));
+        visits.insert(0, 7);
+        visits.begin(4);
+        assert_eq!(visits.came(0), None);
+    }
 }
 

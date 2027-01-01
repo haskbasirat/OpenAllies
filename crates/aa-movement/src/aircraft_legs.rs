@@ -16,7 +16,7 @@
 //!   direction (100 attempts clear the path and fail).
 //!
 //! The ground height `0x4F0E50(&xy, 0x123)` is the one boundary
-//! ([`TerrainWorld`]). All arithmetic is `aa_numeric::Binary` at the given x87
+//! ([`TerrainWorld`]). All arithmetic uses the given x87
 //! precision with the native binary32 store points; nonfinite operands stop
 //! with an error.
 use super::*;
@@ -103,15 +103,15 @@ pub fn altitude_band(path: &AircraftPath, target_z: f32, from_z: f32, pc: Precis
 /// and returns `L(mid, t1) + binary32(L(t0, mid))`, else `(chord +
 /// polyline) / 2`. A midpoint equal to an endpoint recurses forever natively.
 pub fn flat_length(basis: &[f32; 16], segment: &PathSegment, t0: f32, t1: f32, pc: Precision) -> AircraftResult<Binary> {
-    Ok(flat_length_fast(basis, segment, t0, t1, pc)?.to_binary())
+    Ok(curve::Probe::new(basis, segment, t0, pc).flat(t1)?.to_binary())
 }
 
-fn flat_length_fast(basis: &[f32; 16], segment: &PathSegment, t0: f32, t1: f32, pc: Precision) -> AircraftResult<Fast> {
+pub(super) fn flat_length_general(basis: &[f32; 16], segment: &PathSegment, t0: f32, t1: f32, pc: Precision) -> AircraftResult<Fast> {
     let h = st(&b(t1)?.sub(&b(t0)?, pc)?.mul(&k(THIRD)?, pc)?)?;
-    let a = evaluate_curve(basis, &segment.control, t0, pc)?;
-    let p1 = evaluate_curve(basis, &segment.control, st(&b(h)?.add(&b(t0)?, pc)?)?, pc)?;
-    let p2 = evaluate_curve(basis, &segment.control, st(&b(h)?.add(&b(h)?, pc)?.add(&b(t0)?, pc)?)?, pc)?;
-    let d = evaluate_curve(basis, &segment.control, t1, pc)?;
+    let a = evaluate_curve_general(basis, &segment.control, t0, pc)?;
+    let p1 = evaluate_curve_general(basis, &segment.control, st(&b(h)?.add(&b(t0)?, pc)?)?, pc)?;
+    let p2 = evaluate_curve_general(basis, &segment.control, st(&b(h)?.add(&b(h)?, pc)?.add(&b(t0)?, pc)?)?, pc)?;
+    let d = evaluate_curve_general(basis, &segment.control, t1, pc)?;
     let planar = |dx: &Fast, dy: &Fast| -> AircraftResult<Fast> {
         Ok(dy.mul(dy, pc)?.add(&dx.mul(dx, pc)?, pc)?.sqrt(pc)?)
     };
@@ -129,8 +129,8 @@ fn flat_length_fast(basis: &[f32; 16], segment: &PathSegment, t0: f32, t1: f32, 
         if m.compare(&b(t0)?) == Ordering::Equal || m.compare(&b(t1)?) == Ordering::Equal {
             return Err(AircraftError::UnboundedRecursion);
         }
-        let first = st(&flat_length_fast(basis, segment, t0, mid, pc)?)?;
-        return Ok(flat_length_fast(basis, segment, mid, t1, pc)?.add(&b(first)?, pc)?);
+        let first = st(&flat_length_general(basis, segment, t0, mid, pc)?)?;
+        return Ok(flat_length_general(basis, segment, mid, t1, pc)?.add(&b(first)?, pc)?);
     }
     Ok(chord.add(&b(polyline)?, pc)?.mul(&k(HALF)?, pc)?)
 }
@@ -148,7 +148,8 @@ pub fn length_parameter(
 ) -> AircraftResult<f32> {
     let tolerance = b(segment.tolerance)?;
     let piece_b = b(piece)?;
-    let mut length = flat_length_fast(basis, segment, t0, 1.0, pc)?;
+    let mut probe = curve::Probe::new(basis, segment, t0, pc);
+    let mut length = probe.flat(1.0)?;
     if lt(&length.sub(&piece_b, pc)?, &tolerance) {
         return Ok(1.0);
     }
@@ -157,7 +158,7 @@ pub fn length_parameter(
     for _ in 0..LOOP_LIMIT {
         step = st(&b(step)?.mul(&k(HALF)?, pc)?)?;
         t = if gt(&length, &piece_b) { st(&b(t)?.sub(&b(step)?, pc)?)? } else { st(&b(t)?.add(&b(step)?, pc)?)? };
-        length = flat_length_fast(basis, segment, t0, t, pc)?;
+        length = probe.flat(t)?;
         if !gt(&abs(length.sub(&piece_b, pc)?), &tolerance) {
             return Ok(t);
         }
@@ -187,8 +188,11 @@ pub fn new_segment(
         start_speed,
         tolerance,
     };
-    segment.length = st(&arc_length_fast(basis, &segment, 0.0, 1.0, pc)?)?;
-    segment.field_3c = st(&flat_length_fast(basis, &segment, 0.0, 1.0, pc)?)?;
+    // Both lengths start from the same four curve samples.
+    let mut probe = curve::Probe::new(basis, &segment, 0.0, pc);
+    let length = st(&probe.arc(1.0)?)?;
+    segment.field_3c = st(&probe.flat(1.0)?)?;
+    segment.length = length;
     Ok(segment)
 }
 

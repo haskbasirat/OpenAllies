@@ -420,18 +420,25 @@ fn disturbed(world: &World, at: [f32; 2], radius: f32) -> bool {
     // even though its oriented footprint occupies none of those tiles.
     let area = crate::combat::AbilityArea::new(world, at.into(), radius);
     let actor = |a: &crate::world::Actor| {
+        if !a.alive || a.removed {
+            return false;
+        }
         let d = world.data.def(a.def);
+        // Reject distant things before looking up books, mover state or
+        // an organization's Mind. All predicates read this same snapshot.
+        if !d.targetable || !area.contains(d, a.pos.truncate(), a.facing) {
+            return false;
+        }
         // 0x5583F8 -> 0x4EE700 + 0x4D04B0: hidden/off-map aircraft are unlisted.
         let listed = !world
             .books
             .actor(a.id)
             .is_some_and(|b| b.aircraft.as_ref().is_some_and(|x| x.hidden) || b.flight_mover.as_ref().is_some_and(|m| m.outside_map));
-        a.alive && !a.removed && listed && d.targetable && crate::movement::actor_moving(world, a.id)
-            && area.contains_actor(world, a.id)
+        listed && crate::movement::actor_moving(world, a.id)
     };
     let org = |o: &crate::world::Organization| {
         let d = world.data.def(o.def);
-        o.alive && d.targetable && crate::movement::org_moving(world, o.id) && area.contains(d, o.anchor, o.heading)
+        o.alive && d.targetable && area.contains(d, o.anchor, o.heading) && crate::movement::org_moving(world, o.id)
     };
     world.actors.iter().any(actor) || world.orgs.iter().any(org)
 }

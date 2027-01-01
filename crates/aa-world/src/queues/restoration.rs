@@ -42,8 +42,8 @@ impl Queues {
             queue.last_end_bits = 0;
         }
         for bucket in 0..old_count {
-            while let Some(event) = self.queues[&saved.id].buckets[bucket] {
-                self.cancel(event)?;
+            while let Some(slot) = self.queues[&saved.id].buckets[bucket] {
+                self.unlink(slot)?;
             }
         }
         let queue = self.queues.get_mut(&saved.id).ok_or(Error::QueueKind)?;
@@ -55,31 +55,10 @@ impl Queues {
         }
         queue.buckets.resize(count, None);
         for (bucket, events) in saved.buckets.into_iter().enumerate() {
-            let mut tail: Option<EventId> = None;
+            let mut tail = None;
             for (owner, data) in events {
-                let old_head = self.queues[&saved.id].buckets[bucket];
-                let new = self.insert(saved.id, bucket, owner, data)?;
-                self.nodes.get_mut(&new.0).ok_or(Error::InvalidCursor)?.next = None;
-                if let Some(previous) = tail {
-                    self.nodes
-                        .get_mut(&previous.0)
-                        .ok_or(Error::InvalidCursor)?
-                        .next = Some(new);
-                    self.queues
-                        .get_mut(&saved.id)
-                        .ok_or(Error::QueueKind)?
-                        .buckets[bucket] = old_head;
-                }
-                tail = Some(new);
-            }
-            // The list is in file order now: its back links follow it.
-            let mut previous: Option<EventId> = None;
-            let mut cursor = self.queues[&saved.id].buckets[bucket];
-            while let Some(event) = cursor {
-                let node = self.nodes.get_mut(&event.0).ok_or(Error::InvalidCursor)?;
-                node.prev = previous;
-                previous = Some(event);
-                cursor = node.next;
+                let (_, slot) = self.link(saved.id, bucket, owner, data, tail)?;
+                tail = Some(slot);
             }
         }
         Ok(())

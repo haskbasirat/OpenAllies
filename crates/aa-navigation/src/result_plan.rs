@@ -1,6 +1,6 @@
 //! Native UAI ResultPlan (0x5336b0), with explicit world/controller boundaries.
 use crate::MoveState;
-use aa_numeric::{Binary, Precision};
+use aa_numeric::{Fast, Precision};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
@@ -111,8 +111,8 @@ pub trait World {
     /// UAI virtual+124, on exhausted attempts or failed Solve.
     fn failed(&mut self, state: &mut State, actor: &mut Actor) -> Result<()>;
 }
-fn b(bits: u32) -> Result<Binary> {
-    Ok(Binary::from_f32_bits(bits)?)
+fn b(bits: u32) -> Result<Fast> {
+    Ok(Fast::from_f32_bits(bits)?)
 }
 fn near(state: &State, actor: &Actor, p: Precision) -> Result<bool> {
     let x = b(actor.position_bits[0])?.sub(&b(state.movement.destination_bits[0])?, p)?;

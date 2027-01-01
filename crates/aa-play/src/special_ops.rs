@@ -1623,10 +1623,48 @@ fn summon(world: &mut World, kingdom: KingdomId, index: usize, s: &Summon, point
     create_summon(world, kingdom, index, s, at, target);
 }
 
+#[derive(Clone, Copy)]
+struct SpotBlocker {
+    pos: Vec2,
+    size: Vec2,
+    circle: bool,
+}
+
+fn spot_blockers(world: &World) -> impl Iterator<Item = SpotBlocker> + '_ {
+    world.actors.iter().filter(|a| a.alive && !a.removed).filter_map(|a| {
+        let od = world.data.def(a.def);
+        if !od.blocking {
+            return None;
+        }
+        let size = od.blocking_size?;
+        let circle = od.blocking_shape.as_deref().is_some_and(|x| x.eq_ignore_ascii_case("CIRCLE"));
+        let size = if circle { Vec2::splat(size[0]) } else { Vec2::new(size[0], size[1]) * 0.5 };
+        Some(SpotBlocker { pos: a.pos.truncate(), size, circle })
+    })
+}
+
+impl SpotBlocker {
+    #[inline]
+    fn overlaps(self, p: Vec2, r: f32) -> bool {
+        let delta = p - self.pos;
+        if self.circle {
+            let rr = r + self.size.x;
+            delta.length_squared() < rr * rr
+        } else {
+            let gap = (delta.abs() - self.size).max(Vec2::ZERO);
+            gap.length_squared() < r * r || delta.abs().cmplt(self.size).all()
+        }
+    }
+}
+
 /// The occupancy test of `554B30`'s query (`553BA0`, mask 0x500, blocking
 /// actors): inside the map, the shape's tiles passable for the object and
 /// clear of static blockers, no building footprint, no blocking actor.
 fn spot_open(world: &World, def: DefId, p: Vec2) -> bool {
+    spot_open_in(world, def, p, None)
+}
+
+fn spot_open_in(world: &World, def: DefId, p: Vec2, blockers: Option<&[SpotBlocker]>) -> bool {
     let d = world.data.def(def);
     let r = d.blocking_size.map_or(0.0, |s| if d.blocking_shape.as_deref().is_some_and(|x| x.eq_ignore_ascii_case("CIRCLE")) { s[0] } else { 0.5 * s[0].max(s[1]) }).max(0.0);
     let m = &world.map;
@@ -1644,33 +1682,16 @@ fn spot_open(world: &World, def: DefId, p: Vec2) -> bool {
             }
         }
     }
-    for a in world.actors.iter().filter(|a| a.alive && !a.removed) {
-        let od = world.data.def(a.def);
-        if !od.blocking {
-            continue;
-        }
-        let q = a.pos.truncate();
-        let Some(s) = od.blocking_size else { continue };
-        if od.blocking_shape.as_deref().is_some_and(|x| x.eq_ignore_ascii_case("CIRCLE")) {
-            let rr = r + s[0];
-            if (p - q).length_squared() < rr * rr {
-                return false;
-            }
-        } else {
-            let half = Vec2::new(s[0], s[1]) * 0.5;
-            let gap = ((p - q).abs() - half).max(Vec2::ZERO);
-            if gap.length_squared() < r * r || (p - q).abs().cmplt(half).all() {
-                return false;
-            }
-        }
+    match blockers {
+        Some(list) => !list.iter().any(|b| b.overlaps(p, r)),
+        None => !spot_blockers(world).any(|b| b.overlaps(p, r)),
     }
-    true
 }
 
 /// `554B30` with the 4CCA70 distance of 12 m.
 fn open_position(world: &mut World, def: DefId, point: &mut Vec2) -> bool {
     crate::movement::summon_position(world, def, point, SUMMON_SEARCH_DISTANCE)
-        .unwrap_or_else(|| open_position_within(world, def, point, SUMMON_SEARCH_DISTANCE))
+        .unwrap_or_else(|| open_position_within(world, def, point, SUMMON_SEARCH_DISTANCE, None))
 }
 
 /// `554B30` (aa_spatial::placement::find_placement_within / 554850): the
@@ -1678,8 +1699,8 @@ fn open_position(world: &mut World, def: DefId, point: &mut Vec2) -> bool {
 /// (0, -1), turned eight times by the native -pi/4 table values; the ring
 /// count is trunc(distance / radius) clamped to 1..=20 (the radius the
 /// blocking radius, at least a quarter cell), the step distance / rings.
-fn open_position_within(world: &World, def: DefId, point: &mut Vec2, distance: f32) -> bool {
-    if spot_open(world, def, *point) {
+fn open_position_within(world: &World, def: DefId, point: &mut Vec2, distance: f32, blockers: Option<&[SpotBlocker]>) -> bool {
+    if spot_open_in(world, def, *point, blockers) {
         return true;
     }
     let d = world.data.def(def);
@@ -1698,7 +1719,7 @@ fn open_position_within(world: &World, def: DefId, point: &mut Vec2, distance: f
         let mut offset = [(distance * f64::from(direction[0])) as f32, (distance * f64::from(direction[1])) as f32];
         for _ in 0..8 {
             let candidate = Vec2::new((f64::from(offset[0]) + f64::from(point.x)) as f32, (f64::from(offset[1]) + f64::from(point.y)) as f32);
-            if spot_open(world, def, candidate) {
+            if spot_open_in(world, def, candidate, blockers) {
                 *point = candidate;
                 return true;
             }
@@ -1984,7 +2005,7 @@ fn experience_income(world: &mut World) {
 // The Properties component Tick (5818D0)
 
 /// A queue-1 delivery runs one `5818D0` with the per-call amounts.
-pub(crate) fn properties_tick(world: &mut World, owner: PropertiesOwner) {
+pub(crate) fn properties_tick(world: &mut World, owner: PropertiesOwner, roster: Option<&crate::scheduler::MaintenanceActors>) {
     prepare(world);
     let needs = match owner {
         PropertiesOwner::Actor(a) => world.actors.get(a as usize).is_some() && actor_needs(world, a),
@@ -1992,7 +2013,7 @@ pub(crate) fn properties_tick(world: &mut World, owner: PropertiesOwner) {
         PropertiesOwner::Kingdom(k) => world.special_ops.kingdom_enchantments.iter().any(|e| e.kingdom == k),
     };
     if needs {
-        run_properties(world, owner, 1.0);
+        run_properties_in(world, owner, 1.0, roster);
     }
 }
 
@@ -2091,12 +2112,16 @@ fn expired(now: f32, created: f32, duration: f32) -> bool {
 /// heals (`562BA0`, not while dying) and the periodic damage (`5625C0`,
 /// event 2, reason 10, the damage type modifier), `scale` times each amount.
 fn run_properties(world: &mut World, owner: PropertiesOwner, scale: f32) {
+    run_properties_in(world, owner, scale, None);
+}
+
+fn run_properties_in(world: &mut World, owner: PropertiesOwner, scale: f32, roster: Option<&crate::scheduler::MaintenanceActors>) {
     let now = native_now(world);
     let data = world.special_ops.data.clone();
     expire_instances(world, data.as_deref(), owner, now);
     // Only an actor has a Body (+60).
     let PropertiesOwner::Actor(a) = owner else { return };
-    periodic_effects(world, a, scale);
+    periodic_effects(world, a, scale, roster);
 }
 
 /// `5818D0`'s instance loop for one owner (see [`run_properties`]).
@@ -2172,7 +2197,7 @@ fn expire_instances(world: &mut World, data: Option<&GeneralData>, owner: Proper
 /// `5818D0`'s periodic heals (`562BA0`, not while dying) and periodic damage
 /// (`5625C0`, event 2, reason 10, the damage type modifier) of an actor's
 /// own properties and enchantments, `scale` times each amount.
-fn periodic_effects(world: &mut World, a: ActorId, scale: f32) {
+fn periodic_effects(world: &mut World, a: ActorId, scale: f32, roster: Option<&crate::scheduler::MaintenanceActors>) {
     let id = a as usize;
     let Some(x) = world.actors.get(id) else { return };
     if !x.alive || x.removed {
@@ -2188,7 +2213,7 @@ fn periodic_effects(world: &mut World, a: ActorId, scale: f32) {
     // Evaluate before taking `world.combat` out so non-org actors see live `last_hit`/`bombarding`.
     let besieged = crate::supply::under_siege(world, a);
     let mut st = std::mem::take(&mut world.combat);
-    st.prepare(world);
+    st.prepare_in(world, roster);
     let max = st.actor(a).map(|c| c.max_health).filter(|&m| m > 0.0).unwrap_or(world.data.def(def).health);
     if !besieged {
         for h in own_heals.iter().chain(&ench_heals) {

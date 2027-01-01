@@ -29,6 +29,43 @@ use std::time::Instant;
 /// Environment variable that enables JSONL perf logging to the given path.
 pub const PERF_LOG_ENV: &str = "AA_PERF_LOG";
 
+/// Scope counters for useful Rayon work only. A busy worker can be
+/// preempted by the OS. The peak is concurrent jobs, not CPU utilization.
+#[derive(Default)]
+pub(crate) struct BatchMeter {
+    active: AtomicUsize,
+    peak: AtomicUsize,
+    workers: AtomicU64,
+}
+
+impl BatchMeter {
+    pub(crate) fn enabled() -> Option<Self> {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        (*ENABLED.get_or_init(|| std::env::var("AA_PERF_BATCHES").as_deref() == Ok("1"))
+            && is_enabled()).then(Self::default)
+    }
+
+    pub(crate) fn measure<T>(&self, job: impl FnOnce() -> T) -> T {
+        let n = self.active.fetch_add(1, Relaxed) + 1;
+        self.peak.fetch_max(n, Relaxed);
+        if let Some(i) = rayon::current_thread_index().filter(|&n| n < 64) {
+            self.workers.fetch_or(1_u64 << i, Relaxed);
+        }
+        let value = job();
+        self.active.fetch_sub(1, Relaxed);
+        value
+    }
+
+    pub(crate) fn report(self, stage: &str) {
+        let row = serde_json::json!({
+            "kind": "parallel_batch", "stage": stage,
+            "peak_jobs": self.peak.into_inner(),
+            "workers": self.workers.into_inner().count_ones(),
+        });
+        write_extra_json_line(&row.to_string());
+    }
+}
+
 /// Subsystem slots timed inside a simulation tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(usize)]

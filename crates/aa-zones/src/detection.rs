@@ -14,7 +14,7 @@
 //! Memory: `0x4EBC70` [`refresh_memory`]. Bulk setters `0x4EBFB0`,
 //! `0x4EBFD0`, `0x4EC270`.
 use crate::fpu;
-use crate::query::{KINGDOM_BITS, Kingdom};
+use crate::query::{Kingdom, kingdom_indices};
 use crate::set::ActorKey;
 use crate::tile::{
     MapGeometry, ZoneMap, VISIBLE_SHIFT, ZoneWorld, explored, set_explored, set_visible,
@@ -311,17 +311,12 @@ pub fn refresh_from_tiles<W: ActorDetectionWorld + ?Sized>(map: &ZoneMap, w: &mu
                 }
             }
             if e.flags & 2 != 0 {
-                let mut mask = w
+                let mask = w
                     .reveal_mask(e.actor)?
                     .ok_or(crate::Error::NativeNull("actor+0xB8 detection component"))?;
-                let mut i = 0;
-                while i < KINGDOM_BITS && mask != 0 {
-                    if mask & (1 << i) != 0 {
-                        let k = w.kingdom_slot(i)?;
-                        w.actor_reveal(actor, k, false, true)?;
-                        mask &= !(1 << i);
-                    }
-                    i += 1;
+                for i in kingdom_indices(mask) {
+                    let k = w.kingdom_slot(i)?;
+                    w.actor_reveal(actor, k, false, true)?;
                 }
             }
         }

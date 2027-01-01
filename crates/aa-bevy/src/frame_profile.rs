@@ -43,7 +43,8 @@ waypoints_us,ground_us,tints_us,cursor_us,scenery_us,pre_phase_us,update_phase_u
 pu_xform_us,pu_cam_us,pu_vis_us,pu_light_us,pu_tail_us,\
 r_prep_us,r_queue_us,r_prep_res_us,r_batch_us,r_bind_grp_us,r_draw_us,r_total_us,\
 gpu_frame_us,direct_draws,indirect_draws,indirect_commands,mdi_active,visible_instances,\
-culled_instances,gpu_preprocess_mode,render_mode,effective_path,dots_resident,dots_dirty_uploads";
+culled_instances,gpu_preprocess_mode,render_mode,effective_path,dots_resident,dots_dirty_uploads,\
+r_record_us,r_submit_us,r_finish_present_us";
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static COSTS: [AtomicU64; SPANS] = [const { AtomicU64::new(0) }; SPANS];
@@ -54,6 +55,8 @@ static MARKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static PU_MARKS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Render-thread sub-phase timestamps and durations (us).
 static R_MARKS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static GRAPH_MARKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static GRAPH_DURS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static R_DURS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 pub struct Span(usize, Instant);
@@ -151,6 +154,23 @@ pub fn install(app: &mut App) {
     // RenderApp sub-phase timings on the render thread.
     if let Some(render_app) = app.get_sub_app_mut(bevy::render::RenderApp) {
         use bevy::render::{Render, RenderSystems};
+        use bevy::render::renderer::{RenderGraph, RenderGraphSystems};
+        // Split the CPU render span at queue submission. These are wall
+        // times on the render thread, separate from device timestamps.
+        let before = first.clone();
+        let after = first.clone();
+        render_app.add_systems(RenderGraph, (
+            (move || {
+                if let Some(t) = before.get() {
+                    GRAPH_MARKS[0].store(t.elapsed().as_micros() as u64, Relaxed);
+                }
+            }).after(RenderGraphSystems::Render).before(RenderGraphSystems::Submit),
+            (move || {
+                if let Some(t) = after.get() {
+                    GRAPH_MARKS[1].store(t.elapsed().as_micros() as u64, Relaxed);
+                }
+            }).after(RenderGraphSystems::Submit).before(RenderGraphSystems::Finish),
+        ));
         let c0 = first.clone();
         let c1 = first.clone();
         let c2 = first.clone();
@@ -203,6 +223,11 @@ pub fn install(app: &mut App) {
                         R_DURS[4].store(t5.saturating_sub(t4), Relaxed);
                         R_DURS[5].store(t6.saturating_sub(t5), Relaxed);
                         R_DURS[6].store(t7.saturating_sub(t0), Relaxed);
+                        let a = GRAPH_MARKS[0].load(Relaxed).clamp(t5, t6.max(t5));
+                        let b = GRAPH_MARKS[1].load(Relaxed).clamp(a, t6.max(a));
+                        GRAPH_DURS[0].store(a - t5, Relaxed);
+                        GRAPH_DURS[1].store(b - a, Relaxed);
+                        GRAPH_DURS[2].store(t6.saturating_sub(b), Relaxed);
                     }
                 })
                     .after(RenderSystems::PostCleanup),
@@ -210,7 +235,13 @@ pub fn install(app: &mut App) {
         );
     }
     let mut frame = 0u64;
-    app.add_systems(Last, (move |front: Res<crate::ui::front::Front>, quit: Res<crate::ui::Quit>| {
+    let trace_motion = std::env::var_os("AA_TRACE_MOTION").is_some();
+    app.add_systems(Last, (move |front: Res<crate::ui::front::Front>, quit: Res<crate::ui::Quit>,
+                                 clock: Option<Res<crate::session::PresentationClock>>,
+                                 watched: Option<Res<crate::battle_view::PendingActors>>,
+                                 roots: Option<Res<crate::battle_view::ActorEntityMap>>,
+                                 poses: Query<&Transform, With<crate::battle_view::ActorView>>,
+                                 cameras: Query<&crate::camera::NativeCamera>| {
         let now = Instant::now();
         let dt = now.duration_since(last).as_micros();
         last = now;
@@ -218,7 +249,8 @@ pub fn install(app: &mut App) {
         let now_us = first.get().map_or(0, |epoch| epoch.elapsed().as_micros() as u64);
         let update = now_us.saturating_sub(start);
         frame += 1;
-        let click = if front.pointer.left_released { "up" } else if front.pointer.left_pressed { "down" } else { "" };
+        let click = if clock.as_deref().is_some_and(|c| c.presented_this_frame) { "" }
+            else if front.pointer.left_released { "up" } else if front.pointer.left_pressed { "down" } else { "" };
         if let Some(out) = csv_out.as_mut() {
             let _ = write!(out, "{frame},{:?},{click},{dt},{update}", front.page);
             for c in &COSTS {
@@ -238,7 +270,7 @@ pub fn install(app: &mut App) {
             let gpu = crate::gpu_stats::snapshot();
             let _ = writeln!(
                 out,
-                ",{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                ",{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                 u.saturating_sub(start),
                 p.saturating_sub(u),
                 l.saturating_sub(p),
@@ -266,6 +298,9 @@ pub fn install(app: &mut App) {
                 gpu.effective_path,
                 gpu.dots_resident,
                 gpu.dots_dirty_uploads,
+                GRAPH_DURS[0].load(Relaxed),
+                GRAPH_DURS[1].load(Relaxed),
+                GRAPH_DURS[2].load(Relaxed),
             );
             if quit.requested || frame.is_multiple_of(256) {
                 let _ = out.flush();
@@ -276,11 +311,30 @@ pub fn install(app: &mut App) {
             }
         }
         if aa_play::perf_trace::is_enabled() {
+            if trace_motion && let (Some(watched), Some(roots)) = (watched.as_deref(), roots.as_deref()) {
+                let points: Vec<_> = watched.watched.iter().filter_map(|&id| {
+                    let root = (*roots.0.get(id as usize)?)?;
+                    let pos = poses.get(root).ok()?.translation;
+                    Some((id, pos.x, pos.z))
+                }).take(32).collect();
+                if !points.is_empty() {
+                    let sample = serde_json::json!({ "kind":"drawn_units", "frame":frame, "points":points });
+                    aa_play::perf_trace::write_extra_json_line(&sample.to_string());
+                }
+            }
             let line = serde_json::json!({
                 "kind": "frame",
                 "frame": frame,
                 "page": format!("{:?}", front.page),
                 "frame_us": dt as u64,
+                "camera_target": cameras.single().ok().map(|cam| cam.target.to_array()),
+                "pan_active": cameras.single().is_ok_and(|cam| cam.pan_active()),
+                "between_updates": clock.as_deref().is_some_and(|c| c.presented_this_frame),
+                "alpha": clock.as_deref().map(|c| c.alpha),
+                "motion_tick": clock.as_deref().map(|c| c.motion.tick),
+                "motion_position": clock.as_deref().map(|c| c.motion.displayed_tick()),
+                "motion_alpha": clock.as_deref().and_then(|c| c.motion_fraction()),
+                "preview_units": clock.as_deref().and_then(|c| c.frame.as_ref()).map(|f| f.len()),
                 "update_us": update,
             });
             aa_play::perf_trace::write_extra_json_line(&line.to_string());

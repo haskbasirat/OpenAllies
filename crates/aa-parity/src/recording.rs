@@ -134,6 +134,40 @@ pub(crate) fn avar(bytes: &[u8], key: &str) -> Option<String> {
 /// as binary32 bits, 3 enum value index) and raw value (WorldRules 0x512420).
 pub type RuleRow = (String, u32, u32);
 
+/// One-based map slot in an ordinary integer world rule. Absence or zero
+/// preserves the exact historical drive-failure behavior.
+pub(crate) const UNPACK_RETRY_RULE: &str = "OpenAlliesUnpackRetrySlot";
+
+pub(crate) fn unpack_retry_slot(kind: u32, value: u32) -> Option<usize> {
+    (kind == 1 && value != 0).then(|| (value - 1) as usize)
+}
+
+pub(crate) fn with_unpack_retry(mut rows: Vec<RuleRow>, slot: Option<usize>) -> Vec<RuleRow> {
+    rows.retain(|r| r.0 != UNPACK_RETRY_RULE);
+    if let Some(value) = slot.and_then(|s| u32::try_from(s).ok()).and_then(|s| s.checked_add(1)) {
+        rows.push((UNPACK_RETRY_RULE.into(), 1, value));
+    }
+    rows
+}
+
+#[test]
+fn unpack_retry_rule_is_optional_and_preserves_existing_rows() {
+    let old = vec![("FogOfWar".to_owned(), 3, 1), ("Sun".to_owned(), 3, 0)];
+    assert_eq!(with_unpack_retry(old.clone(), None), old);
+    for slot in [0, 3, 15] {
+        let rows = with_unpack_retry(old.clone(), Some(slot));
+        assert_eq!(with_unpack_retry(rows.clone(), Some(slot)), rows);
+        assert_eq!(with_unpack_retry(rows.clone(), None), old);
+        let wire = rule_rows(&rows, &[]);
+        assert_eq!(wire.len(), old.len() + 1);
+        let entry = wire.last().unwrap();
+        assert_eq!(entry.key, utf16(UNPACK_RETRY_RULE));
+        assert_eq!(unpack_retry_slot(entry.kind, entry.value), Some(slot));
+    }
+    assert_eq!(unpack_retry_slot(1, 0), None);
+    assert_eq!(unpack_retry_slot(0, 1), None);
+}
+
 /// The world rules whose definition says `always_editable` (`Game/world_rules*.tgi`):
 /// what a rule row's flag holds where no map gives it, a random map's.
 fn always_editable_rules(sources: &mut aa_play::data::Sources) -> Vec<Rule> {
@@ -674,6 +708,9 @@ pub fn prelude(world: &World, game_root: &Path, session: &FilmSession) -> anyhow
 }
 
 fn build_prelude(world: &World, game_root: &Path, session: &FilmSession, editable: &[Rule]) -> anyhow::Result<FilmPrelude> {
+    // A resumed save can have just the extension row. Still recover the
+    // ordinary map rules or generator defaults in that case.
+    let use_defaults = session.rules.iter().all(|r| r.0 == UNPACK_RETRY_RULE);
     let roster = roster(world);
     let players = session_players(world, &roster);
     let entries: Vec<HeaderEntry> = roster
@@ -712,7 +749,7 @@ fn build_prelude(world: &World, game_root: &Path, session: &FilmSession, editabl
             let archive = aa_mapworld::MapArchive::from_bytes(bytes)?;
             let chunk = archive.decode_chunk("MAP_HEADER", 1 << 30)?;
             let (base, _) = MapHeader::decode_any_creator(&chunk)?;
-            let rows = if session.rules.is_empty() {
+            let rows = if use_defaults {
                 base.rules
                     .rules
                     .iter()
@@ -734,7 +771,7 @@ fn build_prelude(world: &World, game_root: &Path, session: &FilmSession, editabl
                 .iter()
                 .find(|r| r.0.eq_ignore_ascii_case("DifficultyLevel"))
                 .map_or(1, |r| r.2);
-            let rules = rule_rows(&rows, &base.rules.rules);
+            let rules = rule_rows(&with_unpack_retry(rows, world.unpack_retry_slot), &base.rules.rules);
             let name = utf16(&format!("Maps/{id}.RMP"));
             let teams = base.parameters.teams.clone();
             // The creator keeps every kingdom of the map, the header what the
@@ -834,7 +871,7 @@ fn build_prelude(world: &World, game_root: &Path, session: &FilmSession, editabl
             })
         }
         FilmSource::Random { params, parts } => {
-            let rows = if session.rules.is_empty() {
+            let rows = if use_defaults {
                 default_rules(world)
             } else {
                 session.rules.clone()
@@ -843,7 +880,7 @@ fn build_prelude(world: &World, game_root: &Path, session: &FilmSession, editabl
                 .iter()
                 .find(|r| r.0.eq_ignore_ascii_case("DifficultyLevel"))
                 .map_or(1, |r| r.2);
-            let rules = rule_rows(&rows, editable);
+            let rules = rule_rows(&with_unpack_retry(rows, world.unpack_retry_slot), editable);
             let templates: Vec<KingdomParameter> = parts
                 .kingdoms
                 .iter()

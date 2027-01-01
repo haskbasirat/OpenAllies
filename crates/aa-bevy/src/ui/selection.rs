@@ -33,7 +33,7 @@ use aa_play::Unit;
 use bevy::camera::primitives::Aabb;
 use bevy::camera::visibility::RenderLayers;
 use bevy::prelude::*;
-use bevy::window::{CursorOptions, PrimaryWindow};
+use bevy::window::{CursorIcon, CursorOptions, CustomCursor, CustomCursorImage, PrimaryWindow};
 use std::collections::HashMap;
 
 #[derive(Component)]
@@ -63,12 +63,23 @@ pub struct PlainBar {
     pub supply: bool,
 }
 
+/// Geometry of a health or supply bar that passed the full visibility check.
+struct BarAnchor {
+    actor: u32,
+    lower: f32,
+    size: Vec2,
+    under: f32,
+}
+
 /// The original selection art as Bevy materials.
 #[derive(Resource, Default)]
 pub struct SelectionArt {
     /// The Modern interface draws the bars: only [`Self::bars`] is filled.
     pub modern: bool,
     pub bars: Vec<PlainBar>,
+    anchors: Vec<BarAnchor>,
+    focus_actors: Vec<u32>,
+    ground_step: f32,
     loaded: bool,
     health: Bar,
     health_medium: Bar,
@@ -279,6 +290,72 @@ mod tests {
     use bevy::mesh::{Indices, VertexAttributeValues};
 
     #[test]
+    fn native_pointer_keeps_image_pixels_and_distinct_click_points() {
+        let mut cursors = Cursors::default();
+        let mut images = Assets::<Image>::default();
+        let frame = super::super::tex::make_image(32, 32, vec![255; 4096], Variant::default(), true);
+        let entry = super::super::tex::Entry { image: images.add(frame), size: [32, 32] };
+        let arrow = cursors.native_icon(&entry, Vec2::new(2., 3.), &mut images).unwrap();
+        let target = cursors.native_icon(&entry, Vec2::new(16., 16.), &mut images).unwrap();
+        for _ in 0..50 {
+            assert_eq!(cursors.native_icon(&entry, Vec2::new(2., 3.), &mut images).as_ref(), Some(&arrow));
+            assert_eq!(cursors.native_icon(&entry, Vec2::new(16., 16.), &mut images).as_ref(), Some(&target));
+        }
+        let CursorIcon::Custom(CustomCursor::Image(a)) = arrow else { panic!() };
+        let CursorIcon::Custom(CustomCursor::Image(b)) = target else { panic!() };
+        assert_eq!(a.hotspot, (2, 3));
+        assert_eq!(b.hotspot, (16, 16));
+        assert_ne!(a.handle, b.handle);
+        assert_eq!(images.len(), 2);
+        for handle in [a.handle, b.handle] {
+            let image = images.get(&handle).unwrap();
+            assert!(image.asset_usage.contains(bevy::asset::RenderAssetUsages::MAIN_WORLD));
+            assert_eq!(image.data.as_ref().unwrap().len(), 4096);
+        }
+    }
+
+    #[test]
+    fn native_pointer_rejects_unavailable_frames_and_invalid_hotspots() {
+        let mut cursors = Cursors::default();
+        let mut images = Assets::<Image>::default();
+        let image = images.add(super::super::tex::make_image(2, 2, vec![255; 16], Variant::default(), true));
+        let entry = super::super::tex::Entry { image, size: [2, 2] };
+        for hot in [Vec2::new(-1., 1.), Vec2::new(2., 0.), Vec2::new(0., 2.), Vec2::NAN] {
+            assert!(cursors.native_icon(&entry, hot, &mut images).is_none());
+        }
+        images.remove(entry.image.id());
+        assert!(cursors.native_icon(&entry, Vec2::ZERO, &mut images).is_none());
+        assert!(cursors.native.is_empty());
+    }
+
+    #[test]
+    fn pending_frame_moves_the_cached_cursor_without_a_battle() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        let mut window = Window::default();
+        window.set_physical_cursor_position(Some(Vec2::new(100., 120.).as_dvec2()));
+        let window = world.spawn((window, PrimaryWindow)).id();
+        let entity = world.spawn((CursorSprite, Transform::default(), Visibility::Visible)).id();
+        let entry = super::super::tex::Entry { image: Handle::default(), size: [31, 24] };
+        world.insert_resource(Cursors {
+            entity: Some(entity),
+            last_ready: Some(("move".into(), entry, Vec2::new(5., 7.))),
+            ..default()
+        });
+        world.run_system_once(present_cursor).unwrap();
+        let first = *world.get::<Transform>(entity).unwrap();
+        let mut window = world.get_mut::<Window>(window).unwrap();
+        let expected = Vec3::new(110.5 - window.physical_width() as f32 * 0.5, window.physical_height() as f32 * 0.5 - 125., 999.);
+        assert_eq!(first.translation, expected);
+        window.set_physical_cursor_position(Some(Vec2::new(105., 111.).as_dvec2()));
+        world.run_system_once(present_cursor).unwrap();
+        let next = world.get::<Transform>(entity).unwrap();
+        assert_eq!(next.translation - first.translation, Vec3::new(5., 9., 0.));
+        assert_eq!(next.scale, Vec3::new(31., 24., 1.));
+        assert_eq!(world.get::<Visibility>(entity), Some(&Visibility::Visible));
+    }
+
+    #[test]
     fn agrinion_focus_and_selection_follow_the_city_and_its_four_blocks() {
         let mut data = aa_play::GameData::default();
         data.defs.push(aa_play::Def { city: true, city_zone_radius: 42., ..Default::default() });
@@ -410,6 +487,8 @@ pub fn update(
     };
     let modern = art.modern;
     let mut plain: Vec<PlainBar> = Vec::new();
+    let mut anchors = std::mem::take(&mut art.anchors);
+    anchors.clear();
     let mut shown_supply: Vec<u32> = Vec::new();
     let mut add_bars = |id: u32, selected_actor: bool, want: &mut Vec<(Handle<Image>, Transform)>| {
         // A remembered structure may be drawn in fog. Its live health and
@@ -420,6 +499,7 @@ pub fn update(
         let (hx, hy) = half_extents_of(a, tf, *children);
         let view = camera_from_world.transform_point3(tf.translation - Vec3::Y * hx.max(hy));
         let Some((base, scale)) = bar_projection(view, clip, viewport) else { return };
+        let anchor = |size: Vec2, under| BarAnchor { actor: id, lower: hx.max(hy), size, under };
         let building = def.class == Some(aa_play::DefClass::Building);
         let mut below = 0.0;
         if selected_actor {
@@ -428,10 +508,12 @@ pub fn update(
                 // A regiment's flag has a bar for each man: only the wounded carry their own.
                 if a.org.is_none() || health < 0.995 {
                     let s = if building { art.health_medium.size } else { art.health.size };
+                    anchors.push(anchor(s, 0.0));
                     plain.push(PlainBar { at: base.xy(), width: s.x * scale.x, full: health.clamp(0.0, 1.0), supply: false });
                     below = s.y;
                 }
             } else if let Some((m, s)) = bar(if building { &art.health_medium } else { &art.health }, health) {
+                anchors.push(anchor(s, 0.0));
                 want.push((m, Transform::from_translation(base).with_scale((s * scale).extend(1.0))));
                 below = s.y;
             }
@@ -444,10 +526,12 @@ pub fn update(
             let stock = w.books.actor(id).map_or(0.0, |s| s.supply_stock);
             if modern {
                 let s = art.supply.size;
+                anchors.push(anchor(s, below));
                 let under = if below > 0.0 { (below + s.y) * scale.y * 0.5 + 5.0 } else { 0.0 };
                 plain.push(PlainBar { at: base.xy() - Vec2::Y * under, width: s.x * scale.x, full: (stock / def.supply_stockpile_max).clamp(0.0, 1.0), supply: true });
             } else if let Some((m, s)) = bar(&art.supply, stock / def.supply_stockpile_max) {
                 let offset = if below > 0.0 { (below + s.y) * 0.5 } else { 0.0 };
+                anchors.push(anchor(s, below));
                 want.push((m, Transform::from_translation(base - Vec3::Y * offset * scale.y).with_scale((s * scale).extend(1.0))));
             }
         }
@@ -479,6 +563,7 @@ pub fn update(
         }
     }
     art.bars = plain;
+    art.anchors = anchors;
     // Ground focus decals (0x458ED0 + 0x455030 + 0x459600):
     // - Selected objects with a BodyComponent NEVER show selected_vfx (0x4590A9
     //   jumps past selected_vfx after spawning the health bar VFX).
@@ -531,6 +616,8 @@ pub fn update(
         push_decal(id);
     }
     // pooled entities
+    art.focus_actors = seen_decal;
+    art.ground_step = w.map.cell_size;
     let changes = w.map.native_terrain.as_ref().map_or(0, |terrain| terrain.changes.len());
     if art.ground_changes != changes {
         art.ground_changes = changes;
@@ -622,6 +709,62 @@ pub fn update(
     }
 }
 
+/// Reproject only the last frame's eligible bars and ground decals. The
+/// simulation owns selection, fog and the health and supply values.
+pub(super) fn present(
+    mut art: ResMut<SelectionArt>,
+    clock: Res<crate::session::PresentationClock>,
+    actors: Res<crate::battle_view::ActorEntityMap>,
+    cameras: Query<(&Camera, &Transform), (With<NativeCamera>, Without<Indicator>)>,
+    views: Query<(&ActorView, &Transform, &Visibility), Without<Indicator>>,
+    mut indicators: Query<&mut Transform, With<Indicator>>,
+    terrain: Option<Res<crate::scene::TerrainQuality>>,
+    drawn_ground: Option<Res<crate::camera::Ground>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+) {
+    let _profile = crate::frame_profile::span(crate::frame_profile::SELECTION);
+    let art = &mut *art;
+    if art.anchors.is_empty() && art.focus_actors.is_empty() { return }
+    let Ok((camera, cam)) = cameras.single() else { return };
+    let camera_from_world = cam.to_matrix().inverse();
+    let viewport = camera.physical_viewport_size().unwrap_or_default().as_vec2();
+    let clip = camera.clip_from_view();
+    let position = |id| {
+        let (actor, tf, vis) = views.get(actors.get(id)?).ok()?;
+        Some(actor.presentation_position(tf, vis, clock.alpha))
+    };
+    for (i, anchor) in art.anchors.iter().enumerate() {
+        let Some(p) = position(anchor.actor) else { continue };
+        let view = camera_from_world.transform_point3(p - Vec3::Y * anchor.lower);
+        let (base, scale) = bar_projection(view, clip, viewport)
+            .unwrap_or((Vec3::new(-viewport.x, -viewport.y, -1.0), Vec2::ZERO));
+        let offset = if anchor.under > 0.0 { (anchor.under + anchor.size.y) * scale.y * 0.5 } else { 0.0 };
+        if art.modern {
+            if let Some(bar) = art.bars.get_mut(i) {
+                let pad = if anchor.under > 0.0 { 5.0 } else { 0.0 };
+                bar.at = base.xy() - Vec2::Y * (offset + pad);
+                bar.width = anchor.size.x * scale.x;
+            }
+        } else if let Some(&entity) = art.pool.get(i)
+            && let Ok(mut t) = indicators.get_mut(entity)
+        {
+            t.set_if_neq(Transform::from_translation(base - Vec3::Y * offset).with_scale((anchor.size * scale).extend(1.0)));
+        }
+    }
+    let surface = terrain.as_ref().and_then(|q| q.surface.as_ref());
+    if surface.is_none() && drawn_ground.is_none() { return }
+    let step = surface.map_or(art.ground_step, |s| s.step);
+    let height = |x: f32, z: f32| surface.map_or_else(|| (drawn_ground.as_ref().unwrap().0)(x, z), |s| s.corner(x, z));
+    for (&id, (_, mesh, last)) in art.focus_actors.iter().zip(&mut art.focus) {
+        let (Some(p), Some(t)) = (position(id), last.as_mut()) else { continue };
+        let at = Vec3::new(p.x, 0.0, p.z);
+        if t.translation != at {
+            t.translation = at;
+            let _ = meshes.insert(mesh.id(), ground_decal(&height, t, step));
+        }
+    }
+}
+
 /// One cursor definition (cursors_aa.tgi).
 struct CursorDef {
     frames: Vec<String>,
@@ -638,11 +781,14 @@ pub struct Cursors {
     started: Option<std::time::Instant>,
     requested: std::collections::HashSet<String>,
     last_ready: Option<(String, super::tex::Entry, Vec2)>,
+    native: HashMap<(AssetId<Image>, (u16, u16)), CursorIcon>,
+    probe_native: bool,
 }
 
 impl Cursors {
     fn load(&mut self, front: &super::front::Front) {
         self.loaded = true;
+        self.probe_native = std::env::var("AA_QA_NATIVE_CURSOR").as_deref() == Ok("1");
         let data = &front.ui.store.root;
         for n in super::datafile::load(data, "Cursors/cursors_aa.tgi").iter().filter(|n| n.name.eq_ignore_ascii_case("Cursor")) {
             let ids = n.get("IDS").unwrap_or_default().to_ascii_lowercase();
@@ -663,6 +809,42 @@ impl Cursors {
                 );
             }
         }
+    }
+
+    /// The OS follows the mouse even during a long game frame. Only the
+    /// cursor art changes here. Hotspots are physical image pixels.
+    fn native_icon(&mut self, entry: &super::tex::Entry, hot: Vec2, images: &mut Assets<Image>) -> Option<CursorIcon> {
+        let [w, h] = entry.size;
+        if !(1..=2048).contains(&w) || !(1..=2048).contains(&h) || !hot.is_finite()
+            || hot.x < 0.0 || hot.y < 0.0 || hot.x >= w as f32 || hot.y >= h as f32
+        {
+            return None;
+        }
+        let hotspot = (hot.x as u16, hot.y as u16);
+        let id = entry.image.id();
+        if let Some(icon) = self.native.get(&(id, hotspot)) {
+            return Some(icon.clone());
+        }
+        let image = images.get(id)?;
+        let desc = &image.texture_descriptor;
+        use bevy::render::render_resource::{TextureDimension, TextureFormat};
+        if (image.width(), image.height()) != (w, h)
+            || desc.dimension != TextureDimension::D2 || desc.size.depth_or_array_layers != 1
+            || desc.mip_level_count != 1 || desc.sample_count != 1
+            || !matches!(desc.format, TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb)
+            || image.data.as_ref()?.len() != w as usize * h as usize * 4 {
+            return None;
+        }
+        // Bevy caches platform cursors by asset ID without the hotspot.
+        // Alias only a frame shared by definitions with distinct click points.
+        let handle = if self.native.keys().any(|(other, _)| *other == id) {
+            images.add(image.clone())
+        } else {
+            entry.image.clone()
+        };
+        let icon = CursorIcon::Custom(CustomCursor::Image(CustomCursorImage { handle, hotspot, ..default() }));
+        self.native.insert((id, hotspot), icon.clone());
+        Some(icon)
     }
 }
 
@@ -719,6 +901,30 @@ fn cursor_ids(front: &super::front::Front, sel: Option<&Selecting>, edge: Option
     "primary".into()
 }
 
+fn cursor_transform(window: &Window, p: Vec2, size: [u32; 2], hot: Vec2) -> Transform {
+    let size = Vec2::new(size[0] as f32, size[1] as f32);
+    // Top-left at the cursor minus the hotspot, window pixels y down.
+    let x = p.x - hot.x + size.x * 0.5 - window.physical_width() as f32 * 0.5;
+    let y = window.physical_height() as f32 * 0.5 - (p.y - hot.y + size.y * 0.5);
+    Transform::from_xyz(x.floor() + 0.5 * (size.x % 2.0), y.floor(), 999.0).with_scale(size.extend(1.0))
+}
+
+/// Only the software fallback needs position updates between game ticks.
+pub(super) fn present_cursor(
+    cursors: Res<Cursors>,
+    script: Option<Res<super::script::Script>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut sprites: Query<&mut Transform, With<CursorSprite>>,
+) {
+    if script.is_some() { return }
+    let (Some(entity), Some((_, entry, hot)), Ok(window)) = (cursors.entity, &cursors.last_ready, windows.single()) else { return };
+    if let Some(p) = window.physical_cursor_position()
+        && let Ok(mut tf) = sprites.get_mut(entity)
+    {
+        tf.set_if_neq(cursor_transform(window, p, entry.size, *hot));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn cursor(
     mut commands: Commands,
@@ -726,7 +932,9 @@ pub fn cursor(
     mut renderer: ResMut<super::render::UiRenderer>,
     front: Res<super::front::Front>,
     sel: Option<Res<Selecting>>,
-    mut windows: Query<(&Window, &mut CursorOptions), With<PrimaryWindow>>,
+    mut windows: Query<(Entity, &Window, &mut CursorOptions, Option<&CursorIcon>), With<PrimaryWindow>>,
+    script: Option<Res<super::script::Script>>,
+    mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<ColorMaterial>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut sprite: Query<(&mut Transform, &mut MeshMaterial2d<ColorMaterial>, &mut Visibility), With<CursorSprite>>,
@@ -735,7 +943,7 @@ pub fn cursor(
     if !cursors.loaded {
         cursors.load(&front);
     }
-    let Ok((window, mut opts)) = windows.single_mut() else { return };
+    let Ok((window_id, window, mut opts, current)) = windows.single_mut() else { return };
     let started = *cursors.started.get_or_insert_with(std::time::Instant::now);
     let Some(p) = front.pointer.pos.or(window.physical_cursor_position()) else {
         if let Some(e) = cursors.entity {
@@ -786,6 +994,25 @@ pub fn cursor(
         cursors.last_ready = Some((path, entry, hot));
     }
     let Some((path, entry, hot)) = cursors.last_ready.clone() else { return };
+    // Scripted photographs need a rendered cursor because a screenshot
+    // cannot include a native pointer. Normal play uses the window cursor.
+    if (script.is_none() || cursors.probe_native)
+        && let Some(icon) = cursors.native_icon(&entry, hot, &mut images)
+    {
+        if current != Some(&icon) {
+            if cursors.probe_native {
+                info!("QA native cursor: {ids} {path} {:?} hotspot {hot:?}", entry.size);
+            }
+            commands.entity(window_id).insert(icon);
+        }
+        if !opts.visible {
+            opts.visible = true;
+        }
+        if let Some(entity) = cursors.entity.take() {
+            commands.entity(entity).try_despawn();
+        }
+        return;
+    }
     if opts.visible {
         opts.visible = false;
     }
@@ -794,11 +1021,7 @@ pub fn cursor(
         .entry(path)
         .or_insert_with(|| materials.add(ColorMaterial { texture: Some(entry.image.clone()), alpha_mode: bevy::sprite_render::AlphaMode2d::Blend, ..default() }))
         .clone();
-    let size = Vec2::new(entry.size[0] as f32, entry.size[1] as f32);
-    // top-left at the cursor minus the hotspot, window pixels y down
-    let x = p.x - hot.x + size.x * 0.5 - w * 0.5;
-    let y = h * 0.5 - (p.y - hot.y + size.y * 0.5);
-    let t = Transform::from_xyz(x.floor() + 0.5 * (size.x % 2.0), y.floor(), 999.0).with_scale(Vec3::new(size.x, size.y, 1.0));
+    let t = cursor_transform(window, p, entry.size, hot);
     match cursors.entity.and_then(|e| sprite.get_mut(e).ok()) {
         Some((mut tf, mut m, mut v)) => {
             if *tf != t {

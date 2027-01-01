@@ -101,6 +101,19 @@ impl Regiment<'_> {
     }
     fn store_list(&mut self, targets: &Targets) {
         let o = self.o;
+        // Refresh and Engage often publish the same ordered list twice
+        // in a delivery. In that case replace_engage_targets would touch
+        // no attacker links, formation or property. A joining member still
+        // needs the transition from detached to inherited speed limits.
+        if self.ms.speeds.joining.is_none()
+            && let Some(row) = self.world.combat.org(o)
+            && row.engage.len() == targets.nodes.len()
+            && row.engage.iter().zip(&targets.nodes).all(|(current, next)| {
+                current.priority == next.priority && current.target == thing(next.gtid.wrapping_sub(1))
+            })
+        {
+            return;
+        }
         sync_org_speeds_in(self.ms, self.world, o, |world| {
             let replacement = targets.nodes.iter().map(|n| combat::EngageTarget { target: thing(n.gtid.wrapping_sub(1)), priority: n.priority }).collect();
             combat::replace_engage_targets(&mut world.combat, o, replacement);
@@ -3217,6 +3230,40 @@ impl reform_port::ReformThinkWorld for Regiment<'_> {
         think_in(self.world, self.o, f32::from_bits(ONE_BITS));
         Ok(())
     }
+}
+
+#[test]
+fn repeated_engage_publication_preserves_target_order_and_reverse_links() {
+    use crate::world::Organization;
+    let data = GameData { defs: vec![Def::default()], ..Default::default() };
+    let mut world = World::empty(data.into(), Default::default(), 1);
+    for id in 0..3 {
+        world.orgs.push(Organization {
+            id, def: 0, kingdom: 0, members: vec![], hq: None, order: Order::Idle,
+            anchor: Vec2::ZERO, heading: 0., morale: 45., experience: 0., alive: true,
+        });
+        world.combat.orgs[id as usize].morale_max = 45.;
+    }
+    let mut ms = MovementState::default();
+    ms.ensure(&world);
+    let rules = ms.prepare(&world);
+    let mut host = Regiment { ms: &mut ms, world: &mut world, rules, o: 0, resetting: false, resuming_from_engage: false, activating_direct_attack: false };
+    let mut targets = Targets { nodes: [1, 2].map(|o| TargetNode { gtid: gtid(TargetRef::Org(o)), priority: 3 }).into() };
+    host.store_list(&targets);
+    let before = host.world.combat.orgs[0].engage.as_ptr();
+    host.store_list(&targets);
+    assert_eq!(host.world.combat.orgs[0].engage.as_ptr(), before);
+    assert_eq!(host.world.combat.orgs[1].engaged_by, [0]);
+    targets.nodes.reverse();
+    host.store_list(&targets);
+    assert_eq!(host.list(), targets);
+    targets.nodes[0].priority = 2;
+    host.store_list(&targets);
+    assert_eq!(host.list(), targets);
+    targets.nodes.pop();
+    host.store_list(&targets);
+    assert!(host.world.combat.orgs[1].engaged_by.is_empty());
+    assert_eq!(host.world.combat.orgs[2].engaged_by, [0]);
 }
 
 #[test]

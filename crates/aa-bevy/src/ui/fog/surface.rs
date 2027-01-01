@@ -1,6 +1,12 @@
 //! Terrain fog blocks (723960, 720AD0, 71BEF0). Compute the neighbourhood
 //! only for blocks whose one-tile halo or interior changed since upload.
+use rayon::prelude::*;
+
 const PIXELS: usize = 16;
+const MAX_TILES: usize = 16;
+// Samples include both ends of a block. Leave room for the last centre
+// and a neighbour on either side, including off-map samples.
+const PATCH: usize = MAX_TILES + 3;
 
 #[derive(Default)]
 pub(super) struct Surface {
@@ -11,6 +17,8 @@ pub(super) struct Surface {
     tiles: usize,
     previous: Vec<u8>,
     dirty: Vec<bool>,
+    /// Pixel rectangles covering the blocks written by the latest update.
+    pub(super) uploads: Vec<[u32; 4]>,
     samples: Vec<Sample>,
 }
 
@@ -87,7 +95,7 @@ impl Sample {
 impl Surface {
     fn blocks(w: u32, h: u32, tile: f32) -> (usize, usize, usize) {
         let tiles = if tile > 0.0 {
-            (8.0 / tile).round().clamp(1.0, 16.0) as usize
+            (8.0 / tile).round().clamp(1.0, MAX_TILES as f32) as usize
         } else {
             4
         };
@@ -118,6 +126,7 @@ impl Surface {
             samples,
             previous: vec![0; width * height],
             dirty: vec![true; across * down],
+            uploads: Vec::new(),
         }
     }
 
@@ -127,53 +136,99 @@ impl Surface {
 
     pub(super) fn write(&mut self, shown: &[u8], data: &mut [u8]) {
         let n = self.tiles;
-        for (t, (&v, old)) in shown.iter().zip(&mut self.previous).enumerate() {
-            if *old == v {
+        const RUN: usize = 64;
+        for (i, (current, prior)) in shown.chunks(RUN).zip(self.previous.chunks_mut(RUN)).enumerate() {
+            if current == &*prior {
                 continue;
             }
-            *old = v;
-            let (x, y) = (t % self.width, t / self.width);
-            for by in y.saturating_sub(1) / n..=((y + 1) / n).min(self.down - 1) {
-                for bx in x.saturating_sub(1) / n..=((x + 1) / n).min(self.across - 1) {
-                    self.dirty[by * self.across + bx] = true;
+            for (offset, (&v, old)) in current.iter().zip(prior).enumerate() {
+                if *old == v {
+                    continue;
+                }
+                *old = v;
+                let t = i * RUN + offset;
+                let (x, y) = (t % self.width, t / self.width);
+                for by in y.saturating_sub(1) / n..=((y + 1) / n).min(self.down - 1) {
+                    for bx in x.saturating_sub(1) / n..=((x + 1) / n).min(self.across - 1) {
+                        self.dirty[by * self.across + bx] = true;
+                    }
                 }
             }
         }
         let stride = self.across * PIXELS;
-        for (i, dirty) in self.dirty.iter_mut().enumerate() {
-            if !std::mem::take(dirty) {
-                continue;
-            }
-            let (bx, by) = (i % self.across, i / self.across);
-            let base = (by * stride + bx) * PIXELS;
-            // Most of a large map is uniformly dark or uniformly lit.
-            // Include the entire halo before skipping the radial filter.
-            let (x, y) = (bx * n, by * n);
-            if x > 0 && y > 0 && x + n < self.width && y + n < self.height {
-                let centre = shown[y * self.width + x];
-                if (y - 1..=y + n).all(|row| {
-                    let start = row * self.width + x - 1;
-                    shown[start..start + n + 2].iter().all(|&v| v == centre)
-                }) {
-                    for row in 0..PIXELS {
-                        let start = base + row * stride;
-                        data[start..start + PIXELS].fill(centre);
-                    }
-                    continue;
+        let render = |(by, strip): (usize, &mut [u8])| {
+            let flags = &self.dirty[by * self.across..(by + 1) * self.across];
+            for (bx, &dirty) in flags.iter().enumerate() {
+                if dirty {
+                    self.block(shown, &mut strip[bx * PIXELS..], stride, bx * n, by * n);
                 }
             }
-            for (p, sample) in self.samples.iter().enumerate() {
-                let shade = sample.shade(|dx, dy| {
-                    let x = (bx * n + sample.x).wrapping_add_signed(dx);
-                    let y = (by * n + sample.y).wrapping_add_signed(dy);
-                    if x < self.width && y < self.height {
-                        shown[y * self.width + x]
-                    } else {
-                        255
-                    }
-                });
-                data[base + (p / PIXELS) * stride + p % PIXELS] = shade;
+        };
+        // Jobs write disjoint strips. Every sample reads the same completed
+        // fade snapshot, so the filter order and texture upload stay intact.
+        let strip = PIXELS * stride;
+        if self.dirty.iter().filter(|&&v| v).take(128).count() == 128 {
+            data.par_chunks_exact_mut(strip).take(self.down).enumerate().for_each(render);
+        } else {
+            data.chunks_exact_mut(strip).take(self.down).enumerate().for_each(render);
+        }
+        // One rectangle per group of rows bounds queue overhead. Keep
+        // gaps between adjacent changed blocks inside each rectangle.
+        self.uploads.clear();
+        let group = self.down.div_ceil(24);
+        let mut area = 0;
+        for (i, rows) in self.dirty.chunks(group * self.across).enumerate() {
+            let (mut left, mut right) = (self.across, 0);
+            for row in rows.chunks_exact(self.across) {
+                if let Some(x) = row.iter().position(|&v| v) {
+                    left = left.min(x);
+                    right = right.max(row.iter().rposition(|&v| v).unwrap() + 1);
+                }
             }
+            if left < right {
+                let h = rows.len() / self.across;
+                area += h * (right - left);
+                self.uploads.push([left, i * group, right - left, h].map(|v| (v * PIXELS) as u32));
+            }
+        }
+        if area * 2 > self.dirty.len() {
+            self.uploads.clear();
+            let (w, h) = self.size();
+            self.uploads.push([0, 0, w, h]);
+        }
+        self.dirty.fill(false);
+    }
+
+    fn block(&self, shown: &[u8], data: &mut [u8], stride: usize, x: usize, y: usize) {
+        let n = self.tiles;
+        // Keep the same uniform-block test, including the one-tile halo.
+        if x > 0 && y > 0 && x + n < self.width && y + n < self.height {
+            let centre = shown[y * self.width + x];
+            if (y - 1..=y + n).all(|row| {
+                let start = row * self.width + x - 1;
+                shown[start..start + n + 2].iter().all(|&v| v == centre)
+            }) {
+                for row in 0..PIXELS {
+                    data[row * stride..row * stride + PIXELS].fill(centre);
+                }
+                return;
+            }
+        }
+        // Copy a small, contiguous tile patch once. The filter can now
+        // sample every neighbour without testing both map edges per tap.
+        let mut patch = [[255u8; PATCH]; PATCH];
+        let x0 = x.saturating_sub(1);
+        let x1 = (x + n + 2).min(self.width);
+        let col = usize::from(x == 0);
+        for ty in y.saturating_sub(1)..(y + n + 2).min(self.height) {
+            let start = ty * self.width;
+            patch[ty + 1 - y][col..col + x1 - x0].copy_from_slice(&shown[start + x0..start + x1]);
+        }
+        for (p, sample) in self.samples.iter().enumerate() {
+            let shade = sample.shade(|dx, dy| {
+                patch[(sample.y + 1).wrapping_add_signed(dy)][(sample.x + 1).wrapping_add_signed(dx)]
+            });
+            data[(p / PIXELS) * stride + p % PIXELS] = shade;
         }
     }
 }
@@ -193,6 +248,68 @@ mod tests {
             255
         );
         assert_eq!(Sample::new(0.1, 0.2).shade(|_, _| 128), 128);
+    }
+
+    #[test]
+    fn parallel_and_sparse_updates_match_direct_map_sampling() {
+        // Whole and partial blocks, thin maps, every tile-to-pixel ratio,
+        // and a large enough map for the parallel strip path.
+        for n in 1..=MAX_TILES {
+            let (w, h) = match n {
+                1 => (1, 23),
+                4 => (75, 63),
+                _ => (3 * n + 1, 2 * n + 2),
+            };
+            let mut surface = Surface::new(w as u32, h as u32, 8.0 / n as f32);
+            let (tw, th) = surface.size();
+            let mut texels = vec![0; (tw * th) as usize];
+            let mut tiles: Vec<_> = (0..w * h).map(|i| ((i * 37 + 1) % 255) as u8).collect();
+            for pass in 0..2 {
+                if pass != 0 {
+                    // Changing the first tile avoids invalidating any block
+                    // beyond its one-tile neighbourhood.
+                    tiles[0] = 255;
+                }
+                surface.write(&tiles, &mut texels);
+                for (p, &actual) in texels.iter().enumerate() {
+                    let (x, y) = (p % tw as usize, p / tw as usize);
+                    let sample = &surface.samples[(y % PIXELS) * PIXELS + x % PIXELS];
+                    let expected = sample.shade(|dx, dy| {
+                        let tx = (x / PIXELS * n + sample.x).wrapping_add_signed(dx);
+                        let ty = (y / PIXELS * n + sample.y).wrapping_add_signed(dy);
+                        if tx < w && ty < h { tiles[ty * w + tx] } else { 255 }
+                    });
+                    assert_eq!(actual, expected, "n={n} x={x} y={y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn patch_copies_match_full_images_for_edges_gaps_and_no_changes() {
+        let (w, h) = (171, 129);
+        let mut surface = Surface::new(w as u32, h as u32, 2.0);
+        let (tw, th) = surface.size();
+        let mut tiles = vec![255; w * h];
+        let mut full = vec![0; (tw * th) as usize];
+        let mut patched = full.clone();
+        for indexes in [&[][..], &[0, w - 1, w * h - 1, (h - 1) * w], &[8 * w + 21, 61 * w + 41], &[]] {
+            for &i in indexes {
+                tiles[i] = 0;
+            }
+            surface.write(&tiles, &mut full);
+            assert!(surface.uploads.len() <= 24);
+            for &[x, y, width, height] in &surface.uploads {
+                assert!(x + width <= tw && y + height <= th && width > 0 && height > 0);
+                for row in y..y + height {
+                    let begin = (row * tw + x) as usize;
+                    let range = begin..begin + width as usize;
+                    patched[range.clone()].copy_from_slice(&full[range]);
+                }
+            }
+            assert_eq!(full, patched);
+        }
+        assert!(surface.uploads.is_empty());
     }
 
     #[test]

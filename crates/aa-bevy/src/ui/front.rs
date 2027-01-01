@@ -837,7 +837,7 @@ impl Front {
             .map(|s| (lo, hi, s.max(1e-3).log2()))
     }
 
-    /// Set the live battle game speed by exponent (`-2.0..=2.0` -> `25%..=400%`).
+    /// Use the active session's exponent range for live play or film playback.
     pub fn set_battle_speed(&mut self, exp: f32) {
         if self.page != Page::Game || self.battle_speed.is_none() {
             return;
@@ -2247,7 +2247,7 @@ pub fn frame(
         }
     }
     f.ui_ms = Some(time.elapsed().as_millis() as u64);
-    f.battle_speed = battle.as_ref().map(|b| b.speed);
+    f.battle_speed = battle.as_ref().map(|b| b.limited_speed(b.speed));
     if let Some(b) = battle.as_ref() {
         f.battle_speed_limits = b.speed_limits();
     }
@@ -2366,6 +2366,7 @@ pub fn frame(
             (e.key_code, text)
         })
         .collect();
+    let scripted = script.is_some();
     if let Some(mut s) = script {
         s.inject(&mut f.ui, &mut input, &mut typed);
     }
@@ -2932,6 +2933,17 @@ pub fn frame(
         f.launch_film();
     } else if out.launch {
         if let Some((mut setup, random)) = f.custom.launch_setup() {
+            let watched_seat = if scripted && !out.lan_load && !f.lan.active() && f.campaign.battle.is_none()
+                && std::env::var("AA_UI_ALL_COMPUTERS").as_deref() == Ok("1")
+            {
+                let seat = f.custom.scripted_computers(&mut setup);
+                if seat.is_none() {
+                    warn!("AA_UI_ALL_COMPUTERS could not assign a computer to the local seat");
+                }
+                seat
+            } else {
+                None
+            };
             f.custom.localize_setup(&f.ui, &mut setup);
             info!("launch: {setup:?}, generals {:?}", f.custom.launched_profiles);
             let starting = f.custom.rule_value("StartingExperience").and_then(|v| v.trim().parse::<f32>().ok());
@@ -2955,6 +2967,8 @@ pub fn frame(
             if f.lan.active() {
                 let (_, local) = f.lan.kingdoms(&f.custom);
                 commands.insert_resource(crate::session::PendingLocalKingdom(local));
+            } else if let Some(local) = watched_seat {
+                commands.insert_resource(crate::session::PendingLocalKingdom(Some(local as aa_play::KingdomId)));
             }
         }
     }

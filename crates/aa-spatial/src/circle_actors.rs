@@ -20,7 +20,7 @@ use crate::{
     index_world::CollisionView,
     query::{self, QueryGeometry, QueryPolicy},
 };
-use aa_numeric::Binary;
+use aa_numeric::Fast;
 use std::cmp::Ordering;
 
 /// Descriptor +38 written by `5580F0` (`[esp+44] = 0x4000`).
@@ -80,7 +80,7 @@ impl Cursor {
     /// 558450..55848E: ST0 = vf+0 radius + query radius; dx stored binary32.
     fn within(&self, index: &SpatialIndex, actor: ActorKey) -> Result<bool> {
         let p = index.precision();
-        let b = |bits: u32| Binary::from_f32_bits(bits).map_err(Error::from);
+        let b = |bits: u32| Fast::from_f32_bits(bits).map_err(Error::from);
         let member = index.member(actor)?;
         let r = b(member.soft.radius_bits)?.add(&b(self.radius)?, p)?;
         let position = member.actor.position;
@@ -104,10 +104,8 @@ impl Cursor {
                 let value = index.node(node)?.clone();
                 self.node = value.next;
                 let actor = value.actor;
-                if query::mark(index, &mut self.head, actor)? {
-                    continue;
-                }
-                if index.member(actor)?.actor.flags & REQUIRED_ACTOR_FLAGS != REQUIRED_ACTOR_FLAGS {
+                let Some(member) = index.mark_member(&mut self.head, actor)? else { continue };
+                if member.actor.flags & REQUIRED_ACTOR_FLAGS != REQUIRED_ACTOR_FLAGS {
                     continue;
                 }
                 if collision::excluded(actor, &mut self.descriptor, &mut CollisionView { index, policy })
@@ -119,11 +117,12 @@ impl Cursor {
                     continue;
                 }
                 //5587E5: a stale or null GTID returns NULL (the scan ends).
-                let reference = index.member(actor)?.reference;
+                let member = index.member(actor)?;
+                let reference = member.reference;
                 if index.resolve_reference(reference) != Some(actor) {
                     return Ok(None);
                 }
-                if !index.member(actor)?.actor_category {
+                if !member.actor_category {
                     continue;
                 }
                 return Ok(Some(reference));

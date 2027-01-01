@@ -68,6 +68,29 @@ fn world(cells: u32, mode: FogMode) -> (World, Ids) {
     (w, ids)
 }
 
+#[test]
+fn large_fog_shading_matches_individual_tiles_for_each_viewer() {
+    let (mut w, _) = world(385, FogMode::Full);
+    fog::ensure(&mut w);
+    let engine = w.fog.engine.as_mut().unwrap();
+    for (t, tile) in engine.map.tiles.iter_mut().enumerate() {
+        tile.fog = ((t % 4) | ((t / 4 % 4) << 16)) as u32;
+    }
+    let mut result = Vec::new();
+    for viewer in [Some(0), Some(1), None] {
+        fog::shade(&w, viewer, 128, &mut result);
+        assert_eq!(result.len(), 385 * 385);
+        for (i, &actual) in result.iter().enumerate() {
+            let expected = match fog::tile_view(&w, viewer, (i % 385) as i32, (i / 385) as i32) {
+                TileView::Explored => 128,
+                TileView::Visible => 0,
+                TileView::Unexplored => 255,
+            };
+            assert_eq!(actual, expected);
+        }
+    }
+}
+
 fn org(w: &mut World, def: u32, kingdom: u32, members: Vec<u32>, at: Vec2) -> u32 {
     let id = w.orgs.len() as u32;
     for &m in &members {

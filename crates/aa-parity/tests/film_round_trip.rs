@@ -405,6 +405,7 @@ fn film_of(path: &Path) -> Film {
 fn replay_film(path: &Path, recorded: &Recorded) {
     let clock = std::time::Instant::now();
     let (mut world, mut player) = open_film(path, &FilmData::new(game_root()), SyncMode::Strict).unwrap_or_else(|e| panic!("open_film: {e:?}"));
+    assert_eq!(world.unpack_retry_slot, recorded.world.unpack_retry_slot);
     println!("open_film took {:?}", clock.elapsed());
     println!("replay start: rng {:#x}, S {:?}, generals {:?}", world.native_rng.state, world.trace.checkpoint(), (0..world.kingdoms.len() as u32).map(|k| aa_play::special_ops::general(&world, k).map(|g| g.id.clone())).collect::<Vec<_>>());
     println!("notes: {:?}", player.notes());
@@ -538,7 +539,11 @@ fn resume_live_battle_twice() {
             assert_eq!(saved.tick, tick);
             assert_eq!(saved.pending, commands);
             let mut loaded = fresh(&saved.launch);
+            // A legacy recording must override any fresh-launch setting.
+            assert_eq!(saved.unpack_retry_slot(), None);
+            loaded.unpack_retry_slot = Some(0);
             let restored = saved.restore(&mut loaded, &root).unwrap();
+            assert_eq!(loaded.unpack_retry_slot, None);
             assert_eq!(digest(&loaded), digest(world));
             assert_eq!(restored.stats(), recorder.stats());
             pending = saved.pending;
@@ -598,6 +603,7 @@ fn resume_generated_battle() {
         world
     };
     let mut original = fresh(&launch);
+    original.unpack_retry_slot = Some(original.ids.kingdom_slot(1).unwrap());
     aa_play::fog::set_mode(&mut original, FogMode::Full);
     aa_play::fog::ensure(&mut original);
     let mut source = Recorder::new(&original, registries(), None);
@@ -614,6 +620,7 @@ fn resume_generated_battle() {
     assert_eq!(saved.local, 1);
     let mut loaded = fresh(&saved.launch);
     let mut recorder = saved.restore(&mut loaded, &root).unwrap();
+    assert_eq!(loaded.unpack_retry_slot, original.unpack_retry_slot);
     assert_eq!(loaded.fog.mode, original.fog.mode);
     for _ in 0..120 {
         source.step(&mut original, Vec::new());
@@ -648,6 +655,8 @@ fn resume_export(accelerated: bool) {
     let dir = scratch(if accelerated { "resumed-fast" } else { "resumed-movie" });
     let slot = dir.join("slot.oab");
     let mut world = fresh();
+    let retry = accelerated.then(|| world.ids.kingdom_slot(0).unwrap());
+    world.unpack_retry_slot = retry;
     let mut recorder = Recorder::new(&world, registries(), None);
     let mut digests = Vec::new();
     let mut pending = Vec::new();
@@ -677,12 +686,15 @@ fn resume_export(accelerated: bool) {
     assert_eq!(held, accelerated);
     save(&slot, &launch, &world, &recorder, 0, &[]).unwrap();
     let save = BattleSave::read(&slot).unwrap();
+    assert_eq!(save.unpack_retry_slot(), retry);
     let mut world = fresh();
     let cancelled = save.restore_interruptible(&mut world, &root, &AtomicBool::new(true), None);
     assert!(cancelled.is_err());
     assert_eq!(world.clock.tick, 0);
+    world.unpack_retry_slot = save.unpack_retry_slot();
     let prelude = recording::prelude(&world, &root, &session).unwrap();
     let mut recorder = save.restore_interruptible(&mut world, &root, &AtomicBool::new(false), Some(prelude)).unwrap();
+    assert_eq!(world.unpack_retry_slot, retry);
     assert!(!recorder.writing());
     let target = FilmTarget { folder: dir.clone(), base: "Resumed".into(), last_film_index: 0, queue: 5 };
     let path = recorder.open_restored_film(&target).unwrap().unwrap().path;

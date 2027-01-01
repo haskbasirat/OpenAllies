@@ -19,6 +19,7 @@ pub mod bridge;
 pub mod buffers;
 mod draw;
 mod pipeline;
+mod prep_profile;
 
 #[allow(unused_imports)]
 pub use bridge::{DotsMaterialId, DotsMeshId, DotsSceneBridge, DotsSlotId};
@@ -49,6 +50,7 @@ impl Plugin for DotsRenderPlugin {
             return;
         };
 
+        prep_profile::install(render_app);
         render_app
             .init_resource::<ExtractedDotsDelta>()
             .add_systems(RenderStartup, pipeline::init_dots_pipelines)

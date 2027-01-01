@@ -244,6 +244,63 @@ pub fn spot_clear(world: &World, building: DefId, at: Vec2, ignore: Option<Actor
     Ok(())
 }
 
+/// A planner tries many sites against a single, immutable world. Resolve the
+/// scenery names and filter non-blocking things only on its first real query.
+/// The borrow ends with the planner's view, before any orders can change the map.
+pub(crate) struct SiteSearch<'w> {
+    world: &'w World,
+    blockers: std::cell::OnceCell<Vec<Blocker>>,
+}
+
+impl<'w> SiteSearch<'w> {
+    pub(crate) fn new(world: &'w World) -> Self {
+        Self { world, blockers: std::cell::OnceCell::new() }
+    }
+
+    pub(crate) fn world(&self) -> &'w World {
+        self.world
+    }
+
+    pub(crate) fn clear(&self, building: DefId, at: Vec2, facing: Vec2, ignore: Option<ActorId>) -> bool {
+        replacing_query(self.world, building, at, facing, ignore, true, Some(&self.blockers)).is_ok()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BlockerSource {
+    Actor(ActorId, f32),
+    Scenery(Vec2),
+}
+
+#[derive(Clone, Copy)]
+struct Blocker {
+    def: DefId,
+    position: Vec2,
+    radius: f32,
+    source: BlockerSource,
+}
+
+/// Preserve the actor and scenery list order. Required objects, the deploying
+/// truck, the distance cutoff and precise shape tests all depend on the site.
+fn blockers(world: &World) -> impl Iterator<Item = Blocker> + '_ {
+    let actors = world.actors.iter().filter(|a| a.alive && !a.removed).map(|a| {
+        (a.def, a.pos.truncate(), BlockerSource::Actor(a.id, a.facing))
+    });
+    let scenery = world.books.scenery.iter().filter_map(move |&i| {
+        let p = world.map.placed.get(i)?;
+        let def = world.data.find(&p.thing_id)?;
+        Some((def, Vec2::new(p.position[0], p.position[1]), BlockerSource::Scenery(Vec2::new(p.facing[0], p.facing[1]))))
+    });
+    actors.chain(scenery).filter_map(move |(def, position, source)| {
+        let d = world.data.def(def);
+        if d.thing_flags & UNPACK_REQUIRED != UNPACK_REQUIRED {
+            return None;
+        }
+        let radius = f32::from_bits(d.blocking_words[1]).abs().max(f32::from_bits(d.soft_shape[1]).abs());
+        Some(Blocker { def, position, radius, source })
+    })
+}
+
 /// `0x4F3640` as `0x575C80` calls it for the building a truck unpacks into: definition virtual
 /// +0x28's shape at the snapped point. Outside the map is 3; then `0x4F0A70` -> `0x553BA0`:
 /// a tile under the shape with a flag of mask +0x3C, or the blocking shape of a thing with
@@ -256,21 +313,60 @@ pub fn spot_clear(world: &World, building: DefId, at: Vec2, ignore: Option<Actor
 /// Thing flag bit 12. `0x575C80` zeroes +0x52 (its local at record +0x52) and passes 0, so
 /// only bit 18 can skip it here: an ethereal building is then refused only outside the map.
 pub fn spot_clear_facing(world: &World, building: DefId, at: Vec2, facing: Vec2, ignore: Option<ActorId>) -> Result<(), String> {
-    replacing_query(world, building, at, facing, ignore, true)
+    replacing_query(world, building, at, facing, ignore, true, None)
 }
 
 /// `0x4F3640` on the Unpack ghost's record: `0x693EF0` builds it with kind +0x38 = 0 and
 /// `0x6215D0` gives it the truck's GTID (+0x3C) before the call. With +0x3C set and a kind
 /// other than 3, `0x4F370D` takes the definition's ObjectData +0x38 shape, the blocking shape
 /// without `BuildingPaddingMeters`; the rest is the unpack's query ([`spot_clear_facing`]).
-/// So the original's ghost can show a spot as legal that the unpack, padded, then refuses.
+/// So the original's ghost can show a spot as legal that the unpack, padded, then refuses;
+/// OpenAllies' ghost asks [`UnpackPreview`] instead.
 pub fn ghost_spot_clear(world: &World, building: DefId, at: Vec2, facing: Vec2, truck: Option<ActorId>) -> Result<(), String> {
-    replacing_query(world, building, at, facing, truck, false)
+    replacing_query(world, building, at, facing, truck, false, None)
+}
+
+/// What the Unpack ghost shows a person: green only where the truck will unpack. Not the
+/// original's ghost ([`ghost_spot_clear`]), which leaves out the building's padding: it showed
+/// green on 10 to 38 in 100 spots that the truck, having driven there, then refused.
+#[derive(Default, Debug)]
+pub struct UnpackPreview {
+    reach: crate::ai::reach::Reach,
+}
+
+impl UnpackPreview {
+    /// Why `truck` would not unpack at `at` (already snapped, [`placement`]) facing `facing`:
+    /// the building's own test on arrival, then whether the truck can drive there.
+    pub fn problem(&mut self, world: &World, truck: ActorId, building: DefId, at: Vec2, facing: f32) -> Option<String> {
+        let actor = world.actor(truck)?;
+        let words = placement_direction(world.data.def(building).axis_locked, facing);
+        if let Err(reason) = spot_clear_facing(world, building, at, words, Some(truck)) {
+            return Some(reason);
+        }
+        if let Some(reason) = crate::movement::deploy_spot_problem(world, truck, at) {
+            return Some(reason);
+        }
+        // The components are those of land movers.
+        let def = world.data.def(actor.def);
+        if def.water_based || def.mover_class == crate::data::MoverClass::Water {
+            return None;
+        }
+        self.reach.update(world);
+        self.reach.cut_off(actor.pos.truncate(), at).then(|| "the truck cannot drive to the spot".into())
+    }
 }
 
 /// `0x4F3640` for a record that names the actor it replaces (+0x3C), so the query is strict
 /// (descriptor flags 0x20000400): `unpack` is the record kind 3 of `0x575C80`.
-fn replacing_query(world: &World, building: DefId, at: Vec2, facing: Vec2, ignore: Option<ActorId>, unpack: bool) -> Result<(), String> {
+fn replacing_query(
+    world: &World,
+    building: DefId,
+    at: Vec2,
+    facing: Vec2,
+    ignore: Option<ActorId>,
+    unpack: bool,
+    cache: Option<&std::cell::OnceCell<Vec<Blocker>>>,
+) -> Result<(), String> {
     use aa_spatial::geometry::Placement;
     use aa_spatial::shape_overlap::overlaps;
     let d = world.data.def(building);
@@ -329,56 +425,35 @@ fn replacing_query(world: &World, building: DefId, at: Vec2, facing: Vec2, ignor
     let query = grid.as_ref().and_then(|g| aa_spatial::geometry::tile_rectangle(g, &placed, PC).ok().map(|r| (g, r)));
     // A thing whose shapes reach no cell of the query cannot be listed there (f64, wide).
     let margin = f64::from(reach) + 2.0 * f64::from(map.cell_size.max(1.0)) + 1.0;
-    let far = |position: Vec2, a: &[u32; 6], b: &[u32; 6]| {
-        let r = f64::from(f32::from_bits(a[1]).abs().max(f32::from_bits(b[1]).abs()));
-        let d = (position - at).abs();
-        r.is_finite() && f64::from(d.x.max(d.y)) > margin + r
+    let check = |b: Blocker| {
+        if Some(b.def) == required || matches!(b.source, BlockerSource::Actor(id, _) if Some(id) == ignore) {
+            return Ok(());
+        }
+        let delta = (b.position - at).abs();
+        if b.radius.is_finite() && f64::from(delta.x.max(delta.y)) > margin + f64::from(b.radius) {
+            return Ok(());
+        }
+        let od = world.data.def(b.def);
+        let (direction, reason) = match b.source {
+            BlockerSource::Actor(_, angle) => (placement_direction(od.axis_locked, angle), "another building is in the way"),
+            BlockerSource::Scenery(direction) => (direction, "an object of the map is in the way"),
+        };
+        let thing = Listed {
+            flags: od.thing_flags,
+            blocking: shape_of(od.blocking_words),
+            soft: shape_of(od.soft_shape),
+            position: bits(b.position),
+            facing: bits(direction),
+        };
+        if listed_in_the_way(&placed, query, &thing) {
+            return Err(reason.to_owned());
+        }
+        Ok(())
     };
-    for a in &world.actors {
-        if a.removed || !a.alive || Some(a.id) == ignore || Some(a.def) == required {
-            continue;
-        }
-        let od = world.data.def(a.def);
-        let position = a.pos.truncate();
-        if far(position, &od.blocking_words, &od.soft_shape) {
-            continue;
-        }
-        // Rendition: Thing +8 as the definition leaves it; a building's facing words from
-        // its angle (aa-play keeps no others for a thing without a Mover).
-        let thing = Listed {
-            flags: od.thing_flags,
-            blocking: shape_of(od.blocking_words),
-            soft: shape_of(od.soft_shape),
-            position: bits(position),
-            facing: bits(placement_direction(od.axis_locked, a.facing)),
-        };
-        if listed_in_the_way(&placed, query, &thing) {
-            return Err("another building is in the way".into());
-        }
+    match cache {
+        Some(cache) => cache.get_or_init(|| blockers(world).collect()).iter().copied().try_for_each(check),
+        None => blockers(world).try_for_each(check),
     }
-    for &index in &world.books.scenery {
-        let Some(p) = map.placed.get(index) else { continue };
-        let position = Vec2::new(p.position[0], p.position[1]);
-        let Some(thing) = world.data.find(&p.thing_id) else { continue };
-        if Some(thing) == required {
-            continue;
-        }
-        let od = world.data.def(thing);
-        if far(position, &od.blocking_words, &od.soft_shape) {
-            continue;
-        }
-        let thing = Listed {
-            flags: od.thing_flags,
-            blocking: shape_of(od.blocking_words),
-            soft: shape_of(od.soft_shape),
-            position: bits(position),
-            facing: bits(Vec2::new(p.facing[0], p.facing[1])),
-        };
-        if listed_in_the_way(&placed, query, &thing) {
-            return Err("an object of the map is in the way".into());
-        }
-    }
-    Ok(())
 }
 
 
@@ -669,6 +744,67 @@ mod tests {
         assert!(!listed_in_the_way(&hq(), None, &unit));
         unit.flags = 0x2000_0400 | 1 << 21;
         assert!(listed_in_the_way(&hq(), None, &unit));
+    }
+
+    #[test]
+    fn planner_reuses_only_live_blockers_and_keeps_per_site_exclusions() {
+        use crate::{Def, GameData, GameMap};
+        let shape = aa_rules::objects::shape(3, &words(4., 4.), PC).unwrap().words;
+        let building = Def { thing_flags: UNPACK_REQUIRED, blocking_words: shape, soft_shape: shape, ..Default::default() };
+        let mut data = GameData::default();
+        data.defs = vec![
+            building.clone(),
+            Def { required_object: Some("Hut".into()), ..building.clone() },
+            building.clone(),
+            Def { thing_flags: 0x400, ..building.clone() },
+        ];
+        data.by_id.insert("hut".into(), 2);
+        data.translated.insert("old_hut".into(), 2);
+        let hut = serde_json::from_value(serde_json::json!({
+            "thing_id": "Old_Hut", "position": [50., 50., 0.], "facing": [0., -1., 0.],
+            "yaw": 0., "owner_slot": null
+        })).unwrap();
+        let map = GameMap {
+            width: 64, height: 64, cell_size: 2., flags: vec![0; 64 * 64], placed: vec![hut], ..Default::default()
+        };
+        let mut w = World::empty(data.into(), map.into(), 1);
+        let at = Vec2::splat(50.);
+        let truck = w.spawn_actor_no_overlaps(0, None, at.extend(0.), 0.);
+        let dead = w.spawn_actor_no_overlaps(0, None, at.extend(0.), 0.);
+        let removed = w.spawn_actor_no_overlaps(0, None, at.extend(0.), 0.);
+        w.spawn_actor_no_overlaps(3, None, at.extend(0.), 0.);
+        w.actors[dead as usize].alive = false;
+        w.actors[removed as usize].removed = true;
+        w.books.scenery = vec![0];
+        {
+            let sites = SiteSearch::new(&w);
+            assert!(!sites.clear(0, Vec2::splat(-10.), NO_DIRECTION, None));
+            assert!(sites.blockers.get().is_none());
+            assert!(!sites.clear(0, at, NO_DIRECTION, None));
+            let blockers = sites.blockers.get().unwrap();
+            assert_eq!(blockers.len(), 2);
+            assert!(matches!(blockers[0].source, BlockerSource::Actor(id, _) if id == truck));
+            assert!(matches!(blockers[1].source, BlockerSource::Scenery(_)));
+            assert!(!sites.clear(0, at, NO_DIRECTION, Some(truck)));
+            assert!(!sites.clear(1, at, NO_DIRECTION, None));
+            assert!(sites.clear(1, at, NO_DIRECTION, Some(truck)));
+            for x in 42..=58 {
+                for ignore in [None, Some(truck)] {
+                    for def in [0, 1] {
+                        let point = Vec2::new(x as f32, 50.);
+                        let direct = spot_clear_facing(&w, def, point, Vec2::X, ignore);
+                        let cached = replacing_query(&w, def, point, Vec2::X, ignore, true, Some(&sites.blockers));
+                        assert_eq!(cached, direct, "x={x}, ignore={ignore:?}, def={def}");
+                    }
+                }
+            }
+        }
+        // A new planning pass must see both changes, even with the same actor count.
+        w.actors[truck as usize].pos.x = 90.;
+        w.books.scenery.clear();
+        let next = SiteSearch::new(&w);
+        assert!(next.clear(0, at, NO_DIRECTION, None));
+        assert!(!next.clear(0, Vec2::new(90., 50.), NO_DIRECTION, None));
     }
 
     /// The shipped data the unpack query relies on: each building a truck unpacks into

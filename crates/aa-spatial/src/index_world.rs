@@ -197,10 +197,20 @@ impl<P: CollisionPolicy> CollisionView<'_, P> {
         cell: [i32; 2],
         descriptor: &mut Descriptor,
     ) -> collision::Result<bool> {
-        let grid = self.index.grid().clone();
-        if (0..2).any(|a| cell[a] < 0 || cell[a] >= grid.dimensions[a]) {
-            return Err(collision::Error::Grid);
+        // Most path probes can use the tile directly, without converting its
+        // coordinates to a tile ID and back. Only a matching occupied tile
+        // can require actor filtering or mutate the descriptor.
+        let tile = self.index.tile(cell).map_err(|e| match e {
+            Error::InvalidGrid => collision::Error::Grid,
+            other => error(other),
+        })?;
+        if tile.flags20 & descriptor.mask == 0 {
+            return Ok(false);
         }
+        if tile.flags20 & (1 << 10) == 0 {
+            return Ok(true);
+        }
+        let grid = self.index.grid().clone();
         let id = (cell[1] * grid.dimensions[0] + cell[0]) as u32;
         collision::blocked(id, &grid, descriptor, self.index.precision(), self)
     }
@@ -290,5 +300,81 @@ impl<P: CollisionPolicy> collision::World for CollisionView<'_, P> {
         _: Option<&mut Descriptor>,
     ) -> collision::Result<collision::Shape> {
         Ok(self.index.member(actor).map_err(error)?.blocking.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Policy;
+
+    impl CollisionPolicy for Policy {
+        fn custom_filter(&mut self, _: &mut SpatialIndex, actor: ActorKey, d: &mut Descriptor) -> collision::Result<bool> {
+            d.ignore_actor = Some(actor);
+            Err(collision::Error::World("filter failed".into()))
+        }
+        fn definition_flags(&self, _: u32) -> collision::Result<u32> { unreachable!() }
+        fn definition_flag_1a8(&self, _: u32) -> collision::Result<bool> { unreachable!() }
+        fn source_excludes(&mut self, _: &mut SpatialIndex, _: ActorKey, _: ActorKey, _: &mut Descriptor) -> collision::Result<bool> { unreachable!() }
+        fn allegiance(&mut self, _: &mut SpatialIndex, _: ActorKey, _: &mut Descriptor) -> collision::Result<Option<u32>> { unreachable!() }
+        fn hostility_dispatch(&self, _: u32) -> collision::Result<u32> { unreachable!() }
+        fn hostile(&mut self, _: &mut SpatialIndex, _: u32, _: Option<u32>, _: Option<u32>, _: &mut Descriptor) -> collision::Result<bool> { unreachable!() }
+        fn moving_exclusion(&mut self, _: &mut SpatialIndex, _: ActorKey, _: &mut Descriptor) -> collision::Result<bool> { unreachable!() }
+        fn outer_actor(&mut self, _: &mut SpatialIndex, _: ActorKey, _: &mut Descriptor) -> collision::Result<Option<u32>> { unreachable!() }
+    }
+
+    #[test]
+    fn cell_checks_match_the_tile_id_path_for_masks_and_filters() {
+        let grid = collision::Grid { dimensions: [3, 2], coordinate_shift: 1, cell_size_bits: 2f32.to_bits() };
+        let flags = vec![0, 1, 256, 1024, 1025, u32::MAX];
+        let mut index = SpatialIndex::new(grid.clone(), flags, Precision::Double53).unwrap();
+        let mut view = CollisionView { index: &mut index, policy: &mut Policy };
+        for id in 0..6u32 {
+            let cell = [(id % 3) as i32, (id / 3) as i32];
+            for mask in [0, 1, 256, 1024, 1025, u32::MAX] {
+                for source_actor in [None, Some(1)] {
+                    let mut expected = Descriptor { mask, source_actor, ..Default::default() };
+                    let mut actual = expected.clone();
+                    let blocked = collision::blocked(id, &grid, &mut expected, Precision::Double53, &mut view).unwrap();
+                    assert_eq!(view.blocked(cell, &mut actual).unwrap(), blocked, "cell {cell:?}, mask {mask}");
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+        for cell in [[-1, 0], [0, -1], [3, 0], [0, 2]] {
+            assert!(matches!(view.blocked(cell, &mut Descriptor::default()), Err(collision::Error::Grid)));
+        }
+    }
+
+    #[test]
+    fn occupied_cell_preserves_filter_errors_and_descriptor_changes() {
+        let grid = collision::Grid { dimensions: [3, 3], coordinate_shift: 1, cell_size_bits: 2f32.to_bits() };
+        let mut index = SpatialIndex::new(grid, vec![0; 9], Precision::Double53).unwrap();
+        let shape = collision::Shape { kind: 1, radius_bits: 0.75f32.to_bits(), bounds: [0; 4] };
+        index.register(crate::index::Member {
+            key: 1,
+            reference: 1,
+            actor: collision::Actor {
+                definition: 1,
+                flags: (1 << 29) | (1 << 10),
+                position: [3f32.to_bits(); 2],
+                facing: [1f32.to_bits(), 0],
+            },
+            height_bits: 0,
+            facing_z_bits: 0,
+            cached_tile: [1, 1],
+            blocking: shape.clone(),
+            soft: shape.clone(),
+            target: shape,
+            actor_category: true,
+            wall_present: false,
+        }).unwrap();
+        index.insert(1).unwrap();
+        let mut view = CollisionView { index: &mut index, policy: &mut Policy };
+        let mut d = Descriptor { mask: 1 << 10, source_actor: Some(2), custom_filter: true, ..Default::default() };
+        assert!(matches!(view.blocked([1, 1], &mut d), Err(collision::Error::World(msg)) if msg == "filter failed"));
+        assert_eq!(d.ignore_actor, Some(1));
+        assert!(!view.blocked([1, 1], &mut d).unwrap());
     }
 }

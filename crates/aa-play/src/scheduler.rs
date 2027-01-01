@@ -99,6 +99,7 @@ pub enum Owner {
 
 impl Owner {
     /// The queue owner key: kind << 56 | component slot << 48 | id.
+    #[inline]
     pub fn key(self) -> u64 {
         let (kind, slot, id) = match self {
             Owner::Kingdom(k) => (1u64, 0u64, k),
@@ -119,6 +120,7 @@ impl Owner {
         };
         kind << 56 | slot << 48 | u64::from(id)
     }
+    #[inline]
     pub fn from_key(key: u64) -> Option<Self> {
         let id = (key & 0xFFFF_FFFF) as u32;
         let slot = ((key >> 48) & 0xFF) as u8;
@@ -246,6 +248,7 @@ impl World {
             self.sched.note("cancel", e);
         }
     }
+    #[inline]
     pub fn is_scheduled(&self, owner: Owner) -> bool {
         self.sched.queues.has_owner(owner.key())
     }
@@ -516,29 +519,59 @@ pub fn admit_kingdoms(world: &mut World) {
     }
 }
 
+/// Only valid inside one exclusive queue-1 dispatch. During this dispatch
+/// actor creation appends (World::spawn_actor_inner), and death and removal
+/// are one-way. A slot already dead or removed cannot become live again.
+/// Loading, trigger scripts and public edits happen outside this scope. Do
+/// not carry this list across dispatches, even on the same clock tick.
+pub(crate) struct MaintenanceActors {
+    initial_len: usize,
+    live: Vec<ActorId>,
+}
+
+impl MaintenanceActors {
+    fn capture(world: &World, queue: u8) -> Option<Self> {
+        let initial_len = world.actors.len();
+        if queue != EVERY_SECOND || initial_len < 1024 {
+            return None;
+        }
+        let mut live = Vec::with_capacity(initial_len);
+        for (i, actor) in world.actors.iter().enumerate() {
+            if actor.id as usize != i {
+                return None;
+            }
+            if actor.alive && !actor.removed {
+                live.push(actor.id);
+            }
+        }
+        // Near-full rosters are better served by the contiguous scan.
+        (live.len() <= initial_len - initial_len / 4).then_some(Self { initial_len, live })
+    }
+
+    pub(crate) fn candidates(&self, len: usize) -> Option<impl Iterator<Item = usize> + '_> {
+        (len >= self.initial_len).then(|| self.live.iter().map(|&id| id as usize).chain(self.initial_len..len))
+    }
+}
+
 /// One queue's Update (`vtbl+8`): every delivery to its leaf, in the native
 /// order, the leaves running with the whole world.
 pub fn run_queue(world: &mut World, id: u8) {
-    let mut dispatch = match world.sched.queues.begin_update(id) {
-        Ok(d) => d,
-        Err(e) => {
-            world.sched.note("begin update", e);
-            return;
-        }
+    // Sampling every 31st update walks through all the time buckets. Keep
+    // the clock and allocation cost out of normal games and FPS captures.
+    static PROFILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let sample = world.tick.is_multiple_of(31)
+        && crate::perf_trace::is_enabled()
+        && *PROFILE.get_or_init(|| std::env::var("AA_PERF_QUEUES").as_deref() == Ok("1"));
+    let roster = MaintenanceActors::capture(world, id);
+    // Select the leaf once per queue, outside the loop over actors.
+    let result = if sample {
+        sampled_queue(world, id, roster.as_ref())
+    } else {
+        dispatch_queue(world, id, |world, event| deliver(world, event, roster.as_ref()))
     };
-    loop {
-        match world.sched.queues.next_delivery(&mut dispatch) {
-            Ok(Some(event)) => deliver(world, event),
-            Ok(None) => break,
-            Err(e) => {
-                world.sched.note("delivery", e);
-                world.sched.queues.abort_update(dispatch);
-                return;
-            }
-        }
-    }
-    if let Err(e) = world.sched.queues.end_update(dispatch) {
-        world.sched.note("end update", e);
+    if let Err((step, error)) = result {
+        world.sched.note(step, error);
+        return;
     }
     if id == EVERY_TICK {
         // Removing the current queue entry during MoveTick skips its
@@ -550,13 +583,54 @@ pub fn run_queue(world: &mut World, id: u8) {
     }
 }
 
+type DispatchResult = Result<(), (&'static str, aa_world::queues::Error)>;
+
+fn dispatch_queue(world: &mut World, id: u8, mut leaf: impl FnMut(&mut World, Delivery)) -> DispatchResult {
+    let mut dispatch = world.sched.queues.begin_update(id).map_err(|e| ("begin update", e))?;
+    loop {
+        match world.sched.queues.next_delivery(&mut dispatch) {
+            Ok(Some(event)) => leaf(world, event),
+            Ok(None) => break,
+            Err(e) => {
+                world.sched.queues.abort_update(dispatch);
+                return Err(("delivery", e));
+            }
+        }
+    }
+    if let Err(e) = world.sched.queues.end_update(dispatch) {
+        world.sched.note("end update", e);
+    }
+    Ok(())
+}
+
+#[cold]
+fn sampled_queue(world: &mut World, id: u8, roster: Option<&MaintenanceActors>) -> DispatchResult {
+    let mut owners = BTreeMap::<u64, (u64, u64)>::new();
+    dispatch_queue(world, id, |world, event| {
+        let bucket = event.owner >> 48;
+        let start = std::time::Instant::now();
+        deliver(world, event, roster);
+        let ns = start.elapsed().as_nanos() as u64;
+        let (count, time) = owners.entry(bucket).or_default();
+        *count += 1;
+        *time += ns;
+    })?;
+    if !owners.is_empty() {
+        let row = serde_json::json!({
+            "kind": "queue", "tick": world.tick, "queue": id, "count_ns_by_owner": owners,
+        });
+        crate::perf_trace::write_extra_json_line(&row.to_string());
+    }
+    Ok(())
+}
+
 /// COMPONENTS slots of the queue-1 leaves.
 pub const ORGANIZATION_SLOT: u8 = 7;
 pub const SUPPLY_SLOT: u8 = 11;
 pub const CONSTRUCTION_SLOT: u8 = 15;
 pub const CITY_SLOT: u8 = 29;
 
-fn deliver(world: &mut World, event: Delivery) {
+fn deliver(world: &mut World, event: Delivery, roster: Option<&MaintenanceActors>) {
     use crate::map::PROPERTIES_SLOT;
     use crate::special_ops::{PropertiesOwner, properties_tick};
     let elapsed = event.elapsed_bits.unwrap_or(world.clock.step.0);
@@ -565,9 +639,9 @@ fn deliver(world: &mut World, event: Delivery) {
         Some(Owner::Structure(a)) => crate::production::process(world, a),
         // Properties Tick 0x5818D0 runs in bucket order. In particular, a
         // lethal periodic effect must reach this update's death pass.
-        Some(Owner::Component(a, PROPERTIES_SLOT)) if event.queue == EVERY_SECOND => properties_tick(world, PropertiesOwner::Actor(a)),
-        Some(Owner::OrgComponent(o, PROPERTIES_SLOT)) if event.queue == EVERY_SECOND => properties_tick(world, PropertiesOwner::Org(o)),
-        Some(Owner::KingdomComponent(k, PROPERTIES_SLOT)) if event.queue == EVERY_SECOND => properties_tick(world, PropertiesOwner::Kingdom(k)),
+        Some(Owner::Component(a, PROPERTIES_SLOT)) if event.queue == EVERY_SECOND => properties_tick(world, PropertiesOwner::Actor(a), roster),
+        Some(Owner::OrgComponent(o, PROPERTIES_SLOT)) if event.queue == EVERY_SECOND => properties_tick(world, PropertiesOwner::Org(o), roster),
+        Some(Owner::KingdomComponent(k, PROPERTIES_SLOT)) if event.queue == EVERY_SECOND => properties_tick(world, PropertiesOwner::Kingdom(k), roster),
         Some(Owner::Component(a, crate::deploy::MOBILE_SLOT)) if event.queue == DEFERRED && event.data == 0 => {
             crate::deploy::finish_unpack(world, a);
         }
@@ -583,14 +657,14 @@ fn deliver(world: &mut World, event: Delivery) {
         // (movement owner) the same Updatable's queue-0 goal step (data 1,
         // 0x57D820 -> 0x57C080).
         Some(Owner::OrgComponent(o, ORGANIZATION_SLOT)) if event.data == 1 => crate::movement::org_tick(world, o),
-        Some(Owner::OrgComponent(o, ORGANIZATION_SLOT)) => crate::supply::org_maintenance(world, o, f32::from_bits(elapsed)),
+        Some(Owner::OrgComponent(o, ORGANIZATION_SLOT)) => crate::supply::org_maintenance_in(world, o, f32::from_bits(elapsed), roster),
         // (supplyfog owner) EconomyComponent::Tick 0x56F2B0 (the supply
         // state 0x4D7CE0 of a supply_required thing) and the Detection Tick
         // 0x56F140 (queue 1; its deferred +0x18 0x56E9F0 ticks the same).
         Some(Owner::Component(a, crate::supply::ECONOMY_SLOT)) => crate::supply::economy_tick(world, crate::zones::Key::Actor(a)),
         Some(Owner::OrgComponent(o, crate::supply::ECONOMY_SLOT)) => crate::supply::economy_tick(world, crate::zones::Key::Org(o)),
-        Some(Owner::Component(a, crate::zones::DETECTION_SLOT)) => crate::fog::detection_delivery(world, crate::zones::Key::Actor(a)),
-        Some(Owner::OrgComponent(o, crate::zones::DETECTION_SLOT)) => crate::fog::detection_delivery(world, crate::zones::Key::Org(o)),
+        Some(Owner::Component(a, crate::zones::DETECTION_SLOT)) => crate::fog::detection_delivery_in(world, crate::zones::Key::Actor(a), roster),
+        Some(Owner::OrgComponent(o, crate::zones::DETECTION_SLOT)) => crate::fog::detection_delivery_in(world, crate::zones::Key::Org(o), roster),
         // (supplyfog owner) the Element's queue-1 Tick 0x570B90 (component slot 8).
         Some(Owner::Component(a, 8)) => crate::fog::element_delivery(world, a),
         // ConstructionComponent::Tick refreshes state 20 before its upgrade
@@ -656,8 +730,7 @@ pub fn think(world: &mut World) {
 /// the dead structures' queues before, the HUD copy after.
 pub fn periodic(world: &mut World) {
     sync_clock(world);
-    crate::economy::refresh(world);
-    crate::production::sweep(world);
+    crate::economy::refresh_and_sweep(world);
     admit_kingdoms(world);
     run_queue(world, EVERY_TICK);
     run_queue(world, EVERY_SECOND);
@@ -668,6 +741,112 @@ pub fn periodic(world: &mut World) {
 #[cfg(test)]
 mod tests {
     use super::Owner;
+
+    #[test]
+    fn maintenance_roster_matches_full_preparation_and_expires_between_dispatches() {
+        use super::{EVERY_SECOND, EVERY_TICK, MaintenanceActors};
+        use crate::combat::{CombatState, TargetRef};
+        use crate::data::{Def, GameData};
+        use crate::world::{Organization, World};
+        use glam::{Vec2, Vec3};
+        let def = Def { health: 10., slot_morale_line: vec![false, true], ..Default::default() };
+        let data = GameData { defs: vec![def], ..Default::default() };
+        let mut world = World::empty(data.into(), Default::default(), 7);
+        world.spawn_actor_no_overlaps(0, None, Vec3::ZERO, 0.);
+        let template = world.actors[0].clone();
+        world.actors.resize(1031, template.clone());
+        for (i, a) in world.actors.iter_mut().enumerate() {
+            a.id = i as u32;
+            a.slot = Some(1);
+        }
+        assert!(MaintenanceActors::capture(&world, EVERY_SECOND).is_none());
+        for (i, a) in world.actors.iter_mut().enumerate() {
+            a.alive = i % 3 != 0;
+            a.removed = i % 3 == 2;
+            a.combat.target = Some(63);
+        }
+        world.orgs.push(Organization {
+            id: 0, def: 0, kingdom: 0, members: vec![0, 1, 2, 4, 7], hq: None, order: Default::default(),
+            anchor: Vec2::ZERO, heading: 0., morale: 1., experience: 0., alive: true,
+        });
+        let mut state = CombatState::default();
+        state.prepare(&mut world);
+        // Even a retired source can have a Defender registration to resolve.
+        state.actors[0].defender.targets.push((0, Some(7)));
+        state.actors[0].defender.engaged.push((7, TargetRef::Actor(7)));
+        let check = |world: &mut World, state: &mut CombatState, roster: &MaintenanceActors| {
+            let mut reference = state.clone();
+            reference.prepare(world);
+            state.prepare_in(world, Some(roster));
+            assert_eq!(state.actors.len(), reference.actors.len());
+            for (got, want) in state.actors.iter().zip(reference.actors.iter()) {
+                assert_eq!(got.initialized, want.initialized);
+                assert_eq!(got.targeted, want.targeted);
+                assert_eq!(got.defended_by, want.defended_by);
+            }
+            assert_eq!(state.orgs[0].living, reference.orgs[0].living);
+        };
+        assert!(MaintenanceActors::capture(&world, EVERY_TICK).is_none());
+        {
+            let roster = MaintenanceActors::capture(&world, EVERY_SECOND).unwrap();
+            assert!(roster.candidates(1030).is_none());
+            check(&mut world, &mut state, &roster);
+            assert_eq!(state.actors[7].defended_by, [0]);
+            world.actors[1].slot = Some(0);
+            world.actors[4].removed = true;
+            world.actors[7].alive = false;
+            world.actors[10].combat.target = Some(64);
+            check(&mut world, &mut state, &roster);
+            assert_eq!(state.orgs[0].living, 0);
+            assert!(state.actors[64].targeted);
+            let mut recruit = template;
+            recruit.id = world.actors.len() as u32;
+            recruit.combat.target = Some(65);
+            recruit.slot = Some(1);
+            world.orgs[0].members.push(recruit.id);
+            world.actors.push(recruit);
+            check(&mut world, &mut state, &roster);
+            assert!(state.actors[65].targeted);
+            assert_eq!(state.orgs[0].living, 1);
+        }
+        // Public edits, even without advancing the clock, precede the
+        // next queue's capture. A non-dense array falls back to a full scan.
+        world.actors[0].alive = true;
+        world.actors[0].combat.target = Some(129);
+        world.actors[2].removed = false;
+        let next = MaintenanceActors::capture(&world, EVERY_SECOND).unwrap();
+        check(&mut world, &mut state, &next);
+        assert!(state.actors[129].targeted);
+        assert_eq!(state.orgs[0].living, 3);
+        world.actors.swap(0, 2);
+        assert!(MaintenanceActors::capture(&world, EVERY_SECOND).is_none());
+    }
+
+    #[test]
+    fn dispatch_preserves_head_insertion_cursor_skip_and_periodic_draws() {
+        use super::{EVERY_TICK, dispatch_queue};
+        let mut world = crate::World::empty(crate::data::GameData::default().into(), Default::default(), 7);
+        let mut expected = world.native_rng;
+        for id in 1..=3 {
+            world.schedule_periodic(EVERY_TICK, Owner::Saved(id), id);
+            expected.next_u32();
+        }
+        let mut delivered = Vec::new();
+        dispatch_queue(&mut world, EVERY_TICK, |world, event| {
+            delivered.push(event.data);
+            if event.data == 3 {
+                world.unschedule(Owner::Saved(3));
+                world.schedule_periodic(EVERY_TICK, Owner::Saved(4), 4);
+            }
+        }).unwrap();
+        expected.next_u32();
+        assert_eq!(delivered, [3, 1]);
+        delivered.clear();
+        dispatch_queue(&mut world, EVERY_TICK, |_, event| delivered.push(event.data)).unwrap();
+        assert_eq!(delivered, [4, 2, 1]);
+        assert_eq!(world.native_rng, expected);
+        assert!(world.sched.notes.is_empty());
+    }
 
     #[test]
     fn generated_intruders_restore_one_defender_ahead_of_the_economy_without_another_draw() {

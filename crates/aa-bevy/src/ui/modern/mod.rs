@@ -225,7 +225,16 @@ impl Plugin for ModernUiPlugin {
             )
             .add_systems(
                 Update,
+                hud::present_drag_box.after(hud::sync_modern_hud).after(crate::input::battle_input),
+            )
+            .add_systems(crate::session::Present, hud::present_drag_box)
+            .add_systems(
+                Update,
                 lift_cursor_to_top_layer.after(crate::ui::selection::cursor),
+            )
+            .add_systems(
+                PostUpdate,
+                super::render::gate_overlay_cameras.before(bevy::camera::CameraUpdateSystems),
             );
     }
 }

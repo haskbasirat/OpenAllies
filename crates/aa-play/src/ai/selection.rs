@@ -28,7 +28,7 @@ use aa_mind::sai::assign::{self, ActorId as Id, ActorList, AssignWorld, CATEGORI
 use aa_mind::sai::engine::{self, BUCKETS, Controller, EngineWorld, GoalId, GoalState};
 use aa_mind::sai::goal_base::{self, GoalBaseWorld, TravelWeighting};
 use aa_numeric::crt_pow::CrtEnvironment;
-use aa_numeric::{Binary, Precision, math};
+use aa_numeric::{Binary, Fast, Precision, math};
 use std::collections::BTreeMap;
 
 const P: Precision = Precision::Double53;
@@ -42,10 +42,13 @@ fn b(v: f32) -> Result<Binary> {
 }
 
 /// `fadd [esp+8]`, `fstp [esp+8]`.
-fn fstp_sum(a: &Binary, v: &Binary) -> Result<Binary> {
+fn fstp_sum(bits: u32, v: &Binary) -> Result<u32> {
     let world = |e: aa_numeric::Error| aa_mind::Error::World(format!("x87 arithmetic: {e}"));
-    let bits = a.add(v, P).map_err(world)?.store_f32().map_err(world)?;
-    Binary::from_f32_bits(bits).map_err(world)
+    if let Some(value) = Fast::from_binary(v) {
+        let old = Fast::from_f32_bits(bits).map_err(world)?;
+        return old.add(&value, P).map_err(world)?.store_f32().map_err(world);
+    }
+    Binary::from_f32_bits(bits).map_err(world)?.add(v, P).map_err(world)?.store_f32().map_err(world)
 }
 
 /// Goal `+8`, the pool a goal takes its actors from.
@@ -61,12 +64,123 @@ fn category(g: &Goal) -> u32 {
     }
 }
 
+/// Dynamic inputs for one regiment's score. Actor properties, goal
+/// parameters and modifiers are fixed for the think. A roster edit drops
+/// the goal's entries even if its total strength and actor count match.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ScoreInputs {
+    held: bool,
+    count: i32,
+    current: u32,
+    travel: u32,
+    strength: u32,
+    linked: u32,
+    cost: u32,
+}
+
+/// The assignment passes change strengths, never the positions, kinds,
+/// or base priorities that define the combat goals' +50 lists.
+#[derive(Default)]
+struct CombatLinks {
+    rows: Vec<Vec<usize>>,
+    /// Reverse edges exclude self because a linked sum omits its anchor.
+    affected: Vec<Vec<usize>>,
+    totals: Vec<std::cell::Cell<Option<f32>>>,
+}
+
+impl CombatLinks {
+    fn build(goals: &[Goal], regions: &super::regions::Regions, reach: u32) -> Self {
+        use rayon::prelude::*;
+        // Snapshot only the columns read by the all-pairs search. Both
+        // the order of matching rows and the direction of hops matter.
+        let mut candidates = [Vec::new(), Vec::new()];
+        for (i, g) in goals.iter().enumerate().filter(|(_, g)| g.combat()) {
+            candidates[usize::from(g.kind == data::ATTACK_REGION)].push((i, g.region, g.base > 0.));
+        }
+        let mut rows = vec![Vec::new(); goals.len()];
+        let fill = |start: usize, chunk: &mut [Vec<usize>]| {
+            for (offset, row) in chunk.iter_mut().enumerate() {
+                let gi = start + offset;
+                let g = &goals[gi];
+                if !g.combat() {
+                    continue;
+                }
+                for &(j, region, active) in &candidates[usize::from(g.kind == data::ATTACK_REGION)] {
+                    if j == gi || (active && regions.hops(region, g.region) <= reach) {
+                        row.push(j);
+                    }
+                }
+            }
+        };
+        let pairs = candidates.iter().map(|v| v.len() * v.len()).sum::<usize>();
+        if pairs >= 32_768 && rayon::current_num_threads() > 1 {
+            let meter = crate::perf_trace::BatchMeter::enabled();
+            rows.par_chunks_mut(16).enumerate().for_each(|(i, chunk)| {
+                let start = i * 16;
+                if !goals[start..start + chunk.len()].iter().any(Goal::combat) {
+                    return;
+                }
+                match &meter {
+                    Some(m) => m.measure(|| fill(start, chunk)),
+                    None => fill(start, chunk),
+                }
+            });
+            if let Some(m) = meter {
+                m.report("ai_goal_links");
+            }
+        } else {
+            fill(0, &mut rows);
+        }
+        let mut affected = vec![Vec::new(); goals.len()];
+        for (gi, row) in rows.iter().enumerate() {
+            for &j in row {
+                if j != gi {
+                    affected[j].push(gi);
+                }
+            }
+        }
+        Self { rows, affected, totals: vec![std::cell::Cell::new(None); goals.len()] }
+    }
+
+    fn sum(&self, goals: &[Goal], gi: usize) -> f32 {
+        if let Some(value) = self.totals[gi].get() {
+            return value;
+        }
+        // Re-sum in binary32 order. Subtracting a removed actor from the
+        // old total can leave a rounding residue after a trade.
+        let value = self.rows[gi].iter().copied().filter(|&j| j != gi).map(|j| goals[j].sum_cv).sum();
+        self.totals[gi].set(Some(value));
+        value
+    }
+
+    fn replace_strength(&self, goals: &mut [Goal], gi: usize, value: f32) -> f32 {
+        let old = std::mem::replace(&mut goals[gi].sum_cv, value);
+        if old.to_bits() != value.to_bits() {
+            for &i in &self.affected[gi] {
+                self.totals[i].set(None);
+            }
+        }
+        old
+    }
+}
+
 /// Everything the ports ask of a think.
 struct Bind<'a, 'b, 'w> {
     c: &'a Ctx<'b, 'w>,
     player: &'a Player,
     goals: &'a mut [Goal],
     roster: Roster,
+    links: CombatLinks,
+    /// Organization positions in the immutable view of this think.
+    org_regions: Vec<u32>,
+    /// Scratch for the ordered, nonempty lists that can supply a goal.
+    donors: Vec<GoalId>,
+    /// Categories represented by a goal's roster since it last emptied.
+    /// A bit can be stale after a removal, so we still test each actor.
+    donor_masks: Vec<u64>,
+    scores: Vec<Vec<(Id, ScoreInputs, Binary)>>,
+    /// Organization membership and properties are fixed during selection.
+    preference_hits: BTreeMap<(u32, Id), usize>,
     /// Bombard range per organization (`7A2310`).
     range: Vec<f32>,
     fields: Vec<crate::world::ActorId>,
@@ -118,9 +232,9 @@ impl Bind<'_, '_, '_> {
             let mut winner = id;
             let mut best = goal_base::priority_with_actors(self, s, id, None, None, P)?;
             for j in alternatives {
-                let cv = std::mem::take(&mut self.goals[i].sum_cv);
+                let cv = self.replace_strength(i, 0.);
                 let value = goal_base::priority_with_actors(self, s, j as GoalId, Some(actor), None, P);
-                self.goals[i].sum_cv = cv;
+                self.replace_strength(i, cv);
                 let value = value?;
                 if value.compare(&best).is_gt() {
                     best = value;
@@ -146,14 +260,73 @@ impl Bind<'_, '_, '_> {
     /// The other goals of a combat goal's +50 list: same type, within linked_region_distance
     /// route hops, with a base above zero (`7C5A20`, `7C5870`).
     fn linked_cv(&self, gi: usize) -> f32 {
-        let g = &self.goals[gi];
-        let reach = self.c.ego.linked_region_distance.max(0) as u32;
-        self.goals.iter().enumerate().filter(|(j, h)| *j != gi && h.kind == g.kind && h.base > 0.0 && self.c.regions.hops(h.region, g.region) <= reach).map(|(_, h)| h.sum_cv).sum()
+        self.links.sum(self.goals, gi)
     }
-    fn linked(&self, gi: usize) -> Vec<usize> {
-        let g = &self.goals[gi];
-        let reach = self.c.ego.linked_region_distance.max(0) as u32;
-        self.goals.iter().enumerate().filter(|(j, h)| (*j == gi || (h.kind == g.kind && h.base > 0.0 && self.c.regions.hops(h.region, g.region) <= reach))).map(|(j, _)| j).collect()
+    fn replace_strength(&mut self, gi: usize, value: f32) -> f32 {
+        self.links.replace_strength(self.goals, gi, value)
+    }
+    /// An actor is often scored for the same region from several
+    /// overlapping attack plans. Reuse only the unrounded individual
+    /// contribution. Each plan still sums its terms in the original order.
+    fn linked_value(&mut self, s: &mut State<'_>, gi: usize, id: Id, held: bool) -> Result<Binary> {
+        let goal = gi as GoalId;
+        let direct = |bind: &mut Self, state: &mut State<'_>| {
+            if held {
+                goal_base::held_value(bind, state, goal, Some(id), P)
+            } else {
+                goal_base::value(bind, state, goal, Some(id), false, P)
+            }
+        };
+        let list = s.roster.goal_list(goal)?;
+        if id >= AIR || self.goals[gi].required.is_some() {
+            return direct(self, s);
+        }
+        let ov = &self.c.view.orgs[id as usize];
+        let start = self.org_regions[id as usize];
+        let end = self.goals[gi].region;
+        if !ov.speed.is_finite() || ov.speed <= 0. {
+            return direct(self, s);
+        }
+        let state = s.ctl.goal(goal)?;
+        let mut inputs = ScoreInputs {
+            held,
+            count: list.count,
+            current: state.current,
+            travel: state.travel,
+            strength: self.goals[gi].sum_cv.to_bits(),
+            linked: self.linked_cv(gi).to_bits(),
+            cost: 0,
+        };
+        // Never bypass a route lookup that might change the graph, the
+        // path table, or any of the other actors' cached costs.
+        // A hypothetical removal reads the route only when it has to
+        // subtract one journey from a multi-actor travel average.
+        let needs_route = !held || list.count > 1;
+        let regions = self.c.regions;
+        let cost = || if needs_route { regions.known_route_cost(start, end) } else { Some(0) };
+        let slot = self.scores[gi].iter().position(|row| row.0 == id && row.1.held == held);
+        if let Some(i) = slot {
+            let (_, old, value) = &self.scores[gi][i];
+            // Avoid probing the solver twice on a cold or changed score.
+            inputs.cost = old.cost;
+            if *old == inputs && cost() == Some(old.cost) {
+                return Ok(value.clone());
+            }
+        }
+        let score = direct(self, s)?;
+        if let Some(cost) = cost() {
+            inputs.cost = cost;
+            let row = (id, inputs, score.clone());
+            if let Some(i) = slot {
+                self.scores[gi][i] = row;
+            } else {
+                self.scores[gi].push(row);
+            }
+        }
+        Ok(score)
+    }
+    fn linked(&self, gi: usize) -> &[usize] {
+        &self.links.rows[gi]
     }
     /// Class `+7C` with a hypothetical actor change. Combat goals: `7C9080` -> `7ACF90`
     /// with the linked goals' CV; EXPLORE: its base and the actors' factors, nothing without
@@ -165,8 +338,12 @@ impl Bind<'_, '_, '_> {
         if g.base <= 0.0 {
             return 0.0;
         }
-        let list = s.roster.goal_list(gi as GoalId).map(ActorList::actors).unwrap_or_default();
-        let actors = || list.iter().flatten().copied().filter(|a| Some(*a) != remove).chain(add);
+        // The roster stays immutable while scoring this hypothetical order.
+        // Walk its existing links rather than allocating a list per candidate.
+        let list = s.roster.goal_list(gi as GoalId).ok();
+        let actors = || list.into_iter().flat_map(|l| {
+            std::iter::successors(l.head(), move |&i| l.next(i)).filter_map(move |i| l.actor(i))
+        }).filter(|a| Some(*a) != remove).chain(add);
         let delta = add.map_or(0.0, |a| self.cv_of(gi, a)) - remove.map_or(0.0, |a| self.cv_of(gi, a));
         match g.kind {
             data::ATTACK_REGION | data::DEFEND_REGION => {
@@ -259,7 +436,7 @@ impl Bind<'_, '_, '_> {
             return false;
         }
         // 53F320, the region route from the actor to the goal's location.
-        if !self.c.regions.same_island(self.c.region_of(ov.pos), g.region) {
+        if !self.c.regions.same_island(self.org_regions[o], g.region) {
             return false;
         }
         match g.kind {
@@ -289,7 +466,7 @@ impl Bind<'_, '_, '_> {
         let state = self.player.rai.states.get(&ov.id).map(|s| s.kind);
         match g.kind {
             data::CONSTRUCT => g.target_actor.is_some() && matches!(g.key, Key::Construct(_, d) if super::goals::construction::can_build(self.c, o, d)),
-            data::ATTACK_REGION | data::DEFEND_REGION => state == Some(StateKind::Attack) && self.c.regions.hops(self.c.region_of(ov.pos), g.region) as i32 <= self.c.ego.attack_commit_distance,
+            data::ATTACK_REGION | data::DEFEND_REGION => state == Some(StateKind::Attack) && self.c.regions.hops(self.org_regions[o], g.region) as i32 <= self.c.ego.attack_commit_distance,
             data::RECOVER => state.is_none() || state == Some(StateKind::Recover),
             _ => false,
         }
@@ -297,6 +474,10 @@ impl Bind<'_, '_, '_> {
     /// `7A3860(resources, relaxed)` on the goal's cost (`Ctx::affordable`): the
     /// purchase resources only, with the rate unless `relaxed`.
     fn affordable(&self, gi: usize, res: Resources<'_>, relaxed: bool) -> bool {
+        // Cost-free assignments need no copy of the current stock.
+        if self.goals[gi].cost.is_empty() {
+            return true;
+        }
         let have: Vec<f32> = match res {
             Resources::Null => return true,
             Resources::Running(r) => r.iter().map(|x| f32::from_bits(*x)).collect(),
@@ -306,7 +487,7 @@ impl Bind<'_, '_, '_> {
     }
     fn adjust_cv(&mut self, gi: usize, a: Id, sign: f32) {
         let v = self.cv_of(gi, a) * sign;
-        self.goals[gi].sum_cv += v;
+        self.replace_strength(gi, self.goals[gi].sum_cv + v);
     }
 }
 
@@ -356,53 +537,43 @@ impl GoalBaseWorld for Bind<'_, '_, '_> {
     fn travel_time(&mut self, _: &mut State<'_>, actor: Id, location: u32) -> Result<Binary> {
         let Some(o) = self.org(actor) else { return b(0.0) };
         let ov = &self.c.view.orgs[o];
-        self.c.regions.travel_time(self.c.region_of(ov.pos), self.goals[location as usize].region, ov.speed)
+        self.c.regions.travel_time(self.org_regions[o], self.goals[location as usize].region, ov.speed)
     }
     fn modifiers(&mut self, _: &mut State<'_>, goal_type: u32) -> Result<Option<Vec<u32>>> {
-        let n = self.c.ego.goal(goal_type as usize).preferences.len() as u32;
+        let n = self.c.ego.goal_priorities.get(goal_type as usize).map_or(0, |g| g.preferences.len() as u32);
         Ok((n > 0).then(|| (0..n).map(|i| i | (goal_type << 16)).collect()))
     }
     /// `4A7CD0`: the organization, then its members (`4D7EE0`).
     fn apply_modifier(&mut self, _: &mut State<'_>, modifier: u32, actor: Id, sum: &mut u32, product: &mut u32, matched: &mut bool) -> Result<()> {
         let Some(o) = self.org(actor) else { return Ok(()) };
         let c = self.c;
-        let gp = c.ego.goal((modifier >> 16) as usize);
+        let Some(gp) = c.ego.goal_priorities.get((modifier >> 16) as usize) else { return Ok(()) };
         let Some(pref) = gp.preferences.get((modifier & 0xffff) as usize) else { return Ok(()) };
-        let matches = |d: crate::data::DefId| match (&pref.property, &pref.actor) {
-            (Some(p), _) => super::view::has(c.props(d), p),
-            (None, Some(a)) => c.def(d).id.eq_ignore_ascii_case(a),
-            _ => false,
-        };
+        let hits = *self.preference_hits.entry((modifier, actor)).or_insert_with(|| {
+            let matches = |d: crate::data::DefId| match (&pref.property, &pref.actor) {
+                (Some(p), _) => super::view::has(c.props(d), p),
+                (None, Some(a)) => c.def(d).id.eq_ignore_ascii_case(a),
+                _ => false,
+            };
+            let ov = &c.view.orgs[o];
+            let w = c.view.world;
+            usize::from(matches(ov.def)) + w.orgs[ov.id as usize].members.iter()
+                .filter(|&&member| w.actor(member).is_some_and(|x| x.alive && matches(x.def))).count()
+        });
         let (mut s, mut m) = (f32::from_bits(*sum), f32::from_bits(*product));
-        let mut counted = false;
         if !pref.count_multiplier_once_per_goal {
             *matched = false;
         }
-        let ov = &c.view.orgs[o];
-        if matches(ov.def) {
-            counted = true;
-            s += pref.value;
-            if !*matched {
+        // Each match uses the same modifier. Repeat the original operations
+        // to preserve per-step rounding and the cross-company matched flag.
+        let once = pref.count_multiplier_once_per_goal || pref.count_multiplier_once_per_company;
+        for i in 0..hits {
+            if i == 0 || !pref.count_value_once_per_company {
+                s += pref.value;
+            }
+            if !*matched || !once {
                 *matched = true;
                 m *= pref.multiplier;
-            }
-        }
-        let once = pref.count_multiplier_once_per_goal || pref.count_multiplier_once_per_company;
-        let w = c.view.world;
-        for &member in &w.orgs[ov.id as usize].members {
-            if counted && pref.count_value_once_per_company && *matched && once {
-                break;
-            }
-            let Some(x) = w.actor(member).filter(|x| x.alive) else { continue };
-            if matches(x.def) {
-                if !counted || !pref.count_value_once_per_company {
-                    counted = true;
-                    s += pref.value;
-                }
-                if !*matched || !once {
-                    *matched = true;
-                    m *= pref.multiplier;
-                }
             }
         }
         *sum = s.to_bits();
@@ -456,24 +627,29 @@ impl AssignWorld for Bind<'_, '_, '_> {
         if !self.can_serve(s, id, goal, false) {
             return Ok(Binary::from_i32(0));
         }
-        let mut total = Binary::from_i32(0);
-        for j in self.linked(goal as usize) {
-            let v = goal_base::value(self, s, j as GoalId, actor, false, P)?;
-            total = fstp_sum(&total, &v)?;
+        let mut total = 0u32;
+        for index in 0..self.linked(goal as usize).len() {
+            let j = self.linked(goal as usize)[index];
+            let v = self.linked_value(s, j, id, false)?;
+            total = fstp_sum(total, &v)?;
         }
-        Ok(total)
+        b(f32::from_bits(total))
     }
     /// Goal `+2C`. Combat `7C5870`: `7A5080` over the +50 list.
     fn held_value(&mut self, s: &mut State<'_>, goal: GoalId, actor: Option<Id>) -> Result<Binary> {
         if !self.goals[goal as usize].combat() {
             return goal_base::held_value(self, s, goal, actor, P);
         }
-        let mut total = Binary::from_i32(0);
-        for j in self.linked(goal as usize) {
-            let v = goal_base::held_value(self, s, j as GoalId, actor, P)?;
-            total = fstp_sum(&total, &v)?;
+        let mut total = 0u32;
+        for index in 0..self.linked(goal as usize).len() {
+            let j = self.linked(goal as usize)[index];
+            let v = match actor {
+                Some(id) => self.linked_value(s, j, id, true)?,
+                None => goal_base::held_value(self, s, j as GoalId, None, P)?,
+            };
+            total = fstp_sum(total, &v)?;
         }
-        Ok(total)
+        b(f32::from_bits(total))
     }
     fn spare(&mut self, s: &mut State<'_>, goal: GoalId) -> Result<i32> {
         Ok(s.roster.goal_list(goal)?.count)
@@ -487,16 +663,27 @@ impl AssignWorld for Bind<'_, '_, '_> {
     /// Goal `+64`. Combat `7C59F0`: the actor's CV (`4A6660`) on +3C, then `7A6930`.
     fn add_actor(&mut self, s: &mut State<'_>, goal: GoalId, actor: Option<Id>, resources: Resources<'_>, a: bool, keep: bool) -> Result<()> {
         if let Some(id) = actor {
+            if self.goals[goal as usize].combat() {
+                self.scores[goal as usize].clear();
+            }
             self.adjust_cv(goal as usize, id, 1.0);
+            self.donor_masks[goal as usize] |= s.roster.actor(actor).map_or(u64::MAX, |a| a.categories);
         }
         goal_base::add_actor(self, s, goal, actor, resources, a, keep, P)
     }
     /// Goal `+68`. Combat `7C5A60`, as `+64` with the CV off.
     fn remove_actor(&mut self, s: &mut State<'_>, goal: GoalId, actor: Option<Id>, resources: Resources<'_>, a: bool, keep: bool, _c: bool) -> Result<()> {
         if let Some(id) = actor {
+            if self.goals[goal as usize].combat() {
+                self.scores[goal as usize].clear();
+            }
             self.adjust_cv(goal as usize, id, -1.0);
         }
-        goal_base::remove_actor(self, s, goal, actor, resources, a, keep, P)
+        goal_base::remove_actor(self, s, goal, actor, resources, a, keep, P)?;
+        if s.roster.goal_list(goal)?.head().is_none() {
+            self.donor_masks[goal as usize] = 0;
+        }
+        Ok(())
     }
     fn excluded(&mut self, _: &mut State<'_>, _goal: GoalId, _actor: Option<Id>) -> Result<bool> {
         Ok(false)
@@ -542,7 +729,16 @@ impl EngineWorld for Bind<'_, '_, '_> {
     }
     fn evaluate(&mut self, goal: GoalId, running: &mut [u32], order: &[GoalId], index: usize, ctl: &mut Controller) -> Result<()> {
         let mut roster = std::mem::take(&mut self.roster);
+        let mut donors = std::mem::take(&mut self.donors);
+        let g = &self.goals[goal as usize];
+        let cat = category(g);
+        let (order, index) = if order.len() >= 64 && !g.retiring && g.required.is_none() && cat != NO_CATEGORY {
+            donor_order(&self.donor_masks, cat, order, index, &mut donors)
+        } else {
+            (order, index)
+        };
         let r = assign::evaluate(self, &mut State { ctl, roster: &mut roster }, goal, running, order, index);
+        self.donors = donors;
         self.roster = roster;
         r
     }
@@ -555,6 +751,20 @@ impl EngineWorld for Bind<'_, '_, '_> {
     fn yield_point(&mut self, _: &mut Controller) -> Result<()> {
         Ok(())
     }
+}
+
+/// 7A7EB0 can only move actors *to* the current goal. A list without
+/// the requested category cannot supply it during that call. A required
+/// actor could bypass the category check, so its pass uses the full list.
+/// Rebuild both sides after each evaluation in the current priority order.
+fn donor_order<'a>(masks: &[u64], category: u32, order: &[GoalId], index: usize, out: &'a mut Vec<GoalId>) -> (&'a [GoalId], usize) {
+    let occupied = |id: &GoalId| masks[*id as usize] & (1 << category) != 0;
+    out.clear();
+    out.extend(order[..index].iter().copied().filter(occupied));
+    let at = out.len();
+    out.push(order[index]);
+    out.extend(order[index + 1..].iter().copied().filter(occupied));
+    (out, at)
 }
 
 /// The category mask of an actor (`7A1150`, the bits this game's goals ask for): bit 1 what
@@ -642,8 +852,11 @@ pub(super) fn select(c: &Ctx<'_, '_>, player: &Player, goals: &mut [Goal], air_o
     let orgs = &c.view.orgs;
     let fields = if air_orders { airfields(c, false) } else { Vec::new() };
     let recons = if air_orders { airfields(c, true) } else { Vec::new() };
-    let mut ctl = Controller { buckets: vec![engine::Bucket::default(); BUCKETS], goals: BTreeMap::new() };
-    let mut roster = Roster { pools: Vec::with_capacity(CATEGORIES), ..Roster::default() };
+    let mut ctl = Controller { buckets: vec![engine::Bucket::default(); BUCKETS], goals: engine::GoalStates::with_capacity(goals.len()) };
+    // Actor lists are looked up for every proposed assignment and trade.
+    // Goal IDs are the stable indices in this slice, even when priority
+    // sorting moves a goal within the decision order.
+    let mut roster = Roster { contiguous_goals: vec![ActorList::default(); goals.len()], ..Roster::default() };
     let index: BTreeMap<OrgId, usize> = orgs.iter().enumerate().map(|(i, o)| (o.id, i)).collect();
     let mut owner: BTreeMap<usize, usize> = BTreeMap::new();
     let mut held: Vec<(usize, Vec<usize>)> = Vec::new();
@@ -666,7 +879,6 @@ pub(super) fn select(c: &Ctx<'_, '_>, player: &Player, goals: &mut [Goal], air_o
             1
         };
         ctl.goals.insert(id, GoalState { status, costs: g.cost.iter().map(|x| x.to_bits()).collect(), current: 0, base: g.base.to_bits(), travel: 0 });
-        roster.goal_actors.insert(id, ActorList::default());
         if g.base > 0.0 {
             ctl.buckets[g.kind.min(BUCKETS - 1)].lists[status as usize].push_back(Some(id));
         }
@@ -684,10 +896,16 @@ pub(super) fn select(c: &Ctx<'_, '_>, player: &Player, goals: &mut [Goal], air_o
     }
     // The pools: the actors no goal holds.
     let mut pools: Vec<Vec<Option<Id>>> = vec![Vec::new(); CATEGORIES];
+    let mut range = vec![0.; orgs.len()];
     for o in 0..orgs.len() {
         let m = mask(c, o);
         if m == 0 {
             continue;
+        }
+        // Only actors admitted to the bombard category can reach the
+        // range test. The mask already checked their weapon abilities.
+        if m & (1 << 12) != 0 {
+            range[o] = bombard_range(c, &orgs[o]);
         }
         roster.actors.insert(o as Id, SaiActor { owner: None, categories: m, travel_cache: (-1.0f32).to_bits(), route: None });
         if !owner.contains_key(&o) {
@@ -709,10 +927,16 @@ pub(super) fn select(c: &Ctx<'_, '_>, player: &Player, goals: &mut [Goal], air_o
         pools[15].push(Some(a));
     }
     roster.pools = pools.into_iter().map(|l| { let n = l.len() as i32; Some(ActorList::from_actors(l, n)) }).collect();
-    let range: Vec<f32> = orgs.iter().map(|o| if bombards(c, o) { bombard_range(c, o) } else { 0.0 }).collect();
     // The kingdom's stock (+0x1C4) in registry order, copied for each pass.
     let economy: Vec<u32> = c.stock().iter().map(|x| x.to_bits()).collect();
-    let mut bind = Bind { c, player, goals, roster, range, fields, recons };
+    let links = CombatLinks::build(goals, c.regions, c.ego.linked_region_distance.max(0) as u32);
+    let scores = vec![Vec::new(); goals.len()];
+    let org_regions = orgs.iter().map(|ov| c.region_of(ov.pos)).collect();
+    let donor_masks = vec![0; goals.len()];
+    let mut bind = Bind {
+        c, player, goals, roster, links, org_regions, scores, donors: Vec::new(), donor_masks,
+        preference_hits: BTreeMap::new(), range, fields, recons,
+    };
     let outcome = (|| -> Result<()> {
         let mut roster = std::mem::take(&mut bind.roster);
         {
@@ -797,6 +1021,295 @@ pub(super) fn select(c: &Ctx<'_, '_>, player: &Player, goals: &mut [Goal], air_o
 #[cfg(test)]
 mod tests {
     use super::{current_order_7a3070, merge_sort_7a3370};
+
+    #[test]
+    fn parallel_combat_links_follow_goal_order_after_strength_changes() {
+        use super::*;
+        use crate::ai::regions::Regions;
+        let map = crate::GameMap { width: 16, height: 16, cell_size: 2., ..Default::default() };
+        let regions = Regions::squares(&map, 2);
+        let mut goals: Vec<_> = (0..337).map(|i| {
+            let region = (17 * i % regions.len()) as u32;
+            let (key, kind) = match i % 5 {
+                0 => (Key::Defend(region), data::DEFEND_REGION),
+                1 => (Key::Recover(i as u32), data::RECOVER),
+                _ => (Key::Attack(region), data::ATTACK_REGION),
+            };
+            let mut goal = Goal::new(key, kind, if i % 11 == 0 { 0. } else { 1. }, region, regions.centers[region as usize]);
+            goal.sum_cv = [1., 0.25, 16_777_216., 3.75][i % 4];
+            goal
+        }).collect();
+        let build = |threads| rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap()
+            .install(|| CombatLinks::build(&goals, &regions, 2));
+        let serial = build(1);
+        let parallel = build(4);
+        assert_eq!(parallel.rows, serial.rows);
+        assert_eq!(parallel.affected, serial.affected);
+        for (id, value) in [(7, 3.), (0, 5.), (7, -0.), (283, 0.25), (335, 12.5), (31, 6.)] {
+            parallel.replace_strength(&mut goals, id, value);
+            for (gi, g) in goals.iter().enumerate().filter(|(_, g)| g.combat()) {
+                let expected: Vec<_> = goals.iter().enumerate().filter(|(j, h)| {
+                    *j == gi || (h.kind == g.kind && h.base > 0. && regions.hops(h.region, g.region) <= 2)
+                }).map(|(j, _)| j).collect();
+                assert_eq!(parallel.rows[gi], expected);
+                let sum: f32 = expected.into_iter().filter(|&j| j != gi).map(|j| goals[j].sum_cv).sum();
+                assert_eq!(parallel.sum(&goals, gi).to_bits(), sum.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn gathering_keeps_compatible_donors_on_each_side_of_a_moving_goal() {
+        use super::donor_order;
+        let mut masks = vec![0; 128];
+        let mut order: Vec<u32> = (0..128).map(|i| i * 13 % 128).collect();
+        let mut scratch = Vec::new();
+        for index in [0, 80, 127, 61, 19] {
+            order.rotate_left(11);
+            for (id, mask) in masks.iter_mut().enumerate() {
+                *mask = match (id + index) % 9 { 0 => 1 << 12, 1 => 1 << 2, 2 => (1 << 2) | (1 << 12), _ => 0 };
+            }
+            let (filtered, at) = donor_order(&masks, 12, &order, index, &mut scratch);
+            assert_eq!(filtered[at], order[index]);
+            let occupied = |ids: &[u32]| ids.iter().copied().rev().filter(|&id| matches!((id as usize + index) % 9, 0 | 2)).collect::<Vec<_>>();
+            assert_eq!(filtered[..at].iter().rev().copied().collect::<Vec<_>>(), occupied(&order[..index]));
+            assert_eq!(filtered[at + 1..].iter().rev().copied().collect::<Vec<_>>(), occupied(&order[index + 1..]));
+        }
+    }
+
+    #[test]
+    fn filtered_gather_transfers_the_same_flight_as_the_complete_scan() {
+        use super::*;
+        use crate::ai::{rai::tests::test_world_and_ai, view::View};
+        let (world, regions, inf, mut data, bound, player) = test_world_and_ai();
+        let view = View::build(&world, &bound, 0);
+        let ego = &mut data.egos[0];
+        ego.air.extra_planes_multiplier_max = 1.;
+        ego.air.extra_planes_multiplier_per_plane = 1.;
+        ego.max_travel_time = 60.;
+        ego.travel_time_exponent = 1.;
+        let c = Ctx { view: &view, bound: &bound, ego, regions: &regions, inf: &inf, now: 0. };
+        let run = |filtered| {
+            let order: Vec<GoalId> = (0..96).collect();
+            let mut goals: Vec<_> = order.iter().map(|&id|
+                Goal::new(Key::AirAttack(id), data::AIR_ATTACK, 10., 0, glam::Vec2::ZERO)
+            ).collect();
+            let mut ctl = Controller::default();
+            for &id in &order {
+                ctl.goals.insert(id, GoalState { status: 1, costs: vec![], current: 0, base: 10f32.to_bits(), travel: 0 });
+            }
+            let mut roster = Roster {
+                contiguous_goals: vec![ActorList::default(); goals.len()],
+                pools: vec![Some(ActorList::default()); CATEGORIES],
+                ..Default::default()
+            };
+            let mut bind = Bind {
+                c: &c, player: &player, roster: Roster::default(), donors: Vec::new(), donor_masks: vec![0; goals.len()],
+                links: CombatLinks::build(&goals, &regions, 0), goals: &mut goals, scores: vec![], org_regions: vec![],
+                preference_hits: BTreeMap::new(), range: vec![], fields: vec![], recons: vec![],
+            };
+            for (goal, id, cat) in [(64, AIR, 13), (82, RECON, 15)] {
+                roster.actors.insert(id, SaiActor { categories: 1 << cat, ..Default::default() });
+                let mut s = State { ctl: &mut ctl, roster: &mut roster };
+                AssignWorld::add_actor(&mut bind, &mut s, goal, Some(id), Resources::Null, false, true).unwrap();
+            }
+            if filtered {
+                bind.roster = roster;
+                bind.evaluate(23, &mut [], &order, 23, &mut ctl).unwrap();
+                roster = bind.roster;
+            } else {
+                let mut s = State { ctl: &mut ctl, roster: &mut roster };
+                assign::evaluate(&mut bind, &mut s, 23, &mut [], &order, 23).unwrap();
+            }
+            assert_eq!(bind.donor_masks[64], 0);
+            assert_eq!(bind.donor_masks[23], 1 << 13);
+            assert_eq!(roster.actor(Some(AIR)).unwrap().owner, Some(23));
+            assert_eq!(roster.actor(Some(RECON)).unwrap().owner, Some(82));
+            (ctl, roster)
+        };
+        assert_eq!(run(false), run(true));
+    }
+
+    #[test]
+    fn linked_priority_rounds_each_term_once_even_at_halfway() {
+        use super::{Binary, P, fstp_sum};
+        let mut total = 16_777_216f32.to_bits();
+        let mut reference = total;
+        for value in [1., 1., -16_777_216., -0., 0.25, 1.0 / 3.0, 1.0e-45_f64] {
+            let v = Binary::from_f64_bits(value.to_bits()).unwrap();
+            total = fstp_sum(total, &v).unwrap();
+            reference = Binary::from_f32_bits(reference).unwrap().add(&v, P).unwrap().store_f32().unwrap();
+            assert_eq!(total, reference);
+        }
+    }
+
+    #[test]
+    fn repeated_linked_scores_match_direct_evaluation_after_assignment_changes() {
+        use super::*;
+        use crate::ai::{rai::tests::{spawn_org, test_world_and_ai}, view::View};
+        let (mut world, regions, inf, mut data, bound, player) = test_world_and_ai();
+        let pos = glam::Vec2::splat(12.);
+        spawn_org(&mut world, 2, 0, 0, pos);
+        let mut view = View::build(&world, &bound, 0);
+        view.orgs[0].cv = 5.;
+        view.orgs[0].speed = 3.;
+        view.orgs[0].builder = false;
+        let ego = &mut data.egos[0];
+        ego.defensive.cv_exponent_under_target = 1.25;
+        ego.max_travel_time = 60.;
+        ego.travel_time_exponent = 1.;
+        let c = Ctx { view: &view, bound: &bound, ego, regions: &regions, inf: &inf, now: 0. };
+        let region = c.region_of(view.orgs[0].pos);
+        let mut goals = [
+            Goal::new(Key::Defend(region), data::DEFEND_REGION, 42., region, pos),
+            Goal::new(Key::Defend(region), data::DEFEND_REGION, 17., region, pos),
+        ];
+        goals[0].target_cv = 100.;
+        goals[0].max_cv = 120.;
+        let links = CombatLinks::build(&goals, &regions, 0);
+        let mut bind = Bind {
+            c: &c, player: &player, goals: &mut goals, roster: Roster::default(), donors: Vec::new(), donor_masks: vec![0; 2],
+            links, scores: vec![vec![]; 2], org_regions: vec![region],
+            preference_hits: BTreeMap::new(), range: vec![], fields: vec![], recons: vec![],
+        };
+        let mut s = State { ctl: &mut Controller::default(), roster: &mut Roster::default() };
+        s.ctl.goals.insert(0, GoalState { status: 1, costs: vec![], current: 0, base: 42f32.to_bits(), travel: 0 });
+        s.roster.goal_actors.insert(0, ActorList::default());
+        for step in 0..6 {
+            match step {
+                1 => { bind.replace_strength(1, 12.); }
+                2 => { bind.replace_strength(0, 0.25); }
+                3 => s.ctl.goal_mut(0).unwrap().current = 3f32.to_bits(),
+                4 => *s.roster.goal_list_mut(0).unwrap() = ActorList::from_actors([Some(0)], 1),
+                5 => *s.roster.goal_list_mut(0).unwrap() = ActorList::default(),
+                _ => {}
+            }
+            assert_eq!(bind.linked_cv(0), bind.goals[1].sum_cv);
+            assert_eq!(bind.linked_cv(1), bind.goals[0].sum_cv);
+            for held in [false, true] {
+                let expected = if held {
+                    goal_base::held_value(&mut bind, &mut s, 0, Some(0), P).unwrap()
+                } else {
+                    goal_base::value(&mut bind, &mut s, 0, Some(0), false, P).unwrap()
+                };
+                for _ in 0..2 {
+                    let score = bind.linked_value(&mut s, 0, 0, held).unwrap();
+                    assert_eq!(score.compare(&expected), std::cmp::Ordering::Equal);
+                    assert_eq!(score.store_f32(), expected.store_f32());
+                }
+            }
+            assert_eq!(bind.scores[0].len(), 2);
+        }
+        bind.adjust_cv(1, 0, 1.);
+        assert_eq!(bind.linked_cv(0), 17.);
+        let saved = bind.replace_strength(1, 0.);
+        assert_eq!(bind.linked_cv(0), 0.);
+        bind.replace_strength(1, saved);
+        bind.adjust_cv(1, 0, -1.);
+        assert_eq!(bind.linked_cv(0), 12.);
+    }
+
+    #[test]
+    fn occupied_scores_refresh_on_equal_strength_swaps_and_new_route_searches() {
+        use super::*;
+        use crate::ai::{rai::tests::{spawn_org, test_world_and_ai}, regions::Regions, view::View};
+        use glam::Vec2;
+        let (mut world, _, inf, mut data, bound, player) = test_world_and_ai();
+        let regions = Regions::squares(&world.map, 8);
+        let target = regions.centers[9];
+        for p in [target - Vec2::X, target + Vec2::X, target - Vec2::X * 2., regions.centers[8]] {
+            spawn_org(&mut world, 3, 1, 0, p);
+        }
+        let mut view = View::build(&world, &bound, 0);
+        for o in &mut view.orgs {
+            o.cv = 5.;
+            o.speed = 3.;
+            o.builder = false;
+        }
+        let ego = &mut data.egos[0];
+        ego.congruency_min_multiplier = 0.25;
+        ego.congruency_power = 1.;
+        ego.max_travel_time = 60.;
+        ego.travel_time_exponent = 1.;
+        let c = Ctx { view: &view, bound: &bound, ego, regions: &regions, inf: &inf, now: 0. };
+        let mut goals = [Goal::new(Key::Attack(9), data::ATTACK_REGION, 42., 9, target)];
+        goals[0].attack = true;
+        goals[0].target_cv = 15.;
+        goals[0].max_cv = 20.;
+        let mut bind = Bind {
+            c: &c, player: &player, roster: Roster::default(), donors: Vec::new(), donor_masks: vec![0],
+            links: CombatLinks::build(&goals, &regions, 0), goals: &mut goals, scores: vec![vec![]],
+            org_regions: view.orgs.iter().map(|o| regions.region_at(o.pos)).collect(),
+            preference_hits: BTreeMap::new(), range: vec![], fields: vec![], recons: vec![],
+        };
+        let mut s = State { ctl: &mut Controller::default(), roster: &mut Roster::default() };
+        s.ctl.goals.insert(0, GoalState { status: 2, costs: vec![], current: 0, base: 42f32.to_bits(), travel: 0 });
+        s.roster.goal_actors.insert(0, ActorList::default());
+        for id in 0..4 {
+            s.roster.actors.insert(id, SaiActor { categories: 1 << 2, ..Default::default() });
+        }
+        for id in [0, 1] {
+            AssignWorld::add_actor(&mut bind, &mut s, 0, Some(id), Resources::Null, false, true).unwrap();
+        }
+        let first = bind.linked_value(&mut s, 0, 3, false).unwrap();
+        assert_eq!(bind.scores[0].len(), 1);
+        AssignWorld::remove_actor(&mut bind, &mut s, 0, Some(1), Resources::Null, false, true, false).unwrap();
+        AssignWorld::add_actor(&mut bind, &mut s, 0, Some(2), Resources::Null, false, true).unwrap();
+        assert!(bind.scores[0].is_empty());
+        for held in [false, true] {
+            let expected = if held {
+                goal_base::held_value(&mut bind, &mut s, 0, Some(3), P).unwrap()
+            } else {
+                goal_base::value(&mut bind, &mut s, 0, Some(3), false, P).unwrap()
+            };
+            if !held {
+                assert_ne!(first.store_f32(), expected.store_f32());
+            }
+            for _ in 0..2 {
+                let value = bind.linked_value(&mut s, 0, 3, held).unwrap();
+                assert_eq!(value.compare(&expected), std::cmp::Ordering::Equal);
+            }
+            let from = if held { 55 } else { 63 };
+            regions.travel_time(from, from - 1, 1.).unwrap();
+            assert_eq!(regions.known_route_cost(8, 9), None);
+            let value = bind.linked_value(&mut s, 0, 3, held).unwrap();
+            assert_eq!(value.compare(&expected), std::cmp::Ordering::Equal);
+            assert!(regions.known_route_cost(8, 9).is_some());
+        }
+    }
+
+    #[test]
+    fn cached_preferences_preserve_per_member_rounding_and_goal_limits() {
+        use super::*;
+        use crate::ai::{rai::tests::{spawn_org, test_world_and_ai}, view::View};
+        let (mut world, regions, inf, mut data, bound, player) = test_world_and_ai();
+        let pos = glam::Vec2::splat(12.);
+        let (org, _) = spawn_org(&mut world, 2, 0, 0, pos);
+        let second = world.spawn_actor(0, Some(0), pos.extend(0.), 0.);
+        world.actors[second as usize].org = Some(org);
+        world.orgs[org as usize].members.push(second);
+        let view = View::build(&world, &bound, 0);
+        let pref = data::ActorPreference { actor: Some("Arty".into()), value: 1., multiplier: 2., ..Default::default() };
+        let once = data::ActorPreference { count_value_once_per_company: true, count_multiplier_once_per_goal: true, ..pref.clone() };
+        data.egos[0].goal_priorities = vec![data::GoalPriority { preferences: vec![pref, once], ..Default::default() }];
+        let c = Ctx { view: &view, bound: &bound, ego: &data.egos[0], regions: &regions, inf: &inf, now: 0. };
+        let mut bind = Bind {
+            c: &c, player: &player, goals: &mut [], roster: Roster::default(), links: CombatLinks::default(),
+            scores: vec![], donors: Vec::new(), donor_masks: vec![], org_regions: vec![],
+            preference_hits: BTreeMap::new(), range: vec![], fields: vec![], recons: vec![],
+        };
+        let mut state = State { ctl: &mut Controller::default(), roster: &mut Roster::default() };
+        for (modifier, initial, expected, multiplier) in [(0, 16_777_216_f32, 16_777_216_f32, 16_f32), (1, 0., 2., 2.)] {
+            let (mut sum, mut product, mut matched) = (initial.to_bits(), 1_f32.to_bits(), false);
+            for _ in 0..2 {
+                bind.apply_modifier(&mut state, modifier, 0, &mut sum, &mut product, &mut matched).unwrap();
+            }
+            assert_eq!(f32::from_bits(sum), expected);
+            assert_eq!(f32::from_bits(product), multiplier);
+            assert!(matched);
+        }
+        assert_eq!(bind.preference_hits.len(), 2);
+    }
 
     /// research/phase8-ai/native_goal_merge.py: the original 7A3370 (with 4C82A0, 638400
     /// and the comparator 7A3070) run unchanged on lists of goals. The port must make the

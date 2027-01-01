@@ -538,7 +538,7 @@ pub(super) fn seen_point(world: &World, object: ActorId, kingdom: Option<crate::
 /// `0x57DEA0` on the element's performer: byte +0xC of each of its turret entries (actor
 /// +0x1FC of them) goes, the turrets' other targets.
 pub(super) fn performer_halt(world: &mut World, id: ActorId) {
-    if let Some(c) = world.combat.actors.get_mut(id as usize) {
+    if let Some(c) = world.combat.actors.row_mut(id as usize) {
         for s in &mut c.turrets {
             s.aim = None;
         }
@@ -1114,7 +1114,7 @@ pub(in crate::movement) fn damaged(ms: &mut MovementState, world: &mut World, ru
         let kill_active = a.state(host.state(offsets::KILL)?)?.status == 2;
         // 0x5361A3 clears Mind +1AC after the operating-radius check and
         // before even the unchanged-target early return.
-        if let Some(c) = host.world.combat.actors.get_mut(id as usize) {
+        if let Some(c) = host.world.combat.actors.row_mut(id as usize) {
             c.roe_retry_at = 0.0;
         }
         if !engage_active && !kill_active {
@@ -1177,17 +1177,22 @@ pub(in crate::movement) fn damaged(ms: &mut MovementState, world: &mut World, ru
 /// aborting if no clear spot is found. Any other case resets the time. Returns true
 /// when the element teleported.
 pub(in crate::movement) fn detached_tick(ms: &mut MovementState, world: &mut World, _rules: MoveRules, id: ActorId) -> bool {
-    let org = world.actors[id as usize].org.filter(|&o| world.orgs.get(o as usize).is_some_and(|x| x.alive));
-    let reattaching = ms.actors[id as usize].reattaching
-        || world
-            .books
-            .minds
-            .state(id, offsets::REATTACH)
-            .and_then(|s| world.books.minds.arena.states.get(&s))
-            .is_some_and(|s| s.status == 2);
-    let idle = world.books.minds.is_hosted(id, HostedKind::Element) && (world.books.minds.top_offset(id) == Some(offsets::SLEEP) || reattaching);
-    let falling = crate::transport::is_falling(world, id);
-    let Some(o) = org.filter(|_| idle && !falling && alive(world, id) && !element_attached(world, id)) else {
+    // Attached members never run the teleport timer. Check this before
+    // resolving the state stack and embedded Reattach state for each one.
+    let minds = &world.books.minds;
+    let idle = || minds.hosted.get(&id).is_some_and(|hosted| {
+        hosted.kind == HostedKind::Element && (
+            ms.actors[id as usize].reattaching
+            || minds.top_offset(id) == Some(offsets::SLEEP)
+            || hosted.states.get(&offsets::REATTACH)
+                .and_then(|s| minds.arena.states.get(s))
+                .is_some_and(|s| s.status == 2)
+        )
+    });
+    let Some(o) = world.actors[id as usize].org.filter(|&o| {
+        alive(world, id) && world.orgs.get(o as usize).is_some_and(|x| x.alive)
+            && !element_attached(world, id) && !crate::transport::is_falling(world, id) && idle()
+    }) else {
         ms.actors[id as usize].teleport_at = -1.0;
         return false;
     };

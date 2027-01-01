@@ -33,7 +33,7 @@ pub struct PathNode {
     pub words: [u32; 8],
 }
 
-use aa_numeric::{Binary, Precision};
+use aa_numeric::{Fast, Precision};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
@@ -260,8 +260,8 @@ pub struct ActionContext {
     pub catchup_speed_factor_bits: u32,
 }
 
-fn b(bits: u32) -> Result<Binary> {
-    Ok(Binary::from_f32_bits(bits)?)
+fn b(bits: u32) -> Result<Fast> {
+    Ok(Fast::from_f32_bits(bits)?)
 }
 fn first(state: &MoveState) -> Result<PathNode> {
     state
@@ -323,7 +323,7 @@ pub fn try_action_go<W: TryActionWorld>(
     let projection = dx
         .mul(&b(node.words[2])?, p)?
         .add(&dy.mul(&b(node.words[3])?, p)?, p)?;
-    if projection.compare(&Binary::from_u32(0)) != Ordering::Greater {
+    if projection.compare(&Fast::from_u32(0)) != Ordering::Greater {
         world.node_reached(state, actor)?;
         return Ok(false);
     }
@@ -391,11 +391,11 @@ pub fn try_action_go<W: TryActionWorld>(
         actor,
     )?;
     let random = world.next_world_random_u32(state, actor)?;
-    let mut value = Binary::from_i32(random as i32);
+    let mut value = Fast::from_i32(random as i32);
     if random & 0x80000000 != 0 {
-        value = value.add(&Binary::from_f64_bits(0x41f0000000000000)?, p)?;
+        value = value.add(&Fast::from_f64_bits(0x41f0000000000000)?, p)?;
     }
-    let random_unit = value.mul(&Binary::from_f64_bits(0x3df0000000100000)?, p)?;
+    let random_unit = value.mul(&Fast::from_f64_bits(0x3df0000000100000)?, p)?;
     let jitter = random_unit.mul(&b(0x3e99999a)?, p)?;
     let base = if first(state)?.words[4] == 0 {
         0x3e99999a

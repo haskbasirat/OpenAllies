@@ -78,6 +78,8 @@ pub struct ReplayPlan {
     pub setup: SkirmishSetup,
     /// World rule StartingExperience of the film header, when present.
     pub starting_experience: Option<f32>,
+    #[serde(skip)]
+    pub unpack_retry_slot: Option<usize>,
     /// Where the film's battle could not be taken over as it is.
     pub notes: Vec<String>,
     /// The creator's sides without a player, whose picks draw all the same.
@@ -328,6 +330,9 @@ pub fn plan(film: &Film, data: &GameData, map: &GameMap) -> anyhow::Result<Repla
             seed: u64::from(film.header.seed),
         },
         starting_experience: rule_value(film, "StartingExperience"),
+        unpack_retry_slot: film.header.map_header.creator.rules.rules.iter()
+            .find(|r| r.key.iter().copied().eq(crate::recording::UNPACK_RETRY_RULE.encode_utf16()))
+            .and_then(|r| crate::recording::unpack_retry_slot(r.kind, r.value)),
         notes,
     })
 }
@@ -363,6 +368,7 @@ pub fn build_with(
         })
         .collect();
     let mut world = World::new_skirmish_closed(data.clone(), map, &plan.setup, &picks, &plan.closed)?;
+    world.unpack_retry_slot = plan.unpack_retry_slot;
     aa_play::special_ops::attach(&mut world, generals);
     if let Some(x) = plan.starting_experience {
         aa_play::special_ops::set_starting_experience(&mut world, x);

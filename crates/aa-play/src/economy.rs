@@ -49,8 +49,9 @@ const PRECISION: aa_numeric::Precision = aa_numeric::Precision::Double53;
 /// After the update's periodic deliveries (the kingdom ticks among them,
 /// `crate::scheduler`): the HUD copy.
 pub fn after_queue(world: &mut World) {
+    let resources = hud_resources(world);
     for k in 0..world.kingdoms.len() as KingdomId {
-        publish(world, k);
+        publish_resources(world, k, resources);
     }
 }
 
@@ -599,11 +600,10 @@ fn withdraw_on_death(world: &mut World, thing: Thing) {
     publish(world, k);
 }
 
-/// The contributions of every economy thing whose inputs changed since its
-/// last refresh, in ascending native id order; a member's refresh is
-/// followed by its organization's (4CF0F0), as natively.
-pub fn refresh(world: &mut World) {
-    let mut dirty: Vec<(u32, Thing)> = Vec::new();
+/// Read only the contribution keys here. Each chunk handles contiguous
+/// actor and book entries. No kingdom totals are reduced on workers.
+fn changed_contributions(world: &World, parallel: bool, sweep: Option<&std::sync::atomic::AtomicBool>) -> Vec<(u32, Thing)> {
+    use rayon::prelude::*;
     let slot = |world: &World, t: Thing| -> u32 {
         let id = match t {
             Thing::Actor(a) => world.ids.actor(a),
@@ -611,27 +611,73 @@ pub fn refresh(world: &mut World) {
         };
         id.map_or(u32::MAX, |g| u32::from(g.slot()))
     };
-    for a in 0..world.actors.len() as ActorId {
-        let t = Thing::Actor(a);
-        let c = world.books.actor(a).map(|b| (b.economy.pays || b.economy.provides, b.economy.key));
-        let applied = c.is_some_and(|c| c.0);
-        let live = world.actors[a as usize].kingdom.is_some() && economy_thing(world, t) && !world.actors[a as usize].removed;
-        if (applied || live) && c.is_none_or(|c| c.1 != key(world, t)) {
-            dirty.push((slot(world, t), t));
+    let n = world.actors.len();
+    let indices = 0..n + world.orgs.len();
+    let inspect = |i: usize| {
+        let (thing, old, available) = if i < n {
+            let actor = &world.actors[i];
+            let books = world.books.actor(i as ActorId);
+            if let Some(sweep) = sweep
+                && books.is_some_and(|b| !b.queue.items.is_empty())
+                && crate::production::lost_queue_owner(world, i as ActorId)
+            {
+                sweep.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            (Thing::Actor(i as ActorId), books.map(|b| &b.economy),
+                actor.kingdom.is_some() && !actor.removed)
+        } else {
+            let o = (i - n) as OrgId;
+            (Thing::Org(o), world.books.org(o).map(|b| &b.economy), world.orgs[i - n].alive)
+        };
+        let applied = old.is_some_and(|c| c.pays || c.provides);
+        if !applied && (!available || !economy_thing(world, thing)) {
+            return None;
         }
+        old.is_none_or(|c| c.key != key(world, thing)).then(|| (slot(world, thing), thing))
+    };
+    let mut dirty: Vec<_> = if parallel {
+        indices.into_par_iter().with_min_len(384).filter_map(inspect).collect()
+    } else {
+        indices.filter_map(inspect).collect()
+    };
+    dirty.sort_unstable();
+    dirty
+}
+
+/// Commit once in ascending native ID order, with a member's refresh
+/// followed by its organization's refresh.
+pub fn refresh(world: &mut World) {
+    let parallel = world.actors.len() >= 3072 && rayon::current_num_threads() > 1;
+    let dirty = changed_contributions(world, parallel, None);
+    apply_changes(world, dirty);
+}
+
+/// The economy commit adjusts balances and contribution caches, never
+/// ownership, death state or production items. While the worker already has
+/// each book, check if the following production sweep has anything to do.
+/// If so, still run that whole pass in order after the balance updates.
+pub(crate) fn refresh_and_sweep(world: &mut World) {
+    if world.actors.len() < 3072 || rayon::current_num_threads() <= 1 {
+        refresh(world);
+        crate::production::sweep(world);
+        return;
     }
-    for o in 0..world.orgs.len() as OrgId {
-        let t = Thing::Org(o);
-        let c = world.books.org(o).map(|b| (b.economy.pays || b.economy.provides, b.economy.key));
-        let applied = c.is_some_and(|c| c.0);
-        let live = world.orgs[o as usize].alive && economy_thing(world, t);
-        if (applied || live) && c.is_none_or(|c| c.1 != key(world, t)) {
-            dirty.push((slot(world, t), t));
-        }
+    let sweep = std::sync::atomic::AtomicBool::new(false);
+    let dirty = changed_contributions(world, true, Some(&sweep));
+    apply_changes(world, dirty);
+    if sweep.into_inner() {
+        crate::production::sweep(world);
     }
-    dirty.sort();
+}
+
+fn apply_changes(world: &mut World, dirty: Vec<(u32, Thing)>) {
     for (_, t) in dirty {
-        let old_parent = cache(world, t).parent;
+        // The refresh below already copies the contribution vectors. Only
+        // the previous organization is needed after a member transfer.
+        let old_parent = match t {
+            Thing::Actor(a) => world.books.actor(a).and_then(|b| b.economy.parent),
+            Thing::Org(_) => None,
+        };
         refresh_thing(world, t);
         if let Thing::Actor(a) = t {
             let parent = world.actors[a as usize].org;
@@ -688,6 +734,9 @@ impl aa_economy::tick::TickWorld for Leaves<'_> {
 /// (0x4E5DF0 registration, Tick 0x4E9C40) with `elapsed_bits` = buckets x
 /// step (the tick step).
 pub fn kingdom_tick(world: &mut World, k: KingdomId, elapsed_bits: u32) {
+    if world.kingdoms.get(k as usize).is_none_or(|x| x.defeated) {
+        return;
+    }
     let n = world.data.resources.len();
     let seconds = F32Bits(elapsed_bits);
     let world_time = F32Bits(world.clock.begin.0);
@@ -695,17 +744,14 @@ pub fn kingdom_tick(world: &mut World, k: KingdomId, elapsed_bits: u32) {
     let catalog = catalog(world);
     let limits = limits(world);
     {
-        if world.kingdoms.get(k as usize).is_none_or(|x| x.defeated) {
-            return;
-        }
-        let kb = world.books.kingdom_mut(k, n).clone();
+        let kb = world.books.kingdom_mut(k, n);
         let state = aa_economy::State {
             raw_provided: bits(&kb.raw_provided[..n]),
             effective_provided: bits(&kb.provided[..n]),
             consumed: bits(&kb.consumed[..n]),
             stockpiled: bits(&kb.stockpiled[..n]),
         };
-        let Ok(mut economy) = Economy::new(catalog, state.clone(), limits, X87Precision::Double53) else {
+        let Ok(mut economy) = Economy::new(catalog, state, limits, X87Precision::Double53) else {
             return;
         };
         let mut tick_state = aa_economy::tick::TickState {
@@ -830,20 +876,24 @@ pub fn shortfall(world: &mut World, o: OrgId, seconds: f32) {
     }
 }
 
-fn index(world: &World, id: &str) -> Option<usize> {
-    world.data.resource_index(id)
+// The resource order is shared by every kingdom on this map. Resolve it
+// once per HUD pass, keeping custom maps with a different order independent.
+fn hud_resources(world: &World) -> [Option<usize>; 5] {
+    ["money", "ammo", "oil", "unit_limit_provided", "unit_limit_consumed"].map(|id| world.data.resource_index(id))
 }
 
 /// Copy the books into `Kingdom` for the HUD: money stock, per-minute net
 /// rates (provided - consumed, shortage purchases included) of money, ammo
 /// and oil, and the unit limit (provided cap) and units used.
 pub fn publish(world: &mut World, k: KingdomId) {
-    let Some(kb) = world.books.kingdom(k).cloned() else { return };
-    let ids = [index(world, "money"), index(world, "ammo"), index(world, "oil")];
-    let limit = index(world, "unit_limit_provided");
-    let used = index(world, "unit_limit_consumed");
+    let resources = hud_resources(world);
+    publish_resources(world, k, resources);
+}
+
+fn publish_resources(world: &mut World, k: KingdomId, [money, ammo, oil, limit, used]: [Option<usize>; 5]) {
+    let Some(kb) = world.books.kingdom(k) else { return };
     let Some(kingdom) = world.kingdoms.get_mut(k as usize) else { return };
-    for (slot, i) in ids.into_iter().enumerate() {
+    for (slot, i) in [money, ammo, oil].into_iter().enumerate() {
         if let Some(i) = i {
             kingdom.stockpile[slot] = kb.stockpiled.get(i).copied().unwrap_or(0.0);
             kingdom.income[slot] = kb.provided.get(i).copied().unwrap_or(0.0) - kb.consumed.get(i).copied().unwrap_or(0.0);
@@ -855,7 +905,7 @@ pub fn publish(world: &mut World, k: KingdomId) {
 
 /// Per-minute (provided, consumed) of one resource for the HUD.
 pub fn rates(world: &World, k: KingdomId, resource: &str) -> Option<(f32, f32)> {
-    let i = index(world, resource)?;
+    let i = world.data.resource_index(resource)?;
     let kb = world.books.kingdom(k)?;
     Some((kb.provided.get(i).copied()?, kb.consumed.get(i).copied()?))
 }
@@ -908,6 +958,88 @@ mod tests {
             stockpile: [0.0; 3], income: [0.0; 3], unit_limit: 0.0, units_used: 0.0, defeated: false, independent: false,
         });
         world
+    }
+
+    #[test]
+    fn parallel_refresh_keeps_slot_order_including_former_contributors() {
+        let mut w = salvage_world();
+        for i in 0..850 {
+            w.spawn_actor_no_overlaps(0, Some(0), glam::Vec3::X * i as f32, 0.);
+        }
+        let compare = |w: &World| {
+            let serial = changed_contributions(w, false, None);
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+            let sweep = std::sync::atomic::AtomicBool::new(false);
+            assert_eq!(serial, pool.install(|| changed_contributions(w, true, Some(&sweep))));
+            assert_eq!(sweep.into_inner(), w.books.actors.iter().zip(&w.actors).any(|(b,a)| {
+                !b.queue.items.is_empty() && (a.removed || a.kingdom.is_none()
+                    || (!a.alive && w.combat.actor(a.id).is_none_or(|s| s.died_at.is_none())))
+            }));
+        };
+        compare(&w);
+        refresh(&mut w);
+        for actor in w.actors.iter_mut().step_by(11) {
+            actor.removed = true;
+            actor.kingdom = None;
+        }
+        for i in (0..w.actors.len()).step_by(13) {
+            w.books.actor_mut(i as ActorId).economy.pays = true;
+        }
+        w.books.actor_mut(11).queue.items.push(Default::default());
+        assert!(!changed_contributions(&w, false, None).is_empty());
+        compare(&w);
+    }
+
+    #[test]
+    fn hud_uses_the_maps_resource_order_and_keeps_missing_slots() {
+        let mut w = salvage_world();
+        std::sync::Arc::make_mut(&mut w.data).resources = ["OIL", "unit_limit_consumed", "money", "unit_limit_provided"]
+            .map(|id| ResourceDef {
+                id: id.into(), kind: ResourceKind::Stockpiled, purchase_cost: vec![0.; 4], limited_by: None, limited_provider: false,
+            }).into();
+        w.kingdoms[0].stockpile[1] = 17.;
+        w.kingdoms[0].income[1] = 2.;
+        w.kingdoms.push(Kingdom { id: 1, ..w.kingdoms[0].clone() });
+        for k in 0..2 {
+            let kb = w.books.kingdom_mut(k, 4);
+            kb.stockpiled = vec![5., 0., 100. + k as f32, 0.];
+            kb.provided = vec![9., 0., 60., 80.];
+            kb.consumed = vec![6., 11., 12., 0.];
+        }
+        after_queue(&mut w);
+        for k in &w.kingdoms {
+            assert_eq!(k.stockpile, [100. + k.id as f32, 17., 5.]);
+            assert_eq!(k.income, [48., 2., 3.]);
+            assert_eq!((k.unit_limit, k.units_used), (80., 11.));
+        }
+        w.books.kingdom_mut(1, 4).stockpiled[2] = 225.;
+        publish(&mut w, 1);
+        assert_eq!(w.kingdoms[1].stockpile, [225., 17., 5.]);
+    }
+
+    #[test]
+    fn kingdom_tick_keeps_history_and_takes_the_next_snapshot_on_time() {
+        let mut w = salvage_world();
+        let table = &mut std::sync::Arc::make_mut(&mut w.data).statistics;
+        table.production_start = 62;
+        table.rate_start = 63;
+        table.derived_start = 64;
+        table.derived = vec![vec![(63, 2.)], vec![(64, 3.)]];
+        crate::statistics::start_world(&mut w);
+        w.books.kingdom_mut(0, 1).provided[0] = 10.;
+        crate::statistics::start_snapshots(&mut w);
+        let kb = w.books.kingdom_mut(0, 1);
+        kb.provided[0] = 20.;
+        kb.statistics.timer = 59.875_f32.to_bits();
+        kingdom_tick(&mut w, 0, 0.0625_f32.to_bits());
+        assert_eq!(w.books.kingdom(0).unwrap().statistics.snapshots.len(), 1);
+        kingdom_tick(&mut w, 0, 0.0625_f32.to_bits());
+        let stats = &w.books.kingdom(0).unwrap().statistics;
+        assert_eq!(stats.timer, 0);
+        assert_eq!(stats.snapshots.len(), 2);
+        assert_eq!(stats.snapshots[0].derived, [20., 60.]);
+        assert_eq!(stats.snapshots[1].derived, [40., 120.]);
+        assert!(stats.objects.active.is_some());
     }
 
     #[test]

@@ -8,6 +8,7 @@ license.workspace = true
 description = "Playable Axis & Allies battle simulation that follows the original game's logic and data (behaviour-faithful, not byte-exact)"
 
 [dependencies]
+rayon.workspace = true
 aa-rules = { path = "../aa-rules" }
 # core owner: the quantized trigonometry of the rampage wander 0x525100
 aa-trig = { path = "../aa-trig" }

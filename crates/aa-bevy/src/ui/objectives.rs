@@ -603,9 +603,9 @@ pub fn update(
                 if *on {
                     s.speed_before_cutscene = Some(b.speed);
                     let exponent = b.world.data.rule_ci("GameSpeed").unwrap_or(0.0);
-                    b.speed = 2f32.powf(exponent);
+                    b.speed = b.limited_speed(2f32.powf(exponent));
                 } else if let Some(speed) = s.speed_before_cutscene.take() {
-                    b.speed = speed;
+                    b.speed = b.limited_speed(speed);
                 }
             }
             // 50C3E0 -> 0x459600: the view's time and every member's

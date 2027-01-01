@@ -349,6 +349,67 @@ fn health_share(world: &World, a: &aa_play::Actor) -> f32 {
     if max > 0.0 { (a.health / max).max(0.0) } else { 1.0 }
 }
 
+/// The parts of the FX scan that read only the simulation snapshot and
+/// the last delivered values. The collectors do not create effects, load
+/// definitions, or touch the shared emission budget or RNG.
+struct ActorScan<'a> {
+    world: &'a World,
+    supply_told: &'a [bool],
+    defs: &'a [Option<Arc<data::ActorFx>>],
+    def_masks: &'a [u16],
+    seen: &'a [bool],
+    states: &'a [u16],
+    moving: &'a [bool],
+    health: &'a [f32],
+}
+
+fn visible_state_mask(world: &World, a: &aa_play::Actor, supply_told: &[bool], relevant: u16) -> u16 {
+    // Do not leak a supply cutoff through an enemy building's colour.
+    let told = a.kingdom.is_none_or(|k| supply_told.get(k as usize).copied().unwrap_or(true));
+    eval_state_mask(world, a, if told { relevant } else { relevant & !(1 << 7) })
+}
+
+impl ActorScan<'_> {
+    fn changed(&self, a: &aa_play::Actor) -> bool {
+        let i = a.id as usize;
+        if !a.on_map() {
+            return self.seen[i];
+        }
+        if !self.seen[i] {
+            return true;
+        }
+        let Some(Some(fx)) = self.defs.get(a.def as usize) else {
+            // The first encounter must still install this definition and
+            // bind its StopVFX commands in the original actor order.
+            return true;
+        };
+        let relevant = self.def_masks.get(a.def as usize).copied().unwrap_or(0);
+        (relevant != 0 && visible_state_mask(self.world, a, self.supply_told, relevant) != self.states[i])
+            || (!fx.health.is_empty() && self.world.data.def(a.def).health > 0.0 && health_share(self.world, a) != self.health[i])
+            || ((!fx.start_moving.is_empty() || !fx.stop_moving.is_empty())
+                && (a.alive && a.activity == Activity::Moving) != self.moving[i])
+    }
+
+    fn collect(&self, changes: &mut Vec<bool>, unbuilt: &HashMap<ActorId, PendingBuild>) {
+        use rayon::prelude::*;
+        let actors = &self.world.actors;
+        changes.resize(actors.len(), false);
+        let batch = actors.len().div_ceil(rayon::current_num_threads().min(8)).max(512);
+        changes.par_chunks_mut(batch).zip(actors.par_chunks(batch)).for_each(|(flags, group)| {
+            for (flag, actor) in flags.iter_mut().zip(group) {
+                *flag = self.changed(actor);
+            }
+        });
+        // Completion can fire even if this definition has no state FX.
+        // Actor IDs are the simulation's dense actor slots.
+        for &id in unbuilt.keys() {
+            if let Some(flag) = changes.get_mut(id as usize) {
+                *flag = true;
+            }
+        }
+    }
+}
+
 /// A loaded Body stores the health fraction, not the attached smoke/fire.
 /// Restore only lasting effects. Replaying the whole list would also cause
 /// explosions and sounds for damage that happened before the save.
@@ -857,6 +918,122 @@ struct LiveFx {
     born: u64,
 }
 
+/// Stop commands usually affect zero or one of the 1,500 live effects.
+/// Keep slot numbers sorted so ties and the first eviction at capacity
+/// follow the particle vector's order, including after swap_remove.
+#[derive(Default)]
+struct FxSlots {
+    actors: Vec<[Option<ActorId>; 2]>,
+    slots: HashMap<Option<ActorId>, Vec<usize>>,
+    // All earlier slots are permanent or critical. Stopping a permanent
+    // effect or moving the last effect into a hole can invalidate that.
+    first_candidate: usize,
+}
+
+impl FxSlots {
+    fn keys([owner, attached]: [Option<ActorId>; 2]) -> impl Iterator<Item = Option<ActorId>> {
+        std::iter::once(owner).chain(attached.filter(|&id| Some(id) != owner).map(Some))
+    }
+
+    fn push(&mut self, owner: Option<ActorId>, attached: Option<ActorId>) {
+        let i = self.actors.len();
+        self.actors.push([owner, attached]);
+        for key in Self::keys([owner, attached]) {
+            self.slots.entry(key).or_default().push(i);
+        }
+    }
+
+    fn swap_remove(&mut self, i: usize) {
+        let old = self.actors.swap_remove(i);
+        for key in Self::keys(old) {
+            let list = self.slots.get_mut(&key).unwrap();
+            list.remove(list.binary_search(&i).unwrap());
+            if list.is_empty() {
+                self.slots.remove(&key);
+            }
+        }
+        if i < self.actors.len() {
+            for key in Self::keys(self.actors[i]) {
+                let list = self.slots.get_mut(&key).unwrap();
+                // The former last slot is also last in each sorted list.
+                list.pop();
+                list.insert(list.partition_point(|&slot| slot < i), i);
+            }
+        }
+        self.first_candidate = self.first_candidate.min(i);
+    }
+
+    fn first_evictable(&mut self, mut eligible: impl FnMut(usize) -> bool) -> Option<usize> {
+        let end = self.actors.len();
+        while self.first_candidate < end && !eligible(self.first_candidate) {
+            self.first_candidate += 1;
+        }
+        (self.first_candidate < end).then_some(self.first_candidate)
+    }
+
+    fn candidates(&self, actor: Option<ActorId>) -> &[usize] {
+        self.slots.get(&actor).map_or(&[], Vec::as_slice)
+    }
+
+    fn stop(&mut self, effects: &mut [LiveFx], actor: Option<ActorId>, detach: bool, matches: impl Fn(&LiveFx) -> bool) {
+        // An attachment can disappear during playback. The original
+        // candidate set is a superset, so always check the live predicate.
+        let first = &mut self.first_candidate;
+        if let Some(slots) = self.slots.get(&actor) {
+            for &i in slots {
+                let e = &mut effects[i];
+                if matches(e) {
+                    e.player.stop();
+                    if e.permanent && !e.critical {
+                        *first = (*first).min(i);
+                    }
+                    e.permanent = false;
+                    if detach {
+                        e.attach = None;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn effect_lookup_matches_linear_order_across_swaps_and_owner_changes() {
+    let mut index = FxSlots::default();
+    let mut keys = Vec::new();
+    for i in 0..173 {
+        let owner = (i % 7 != 0).then_some(i % 9);
+        let attach = (i % 5 != 0).then_some(i % 11);
+        keys.push((owner, attach));
+        index.push(owner, attach);
+    }
+    while !keys.is_empty() {
+        for actor in std::iter::once(None).chain((0..11).map(Some)) {
+            let expected: Vec<_> = keys.iter().enumerate().filter_map(|(i, &(owner, attach))| {
+                (owner == actor || actor.is_some() && attach == actor).then_some(i)
+            }).collect();
+            assert_eq!(index.candidates(actor), expected.as_slice());
+        }
+        let i = 97 % keys.len();
+        keys.swap_remove(i);
+        index.swap_remove(i);
+    }
+    assert!(index.slots.is_empty());
+}
+
+#[test]
+fn capped_effects_skip_protected_prefix_until_a_hole_opens() {
+    let mut index = FxSlots::default();
+    for i in 0..MAX_EFFECTS {
+        index.push(Some(i as ActorId), None);
+    }
+    assert_eq!(index.first_evictable(|_| false), None);
+    assert_eq!(index.first_evictable(|_| panic!("rescanned protected slot")), None);
+    index.swap_remove(8);
+    index.push(None, None);
+    assert_eq!(index.first_evictable(|i| i == 8), Some(8));
+}
+
 /// Active `VFXEXTRUSION` ribbon (fighter/bomber contrails, grenade streaks).
 struct LiveExtrusion {
     owner: Option<ActorId>,
@@ -881,8 +1058,11 @@ struct Tracer {
 }
 
 struct Decal {
+    /// Last visible position within the batch and exact alpha bits.
+    /// A new or reprojected decal always needs its first upload.
+    uploaded: Option<(usize, u32)>,
     /// Triangles lying on the drawn terrain (render space).
-    verts: Vec<decal::Vert>,
+    geometry: decal::Geometry,
     /// Original projection parameters so terrain flattening can re-drape it.
     center: Vec3,
     size: f32,
@@ -936,6 +1116,23 @@ impl DecalMount {
 }
 
 impl Decal {
+    fn reproject(&mut self, verts: Vec<decal::Vert>) {
+        self.geometry = verts.into();
+        self.uploaded = None;
+    }
+
+    /// The texture, base colour and blend settings are fixed at creation.
+    /// Keep this stamp on the decal itself so replacement by a different
+    /// decal in the same slot cannot reuse the old upload.
+    fn visit(&mut self, visible: bool, slot: usize) -> bool {
+        if !visible {
+            self.uploaded = None;
+            return false;
+        }
+        let next = (slot, decal_alpha(self).to_bits());
+        self.uploaded.replace(next) != Some(next)
+    }
+
     #[cfg(test)]
     fn visible(&self, night: bool, hidden: &HashSet<ActorId>) -> bool {
         (!self.nightonly || night) && !self.owner.is_some_and(|a| hidden.contains(&a))
@@ -952,6 +1149,19 @@ impl Decal {
 struct LitBatch {
     entity: Entity,
     mesh: Handle<Mesh>,
+    upload: Option<BatchStamp>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BatchStamp {
+    count: usize,
+    origin: [u32; 3],
+}
+
+impl BatchStamp {
+    fn new(count: usize, origin: Vec3) -> Self {
+        Self { count, origin: origin.to_array().map(f32::to_bits) }
+    }
 }
 
 fn decal_order(kind: &str) -> u8 {
@@ -1315,6 +1525,7 @@ pub struct FxState {
     rng: Rng,
     seed: u32,
     effects: Vec<LiveFx>,
+    effect_slots: FxSlots,
     extrusions: Vec<LiveExtrusion>,
     tracers: Vec<Tracer>,
     decals: Vec<Decal>,
@@ -1325,6 +1536,7 @@ pub struct FxState {
     health: Vec<f32>,
     moving: Vec<bool>,
     seen: Vec<bool>,
+    scan_changes: Vec<bool>,
     unbuilt: HashMap<ActorId, PendingBuild>,
     /// Active tracked actor-state bitmask per actor slot (replaces `HashMap<ActorId, Vec<String>>`).
     actor_state_mask: Vec<u16>,
@@ -1352,7 +1564,7 @@ pub struct FxState {
     fog_gen: u64,
     /// Reusable scratch buffers for `draw_decals`.
     decal_order: Vec<usize>,
-    decal_quads: Vec<Quad>,
+    decal_upload: Option<BatchStamp>,
     /// The doodads at the water's edge: where each stands, its model playing.
     shore: Vec<(Vec3, Player)>,
     lamps: Vec<(usize, Player)>,
@@ -1407,6 +1619,7 @@ pub struct FxState {
     /// Native terrain flatten rectangles already reflected in draped decals.
     ground_changes: usize,
     decal_eye: Vec3,
+    decal_projection: Option<(Vec3, Vec3, f32, f32)>,
     decal_time: f32,
     planes: Vec<Plane>,
     next_object: u32,
@@ -1540,6 +1753,7 @@ fn poll_loading(
         rng: Rng::new(0x5EED),
         seed: 1,
         effects: Vec::new(),
+        effect_slots: FxSlots::default(),
         extrusions: Vec::new(),
         tracers: Vec::new(),
         decals: Vec::new(),
@@ -1550,6 +1764,7 @@ fn poll_loading(
         health: Vec::new(),
         moving: Vec::new(),
         seen: Vec::new(),
+        scan_changes: Vec::new(),
         unbuilt: HashMap::new(),
         actor_state_mask: Vec::new(),
         def_state_mask: Vec::new(),
@@ -1570,7 +1785,7 @@ fn poll_loading(
         fog_checked_gen: Vec::new(),
         fog_gen: 0,
         decal_order: Vec::new(),
-        decal_quads: Vec::new(),
+        decal_upload: None,
         shore: Vec::new(),
         lamps: Vec::new(),
         trailer_lamps: HashMap::new(),
@@ -1604,6 +1819,7 @@ fn poll_loading(
         decals_night: false,
         ground_changes: 0,
         decal_eye: Vec3::ZERO,
+        decal_projection: None,
         decal_time: 0.0,
         planes: Vec::new(),
         next_object: 0,
@@ -1658,10 +1874,9 @@ struct Frame<'a> {
     ground: Option<&'a crate::camera::Ground>,
     /// The active visual heightfield (1 m or 2 m step), matching terrain triangles and normals.
     surface: Option<&'a crate::terrain::Surface>,
-    /// Actor IDs are dense world slots. Most actors have no attached effect,
-    /// so convert a transform to a matrix only when an effect requests it.
-    drawn: &'a [(u64, Transform)],
-    drawn_gen: u64,
+    /// Read the transform installed by sync_actors on demand. Most views
+    /// have no attached effect, especially in large daylight battles.
+    drawn: &'a dyn Fn(ActorId) -> Option<Transform>,
     /// Delta actually applied to the barrel this frame, sampled when a socket is used.
     turret_pose: &'a dyn Fn(ActorId, usize) -> Option<Mat4>,
     local: u32,
@@ -1694,9 +1909,7 @@ struct Spawn<'a, 'w, 's> {
 }
 
 fn actor_matrix(frame: &Frame, id: ActorId) -> Option<Mat4> {
-    if let Some(&(g, t)) = frame.drawn.get(id as usize)
-        && g == frame.drawn_gen
-    {
+    if let Some(t) = (frame.drawn)(id) {
         return Some(t.to_matrix());
     }
     let a = frame.world.actor(id)?;
@@ -1721,6 +1934,12 @@ impl FxState {
 
     /// World matrix of an actor's bone (FXC `location`), or its origin.
     fn bone(&mut self, frame: &Frame, actor: ActorId, location: &str) -> Option<Mat4> {
+        // The base, animation and turret pose are fixed within this frame.
+        // A hit also avoids rebuilding the base transform and site height.
+        let key = (actor, hash_bone_name(location));
+        if !location.is_empty() && let Some(m) = self.bone_cache.get(&key) {
+            return Some(*m);
+        }
         let mut base = actor_matrix(frame, actor)?;
         // The rise modifier moves the building's "base" node. The scaffold
         // and work dust use "position" (Scene Root) which stays at the site,
@@ -1733,10 +1952,6 @@ impl FxState {
         }
         if location.is_empty() {
             return Some(base);
-        }
-        let key = (actor, hash_bone_name(location));
-        if let Some(m) = self.bone_cache.get(&key) {
-            return Some(*m);
         }
         let a = frame.world.actors.get(actor as usize)?;
         let def_id = a.def as usize;
@@ -2036,9 +2251,17 @@ impl FxState {
                         if let Some(entity) = stop_model(&mut self.models, &mut self.pending_spawns, thing, Some(create), &fxc.ids) {
                             spawn.commands.entity(entity).despawn();
                         }
-                        let stopped = match self.effects.iter_mut().filter(|e| e.src == create && e.attach.as_ref().is_some_and(|(a, _)| *a == thing)).max_by_key(|e| e.born) {
-                            Some(e) => {
+                        let newest = self.effect_slots.candidates(Some(thing)).iter().copied().filter(|&i| {
+                            let e = &self.effects[i];
+                            e.src == create && e.attach.as_ref().is_some_and(|(a, _)| *a == thing)
+                        }).max_by_key(|&i| self.effects[i].born);
+                        let stopped = match newest {
+                            Some(i) => {
+                                let e = &mut self.effects[i];
                                 e.player.stop();
+                                if e.permanent && !e.critical {
+                                    self.effect_slots.first_candidate = self.effect_slots.first_candidate.min(i);
+                                }
                                 e.permanent = false;
                                 true
                             }
@@ -2062,10 +2285,7 @@ impl FxState {
                     {
                         spawn.commands.entity(entity).despawn();
                     }
-                    for e in self.effects.iter_mut().filter(|e| e.ids == fxc.ids && e.owner == ctx.actor) {
-                        e.player.stop();
-                        e.permanent = false;
-                    }
+                    self.effect_slots.stop(&mut self.effects, ctx.actor, false, |e| e.ids == fxc.ids && e.owner == ctx.actor);
                     self.tints.retain(|t| !(Some(t.actor) == ctx.actor && t.ids == fxc.ids));
                     for ex in self.extrusions.iter_mut().filter(|ex| ex.owner == ctx.actor && ex.ids == fxc.ids) {
                         ex.stopping = true;
@@ -2202,7 +2422,8 @@ impl FxState {
                 let age = if self.first_frame && list == ListKind::Constructed { def.decal_fade[0] } else { 0.0 };
                 self.decals_dirty = true;
                 self.decals.push(Decal {
-                    verts,
+                    uploaded: None,
+                    geometry: verts.into(),
                     center: pos,
                     size,
                     angle,
@@ -2292,8 +2513,9 @@ impl FxState {
         let place = Mat4::from_rotation_translation(rotation, pos);
         if let Some(fx) = self.nif.effects.get(&key) {
             if self.effects.len() >= MAX_EFFECTS {
-                match self.effects.iter().position(|e| !e.permanent && !e.critical) {
+                match self.effect_slots.first_evictable(|i| !self.effects[i].permanent && !self.effects[i].critical) {
                     Some(i) => {
+                        self.effect_slots.swap_remove(i);
                         self.effects.swap_remove(i);
                     }
                     None => return,
@@ -2328,6 +2550,7 @@ impl FxState {
             let chain_src = if src == fxc as *const Fxc as usize { fxc.chain.as_ptr() as usize } else { 0 };
             self.born += 1;
             let born = self.born;
+            self.effect_slots.push(owner, attached_actor);
             self.effects.push(LiveFx {
                 player,
                 lamp_mounts,
@@ -2930,7 +3153,8 @@ impl FxState {
         let center = to_render(point);
         let verts = frame.decal_verts(center, size, 0.0);
         self.decals.push(Decal {
-            verts,
+            uploaded: None,
+            geometry: verts.into(),
             center,
             size,
             angle: 0.0,
@@ -2974,7 +3198,8 @@ impl FxState {
         let angle = std::f32::consts::FRAC_PI_2 - facing;
         let verts = frame.decal_verts(center, size, angle);
         self.decals.push(Decal {
-            verts,
+            uploaded: None,
+            geometry: verts.into(),
             center,
             size,
             angle,
@@ -3129,11 +3354,7 @@ impl FxState {
         self.unbuilt.remove(&actor);
         self.pending_spawns.retain(|p| !matches!(&p.use_, PendingUse::Model { owner, list, .. } if ends(*owner, *list)));
         self.delayed.retain(|d| !ends(d.ctx.actor, d.list));
-        for e in self.effects.iter_mut().filter(|e| ends(e.owner, e.list)) {
-            e.player.stop();
-            e.permanent = false;
-            e.attach = None;
-        }
+        self.effect_slots.stop(&mut self.effects, Some(actor), true, |e| ends(e.owner, e.list));
         if !self.decals.is_empty() {
             let before = self.decals.len();
             self.decals.retain(|d| !ends(d.owner, d.list));
@@ -3240,7 +3461,18 @@ impl FxState {
                 *clock = Instant::now();
             }
         };
-        for a in &frame.world.actors {
+        let mut changes = std::mem::take(&mut self.scan_changes);
+        let filtered = !self.first_frame && n >= 1536 && rayon::current_num_threads() > 1;
+        if filtered {
+            ActorScan {
+                world: frame.world, supply_told: &frame.supply_told, defs: &self.def_fx, def_masks: &self.def_state_mask,
+                seen: &self.seen, states: &self.actor_state_mask, moving: &self.moving, health: &self.health,
+            }.collect(&mut changes, &self.unbuilt);
+        }
+        for (slot, a) in frame.world.actors.iter().enumerate() {
+            if filtered && !changes[slot] {
+                continue;
+            }
             let i = a.id as usize;
             if !a.on_map() {
                 if self.seen[i] {
@@ -3260,11 +3492,7 @@ impl FxState {
             if relevant != 0
                 && let Some(fx) = fx
             {
-                // An enemy's building does not turn dull when its supply is cut: that is not
-                // for the player to know.
-                let told = a.kingdom.is_none_or(|k| frame.supply_told.get(k as usize).copied().unwrap_or(true));
-                let relevant = if told { relevant } else { relevant & !(1 << 7) };
-                let cur_mask = eval_state_mask(frame.world, a, relevant);
+                let cur_mask = visible_state_mask(frame.world, a, &frame.supply_told, relevant);
                 let prev_mask = self.actor_state_mask[i];
                 if cur_mask != prev_mask {
                     self.actor_state_mask[i] = cur_mask;
@@ -3404,10 +3632,7 @@ impl FxState {
                         self.run_list(&fx.start_moving, ctx, frame, spawn, ListKind::Moving);
                     } else {
                         if !fx.start_moving.is_empty() {
-                            for e in self.effects.iter_mut().filter(|e| e.owner == Some(a.id) && e.list == ListKind::Moving) {
-                                e.player.stop();
-                                e.permanent = false;
-                            }
+                            self.effect_slots.stop(&mut self.effects, Some(a.id), false, |e| e.owner == Some(a.id) && e.list == ListKind::Moving);
                             for ex in self.extrusions.iter_mut().filter(|ex| ex.owner == Some(a.id) && ex.list == ListKind::Moving) {
                                 ex.stopping = true;
                             }
@@ -3417,6 +3642,7 @@ impl FxState {
                 }
             }
         }
+        self.scan_changes = changes;
         // Special-op enchantments: run `WhenAdded` FXCs (glows, decals, particles, SFX)
         // on affected actors and stop them automatically when the enchantment expires.
         if !self.tables.enchantments.is_empty() {
@@ -3448,10 +3674,9 @@ impl FxState {
                     let ended: Vec<(ActorId, String)> = self.active_enchants.difference(&want).cloned().collect();
                     for (actor, prop) in ended {
                         self.tints.retain(|t| !(t.actor == actor && t.enchant.as_deref() == Some(prop.as_str())));
-                        for e in self.effects.iter_mut().filter(|e| e.owner == Some(actor) && e.enchant.as_deref() == Some(prop.as_str())) {
-                            e.player.stop();
-                            e.permanent = false;
-                        }
+                        self.effect_slots.stop(&mut self.effects, Some(actor), false, |e| {
+                            e.owner == Some(actor) && e.enchant.as_deref() == Some(prop.as_str())
+                        });
                         for ex in self.extrusions.iter_mut().filter(|ex| ex.owner == Some(actor) && ex.enchant.as_deref() == Some(prop.as_str())) {
                             ex.stopping = true;
                         }
@@ -3492,11 +3717,9 @@ impl FxState {
     /// The actor left the battle: its permanent effects end, its wreck goes.
     fn forget(&mut self, actor: ActorId, spawn: &mut Spawn) {
         self.unbuilt.remove(&actor);
-        for e in self.effects.iter_mut().filter(|e| e.owner == Some(actor) || e.attach.as_ref().is_some_and(|(a, _)| *a == actor)) {
-            e.player.stop();
-            e.permanent = false;
-            e.attach = None;
-        }
+        self.effect_slots.stop(&mut self.effects, Some(actor), true, |e| {
+            e.owner == Some(actor) || e.attach.as_ref().is_some_and(|(a, _)| *a == actor)
+        });
         if !self.decals.is_empty() {
             let before = self.decals.len();
             self.decals.retain(|d| !(d.permanent && d.owner == Some(actor)));
@@ -3545,8 +3768,7 @@ impl FxState {
         // A wreck is the actor's aspect_death model: it stays where the
         // actor's view is, so it sinks with the corpse (0x457DF0).
         for (actor, entity) in &self.wrecks {
-            if let Some(&(g, source)) = frame.drawn.get(*actor as usize)
-                && g == frame.drawn_gen
+            if let Some(source) = (frame.drawn)(*actor)
                 && let Ok((mut t, _)) = transforms.get_mut(*entity)
             {
                 let want = Transform::from_matrix(source.to_matrix());
@@ -3616,9 +3838,8 @@ impl FxState {
             }
             // Cheap root check before bone lookup / particle substepping when far off-screen.
             let far_pos = if let Some((actor, _)) = &self.effects[k].attach {
-                frame.drawn.get(*actor as usize)
-                    .filter(|&&(g, _)| g == frame.drawn_gen)
-                    .map(|&(_, t)| t.translation)
+                (frame.drawn)(*actor)
+                    .map(|t| t.translation)
                     .or_else(|| frame.world.actor(*actor).map(|a| to_render(a.pos)))
                     .unwrap_or(from)
             } else {
@@ -3638,6 +3859,7 @@ impl FxState {
                     e.player.age += elapsed;
                     if e.player.age >= e.player.emit_until {
                         // Retire far off-screen non-permanent effects promptly while still running chains.
+                        self.effect_slots.swap_remove(k);
                         let e = self.effects.swap_remove(k);
                         if !e.chain.is_empty() {
                             chains.push((e.chain, e.chain_src, e.ctx));
@@ -3663,6 +3885,7 @@ impl FxState {
             let elapsed = self.particle_clock.elapsed(particle_dt, e.started_at.take());
             budget = budget.saturating_sub(e.player.update_from(elapsed, budget, from));
             if e.player.finished() {
+                self.effect_slots.swap_remove(k);
                 let e = self.effects.swap_remove(k);
                 if !e.chain.is_empty() {
                     chains.push((e.chain, e.chain_src, e.ctx));
@@ -3732,7 +3955,7 @@ impl FxState {
                     let reach = d.size * 0.5 * std::f32::consts::SQRT_2;
                     let (nx, ny) = (d.center.x, -d.center.z);
                     if boxes.iter().any(|b| nx + reach >= b[0] && nx - reach <= b[2] && ny + reach >= b[1] && ny - reach <= b[3]) {
-                        d.verts = frame.decal_verts(d.center, d.size, d.angle);
+                        d.reproject(frame.decal_verts(d.center, d.size, d.angle));
                         self.decals_dirty = true;
                     }
                 }
@@ -3750,7 +3973,7 @@ impl FxState {
             if let Some(socket) = self.bone(frame, owner, &mount.bone)
                 && let Some(verts) = mount.follow_with(socket, ground_changed, |c, s, a| frame.decal_verts(c, s, a))
             {
-                self.decals[i].verts = verts;
+                self.decals[i].reproject(verts);
                 if self.decals[i].lit {
                     self.decals_dirty = true;
                 } else {
@@ -3869,7 +4092,7 @@ impl FxState {
             || self.quads_upload_key != Some(upload_key)
             || (self.shore_clock - self.quads_upload_clock).abs() >= (1.0 / 65.0);
         if !quads_due {
-            self.draw_decals(view, spawn, transforms);
+            self.draw_decals(view, frustum, spawn, transforms);
             return self.quads.len();
         }
         self.quads_upload_key = Some(upload_key);
@@ -4076,14 +4299,24 @@ impl FxState {
             }
         }
         self.quads = quads;
-        self.draw_decals(view, spawn, transforms);
+        self.draw_decals(view, frustum, spawn, transforms);
         n
     }
 
-    fn draw_decals(&mut self, view: View, spawn: &mut Spawn, transforms: &mut Query<(&mut Transform, Option<&mut Mesh3d>), Without<ActorView>>) {
+    fn draw_decals(&mut self, view: View, frustum: Option<&Frustum>, spawn: &mut Spawn, transforms: &mut Query<(&mut Transform, Option<&mut Mesh3d>), Without<ActorView>>) {
         // Rebuilt only when needed: decals added or removed, fading, or the
         // camera far from where the meshes were last placed.
-        let moved = view.eye.distance(self.decal_eye) > 50.0;
+        let projection = frustum.map(|_| (view.back, view.up, view.tan_half_y, view.aspect));
+        let moved = view.eye.distance(self.decal_eye) > 50.0 || projection != self.decal_projection;
+        // A building footprint is drawn without shadow casting. Keep a wide
+        // margin beyond the 50 m rebuild distance for panning between ticks.
+        // Fog, decal lifetimes and the ordering of visible triangles stay intact.
+        let near_camera = |d: &Decal| frustum.is_none_or(|f| {
+            f.intersects_sphere(&Sphere {
+                center: d.geometry.center.into(),
+                radius: d.geometry.radius + 100.0,
+            }, false)
+        });
         let fading = self.decals.iter().any(|d| (d.fade[0] > 0.0 && d.age < d.fade[0]) || d.age > d.duration);
         // Fades alone refresh at 10 Hz.
         let fade_due = fading && self.time - self.decal_time >= 0.1;
@@ -4096,74 +4329,100 @@ impl FxState {
             self.decal_time = self.time;
             self.decals_dirty = false;
             self.decal_eye = view.eye;
+            self.decal_projection = projection;
         }
         // Unlit decals: drawn first among the transparent objects (their
         // entity sits far ahead along the view), in decal_type order.
         let far = view.eye - view.back * 2000.0;
         let mut order = std::mem::take(&mut self.decal_order);
         order.clear();
-        for (i, d) in self.decals.iter().enumerate() {
-            if !d.lit && d.visible_dense(self.decals_night, &self.fog_hidden_vec) {
+        let mut changed = false;
+        for (i, d) in self.decals.iter_mut().enumerate() {
+            if d.lit {
+                continue;
+            }
+            let visible = d.visible_dense(self.decals_night, &self.fog_hidden_vec) && near_camera(d);
+            changed |= d.visit(visible, order.len());
+            if visible {
                 order.push(i);
             }
         }
-        order.sort_by_key(|&i| self.decals[i].order);
-        let mut dq = std::mem::take(&mut self.decal_quads);
-        dq.clear();
-        for &i in &order {
-            let d = &self.decals[i];
-            let color = [d.color[0], d.color[1], d.color[2], decal_alpha(d)];
-            for t in d.verts.chunks_exact(3) {
-                dq.push(Quad {
-                    corners: [t[0].pos - far, t[1].pos - far, t[2].pos - far, t[2].pos - far],
-                    uv: [t[0].uv, t[1].uv, t[2].uv, t[2].uv],
-                    color,
-                    layer: d.layer,
-                    blend: if d.additive { 1 } else { 0 },
-                    vertex_lit: false,
-                    continues_system: false,
-                });
+        let stamp = BatchStamp::new(order.len(), far);
+        if changed || self.decal_upload != Some(stamp) {
+            self.decal_upload = None;
+            if let Some(mut mesh) = spawn.meshes.get_mut(&self.decal_mesh) {
+                order.sort_by_key(|&i| self.decals[i].order);
+                render::write_decals(&mut mesh, &self.decals, &order, far);
+                self.decal_upload = Some(stamp);
             }
         }
-        if let Some(mut mesh) = spawn.meshes.get_mut(&self.decal_mesh) {
-            render::write(&mut mesh, &dq, None);
-        }
         self.decal_order = order;
-        self.decal_quads = dq;
-        if let Ok((mut t, _)) = transforms.get_mut(self.decal_entity) {
+        if let Ok((mut t, _)) = transforms.get_mut(self.decal_entity)
+            && t.translation != far
+        {
             t.translation = far;
         }
         if !rebuild_all {
             return;
         }
-        // Lit decals (building ground planes): the scene's terrain look,
-        // alpha-blended, sorted before every other transparent object but
-        // after the terrain layers (entity even farther ahead).
+        // A fading scorch mark or a newly visible model need not resend
+        // the terrain mesh for every building. Keep the old refresh times,
+        // and check each texture independently at those same refreshes.
         let far_lit = view.eye - view.back * 3000.0;
-        let mut by_texture: HashMap<String, (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<[f32; 4]>)> = HashMap::new();
-        for d in self.decals.iter().filter(|d| d.lit && d.visible_dense(self.decals_night, &self.fog_hidden_vec)) {
-            let e = by_texture.entry(d.texture.to_ascii_lowercase()).or_default();
-            let a = decal_alpha(d);
-            for v in &d.verts {
-                e.0.push((v.pos - far_lit).to_array());
-                e.1.push(v.normal.to_array());
-                e.2.push(v.uv);
-                e.3.push([d.color[0], d.color[1], d.color[2], a]);
+        let mut by_texture: HashMap<String, (Vec<usize>, bool)> = HashMap::new();
+        for (i, d) in self.decals.iter_mut().enumerate() {
+            if !d.lit {
+                continue;
             }
+            if !d.visible_dense(self.decals_night, &self.fog_hidden_vec) || !near_camera(d) {
+                d.visit(false, 0);
+                continue;
+            }
+            let (members, dirty) = by_texture.entry(d.texture.to_ascii_lowercase()).or_default();
+            *dirty |= d.visit(true, members.len());
+            members.push(i);
         }
-        for key in self.lit.keys().cloned().collect::<Vec<_>>() {
-            by_texture.entry(key).or_default();
+        // Include textures with no remaining visible members so the last
+        // removal still clears their previous geometry.
+        for key in self.lit.keys() {
+            by_texture.entry(key.clone()).or_default();
         }
-        for (key, (pos, normals, uvs, colors)) in by_texture {
+        for (key, (members, dirty)) in by_texture {
             if !self.lit.contains_key(&key) {
                 let Some(batch) = self.lit_batch(&key, spawn) else { continue };
                 self.lit.insert(key.clone(), batch);
             }
-            let Some(batch) = self.lit.get(&key) else { continue };
-            if let Some(mut mesh) = spawn.meshes.get_mut(&batch.mesh) {
-                lit_mesh(&mut mesh, pos, normals, uvs, colors);
+            let Some(batch) = self.lit.get_mut(&key) else { continue };
+            let stamp = BatchStamp::new(members.len(), far_lit);
+            if dirty || batch.upload != Some(stamp) {
+                batch.upload = None;
+                if let Some(mut mesh) = spawn.meshes.get_mut(&batch.mesh) {
+                    let n: usize = members.iter().map(|&i| self.decals[i].geometry.vertices.len()).sum();
+                    let count: usize = members.iter().map(|&i| self.decals[i].geometry.indices.len()).sum();
+                    let mut indices = Vec::with_capacity(count);
+                    let mut pos = Vec::with_capacity(n);
+                    let mut normals = Vec::with_capacity(n);
+                    let mut uvs = Vec::with_capacity(n);
+                    let mut colors = Vec::with_capacity(n);
+                    for i in members {
+                        let d = &self.decals[i];
+                        let a = decal_alpha(d);
+                        let base = pos.len() as u32;
+                        indices.extend(d.geometry.indices.iter().map(|&index| base + index));
+                        for v in &d.geometry.vertices {
+                            pos.push((v.pos - far_lit).to_array());
+                            normals.push(v.normal.to_array());
+                            uvs.push(v.uv);
+                            colors.push([d.color[0], d.color[1], d.color[2], a]);
+                        }
+                    }
+                    lit_mesh(&mut mesh, pos, normals, uvs, colors, indices);
+                    batch.upload = Some(stamp);
+                }
             }
-            if let Ok((mut t, _)) = transforms.get_mut(batch.entity) {
+            if let Ok((mut t, _)) = transforms.get_mut(batch.entity)
+                && t.translation != far_lit
+            {
                 t.translation = far_lit;
             }
         }
@@ -4189,13 +4448,13 @@ impl FxState {
         // tracks (-1e8 + 20_000), tree shadow footprints (+12.0), and dust/units.
         material.base.depth_bias = -1.0e8 + 16_000.0;
         let mut mesh = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::RENDER_WORLD);
-        lit_mesh(&mut mesh, Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        lit_mesh(&mut mesh, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mesh = spawn.meshes.add(mesh);
         let entity = spawn
             .commands
             .spawn((Mesh3d(mesh.clone()), MeshMaterial3d(spawn.materials.add(material)), Transform::default(), NoFrustumCulling, NotShadowCaster))
             .id();
-        Some(LitBatch { entity, mesh })
+        Some(LitBatch { entity, mesh, upload: None })
     }
 }
 
@@ -4210,8 +4469,9 @@ fn decal_alpha(d: &Decal) -> f32 {
     alpha
 }
 
-fn lit_mesh(mesh: &mut Mesh, mut pos: Vec<[f32; 3]>, mut normals: Vec<[f32; 3]>, mut uvs: Vec<[f32; 2]>, mut colors: Vec<[f32; 4]>) {
+fn lit_mesh(mesh: &mut Mesh, mut pos: Vec<[f32; 3]>, mut normals: Vec<[f32; 3]>, mut uvs: Vec<[f32; 2]>, mut colors: Vec<[f32; 4]>, mut indices: Vec<u32>) {
     if pos.is_empty() {
+        indices.extend([0, 1, 2]);
         for _ in 0..3 {
             pos.push([0.0, -1.0e4, 0.0]);
             normals.push([0.0, 1.0, 0.0]);
@@ -4219,13 +4479,12 @@ fn lit_mesh(mesh: &mut Mesh, mut pos: Vec<[f32; 3]>, mut normals: Vec<[f32; 3]>,
             colors.push([0.0; 4]);
         }
     }
-    let n = pos.len() as u32;
     *mesh = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::RENDER_WORLD);
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, pos);
     mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
     mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
-    mesh.insert_indices(bevy::mesh::Indices::U32((0..n).collect()));
+    mesh.insert_indices(bevy::mesh::Indices::U32(indices));
 }
 
 /// The armed general ability's target_location_vfx under the cursor
@@ -4310,7 +4569,7 @@ fn run(
     ),
     (ground, terrain): (Option<Res<crate::camera::Ground>>, Option<Res<crate::scene::TerrainQuality>>),
     mut object_animations: ResMut<crate::session::ObjectAnimations>,
-    mut scratch: Local<(Vec<(u64, Transform)>, u64, Vec<(ActorId, Mat4)>)>,
+    mut trailers: Local<Vec<(ActorId, Mat4)>>,
 ) {
     let (Some(battle), Some(mut state)) = (battle, state) else { return };
     let _profile = crate::frame_profile::span(crate::frame_profile::EFFECTS);
@@ -4346,18 +4605,12 @@ fn run(
         state.focus = to_render(native.target);
         cam_frustum = frustum.copied();
     }
-    let (ref mut drawn_map, ref mut drawn_gen, ref mut trailers) = *scratch;
-    *drawn_gen = drawn_gen.wrapping_add(1).max(1);
-    let dgen = *drawn_gen;
-    if drawn_map.len() < battle.world.actors.len() {
-        drawn_map.resize(battle.world.actors.len(), (0, Transform::IDENTITY));
-    }
     trailers.clear();
     let is_night = crate::look::is_night();
-    for (view, transform) in &drawn {
-        if let Some(slot) = drawn_map.get_mut(view.id as usize) {
-            *slot = (dgen, *transform);
-            if is_night && let Some(pose) = view.trailer_matrix() {
+    if is_night {
+        // The original query order determines trailer light draw order.
+        for (view, _) in &drawn {
+            if (view.id as usize) < battle.world.actors.len() && let Some(pose) = view.trailer_matrix() {
                 trailers.push((view.id, pose));
             }
         }
@@ -4368,8 +4621,13 @@ fn run(
         world: &battle.world,
         ground: ground.as_deref(),
         surface: terrain.as_deref().and_then(|q| q.surface.as_ref()),
-        drawn: drawn_map,
-        drawn_gen: dgen,
+        drawn: &|id| {
+            if id as usize >= battle.world.actors.len() {
+                return None;
+            }
+            let (view, transform) = drawn.get(actor_map.get(id)?).ok()?;
+            (view.id == id).then_some(*transform)
+        },
         turret_pose: &|id, i| {
             let (view, _) = drawn.get(actor_map.get(id)?).ok()?;
             view.turret_pose(i)
@@ -4477,7 +4735,7 @@ fn run(
     state.step(dt, particle_dt, &frame, &mut spawn, &mut transforms);
     state.flush_pending(&frame, &mut spawn);
     let t3 = Instant::now();
-    let quads = state.draw(&battle, cam_frustum.as_ref(), trailers, &mut spawn, &mut transforms);
+    let quads = state.draw(&battle, cam_frustum.as_ref(), &trailers, &mut spawn, &mut transforms);
     let t4 = Instant::now();
     for (k, d) in [t1 - t0, t2 - t1, t3 - t2, t4 - t3].into_iter().enumerate() {
         stats.phases[k] += d.as_secs_f32() * 1e6;
@@ -4564,6 +4822,45 @@ fn animated_model(key: &str) -> bool {
 #[cfg(test)]
 mod state_stop_tests {
     use super::*;
+
+    #[test]
+    fn parallel_actor_scan_preserves_changed_slot_order_and_supply_visibility() {
+        let data = aa_play::GameData {
+            defs: vec![aa_play::Def { health: 100., ..Default::default() }, Default::default()],
+            ..Default::default()
+        };
+        let mut world = World::empty(Arc::new(data), Default::default(), 1);
+        world.spawn_actor(0, None, Vec3::ZERO, 0.);
+        let first = world.actors[0].clone();
+        let n = 2051;
+        world.actors.resize(n, first);
+        for (i, a) in world.actors.iter_mut().enumerate() {
+            a.id = i as ActorId;
+        }
+        let mut seen = vec![true; n];
+        seen[1] = false;
+        world.actors[2].removed = true;
+        world.actors[512].activity = Activity::Moving;
+        world.actors[1025].health = 75.;
+        world.actors[1026].retained = true;
+        world.actors[1111].def = 1;
+        world.actors[1700].kingdom = Some(0);
+        world.books.actor_mut(1700).out_of_supply = true;
+        world.books.actor_mut(1701).out_of_supply = true;
+        world.actors[n - 1].alive = false;
+        let rules = data::ActorFx { health: vec![Fxc::default()], stop_moving: vec![Fxc::default()], ..Default::default() };
+        let unbuilt = HashMap::from([(1540, PendingBuild::Unpacking)]);
+        let scan = ActorScan {
+            world: &world, supply_told: &[false], defs: &[Some(Arc::new(rules))], def_masks: &[(1 << 1) | (1 << 7)],
+            seen: &seen, states: &vec![0; n], moving: &vec![false; n], health: &vec![1.; n],
+        };
+        for workers in [1, 4] {
+            let mut changes = vec![true; n + 10];
+            rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap().install(|| scan.collect(&mut changes, &unbuilt));
+            let rows = changes.iter().enumerate().filter_map(|(i, changed)| changed.then_some(i)).collect::<Vec<_>>();
+            assert_eq!(rows, [1, 2, 512, 1025, 1026, 1111, 1540, 1701, 2050]);
+        }
+    }
 
     #[test]
     fn particle_time_follows_playback_debt_stalls_pause_and_state_entry() {
@@ -4665,14 +4962,93 @@ mod state_stop_tests {
         }
     }
 
-    #[test]
-    fn projected_headlights_follow_daylight_and_fog() {
-        let mut decal = Decal {
-            verts: Vec::new(), center: Vec3::ZERO, size: 1.0, angle: 0.0, nightonly: true, mount: None, layer: 0,
+    fn fixture_decal() -> Decal {
+        Decal {
+            uploaded: None,
+            geometry: Default::default(), center: Vec3::ZERO, size: 1.0, angle: 0.0, nightonly: true, mount: None, layer: 0,
             texture: String::new(), lit: false, order: 0, color: [1.0; 3],
             additive: false, age: 0.0, duration: f32::INFINITY, fade: [0.0; 2],
             owner: Some(8), permanent: true, list: ListKind::Created, enchant: None,
-        };
+        }
+    }
+
+    #[test]
+    fn decal_uploads_follow_visibility_order_opacity_geometry_and_origin() {
+        let mut decal = fixture_decal();
+        assert!(decal.visit(true, 0));
+        assert!(!decal.visit(true, 0));
+        decal.age = 0.25;
+        assert!(!decal.visit(true, 0));
+        decal.fade[0] = 1.0;
+        assert!(decal.visit(true, 0));
+        assert!(!decal.visit(true, 0));
+        assert!(decal.visit(true, 1));
+        decal.visit(false, 0);
+        assert!(decal.visit(true, 1));
+        decal.reproject(Vec::new());
+        assert!(decal.visit(true, 1));
+        assert!(fixture_decal().visit(true, 1));
+        let stamp = BatchStamp::new(3, Vec3::X);
+        assert_ne!(stamp, BatchStamp::new(2, Vec3::X));
+        assert_ne!(stamp, BatchStamp::new(3, Vec3::Y));
+    }
+
+    #[test]
+    fn decal_triangles_match_quad_stream_without_its_degenerate_faces() {
+        use bevy::mesh::{Indices, VertexAttributeValues};
+        let origin = Vec3::new(10.25, 25.5, -2500.0);
+        let mut decals = [fixture_decal(), fixture_decal()];
+        let mut source = Vec::new();
+        for (i, d) in decals.iter_mut().enumerate() {
+            d.layer = i as u16 + 2;
+            d.additive = i == 1;
+            d.fade[0] = 1.0;
+            d.age = 0.25 * (i + 1) as f32;
+            d.color = [1.0, 0.5, 0.2 * i as f32];
+            // Terrain rows extend along negative render Z.
+            let verts = decal::build(Vec3::new(2.0 + i as f32, 0.0, -1.5), 2.0, 0.31, 1.0, &|x, z| 0.5 * x + z);
+            assert!(!verts.is_empty());
+            d.reproject(verts.clone());
+            source.push(verts);
+        }
+        let order = [1usize, 0];
+        let mut old = Vec::new();
+        for &i in &order {
+            let d = &decals[i];
+            for tri in source[i].chunks_exact(3) {
+                old.push(Quad {
+                    corners: [0, 1, 2, 2].map(|n| tri[n].pos - origin),
+                    uv: [0, 1, 2, 2].map(|n| tri[n].uv),
+                    color: [d.color[0], d.color[1], d.color[2], decal_alpha(d)],
+                    layer: d.layer, blend: u8::from(d.additive),
+                    vertex_lit: false, continues_system: false,
+                });
+            }
+        }
+        let mut mesh = render::empty_mesh();
+        render::write_decals(&mut mesh, &decals, &order, origin);
+        let Some(VertexAttributeValues::Float32x3(pos)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else { panic!() };
+        let Some(VertexAttributeValues::Float32x2(uv)) = mesh.attribute(Mesh::ATTRIBUTE_UV_0) else { panic!() };
+        let Some(VertexAttributeValues::Float32x2(params)) = mesh.attribute(Mesh::ATTRIBUTE_UV_1) else { panic!() };
+        let Some(VertexAttributeValues::Float32x4(colors)) = mesh.attribute(Mesh::ATTRIBUTE_COLOR) else { panic!() };
+        let Some(Indices::U32(indices)) = mesh.indices() else { panic!() };
+        assert_eq!(indices.len(), old.len() * 3);
+        for (q, face) in old.iter().zip(indices.chunks_exact(3)) {
+            for (k, &idx) in face.iter().enumerate() {
+                let i = idx as usize;
+                assert_eq!(pos[i], q.corners[k].to_array());
+                assert_eq!(uv[i], q.uv[k]);
+                assert_eq!(params[i], [q.layer as f32, q.blend as f32]);
+                assert_eq!(colors[i], q.color);
+            }
+        }
+        render::write_decals(&mut mesh, &decals, &[], origin);
+        assert_eq!(mesh.indices().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn projected_headlights_follow_daylight_and_fog() {
+        let mut decal = fixture_decal();
         let mut hidden = HashSet::new();
         assert!(!decal.visible(false, &hidden));
         assert!(decal.visible(true, &hidden));

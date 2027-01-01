@@ -204,7 +204,9 @@ fn fog_at(world: vec3<f32>) -> f32 {
     ).r;
 }
 
-fn sample_cascade_hw2x2(cascade_idx: u32, world_pos: vec4<f32>, n: vec3<f32>) -> f32 {
+// The hard filter uses the same center tap as the soft filter. Avoid
+// evaluating both sides of a select, especially in cascade overlaps.
+fn sample_cascade(cascade_idx: u32, world_pos: vec4<f32>, n: vec3<f32>, frag_xy: vec2<f32>, soft: bool) -> f32 {
     let cascade = view.cascades[cascade_idx];
     let normal_offset = view.shadow_params.y * cascade.params.x * n;
     let depth_offset = view.shadow_params.x * view.sun_dir.xyz;
@@ -218,38 +220,19 @@ fn sample_cascade_hw2x2(cascade_idx: u32, world_pos: vec4<f32>, n: vec3<f32>) ->
         return 1.0;
     }
     let uv = ndc.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5, 0.5);
-    return textureSampleCompareLevel(
-        directional_shadow_textures,
-        directional_shadow_sampler,
-        uv,
-        i32(cascade.params.z),
-        ndc.z,
-    );
-}
-
-fn sample_cascade_soft_pcf(cascade_idx: u32, world_pos: vec4<f32>, n: vec3<f32>, frag_xy: vec2<f32>) -> f32 {
-    let cascade = view.cascades[cascade_idx];
-    let normal_offset = view.shadow_params.y * cascade.params.x * n;
-    let depth_offset = view.shadow_params.x * view.sun_dir.xyz;
-    let offset_pos = vec4<f32>(world_pos.xyz + normal_offset + depth_offset, 1.0);
-    let clip = cascade.clip_from_world * offset_pos;
-    if clip.w <= 0.0 {
-        return 1.0;
+    let layer = i32(cascade.params.z);
+    let center = textureSampleCompareLevel(directional_shadow_textures, directional_shadow_sampler, uv, layer, ndc.z);
+    if !soft {
+        return center;
     }
-    let ndc = clip.xyz / clip.w;
-    if any(ndc.xy < vec2<f32>(-1.0)) || ndc.z < 0.0 || any(ndc > vec3<f32>(1.0)) {
-        return 1.0;
-    }
-    let uv = ndc.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5, 0.5);
     let dims = vec2<f32>(textureDimensions(directional_shadow_textures));
     let texel = modern.ground_bounce.w / max(dims, vec2<f32>(1.0));
-    let layer = i32(cascade.params.z);
 
     // Rotated 5-tap Poisson/Vogel PCF for smooth penumbra without banding.
     let hash = fract(sin(dot(frag_xy, vec2<f32>(12.9898, 78.233))) * 43758.5453) * 6.2831853;
     let ca = cos(hash);
     let sa = sin(hash);
-    var sum = textureSampleCompareLevel(directional_shadow_textures, directional_shadow_sampler, uv, layer, ndc.z);
+    var sum = center;
     let taps = array<vec2<f32>, 4>(
         vec2<f32>(0.92, 0.38),
         vec2<f32>(-0.38, 0.92),
@@ -276,21 +259,13 @@ fn fetch_directional_shadow(world_pos: vec4<f32>, n: vec3<f32>, view_z: f32, fra
     if cascade_idx >= num_cascades {
         return 1.0;
     }
-    var shadow = select(
-        sample_cascade_hw2x2(cascade_idx, world_pos, n),
-        sample_cascade_soft_pcf(cascade_idx, world_pos, n, frag_xy),
-        soft,
-    );
+    var shadow = sample_cascade(cascade_idx, world_pos, n, frag_xy, soft);
     let next_idx = cascade_idx + 1u;
     if next_idx < num_cascades {
         let this_far = view.cascades[cascade_idx].params.y;
         let next_near = (1.0 - view.shadow_params.w) * this_far;
         if -view_z >= next_near {
-            let next_shadow = select(
-                sample_cascade_hw2x2(next_idx, world_pos, n),
-                sample_cascade_soft_pcf(next_idx, world_pos, n, frag_xy),
-                soft,
-            );
+            let next_shadow = sample_cascade(next_idx, world_pos, n, frag_xy, soft);
             shadow = mix(shadow, next_shadow, (-view_z - next_near) / max(this_far - next_near, 1e-5));
         }
     }

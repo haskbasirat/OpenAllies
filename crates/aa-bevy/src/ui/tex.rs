@@ -245,7 +245,9 @@ impl UiTextures {
                 redraw |= matches!(state, TextureState::Waiting { in_draw_list: true });
                 upload_bytes += data.len();
                 let image = images.add(match key.variant.finish {
-                    Finish::None => make_image(w, h, data, key.variant, false),
+                    // The window backend needs the original RGBA bytes when
+                    // each animation frame is first used as a native cursor.
+                    Finish::None => make_image(w, h, data, key.variant, key.path.starts_with("/Cursors/")),
                     _ => super::modern::look::with_mips(image::RgbaImage::from_raw(w, h, data).expect("a decoded picture fills its size")),
                 });
                 TextureState::Ready(Entry { image, size: [w,h] })
@@ -307,15 +309,14 @@ pub fn sampler(variant: Variant) -> ImageSampler {
     })
 }
 
-/// `dynamic` keeps the pixels in the main world so they can be rewritten
-/// (glyph atlas pages, video frames).
-pub fn make_image(w: u32, h: u32, data: Vec<u8>, variant: Variant, dynamic: bool) -> Image {
+/// Retain CPU pixels for glyph pages, video frames and window cursors.
+pub fn make_image(w: u32, h: u32, data: Vec<u8>, variant: Variant, keep_pixels: bool) -> Image {
     let mut image = Image::new(
         Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
         TextureDimension::D2,
         data,
         TextureFormat::Rgba8UnormSrgb,
-        if dynamic { RenderAssetUsages::RENDER_WORLD | RenderAssetUsages::MAIN_WORLD } else { RenderAssetUsages::RENDER_WORLD },
+        if keep_pixels { RenderAssetUsages::RENDER_WORLD | RenderAssetUsages::MAIN_WORLD } else { RenderAssetUsages::RENDER_WORLD },
     );
     image.sampler = sampler(variant);
     image

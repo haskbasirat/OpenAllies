@@ -10,7 +10,10 @@
 //! - `527240` regiment Mind target priority (virtual +1AC).
 use crate::{
     Arena, MindId, Result, StateId, World, activate, is_current,
-    x87::{n, num, store, unit_random},
+    x87::{
+        fast::{n, store, unit_random},
+        num,
+    },
 };
 use aa_numeric::Precision;
 use std::cmp::Ordering;

@@ -413,23 +413,29 @@ impl NativeIds {
     /// Give back the ids of removed actors and dead organizations.
     pub fn sweep(&mut self, world_actors: &[crate::world::Actor], world_orgs: &[crate::world::Organization]) {
         for (i, a) in world_actors.iter().enumerate() {
-            if a.removed
-                && let Some(id) = get(&self.actors, i)
-            {
-                self.remove(id);
-                self.actors[i] = None;
-            }
             if !a.on_map() {
-                self.removed_trailer(i as ActorId);
+                self.sweep_off_map(i, a.removed);
             }
         }
         for (i, o) in world_orgs.iter().enumerate() {
-            if !o.alive
-                && let Some(id) = get(&self.orgs, i)
-            {
-                self.remove(id);
-                self.orgs[i] = None;
+            if !o.alive {
+                self.sweep_org(i);
             }
+        }
+    }
+
+    fn sweep_off_map(&mut self, i: usize, removed: bool) {
+        if removed && let Some(id) = get(&self.actors, i) {
+            self.remove(id);
+            self.actors[i] = None;
+        }
+        self.removed_trailer(i as ActorId);
+    }
+
+    fn sweep_org(&mut self, i: usize) {
+        if let Some(id) = get(&self.orgs, i) {
+            self.remove(id);
+            self.orgs[i] = None;
         }
     }
 
@@ -541,27 +547,159 @@ pub(crate) fn expire_actor(world: &mut World, id: ActorId) {
     }
 }
 
+/// Retained actors still need the fog check even without a GTID, and
+/// a trailer can outlive its owner. Workers only inspect the source rows.
+fn pending_actor_ids(world: &World, parallel: bool) -> Vec<ActorId> {
+    use rayon::prelude::*;
+    let inspect = |i: usize| {
+        let a = &world.actors[i];
+        let id = i as ActorId;
+        (a.retained || (a.removed && (world.ids.actor(id).is_some() || world.ids.trailer(id).is_some()))).then_some(id)
+    };
+    let ids = 0..world.actors.len();
+    if parallel {
+        ids.into_par_iter().with_min_len(1024).filter_map(inspect).collect()
+    } else {
+        ids.filter_map(inspect).collect()
+    }
+}
+
 /// End of tick: ids of things aa-play removed this tick go back.
 pub fn sweep(world: &mut World) {
-    // (scheduler) a destroyed thing's Updatables leave the world queues.
-    let actors: Vec<ActorId> = (0..world.actors.len() as ActorId).filter(|&a| world.actors[a as usize].removed && world.ids.actor(a).is_some()).collect();
+    // Indexed ranges preserve actor order across worker boundaries.
+    let pending = pending_actor_ids(world, world.actors.len() >= 8192 && rayon::current_num_threads() > 1);
     let orgs: Vec<OrgId> = (0..world.orgs.len() as OrgId).filter(|&o| !world.orgs[o as usize].alive && world.ids.org(o).is_some()).collect();
-    for a in actors {
-        crate::supply::unregister_source(world, a);
-        crate::scheduler::release_actor(world, a);
+    // Releasing queues and supply registrations changes neither actor
+    // lifetime nor IDs. Preserve the original order of the three passes.
+    for &a in &pending {
+        if world.actors[a as usize].removed && world.ids.actor(a).is_some() {
+            crate::supply::unregister_source(world, a);
+            crate::scheduler::release_actor(world, a);
+        }
     }
-    for o in orgs {
+    for &o in &orgs {
         crate::scheduler::release_org(world, o);
     }
     // The final World+110 pass follows queue 4 and the fog updates. A
     // retained actor already left the queues at physical destruction.
-    for a in &mut world.actors {
+    for &id in &pending {
+        let a = &mut world.actors[id as usize];
         if a.retained && !world.fog.remembered(a.id) {
             a.retained = false;
             a.removed = true;
         }
     }
-    world.ids.sweep(&world.actors, &world.orgs);
+    for id in pending {
+        let i = id as usize;
+        world.ids.sweep_off_map(i, world.actors[i].removed);
+    }
+    for o in orgs {
+        world.ids.sweep_org(o as usize);
+    }
+}
+
+#[test]
+fn worker_cleanup_candidates_preserve_order_across_chunk_boundaries() {
+    let data = crate::data::GameData { defs: vec![crate::data::Def::default()], ..Default::default() };
+    let mut world = World::empty(data.into(), Default::default(), 17);
+    world.spawn_actor_no_overlaps(0, None, glam::Vec3::ZERO, 0.);
+    world.actors.resize(9001, world.actors[0].clone());
+    for (i, actor) in world.actors.iter_mut().enumerate() {
+        actor.id = i as ActorId;
+        actor.retained = i % 31 == 0 || matches!(i, 1023 | 1024 | 4096 | 9000);
+        actor.removed = i % 7 == 0;
+    }
+    let serial = pending_actor_ids(&world, false);
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    assert_eq!(serial, pool.install(|| pending_actor_ids(&world, true)));
+}
+
+#[test]
+fn sparse_cleanup_matches_full_passes_through_retention_and_id_reuse() {
+    use crate::data::{Def, GameData};
+    use crate::scheduler::{Owner, THINK};
+    use crate::world::{Order, Organization};
+    use glam::{Vec2, Vec3};
+
+    fn full_passes(w: &mut World) {
+        for i in 0..w.actors.len() as ActorId {
+            if w.actors[i as usize].removed && w.ids.actor(i).is_some() {
+                crate::supply::unregister_source(w, i);
+                crate::scheduler::release_actor(w, i);
+            }
+        }
+        for i in 0..w.orgs.len() as OrgId {
+            if !w.orgs[i as usize].alive && w.ids.org(i).is_some() {
+                crate::scheduler::release_org(w, i);
+            }
+        }
+        for actor in &mut w.actors {
+            if actor.retained && !w.fog.remembered(actor.id) {
+                actor.retained = false;
+                actor.removed = true;
+            }
+        }
+        w.ids.sweep(&w.actors, &w.orgs);
+    }
+
+    let run = |cleanup: fn(&mut World)| {
+        let data = GameData { defs: vec![Def::default()], ..Default::default() };
+        let map = crate::GameMap { width: 8, height: 8, cell_size: 2., ..Default::default() };
+        let mut w = World::empty(data.into(), map.into(), 42);
+        for id in 0..9 {
+            assert_eq!(w.spawn_actor_no_overlaps(0, None, Vec3::ZERO, 0.), id);
+            w.schedule_after(THINK, Owner::Mind(id), 0, 1.);
+        }
+        for id in 0..3 {
+            w.orgs.push(Organization {
+                id, def: 0, kingdom: 0, members: vec![], hq: None, order: Order::Idle,
+                anchor: Vec2::ZERO, heading: 0., morale: 0., experience: 0., alive: id != 1,
+            });
+            w.ids.created_org(id);
+            w.schedule_after(THINK, Owner::OrgMind(id), 0, 1.);
+        }
+        for i in [1, 2, 3, 4] {
+            w.ids.created_trailer(i);
+        }
+        // 1 is a corpse still on the map, 2 just left, and 3 stays in
+        // memory. Slot 4 holds only a trailer, 5 has no identity at all.
+        for i in 1..=5 {
+            w.actors[i].alive = false;
+        }
+        w.actors[2].removed = true;
+        w.actors[3].retained = true;
+        w.actors[4].removed = true;
+        w.actors[5].retained = true;
+        for i in [4, 5] {
+            let old = w.ids.actors[i].take().unwrap();
+            w.ids.remove(old);
+        }
+        let mut engine = crate::zones::Engine::new(&w).unwrap();
+        engine.parts.memory[0].insert(3, crate::zones::Memory {
+            def: 0, pos: Vec3::ZERO, facing: 0., kingdom: None, health: 0.,
+        });
+        w.fog.engine = Some(engine);
+        let mut snapshots = Vec::new();
+        for pass in 0..3 {
+            if pass == 1 {
+                w.fog.engine.as_mut().unwrap().parts.memory[0].clear();
+                w.actors[1].removed = true;
+                w.ids.take_over_identity(6, 7);
+                w.actors[6].removed = true;
+            }
+            cleanup(&mut w);
+            assert_eq!(w.ids.actor(3).is_some(), pass == 0);
+            assert!(w.ids.trailer(3).is_none() && w.ids.trailer(4).is_none());
+            assert!(w.actors[5].removed && !w.actors[5].retained);
+            assert!(!w.is_scheduled(Owner::Mind(2)) && !w.is_scheduled(Owner::OrgMind(1)));
+            let states: Vec<_> = w.actors.iter().map(|a| (a.removed, a.retained)).collect();
+            let generations: Vec<_> = (0..32).map(|i| w.ids.generation_at(i)).collect();
+            snapshots.push((states, generations, w.ids.actors.clone(), w.ids.trailers.clone(),
+                w.ids.orgs.clone(), w.ids.next_slot(), w.sched.queues.snapshot(), w.native_rng.state));
+        }
+        snapshots
+    };
+    assert_eq!(run(sweep), run(full_passes));
 }
 
 #[test]

@@ -66,6 +66,8 @@ impl Plugin for UiPlugin {
         let data = aa_ui::fs::DataRoot::expanded(&root);
         // disabled icons (texture effect mode 1, ui_grey.wesl)
         render::add_grey(app);
+        fog::install_uploads(app);
+        minimap::install_uploads(app);
         let renderer = render::UiRenderer::new(&root, video, data);
         // WindowPlugin has already installed the requested physical size.
         // A platform can still change it when creating the actual window.
@@ -100,8 +102,14 @@ impl Plugin for UiPlugin {
             .add_systems(Update, selection::cursor.after(render::paint).after(crate::input::battle_input))
             .add_systems(
                 Update,
-                (selection::update.after(crate::camera::update).after(crate::battle_view::sync_actors), banners::update)
+                (selection::update, banners::update)
+                    .after(crate::camera::update).after(crate::battle_view::sync_actors)
                     .after(crate::input::battle_input).run_if(in_state(crate::session::AppState::Battle)),
+            )
+            .add_systems(
+                crate::session::Present,
+                (selection::present, selection::present_cursor, banners::present)
+                    .after(crate::camera::update).after(crate::battle_view::interpolate_pending),
             )
             // fog: the staging rule and the first fog state before the first
             // tick and frame; the texture and hidden actors after the tick
@@ -164,12 +172,19 @@ fn long_frames(time: Res<Time<Real>>, front: Res<front::Front>) {
     }
 }
 
-pub(crate) fn quit(mut q: ResMut<Quit>, windows: Query<(), With<bevy::window::PrimaryWindow>>, mut exit: MessageWriter<AppExit>) {
+pub(crate) fn quit(mut q: ResMut<Quit>, windows: Query<(), With<bevy::window::PrimaryWindow>>, mut exit: MessageWriter<AppExit>, mut battle: Option<ResMut<crate::session::Battle>>) {
     let window = !windows.is_empty();
     let closed = q.had_window && !window;
     q.had_window |= window;
     if !q.requested && !closed {
         return;
+    }
+    // The fast exit below bypasses destructors. Commit the recording
+    // directory while the completed battle is still available.
+    if let Some(recorder) = battle.as_deref_mut().and_then(|b| b.recorder.as_mut())
+        && let Err(error) = recorder.close()
+    {
+        warn!("Could not finalize battle recording: {error}");
     }
     if std::env::var_os("AA_BEVY_QUIT_DROP").is_some() {
         exit.write(AppExit::Success);

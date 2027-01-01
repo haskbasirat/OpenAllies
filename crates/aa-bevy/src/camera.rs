@@ -50,6 +50,7 @@ use bevy::camera::CameraProjection;
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
+use bevy::math::DVec2;
 
 /// The scene's camera marker (spawned by the battle scene). Kept for the
 /// scene's spawn code; the original camera state is [`NativeCamera`].
@@ -158,14 +159,18 @@ pub struct NativeCamera {
     /// Active camera mode mirrored from `VisualSettings` so `eye()` matches the active frustum.
     modern_active: bool,
     modern_fov_deg: f32,
-    /// Smooth damped Modern targets (bypassed in Legacy mode).
-    goal_target: Vec2,
+    /// Integrate Modern pan in metres before rounding the displayed point.
+    /// Near the far corner of a large map, a short frame can move less than
+    /// one f32 increment on one of the axes.
+    goal_target: DVec2,
     goal_zoom: f32,
     goal_yaw: f32,
     pitch_offset: f32,
     goal_pitch_offset: f32,
     /// Modern 2D free orbit + pitch tilt drag state (Middle-drag or Alt+Left-drag).
     modern_drag: Option<ModernOrbitDrag>,
+    /// Edge axes accepted by the last world hit-test, while still held.
+    modern_edge: Vec2,
 }
 
 #[derive(Clone, Debug)]
@@ -291,6 +296,11 @@ impl RotateDrag {
 }
 
 impl NativeCamera {
+    /// Held Modern pan input (keyboard or screen edge), excluding scripted views.
+    pub(crate) fn pan_active(&self) -> bool {
+        self.modern_active && self.scrolling && self.moving.is_none() && self.follow.is_none()
+    }
+
     /// The view direction at the camera's yaw and pitch now.
     pub fn view_dir_now(&self) -> Vec3 {
         let (y, p) = (self.yaw, self.pitch);
@@ -315,14 +325,34 @@ impl NativeCamera {
         let y = if self.map.y > pad { p.y.clamp(half, self.map.y - half) } else { p.y };
         self.target.x = x;
         self.target.y = y;
-        self.goal_target = Vec2::new(x, y);
+        self.goal_target = Vec2::new(x, y).as_dvec2();
     }
 
-    fn clamp_ground(&self, p: Vec2, pad: f32) -> Vec2 {
+    fn pan_modern(&mut self, dir: Vec2, distance: f32, pad: f32) {
+        let delta = modern_pan_ground_delta(dir, self.yaw, distance);
+        let mut p = self.goal_target + delta.as_dvec2();
         let half = pad * 0.5;
-        let x = if self.map.x > pad { p.x.clamp(half, self.map.x - half) } else { p.x };
-        let y = if self.map.y > pad { p.y.clamp(half, self.map.y - half) } else { p.y };
-        Vec2::new(x, y)
+        if self.map.x > pad {
+            p.x = p.x.clamp(half.into(), (self.map.x - half).into());
+        }
+        if self.map.y > pad {
+            p.y = p.y.clamp(half.into(), (self.map.y - half).into());
+        }
+        self.goal_target = p;
+        self.target.x = p.x as f32;
+        self.target.y = p.y as f32;
+    }
+
+    /// Direct input interrupts a reset only on the axis being turned.
+    fn turn_modern(&mut self, yaw: f32, tilt: f32) {
+        if yaw != 0.0 {
+            self.yaw = (self.yaw + yaw) % std::f32::consts::TAU;
+            self.goal_yaw = self.yaw;
+        }
+        if tilt != 0.0 {
+            self.pitch_offset = (self.pitch_offset + tilt).clamp(-24.0f32.to_radians(), 28.0f32.to_radians());
+            self.goal_pitch_offset = self.pitch_offset;
+        }
     }
 
     /// Reset Modern orbit/pitch/zoom goals back to default angle smoothly.
@@ -432,6 +462,41 @@ pub struct CameraRequests {
     pub blocked: bool,
     /// What the map's triggers asked for this frame, in their order.
     pub script: Vec<ScriptRequest>,
+    /// Shared by the gameplay and presentation schedules. Cleared by
+    /// scene::leave_battle together with the other camera requests.
+    view: CameraView,
+}
+
+#[derive(Default)]
+struct CameraView {
+    ready: bool,
+    has_selection: bool,
+    cutscene: bool,
+    projection: Option<(bool, u32, u32)>,
+    base: Option<Box<aa_play::map::NativeTerrain>>,
+    revision: usize,
+}
+
+impl CameraView {
+    /// The worker owns the live map and may flatten it via Arc::make_mut.
+    /// Keep only the base layer used by the camera. Carrying a reference
+    /// to the entire map here would force a deep copy on the next brush.
+    fn sync_base(&mut self, source: Option<&aa_play::map::NativeTerrain>) {
+        let Some(src) = source else {
+            self.base = None;
+            return;
+        };
+        if self.base.is_some() && self.revision == src.changes.len() {
+            return;
+        }
+        let base = self.base.get_or_insert_with(Default::default);
+        base.width = src.width;
+        base.height = src.height;
+        base.shift = src.shift;
+        base.cell = src.cell;
+        base.base.clone_from(&src.base);
+        self.revision = src.changes.len();
+    }
 }
 
 /// A camera request of a trigger (ui/objectives.rs).
@@ -505,12 +570,13 @@ impl NativeCamera {
             dropped_keys: 0,
             modern_active: false,
             modern_fov_deg: 40.0,
-            goal_target: target.truncate(),
+            goal_target: target.truncate().as_dvec2(),
             goal_zoom: ZOOM_DEFAULT,
             goal_yaw: YAW_DEG.to_radians(),
             pitch_offset: 0.0,
             goal_pitch_offset: 0.0,
             modern_drag: None,
+            modern_edge: Vec2::ZERO,
         }
     }
 
@@ -668,10 +734,14 @@ fn pan_keys(keys: &ButtonInput<KeyCode>, wasd: bool) -> (u32, bool) {
     (held, keys_on.iter().any(|(k, _)| keys.just_pressed(*k)))
 }
 
-/// Compute normalized screen-plane pan direction from the scroll keys ([`pan_keys`])
-/// and optional screen-edge cursor position. Keyboard panning works even when `cursor`
-/// is `None`; screen-edge scrolling activates only when `cursor` is `Some`.
-fn modern_pan_input(key_bits: u32, cursor: Option<(Vec2, Vec2)>, edge_allowed: bool) -> Vec2 {
+fn cursor_edge(cursor: Option<(Vec2, Vec2)>) -> Vec2 {
+    let Some((c, size)) = cursor else { return Vec2::ZERO };
+    let axis = |p, extent| if p >= extent - 1.0 { 1.0 } else if p <= 0.0 { -1.0 } else { 0.0 };
+    Vec2::new(axis(c.x, size.x), -axis(c.y, size.y))
+}
+
+/// Screen edges override only the corresponding keyboard axis.
+fn modern_pan_input(key_bits: u32, edge: Vec2) -> Vec2 {
     let mut s = Vec2::ZERO;
     if key_bits & 4 != 0 {
         s.x -= 1.0;
@@ -685,19 +755,11 @@ fn modern_pan_input(key_bits: u32, cursor: Option<(Vec2, Vec2)>, edge_allowed: b
     if key_bits & 2 != 0 {
         s.y -= 1.0;
     }
-    if let Some((c, size)) = cursor.filter(|_| edge_allowed) {
-        if c.x <= 0.0 {
-            s.x = -1.0;
-        }
-        if c.x >= size.x - 1.0 {
-            s.x = 1.0;
-        }
-        if c.y <= 0.0 {
-            s.y = 1.0;
-        }
-        if c.y >= size.y - 1.0 {
-            s.y = -1.0;
-        }
+    if edge.x != 0.0 {
+        s.x = edge.x;
+    }
+    if edge.y != 0.0 {
+        s.y = edge.y;
     }
     s.normalize_or_zero()
 }
@@ -709,9 +771,55 @@ fn modern_pan_ground_delta(dir: Vec2, yaw: f32, dist: f32) -> Vec2 {
     Vec2::new(dir.x * cy + dir.y * sy, dir.y * cy - dir.x * sy) * dist
 }
 
+/// Integral of min(speed + acceleration * t, cap), including the frame
+/// that crosses the speed cap. A long frame covers the same ground as
+/// several short ones.
+fn pan_distance(speed: f32, acceleration: f32, cap: f32, elapsed: f32, dt: f32) -> f32 {
+    let start = speed + acceleration * elapsed;
+    let end = start + acceleration * dt;
+    let (lo, hi) = (start.min(end), start.max(end));
+    let mean = if hi <= cap {
+        (lo + hi) * 0.5
+    } else if lo >= cap {
+        cap
+    } else {
+        cap - 0.5 * (cap - lo) * (cap - lo) / (hi - lo)
+    };
+    mean * dt
+}
+
+/// A wheel notch or reset eases in over a short interval. Finish on the
+/// exact target instead of continuing to round tiny increments indefinitely.
+fn modern_ease(value: f32, target: f32, dt: f32) -> f32 {
+    if value == target || dt == 0.0 {
+        return value;
+    }
+    let next = value + (target - value) * -(-32.0 * dt).exp_m1();
+    if (target - next).abs() < 1.0e-5 { target } else { next }
+}
+
+/// Reverse from the displayed distance so an unfinished ease never
+/// pulls the camera against the next wheel input.
+fn modern_wheel_zoom(current: f32, target: f32, lines: f32) -> f32 {
+    let from = if (target - current) * lines > 0.0 { current } else { target };
+    (from - lines * 0.14 * from.max(0.75)).clamp(MODERN_ZOOM_MIN, MODERN_ZOOM_MAX)
+}
+
+/// Integrate held zoom keys at 1.35 * max(zoom, 0.75) per second,
+/// including frames that cross the constant-speed threshold.
+fn modern_key_zoom(zoom: f32, seconds: f32) -> f32 {
+    let scale = zoom / 0.75;
+    let from = if scale > 1.0 { scale.ln() } else { scale - 1.0 };
+    let to = from + 1.35 * seconds;
+    let next = if to > 0.0 { to.exp() } else { to + 1.0 };
+    (0.75 * next).clamp(MODERN_ZOOM_MIN, MODERN_ZOOM_MAX)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn update(
-    time: Res<Time>,
+    time: Res<Time<Virtual>>,
+    clock: Option<Res<crate::session::PresentationClock>>,
+    scripted: Option<Res<crate::ui::script::Script>>,
     keys: Res<ButtonInput<KeyCode>>,
     logical: Res<ButtonInput<bevy::input::keyboard::Key>>,
     mouse: Res<ButtonInput<MouseButton>>,
@@ -724,9 +832,27 @@ pub fn update(
     mut front: Option<ResMut<crate::ui::front::Front>>,
     mut requests: ResMut<CameraRequests>,
     mut cameras: Query<(&mut NativeCamera, &mut Transform, &mut Projection)>,
-    mut last_proj: Local<Option<(bool, u32, u32)>>,
 ) {
     let _profile = crate::frame_profile::span(crate::frame_profile::CAMERA);
+    let presentation = battle.is_none();
+    // Each schedule has its own MessageReader. Wheel events and one-shot
+    // requests are handled only by the full gameplay frame.
+    if presentation {
+        wheel.clear();
+        if !requests.view.ready || requests.view.cutscene || !requests.script.is_empty()
+            || requests.look_at.is_some() || requests.zoom.is_some()
+        {
+            return;
+        }
+    }
+    let CameraRequests { look_at, zoom, blocked, script, view } = &mut *requests;
+    let blocked = *blocked;
+    if let Some(b) = &battle {
+        view.ready = true;
+        view.has_selection = !b.selection.is_empty();
+        view.cutscene = aa_play::triggers::cutscene(&b.world);
+        view.sync_base(b.world.map.native_terrain.as_deref());
+    }
     let modern_pov = settings.as_deref().is_some_and(VisualSettings::modern_camera);
     let wasd_pan = settings.as_deref().is_some_and(VisualSettings::wasd_pan_active);
     let modern_fov_deg = settings
@@ -754,9 +880,13 @@ pub fn update(
             || f.hud.as_ref().is_some_and(|h| h.menu_open())
             || any_editbox_focused(&f.ui.root)
     }) || modern_state.as_deref().is_some_and(|m| m.settings_open);
-    let real_dt = time.delta_secs().clamp(0.0001, 0.1);
-    let dt_us = (time.delta_secs() * 1.0e6).clamp(10_000.0, 100_000.0);
-    let ms = (dt_us / 1000.0).trunc();
+    // Both halves of a split schedule consume only this display frame's
+    // virtual delta. Rounding each full update up to 10 ms made the pan
+    // accelerate faster whenever the simulation worker returned sooner.
+    let split = presentation || (clock.is_some() && battle.as_ref().is_some_and(|b| b.parallel_local));
+    let real_dt = time.delta_secs().clamp(0.0, 0.1);
+    let dt_us = (time.delta_secs() * 1.0e6).clamp(if split { 0.0 } else { 10_000.0 }, 100_000.0);
+    let ms = if split { dt_us / 1000.0 } else { (dt_us / 1000.0).trunc() };
     // one 0x5EFCCC "deltazoom" command per wheel message (delta / 1200)
     let notches: Vec<f32> = wheel
         .read()
@@ -770,12 +900,23 @@ pub fn update(
     let aspect = window
         .filter(|w| w.height() > 0.0)
         .map_or(16.0 / 9.0, |w| w.width() / w.height());
-    let cursor = window.and_then(|w| front.as_ref().and_then(|f| f.pointer.pos).or(w.physical_cursor_position()).map(|c| (c, Vec2::new(w.physical_width() as f32, w.physical_height() as f32))));
-    let over_world = front.as_ref().is_none_or(|f| !f.pointer_over_ui);
-    let has_selection = battle.as_ref().is_some_and(|b| !b.selection.is_empty());
+    let cursor = window.and_then(|w| {
+        // A late gameplay update must use the same cursor as the intervening
+        // presentations, or a stale UI sample can rewind a drag by one frame.
+        let pos = if presentation || (modern_pov && split && scripted.is_none()) {
+            w.physical_cursor_position()
+        } else {
+            front.as_ref().and_then(|f| f.pointer.pos).or(w.physical_cursor_position())
+        };
+        pos.map(|c| (c, Vec2::new(w.physical_width() as f32, w.physical_height() as f32)))
+    });
+    // UI hit-testing runs only on gameplay frames. Continue active scrolls
+    // and drags, but never start a new one from a stale UI hit-test.
+    let over_world = !presentation && front.as_ref().is_none_or(|f| !f.pointer_over_ui);
+    let has_selection = view.has_selection;
     let proj_key = (modern_pov, modern_fov_deg.to_bits(), aspect.to_bits());
-    let proj_changed = *last_proj != Some(proj_key);
-    *last_proj = Some(proj_key);
+    let proj_changed = view.projection != Some(proj_key);
+    view.projection = Some(proj_key);
     // 0x6FEDB0 -> 0x6FF288: the target stands on the world's HEIGHT_MAP (0x550210),
     // without the mountain overlay.
     let height = |p: Vec2| -> f32 {
@@ -785,9 +926,16 @@ pub fn update(
                 None => b.world.map.height_at(p),
             };
         }
+        if let Some(base) = &view.base {
+            return base.base_height(p.x, p.y);
+        }
         ground.as_ref().map(|g| (g.0)(p.x, -p.y)).unwrap_or(0.0)
     };
     for (mut cam, mut transform, mut projection) in &mut cameras {
+        if presentation && (!cam.placed || cam.moving.is_some() || cam.follow.is_some()) {
+            continue;
+        }
+        let start_xy = cam.target.truncate();
         // Keep projection & mode state synchronized live when toggling Modern <-> Legacy.
         let mode_switched = cam.modern_active != modern_pov;
         cam.modern_active = modern_pov;
@@ -803,7 +951,7 @@ pub fn update(
             cam.rotate = None;
             cam.modern_drag = None;
             if modern_pov {
-                cam.goal_target = cam.target.truncate();
+                cam.goal_target = cam.target.truncate().as_dvec2();
                 cam.goal_zoom = cam.zoom.clamp(MODERN_ZOOM_MIN, MODERN_ZOOM_MAX);
                 cam.goal_yaw = cam.yaw;
                 cam.pitch_offset = 0.0;
@@ -848,18 +996,18 @@ pub fn update(
                 cam.goal_zoom = ZOOM_DEFAULT;
                 cam.pitch = MODERN_DEFAULT_PITCH_DEG.to_radians();
             }
-            cam.goal_target = cam.target.truncate();
+            cam.goal_target = cam.target.truncate().as_dvec2();
             cam.goal_yaw = cam.yaw;
             cam.pitch_offset = 0.0;
             cam.goal_pitch_offset = 0.0;
             cam.placed = true;
         }
         // the scripted camera (ui/objectives.rs)
-        let cutscene = battle.as_ref().is_some_and(|b| aa_play::triggers::cutscene(&b.world));
+        let cutscene = view.cutscene;
         let view_now = battle.as_ref().map_or(0.0, |b| b.world.time + crate::session::tick_fraction(b) * aa_play::DT);
         let real_now = time.elapsed_secs();
         let limit = limits(cutscene, free_yaw || modern_pov, ZOOM_SCRIPT_MIN, ZOOM_SCRIPT_MAX);
-        for request in std::mem::take(&mut requests.script) {
+        for request in std::mem::take(script) {
             match &request {
                 ScriptRequest::Move { at, .. } => {
                     let ground = height(*at);
@@ -894,7 +1042,7 @@ pub fn update(
         let was_moving = cam.moving.is_some();
         cam.step_move(view_now, real_now, limit, track, &height);
         if was_moving {
-            cam.goal_target = cam.target.truncate();
+            cam.goal_target = cam.target.truncate().as_dvec2();
             cam.goal_zoom = cam.zoom;
             cam.goal_yaw = cam.yaw;
         }
@@ -914,10 +1062,10 @@ pub fn update(
         cam.step_shake(time.delta_secs());
         let zoom_before = cam.zoom;
         let mut stored = None;
-        if let Some(p) = requests.look_at.take() {
+        if let Some(p) = look_at.take() {
             cam.look_at(p, pad);
         }
-        if let Some(z) = requests.zoom.take() {
+        if let Some(z) = zoom.take() {
             if modern_pov {
                 if z.is_finite() {
                     cam.goal_zoom = z.clamp(MODERN_ZOOM_MIN, MODERN_ZOOM_MAX);
@@ -942,14 +1090,14 @@ pub fn update(
             cam.modern_drag = None;
             cam.rotate = None;
             cam.scrolling = false;
-            cam.goal_target = cam.target.truncate();
+            cam.goal_target = cam.target.truncate().as_dvec2();
             cam.goal_zoom = cam.zoom;
             cam.goal_yaw = cam.yaw;
             cam.pitch_offset = 0.0;
             cam.goal_pitch_offset = 0.0;
         }
         if modern_pov {
-            // --- MODERN 3D RTS CAMERA CONTROLS (CoH3-style 360 orbit, tilt, smooth damped pan/zoom) ---
+            // Modern direct controls. Only discrete commands need smoothing.
             let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
             if !cutscene && active && !ui_busy && over_world {
                 if mouse.just_pressed(MouseButton::Middle) {
@@ -966,69 +1114,73 @@ pub fn update(
                 } else {
                     !mouse.pressed(MouseButton::Middle)
                 };
-                if released || !active {
+                if released || !active || blocked || ui_busy {
                     cam.modern_drag = None;
                 }
             }
-            if !cutscene && active && !requests.blocked {
+            if !cutscene && active && !blocked {
                 let drag_delta = match (cam.modern_drag.as_mut(), cursor) {
                     (Some(drag), Some((c, _))) => {
                         let delta = drag.last.map(|prev| c - prev);
                         drag.last = Some(c);
                         delta
                     }
+                    (Some(drag), None) => {
+                        drag.last = None;
+                        None
+                    }
                     _ => None,
                 };
-                if let Some(delta) = drag_delta {
-                    if delta.x != 0.0 {
-                        let sens_x = (rotate_speed.max(0.25) * 0.011).clamp(0.003, 0.012);
-                        cam.goal_yaw -= delta.x * sens_x;
-                    }
-                    if delta.y != 0.0 {
-                        cam.goal_pitch_offset = (cam.goal_pitch_offset + delta.y * 0.0042)
-                            .clamp(-24.0f32.to_radians(), 28.0f32.to_radians());
-                    }
+                if let Some(delta) = drag_delta && cam.moving.is_none() {
+                    let sens_x = (rotate_speed.max(0.25) * 0.011).clamp(0.003, 0.012);
+                    cam.turn_modern(-delta.x * sens_x, delta.y * 0.0042);
                 }
             }
-            if !cutscene && !requests.blocked && !ui_busy && active {
+            if !cutscene && !blocked && !ui_busy && active && cam.moving.is_none() {
                 // Arrow keys, W A S D when they are on, and the screen's edges.
-                let edge_allowed = cam.modern_drag.is_none() && (over_world || (cam.scrolling && held == 0));
-                let dir = modern_pan_input(held, cursor, edge_allowed);
+                let edge = cursor_edge(cursor);
+                cam.modern_edge = if cam.modern_drag.is_some() {
+                    Vec2::ZERO
+                } else if presentation && cam.scrolling {
+                    // Keep a held edge even alongside a key. Leaving it
+                    // stops that axis immediately. A fresh edge waits for UI.
+                    let old = cam.modern_edge;
+                    Vec2::new(if edge.x == old.x { old.x } else { 0.0 }, if edge.y == old.y { old.y } else { 0.0 })
+                } else if over_world || (cam.scrolling && held == 0) {
+                    edge
+                } else {
+                    Vec2::ZERO
+                };
+                let dir = modern_pan_input(held, cam.modern_edge);
                 if dir != Vec2::ZERO {
                     if !cam.scrolling {
                         cam.scroll_acc = 0.0;
                         cam.scrolling = true;
                     }
-                    cam.scroll_acc += dt_us;
-                    let v = (speed + accel * cam.scroll_acc * 1.0e-6).min(speed_max);
-                    let factor = v / speed;
+                    let travel = pan_distance(speed, accel, speed_max, cam.scroll_acc * 1.0e-6, real_dt);
+                    cam.scroll_acc += real_dt * 1.0e6;
                     let zoom_scale = (0.65 + 0.55 * cam.zoom).clamp(0.7, 2.0);
-                    let dist = scale_pan * speed * factor * zoom_scale * real_dt;
-                    let delta_ground = modern_pan_ground_delta(dir, cam.yaw, dist);
-                    let next = cam.clamp_ground(cam.goal_target + delta_ground, pad);
-                    cam.goal_target = next;
+                    cam.pan_modern(dir, travel * scale_pan * zoom_scale, pad);
                 } else if cam.scrolling {
                     cam.scrolling = false;
                 }
 
                 // Smooth scroll-wheel zoom.
                 if over_world {
-                    for n in &notches {
-                        let step = n * 0.14 * cam.goal_zoom.max(0.75);
-                        let next = (cam.goal_zoom - step).clamp(MODERN_ZOOM_MIN, MODERN_ZOOM_MAX);
+                    for &n in &notches {
+                        if !n.is_finite() || n == 0.0 { continue; }
+                        let next = modern_wheel_zoom(cam.zoom, cam.goal_zoom, n);
                         cam.goal_zoom = next;
                         cam.scale_zoom = next;
                         stored = Some(next);
                     }
                 }
-                let zoom_key_rate = 1.35 * real_dt * cam.goal_zoom.max(0.75);
-                if keys.pressed(KeyCode::PageUp) || keys.pressed(KeyCode::Numpad9) {
-                    cam.goal_zoom = (cam.goal_zoom - zoom_key_rate).clamp(MODERN_ZOOM_MIN, MODERN_ZOOM_MAX);
-                    cam.scale_zoom = cam.goal_zoom;
-                    stored = Some(cam.goal_zoom);
-                }
-                if keys.pressed(KeyCode::PageDown) || keys.pressed(KeyCode::Numpad3) {
-                    cam.goal_zoom = (cam.goal_zoom + zoom_key_rate).clamp(MODERN_ZOOM_MIN, MODERN_ZOOM_MAX);
+                let closer = keys.pressed(KeyCode::PageUp) || keys.pressed(KeyCode::Numpad9);
+                let farther = keys.pressed(KeyCode::PageDown) || keys.pressed(KeyCode::Numpad3);
+                if closer != farther && real_dt > 0.0 {
+                    let next = modern_key_zoom(cam.zoom, if closer { -real_dt } else { real_dt });
+                    cam.zoom = next;
+                    cam.goal_zoom = next;
                     cam.scale_zoom = cam.goal_zoom;
                     stored = Some(cam.goal_zoom);
                 }
@@ -1037,23 +1189,14 @@ pub fn update(
                 let qe_orbit_ok = !ctrl && !shift && (alt || !has_selection);
                 let orbit_rate = (scale_yaw * speed * DEG2RAD).clamp(0.8, 2.4) * real_dt;
                 let numpad = |code: KeyCode, digit: &'static str| keys.pressed(code) && logical.pressed(Key::Character(digit.into()));
-                if (qe_orbit_ok && keys.pressed(KeyCode::KeyQ)) || numpad(KeyCode::Numpad4, "4") {
-                    cam.goal_yaw += orbit_rate;
-                }
-                if (qe_orbit_ok && keys.pressed(KeyCode::KeyE)) || numpad(KeyCode::Numpad6, "6") {
-                    cam.goal_yaw -= orbit_rate;
-                }
+                let left = (qe_orbit_ok && keys.pressed(KeyCode::KeyQ)) || numpad(KeyCode::Numpad4, "4");
+                let right = (qe_orbit_ok && keys.pressed(KeyCode::KeyE)) || numpad(KeyCode::Numpad6, "6");
 
-                // Smooth keyboard pitch tilt (Numpad 8/2).
+                // Keyboard pitch tilt (Numpad 8/2).
                 let tilt_rate = (scale_pitch * speed * DEG2RAD * 0.75).clamp(0.5, 1.8) * real_dt;
-                if numpad(KeyCode::Numpad8, "8") {
-                    cam.goal_pitch_offset = (cam.goal_pitch_offset + tilt_rate)
-                        .clamp(-24.0f32.to_radians(), 28.0f32.to_radians());
-                }
-                if numpad(KeyCode::Numpad2, "2") {
-                    cam.goal_pitch_offset = (cam.goal_pitch_offset - tilt_rate)
-                        .clamp(-24.0f32.to_radians(), 28.0f32.to_radians());
-                }
+                let up = numpad(KeyCode::Numpad8, "8");
+                let down = numpad(KeyCode::Numpad2, "2");
+                cam.turn_modern((left as i8 - right as i8) as f32 * orbit_rate, (up as i8 - down as i8) as f32 * tilt_rate);
 
                 // Reset Angle hotkey: Numpad 5 OR Backspace.
                 if (keys.just_pressed(KeyCode::Numpad5) && logical.pressed(Key::Character("5".into())))
@@ -1078,18 +1221,11 @@ pub fn update(
                 cam.scrolling = false;
             }
 
-            // Exponential damping toward Modern camera goals (bypassed during scripted cutscenes / moves).
+            // Pan and drag already applied this frame, with no coast on release.
             if !cutscene && cam.moving.is_none() {
-                let k_pos = 1.0 - (-16.0 * real_dt).exp();
-                let k_zoom = 1.0 - (-13.0 * real_dt).exp();
-                let k_ang = 1.0 - (-15.0 * real_dt).exp();
-                let cur_xy = cam.target.truncate();
-                let next_xy = cur_xy.lerp(cam.goal_target, k_pos);
-                cam.target.x = next_xy.x;
-                cam.target.y = next_xy.y;
-                cam.zoom += (cam.goal_zoom - cam.zoom) * k_zoom;
-                cam.yaw += (cam.goal_yaw - cam.yaw) * k_ang;
-                cam.pitch_offset += (cam.goal_pitch_offset - cam.pitch_offset) * k_ang;
+                cam.zoom = modern_ease(cam.zoom, cam.goal_zoom, real_dt);
+                cam.yaw = modern_ease(cam.yaw, cam.goal_yaw, real_dt);
+                cam.pitch_offset = modern_ease(cam.pitch_offset, cam.goal_pitch_offset, real_dt);
                 let base_pitch = MODERN_DEFAULT_PITCH_DEG.to_radians();
                 cam.pitch = (base_pitch + cam.pitch_offset)
                     .clamp(MODERN_PITCH_MIN_DEG.to_radians(), MODERN_PITCH_MAX_DEG.to_radians());
@@ -1124,11 +1260,11 @@ pub fn update(
                     (Some(r), Some((c, _))) => r.mouse_move(c.x.floor() as i32, yaw),
                     _ => None,
                 };
-                if let Some(yaw) = turned.filter(|_| !requests.blocked) {
+                if let Some(yaw) = turned.filter(|_| !blocked) {
                     cam.yaw = yaw;
                 }
             }
-            if !cutscene && !requests.blocked && !ui_busy && active {
+            if !cutscene && !blocked && !ui_busy && active {
                 // scroll bits: arrows (+left/+right/+up/+down) ...
                 let bits = held & !cam.dropped_keys;
                 let mut s = Vec2::ZERO;
@@ -1210,7 +1346,14 @@ pub fn update(
                 // numpad's own key codes, sent only with NumLock on (the logical
                 // key is then the digit); each impulse tick runs 5C2090 / 5C20F0
                 let numpad = |code: KeyCode, digit: &'static str| keys.pressed(code) && logical.pressed(Key::Character(digit.into()));
-                let ticks = ms as u32;
+                // Integer rotation impulses must retain sub-millisecond
+                // fractions across display frames at high refresh rates.
+                let ticks = if split {
+                    let start = time.elapsed().saturating_sub(time.delta());
+                    (time.elapsed().as_millis() - start.as_millis()).min(100) as u32
+                } else {
+                    ms as u32
+                };
                 for (code, digit, direction) in [(KeyCode::Numpad4, "4", 1.0f32), (KeyCode::Numpad6, "6", -1.0)] {
                     if numpad(code, digit) {
                         let yaw = yaw_5c2090(cam.yaw, direction, ticks, scale_yaw, speed);
@@ -1255,7 +1398,10 @@ pub fn update(
         }
         // the target follows the ground (ground-tracking byte +0x33C), but for
         // a scripted move in cutscene mode (0x6FE670)
-        if track {
+        // Presentation frames have the same terrain revision as the last
+        // gameplay frame. Keep a stationary camera's last ground sample,
+        // including maps whose renderer exposes a different surface.
+        if track && !(modern_pov && presentation && cam.target.truncate() == start_xy) {
             let z = height(cam.target.truncate());
             if cam.target.z != z {
                 cam.target.z = z;
@@ -1279,6 +1425,202 @@ pub fn update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reversing_wheel_tracks_the_new_input_immediately() {
+        assert!(modern_wheel_zoom(1., 1.8, 1.) < 1.);
+        assert!(modern_wheel_zoom(1., 0.6, -1.) > 1.);
+        assert!(modern_wheel_zoom(1., 1.8, -1.) > 1.8);
+        assert_eq!(modern_wheel_zoom(1., 1., 12.), MODERN_ZOOM_MIN);
+    }
+
+    #[test]
+    fn presentation_frames_share_damping_without_replaying_wheel_or_unlocking_orbit() {
+        let mut app = App::new();
+        app.init_resource::<Time<Virtual>>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<bevy::input::keyboard::Key>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<CameraRequests>()
+            .init_resource::<VisualSettings>()
+            .add_message::<MouseWheel>()
+            .add_systems(Update, update)
+            .add_systems(PostUpdate, update);
+        let world = app.world_mut();
+        world.resource_mut::<Time<Virtual>>().advance_by(std::time::Duration::from_millis(5));
+        let mut battle = Battle::new(aa_play::World::empty(Default::default(), Default::default(), 1), 0);
+        battle.selection.push(aa_play::Unit::Org(1));
+        world.insert_resource(battle);
+        let mut cam = NativeCamera::new(Vec3::new(100., 100., 0.), Vec2::splat(512.));
+        cam.placed = true;
+        let id = world.spawn((cam, Transform::default(), Projection::custom(NativeProjection::new()))).id();
+        world.write_message(MouseWheel {
+            window: Entity::PLACEHOLDER, x: 0., y: 1., unit: MouseScrollUnit::Line,
+            phase: bevy::input::touch::TouchPhase::Moved,
+        });
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyQ);
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyW);
+        world.run_schedule(Update);
+        let first = world.get::<NativeCamera>(id).unwrap().clone();
+        assert!(first.goal_zoom < 1.);
+        world.remove_resource::<Battle>();
+        world.run_schedule(PostUpdate);
+        let next = world.get::<NativeCamera>(id).unwrap();
+        assert_eq!(next.goal_zoom, first.goal_zoom);
+        assert!(next.zoom < first.zoom);
+        assert_ne!(next.target, first.target);
+        assert_eq!(next.goal_yaw, first.goal_yaw);
+        assert!((next.scroll_acc - first.scroll_acc - 5000.).abs() < 0.1);
+        let held = next.target;
+        world.resource_mut::<CameraRequests>().look_at = Some(Vec2::splat(300.));
+        world.run_schedule(PostUpdate);
+        assert_eq!(world.get::<NativeCamera>(id).unwrap().target, held);
+        assert!(world.resource::<CameraRequests>().look_at.is_some());
+    }
+
+    #[test]
+    fn split_pan_keeps_held_key_and_edge_and_counts_each_frame_once() {
+        use std::time::Duration;
+        let mut app = App::new();
+        app.init_resource::<Time<Virtual>>()
+            .init_resource::<Time>()
+            .init_resource::<crate::session::PresentationClock>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<bevy::input::keyboard::Key>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<CameraRequests>()
+            .init_resource::<VisualSettings>()
+            .add_message::<MouseWheel>()
+            .add_systems(Update, update)
+            .add_systems(PostUpdate, update);
+        let world = app.world_mut();
+        let mut battle = Battle::new(aa_play::World::empty(Default::default(), Default::default(), 1), 0);
+        battle.parallel_local = true;
+        battle.speed = 4.;
+        world.insert_resource(battle);
+        let mut window = Window { focused: true, ..default() };
+        let right = window.physical_width() as f32 - 1.;
+        window.set_physical_cursor_position(Some(Vec2::new(right, 120.).as_dvec2()));
+        let window = world.spawn((window, PrimaryWindow)).id();
+        let mut cam = NativeCamera::new(Vec3::new(100., 100., 0.), Vec2::splat(512.));
+        cam.placed = true;
+        cam.yaw = 0.;
+        let id = world.spawn((cam, Transform::default(), Projection::custom(NativeProjection::new()))).id();
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ArrowUp);
+        let dt = Duration::from_millis(2);
+        world.resource_mut::<Time<Virtual>>().advance_by(dt);
+        world.run_schedule(Update);
+        let mut prev = world.get::<NativeCamera>(id).unwrap().goal_target;
+        assert!(prev.x > 100. && prev.y > 100.);
+        world.resource_mut::<ButtonInput<KeyCode>>().clear();
+        let battle = world.remove_resource::<Battle>().unwrap();
+        for _ in 0..4 {
+            world.resource_mut::<Time<Virtual>>().advance_by(dt);
+            world.run_schedule(PostUpdate);
+            let next = world.get::<NativeCamera>(id).unwrap().goal_target;
+            assert!(next.x > prev.x && next.y > prev.y);
+            prev = next;
+        }
+        // Only the generic clock aggregates the four intervening frames.
+        world.insert_resource(battle);
+        world.resource_mut::<Time>().advance_by(dt * 5);
+        world.resource_mut::<Time<Virtual>>().advance_by(dt);
+        world.run_schedule(Update);
+        let cam = world.get::<NativeCamera>(id).unwrap();
+        assert!((cam.scroll_acc - 12_000.).abs() < 0.1);
+        assert!(cam.pan_active());
+        assert_eq!(cam.target.truncate(), cam.goal_target.as_vec2());
+        let last = cam.goal_target;
+        assert!(last.x > prev.x && last.y > prev.y);
+        let battle = world.remove_resource::<Battle>().unwrap();
+        // Moving to a different edge must not start a new axis before a
+        // world hit-test. The arrow keeps working.
+        world.get_mut::<Window>(window).unwrap().set_physical_cursor_position(Some(Vec2::new(0., 120.).as_dvec2()));
+        world.resource_mut::<Time<Virtual>>().advance_by(dt);
+        world.run_schedule(PostUpdate);
+        let next = world.get::<NativeCamera>(id).unwrap().goal_target;
+        assert_eq!(next.x, last.x);
+        assert!(next.y > last.y);
+
+        // Releasing the arrow must stop on the last displayed point. A
+        // stationary presentation keeps the gameplay terrain's Z sample.
+        world.insert_resource(battle);
+        world.resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::ArrowUp);
+        world.get_mut::<Window>(window).unwrap().set_physical_cursor_position(Some(Vec2::new(130., 120.).as_dvec2()));
+        world.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Middle);
+        world.run_schedule(Update);
+        let cam = world.get::<NativeCamera>(id).unwrap();
+        assert!(!cam.pan_active());
+        let stopped = cam.target;
+        assert_eq!(stopped.truncate(), next.as_vec2());
+
+        // The same cursor position on the returning gameplay frame must
+        // not apply the presentation frame's orbit delta again.
+        let battle = world.remove_resource::<Battle>().unwrap();
+        world.insert_resource(Ground(Box::new(|_, _| 777.)));
+        world.resource_mut::<ButtonInput<MouseButton>>().clear();
+        world.get_mut::<Window>(window).unwrap().set_physical_cursor_position(Some(Vec2::new(150., 130.).as_dvec2()));
+        world.resource_mut::<Time<Virtual>>().advance_by(dt);
+        world.run_schedule(PostUpdate);
+        let cam = world.get::<NativeCamera>(id).unwrap();
+        assert_eq!(cam.target, stopped);
+        let (yaw, pitch) = (cam.yaw, cam.pitch);
+        assert!((yaw + 0.11).abs() < 1.0e-5);
+        assert!((pitch - MODERN_DEFAULT_PITCH_DEG.to_radians() - 0.042).abs() < 1.0e-5);
+        world.insert_resource(battle);
+        world.resource_mut::<Time<Virtual>>().advance_by(dt);
+        world.run_schedule(Update);
+        let cam = world.get::<NativeCamera>(id).unwrap();
+        assert_eq!((cam.yaw, cam.pitch), (yaw, pitch));
+    }
+
+    #[test]
+    fn modern_pan_retains_subpixel_steps_near_the_far_corner() {
+        let mut cam = NativeCamera::new(Vec3::new(4000., 4000., 3.), Vec2::splat(4096.));
+        cam.yaw = 0.;
+        for _ in 0..4096 {
+            cam.pan_modern(Vec2::X, 1. / 32768., 10.);
+        }
+        assert_eq!(cam.target, Vec3::new(4000.125, 4000., 3.));
+        cam.pan_modern(Vec2::X, 300., 10.);
+        assert_eq!(cam.target.x, 4091.);
+        cam.pan_modern(Vec2::NEG_X, 1., 10.);
+        assert_eq!(cam.target.x, 4090.);
+    }
+
+    #[test]
+    fn modern_pan_and_zoom_are_consistent_across_uneven_display_frames() {
+        let (mut elapsed, mut travel, mut zoom, mut wheel) = (1.98, 0., 0.82, 1.);
+        for dt in [0.002, 0.023, 0.001, 0.054] {
+            travel += pan_distance(2., 4., 10., elapsed, dt);
+            elapsed += dt;
+            zoom = modern_key_zoom(zoom, -dt);
+            wheel = modern_ease(wheel, 1.5, dt);
+        }
+        assert!((travel - pan_distance(2., 4., 10., 1.98, 0.08)).abs() < 1.0e-6);
+        assert!((zoom - modern_key_zoom(0.82, -0.08)).abs() < 1.0e-6);
+        assert!((wheel - modern_ease(1., 1.5, 0.08)).abs() < 1.0e-6);
+        assert!(wheel > 1.45);
+    }
+
+    #[test]
+    fn camera_height_cache_tracks_deployment_brush_changes() {
+        let mut view = CameraView::default();
+        let mut terrain = aa_play::map::NativeTerrain {
+            width: 2, height: 2, shift: 1, cell: 2., base: vec![1., 2., 3., 4.],
+            overlay: vec![99.; 4], ..Default::default()
+        };
+        view.sync_base(Some(&terrain));
+        let base = view.base.as_ref().unwrap();
+        assert!(base.overlay.is_empty());
+        assert_eq!(base.base_height(1., 1.), terrain.base_height(1., 1.));
+        terrain.base[0] = 8.;
+        terrain.changes.push([0, 0, 0, 0]);
+        view.sync_base(Some(&terrain));
+        assert_eq!(view.base.as_ref().unwrap().base_height(0., 0.), 8.);
+        view.sync_base(None);
+        assert!(view.base.is_none());
+    }
 
     #[test]
     fn a_requested_zoom_is_clamped_and_stored_unclamped() {
@@ -1525,25 +1867,20 @@ mod tests {
     #[test]
     fn modern_wasd_and_arrow_panning_work_without_cursor_and_edge_requires_cursor() {
         // Keyboard WASD + Arrow panning works even when cursor is None (outside window).
-        assert_eq!(modern_pan_input(1, None, true), Vec2::new(0.0, 1.0)); // W = up
-        assert_eq!(modern_pan_input(2, None, true), Vec2::new(0.0, -1.0)); // S = down
-        assert_eq!(modern_pan_input(4, None, true), Vec2::new(-1.0, 0.0)); // A = left
-        assert_eq!(modern_pan_input(8, None, true), Vec2::new(1.0, 0.0)); // D = right
+        let none = cursor_edge(None);
+        assert_eq!(modern_pan_input(1, none), Vec2::new(0.0, 1.0)); // W = up
+        assert_eq!(modern_pan_input(2, none), Vec2::new(0.0, -1.0)); // S = down
+        assert_eq!(modern_pan_input(4, none), Vec2::new(-1.0, 0.0)); // A = left
+        assert_eq!(modern_pan_input(8, none), Vec2::new(1.0, 0.0)); // D = right
         // Diagonal W+D normalizes smoothly.
-        let diag = modern_pan_input(1 | 8, None, true);
+        let diag = modern_pan_input(1 | 8, none);
         assert!((diag.length() - 1.0).abs() < 1e-5 && diag.x > 0.0 && diag.y > 0.0);
         // Opposing keys cancel cleanly.
-        assert_eq!(modern_pan_input(4 | 8, None, true), Vec2::ZERO);
-        // Screen-edge scrolling requires cursor to be Some and edge_allowed == true.
-        assert_eq!(modern_pan_input(0, None, true), Vec2::ZERO);
-        assert_eq!(
-            modern_pan_input(0, Some((Vec2::new(0.0, 500.0), Vec2::new(1920.0, 1080.0))), true),
-            Vec2::new(-1.0, 0.0)
-        );
-        assert_eq!(
-            modern_pan_input(0, Some((Vec2::new(0.0, 500.0), Vec2::new(1920.0, 1080.0))), false),
-            Vec2::ZERO
-        );
+        assert_eq!(modern_pan_input(4 | 8, none), Vec2::ZERO);
+        assert_eq!(modern_pan_input(0, none), Vec2::ZERO);
+        let left = cursor_edge(Some((Vec2::new(0.0, 500.0), Vec2::new(1920.0, 1080.0))));
+        assert_eq!(modern_pan_input(0, left), Vec2::new(-1.0, 0.0));
+        assert_eq!(modern_pan_input(8, left), Vec2::new(-1.0, 0.0));
         // Ground projection aligns W (+Y) along camera yaw and D (+X) perpendicular right.
         let fwd_north = modern_pan_ground_delta(Vec2::new(0.0, 1.0), 0.0, 10.0);
         let right_east = modern_pan_ground_delta(Vec2::new(1.0, 0.0), 0.0, 10.0);

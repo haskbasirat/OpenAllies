@@ -709,9 +709,9 @@ pub(super) fn restore(ms: &mut MovementState, world: &mut World, o: OrgId, saved
             start_time_bits: word(0x54),
         };
         let order = &mut ms.orgs[o as usize].order;
-        store(order, &fields);
-        order.active = true;
         order.auxiliary = vec2(fields.auxiliary_bits);
+        store_owned(order, fields);
+        order.active = true;
     }
     Ok(())
 }
@@ -749,19 +749,38 @@ fn company(order: &OrderMove, status: u32) -> cm::CompanyMoveState {
     }
 }
 
-/// The regiment path as the ports hold it.
-pub(super) fn owned_path(order: &OrderMove) -> OwnedPath {
+/// Reuse the complete stored route for queries. A shortened waypoint
+/// list invalidates the collection and needs its own kind-1 nodes.
+pub(super) fn route_view(order: &OrderMove) -> std::borrow::Cow<'_, OwnedPath> {
+    use std::borrow::Cow;
     match &order.route {
-        Some(route) if route.nodes.len() == order.path.len() => route.clone(),
+        Some(route) if route.nodes.len() == order.path.len() => Cow::Borrowed(route),
         _ => {
             let nodes: Vec<PathNode> = order.path.iter().map(|w| element::node_words(w.pos, w.dir, 1)).collect();
-            OwnedPath { kind1_count: nodes.len() as i32, nodes, kind2_count: 0, dirty: false, word18: u32::MAX }
+            Cow::Owned(OwnedPath { kind1_count: nodes.len() as i32, nodes, kind2_count: 0, dirty: false, word18: u32::MAX })
         }
     }
 }
 
+/// A callback may read the regiment's current route during a solve.
+pub(super) fn owned_path(order: &OrderMove) -> OwnedPath {
+    route_view(order).into_owned()
+}
+
 /// Back into [`OrderMove`].
 fn store(order: &mut OrderMove, state: &cm::CompanyMoveState) {
+    store_fields(order, state);
+    order.route = Some(state.path.clone());
+}
+
+/// The final write of a solve can transfer its nodes instead of cloning
+/// and immediately freeing the entire route.
+fn store_owned(order: &mut OrderMove, state: cm::CompanyMoveState) {
+    store_fields(order, &state);
+    order.route = Some(state.path);
+}
+
+fn store_fields(order: &mut OrderMove, state: &cm::CompanyMoveState) {
     order.target = (state.target_id != 0).then(|| state.target_id - 1);
     order.path_dest = vec2(state.path_destination_bits);
     order.destination = vec2(state.destination_bits);
@@ -769,9 +788,33 @@ fn store(order: &mut OrderMove, state: &cm::CompanyMoveState) {
     order.tries = state.tries;
     order.path.clear();
     order.path.extend(state.path.nodes.iter().map(|n| Waypoint { pos: vec2([n.words[0], n.words[1]]), dir: vec2([n.words[2], n.words[3]]) }));
-    order.route = Some(state.path.clone());
     order.formation_word = state.formation_word;
     order.start_time = f32::from_bits(state.start_time_bits);
+}
+
+#[test]
+fn regiment_transfers_complete_routes_and_rebuilds_shortened_routes() {
+    let mut order = OrderMove::default();
+    let mut fields = company(&order, 2);
+    fields.path.nodes = vec![
+        element::node_words(Vec2::X, Vec2::X, 1),
+        element::node_words(Vec2::Y, Vec2::Y, 2),
+    ];
+    fields.path.kind1_count = 1;
+    fields.path.kind2_count = 1;
+    fields.path.word18 = 17;
+    fields.path.dirty = true;
+    let ptr = fields.path.nodes.as_ptr();
+    let mut reference = OrderMove::default();
+    store(&mut reference, &fields);
+    store_owned(&mut order, fields);
+    assert_eq!(order.route, reference.route);
+    assert_eq!(route_view(&order).nodes.as_ptr(), ptr);
+    order.path.pop();
+    let shortened = route_view(&order);
+    assert_eq!(shortened.nodes.len(), 1);
+    assert_eq!(shortened.nodes[0], element::node_words(Vec2::X, Vec2::X, 1));
+    assert_eq!((shortened.kind1_count, shortened.kind2_count, shortened.word18), (1, 0, u32::MAX));
 }
 
 /// One regiment's world. Its Mind's stores stay in `world.books.minds` while a Move
@@ -853,7 +896,7 @@ impl Regiment<'_> {
             // The slot callbacks can rescale Move +0x2C through 0x520530.
             // Neither Think nor SetDestination changes that field directly.
             fields.speed_bits = order.speed.to_bits();
-            store(order, &fields);
+            store_owned(order, fields);
         }
         r
     }
@@ -913,7 +956,7 @@ impl Regiment<'_> {
         }
         for &id in &self.world.orgs[self.o as usize].members {
             if (refresh_all || !self.ms.actors.get(id as usize).is_some_and(|m| m.resting))
-                && let Some(c) = self.world.combat.actors.get_mut(id as usize)
+                && let Some(c) = self.world.combat.actors.row_mut(id as usize)
             {
                 c.reset_credit_snapshot();
             }
@@ -1045,7 +1088,7 @@ impl aa_mind::World for Regiment<'_> {
                 let extents = self.extents();
                 let mut fields = company(self.order(), 2);
                 cm::enter(&mut fields, extents, PC, self).map_err(err)?;
-                store(self.order(), &fields);
+                store_owned(self.order(), fields);
                 Ok(())
             }
             UNPACK => {
@@ -1182,7 +1225,7 @@ impl Regiment<'_> {
         let destination = bits(to);
         cm::set_destination(&mut fields, destination, extents, PC, self).map_err(err)?;
         fields.speed_bits = speed;
-        store(self.order(), &fields);
+        store_owned(self.order(), fields);
         let mv = self.state(MOVE)?;
         aa_mind::activate(mv, mode, a, self)
     }
@@ -2249,7 +2292,7 @@ pub(super) fn activate_to_actor(ms: &mut MovementState, world: &mut World, rules
         fields.target_id = target + 1;
         cm::set_destination(&mut fields, position, extents, PC, host).map_err(err)?;
         fields.speed_bits = speed;
-        store(host.order(), &fields);
+        store_owned(host.order(), fields);
         let mv = host.state(MOVE)?;
         aa_mind::activate(mv, 2, a, host)
     });
@@ -2399,7 +2442,8 @@ impl LeaderNode<'_, '_> {
             return;
         }
         let order = &mut self.host.ms.orgs[self.host.o as usize].order;
-        let mut route = owned_path(order);
+        let mut route = order.route.take().filter(|r| r.nodes.len() == order.path.len())
+            .unwrap_or_else(|| owned_path(order));
         aa_navigation::company_leader_node::remove_head(&mut route);
         if !order.path.is_empty() {
             order.path.remove(0);

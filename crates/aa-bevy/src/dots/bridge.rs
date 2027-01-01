@@ -6,7 +6,7 @@
 //! chunks, and updated materials/batches are transferred to the render thread.
 
 use crate::dots::buffers::{
-    compute_bounding_sphere, flags, mat_flags, pack_batch_offsets, DirtyRangeTracker, DotsVertex,
+    compute_bounding_sphere, flags, mat_flags, pack_batch_offsets, pack_batch_offsets_for_renderer, DirtyRangeTracker, DotsVertex,
     GpuBatchMeta, GpuInstance, GpuMaterial, MainPsoBucket, PackedBatchLayout, ShadowPsoBucket,
     NO_TEXTURE,
 };
@@ -14,7 +14,7 @@ use crate::look::OriginalMaterial;
 use bevy::asset::AssetId;
 use bevy::mesh::{Indices, VertexAttributeValues};
 use bevy::prelude::*;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// Handle to a geometry range packed into the DOTS shared mega-buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -33,6 +33,8 @@ pub struct DotsSlotId(pub u32);
 pub struct MeshEntry {
     pub base_vertex: i32,
     vertex_count: u32,
+    /// Across all materials, including hidden actors.
+    resident_slots: u32,
     pub first_index: u32,
     pub index_count: u32,
     pub bounds_center: [f32; 3],
@@ -65,6 +67,17 @@ struct BatchRecord {
     resident_count: u32,
     /// Stable slot in the sorted GPU batch array (updated when `batches_dirty`).
     gpu_batch_index: u32,
+}
+
+// PSO, texture, material, mesh, raw ID. The last component is a lookup
+// index only, as there is exactly one raw ID per (material, mesh).
+type BatchSortKey = (u32, u32, u32, u32, usize);
+
+impl BatchRecord {
+    fn sort_key(&self, raw: usize, materials: &[MaterialRecord]) -> BatchSortKey {
+        let mat = &materials[self.material_id.0 as usize];
+        (mat.pso_bucket as u32, mat.texture_index, self.material_id.0, self.mesh_id.0, raw)
+    }
 }
 
 /// Coalesced dirty slice of [`GpuInstance`]s extracted to the render world.
@@ -157,9 +170,11 @@ pub struct DotsSceneBridge {
     /// Material and geometry keys never change after registration. Animation
     /// changes resident counts much more often than it registers a new key.
     batch_order: Vec<usize>,
-    /// Last packed GPU batch table & layout (cached when `!batches_dirty`).
-    gpu_batches: Vec<GpuBatchMeta>,
-    batch_layout: PackedBatchLayout,
+    /// Maintain the sort order incrementally once animation history grows
+    /// large enough to compact. Empty batches stay out of this index.
+    live_order: Option<BTreeSet<BatchSortKey>>,
+    /// Counts can change without a batch entering or leaving the active set.
+    membership_changed: bool,
 
     /// Set when `clear_battle()` was called and render world needs to reset.
     pending_reset: bool,
@@ -195,8 +210,8 @@ impl Default for DotsSceneBridge {
             batch_by_key: HashMap::new(),
             batches_dirty: false,
             batch_order: Vec::new(),
-            gpu_batches: Vec::new(),
-            batch_layout: PackedBatchLayout::default(),
+            live_order: None,
+            membership_changed: false,
             pending_reset: false,
         };
         bridge.insert_builtin_shadow_only_material();
@@ -278,10 +293,10 @@ impl DotsSceneBridge {
         self.dirty.clear();
         self.batches.clear();
         self.batch_order.clear();
+        self.live_order = None;
         self.batch_by_key.clear();
         self.batches_dirty = true;
-        self.gpu_batches.clear();
-        self.batch_layout = PackedBatchLayout::default();
+        self.membership_changed = true;
         self.pending_reset = true;
     }
 
@@ -302,7 +317,7 @@ impl DotsSceneBridge {
         let Some(&id) = self.mesh_by_asset.get(&asset) else { return };
         // Keep an outstanding instance safe even if a caller retained only
         // its slot. Animated actor parts also hold their own strong handle.
-        if self.slot_mesh.iter().zip(&self.slot_alive).any(|(&m, &alive)| alive && m == id) {
+        if self.meshes[id.0 as usize].resident_slots != 0 {
             return;
         }
         self.mesh_by_asset.remove(&asset);
@@ -397,6 +412,7 @@ impl DotsSceneBridge {
             let end_index = first_index.checked_add(index_count)?;
             self.meshes.push(MeshEntry {
                 base_vertex: i32::try_from(base_vertex).ok()?,
+                resident_slots: 0,
                 vertex_count, first_index, index_count, bounds_center, bounds_radius,
             });
             self.next_vertex = end_vertex;
@@ -602,6 +618,36 @@ impl DotsSceneBridge {
         raw_idx
     }
 
+    fn attach_batch(&mut self, raw: u32) {
+        let batch = &mut self.batches[raw as usize];
+        if let Some(mesh) = self.meshes.get_mut(batch.mesh_id.0 as usize) {
+            mesh.resident_slots += 1;
+        }
+        batch.resident_count += 1;
+        if batch.resident_count == 1 {
+            self.membership_changed = true;
+            if let Some(order) = &mut self.live_order {
+                order.insert(batch.sort_key(raw as usize, &self.materials));
+            }
+        }
+        self.batches_dirty = true;
+    }
+
+    fn detach_batch(&mut self, raw: u32) {
+        let batch = &mut self.batches[raw as usize];
+        if let Some(mesh) = self.meshes.get_mut(batch.mesh_id.0 as usize) {
+            mesh.resident_slots -= 1;
+        }
+        batch.resident_count -= 1;
+        if batch.resident_count == 0 {
+            self.membership_changed = true;
+            if let Some(order) = &mut self.live_order {
+                order.remove(&batch.sort_key(raw as usize, &self.materials));
+            }
+        }
+        self.batches_dirty = true;
+    }
+
     /// Allocate a persistent instance slot (reusing freed slots via free-list).
     pub fn alloc_slot(
         &mut self,
@@ -611,12 +657,12 @@ impl DotsSceneBridge {
         inst_flags: u32,
     ) -> DotsSlotId {
         let raw_batch = self.get_or_create_raw_batch(mesh_id, material_id);
-        self.batches[raw_batch as usize].resident_count += 1;
-        self.batches_dirty = true;
+        self.attach_batch(raw_batch);
 
         let mesh = self.meshes.get(mesh_id.0 as usize).copied().unwrap_or(MeshEntry {
             base_vertex: 0,
             vertex_count: 0,
+            resident_slots: 0,
             first_index: 0,
             index_count: 0,
             bounds_center: [0.0; 3],
@@ -671,11 +717,7 @@ impl DotsSceneBridge {
             return;
         }
         self.slot_alive[i] = false;
-        let raw_batch = self.slot_raw_batch[i] as usize;
-        if let Some(b) = self.batches.get_mut(raw_batch) {
-            b.resident_count = b.resident_count.saturating_sub(1);
-            self.batches_dirty = true;
-        }
+        self.detach_batch(self.slot_raw_batch[i]);
         self.instances[i].flags = 0;
         self.instances[i].bounds_sphere[3] = 0.0;
         self.resident_count = self.resident_count.saturating_sub(1);
@@ -698,7 +740,9 @@ impl DotsSceneBridge {
         inst.world_row1 = r1;
         inst.world_row2 = r2;
         inst.bounds_sphere = GpuInstance::world_sphere(world_matrix, mesh.bounds_center, mesh.bounds_radius);
-        self.dirty.mark_dirty(slot.0);
+        if inst.flags & flags::VISIBLE != 0 {
+            self.dirty.mark_dirty(slot.0);
+        }
     }
 
     /// Switch an instance's mesh (e.g. 20 Hz animation frame switch). Value-checked.
@@ -708,13 +752,9 @@ impl DotsSceneBridge {
             return;
         }
         let mat_id = self.slot_material[i];
-        let old_raw = self.slot_raw_batch[i] as usize;
-        if let Some(b) = self.batches.get_mut(old_raw) {
-            b.resident_count = b.resident_count.saturating_sub(1);
-        }
+        self.detach_batch(self.slot_raw_batch[i]);
         let new_raw = self.get_or_create_raw_batch(mesh_id, mat_id);
-        self.batches[new_raw as usize].resident_count += 1;
-        self.batches_dirty = true;
+        self.attach_batch(new_raw);
 
         self.slot_mesh[i] = mesh_id;
         self.slot_raw_batch[i] = new_raw;
@@ -722,7 +762,9 @@ impl DotsSceneBridge {
         let inst = &mut self.instances[i];
         inst.batch_id = self.batches[new_raw as usize].gpu_batch_index;
         inst.bounds_sphere = GpuInstance::world_sphere(self.slot_matrix[i], mesh.bounds_center, mesh.bounds_radius);
-        self.dirty.mark_dirty(slot.0);
+        if inst.flags & flags::VISIBLE != 0 {
+            self.dirty.mark_dirty(slot.0);
+        }
     }
 
     /// Switch an instance's material (e.g. team capture, aspect skin, banner compose change). Value-checked.
@@ -732,20 +774,18 @@ impl DotsSceneBridge {
             return;
         }
         let mesh_id = self.slot_mesh[i];
-        let old_raw = self.slot_raw_batch[i] as usize;
-        if let Some(b) = self.batches.get_mut(old_raw) {
-            b.resident_count = b.resident_count.saturating_sub(1);
-        }
+        self.detach_batch(self.slot_raw_batch[i]);
         let new_raw = self.get_or_create_raw_batch(mesh_id, material_id);
-        self.batches[new_raw as usize].resident_count += 1;
-        self.batches_dirty = true;
+        self.attach_batch(new_raw);
 
         self.slot_material[i] = material_id;
         self.slot_raw_batch[i] = new_raw;
         let inst = &mut self.instances[i];
         inst.material_id = material_id.0;
         inst.batch_id = self.batches[new_raw as usize].gpu_batch_index;
-        self.dirty.mark_dirty(slot.0);
+        if inst.flags & flags::VISIBLE != 0 {
+            self.dirty.mark_dirty(slot.0);
+        }
     }
 
     /// Toggle visibility bit on an instance (fog of war, hangar, equipment hide). Value-checked.
@@ -774,8 +814,13 @@ impl DotsSceneBridge {
         if i >= self.slot_alive.len() || !self.slot_alive[i] || self.instances[i].flags == new_flags {
             return;
         }
-        self.instances[i].flags = new_flags;
-        self.dirty.mark_dirty(slot.0);
+        // Both cull paths reject hidden slots before looking up their batch.
+        // Keep CPU data current but defer hidden edits until a full slot upload
+        // on the next show. Never suppress the transition to hidden itself.
+        let old_flags = core::mem::replace(&mut self.instances[i].flags, new_flags);
+        if (old_flags | new_flags) & flags::VISIBLE != 0 {
+            self.dirty.mark_dirty(slot.0);
+        }
     }
 
     /// Update per-instance tint multiplier & `lirp` blend (`ActorTints`). Value-checked.
@@ -791,7 +836,9 @@ impl DotsSceneBridge {
         }
         inst.tint_mul = mul_rgba;
         inst.tint_lirp = lirp_rgba;
-        self.dirty.mark_dirty(slot.0);
+        if inst.flags & flags::VISIBLE != 0 {
+            self.dirty.mark_dirty(slot.0);
+        }
     }
 
     /// Update per-instance UV offset (e.g. tank tread scrolling). Value-checked.
@@ -807,40 +854,43 @@ impl DotsSceneBridge {
         }
         inst.extra[0] = uv_offset[0];
         inst.extra[1] = uv_offset[1];
-        self.dirty.mark_dirty(slot.0);
+        if inst.flags & flags::VISIBLE != 0 {
+            self.dirty.mark_dirty(slot.0);
+        }
     }
 
     /// Rebuild sorted GPU batch table when batch topology or resident counts changed.
     /// Sorting by `(pso_bucket, texture_index, material_id, mesh_id)` guarantees contiguous
     /// bucket and per-texture sub-ranges for both bindless MDI and non-bindless fallback!
-    fn rebuild_batches_if_dirty(&mut self) -> bool {
-        if !self.batches_dirty {
-            return false;
+    fn rebuild_batches_if_dirty(&mut self, per_texture: bool) -> Option<(Vec<GpuBatchMeta>, PackedBatchLayout)> {
+        if !core::mem::take(&mut self.batches_dirty) {
+            return None;
         }
-        self.batches_dirty = false;
+        let membership_changed = core::mem::take(&mut self.membership_changed);
 
         let registered = self.batches.len();
-        // Small tables keep stable indices. In a long battle visit only
-        // live slots, not the entire history of animation frames.
+        // Keep the same indices and ordering policy as small scenes. Once
+        // compacted, only insert/remove keys on zero-to-one and one-to-zero
+        // transitions. A pose change need not re-sort every active batch.
         let compact = registered > 512.max(self.resident_count as usize * 2);
-        if compact || self.batch_order.len() != registered {
-            self.batch_order.clear();
-            if compact {
-                self.batch_order.extend(self.slot_raw_batch.iter().zip(&self.slot_alive)
-                    .filter_map(|(&raw, &alive)| alive.then_some(raw as usize)));
-            } else {
-                self.batch_order.extend(0..registered);
+        if compact {
+            let entering = self.live_order.is_none();
+            let order = self.live_order.get_or_insert_with(|| {
+                self.batches.iter().enumerate()
+                    .filter(|(_, b)| b.resident_count > 0)
+                    .map(|(i, b)| b.sort_key(i, &self.materials))
+                    .collect()
+            });
+            if entering || membership_changed {
+                self.batch_order.clear();
+                self.batch_order.extend(order.iter().map(|key| key.4));
             }
+        } else if self.live_order.take().is_some() || self.batch_order.len() != registered {
+            self.batch_order.clear();
+            self.batch_order.extend(0..registered);
             let materials = &self.materials;
             let batches = &self.batches;
-            self.batch_order.sort_unstable_by_key(|&i| {
-                let b = batches[i];
-                let mat = &materials[b.material_id.0 as usize];
-                (mat.pso_bucket as u32, mat.texture_index, b.material_id.0, b.mesh_id.0)
-            });
-            if compact {
-                self.batch_order.dedup();
-            }
+            self.batch_order.sort_unstable_by_key(|&i| batches[i].sort_key(i, materials));
         }
 
         let capacity = self.batch_order.len();
@@ -879,20 +929,38 @@ impl DotsSceneBridge {
                 let want = self.batches[raw].gpu_batch_index;
                 if self.instances[i].batch_id != want {
                     self.instances[i].batch_id = want;
-                    self.dirty.mark_dirty(i as u32);
+                    if self.instances[i].flags & flags::VISIBLE != 0 {
+                        self.dirty.mark_dirty(i as u32);
+                    }
                 }
             }
         }
 
-        let layout = pack_batch_offsets(&mut gpu_batches, &resident_counts);
-        self.gpu_batches = gpu_batches;
-        self.batch_layout = layout;
-        true
+        let layout = if per_texture {
+            pack_batch_offsets(&mut gpu_batches, &resident_counts)
+        } else {
+            pack_batch_offsets_for_renderer(&mut gpu_batches, &resident_counts, false)
+        };
+        Some((gpu_batches, layout))
     }
 
     /// Consume pending dirty deltas for extraction into the RenderWorld.
     /// `need_cpu_fallback` is true only on backends lacking compute shaders (`DirectInstanced`).
     pub fn take_delta(&mut self, active: bool, need_cpu_fallback: bool) -> ExtractedDotsDelta {
+        self.take_render_delta(active, need_cpu_fallback, true)
+    }
+
+    pub(super) fn take_render_delta(&mut self, active: bool, need_cpu_fallback: bool, per_texture: bool) -> ExtractedDotsDelta {
+        self.extract_reusing(active, need_cpu_fallback, per_texture, Vec::new())
+    }
+
+    pub(super) fn extract_reusing(
+        &mut self,
+        active: bool,
+        need_cpu_fallback: bool,
+        per_texture: bool,
+        mut dirty_instances: Vec<DirtyInstanceSlice>,
+    ) -> ExtractedDotsDelta {
         let reset_scene = core::mem::take(&mut self.pending_reset);
         let pending_meshes = core::mem::take(&mut self.pending_meshes);
         let texture_table = if core::mem::take(&mut self.textures_dirty) {
@@ -906,31 +974,33 @@ impl DotsSceneBridge {
             None
         };
 
-        let batches_changed = self.rebuild_batches_if_dirty();
-        if batches_changed && crate::gpu_stats::is_enabled() {
+        // The renderer keeps the last table. Move a new snapshot directly
+        // through the delta instead of cloning the table on both sides.
+        self.batches_dirty |= reset_scene;
+        let batch_update = self.rebuild_batches_if_dirty(per_texture);
+        if let Some((batches, _)) = &batch_update
+            && crate::gpu_stats::is_enabled()
+        {
             static SAMPLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             if SAMPLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_multiple_of(512) {
                 info!("dots batches: {} cached, {} submitted, {} instances, {} meshes, {} reused",
-                    self.batches.len(), self.gpu_batches.len(), self.resident_count, self.meshes.len(), self.recycled);
+                    self.batches.len(), batches.len(), self.resident_count, self.meshes.len(), self.recycled);
             }
         }
-        let batch_update = if batches_changed || reset_scene {
-            Some((self.gpu_batches.clone(), self.batch_layout.clone()))
-        } else {
-            None
-        };
 
         let total_slots = self.instances.len() as u32;
-        // Coalesce dirty slots separated by <= 4 slots (512 bytes) to minimize `write_buffer` calls.
-        let ranges = self.dirty.take_ranges(total_slots, 4);
+        let mut ranges = self.dirty.take_ranges(total_slots, 4);
+        merge_fragmented_uploads(&mut ranges);
         let mut dirty_slot_count = 0u32;
-        let mut dirty_instances = Vec::with_capacity(ranges.len());
-        for (start, end) in ranges {
+        dirty_instances.resize_with(ranges.len(), || DirtyInstanceSlice {
+            start_slot: 0,
+            instances: Vec::new(),
+        });
+        for (slice, (start, end)) in dirty_instances.iter_mut().zip(ranges) {
             dirty_slot_count += end - start;
-            dirty_instances.push(DirtyInstanceSlice {
-                start_slot: start,
-                instances: self.instances[start as usize..end as usize].to_vec(),
-            });
+            slice.start_slot = start;
+            slice.instances.clear();
+            slice.instances.extend_from_slice(&self.instances[start as usize..end as usize]);
         }
 
         let fallback_all_instances = if active && need_cpu_fallback {
@@ -978,4 +1048,150 @@ fn evicted_poses_reuse_exact_ranges_only_after_the_last_instance_leaves() {
     scene.release_mesh(next);
     scene.clear_battle();
     assert!(scene.free_meshes.is_empty());
+}
+
+#[test]
+#[allow(deprecated)]
+fn compact_batch_keys_stay_unique_during_pose_changes_and_reactivation() {
+    let mut scene = DotsSceneBridge::default();
+    let mat = scene.shadow_only_material_id();
+    let register = |scene: &mut DotsSceneBridge| {
+        scene.register_mesh_raw(AssetId::invalid(), &[[0.0; 3]; 3], &[], &[], &[0, 1, 2]).unwrap()
+    };
+    let a = register(&mut scene);
+    let b = register(&mut scene);
+    let slots = (0..64).map(|_| scene.alloc_slot(a, mat, Mat4::IDENTITY, flags::SHADOW_HELPER)).collect::<Vec<_>>();
+    for _ in 0..520 {
+        let temp = register(&mut scene);
+        scene.set_mesh(slots[0], temp);
+    }
+    scene.set_mesh(slots[0], b);
+    let first = scene.take_render_delta(true, true, false);
+    let (batches, layout) = first.batch_update.unwrap();
+    assert_eq!(batches.len(), 2);
+    assert_eq!(batches[1].base_instance_offset, 63);
+    assert_eq!(layout.total_visible_capacity, 64);
+    assert!(layout.per_texture_main_runs.is_empty());
+    assert!(layout.per_texture_shadow_runs.is_empty());
+    // Count-only changes must refresh the reserved slice without reordering.
+    scene.set_mesh(slots[1], b);
+    let counts = scene.take_render_delta(true, true, false);
+    assert_eq!(counts.batch_update.unwrap().0[1].base_instance_offset, 62);
+    assert_eq!(counts.dirty_slot_count, 1);
+    for &slot in &slots {
+        scene.set_mesh(slot, b);
+    }
+    let merged = scene.take_delta(true, true);
+    assert!(merged.fallback_all_instances.unwrap().iter().all(|i| i.batch_id == 0));
+    assert_eq!(merged.batch_update.unwrap().0.len(), 1);
+    scene.set_mesh(slots[2], a);
+    let restored = scene.take_delta(true, true);
+    let instances = restored.fallback_all_instances.unwrap();
+    assert_eq!((instances[2].batch_id, instances[0].batch_id), (0, 1));
+    let (batches, layout) = restored.batch_update.unwrap();
+    assert_eq!(batches.len(), 2);
+    assert_eq!(batches[1].base_instance_offset, 1);
+    assert!(!layout.per_texture_shadow_runs.is_empty());
+}
+
+/// Each queue write allocates GPU staging memory. When animated actors
+/// interleave with idle ones, bridge short gaps from the authoritative CPU
+/// mirror. Bound overcopy per write saved and never span distant outliers.
+fn merge_fragmented_uploads(ranges: &mut Vec<(u32, u32)>) {
+    if ranges.len() <= 8 {
+        return;
+    }
+    let mut last = 0;
+    for next in 1..ranges.len() {
+        let (start, end) = ranges[next];
+        if start - ranges[last].1 <= 32 {
+            ranges[last].1 = end;
+        } else {
+            last += 1;
+            ranges[last] = (start, end);
+        }
+    }
+    ranges.truncate(last + 1);
+}
+
+#[test]
+fn fragmented_uploads_preserve_sparse_outliers() {
+    let mut ranges: Vec<_> = (0..12).map(|i| (16 * i, 16 * i + 2)).collect();
+    ranges.extend([(5000, 5002), (5100, 5101)]);
+    merge_fragmented_uploads(&mut ranges);
+    assert_eq!(ranges, [(0, 178), (5000, 5002), (5100, 5101)]);
+}
+
+#[test]
+#[allow(deprecated)]
+fn hidden_pose_changes_upload_on_show() {
+    let mut scene = DotsSceneBridge::default();
+    let mat = scene.shadow_only_material_id();
+    let mesh = scene.register_mesh_raw(AssetId::invalid(), &[[0.0; 3]; 3], &[], &[], &[0, 1, 2]).unwrap();
+    let slot = scene.alloc_slot(mesh, mat, Mat4::IDENTITY, flags::SHADOW_HELPER);
+    let initial = scene.take_delta(true, false);
+    scene.set_flags(slot, flags::SHADOW_HELPER & !flags::VISIBLE);
+    let hidden = scene.extract_reusing(true, false, true, initial.dirty_instances);
+    assert_eq!(hidden.dirty_instances[0].instances[0].flags & flags::VISIBLE, 0);
+    scene.set_transform(slot, Mat4::from_translation(Vec3::X));
+    scene.set_tint(slot, [0.5; 4], [0.25; 4]);
+    scene.set_uv_offset(slot, [0.1, 0.2]);
+    assert!(scene.take_delta(true, false).dirty_instances.is_empty());
+    scene.set_visible(slot, true);
+    let show = scene.extract_reusing(true, true, true, hidden.dirty_instances);
+    let uploaded = &show.dirty_instances[0].instances[0];
+    assert_eq!(uploaded.world_row0[3], 1.0);
+    assert_eq!(uploaded.tint_mul, [0.5; 4]);
+    assert_eq!(uploaded.extra[..2], [0.1, 0.2]);
+    assert_eq!(uploaded.flags, flags::SHADOW_HELPER);
+    assert_eq!(uploaded.world_row0, show.fallback_all_instances.unwrap()[0].world_row0);
+}
+
+#[test]
+#[allow(deprecated)]
+fn compact_batch_order_survives_growth_slot_reuse_and_scene_reset() {
+    let mut scene = DotsSceneBridge::default();
+    let mat = scene.shadow_only_material_id();
+    let mut register = || scene.register_mesh_raw(AssetId::invalid(), &[[0.0; 3]; 3], &[], &[], &[0, 1, 2]).unwrap();
+    let meshes: Vec<_> = (0..520).map(|_| register()).collect();
+    let slot = scene.alloc_slot(meshes[0], mat, Mat4::IDENTITY, flags::ACTOR_DEFAULT);
+    for &mesh in &meshes[1..] {
+        scene.set_mesh(slot, mesh);
+    }
+    assert_eq!(scene.take_delta(true, false).batch_update.unwrap().0.len(), 1);
+    assert_eq!(scene.meshes[0].resident_slots, 0);
+    assert_eq!(scene.meshes[519].resident_slots, 1);
+    let slots: Vec<_> = (0..260)
+        .map(|_| scene.alloc_slot(meshes[0], mat, Mat4::IDENTITY, 0))
+        .collect();
+    assert_eq!(scene.take_delta(true, false).batch_update.unwrap().0.len(), 520);
+    assert_eq!(scene.meshes[0].resident_slots, 260);
+    for id in slots {
+        scene.free_slot(id);
+    }
+    assert_eq!(scene.take_delta(true, false).batch_update.unwrap().0.len(), 1);
+    let reused = scene.alloc_slot(meshes[1], mat, Mat4::IDENTITY, flags::ACTOR_DEFAULT);
+    let delta = scene.take_delta(true, true);
+    let instances = delta.fallback_all_instances.unwrap();
+    assert_eq!(instances[reused.0 as usize].batch_id, 0);
+    assert_eq!(instances[slot.0 as usize].batch_id, 1);
+    scene.clear_battle();
+    assert!(scene.live_order.is_none());
+}
+
+#[test]
+fn repeated_texture_pairs_do_not_consume_more_bindings() {
+    let mut scene = DotsSceneBridge::default();
+    let diffuse: Handle<Image> = bevy::asset::uuid_handle!("0837dd73-d07b-4f9d-b2ab-5791f4be1727");
+    let detail: Handle<Image> = bevy::asset::uuid_handle!("f377ccb1-6db1-44c4-8743-42230fc3a617");
+    for _ in 0..=super::buffers::MAX_BINDLESS_TEXTURES {
+        assert_eq!(scene.register_texture(Some(diffuse.id()), None), 0);
+        assert_eq!(scene.register_texture(Some(diffuse.id()), Some(diffuse.id())), 0);
+        assert_eq!(scene.register_texture(Some(diffuse.id()), Some(detail.id())), 1);
+    }
+    assert_eq!(scene.take_delta(true, false).texture_table.unwrap().len(), 2);
+    assert_eq!(scene.register_texture(Some(diffuse.id()), None), 0);
+    assert!(scene.take_delta(true, false).texture_table.is_none());
+    scene.clear_battle();
+    assert_eq!(scene.register_texture(Some(diffuse.id()), Some(detail.id())), 0);
 }

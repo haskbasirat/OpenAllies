@@ -21,6 +21,7 @@
 //! `GreyUiMaterial` (`ui_grey.wesl`, the Direct3D stages of `0x742CC0` /
 //! `0x742630`).
 use super::glyphs::{GlyphAtlas, PAGE};
+use super::modern::{CURSOR_LAYER, CursorCamera};
 use super::tex::{Key, UiTextures, Variant};
 use super::video::VideoPlayer;
 use aa_ui::draw::{Address, Blend, DrawKind, DrawList};
@@ -98,6 +99,42 @@ pub fn legacy_viewport(window: [u32; 2], aspect: crate::visual_settings::LegacyH
 
 #[derive(Component)]
 pub struct UiCamera;
+
+/// Run after both normal and interpolated frames have updated the overlay
+/// sprites. The legacy camera also owns the black clear outside a battle.
+/// Keep the two Modern UI target cameras and their hit testing untouched.
+pub(super) fn gate_overlay_cameras(
+    state: Option<Res<State<crate::session::AppState>>>,
+    draw: Option<Res<UiDraw>>,
+    battlefield: Query<&Camera, (With<crate::camera::RtsCamera>, Without<UiCamera>, Without<CursorCamera>)>,
+    content: Query<(&RenderLayers, &Visibility), Or<(With<Mesh2d>, With<Sprite>)>>,
+    mut overlays: Query<(&mut Camera, Has<UiCamera>), Or<(With<UiCamera>, With<CursorCamera>)>>,
+) {
+    let mut legacy = !state.is_some_and(|s| *s.get() == crate::session::AppState::Battle)
+        || !draw.is_some_and(|d| d.hide_legacy_batches)
+        || !battlefield.iter().any(|camera| camera.is_active);
+    let mut cursor = false;
+    let legacy_layer = RenderLayers::layer(UI_LAYER);
+    let cursor_layer = RenderLayers::layer(CURSOR_LAYER);
+    for (layers, visibility) in &content {
+        // ViewVisibility reflects the last active camera. Waiting for it
+        // here would prevent a hidden layer from ever waking up again.
+        if *visibility == Visibility::Hidden {
+            continue;
+        }
+        legacy |= layers.intersects(&legacy_layer);
+        cursor |= layers.intersects(&cursor_layer);
+        if legacy && cursor {
+            break;
+        }
+    }
+    for (mut camera, is_legacy) in &mut overlays {
+        let want = if is_legacy { legacy } else { cursor };
+        if camera.is_active != want {
+            camera.is_active = want;
+        }
+    }
+}
 
 #[derive(Component)]
 pub struct UiBatch;
@@ -894,6 +931,49 @@ pub fn paint(
 #[cfg(test)]
 mod batch_tests {
     use super::*;
+
+    #[test]
+    fn only_empty_overlay_cameras_sleep_and_visible_layers_wake_in_the_same_frame() {
+        use crate::session::AppState;
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        world.insert_resource(State::new(AppState::Battle));
+        world.insert_resource(UiDraw { hide_legacy_batches: true, ..default() });
+        let legacy = world.spawn((Camera2d, UiCamera)).id();
+        let cursor = world.spawn((Camera2d, CursorCamera)).id();
+        let hud = world.spawn((Camera2d, super::super::modern::ModernUiCamera)).id();
+        let indicator = world.spawn((Sprite::default(), RenderLayers::layer(UI_LAYER), Visibility::Hidden)).id();
+        let mouse = world.spawn((Mesh2d::default(), RenderLayers::layer(CURSOR_LAYER), Visibility::Hidden)).id();
+        let check = |world: &mut World, expected: [bool; 3]| {
+            world.run_system_once(gate_overlay_cameras).unwrap();
+            let active = [legacy, cursor, hud].map(|e| world.get::<Camera>(e).unwrap().is_active);
+            assert_eq!(active, expected);
+        };
+        // A missing battle camera still needs the legacy black clear.
+        check(&mut world, [true, false, true]);
+        let scene = world.spawn((Camera3d::default(), crate::camera::RtsCamera {
+            focus: Vec3::ZERO, home: Vec3::ZERO, yaw: 0., pitch: 0., distance: 42.,
+            min: Vec2::ZERO, max: Vec2::splat(1024.),
+        })).id();
+        check(&mut world, [false, false, true]);
+        world.entity_mut(indicator).insert(Visibility::Inherited);
+        check(&mut world, [true, false, true]);
+        world.entity_mut(mouse).insert(Visibility::Visible);
+        check(&mut world, [true, true, true]);
+        world.entity_mut(indicator).insert(Visibility::Hidden);
+        check(&mut world, [false, true, true]);
+        world.entity_mut(mouse).insert(RenderLayers::layer(UI_LAYER));
+        check(&mut world, [true, false, true]);
+        world.entity_mut(mouse).insert(Visibility::Hidden);
+        world.resource_mut::<UiDraw>().hide_legacy_batches = false;
+        check(&mut world, [true, false, true]);
+        world.resource_mut::<UiDraw>().hide_legacy_batches = true;
+        world.get_mut::<Camera>(scene).unwrap().is_active = false;
+        check(&mut world, [true, false, true]);
+        world.get_mut::<Camera>(scene).unwrap().is_active = true;
+        world.insert_resource(State::new(AppState::Menu));
+        check(&mut world, [true, false, true]);
+    }
 
     #[test]
     fn coalesces_non_overlapping_batches_and_preserves_overlap_and_barriers() {

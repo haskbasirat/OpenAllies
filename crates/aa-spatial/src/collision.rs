@@ -2,7 +2,7 @@
 //! and the point/circle/box versus circle branch of 46EF30. Shape data is native
 //! gameplay geometry, never inferred from the rendered mesh. Required world
 //! callbacks can mutate descriptors and actors; later reads preserve native order.
-use aa_numeric::{Binary, Precision};
+use aa_numeric::{Binary, Fast, Precision};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
@@ -112,10 +112,10 @@ pub trait World {
     fn outer_actor(&mut self, actor: u32, descriptor: &mut Descriptor) -> Result<Option<u32>>;
     fn blocking_shape(&mut self, actor: u32, descriptor: Option<&mut Descriptor>) -> Result<Shape>;
 }
-fn b(bits: u32) -> Result<Binary> {
-    Ok(Binary::from_f32_bits(bits)?)
+fn b(bits: u32) -> Result<Fast> {
+    Ok(Fast::from_f32_bits(bits)?)
 }
-fn stored(value: Binary) -> Result<Binary> {
+fn stored(value: Fast) -> Result<Fast> {
     b(value.store_f32()?)
 }
 
@@ -177,13 +177,13 @@ pub fn probe(grid: &Grid, cell: [i32; 2], precision: Precision) -> Result<Probe>
     if size.is_zero() || size.is_negative_nonzero() {
         return Err(Error::Grid);
     }
-    let radius_bits = Binary::from_i32(size.truncate_i32()?)
+    let radius_bits = Fast::from_i32(size.truncate_i32()?)
         .mul(&b(0x3e80_0000)?, precision)?
         .store_f32()?;
     let half = stored(size.mul(&b(0x3f00_0000)?, precision)?)?;
     let mut position = [0; 2];
     for (out, coordinate) in position.iter_mut().zip(cell) {
-        *out = Binary::from_i32(coordinate.wrapping_shl(grid.coordinate_shift & 31))
+        *out = Fast::from_i32(coordinate.wrapping_shl(grid.coordinate_shift & 31))
             .add(&half, precision)?
             .store_f32()?;
     }
@@ -218,7 +218,7 @@ pub fn overlaps(shape: &Shape, actor: &Actor, probe: &Probe, p: Precision) -> Re
     let fy = b(actor.facing[1])?;
     let x = stored(dx.mul(&fy, p)?.sub(&dy.mul(&fx, p)?, p)?)?;
     let y = stored(dy.mul(&fy, p)?.add(&dx.mul(&fx, p)?, p)?)?;
-    let outside = |value: Binary, min: u32, max: u32| -> Result<Option<Binary>> {
+    let outside = |value: Fast, min: u32, max: u32| -> Result<Option<Fast>> {
         let lo = b(min)?;
         let hi = b(max)?;
         if value.compare(&lo) == Ordering::Less {

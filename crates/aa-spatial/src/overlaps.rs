@@ -10,9 +10,9 @@ use crate::{
     geometry::{Placement, TileRect, tile_rectangle},
     index::{ActorKey, SpatialIndex},
     index_world::CollisionView,
-    query::{PreparedQuery, QueryGeometry, QueryPolicy, clear, mark},
+    query::{PreparedQuery, QueryGeometry, QueryPolicy, clear},
 };
-use aa_numeric::Binary;
+use aa_numeric::Fast;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
@@ -31,13 +31,13 @@ pub struct OverlapEntry {
 /// `0x554dd0` start cell: the query position's cell when `0 <= x < extent`
 /// on both axes (ordered), otherwise the tile rectangle minimum.
 fn start_cell(geometry: &QueryGeometry, index: &SpatialIndex, placement: &Placement, rect: TileRect) -> Result<[i32; 2]> {
-    let zero = Binary::from_i32(0);
+    let zero = Fast::from_i32(0);
     let shift = index.grid().coordinate_shift & 31;
     let mut cell = [0; 2];
     for (axis, slot) in cell.iter_mut().enumerate() {
-        let value = Binary::from_f32_bits(placement.position[axis])?;
+        let value = Fast::from_f32_bits(placement.position[axis])?;
         if value.compare(&zero) == Ordering::Less
-            || value.compare(&Binary::from_f32_bits(geometry.extent_bits[axis])?) != Ordering::Less
+            || value.compare(&Fast::from_f32_bits(geometry.extent_bits[axis])?) != Ordering::Less
         {
             return Ok(rect.min);
         }
@@ -121,14 +121,15 @@ fn collect<P: QueryPolicy>(
         let mut cursor = index.tile(cell)?.first_node;
         while let Some(node) = cursor {
             let actor = index.node(node)?.actor;
-            if !mark(index, head, actor)?
-                && (!flag10_only || index.member(actor)?.actor.flags & (1 << 10) != 0)
+            if let Some(member) = index.mark_member(head, actor)?
+                && (!flag10_only || member.actor.flags & (1 << 10) != 0)
                 && !collision::excluded(actor, &mut query.descriptor, &mut CollisionView { index, policy })
                     .map_err(world_error)?
             {
-                let placement = index.member(actor)?.placement(true);
+                let member = index.member(actor)?;
+                let placement = member.placement(true);
                 if crate::shape_overlap::overlaps(&query.placement, &placement, p)? {
-                    found.push(index.member(actor)?.reference);
+                    found.push(member.reference);
                 }
             }
             cursor = index.node(node)?.next;
@@ -161,20 +162,49 @@ pub fn refresh_overlaps<P: QueryPolicy>(
     if flags & (1 << 29) != 0 || !eligible(index, policy)? || flags & (1 << 10) == 0 {
         return Ok(false);
     }
-    let now = Binary::from_f32_bits(world_time_bits)?;
-    let mut kept = Vec::with_capacity(entries.len());
-    for entry in entries.iter() {
-        if now.compare(&Binary::from_f32_bits(entry.expiry_bits)?) == Ordering::Less {
-            kept.push(*entry);
-        }
-    }
-    *entries = kept;
+    retain_live(entries, world_time_bits)?;
     let mut query = crate::actor_context::prepare(index, actor, false, policy)?;
     let found = all_overlaps(index, geometry, &mut query, true, policy)?;
-    for reference in found {
-        entries.insert(0, OverlapEntry { reference, expiry_bits: 0 });
-    }
+    prepend_hits(entries, found);
     Ok(true)
+}
+
+fn retain_live(entries: &mut Vec<OverlapEntry>, time: u32) -> Result<()> {
+    // Validate the entire list before removing anything. A bad expiry at
+    // the end must leave even the already-expired prefix untouched.
+    Fast::from_f32_bits(time)?;
+    for entry in entries.iter() {
+        Fast::from_f32_bits(entry.expiry_bits)?;
+    }
+    let now = f32::from_bits(time);
+    entries.retain(|e| now < f32::from_bits(e.expiry_bits));
+    Ok(())
+}
+
+fn prepend_hits(entries: &mut Vec<OverlapEntry>, found: Vec<u32>) {
+    if found.is_empty() {
+        return;
+    }
+    // Successive prepends reverse discovery order. Move the old entries
+    // once, without disturbing their order or merging repeated references.
+    let count = found.len();
+    entries.extend(found.into_iter().rev().map(|reference| OverlapEntry { reference, expiry_bits: 0 }));
+    entries.rotate_right(count);
+}
+
+#[test]
+fn expiration_and_prepend_preserve_order_and_invalid_input_is_atomic() {
+    let entry = |reference, time: f32| OverlapEntry { reference, expiry_bits: time.to_bits() };
+    let mut entries = vec![entry(1, -0.), entry(2, 1.), entry(3, 0.), entry(4, 3.), entry(5, f32::NAN)];
+    let original = entries.clone();
+    assert!(retain_live(&mut entries, 0).is_err());
+    assert_eq!(entries, original);
+    entries.pop();
+    retain_live(&mut entries, 0).unwrap();
+    prepend_hits(&mut entries, vec![8, 2, 7]);
+    assert_eq!(entries, [entry(7, 0.), entry(2, 0.), entry(8, 0.), entry(2, 1.), entry(4, 3.)]);
+    retain_live(&mut entries, 1f32.to_bits()).unwrap();
+    assert_eq!(entries, [entry(4, 3.)]);
 }
 
 #[cfg(test)]

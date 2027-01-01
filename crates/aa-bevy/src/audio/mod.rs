@@ -620,6 +620,8 @@ fn voices(battle: Option<Res<Battle>>, data: Option<Res<FxData>>, front: Option<
             }
         }
     }
+    // A worker may have drained the previous queue before fresh input arrived.
+    seen.0 = seen.0.saturating_sub(battle.consumed_by_worker());
     if battle.pending.len() < seen.0 {
         seen.0 = 0;
     }

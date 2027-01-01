@@ -63,10 +63,20 @@ pub(super) fn supply_mask(b: &Battle) -> u16 {
 
 /// Union before tracing the outline, so adjacent friendly providers do not
 /// draw a seam across the shared network.
+#[cfg(test)]
 pub fn supply_tiles(b: &Battle) -> Vec<bool> {
+    let mut tiles = Vec::new();
+    fill_supply_tiles(b, supply_mask(b), &mut tiles);
+    tiles
+}
+
+pub(super) fn fill_supply_tiles(b: &Battle, mask: u16, inside: &mut Vec<bool>) {
     let m = &b.world.map;
-    let mut inside = vec![false; (m.width * m.height) as usize];
-    let mask = supply_mask(b);
+    inside.clear();
+    inside.resize((m.width * m.height) as usize, false);
+    if mask == 0 {
+        return;
+    }
     for (i, z) in b.world.books.zones.iter().enumerate() {
         if z.kingdom >= aa_play::zones::KINGDOM_BITS || mask & (1u16 << z.kingdom) == 0 {
             continue;
@@ -77,7 +87,6 @@ pub fn supply_tiles(b: &Battle) -> Vec<bool> {
             }
         }
     }
-    inside
 }
 
 /// The border segments between neighbouring map tiles of different
@@ -107,11 +116,22 @@ pub fn segments(width: u32, height: u32, inside: &[bool]) -> Vec<(IVec2, IVec2)>
 /// The segments chained into polylines (`0x72CC10` / `0x72C9F0`): closed
 /// loops where they close, open chains where they end at the map edge.
 fn chains(segs: &[(IVec2, IVec2)]) -> Vec<(Vec<IVec2>, bool)> {
-    let mut from: HashMap<IVec2, Vec<usize>> = HashMap::new();
-    let mut to: HashMap<IVec2, Vec<usize>> = HashMap::new();
+    // The four adjacent tiles can make at most two incoming and two
+    // outgoing edges, even at a checkerboard corner. Keep insertion order
+    // for the same tie-breaking without allocating a vector per endpoint.
+    #[derive(Default)]
+    struct Corner {
+        incoming: [Option<usize>; 2],
+        outgoing: [Option<usize>; 2],
+    }
+    let mut corners = HashMap::<IVec2, Corner>::with_capacity(segs.len());
     for (i, (a, b)) in segs.iter().enumerate() {
-        from.entry(*a).or_default().push(i);
-        to.entry(*b).or_default().push(i);
+        let out = &mut corners.entry(*a).or_default().outgoing;
+        let slot = usize::from(out[0].is_some());
+        out[slot] = Some(i);
+        let incoming = &mut corners.entry(*b).or_default().incoming;
+        let slot = usize::from(incoming[0].is_some());
+        incoming[slot] = Some(i);
     }
     let mut used = vec![false; segs.len()];
     let mut out = Vec::new();
@@ -122,7 +142,7 @@ fn chains(segs: &[(IVec2, IVec2)]) -> Vec<(Vec<IVec2>, bool)> {
         // back to the start of an open chain (a loop comes back to s)
         let mut first = s;
         for _ in 0..segs.len() {
-            let prev = to.get(&segs[first].0).and_then(|l| l.iter().copied().find(|&j| !used[j] && j != first));
+            let prev = corners[&segs[first].0].incoming.into_iter().flatten().find(|&j| !used[j] && j != first);
             match prev {
                 Some(p) if p != s => first = p,
                 _ => break,
@@ -142,11 +162,9 @@ fn chains(segs: &[(IVec2, IVec2)]) -> Vec<(Vec<IVec2>, bool)> {
             pts.push(b);
             // the next segment from b; at a corner with two, the left turn
             let dir = b - a;
-            let next = from.get(&b).and_then(|list| {
-                list.iter().copied().filter(|&j| !used[j]).max_by_key(|&j| {
-                    let d = segs[j].1 - segs[j].0;
-                    (dir.x * d.y - dir.y * d.x, dir.x * d.x + dir.y * d.y)
-                })
+            let next = corners[&b].outgoing.into_iter().flatten().filter(|&j| !used[j]).max_by_key(|&j| {
+                let d = segs[j].1 - segs[j].0;
+                (dir.x * d.y - dir.y * d.x, dir.x * d.x + dir.y * d.y)
             });
             match next {
                 Some(n) => cur = n,
@@ -215,8 +233,8 @@ fn smooth(points: &[Vec3], closed: bool) -> Vec<Vec3> {
             points[i.clamp(0, n - 1) as usize]
         }
     };
-    let mut out = Vec::new();
     let spans = if closed { n } else { n + 1 };
+    let mut out = Vec::with_capacity(spans as usize * 2 + usize::from(!closed));
     for k in 1..=spans {
         let i = k - 1;
         let (p0, p1, p2, p3) = (get(i - 2), get(i - 1), get(i), get(i + 1));
@@ -241,6 +259,7 @@ pub struct ZoneBorder {
     entity: Option<Entity>,
     material: Option<Handle<StandardMaterial>>,
     tiles: Vec<bool>,
+    scratch: Vec<bool>,
     checked_at: Option<f32>,
     mask: u16,
     /// Map id the ribbon was built for.
@@ -362,13 +381,9 @@ fn ribbon_mesh(b: &Battle, inside: &[bool], width: f32, ground: &dyn Fn(f32, f32
     }
     let (mut pos, mut uv, mut idx) = (Vec::<[f32; 3]>::new(), Vec::<[f32; 2]>::new(), Vec::<u32>::new());
     for (chain, closed) in chains(&segs) {
-        let control: Vec<Vec3> = chain
-            .iter()
-            .map(|c| {
-                let p = Vec2::new(c.x as f32 * cs, c.y as f32 * cs);
-                Vec3::new(p.x, p.y, m.height_at(p) + HEIGHT_BIAS)
-            })
-            .collect();
+        // The spline treats each axis independently. Heights are replaced
+        // at the smoothed positions below, so only sample terrain there.
+        let control: Vec<Vec3> = chain.iter().map(|c| Vec3::new(c.x as f32 * cs, c.y as f32 * cs, 0.0)).collect();
         // the smoothed points stand on the ground (+ the bias): the spline
         // of the corner heights would cut into convex slopes, which our
         // depth-tested terrain then hides (the original's line runs
@@ -484,8 +499,9 @@ pub fn update(
     }
     state.mask = mask;
     state.checked_at = Some(now);
-    let tiles = supply_tiles(&b);
-    if !new_map && !ground_changed && tiles == state.tiles {
+    let state = &mut *state;
+    fill_supply_tiles(&b, mask, &mut state.scratch);
+    if !new_map && !ground_changed && state.scratch == state.tiles {
         return;
     }
     state.ground_changes = changes;
@@ -496,8 +512,8 @@ pub fn update(
         Some(g) => (g.0)(x, z),
         None => map.height_at(Vec2::new(x, -z)),
     };
-    let mesh = ribbon_mesh(&b, &tiles, looks.width, &height);
-    state.tiles = tiles;
+    let mesh = ribbon_mesh(&b, &state.scratch, looks.width, &height);
+    std::mem::swap(&mut state.tiles, &mut state.scratch);
     if let Some(e) = state.entity.take() {
         commands.entity(e).despawn();
     }
@@ -555,6 +571,23 @@ pub(super) fn supply_fixture() -> Battle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkerboard_corners_keep_distinct_loops_and_each_edge_once() {
+        let mut inside = [false; 16];
+        inside[5] = true;
+        inside[10] = true;
+        let edges = segments(4, 4, &inside);
+        let loops = chains(&edges);
+        assert_eq!(loops.len(), 2);
+        for (pts, closed) in loops {
+            assert!(closed);
+            assert_eq!(pts.len(), 4);
+            for (&p, &q) in pts.iter().zip(pts.iter().cycle().skip(1)) {
+                assert!(edges.contains(&(p, q)));
+            }
+        }
+    }
 
     #[test]
     fn friendly_supply_joins_overlaps_and_remote_allied_zones_for_both_seats() {

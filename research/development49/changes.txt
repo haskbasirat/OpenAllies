@@ -1,0 +1,6 @@
+Large battles share more work across CPU cores. In our 15-minute Southern Europe test, average FPS rose from 68.2 to 396.3 and game speed averaged 400%.
+The mouse responds during busy frames. Quick drags use the release point and the Modern camera stops when you let go.
+Units, turrets, shadows and banners move more smoothly between simulation updates. Large battles spend less time preparing the minimap and drawing the scene.
+The Modern minimap shows individual soldiers and vehicles as coloured dots.
+Truck placement checks the route, terrain and building footprint. In new single-player Custom Games, your truck can unpack if it stops within half a metre of a valid site.
+Live gameplay speed remains capped at 400%. Performance depends on the battle and your PC.

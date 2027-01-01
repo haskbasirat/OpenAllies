@@ -24,7 +24,7 @@ use crate::{
     x87::{n, num, store},
 };
 use aa_numeric::{
-    Binary, Precision,
+    Binary, Fast, Precision,
     crt_pow::{CrtEnvironment, ci_pow},
 };
 use std::cmp::Ordering;
@@ -268,8 +268,8 @@ pub fn swap_value(
             }
         }
     }
-    let v = priority_with_actors(world, s, goal, gained, lost, p)?;
-    num(v.sub(&n(s.ctl.goal(goal)?.current)?, p))
+    let v = priority_register(world, s, goal, gained, lost, p)?;
+    Ok(num(v.sub(&num(Fast::from_f32_bits(s.ctl.goal(goal)?.current))?, p))?.to_binary())
 }
 
 /// Complete `7A5020` [+28]: value of adding `actor`.
@@ -290,8 +290,8 @@ pub fn value(
     if world.category(s, goal)? == NO_CATEGORY {
         return Ok(Binary::from_i32(0));
     }
-    let v = priority_with_actors(world, s, goal, actor, None, p)?;
-    num(v.sub(&n(s.ctl.goal(goal)?.current)?, p))
+    let v = priority_register(world, s, goal, actor, None, p)?;
+    Ok(num(v.sub(&num(Fast::from_f32_bits(s.ctl.goal(goal)?.current))?, p))?.to_binary())
 }
 
 /// Complete `7A5080` [+2C]: value of keeping `actor`.
@@ -312,8 +312,8 @@ pub fn held_value(
         return Ok(Binary::from_i32(0));
     }
     let current = s.ctl.goal(goal)?.current;
-    let v = priority_with_actors(world, s, goal, None, actor, p)?;
-    num(n(current)?.sub(&v, p))
+    let v = priority_register(world, s, goal, None, actor, p)?;
+    Ok(num(num(Fast::from_f32_bits(current))?.sub(&v, p))?.to_binary())
 }
 
 /// The refresh tail shared by `7A6930`/`7A6A90`: when `+38 > 0`, current =
@@ -329,7 +329,7 @@ fn refresh(
 ) -> Result<()> {
     if host(s.ctl.goal(goal)?.base) > 0.0 {
         let current = if world.affordable(s, goal, res, false)? {
-            store(priority_with_actors(world, s, goal, None, None, p)?)?
+            num(priority_register(world, s, goal, None, None, p)?.store_f32())?
         } else {
             0
         };
@@ -362,10 +362,8 @@ pub fn add_actor(
         let n_before = count(s, goal)?;
         let location = world.location(s, goal)?;
         let t = world.travel_time(s, id, location)?;
-        let total = num(Binary::from_i32(n_before).mul(&n(travel(s, goal)?)?, p))?;
-        let total = num(t.add(&total, p))?;
-        let average = num(total.div(&Binary::from_i32(n_before.wrapping_add(1)), p))?;
-        set_travel(s, goal, store(average)?)?;
+        let average = added_average(travel(s, goal)?, n_before, &t, n_before.wrapping_add(1), p)?;
+        set_travel(s, goal, average)?;
     }
     let list = s.roster.goal_list_mut(goal)?;
     list.count += 1;
@@ -475,7 +473,7 @@ pub fn reevaluate(
     s.ctl.goal_mut(goal)?.current = base;
     if host(base) > 0.0 {
         let current = if world.affordable(s, goal, res, false)? {
-            store(priority_with_actors(world, s, goal, None, None, p)?)?
+            num(priority_register(world, s, goal, None, None, p)?.store_f32())?
         } else {
             0
         };
@@ -528,7 +526,24 @@ pub fn priority_with_actors(
     remove: Option<ActorId>,
     p: Precision,
 ) -> Result<Binary> {
-    let mut v = store(world.priority_hook(s, goal, add, remove)?)?;
+    Ok(priority_register(world, s, goal, add, remove, p)?.to_binary())
+}
+
+// Keep the weighted priority in a register through the caller's subtraction.
+// Binary is still used at public and world callback boundaries.
+fn priority_register(
+    world: &mut impl GoalBaseWorld,
+    s: &mut State<'_>,
+    goal: GoalId,
+    add: Option<ActorId>,
+    remove: Option<ActorId>,
+    p: Precision,
+) -> Result<Fast> {
+    let raw = world.priority_hook(s, goal, add, remove)?;
+    let mut v = match Fast::from_binary(&raw) {
+        Some(value) => num(value.store_f32())?,
+        None => store(raw)?,
+    };
     let goal_type = world.goal_type(s, goal)?;
     if let Some(modifiers) = world.modifiers(s, goal_type)? {
         let mut sum = 0_u32;
@@ -553,8 +568,7 @@ pub fn priority_with_actors(
                 node = s.roster.goal_list(goal)?.next(at);
             }
         }
-        let adjusted = num(n(sum)?.add(&n(v)?, p))?;
-        v = store(num(adjusted.mul(&n(product)?, p))?)?;
+        v = adjusted_priority(v, sum, product, p)?;
     }
     let mut hypothetical = travel(s, goal)?;
     if let Some(a) = add
@@ -564,10 +578,9 @@ pub fn priority_with_actors(
         let n_before = count(s, goal)?;
         let location = world.location(s, goal)?;
         let t = world.travel_time(s, a, location)?;
-        let total = num(Binary::from_i32(n_before).mul(&n(travel(s, goal)?)?, p))?;
+        let average = travel(s, goal)?;
         let n_after = count(s, goal)?.wrapping_add(1);
-        let total = num(t.add(&total, p))?;
-        hypothetical = store(num(total.div(&Binary::from_i32(n_after), p))?)?;
+        hypothetical = added_average(average, n_before, &t, n_after, p)?;
     }
     if let Some(r) = remove
         && !world.actor_dead(s, r)?
@@ -587,8 +600,30 @@ pub fn priority_with_actors(
             hypothetical = 0;
         }
     }
-    let weight = travel_weight(world, s, hypothetical, p)?;
-    num(weight.mul(&n(v)?, p))
+    let weight = travel_factor(world.travel_weighting(s)?, hypothetical, p)?;
+    let priority = num(Fast::from_f32_bits(v))?;
+    num(weight.mul(&priority, p))
+}
+
+// Keep the original precision and store points. Fast represents the same
+// x87 register values without allocating arbitrary-precision intermediates.
+fn adjusted_priority(value: u32, sum: u32, product: u32, p: Precision) -> Result<u32> {
+    let added = num(num(Fast::from_f32_bits(sum))?.add(&num(Fast::from_f32_bits(value))?, p))?;
+    let scaled = num(added.mul(&num(Fast::from_f32_bits(product))?, p))?;
+    num(scaled.store_f32())
+}
+
+fn added_average(average: u32, count: i32, t: &Binary, divisor: i32, p: Precision) -> Result<u32> {
+    if let Some(t) = Fast::from_binary(t) {
+        let old = num(Fast::from_f32_bits(average))?;
+        let total = num(Fast::from_i32(count).mul(&old, p))?;
+        let total = num(t.add(&total, p))?;
+        let mean = num(total.div(&Fast::from_i32(divisor), p))?;
+        return num(mean.store_f32());
+    }
+    let total = num(Binary::from_i32(count).mul(&n(average)?, p))?;
+    let total = num(t.add(&total, p))?;
+    store(num(total.div(&Binary::from_i32(divisor), p))?)
 }
 
 /// Complete `4A7130` (SAIData): `pow(clamp(1 - travel/norm*0.8, 0.2, 1), exp)`
@@ -600,16 +635,43 @@ pub fn travel_weight(
     travel_bits: u32,
     p: Precision,
 ) -> Result<Binary> {
-    let w = world.travel_weighting(s)?;
-    let scaled = num(n(travel_bits)?.div(&n(w.normaliser)?, p))?;
-    let scaled = num(scaled.mul(&n(TRAVEL_SCALE)?, p))?;
-    let raw = num(n(ONE)?.sub(&scaled, p))?;
-    let mut base = store(raw.clone())?;
-    if raw.compare(&n(TRAVEL_FLOOR)?) == Ordering::Less {
-        base = TRAVEL_FLOOR;
-    } else if host(base) > 1.0 {
-        base = ONE;
+    Ok(travel_factor(world.travel_weighting(s)?, travel_bits, p)?.to_binary())
+}
+
+fn travel_factor(w: TravelWeighting, travel_bits: u32, p: Precision) -> Result<Fast> {
+    let base = match p {
+        Precision::Double53 => travel_base_pc53(travel_bits, w.normaliser),
+        _ => None,
+    };
+    let base = match base {
+        Some(value) => value,
+        None => travel_base_exact(travel_bits, w.normaliser, p)?,
+    };
+    // Scoring many different goals repeatedly prices identical journey
+    // lengths. Cache only successful powers in the standard environment.
+    // A collision replaces a slot, never a result for a different key.
+    if w.crt == CrtEnvironment::SSE2_DOUBLE53 {
+        use std::cell::Cell;
+        thread_local! {
+            static POWERS: [Cell<Option<(u32, u32, Fast)>>; 256] = const { [const { Cell::new(None) }; 256] };
+        }
+        let index = (base.wrapping_mul(0x9e37_79b9) >> 24) as usize;
+        return POWERS.with(|values| {
+            let slot = &values[index];
+            if let Some((x, y, result)) = slot.get()
+                && x == base && y == w.exponent
+            {
+                return Ok(result);
+            }
+            let result = travel_power(base, w)?;
+            slot.set(Some((base, w.exponent, result)));
+            Ok(result)
+        });
     }
+    travel_power(base, w)
+}
+
+fn travel_power(base: u32, w: TravelWeighting) -> Result<Fast> {
     let outcome = ci_pow(f64::from(host(base)), f64::from(host(w.exponent)), w.crt)
         .map_err(|e| Error::World(format!("CRT pow 96D890: {e}")))?;
     if outcome.libm_error.is_some() {
@@ -618,5 +680,92 @@ pub fn travel_weight(
             outcome.libm_error
         )));
     }
-    num(Binary::from_f64_bits(outcome.bits))
+    num(Fast::from_f64_bits(outcome.bits))
+}
+
+// Candidate evaluations repeat this sequence for every eligible unit.
+// Round at the same points, including the store *before* the floor check.
+// Exceptional inputs go through the general implementation for its errors.
+fn travel_base_pc53(travel_bits: u32, normaliser: u32) -> Option<u32> {
+    use aa_numeric::pc53;
+    let ratio = pc53::div(pc53::load(travel_bits)?, pc53::load(normaliser)?)?;
+    let scaled = pc53::mul(ratio, pc53::load(TRAVEL_SCALE)?)?;
+    let raw = pc53::sub(1.0, scaled)?;
+    let base = pc53::store(raw)?;
+    Some(if raw < pc53::load(TRAVEL_FLOOR)? {
+        TRAVEL_FLOOR
+    } else if base > 1.0 {
+        ONE
+    } else {
+        base.to_bits()
+    })
+}
+
+fn travel_base_exact(travel_bits: u32, normaliser: u32, p: Precision) -> Result<u32> {
+    let scaled = num(n(travel_bits)?.div(&n(normaliser)?, p))?;
+    let scaled = num(scaled.mul(&n(TRAVEL_SCALE)?, p))?;
+    let raw = num(n(ONE)?.sub(&scaled, p))?;
+    let mut base = store(raw.clone())?;
+    if raw.compare(&n(TRAVEL_FLOOR)?) == Ordering::Less {
+        base = TRAVEL_FLOOR;
+    } else if host(base) > 1.0 {
+        base = ONE;
+    }
+    Ok(base)
+}
+
+#[test]
+fn travel_base_matches_exact_at_clamps_and_across_scales() {
+    for norm in [1u32, 0x0080_0000, ONE, 40f32.to_bits(), 175f32.to_bits(), f32::MAX.to_bits()] {
+        for t in [0, 1, (-1f32).to_bits(), norm - 1, norm, norm + 1, f32::MAX.to_bits()]
+            .into_iter()
+            .chain((0..=1024).map(|i| (i as f32 / 8.0).to_bits()))
+        {
+            if let Some(base) = travel_base_pc53(t, norm) {
+                assert_eq!(base, travel_base_exact(t, norm, Precision::Double53).unwrap(), "{t:x}/{norm:x}");
+            }
+        }
+    }
+    assert_eq!(travel_base_pc53(ONE, 0), None);
+    assert_eq!(travel_base_pc53(f32::NAN.to_bits(), ONE), None);
+    assert_eq!(travel_base_pc53(ONE, f32::INFINITY.to_bits()), None);
+}
+
+#[test]
+fn candidate_arithmetic_matches_the_register_model() {
+    for p in [Precision::Single24, Precision::Double53, Precision::Extended64] {
+        for v in [-0.0f32, 0., f32::from_bits(1), 0.1, 16_777_216., -64., f32::MAX] {
+            for extra in [0f32, 1., -v, 0.0625] {
+                let scale = 1.000_000_1f32;
+                let expected = n(extra.to_bits()).unwrap().add(&n(v.to_bits()).unwrap(), p).unwrap()
+                    .mul(&n(scale.to_bits()).unwrap(), p).unwrap().store_f32();
+                let got = adjusted_priority(v.to_bits(), extra.to_bits(), scale.to_bits(), p);
+                assert_eq!(got.ok(), expected.ok(), "{v} {extra} {p:?}");
+            }
+            let t = Binary::from_i32(1).div(&Binary::from_i32(3), p).unwrap();
+            for count in [0, 1, 5, 63, 2047] {
+                let old = Binary::from_i32(count).mul(&n(v.to_bits()).unwrap(), p).unwrap();
+                let expected = t.add(&old, p).unwrap().div(&Binary::from_i32(count + 1), p).unwrap().store_f32();
+                let got = added_average(v.to_bits(), count, &t, count + 1, p);
+                assert_eq!(got.ok(), expected.ok(), "{v} {count} {p:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn cached_weight_depends_on_both_inputs_and_respects_the_crt() {
+    let mut w = TravelWeighting { normaliser: 40f32.to_bits(), exponent: ONE, crt: CrtEnvironment::SSE2_DOUBLE53 };
+    let p = Precision::Double53;
+    for travel in [0f32, 1.125, 19., 40., 50.] {
+        let base = travel_base_exact(travel.to_bits(), w.normaliser, p).unwrap();
+        for exponent in [1f32, 1., 0.5, 1.25, 1.] {
+            w.exponent = exponent.to_bits();
+            let expected = ci_pow(f64::from(host(base)), f64::from(exponent), w.crt).unwrap();
+            let got = travel_factor(w, travel.to_bits(), p).unwrap();
+            assert_eq!(got.to_f64_exact().unwrap().to_bits(), expected.bits);
+        }
+    }
+    w.crt.sse2_available = false;
+    assert!(travel_factor(w, 50f32.to_bits(), p).is_err());
 }

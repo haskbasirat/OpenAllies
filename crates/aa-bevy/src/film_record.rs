@@ -125,6 +125,17 @@ pub fn start(mut commands: Commands, battle: Option<ResMut<Battle>>, session: Op
         }
         return;
     }
+    // Recording may be unavailable even in a valid local skirmish.
+    // Check the launch type before opening the optional file.
+    b.local_custom = session.is_some() && metagame.is_none() && b.lan.is_none()
+        && front.as_deref().is_some_and(|f| f.campaign.battle.is_none() && !f.lan.active() && !f.lan.in_battle);
+    // Only a fresh single-player custom game opts in. Films and resumed
+    // battles have already loaded their own rule and returned above.
+    if b.local_custom && !b.observer
+        && b.world.kingdoms.get(b.local as usize).is_some_and(|k| k.controller == aa_play::Controller::Human)
+    {
+        b.world.unpack_retry_slot = b.world.ids.kingdom_slot(b.local);
+    }
     let Some(root) = front.as_deref().map(|f| f.root.parent().map_or_else(|| f.root.clone(), Path::to_path_buf)) else { return };
     let registries = match crate::preload::registries(&root) {
         Ok(r) => r,
@@ -136,6 +147,8 @@ pub fn start(mut commands: Commands, battle: Option<ResMut<Battle>>, session: Op
     let battle = &mut *b;
     let mut film = None;
     if let (Some(info), Some(f)) = (session.as_deref(), front.as_deref_mut()) {
+        battle.parallel_local = metagame.is_none() && battle.lan.is_none()
+            && info.setup.players.len() >= 8;
         commands.remove_resource::<PendingFilmSession>();
         let extras = metagame.as_deref().map_or_else(Default::default, |p| BattleExtras { properties: p.properties.clone(), bonus: p.bonus.clone(), actors: p.actors.clone() });
         match open_session_film(&battle.world, info, extras, &root, &f.ui) {
@@ -229,6 +242,7 @@ pub(crate) fn restore(
     };
     aa_play::fog::set_mode(world, save.fog_mode());
     aa_play::fog::ensure(world);
+    world.unpack_retry_slot = save.unpack_retry_slot();
     let prelude = session_prelude(world, &info, BattleExtras::default(), root)
         .map_err(|e| warn!("film: no film of this resumed battle: {e}")).ok();
     save.restore_interruptible(world, root, cancel, prelude)

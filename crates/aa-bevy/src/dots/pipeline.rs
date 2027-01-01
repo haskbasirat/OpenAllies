@@ -92,6 +92,7 @@ pub struct DotsPipelines {
     pub shadow_view_layout: BindGroupLayout,
     pub scene_layout: BindGroupLayout,
     pub texture_layout: BindGroupLayout,
+    pub shadow_texture_layout: BindGroupLayout,
     // Shared samplers matching `textures.rs`, `ui/banners.rs`, and `look.rs`.
     pub repeat_trilinear_sampler: Sampler,
     pub clamp_linear_sampler: Sampler,
@@ -238,6 +239,9 @@ fn shadow_shader_defs(caps: DotsCapabilities, alpha_test: bool) -> Vec<ShaderDef
 /// (slot 0 = main battlefield camera, slots 1..=4 = directional shadow cascades).
 pub struct DotsViewCullBuffers {
     pub cull_uniform: Buffer,
+    pub(super) uploaded_cull: Option<CullUniform>,
+    /// Input changes persist until the compute pipeline has actually run.
+    pub(super) cull_dirty: bool,
     pub batch_indirect: PersistentGpuBuffer<DrawIndexedIndirectArgs>,
     pub compacted_indirect: PersistentGpuBuffer<DrawIndexedIndirectArgs>,
     pub bucket_draw_counts: Buffer,
@@ -296,6 +300,8 @@ impl DotsViewCullBuffers {
         });
         Self {
             cull_uniform,
+            uploaded_cull: None,
+            cull_dirty: true,
             batch_indirect,
             compacted_indirect,
             bucket_draw_counts,
@@ -375,6 +381,14 @@ pub struct ActiveShadowCascade {
     pub cull_view_slot: usize,
 }
 
+/// prepass.wesl samples only the diffuse array and the two samplers.
+/// Keep both groups together so streaming and scene changes invalidate both.
+pub(super) const SHADOW_TEXTURE_BINDINGS: usize = 3;
+pub(super) struct BindlessTextureGroups {
+    pub main: BindGroup,
+    pub shadow: BindGroup,
+}
+
 /// Render-world GPU-resident scene buffers, bind groups, and per-frame state for Mode C.
 #[derive(Resource)]
 pub struct DotsGpuState {
@@ -395,6 +409,8 @@ pub struct DotsGpuState {
     pub views: [DotsViewCullBuffers; MAX_CULL_VIEWS],
     // View uniforms & bind groups.
     pub view_uniform_buffer: Buffer,
+    pub(super) uploaded_view: Option<DotsViewUniform>,
+    pub(super) uploaded_shadow: [Option<ShadowCascadeUniform>; MAX_SHADOW_CASCADES],
     pub view_bind_group: Option<BindGroup>,
     pub view_bg_key: Option<(TextureViewId, TextureViewId)>,
     pub shadow_cascade_uniforms: [Buffer; MAX_SHADOW_CASCADES],
@@ -408,9 +424,10 @@ pub struct DotsGpuState {
     pub batch_offset_generation: u64,
     // Diffuse texture table & cached bind groups.
     pub texture_assets: Vec<[AssetId<Image>; 2]>,
-    pub texture_ready: Vec<bool>,
-    pub all_textures_ready: bool,
-    pub bindless_texture_bg: Option<BindGroup>,
+    /// Diffuse and surface maps may become resident in different frames.
+    pub texture_views: Vec<[Option<TextureViewId>; 2]>,
+    pub texture_table_changed: bool,
+    pub(super) texture_pages: Vec<BindlessTextureGroups>,
     pub per_texture_bgs: Vec<Option<BindGroup>>,
     pub fallback_texture_bg: Option<BindGroup>,
     // Cached main-pass pipelines for the active battlefield camera's format/MSAA.
@@ -501,6 +518,8 @@ impl DotsGpuState {
             layout: PackedBatchLayout::default(),
             views,
             view_uniform_buffer,
+            uploaded_view: None,
+            uploaded_shadow: [None; MAX_SHADOW_CASCADES],
             view_bind_group: None,
             view_bg_key: None,
             shadow_cascade_uniforms,
@@ -512,9 +531,9 @@ impl DotsGpuState {
             batch_offset_stride: stride,
             batch_offset_generation: 1,
             texture_assets: Vec::new(),
-            texture_ready: Vec::new(),
-            all_textures_ready: false,
-            bindless_texture_bg: None,
+            texture_views: Vec::new(),
+            texture_table_changed: true,
+            texture_pages: Vec::new(),
             per_texture_bgs: Vec::new(),
             fallback_texture_bg: None,
             current_main_pipelines: None,
@@ -529,6 +548,27 @@ impl DotsGpuState {
             last_main_frustum: [[0.0; 4]; 6],
             last_shadow_frusta: [[[0.0; 4]; 6]; MAX_SHADOW_CASCADES],
         }
+    }
+}
+
+/// Only scripted UI tests can lower the page size. The value may never
+/// exceed the actual device capability or produce an empty binding.
+fn texture_page_size(maximum: u32, scripted: bool, requested: Option<&str>) -> u32 {
+    if scripted
+        && let Some(size) = requested.and_then(|s| s.parse::<u32>().ok())
+        && (1..=maximum).contains(&size)
+    {
+        return size;
+    }
+    maximum
+}
+
+#[test]
+fn texture_page_override_is_limited_to_scripted_small_pages() {
+    assert_eq!(texture_page_size(2048, false, Some("16")), 2048);
+    assert_eq!(texture_page_size(2048, true, Some("16")), 16);
+    for value in [None, Some("0"), Some("4096"), Some("-1"), Some("invalid")] {
+        assert_eq!(texture_page_size(2048, true, value), 2048);
     }
 }
 
@@ -548,7 +588,14 @@ pub fn init_dots_pipelines(
     let is_dx12 = backend_name == "Dx12";
     let is_gl = backend_name == "Gl";
 
-    let capabilities = DotsCapabilities::detect(features, &limits, downlevel, is_dx12, is_gl);
+    let mut capabilities = DotsCapabilities::detect(features, &limits, downlevel, is_dx12, is_gl);
+    if let TextureBindingTier::BindlessArray { max_textures } = &mut capabilities.texture_tier {
+        *max_textures = texture_page_size(
+            *max_textures,
+            std::env::var_os("AA_UI_SCRIPT").is_some_and(|s| !s.is_empty()),
+            std::env::var("AA_DOTS_TEXTURE_PAGE_SIZE").ok().as_deref(),
+        );
+    }
     info!(
         "dots renderer: backend={:?} indirect_tier={:?} texture_tier={:?} \
          indirect_first_instance={} depth_clip_control={} compute={} vertex_storage={}",
@@ -656,6 +703,18 @@ pub fn init_dots_pipelines(
     let texture_layout_desc =
         BindGroupLayoutDescriptor::new("dots_texture_layout", &texture_entries);
 
+    // Avoid tracking every surface map in every alpha-tested shadow pass.
+    // The per-texture fallback keeps sharing its original single-image groups.
+    let shadow_texture_layout_desc = if capabilities.is_bindless() {
+        BindGroupLayoutDescriptor::new(
+            "dots_shadow_texture_layout",
+            &texture_entries[..SHADOW_TEXTURE_BINDINGS],
+        )
+    } else {
+        texture_layout_desc.clone()
+    };
+    let shadow_texture_layout = pipeline_cache.get_bind_group_layout(&shadow_texture_layout_desc);
+
     let cull_layout = pipeline_cache.get_bind_group_layout(&cull_layout_desc);
     let view_layout = pipeline_cache.get_bind_group_layout(&view_layout_desc);
     let shadow_view_layout = pipeline_cache.get_bind_group_layout(&shadow_view_layout_desc);
@@ -760,7 +819,7 @@ pub fn init_dots_pipelines(
             let defs = shadow_shader_defs(capabilities, alpha_test);
             let mut layouts = vec![shadow_view_layout_desc.clone(), scene_layout_desc.clone()];
             if alpha_test {
-                layouts.push(texture_layout_desc.clone());
+                layouts.push(shadow_texture_layout_desc.clone());
             }
             let need_fragment = alpha_test || !capabilities.depth_clip_control;
             let desc = RenderPipelineDescriptor {
@@ -816,6 +875,7 @@ pub fn init_dots_pipelines(
         shadow_view_layout,
         scene_layout,
         texture_layout,
+        shadow_texture_layout,
         repeat_trilinear_sampler,
         clamp_linear_sampler,
         fog_sampler,
@@ -832,4 +892,17 @@ pub fn init_dots_pipelines(
     commands.insert_resource(capabilities);
     commands.insert_resource(pipelines);
     commands.insert_resource(gpu_state);
+}
+
+#[test]
+fn bindless_shadow_pass_needs_only_diffuse_and_samplers() {
+    let shadow = include_str!("prepass.wesl");
+    let main = include_str!("instanced.wesl");
+    let binding = |index: usize| format!("@group(2) @binding({index})");
+    for index in 0..SHADOW_TEXTURE_BINDINGS {
+        assert!(shadow.contains(&binding(index)));
+        assert!(main.contains(&binding(index)));
+    }
+    assert!(!shadow.contains(&binding(SHADOW_TEXTURE_BINDINGS)));
+    assert!(main.contains(&binding(SHADOW_TEXTURE_BINDINGS)));
 }

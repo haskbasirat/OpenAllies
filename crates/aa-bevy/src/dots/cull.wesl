@@ -10,6 +10,8 @@ const FLAG_SHADOW_ONLY: u32 = 1u << 5u;
 
 const CULL_FLAG_USE_FIRST_INSTANCE: u32 = 1u << 0u;
 const CULL_FLAG_COMPACT_BY_BUCKET: u32 = 1u << 1u;
+const CULL_FLAG_COLLECT_STATS: u32 = 1u << 2u;
+const CULL_FLAG_CLEAR_TAIL: u32 = 1u << 3u;
 
 const NUM_MAIN_BUCKETS: u32 = 6u;
 const NUM_SHADOW_BUCKETS: u32 = 4u;
@@ -112,12 +114,12 @@ fn sphere_in_frustum(sphere: vec4<f32>) -> bool {
 @workgroup_size(64)
 fn reset_batches(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
-    if idx == 0u {
+    if idx == 0u && (cull.counts.w & CULL_FLAG_COLLECT_STATS) != 0u {
         atomicStore(&stats.visible_instances, 0u);
         atomicStore(&stats.culled_instances, 0u);
         atomicStore(&stats.active_batches, 0u);
     }
-    if idx < MAX_BUCKETS {
+    if idx < MAX_BUCKETS && (cull.counts.w & CULL_FLAG_COMPACT_BY_BUCKET) != 0u {
         atomicStore(&bucket_draw_counts[idx], 0u);
     }
     let batch_count = cull.counts.y;
@@ -132,8 +134,10 @@ fn reset_batches(@builtin(global_invocation_id) gid: vec3<u32>) {
     batch_indirect[idx].base_vertex = batch.base_vertex;
     batch_indirect[idx].first_instance = select(0u, batch.base_instance_offset, use_first);
 
-    // Zero compacted slot so fixed-count MDI skips any unused tail entries.
-    compacted_indirect[idx] = DrawIndexedIndirectArgs(0u, 0u, 0u, 0, 0u);
+    // Only fixed-count MDI reads beyond the compacted prefix.
+    if (cull.counts.w & CULL_FLAG_CLEAR_TAIL) != 0u {
+        compacted_indirect[idx] = DrawIndexedIndirectArgs(0u, 0u, 0u, 0, 0u);
+    }
 }
 
 @compute
@@ -167,12 +171,17 @@ fn cull_and_compact(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
+    let collect_stats = (cull.counts.w & CULL_FLAG_COLLECT_STATS) != 0u;
     if !sphere_in_frustum(inst.bounds_sphere) {
-        atomicAdd(&stats.culled_instances, 1u);
+        if collect_stats {
+            atomicAdd(&stats.culled_instances, 1u);
+        }
         return;
     }
 
-    atomicAdd(&stats.visible_instances, 1u);
+    if collect_stats {
+        atomicAdd(&stats.visible_instances, 1u);
+    }
     let local_slot = atomicAdd(&batch_indirect[batch_id].instance_count, 1u);
     let out_slot = batch.base_instance_offset + local_slot;
     visible_indices[out_slot] = idx;
@@ -198,7 +207,9 @@ fn compact_draws(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    atomicAdd(&stats.active_batches, 1u);
+    if (cull.counts.w & CULL_FLAG_COLLECT_STATS) != 0u {
+        atomicAdd(&stats.active_batches, 1u);
+    }
     if (cull.counts.w & CULL_FLAG_COMPACT_BY_BUCKET) == 0u {
         return;
     }

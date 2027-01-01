@@ -1,22 +1,24 @@
 //! Travel queries use the ordered region graph. The route cache lives for
 //! the lifetime of that graph.
 use super::Regions;
-use aa_mind::sai::travel::{self, RouteServices, TravelWorld, UNAVAILABLE_BITS};
+use aa_mind::sai::travel::{self, TravelWorld, UNAVAILABLE_BITS};
 use aa_mind::{Error, Result};
-use aa_navigation::region_search::{RegionGraph, RegionNode, State};
-use aa_navigation::route_cache::{RouteCache, UNKNOWN_HOP};
+use aa_navigation::region_search::{NATIVE_QUEUE_LIMIT, RegionGraph, RegionNode, Request, State};
+use aa_navigation::route_cache::{CostGraph, RouteCache, UNKNOWN_HOP};
 use aa_numeric::{Binary, Precision};
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 #[derive(Clone, Debug)]
 struct Planner {
-    graph: RegionGraph,
+    graph: CostGraph,
     state: State,
     cache: Option<RouteCache>,
     /// Costs of paths already walked since the last search. Each direction
     /// has its own binary32 sum, even when the path uses the same edges.
-    costs: BTreeMap<(u32, u32), u32>,
+    // The planner only performs point lookups. Iteration order never
+    // determines which path is searched or committed.
+    costs: HashMap<(u32, u32), u32, aa_zones::set::FxBuild>,
 }
 
 /// The goal engine has a shared view of the map. Run its queries in
@@ -38,10 +40,10 @@ impl Routes {
             output_linked: false,
         };
         Self(Mutex::new(Some(Planner {
-            graph,
+            graph: CostGraph::new(graph),
             state,
             cache: None,
-            costs: BTreeMap::new(),
+            costs: HashMap::default(),
         })))
     }
 
@@ -115,7 +117,7 @@ impl TravelWorld for Query<'_> {
         }
         if cache.is_none() {
             *cache = Some(
-                RouteCache::build(graph.nodes.len()).map_err(|e| Error::World(e.to_string()))?,
+                RouteCache::build(graph.graph().nodes.len()).map_err(|e| Error::World(e.to_string()))?,
             );
         }
         // A new search can rewrite hops on other paths. Cached reads
@@ -129,18 +131,27 @@ impl TravelWorld for Query<'_> {
         {
             costs.clear();
         }
-        let cost = RouteServices {
-            graph,
-            state,
-            cache: cache.as_mut(),
-        }
-        .route_cost(start, goal, p)?;
+        let request = Request { start, goal, precision: p, queue_limit: Some(NATIVE_QUEUE_LIMIT) };
+        let cost = graph.cost(request, state, cache.as_mut())
+            .map_err(|e| Error::World(format!("SAI route query: {e}")))?;
         costs.insert((start, goal), cost);
         Ok(cost)
     }
 }
 
 impl Regions {
+    /// A cost-only read is safe only when the real query would return
+    /// immediately. A new graph search invalidates this map for all pairs.
+    pub(in crate::ai) fn known_route_cost(&self, start: u32, goal: u32) -> Option<u32> {
+        if start as usize >= self.len() || goal as usize >= self.len() {
+            return None;
+        }
+        if start == goal {
+            return Some(0);
+        }
+        self.routes.0.lock().unwrap().as_ref()?.costs.get(&(start, goal)).copied()
+    }
+
     /// 7BB1C0. Placement and target searches walk the route slots (+74)
     /// backwards. The influence graph has a different neighbor order.
     /// The island check precedes enqueueing children, so a water region
@@ -148,7 +159,7 @@ impl Regions {
     pub(in crate::ai) fn route_regions(&self, start: u32, depth: u32) -> Vec<u32> {
         let planner = self.routes.0.lock().unwrap();
         let Some(p) = planner.as_ref() else { return Vec::new() };
-        let nodes = &p.graph.nodes;
+        let nodes = &p.graph.graph().nodes;
         let Some(home) = nodes.get(start as usize) else { return Vec::new() };
         let mut seen = vec![false; nodes.len()];
         let mut result = vec![start];
@@ -271,6 +282,20 @@ mod tests {
     }
 
     #[test]
+    fn new_search_removes_old_assignment_costs_until_they_are_read_again() {
+        let map = GameMap { width: 5, height: 5, cell_size: 2., ..Default::default() };
+        let r = Regions::squares(&map, 1);
+        assert_eq!(r.known_route_cost(0, 1), None);
+        let cost = seconds(&r, 0, 1, 1.).to_bits();
+        assert_eq!(r.known_route_cost(0, 1), Some(cost));
+        assert_eq!(r.known_route_cost(1, 0), None);
+        seconds(&r, 24, 23, 1.);
+        assert_eq!(r.known_route_cost(0, 1), None);
+        assert_eq!(seconds(&r, 0, 1, 1.).to_bits(), cost);
+        assert_eq!(r.known_route_cost(0, 1), Some(cost));
+    }
+
+    #[test]
     fn repeated_assignments_follow_the_route_table_across_new_searches() {
         let map = GameMap {
             width: 5,
@@ -281,8 +306,9 @@ mod tests {
         let r = Regions::squares(&map, 1);
         let mut bare = r.routes.0.lock().unwrap().clone().unwrap();
         let mut hops = super::RouteCache::build(r.len()).unwrap();
-        let mut reference = super::RouteServices {
-            graph: &mut bare.graph,
+        let mut graph = bare.graph.graph().clone();
+        let mut reference = aa_mind::sai::travel::RouteServices {
+            graph: &mut graph,
             state: &mut bare.state,
             cache: Some(&mut hops),
         };

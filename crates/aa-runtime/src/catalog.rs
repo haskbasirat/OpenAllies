@@ -188,7 +188,7 @@ pub struct RestoredMindParts {
     /// Temporarily None only while the same core is moved into a Load/action
     /// arena; every returned success or error restores this owner.
     pub mind: Option<aa_mind::Mind>,
-    pub states: BTreeMap<aa_mind::StateId, aa_mind::State>,
+    pub states: aa_mind::StateTable,
     /// Loaded Element +D4 path nodes (head first) for the typed Move owner.
     pub element_path: Option<Vec<aa_navigation::PathNode>>,
     /// Loaded Regiment v2+ containers and references, moved once at staging.

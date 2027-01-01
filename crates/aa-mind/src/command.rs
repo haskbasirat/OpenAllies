@@ -87,7 +87,8 @@ pub fn set_current(
     arena: &mut Arena,
     world: &mut impl World,
 ) -> Result<()> {
-    let previous = arena.mind(mind)?.current_command;
+    let current = &mut arena.mind_mut(mind)?.current_command;
+    let previous = *current;
     if command == previous {
         return Ok(());
     }
@@ -102,7 +103,7 @@ pub fn set_current(
     {
         return cleanup(Err(error), command, world);
     }
-    arena.mind_mut(mind)?.current_command = command;
+    *current = command;
     Ok(())
 }
 
@@ -157,27 +158,26 @@ pub fn enqueue(
     if command == 0 {
         return Err(Error::World("null command identity".into()));
     }
-    arena
-        .mind_mut(mind)?
-        .pending_commands
-        .try_reserve(1)
-        .map_err(|_| Error::Allocation)?;
+    let pending = &mut arena.mind_mut(mind)?.pending_commands;
+    pending.try_reserve(1).map_err(|_| Error::Allocation)?;
     world.retain(command)?;
-    arena.mind_mut(mind)?.pending_commands.push_back(command);
+    pending.push_back(command);
     world.schedule(mind, 0x38d1b717, 0, arena)
 }
 
 /// 52C0D0. Release in head-to-tail order before dropping queue nodes. Zero nodes
 /// represent already released references if a storage error interrupted cleanup.
 pub fn clear_pending(mind: MindId, arena: &mut Arena, world: &mut impl World) -> Result<()> {
-    for index in 0..arena.mind(mind)?.pending_commands.len() {
-        let command = arena.mind(mind)?.pending_commands[index];
-        if command != 0 {
-            world.release(command)?;
-            arena.mind_mut(mind)?.pending_commands[index] = 0;
+    // Reference operations cannot mutate the arena. Keep the queue borrowed
+    // until cleanup completes, retaining zero markers on a partial failure.
+    let pending = &mut arena.mind_mut(mind)?.pending_commands;
+    for command in pending.iter_mut() {
+        if *command != 0 {
+            world.release(*command)?;
+            *command = 0;
         }
     }
-    arena.mind_mut(mind)?.pending_commands.clear();
+    pending.clear();
     Ok(())
 }
 
@@ -185,8 +185,9 @@ pub fn clear_pending(mind: MindId, arena: &mut Arena, world: &mut impl World) ->
 /// active head node, and release the current command.
 pub fn discard_suspended(mind: MindId, arena: &mut Arena, world: &mut impl World) -> Result<bool> {
     set_current(mind, None, arena, world)?;
-    let removed = arena.mind(mind)?.stack.len() > 1;
-    arena.mind_mut(mind)?.stack.truncate(1);
+    let stack = &mut arena.mind_mut(mind)?.stack;
+    let removed = stack.len() > 1;
+    stack.truncate(1);
     Ok(removed)
 }
 

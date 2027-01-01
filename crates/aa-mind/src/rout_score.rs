@@ -13,9 +13,12 @@
 //! unstored (ST0), exactly as the native caller receives it.
 use crate::{
     Error, Result,
-    x87::{n, num, store, unit_random},
+    x87::{
+        fast::{n, store, unit_random},
+        num,
+    },
 };
-use aa_numeric::{Binary, Precision};
+use aa_numeric::{Binary, Fast, Precision};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
@@ -133,7 +136,7 @@ pub fn native_angle(from: [u32; 2], to: [u32; 2], p: Precision) -> Result<Binary
 fn host(bits: u32) -> f32 {
     f32::from_bits(bits)
 }
-fn min_by_less(value: Binary, cap: u32) -> Result<Binary> {
+fn min_by_less(value: Fast, cap: u32) -> Result<Fast> {
     // `fcom cap; test ah,5` keeps the value only for an ordered less-than.
     Ok(if value.compare(&n(cap)?) == Ordering::Less {
         value
@@ -142,10 +145,10 @@ fn min_by_less(value: Binary, cap: u32) -> Result<Binary> {
     })
 }
 /// Length (stored binary32) and normalized direction, as at 52B0A4/52B187.
-fn direction(dx: &Binary, dy: &Binary, p: Precision) -> Result<(u32, [u32; 2])> {
+fn direction(dx: &Fast, dy: &Fast, p: Precision) -> Result<(u32, [u32; 2])> {
     let squared = num(num(dy.mul(dy, p))?.add(&num(dx.mul(dx, p))?, p))?;
     let length = num(squared.sqrt(p))?;
-    let stored = store(length.clone())?;
+    let stored = store(length)?;
     if length.compare(&n(MIN_LENGTH_BITS)?) != Ordering::Greater {
         return Ok((stored, FALLBACK_DIRECTION));
     }
@@ -177,6 +180,17 @@ pub fn score(
     world: &mut impl RoutWorld,
     p: Precision,
 ) -> Result<Binary> {
+    Ok(score_register(candidate, context, world, p)?.to_binary())
+}
+
+/// Both selection loops consume the unstored result directly. The native
+/// compare occurs before the binary32 store of a new best score.
+pub(crate) fn score_register(
+    candidate: &Candidate,
+    context: &Context,
+    world: &mut impl RoutWorld,
+    p: Precision,
+) -> Result<Fast> {
     let w = if candidate.recover {
         context.settings.recover
     } else {
@@ -189,7 +203,7 @@ pub fn score(
     let dy = num(n(cy)?.sub(&n(oy)?, p))?;
     let (organization_distance, candidate_direction) = direction(&dx, &dy, p)?;
     let count = context.engaged.iter().filter(|g| **g != 0).count();
-    let count = Binary::from_i32(
+    let count = Fast::from_i32(
         i32::try_from(count).map_err(|_| Error::World("engaged list too long".into()))?,
     );
     for &gtid in &context.engaged {
@@ -203,8 +217,10 @@ pub fn score(
         let dy = num(n(ey)?.sub(&n(cy)?, p))?;
         let squared = num(num(dy.mul(&dy, p))?.add(&num(dx.mul(&dx, p))?, p))?;
         let distance = store(num(squared.sqrt(p))?)?;
-        let mut angle = world.angle(enemy_direction, candidate_direction, p)?;
-        if angle.compare(&Binary::from_i32(0)) == Ordering::Less {
+        let angle = world.angle(enemy_direction, candidate_direction, p)?;
+        let mut angle = Fast::from_binary(&angle)
+            .ok_or_else(|| Error::World("445400 angle exceeds x87 precision".into()))?;
+        if angle.compare(&Fast::from_i32(0)) == Ordering::Less {
             angle = angle.negated();
         }
         let nearest = if host(distance) < host(w.factor_enemy_dist_cap) {
@@ -266,7 +282,7 @@ pub fn score(
             let dx = num(n(cx)?.sub(&n(sx)?, p))?;
             let squared = num(num(dx.mul(&dx, p))?.add(&num(dy.mul(&dy, p))?, p))?;
             if squared.compare(&n(nearest)?) == Ordering::Less {
-                nearest = store(squared.clone())?;
+                nearest = store(squared)?;
                 found = true;
             }
             let reach = num(n(radius)?.mul(&n(radius)?, p))?;

@@ -330,7 +330,7 @@ pub fn tool_schemas(dev_mode: bool) -> Value {
         }),
         json!({
             "name": "speed",
-            "description": "Set or query the simulation speed multiplier.",
+            "description": "Set or query the speed multiplier. Live battles allow up to 4x and films up to 16x.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -670,8 +670,9 @@ fn execute_action(
                 return Err("no active battle".into());
             };
             if let Some(m) = multiplier {
-                if !m.is_finite() || m <= 0.0 || m > 16.0 {
-                    return Err("speed multiplier must be within (0, 16]".into());
+                let max = b.limited_speed(16.0);
+                if !m.is_finite() || m <= 0.0 || m > max {
+                    return Err(format!("speed multiplier must be within (0, {max}]"));
                 }
                 b.speed = m;
             }
@@ -948,6 +949,18 @@ fn build_survey(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_speed_command_rejects_test_rates_without_changing_speed() {
+        let mut world = bevy::prelude::World::new();
+        let mut battle = crate::session::Battle::new(aa_play::World::empty(Default::default(), Default::default(), 71), 0);
+        for requested in [4., 5., 6., 16.] {
+            let action = McpToolAction::Speed { multiplier: Some(requested) };
+            let result = execute_action(action, false, &mut world.commands(), Some(&mut battle), None, None);
+            assert_eq!(result.is_ok(), requested == 4.);
+            assert_eq!(battle.speed, 4.);
+        }
+    }
 
     #[test]
     fn parses_cli_and_env_config() {

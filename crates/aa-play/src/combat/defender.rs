@@ -58,8 +58,12 @@ impl DefenderState {
     pub fn engaged_with(&self, world: &World) -> Vec<TargetRef> {
         self.engaged
             .iter()
-            .filter_map(|&(actor, holder)| (super::alive(world, actor) && target_exists(world, holder)).then_some(holder))
+            .filter_map(|&entry| Self::live_holder(world, entry))
             .collect()
+    }
+
+    pub(super) fn live_holder(world: &World, (actor, holder): (ActorId, TargetRef)) -> Option<TargetRef> {
+        (super::alive(world, actor) && target_exists(world, holder)).then_some(holder)
     }
 }
 
@@ -347,7 +351,7 @@ impl aa_combat::defender::DefenderWorld for Host<'_> {
         let Some(t) = context.target.and_then(actor_of) else { return Ok(()) };
         let w = weapon_of(self.world, self.a, weapon)?;
         if w.area > 0.0 && w.projectile.is_none() {
-            self.st.grid.build(self.world);
+            self.st.grid.prepare_area_fallback(self.world);
         }
         super::use_weapon(self.world, self.st, self.a, weapon, t, context.event_kind);
         Ok(())
@@ -403,12 +407,12 @@ fn admit_entry(world: &mut World, a: ActorId, who: Key) -> bool {
 /// The deferred `0x567BF0` of actor `a`'s Defender.
 pub(crate) fn deferred(world: &mut World, a: ActorId) {
     let mut st = std::mem::take(&mut world.combat);
-    let mut list = st.actors.get_mut(a as usize).map_or_else(Vec::new, |s| std::mem::take(&mut s.defender.intruders));
+    let mut list = st.actors.row_mut(a as usize).map_or_else(Vec::new, |s| std::mem::take(&mut s.defender.intruders));
     // zone 4 and virtual +0x130(zone, 1): the thing or a member stands in it
     let engine = world.fog.engine.as_ref();
     list.retain(|&t| target_exists(world, t) && engine.is_some_and(|e| e.in_zoc(world, key_of(t), a)) && reachable(world, &st, a, t));
     let empty = list.is_empty();
-    if let Some(s) = st.actors.get_mut(a as usize) {
+    if let Some(s) = st.actors.row_mut(a as usize) {
         s.defender.intruders = list;
     }
     if empty {
@@ -432,7 +436,7 @@ pub(super) fn begin_death(world: &mut World, st: &mut CombatState, a: ActorId) {
 }
 
 fn clear_targets(st: &mut CombatState, a: ActorId) {
-    let Some(s) = st.actors.get_mut(a as usize) else { return };
+    let Some(s) = st.actors.row_mut(a as usize) else { return };
     for row in &mut s.defender.targets {
         row.1 = None;
     }
@@ -444,7 +448,7 @@ fn clear_targets(st: &mut CombatState, a: ActorId) {
 fn remove_defended_by(st: &mut CombatState, defender: ActorId, target: TargetRef) {
     let list = match target {
         TargetRef::Org(o) => st.orgs.get_mut(o as usize).map(|s| &mut s.defended_by),
-        TargetRef::Actor(t) => st.actors.get_mut(t as usize).map(|s| &mut s.defended_by),
+        TargetRef::Actor(t) => st.actors.row_mut(t as usize).map(|s| &mut s.defended_by),
     };
     if let Some(list) = list
         && let Some(pos) = list.iter().position(|&d| d == defender)
@@ -456,7 +460,7 @@ fn remove_defended_by(st: &mut CombatState, defender: ActorId, target: TargetRef
 fn add_defended_by(st: &mut CombatState, defender: ActorId, target: TargetRef) {
     let list = match target {
         TargetRef::Org(o) => st.orgs.get_mut(o as usize).map(|s| &mut s.defended_by),
-        TargetRef::Actor(t) => st.actors.get_mut(t as usize).map(|s| &mut s.defended_by),
+        TargetRef::Actor(t) => st.actors.row_mut(t as usize).map(|s| &mut s.defended_by),
     };
     if let Some(list) = list {
         list.push(defender);

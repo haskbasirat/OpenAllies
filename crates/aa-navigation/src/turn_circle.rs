@@ -14,16 +14,16 @@
 //! * true when the squared distance to the first centre, or else to the
 //!   second, is below the limit (ordered).
 use crate::Result;
-use aa_numeric::{Binary, Precision};
+use aa_numeric::{Fast, Precision};
 use std::cmp::Ordering;
 
 /// `[A34770]` (binary32 1e-4).
 pub const TURN_EPSILON_BITS: u32 = 0x38d1_b717;
 
-fn b(bits: u32) -> Result<Binary> {
-    Ok(Binary::from_f32_bits(bits)?)
+fn b(bits: u32) -> Result<Fast> {
+    Ok(Fast::from_f32_bits(bits)?)
 }
-fn store(v: &Binary) -> Result<u32> {
+fn store(v: &Fast) -> Result<u32> {
     Ok(v.store_f32()?)
 }
 

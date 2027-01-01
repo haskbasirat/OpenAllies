@@ -63,6 +63,12 @@ use crate::session::Battle;
 use aa_play::fog::{self, Sighting};
 use aa_play::{DefClass, Order, Unit};
 use bevy::prelude::*;
+use bevy::render::{
+    Extract, ExtractSchedule, RenderApp, render_asset::RenderAssets,
+    render_resource::{TexelCopyBufferLayout, TextureId, TextureUsages},
+    renderer::RenderQueue, texture::GpuImage,
+};
+use rayon::prelude::*;
 use std::collections::HashMap;
 
 /// What the front end hands the painter for the minimap.
@@ -88,6 +94,7 @@ pub struct MinimapArt {
     /// Variation ids (lower case) -> terrain colour.
     colors: Option<HashMap<String, [f32; 3]>>,
     pub image: Option<Handle<Image>>,
+    upload_revision: u64,
     /// Map id, cells and the target size the layers were built for.
     built_for: Option<(String, u32, u32, u32)>,
     /// The fog-free terrain colours (RGBA, image rows top first).
@@ -102,9 +109,15 @@ pub struct MinimapArt {
     fog_local: Option<u32>,
     /// MINIMAP_NO_FOG at the last fog refresh.
     fog_no_fog: bool,
+    /// Local tile snapshots let us skip rows that sample unchanged fog.
+    fog_tiles: Vec<u8>,
+    fog_scratch: Vec<u8>,
+    fog_grid: (usize, usize),
     /// The objects layer (RGBA like the image, alpha 0 where empty) and the
     /// real time it was drawn at.
     objects: Vec<u8>,
+    /// Legacy image-space priorities, reused across object refreshes.
+    priorities: Vec<u8>,
     objects_at: Option<f32>,
     /// Selection snapshot at the last objects refresh so clicks/deselections
     /// rebuild immediately rather than waiting for `period_objects`.
@@ -130,8 +143,8 @@ pub struct MinimapArt {
     pub neutral_mobile: [f32; 3],
     pub requires_supply: [f32; 3],
     pub under_siege: [f32; 3],
-    /// The objects layer's flashing pixels (image byte offset, drawn colour,
-    /// flash colour), the flash state (`+0x70`) and the time of the last
+    /// The objects layer's flashing pixels in draw order (image byte offset,
+    /// drawn colour, flash colour), the flash state (`+0x70`) and the time of the last
     /// toggle (the minimap timer `+0x64`, real time).
     flashes: Vec<(usize, [u8; 4], [u8; 4])>,
     flash_on: bool,
@@ -158,6 +171,9 @@ pub struct MinimapArt {
     /// The supply layer's alpha per pixel (image order) of the last supply
     /// refresh, and whether it was shown.
     supply_alpha: Vec<u8>,
+    supply_tiles: Vec<bool>,
+    supply_scratch: Vec<bool>,
+    supply_cell_size: u32,
     supply_shown: bool,
     supply_mask: u16,
     /// AVar ViewZoneFriendlySupplyColor (AVars_AA 0,1,0).
@@ -167,6 +183,8 @@ pub struct MinimapArt {
     /// The Modern map: its own marks on a smooth picture.
     modern: bool,
     marks: Vec<super::modern::map_marks::Mark>,
+    /// Size and world extents of the current marks image.
+    marks_projection: Option<(usize, [u32; 2])>,
 }
 
 /// The fog layer tones of `0x433620` (AA.exe data): a visible tile
@@ -272,6 +290,73 @@ fn over(dst: &mut [u8], src: &[u8]) {
         dst[c] = (((255 - alpha) * u16::from(dst[c]) + alpha * u16::from(src[c])) >> 8) as u8;
     }
     dst[3] = 255;
+}
+
+pub(super) fn install_uploads(app: &mut App) {
+    if let Some(render) = app.get_sub_app_mut(RenderApp) {
+        render.add_systems(ExtractSchedule, upload_minimap);
+    }
+}
+
+// The map is a persistent sampled texture. Replacing the Image on every
+// redraw also rebuilds its texture view, sampler and material bindings.
+// The CPU copy stays authoritative for first use and renderer recreation.
+fn upload_minimap(
+    art: Extract<Res<MinimapArt>>,
+    images: Extract<Res<Assets<Image>>>,
+    gpu: Res<RenderAssets<GpuImage>>,
+    queue: Res<RenderQueue>,
+    mut sent: Local<Option<(TextureId, u64)>>,
+) {
+    let Some(handle) = &art.image else { return };
+    let Some(image) = gpu.get(handle.id()) else { return };
+    let version = (image.texture.id(), art.upload_revision);
+    if *sent == Some(version) { return; }
+    let Some(src) = images.get(handle) else { return };
+    if src.texture_descriptor != image.texture_descriptor
+        || !src.texture_descriptor.usage.contains(TextureUsages::COPY_DST)
+    {
+        return;
+    }
+    let Some(bytes) = src.data.as_deref() else { return };
+    let size = src.texture_descriptor.size;
+    if bytes.len() != size.width as usize * size.height as usize * 4 { return; }
+    queue.write_texture(
+        image.texture.as_image_copy(), bytes,
+        TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size.width * 4), rows_per_image: None },
+        size,
+    );
+    *sent = Some(version);
+}
+
+/// Keep the 255/256 darkening of empty object pixels. With zero alpha
+/// this is exactly a saturating decrement, including a black destination.
+fn composite(px: &mut [u8], terrain: &[u8], objects: &[u8]) {
+    const BLOCK: usize = 16 * 1024;
+    let paint = |(i, dst): (usize, &mut [u8])| {
+        let start = i * BLOCK;
+        let base = &terrain[start..start + dst.len()];
+        let layer = &objects[start..start + dst.len()];
+        for ((d, b), s) in dst.chunks_exact_mut(4).zip(base.chunks_exact(4)).zip(layer.chunks_exact(4)) {
+            if s[3] == 0 || s[3] == 255 {
+                // For either endpoint the one contributing layer has
+                // coefficient 255/256, including solid Legacy markers.
+                let src = if s[3] == 0 { b } else { s };
+                d[0] = src[0].saturating_sub(1);
+                d[1] = src[1].saturating_sub(1);
+                d[2] = src[2].saturating_sub(1);
+                d[3] = 255;
+            } else {
+                d.copy_from_slice(b);
+                over(d, s);
+            }
+        }
+    };
+    if px.len() >= 16 * BLOCK {
+        px.par_chunks_mut(BLOCK).enumerate().for_each(paint);
+    } else {
+        px.chunks_mut(BLOCK).enumerate().for_each(paint);
+    }
 }
 
 impl MinimapArt {
@@ -402,6 +487,7 @@ impl MinimapArt {
             self.base = px.clone();
             self.fogged = px.clone();
             self.objects = vec![0u8; t * t * 4];
+            self.marks_projection = None;
             // Keep the UI's POINT sampler. Smoothing this image loses the
             // single-texel outlines of city flags, HQs and supply borders.
             let mut img = super::tex::make_image(t as u32, t as u32, px, super::tex::Variant::default(), true);
@@ -411,6 +497,7 @@ impl MinimapArt {
             self.image = Some(images.add(img));
             self.fog_at = f32::NEG_INFINITY;
             self.supply_at = f32::NEG_INFINITY;
+            self.supply_tiles.clear();
             self.fog_local = None;
             self.objects_at = None;
             self.objects_selection.clear();
@@ -441,44 +528,54 @@ impl MinimapArt {
         }
         if now - self.supply_at >= self.period_supply || now < self.supply_at || show_supply != self.supply_shown {
             self.supply_at = now;
-            self.supply_shown = show_supply;
-            let mut alpha = vec![0u8; t * t];
             if show_supply {
-                let inside = super::zone_border::supply_tiles(b);
-                let (mw, mh) = (m.width as f32 * m.cell_size, m.height as f32 * m.cell_size);
-                let (sx, sy) = (t as f32 / mw.max(1e-3), t as f32 / mh.max(1e-3));
-                let mut put = |col: i32, row: i32, a: u8| {
-                    if col >= 0 && row >= 0 && (col as usize) < t && (row as usize) < t {
-                        // image row 0 = the map's top
-                        alpha[(t - 1 - row as usize) * t + col as usize] = a;
-                    }
-                };
-                for (p, q) in super::zone_border::segments(m.width, m.height, &inside) {
-                    let (x0, y0) = (p.x as f32 * m.cell_size * sx, p.y as f32 * m.cell_size * sy);
-                    let (x1, y1) = (q.x as f32 * m.cell_size * sx, q.y as f32 * m.cell_size * sy);
-                    if x0 != x1 {
-                        if y0 != y1 {
-                            continue;
+                super::zone_border::fill_supply_tiles(b, mask, &mut self.supply_scratch);
+            }
+            let redraw = self.supply_shown != show_supply
+                || self.supply_alpha.len() != t * t
+                || (show_supply && (self.supply_scratch != self.supply_tiles || self.supply_cell_size != m.cell_size.to_bits()));
+            self.supply_shown = show_supply;
+            if redraw {
+                let mut alpha = vec![0u8; t * t];
+                if show_supply {
+                    self.supply_cell_size = m.cell_size.to_bits();
+                    std::mem::swap(&mut self.supply_tiles, &mut self.supply_scratch);
+                    let inside = &self.supply_tiles;
+                    let (mw, mh) = (m.width as f32 * m.cell_size, m.height as f32 * m.cell_size);
+                    let (sx, sy) = (t as f32 / mw.max(1e-3), t as f32 / mh.max(1e-3));
+                    let mut put = |col: i32, row: i32, a: u8| {
+                        if col >= 0 && row >= 0 && (col as usize) < t && (row as usize) < t {
+                            // image row 0 = the map's top
+                            alpha[(t - 1 - row as usize) * t + col as usize] = a;
                         }
-                        let (lo, hi) = (x0.min(x1), x0.max(x1));
-                        let mut x = lo;
-                        while x <= hi {
-                            put(x as i32, y0 as i32, if x == lo || x == hi { 127 } else { 255 });
-                            x += 1.0;
-                        }
-                    } else {
-                        let (lo, hi) = (y0.min(y1), y0.max(y1));
-                        let mut y = lo;
-                        while y <= hi {
-                            put(x0 as i32, y as i32, if y == lo || y == hi { 127 } else { 255 });
-                            y += 1.0;
+                    };
+                    for (p, q) in super::zone_border::segments(m.width, m.height, inside) {
+                        let (x0, y0) = (p.x as f32 * m.cell_size * sx, p.y as f32 * m.cell_size * sy);
+                        let (x1, y1) = (q.x as f32 * m.cell_size * sx, q.y as f32 * m.cell_size * sy);
+                        if x0 != x1 {
+                            if y0 != y1 {
+                                continue;
+                            }
+                            let (lo, hi) = (x0.min(x1), x0.max(x1));
+                            let mut x = lo;
+                            while x <= hi {
+                                put(x as i32, y0 as i32, if x == lo || x == hi { 127 } else { 255 });
+                                x += 1.0;
+                            }
+                        } else {
+                            let (lo, hi) = (y0.min(y1), y0.max(y1));
+                            let mut y = lo;
+                            while y <= hi {
+                                put(x0 as i32, y as i32, if y == lo || y == hi { 127 } else { 255 });
+                                y += 1.0;
+                            }
                         }
                     }
                 }
-            }
-            if alpha != self.supply_alpha {
-                self.supply_alpha = alpha;
-                supply_changed = true;
+                if alpha != self.supply_alpha {
+                    self.supply_alpha = alpha;
+                    supply_changed = true;
+                }
             }
         }
         let mut dirty = self.fog_layer(b, t, now, supply_changed);
@@ -487,13 +584,13 @@ impl MinimapArt {
         if rebuilt {
             self.objects_at = Some(now);
             if modern {
-                self.modern_marks(b, t);
+                dirty |= self.modern_marks(b, t);
             } else {
                 self.objects_layer(data, b, t);
                 let (mw, mh) = (m.width as f32 * m.cell_size, m.height as f32 * m.cell_size);
                 self.ping_layer(data, t as f32 / mw.max(1e-3), t as f32 / mh.max(1e-3), t);
+                dirty = true;
             }
-            dirty = true;
         }
         // 0x4361B0: the flashing pixels toggle right after a rebuild and
         // whenever half of AVar MinimapPeriodUpdateObjects (slot 0x38) has
@@ -505,6 +602,7 @@ impl MinimapArt {
                 if !rebuilt && self.marks.iter().any(|m| m.flash.is_some()) {
                     self.flash_on = !self.flash_on;
                     super::modern::map_marks::paint(&mut self.objects, t, ground(m), &self.marks, self.flash_on);
+                    self.marks_projection = Some((t, ground(m).to_array().map(f32::to_bits)));
                     dirty = true;
                 }
             } else if !self.flashes.is_empty() {
@@ -515,32 +613,47 @@ impl MinimapArt {
         if !dirty {
             return;
         }
-        let Some(mut img) = self.image.as_ref().and_then(|h| images.get_mut(h)) else { return };
+        let Some(handle) = self.image.as_ref() else { return };
+        let can_upload = images.get(handle).is_some_and(|i| i.texture_descriptor.usage.contains(TextureUsages::COPY_DST));
+        let dst = if can_upload {
+            images.get_mut_untracked(handle)
+        } else {
+            images.get_mut(handle).map(|a| a.into_inner())
+        };
+        let Some(img) = dst else { return };
         let Some(px) = img.data.as_mut() else { return };
         if px.len() != self.fogged.len() || self.objects.len() != px.len() {
             return;
         }
         // the objects over the layers below them
-        px.copy_from_slice(&self.fogged);
-        for (dst, src) in px.chunks_exact_mut(4).zip(self.objects.chunks_exact(4)) {
-            over(dst, src);
-        }
+        composite(px, &self.fogged, &self.objects);
+        self.upload_revision = self.upload_revision.wrapping_add(1);
     }
 
     /// The Modern objects layer, and the reports' places on it.
-    fn modern_marks(&mut self, b: &Battle, t: usize) {
-        use super::modern::map_marks::{Mark, Shape, marks, paint};
-        self.marks = marks(b, minimap_no_fog(b));
+    fn modern_marks(&mut self, b: &Battle, t: usize) -> bool {
+        use super::modern::map_marks::{Mark, Shape, marks, paint, same_picture};
+        let mut next = marks(b, minimap_no_fog(b));
         self.pings.retain_mut(|(_, src, dst, left, at)| {
             if *left == 0 {
                 return false;
             }
             *left -= 1;
-            self.marks.push(Mark { shape: Shape::Ping, at: *at, ink: [src[0], src[1], src[2]], selected: false, flash: Some([dst[0], dst[1], dst[2]]) });
+            next.push(Mark { shape: Shape::Ping, at: *at, ink: [src[0], src[1], src[2]], selected: false, flash: Some([dst[0], dst[1], dst[2]]) });
             true
         });
+        // Consecutive refreshes can see the same simulation snapshot. Always
+        // advance pings and retain the latest flash colours on a cache hit.
+        let map = ground(&b.world.map);
+        let projection = (t, map.to_array().map(f32::to_bits));
+        let reuse = self.marks_projection == Some(projection) && same_picture(&self.marks, self.flash_on, &next);
+        self.marks = next;
         self.flash_on = false;
-        paint(&mut self.objects, t, ground(&b.world.map), &self.marks, false);
+        if !reuse {
+            paint(&mut self.objects, t, map, &self.marks, false);
+            self.marks_projection = Some(projection);
+        }
+        !reuse
     }
 
     /// The fog layer over the terrain, with the supply border, into
@@ -553,22 +666,44 @@ impl MinimapArt {
         if !(due && changed) && self.fog_local.is_some() && !supply_changed {
             return false;
         }
+        let full = supply_changed || self.fog_local != Some(view) || self.fog_no_fog != no_fog;
         self.fog_at = now;
         self.fog_revision = b.world.fog.revision;
         self.fog_local = Some(view);
         self.fog_no_fog = no_fog;
-        // tile states: 0 visible, 1 explored, 255 never explored
-        let mut shade = Vec::new();
-        fog::shade(&b.world, b.view_kingdom(), 1, &mut shade);
         let (fw, fh) = (b.world.fog.width.max(0) as usize, b.world.fog.height.max(0) as usize);
-        let px = &mut self.fogged;
-        if px.len() != self.base.len() || fw == 0 || fh == 0 || shade.len() != fw * fh {
+        if fw == 0 || fh == 0 || self.fogged.len() != self.base.len() {
+            // A new battle can publish the terrain before its first fog grid.
+            // The first usable grid must repaint even if it matches the old one.
+            self.fog_local = None;
             return false;
         }
-        // 0x433620: each target pixel blends the tones of the four tiles
-        // around its point (bilinear, the tile index at the point's lower
-        // corner); the kingdom's MINIMAP_NO_FOG flag shows every tile as
-        // visible. The fog layer multiplies the terrain layer.
+        let full = full || self.fog_grid != (fw, fh);
+        if !full && no_fog {
+            return false;
+        }
+        // Refresh the timer above even if another kingdom's revision did
+        // not change any tiles for this viewer.
+        fog::shade(&b.world, b.view_kingdom(), 1, &mut self.fog_scratch);
+        if self.fog_scratch.len() != fw * fh {
+            self.fog_local = None;
+            return false;
+        }
+        if !full && self.fog_scratch == self.fog_tiles {
+            return false;
+        }
+        self.fog_grid = (fw, fh);
+        self.paint_fog(t, full);
+        std::mem::swap(&mut self.fog_tiles, &mut self.fog_scratch);
+        true
+    }
+
+    fn paint_fog(&mut self, t: usize, full: bool) {
+        let (fw, fh) = self.fog_grid;
+        let no_fog = self.fog_no_fog;
+        let (shade, previous) = (&self.fog_scratch, &self.fog_tiles);
+        let (base, alpha) = (&self.base, &self.supply_alpha);
+        let green = self.supply_color.map(byte);
         let tone = |s: u8| {
             if no_fog || s == 0 {
                 FOG_VISIBLE
@@ -584,26 +719,38 @@ impl MinimapArt {
             let j = if (i as f32) < tiles as f32 - 1.0 { i + 1 } else { i };
             (i, j, f - i as f32)
         };
-        for ty in 0..t {
-            let (y0, y1, wy) = axis(ty, fh);
-            for tx in 0..t {
-                let (x0, x1, wx) = axis(tx, fw);
-                let s = |x: usize, y: usize| tone(shade[y * fw + x]);
-                let v = s(x0, y0) * (1.0 - wx) * (1.0 - wy) + s(x1, y0) * wx * (1.0 - wy) + s(x0, y1) * (1.0 - wx) * wy + s(x1, y1) * wx * wy;
-                // 0x4324A0: the tone as a byte (truncated)
+        // Only the horizontal coordinates repeat for every row. Retain
+        // the original multiply order, even for a uniformly visible map:
+        // rounding before the byte truncation can change the final colour.
+        let columns: Vec<_> = (0..t).map(|tx| axis(tx, fw)).collect();
+        let paint = |(row, pixels): (usize, &mut [u8])| {
+            let (y0, y1, wy) = axis(t - 1 - row, fh);
+            let r0 = y0 * fw..(y0 + 1) * fw;
+            let r1 = y1 * fw..(y1 + 1) * fw;
+            let (top, bottom) = (&shade[r0.clone()], &shade[r1.clone()]);
+            if !full && top == &previous[r0] && bottom == &previous[r1] {
+                return;
+            }
+            let source = &base[row * t * 4..(row + 1) * t * 4];
+            for (tx, ((dst, src), &(x0, x1, wx))) in pixels.chunks_exact_mut(4).zip(source.chunks_exact(4)).zip(&columns).enumerate() {
+                let v = tone(top[x0]) * (1.0 - wx) * (1.0 - wy)
+                    + tone(top[x1]) * wx * (1.0 - wy)
+                    + tone(bottom[x0]) * (1.0 - wx) * wy
+                    + tone(bottom[x1]) * wx * wy;
                 let fog = byte(v);
-                let i = ((t - 1 - ty) * t + tx) * 4;
                 for c in 0..3 {
-                    px[i + c] = multiply(self.base[i + c], fog);
+                    dst[c] = multiply(src[c], fog);
+                }
+                if let Some(&a) = alpha.get(row * t + tx) {
+                    over(dst, &[green[0], green[1], green[2], a]);
                 }
             }
+        };
+        if t >= 256 {
+            self.fogged.par_chunks_exact_mut(t * 4).with_min_len(8).enumerate().for_each(paint);
+        } else {
+            self.fogged.chunks_exact_mut(t * 4).enumerate().for_each(paint);
         }
-        // 0x712900 mode 1: the supply layer blended by its alpha
-        let green = self.supply_color.map(byte);
-        for (dst, &a) in px.chunks_exact_mut(4).zip(&self.supply_alpha) {
-            over(dst, &[green[0], green[1], green[2], a]);
-        }
-        true
     }
 
     /// The icon's pixels (loaded once per path).
@@ -626,16 +773,38 @@ impl MinimapArt {
         let w = &b.world;
         let map = &w.map;
         let (mw, mh) = (map.width as f32 * map.cell_size, map.height as f32 * map.cell_size);
-        let mut r = Raster { t: t as i32, px: vec![[0u8; 4]; t * t], prio: vec![0u8; t * t], border: rgba(self.border), flash: None, flashes: Vec::new() };
+        // Temporarily take the reusable buffers while icon lookups borrow
+        // self. Raster::idx writes directly in the image's top-first order.
+        let mut pixels = std::mem::take(&mut self.objects);
+        let mut priorities = std::mem::take(&mut self.priorities);
+        let mut flashes = std::mem::take(&mut self.flashes);
+        pixels.clear();
+        pixels.resize(t * t * 4, 0);
+        priorities.clear();
+        priorities.resize(t * t, 0);
+        flashes.clear();
+        let mut r = Raster {
+            t: t as i32,
+            px: pixels.as_chunks_mut::<4>().0,
+            prio: priorities,
+            border: rgba(self.border),
+            flash: None,
+            flashes,
+        };
         let (sx, sy) = (t as f32 / mw.max(1e-3), t as f32 / mh.max(1e-3));
-        let selected: std::collections::HashSet<u32> = b
-            .selection
-            .iter()
-            .flat_map(|u| match *u {
-                Unit::Org(o) => w.orgs.get(o as usize).map(|o| o.members.clone()).unwrap_or_default(),
-                Unit::Actor(a) => vec![a],
-            })
-            .collect();
+        let mut selected = std::collections::HashSet::<u32>::new();
+        for &unit in &b.selection {
+            match unit {
+                Unit::Org(o) => {
+                    if let Some(org) = w.orgs.get(o as usize) {
+                        selected.extend(org.members.iter().copied());
+                    }
+                }
+                Unit::Actor(a) => {
+                    selected.insert(a);
+                }
+            }
+        }
         let local_team = w.kingdoms.iter().find(|k| k.id == b.local).map(|k| k.team);
         // 0x435BC0: MINIMAP_NO_FOG draws every object as if it were seen
         let no_fog = minimap_no_fog(b);
@@ -662,11 +831,13 @@ impl MinimapArt {
         }
         // ghosts of remembered actors already gone (none while everything
         // live is shown)
-        for (id, m) in fog::memories(w, b.view_kingdom()).into_iter().filter(|_| !no_fog) {
-            if w.actor(id).is_some_and(|a| a.alive) || !w.data.def(m.def).radar {
-                continue;
+        if !no_fog {
+            for (id, m) in fog::memories(w, b.view_kingdom()) {
+                if w.actor(id).is_some_and(|a| a.alive) || !w.data.def(m.def).radar {
+                    continue;
+                }
+                objects.push((m.def, m.pos, m.facing, m.kingdom, false, None));
             }
-            objects.push((m.def, m.pos, m.facing, m.kingdom, false, None));
         }
         for (def_id, pos, facing, owner, is_selected, id) in objects {
             let def = w.data.def(def_id);
@@ -681,7 +852,7 @@ impl MinimapArt {
                 None => Relation::Other,
             };
             let selected = relation == Relation::Own && is_selected;
-            let icon = def.minimap_icon.clone();
+            let icon = def.minimap_icon.as_deref();
             // 0x433B50: the relation colour; an object of no relation is
             // drawn only by its icon
             // 0x433B50 with no view kingdom: the neutral colour, replaced by
@@ -732,7 +903,7 @@ impl MinimapArt {
             // 0x434390: an own live object flashes
             r.flash = id.filter(|_| relation == Relation::Own).and_then(|a| flash_of(w, a, self.under_siege, self.requires_supply)).map(rgba);
             // 0x434D70
-            if let Some(px) = icon.as_deref().and_then(|i| self.icon(data, i)) {
+            if let Some(px) = icon.and_then(|i| self.icon(data, i)) {
                 blit(&mut r, px, at, sx, c, p);
                 continue;
             }
@@ -775,18 +946,10 @@ impl MinimapArt {
                 }
             }
         }
-        // into the image's row order (row 0 = world y = H)
-        let out = &mut self.objects;
-        out.clear();
-        out.resize(t * t * 4, 0);
-        for y in 0..t {
-            for x in 0..t {
-                let i = ((t - 1 - y) * t + x) * 4;
-                out[i..i + 4].copy_from_slice(&r.px[y * t + x]);
-            }
-        }
         // 0x433FC0: a new flash list, its state back to the drawn colours
-        self.flashes = r.flashes.into_iter().map(|(i, a, f)| (((t - 1 - i / t) * t + i % t) * 4, a, f)).collect();
+        self.flashes = r.flashes;
+        self.priorities = r.prio;
+        self.objects = pixels;
         self.flash_on = false;
     }
 
@@ -820,6 +983,7 @@ impl MinimapArt {
     /// point.
     fn ping_layer(&mut self, data: &aa_ui::fs::DataRoot, sx: f32, sy: f32, t: usize) {
         let pings = std::mem::take(&mut self.pings);
+        let mut flashes = std::mem::take(&mut self.flashes);
         let mut kept = Vec::new();
         for (icon, src, dst, left, at) in pings {
             if left == 0 {
@@ -827,7 +991,7 @@ impl MinimapArt {
             }
             let (cx, cy) = ((at.x * sx) as i32, (at.y * sy) as i32);
             if let Some(px) = self.icon(data, &icon) {
-                let (w, h, rgba) = (px.w, px.h, px.rgba.clone());
+                let (w, h, rgba) = (px.w, px.h, &px.rgba);
                 for row in 0..h {
                     for col in 0..w {
                         let k = ((row * w + col) * 4) as usize;
@@ -842,19 +1006,22 @@ impl MinimapArt {
                         let i = ((t - 1 - y as usize) * t + x as usize) * 4;
                         let a = [multiply(src[0], s[0]), multiply(src[1], s[1]), multiply(src[2], s[2]), 0xFF];
                         let b = [multiply(dst[0], s[0]), multiply(dst[1], s[1]), multiply(dst[2], s[2]), 0xFF];
-                        self.flashes.insert(0, (i, a, b));
+                        flashes.push((i, a, b));
                     }
                 }
             }
             kept.push((icon, src, dst, left - 1, at));
         }
         self.pings = kept;
+        self.flashes = flashes;
     }
 
     /// `0x432F60`: every flashing pixel in its drawn colour or (next time)
     /// its flash colour, alternately.
     fn toggle_flash(&mut self) {
-        for &(i, a, f) in &self.flashes {
+        // Native inserts at the head. Reverse traversal keeps that order,
+        // including repeated writes to a single object or ping pixel.
+        for &(i, a, f) in self.flashes.iter().rev() {
             if let Some(px) = self.objects.get_mut(i..i + 4) {
                 px.copy_from_slice(if self.flash_on { &f } else { &a });
             }
@@ -915,9 +1082,9 @@ enum Shape {
 
 impl Shape {
     fn of(def: &aa_play::Def) -> Shape {
-        match (def.blocking_shape.as_deref().map(str::to_ascii_uppercase).as_deref(), def.blocking_size) {
-            (Some("CIRCLE"), Some(s)) => Shape::Circle(s[0]),
-            (Some("SQUARE") | Some("RECT"), Some(s)) => Shape::Box(s[0] * 0.5, s[1] * 0.5),
+        match (def.blocking_shape.as_deref(), def.blocking_size) {
+            (Some(kind), Some(s)) if kind.eq_ignore_ascii_case("CIRCLE") => Shape::Circle(s[0]),
+            (Some(kind), Some(s)) if kind.eq_ignore_ascii_case("SQUARE") || kind.eq_ignore_ascii_case("RECT") => Shape::Box(s[0] * 0.5, s[1] * 0.5),
             _ => Shape::Point,
         }
     }
@@ -941,23 +1108,23 @@ impl Shape {
     }
 }
 
-/// The objects layer of one refresh: colour and priority per target pixel
-/// (row 0 = world y = 0).
-struct Raster {
+/// The objects layer of one refresh: colour and priority per target pixel.
+/// Callers pass world y up. Storage has the image's top row first.
+struct Raster<'a> {
     t: i32,
-    px: Vec<[u8; 4]>,
+    px: &'a mut [[u8; 4]],
     prio: Vec<u8>,
     border: [u8; 4],
     /// The flash colour of the object being drawn (`0x434390`), if any.
     flash: Option<[u8; 4]>,
-    /// Flashing pixels (`0x434930` / `0x434140`, newest first): raster
-    /// index, the drawn colour, the flash colour.
+    /// Flashing pixels (`0x434930` / `0x434140`) in draw order: image
+    /// byte offset, the drawn colour, the flash colour.
     flashes: Vec<(usize, [u8; 4], [u8; 4])>,
 }
 
-impl Raster {
+impl Raster<'_> {
     fn idx(&self, x: i32, y: i32) -> Option<usize> {
-        (x >= 0 && y >= 0 && x < self.t && y < self.t).then(|| (y * self.t + x) as usize)
+        (x >= 0 && y >= 0 && x < self.t && y < self.t).then(|| ((self.t - 1 - y) * self.t + x) as usize)
     }
 
     /// An object pixel: it replaces only a lower priority. A flashing
@@ -968,7 +1135,7 @@ impl Raster {
                 self.px[i] = c;
                 self.prio[i] = p;
                 if let Some(f) = self.flash {
-                    self.flashes.insert(0, (i, c, f));
+                    self.flashes.push((i * 4, c, f));
                 }
             }
         }
@@ -990,7 +1157,7 @@ impl Raster {
 /// (column x - w/2 .. along world x, row y - h/2 .. along world y; both
 /// from the x scale), each the icon colour times `c` / 256, solid white
 /// for a white `c`.
-fn blit(r: &mut Raster, icon: &IconPixels, at: Vec2, s: f32, c: [u8; 4], p: u8) {
+fn blit(r: &mut Raster<'_>, icon: &IconPixels, at: Vec2, s: f32, c: [u8; 4], p: u8) {
     let (cx, cy) = ((at.x * s) as i32, (at.y * s) as i32);
     let white = c[0] == 0xFF && c[1] == 0xFF && c[2] == 0xFF;
     for row in 0..icon.h {
@@ -1008,14 +1175,14 @@ fn blit(r: &mut Raster, icon: &IconPixels, at: Vec2, s: f32, c: [u8; 4], p: u8) 
             // the flash colour times the icon pixel (no white case)
             if let Some(f) = r.flash {
                 let drawn = r.px[i];
-                r.flashes.insert(0, (i, drawn, [multiply(src[0], f[0]), multiply(src[1], f[1]), multiply(src[2], f[2]), 0xFF]));
+                r.flashes.push((i * 4, drawn, [multiply(src[0], f[0]), multiply(src[1], f[1]), multiply(src[2], f[2]), 0xFF]));
             }
         }
     }
 }
 
 /// `0x434D70` point: an `n` pixel square (from x - n/2) with a border ring.
-fn point(r: &mut Raster, x0: i32, y0: i32, n: i32, c: [u8; 4], p: u8) {
+fn point(r: &mut Raster<'_>, x0: i32, y0: i32, n: i32, c: [u8; 4], p: u8) {
     let half = n >> 1;
     let t = r.t;
     for row in 0..n {
@@ -1075,7 +1242,7 @@ fn cross(p0: Vec2, p1: Vec2, q0: Vec2, q1: Vec2) -> Option<Vec2> {
 /// `0x434D70` outline: the shape's box turned by the facing, filled row by
 /// row inside the shape's bounds (`0x46E540`), with a one pixel border.
 #[allow(clippy::too_many_arguments)]
-fn footprint(r: &mut Raster, shape: &Shape, at: Vec2, dir: Vec2, sx: f32, sy: f32, c: [u8; 4], p: u8) {
+fn footprint(r: &mut Raster<'_>, shape: &Shape, at: Vec2, dir: Vec2, sx: f32, sy: f32, c: [u8; 4], p: u8) {
     let (hx, hy) = shape.half();
     // bounds (world units)
     let (lo, hi) = match shape {
@@ -1112,15 +1279,15 @@ fn footprint(r: &mut Raster, shape: &Shape, at: Vec2, dir: Vec2, sx: f32, sy: f3
         if row >= t {
             return;
         }
-        let mut xs = Vec::with_capacity(4);
+        let (mut from, mut to, mut hits) = (f32::MAX, f32::MIN, 0);
         for i in 0..4 {
             if let Some(q) = cross(Vec2::new(x_lo, y), Vec2::new(x_hi, y), corners[i], corners[(i + 1) % 4]) {
-                xs.push(q.x);
+                from = from.min(q.x);
+                to = to.max(q.x);
+                hits += 1;
             }
         }
-        if xs.len() >= 2 {
-            let from = xs.iter().copied().fold(f32::MAX, f32::min);
-            let to = xs.iter().copied().fold(f32::MIN, f32::max);
+        if hits >= 2 {
             let mut x = from;
             while x <= to {
                 let col = x as i32;
@@ -1243,6 +1410,148 @@ pub fn draw(ui: &aa_ui::ui::Ui, art: &mut MinimapArt, b: &Battle, rect: aa_ui::l
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composite_endpoints_and_translucent_edges_match_byte_blending() {
+        let mut terrain = Vec::new();
+        let mut objects = Vec::new();
+        for alpha in 0..=255u8 {
+            for value in 0..=255u8 {
+                terrain.extend_from_slice(&[value, 255 - value, 0, 255]);
+                objects.extend_from_slice(&[255 - value, value, 255, alpha]);
+            }
+        }
+        let mut actual = vec![0; terrain.len()];
+        composite(&mut actual, &terrain, &objects);
+        for (dst, src) in terrain.chunks_exact_mut(4).zip(objects.chunks_exact(4)) {
+            over(dst, src);
+        }
+        assert!(actual == terrain);
+    }
+
+    #[test]
+    fn modern_reuse_advances_pings_and_invalidates_on_resize_or_flash() {
+        let b = crate::ui::zone_border::supply_fixture();
+        let mut art = MinimapArt::default();
+        art.pings.push((String::new(), [255, 25, 0, 255], [1, 2, 255, 255], 4, Vec2::splat(10.0)));
+        assert!(art.modern_marks(&b, 96));
+        let first = art.objects.clone();
+        assert!(first.iter().any(|v| *v != 0));
+        assert!(!art.modern_marks(&b, 96));
+        assert_eq!(art.objects, first);
+        assert_eq!(art.pings[0].3, 2);
+        assert!(art.modern_marks(&b, 127));
+        assert_eq!(art.objects.len(), 127 * 127 * 4);
+        let before_toggle = art.objects.clone();
+        art.flash_on = true;
+        crate::ui::modern::map_marks::paint(&mut art.objects, 127, ground(&b.world.map), &art.marks, true);
+        assert!(art.objects != before_toggle);
+        assert!(art.modern_marks(&b, 127));
+        assert!(art.objects == before_toggle);
+        assert!(art.modern_marks(&b, 127));
+        assert!(art.pings.is_empty());
+        assert!(art.objects.iter().all(|v| *v == 0));
+    }
+
+    #[test]
+    fn legacy_image_rows_and_overlapping_flash_writes_match_native_head_order() {
+        let mut art = MinimapArt { objects: vec![0; 5 * 5 * 4], ..Default::default() };
+        let mut raster = Raster {
+            t: 5,
+            px: art.objects.as_chunks_mut::<4>().0,
+            prio: vec![0; 25],
+            border: [33; 4],
+            flash: Some([90, 8, 200, 255]),
+            flashes: Vec::new(),
+        };
+        let ink = [10, 20, 30, 255];
+        raster.put(1, 0, ink, 1);
+        raster.put(1, 0, [100; 4], 1); // equal priority loses
+        raster.flash = Some([0, 70, 80, 255]);
+        let icon = IconPixels { w: 1, h: 1, rgba: vec![255; 4] };
+        for at in [Vec2::new(1.0, 0.0), Vec2::new(3.0, 4.0)] {
+            blit(&mut raster, &icon, at, 1.0, [255; 4], 2);
+        }
+        let low = (4 * 5 + 1) * 4;
+        let high = 3 * 4;
+        art.flashes = raster.flashes;
+        assert_eq!(art.flashes.iter().map(|x| x.0).collect::<Vec<_>>(), [low, low, high]);
+        let mut expected = vec![0u8; 5 * 5 * 4];
+        expected[low..low + 4].fill(255);
+        expected[high..high + 4].fill(255);
+        assert_eq!(art.objects, expected);
+        // A ping arrives last. Both toggle passes must replay it first.
+        art.icons.insert("ping".into(), Some(icon));
+        art.pings.push(("ping".into(), [140; 4], [150; 4], 1, Vec2::new(1.0, 0.0)));
+        art.ping_layer(&aa_ui::fs::DataRoot::new("."), 1.0, 1.0, 5);
+        assert_eq!(art.flashes.len(), 4);
+        art.toggle_flash();
+        expected[low..low + 4].copy_from_slice(&ink);
+        assert_eq!(art.objects, expected);
+        art.toggle_flash();
+        expected[low..low + 4].copy_from_slice(&[90, 8, 200, 255]);
+        expected[high..high + 4].copy_from_slice(&[0, 69, 79, 255]);
+        assert_eq!(art.objects, expected);
+    }
+
+    #[test]
+    fn unchanged_fog_rows_and_parallel_layers_match_full_composition_byte_for_byte() {
+        for t in [19usize, 172, 273] {
+            let (fw, fh) = (37usize, 29usize);
+            let mut art = MinimapArt {
+                base: (0..t * t * 4).map(|i| (i * 37) as u8).collect(),
+                fog_grid: (fw, fh),
+                fog_scratch: (0..fw * fh).map(|i| [0, 1, 255][i % 3]).collect(),
+                supply_alpha: (0..t * t).map(|i| [0, 0, 127, 255][i % 4]).collect(),
+                supply_color: [0.3, 1.0, 0.15],
+                ..Default::default()
+            };
+            art.fogged = art.base.clone();
+            let objects: Vec<_> = (0..t * t * 4).map(|i| if i % 13 < 5 { 0 } else { (i * 17) as u8 }).collect();
+            for pass in 0..4 {
+                if pass == 1 {
+                    art.fog_tiles.clone_from(&art.fog_scratch);
+                    assert_eq!(art.fog_tiles[10 * fw + 7], 255);
+                    art.fog_scratch[10 * fw + 7] = 0;
+                }
+                art.fog_no_fog = pass == 2;
+                art.paint_fog(t, pass != 1);
+                let green = art.supply_color.map(byte);
+                let mut expected = art.base.clone();
+                for ty in 0..t {
+                    for tx in 0..t {
+                        let axis = |p: usize, n: usize| {
+                            let f = p as f32 * n as f32 / t as f32;
+                            let i = (f as usize).min(n - 1);
+                            (i, (i + 1).min(n - 1), f - i as f32)
+                        };
+                        let (x0, x1, wx) = axis(tx, fw);
+                        let (y0, y1, wy) = axis(ty, fh);
+                        let tone = |x, y| match art.fog_scratch[y * fw + x] {
+                            _ if art.fog_no_fog => FOG_VISIBLE,
+                            0 => FOG_VISIBLE,
+                            255 => FOG_UNEXPLORED,
+                            _ => FOG_EXPLORED,
+                        };
+                        let v = tone(x0, y0) * (1.0 - wx) * (1.0 - wy) + tone(x1, y0) * wx * (1.0 - wy)
+                            + tone(x0, y1) * (1.0 - wx) * wy + tone(x1, y1) * wx * wy;
+                        let i = ((t - 1 - ty) * t + tx) * 4;
+                        for c in 0..3 {
+                            expected[i + c] = multiply(art.base[i + c], byte(v));
+                        }
+                        over(&mut expected[i..i + 4], &[green[0], green[1], green[2], art.supply_alpha[i / 4]]);
+                    }
+                }
+                assert!(expected == art.fogged, "fog t={t} pass={pass}");
+                let mut actual = vec![0; expected.len()];
+                composite(&mut actual, &art.fogged, &objects);
+                for (dst, src) in expected.chunks_exact_mut(4).zip(objects.chunks_exact(4)) {
+                    over(dst, src);
+                }
+                assert!(expected == actual, "objects t={t} pass={pass}");
+            }
+        }
+    }
 
     #[test]
     fn friendly_supply_on_minimap_switches_sides_immediately_while_paused() {

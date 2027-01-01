@@ -12,12 +12,8 @@ pub fn spawn(battle: Option<ResMut<Battle>>, ready: Option<Res<super::FxState>>,
         return;
     }
     let Some(mut battle) = battle else { return };
-    // AA_BEVY_FX_BENCH_SPEED: the game speed for the measurement (slow
-    // motion lets short animations such as a tank's recoil or a bomber's
-    // pass be captured frame by frame on a slow renderer).
-    if let Some(speed) = std::env::var("AA_BEVY_FX_BENCH_SPEED").ok().and_then(|v| v.parse::<f32>().ok()) {
-        battle.speed = speed;
-    }
+    // Scripted speed changes belong to the simulation clock. FX readiness
+    // varies with shader and texture load times.
     // AA_BEVY_VIEW_TEST_HQ=<fraction>: the local kingdom's buildings start at
     // that fraction of their health (aspect skins: aspect_disabled at 0.40).
     if let Some(f) = std::env::var("AA_BEVY_VIEW_TEST_HQ").ok().and_then(|v| v.parse::<f32>().ok()) {

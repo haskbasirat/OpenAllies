@@ -497,7 +497,7 @@ pub(crate) fn superseded(world: &mut World, unit: Unit) {
         end_org(world, &mut st, o, None);
     }
     if let Unit::Actor(a) = unit
-        && let Some(s) = st.actors.get_mut(a as usize)
+        && let Some(s) = st.actors.row_mut(a as usize)
         && s.task.is_some()
     {
         s.task = None;

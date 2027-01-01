@@ -1,5 +1,11 @@
 //! Axis & Allies on Bevy: app wiring. Owner: UI (menus, HUD, camera, input).
 //! The battle scene (lead) is added as `scene::ScenePlugin`.
+// Short-lived unit queries and the renderer allocate concurrently.
+// Only Rust allocations in this executable use this heap.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod activity;
 mod window_icon;
 mod audio;
@@ -45,6 +51,11 @@ fn main() -> anyhow::Result<()> {
         return ui::update::run_finish_update(&finish);
     }
     let scene = scene::prepare()?;
+    // Keep simulation/input scheduling ordered. A bounded render pool can
+    // help with visibility and transform propagation in very large scenes.
+    let view_threads = std::env::var("AA_VIEW_THREADS").ok()
+        .and_then(|x| x.parse::<usize>().ok()).unwrap_or(4)
+        .clamp(1, std::thread::available_parallelism().map_or(1, |n| n.get().min(12)));
     let active_render_mode = render_mode::RenderMode::from_env();
     let render_debug_flags = gpu_stats::debug_flags();
     let wgpu_settings = render_mode::build_wgpu_settings();
@@ -79,14 +90,12 @@ fn main() -> anyhow::Result<()> {
             }),
             ..default()
         })
-        // Run Bevy's lightweight per-frame ECS parallel iterators inline instead
-        // of dispatching 16-thread ComputeTaskPool barriers across P/E-cores every
-        // sub-millisecond frame. Background loading uses rayon / std::thread.
+        // Small scenes normally use inline per-frame ECS iterators.
         .set(bevy::app::TaskPoolPlugin {
             task_pool_options: bevy::app::TaskPoolOptions {
                 compute: bevy::app::TaskPoolThreadAssignmentPolicy {
-                    min_threads: 1,
-                    max_threads: 1,
+                    min_threads: view_threads,
+                    max_threads: view_threads,
                     percent: 0.0,
                     on_thread_spawn: None,
                     on_thread_destroy: None,
@@ -169,6 +178,7 @@ fn main() -> anyhow::Result<()> {
     app.add_plugins(screenshot::ScreenshotPlugin);
     app.add_plugins(playtest_mcp::PlaytestMcpPlugin);
     frame_profile::install(&mut app);
+    session::install_worker(&mut app);
     // Keep PipelinedRenderingPlugin so Main and Render execute concurrently on
     // two threads, while avoiding 24-core MultiThreadedExecutor dispatch/barrier
     // overhead across lightweight per-frame schedules (~350-450 us/frame).
@@ -181,19 +191,25 @@ fn main() -> anyhow::Result<()> {
             PostUpdate.intern(),
             Last.intern(),
         ] {
+            if view_threads > 1 && label == PostUpdate.intern() {
+                continue;
+            }
             app.edit_schedule(label, |s| {
                 s.set_executor(SingleThreadedExecutor::new());
             });
         }
         if let Some(render_app) = app.get_sub_app_mut(bevy::render::RenderApp) {
-            configure_render_schedules(render_app, cfg!(target_os = "macos"));
+            // Independent resource uploads and render preparation can share
+            // the bounded view pool. Keep command recording ordered.
+            let parallel_prepare = view_threads > 1 && std::env::var("AA_PARALLEL_PREP").as_deref() == Ok("1");
+            configure_render_schedules(render_app, cfg!(target_os = "macos") || parallel_prepare);
         }
     }
     app.run();
     Ok(())
 }
 
-fn configure_render_schedules(render_app: &mut bevy::app::SubApp, main_thread_surface: bool) {
+fn configure_render_schedules(render_app: &mut bevy::app::SubApp, keep_render_executor: bool) {
     use bevy::ecs::schedule::{ScheduleLabel, SingleThreadedExecutor};
     use bevy::render::Render;
 
@@ -207,7 +223,7 @@ fn configure_render_schedules(render_app: &mut bevy::app::SubApp, main_thread_su
     ] {
         // On macOS, create_surfaces touches NSView. Keep Bevy's default
         // executor on Render so its NonSendMarker routes it to the app thread.
-        if main_thread_surface && label == Render.intern() {
+        if keep_render_executor && label == Render.intern() {
             continue;
         }
         render_app.edit_schedule(label, |s| {

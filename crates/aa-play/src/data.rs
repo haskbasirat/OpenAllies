@@ -863,12 +863,47 @@ pub fn broken_key(layout: &str) -> String {
     format!("broken property of {}", layout.to_ascii_lowercase())
 }
 
+const fn component_bit(name: &str) -> u32 {
+    // Slice::eq_ignore_ascii_case is not const on Rust 1.88.
+    let name = name.as_bytes();
+    let mut i = 0;
+    while i < aa_rules::native::COMPONENTS.len() {
+        let (component, bit) = aa_rules::native::COMPONENTS[i];
+        let component = component.as_bytes();
+        if component.len() == name.len() {
+            let mut j = 0;
+            while j < name.len() && component[j].to_ascii_lowercase() == name[j].to_ascii_lowercase() {
+                j += 1;
+            }
+            if j == name.len() {
+                return 1 << bit;
+            }
+        }
+        i += 1;
+    }
+    0
+}
+
 impl Def {
+    #[inline]
     pub fn has_component(&self, name: &str) -> bool {
-        aa_rules::native::COMPONENTS
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name))
-            .is_some_and(|(_, bit)| self.components & (1 << bit) != 0)
+        // Resolve common literal checks at compile time from the same
+        // registry that handles dynamic names and arbitrary casing.
+        macro_rules! masks {
+            ($($component:literal),+) => {
+                match name {
+                    $($component => const { component_bit($component) },)+
+                    _ => component_bit(name)
+                }
+            }
+        }
+        let mask = masks!(
+            "BodyComponent", "MoverComponent", "OrganizationComponent", "ConstructionComponent",
+            "ElementComponent", "AircraftComponent", "PerformerComponent", "HQComponent",
+            "CityComponent", "ExperienceComponent", "BuilderComponent", "StructureComponent",
+            "WallComponent", "RecruitComponent", "SettlementComponent", "PropertiesComponent"
+        );
+        self.components & mask != 0
     }
 }
 
@@ -911,6 +946,80 @@ pub struct NationDef {
     pub eligible_factions: Vec<String>,
 }
 
+/// Canonical iteration and on-disk order stay lexical. During battles,
+/// frequent property IDs are resolved through an immutable per-data index.
+/// Any mutable map access invalidates it, including an editor's get_mut.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PropertyTable {
+    ordered: BTreeMap<String, PropertyDef>,
+    #[serde(skip)]
+    index: std::sync::OnceLock<PropertyIndex>,
+}
+
+impl Clone for PropertyTable {
+    fn clone(&self) -> Self {
+        Self { ordered: self.ordered.clone(), index: Default::default() }
+    }
+}
+
+impl std::ops::Deref for PropertyTable {
+    type Target = BTreeMap<String, PropertyDef>;
+    fn deref(&self) -> &Self::Target { &self.ordered }
+}
+
+impl std::ops::DerefMut for PropertyTable {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.index.take();
+        &mut self.ordered
+    }
+}
+
+impl<'a> IntoIterator for &'a PropertyTable {
+    type Item = (&'a String, &'a PropertyDef);
+    type IntoIter = std::collections::btree_map::Iter<'a, String, PropertyDef>;
+    fn into_iter(self) -> Self::IntoIter { self.ordered.iter() }
+}
+
+impl FromIterator<(String, PropertyDef)> for PropertyTable {
+    fn from_iter<T: IntoIterator<Item = (String, PropertyDef)>>(iter: T) -> Self {
+        Self { ordered: iter.into_iter().collect(), index: Default::default() }
+    }
+}
+
+#[derive(Debug)]
+struct PropertyIndex {
+    slots: Vec<usize>,
+    entries: Vec<(Box<str>, PropertyDef)>,
+}
+
+impl PropertyIndex {
+    // A short signature chooses a candidate. The full key is always
+    // checked. Similar prefixes and collisions go to the ordered table.
+    #[inline]
+    fn slot(id: &str, mask: usize) -> usize {
+        let b = id.as_bytes();
+        let word = |i| u32::from_le_bytes(b[i..i+4].try_into().unwrap()) | 0x2020_2020;
+        let hash = if b.len() >= 4 {
+            word(0) ^ word((b.len() - 4) / 2).rotate_left(13) ^ word(b.len() - 4).rotate_left(21)
+        } else { 0 };
+        ((hash ^ b.len() as u32).wrapping_mul(0x9e37_79b9).reverse_bits() as usize) & mask
+    }
+    fn build(properties: &BTreeMap<String, PropertyDef>) -> Self {
+        let mut slots = vec![usize::MAX; (properties.len() * 4).next_power_of_two()];
+        let mut entries = Vec::with_capacity(properties.len());
+        for (name, property) in properties {
+            if name.len() < 4 || name.bytes().any(|b| b.is_ascii_uppercase()) { continue; }
+            let i = Self::slot(name, slots.len() - 1);
+            if slots[i] == usize::MAX {
+                slots[i] = entries.len();
+                entries.push((name.as_str().into(), property.clone()));
+            }
+        }
+        Self { slots, entries }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GameData {
     /// (movement owner) FormationData +24 `[Property]` modifiers by lower-case
@@ -949,7 +1058,7 @@ pub struct GameData {
     /// Game/kingdom_colors.tgi in registry order: (IDS, RGB 0..1).
     pub kingdom_colors: Vec<(String, [f32; 3])>,
     /// Every Property definition by lower-case IDS.
-    pub properties: BTreeMap<String, PropertyDef>,
+    pub properties: PropertyTable,
     /// Every ActorState definition by lower-case IDS.
     pub actor_states: BTreeMap<String, ActorStateDef>,
     /// Game/handicaps.tgi in order (easy, medium, hard): (IDS, property).
@@ -957,6 +1066,23 @@ pub struct GameData {
     /// Lower-case index of `rules` (built on the first `rule_ci` miss).
     #[serde(skip)]
     pub rules_lower: std::sync::OnceLock<BTreeMap<String, f32>>,
+}
+
+/// The registry keys are ASCII-lowercased at load time. Look up normalized
+/// IDs by reference and fold short mixed-case IDs in place on the stack.
+/// Always read the live maps so edits and profile changes need no invalidation.
+#[inline]
+fn with_lower_id<R>(id: &str, lookup: impl FnOnce(&str) -> R) -> R {
+    if !id.as_bytes().iter().any(u8::is_ascii_uppercase) {
+        return lookup(id);
+    }
+    let mut storage = [0u8; 96];
+    let Some(bytes) = storage.get_mut(..id.len()) else {
+        return lookup(&id.to_ascii_lowercase());
+    };
+    bytes.copy_from_slice(id.as_bytes());
+    bytes.make_ascii_lowercase();
+    lookup(std::str::from_utf8(bytes).expect("ASCII case changes preserve UTF-8"))
 }
 
 impl GameData {
@@ -967,8 +1093,7 @@ impl GameData {
     /// `eastern_europe_village01` for what is now `western_europe_...`), then the
     /// registry.
     pub fn find(&self, thing: &str) -> Option<DefId> {
-        let key = thing.to_ascii_lowercase();
-        self.translated.get(&key).or_else(|| self.by_id.get(&key)).copied()
+        with_lower_id(thing, |key| self.translated.get(key).or_else(|| self.by_id.get(key)).copied())
     }
     pub fn rule(&self, name: &str) -> Option<f32> {
         self.rules.get(name).copied()
@@ -984,7 +1109,16 @@ impl GameData {
     }
     /// Property definition by IDS (any case).
     pub fn property(&self, id: &str) -> Option<&PropertyDef> {
-        self.properties.get(&id.to_ascii_lowercase())
+        if self.properties.len() >= 32 && id.len() >= 4 {
+            let idx = self.properties.index.get_or_init(|| PropertyIndex::build(&self.properties));
+            let i = PropertyIndex::slot(id, idx.slots.len() - 1);
+            if let Some((name, value)) = idx.entries.get(idx.slots[i])
+                && (name.as_ref() == id || name.eq_ignore_ascii_case(id))
+            {
+                return Some(value);
+            }
+        }
+        with_lower_id(id, |key| self.properties.get(key))
     }
     pub fn resource_index(&self, id: &str) -> Option<usize> {
         self.resources.iter().position(|r| r.id.eq_ignore_ascii_case(id))
@@ -1019,6 +1153,87 @@ impl GameData {
     /// under the folder's own key (the stock cache is not touched).
     pub fn load_on(game_root: &std::path::Path, folder: &DataFolder) -> anyhow::Result<Self> {
         loader::load_on(game_root, folder)
+    }
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+
+    #[test]
+    fn property_index_verifies_collisions_and_tracks_live_edits() {
+        let mut data = GameData::default();
+        for i in 0..128 {
+            let name = format!("test{i:03}_property_long_shared_suffix");
+            data.properties.insert(name.clone(), PropertyDef { id: name, ..Default::default() });
+        }
+        for (name, _) in &data.properties {
+            assert_eq!(data.property(&name.to_ascii_uppercase()).unwrap().id, *name);
+        }
+        let key = data.properties.keys().next().unwrap().clone();
+        assert_eq!(serde_json::to_vec(&data.properties).unwrap(), serde_json::to_vec(&data.properties.ordered).unwrap());
+        let copy = data.clone();
+        data.properties.get_mut(&key).unwrap().is_technology = true;
+        assert!(data.property(&key).unwrap().is_technology);
+        assert!(!copy.property(&key).unwrap().is_technology);
+        data.properties.remove(&key);
+        assert!(data.property(&key).is_none());
+    }
+
+    #[test]
+    fn component_shortcuts_and_mixed_case_use_the_same_registry() {
+        let mut def = Def::default();
+        for (i, bit) in aa_rules::native::COMPONENTS {
+            def.components = 1 << bit;
+            for (other, _) in aa_rules::native::COMPONENTS {
+                assert_eq!(def.has_component(other), i == other);
+                assert_eq!(def.has_component(&other.to_ascii_uppercase()), i == other);
+            }
+            assert!(!def.has_component("NotAComponent"));
+        }
+    }
+
+    #[test]
+    fn folded_ids_match_ascii_lowercase_at_buffer_boundaries() {
+        for id in [
+            String::new(),
+            "infantry_entrench".into(),
+            "Tank_ÉCOLE_Δ".into(),
+            "i".repeat(95) + "D",
+            "i".repeat(96) + "D",
+            "Ünit_01".repeat(40),
+        ] {
+            let key = id.to_ascii_lowercase();
+            let mut data = GameData::default();
+            data.by_id.insert(key.clone(), 3);
+            data.properties.insert(key.clone(), PropertyDef { id: key.clone(), ..Default::default() });
+            assert_eq!(data.find(&id), Some(3));
+            assert_eq!(data.property(&id).unwrap().id, key);
+        }
+        let id = "infantry_entrench";
+        with_lower_id(id, |key| assert!(std::ptr::eq(key, id)));
+    }
+
+    #[test]
+    fn lookup_preserves_translation_priority_and_live_edits() {
+        let mut data = GameData::default();
+        data.by_id.insert("test".into(), 1);
+        data.by_id.insert("TEST".into(), 2);
+        assert_eq!(data.find("TEST"), Some(1));
+        data.translated.insert("test".into(), 3);
+        assert_eq!(data.find("test"), Some(3));
+        data.translated.insert("test".into(), 4);
+        assert_eq!(data.find("TeSt"), Some(4));
+        data.translated.clear();
+        data.by_id.insert("test".into(), 5);
+        assert_eq!(data.find("TEST"), Some(5));
+        assert!(data.property("Test").is_none());
+        data.properties.insert("test".into(), PropertyDef::default());
+        assert!(!data.property("TEST").unwrap().is_technology);
+        data.properties.get_mut("test").unwrap().is_technology = true;
+        assert!(data.property("test").unwrap().is_technology);
+        data.properties.remove("test");
+        assert!(data.property("Test").is_none());
     }
 }
 

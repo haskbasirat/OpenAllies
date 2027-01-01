@@ -7,7 +7,7 @@ use super::{
 use crate::OwnedPath;
 use crate::result_plan::{CollisionContext, Object};
 use crate::search::{DIRECTIONS, QueueEntry, SearchGrid};
-use aa_numeric::{Binary, Precision};
+use aa_numeric::{Fast as Binary, Precision};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
@@ -33,6 +33,7 @@ const DIRECTION_CODE: [u32; 13] = [0, 2, 8, 1, 6, 0, 7, 0, 4, 3, 0, 0, 5];
 
 pub(crate) struct Run<'a, W> {
     pub window: &'a mut Window,
+    pub(super) centers: super::window::Centers,
     pub goal: &'a mut Goal,
     pub grid: &'a mut SearchGrid,
     pub path: &'a mut OwnedPath,
@@ -54,44 +55,45 @@ fn absolute(value: Binary) -> Binary {
 }
 
 impl<W: LowPathWorld> Run<'_, W> {
+    #[inline]
+    fn center(&mut self, cell: [i32; 2]) -> Result<[u32; 2]> {
+        self.centers.get(self.window, self.grid, cell, self.p)
+    }
+
     /// 0x53AF10: exact start / goal positions for their cells, else centers.
-    pub(crate) fn position(&self, cell: [i32; 2]) -> Result<[u32; 2]> {
+    pub(crate) fn position(&mut self, cell: [i32; 2]) -> Result<[u32; 2]> {
         if cell == self.goal.start_cell {
             Ok(self.goal.start_bits)
         } else if cell == self.goal.goal_cell {
             Ok(self.goal.goal_bits)
         } else {
-            self.window.center(self.grid, cell, self.p)
+            self.center(cell)
         }
     }
     /// 0x53ADB0, extended result (octile distance to the exact goal).
-    pub(crate) fn heuristic(&self, cell: [i32; 2]) -> Result<Binary> {
+    pub(crate) fn heuristic(&mut self, cell: [i32; 2]) -> Result<Binary> {
         let p = self.p;
         if cell == self.goal.goal_cell {
             return f(ZERO);
         }
-        let point = if cell == self.goal.start_cell {
-            self.goal.start_bits
-        } else {
-            self.window.center(self.grid, cell, p)?
-        };
+        let point = self.position(cell)?;
         let x = absolute(f(point[0])?.sub(&f(self.goal.goal_bits[0])?, p)?);
         let y = absolute(f(point[1])?.sub(&f(self.goal.goal_bits[1])?, p)?);
         let (small, large) = if less(&x, &y) { (x, y) } else { (y, x) };
         Ok(large.sub(&small, p)?.add(&small.mul(&f(SQRT2)?, p)?, p)?)
     }
     /// 0x53AD00: accumulated cost from a popped entry to `cell`.
-    pub(crate) fn cost(&self, entry: &QueueEntry, cell: [i32; 2]) -> Result<Binary> {
+    pub(crate) fn cost(&mut self, entry: &QueueEntry, cell: [i32; 2]) -> Result<Binary> {
         let p = self.p;
         let from = if entry.cell == self.goal.start_cell {
             self.goal.start_bits
         } else {
-            self.window.center(self.grid, entry.cell, p)?
+            self.center(entry.cell)?
         };
         if entry.cell == cell {
             return f(ZERO)?.add(&f(entry.cost_bits)?, p).map_err(Error::from);
         }
-        let to = self.window.center(self.grid, cell, p)?;
+        let to = self.center(cell)?;
         let dy = f(to[1])?.sub(&f(from[1])?, p)?;
         let dx = f(to[0])?.sub(&f(from[0])?, p)?;
         Ok(dx

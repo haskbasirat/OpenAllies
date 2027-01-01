@@ -2211,6 +2211,38 @@ impl Custom {
         Some((SkirmishSetup { map_id, players, starting_resources, seed: game_seed }, random))
     }
 
+    /// Give the local seat to a computer for a scripted skirmish. Do this
+    /// after the roster draw so the map seed and all other picks stay fixed.
+    /// Return the original seat so the camera, fog and HUD follow it.
+    pub(super) fn scripted_computers(&mut self, setup: &mut SkirmishSetup) -> Option<usize> {
+        if self.net_occupants.is_some() || !matches!(self.session.as_ref()?.source, Source::Random { .. }) {
+            return None;
+        }
+        let seat = setup.players.iter().position(|p| p.controller == Controller::Human)?;
+        if setup.players.iter().enumerate().any(|(i, p)| i != seat && !matches!(p.controller, Controller::Computer(_))) {
+            return None;
+        }
+        let data = self.data.as_ref()?;
+        let player = &mut setup.players[seat];
+        let faction = &self.launched_factions.iter().find(|(i, _)| *i == seat)?.1;
+        if let Some(general) = faction {
+            let nation = &data.nation(&player.nation)?.ids;
+            let profile = data.sais.iter().find(|s| {
+                s.selectable && s.nation.as_deref() == Some(nation.as_str())
+                    && s.faction.as_deref().is_some_and(|f| f.eq_ignore_ascii_case(general))
+            })?;
+            let at = self.launched_profiles.partition_point(|(index, _)| *index < seat);
+            self.launched_profiles.insert(at, (seat, profile.ids.clone()));
+            player.name = profile.name.clone();
+        } else {
+            // The generator will resolve the random general and the AI will
+            // choose its matching profile when the battle starts.
+            player.name.push_str(" AI");
+        }
+        player.controller = Controller::Computer((data.handicaps.len() / 2) as u8);
+        Some(seat)
+    }
+
     /// The display names of the session's independent kingdoms (kingdom
     /// IDS lower case -> the record's name: RMC "Enemies", a map's
     /// "Civilian (Aggressive)").
@@ -2302,6 +2334,45 @@ impl Custom {
 mod tests {
     use super::original_personal_folder;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn scripted_computer_preserves_the_map_draw_and_all_sixteen_seats() {
+        use super::{Controller, Custom, NetSource, Occ};
+        use aa_ui::{fs::DataRoot, layout::Screen, ui::Ui};
+        let ui = Ui::new(DataRoot::workspace_default(), Screen { width: 1280, height: 720 });
+        let mut custom = Custom::new(&DataRoot::reconstruction_dir());
+        let source = NetSource::Random {
+            rmc: "rmc_southerneurope".into(), size: (1024., 1024.), terrain: Vec::new(), objects: Default::default(),
+        };
+        assert!(custom.net_set_source(&ui, &source, "8v8", &[]));
+        let session = custom.session.as_mut().unwrap();
+        session.fill_and_seat();
+        let player = session.records.iter_mut().find(|r| r.occ == Occ::Human).unwrap();
+        player.nation = Some("nation_ger".into());
+        player.faction = Some("manstein".into());
+        custom.seed = 123;
+        let (mut setup, map) = custom.launch_setup().unwrap();
+        let map = map.unwrap();
+        let rng = custom.seed;
+        let profiles = custom.launched_profiles.clone();
+        let factions = custom.launched_factions.clone();
+        assert_eq!(setup.players.len(), 16);
+        assert_eq!(setup.players[0].controller, Controller::Human);
+        custom.net_occupants = Some(Default::default());
+        assert_eq!(custom.scripted_computers(&mut setup), None);
+        assert_eq!(setup.players[0].controller, Controller::Human);
+        custom.net_occupants = None;
+        assert_eq!(custom.scripted_computers(&mut setup), Some(0));
+        assert_eq!(custom.seed, rng);
+        assert_eq!(setup.seed, map.seed);
+        assert_eq!(setup.players[0].nation, "ger");
+        assert_eq!(custom.launched_factions, factions);
+        assert_eq!(custom.launched_profiles[0], (0, "manstein_sai".into()));
+        assert_eq!(&custom.launched_profiles[1..], profiles.as_slice());
+        for (i, p) in setup.players.iter().enumerate() {
+            assert_eq!((p.start, p.team, p.controller), (i, map.teams[i], Controller::Computer(1)));
+        }
+    }
 
     #[test]
     fn single_player_random_map_size_is_only_applied_on_commit() {

@@ -2,7 +2,7 @@
 //! decisions; required services perform real component, path and virtual work.
 use crate::{Arena, Error, MindId, Result, StateId};
 use aa_navigation::result_plan;
-use aa_numeric::{Binary, Precision};
+use aa_numeric::{Binary, Fast, Precision};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -51,13 +51,21 @@ pub enum MindEvent {
     Completed144,
 }
 
-/// All methods are required. Callbacks may mutate payload/Arena and component
+/// All services are required. Callbacks may mutate payload/Arena and component
 /// state; subsequent reads follow native order. They must retain the active
 /// state's identity/storage until return. Earlier effects survive errors.
 pub trait World {
     fn actor(&self, actor: u32) -> Result<Actor>;
     fn element(&self, element: u32) -> Result<Element>;
     fn mover(&self, mover: u32) -> Result<Mover>;
+    /// The Move Think reads these independently. A host can fetch each flag
+    /// directly without evaluating the technology-adjusted speed for OnEnter.
+    fn mover_falling(&self, mover: u32) -> Result<bool> {
+        Ok(self.mover(mover)?.falling)
+    }
+    fn mover_locked(&self, mover: u32) -> Result<bool> {
+        Ok(self.mover(mover)?.locked)
+    }
     fn resolve(&self, generation_id: u32) -> Result<Option<u32>>;
     fn world_time_bits(&self) -> Result<u32>;
     fn world_extents_bits(&self) -> Result<[u32; 2]>;
@@ -162,6 +170,9 @@ pub trait World {
     /// Native7AA3D0 must resolve a real region; missing is invalid, not region0.
     fn region_at(&self, point: [u32; 2]) -> Result<u32>;
     fn region_neighbors(&self, region: u32) -> Result<Vec<u32>>;
+    fn region_has_neighbor(&self, region: u32, neighbor: u32) -> Result<bool> {
+        Ok(self.region_neighbors(region)?.contains(&neighbor))
+    }
     /// Actual5336B0 and5379C0 implementations, with their real path services.
     fn result_plan(
         &mut self,
@@ -193,8 +204,8 @@ fn err(s: &str) -> Error {
 fn num<T>(r: aa_numeric::Result<T>) -> Result<T> {
     r.map_err(|e| err(&e.to_string()))
 }
-fn b(bits: u32) -> Result<Binary> {
-    num(Binary::from_f32_bits(bits))
+fn b(bits: u32) -> Result<Fast> {
+    num(Fast::from_f32_bits(bits))
 }
 pub fn parent(state: StateId, a: &Arena) -> Result<MindId> {
     Ok(a.state(state)?.parent)
@@ -245,6 +256,32 @@ pub fn near_point(
             .is_lt(),
     )
 }
+
+#[test]
+fn element_arrival_matches_binary_at_strict_thresholds() {
+    let load = |v: f32| Binary::from_f32_bits(v.to_bits()).unwrap();
+    for p in [Precision::Single24, Precision::Double53, Precision::Extended64] {
+        for radius in [0.1f32, 0.5] {
+            let threshold = radius * radius;
+            for origin in [[0., -0.], [0.000_000_007, 0.], [10.25, 5.5]] {
+                for offset in -3..=3 {
+                    let x = f32::from_bits((radius.to_bits() as i32 + offset) as u32);
+                    let point = [origin[0] + x, origin[1] + 0.000_01];
+                    // The first difference is stored to binary32, the second stays extended.
+                    let dx = load(point[0]).sub(&load(origin[0]), p).unwrap();
+                    let dx = Binary::from_f32_bits(dx.store_f32().unwrap()).unwrap();
+                    let dy = load(point[1]).sub(&load(origin[1]), p).unwrap();
+                    let square = dy.mul(&dy, p).unwrap().add(&dx.mul(&dx, p).unwrap(), p).unwrap();
+                    let expected = square.compare(&load(threshold)).is_lt();
+                    let actual = near_point(origin.map(f32::to_bits), point.map(f32::to_bits), threshold.to_bits(), p);
+                    assert_eq!(actual.unwrap(), expected);
+                }
+            }
+        }
+        assert!(near_point([0; 2], [0, f32::INFINITY.to_bits()], 0, p).is_err());
+    }
+}
+
 ///5525D0 preserves signed-zero for in-bounds coordinates; upper clamp stores
 ///extent minus source0.0001 only when the coordinate is strictly above it.
 pub fn clamp_destination(
@@ -349,7 +386,7 @@ fn movement_blocked(
 ) -> Result<bool> {
     let actor = owner(state, a)?;
     if let Some(m) = w.actor(actor)?.mover
-        && w.mover(m)?.locked
+        && w.mover_locked(m)?
     {
         return Ok(true);
     }
@@ -402,7 +439,7 @@ fn same_or_neighbor(p: &Payload, point: [u32; 2], w: &impl World) -> Result<bool
         return Ok(false);
     }
     let current = w.region_at(point)?;
-    Ok(current == previous || w.region_neighbors(current)?.contains(&previous))
+    Ok(current == previous || w.region_has_neighbor(current, previous)?)
 }
 fn reachable_event(
     state: StateId,
@@ -551,7 +588,7 @@ pub fn think(
         event(state, MindEvent::Failed124, p, a, w)?;
         return Ok(());
     };
-    if w.mover(mover_id)?.falling {
+    if w.mover_falling(mover_id)? {
         event(state, MindEvent::Failed124, p, a, w)?;
         return Ok(());
     }
@@ -583,19 +620,17 @@ pub fn think(
             let destination = w.actor(target)?.position;
             let x = num(b(destination[0])?.sub(&b(origin[0])?, precision))?;
             let y = num(b(destination[1])?.sub(&b(origin[1])?, precision))?;
-            let distance = b(num(num(
-                num(x.mul(&x, precision))?.add(&num(y.mul(&y, precision))?, precision)
-            )?
-            .sqrt(precision))?
-            .store_f32()
-            .map_err(|e| err(&e.to_string()))?)?;
+            let square = num(num(x.mul(&x, precision))?.add(&num(y.mul(&y, precision))?, precision))?;
+            let distance_bits = num(num(square.sqrt(precision))?.store_f32())?;
+            // World supplies extended radii. Preserve them without a
+            // binary32 round trip, including when they exceed host precision.
+            let distance = num(Binary::from_f32_bits(distance_bits))?;
             let radius = w.radius(owner(state, a)?, p, a)?;
-            let distance = b(num(distance.sub(&radius, precision))?
-                .store_f32()
-                .map_err(|e| err(&e.to_string()))?)?;
+            let remaining_bits = num(num(distance.sub(&radius, precision))?.store_f32())?;
+            let remaining = num(Binary::from_f32_bits(remaining_bits))?;
             let target_radius = w.radius(target, p, a)?;
-            if num(distance.sub(&target_radius, precision))?
-                .compare(&b(0x40a00000)?)
+            if num(remaining.sub(&target_radius, precision))?
+                .compare(&num(Binary::from_f32_bits(0x40a00000))?)
                 .is_lt()
             {
                 return reachable_event(state, Some(target), p, a, w);

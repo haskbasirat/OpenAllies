@@ -2,7 +2,7 @@
 //! The supplied shape is actor virtual+0x14 (target shape), not a rendered mesh
 //! or visual scale. Native edge/inversion quirks are retained deliberately.
 use crate::{Error, Result, collision::Shape, geometry::Placement};
-use aa_numeric::{Binary, Precision};
+use aa_numeric::{Fast as Binary, Precision};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 

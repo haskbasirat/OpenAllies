@@ -59,7 +59,7 @@ use bevy::camera::primitives::{Aabb, Frustum};
 use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -418,10 +418,10 @@ impl Track {
                 if t >= now {
                     break;
                 }
-                let p = Vec3::new(xy.x, xy.y, ground(xy));
-                if !moved(p, from) {
+                if !moved(xy.extend(0.0), from) {
                     continue;
                 }
+                let p = Vec3::new(xy.x, xy.y, ground(xy));
                 self.segment(p, from, t, now - t >= self.def.fade_sec, out);
                 from = p;
             }
@@ -569,6 +569,9 @@ impl ChunkQuad {
 /// `period + 1` samples of the ground position and the world time.
 struct History {
     samples: Vec<(Vec2, f32)>,
+    /// An upper bound is enough to reject an already consumed history.
+    /// Stale maxima after a backwards time step only disable this shortcut.
+    max_time: f32,
     read: usize,
     write: usize,
     reset: bool,
@@ -586,7 +589,11 @@ impl History {
         // Stand-in: the original starts last_frame at -(draw %
         // TickCountPerTrackPlacement), a World RNG draw at creation (the
         // 50AB10 draw aa-play makes at MOVER_COUNTDOWN and does not keep).
-        History { samples: vec![(Vec2::ZERO, 0.0); (period + 1).max(1) as usize], read: 0, write: 0, reset: false, last_frame: 0, last_xy: None }
+        History {
+            samples: vec![(Vec2::ZERO, 0.0); (period + 1).max(1) as usize],
+            max_time: f32::NEG_INFINITY,
+            read: 0, write: 0, reset: false, last_frame: 0, last_xy: None,
+        }
     }
 
     /// 0x4D0EE0's history step on a position change: 0x50A970 when the
@@ -596,6 +603,9 @@ impl History {
             return;
         }
         self.last_frame = frame;
+        if time > self.max_time || time.is_nan() {
+            self.max_time = time;
+        }
         let n = self.samples.len();
         self.samples[self.write] = (xy, time);
         self.write = (self.write + 1) % n;
@@ -607,9 +617,16 @@ impl History {
     /// The samples after the first one newer than `t` would be (0x50A9F0:
     /// the first sample whose time is above `t`), oldest first.
     fn after(&self, t: f32) -> impl Iterator<Item = (Vec2, f32)> + '_ {
-        let n = self.samples.len();
-        let count = (self.write + n - self.read) % n;
-        (0..count).map(move |i| self.samples[(self.read + i) % n]).skip_while(move |s| s.1 <= t)
+        // Iterate the two contiguous spans in time order. This is called
+        // for each wheel, often with the entire ring already consumed.
+        let (a, b) = if self.max_time <= t {
+            (&self.samples[..0], &self.samples[..0])
+        } else if self.read <= self.write {
+            (&self.samples[self.read..self.write], &self.samples[..0])
+        } else {
+            (&self.samples[self.read..], &self.samples[..self.write])
+        };
+        a.iter().chain(b).copied().skip_while(move |s| s.1 <= t)
     }
 }
 
@@ -673,12 +690,73 @@ struct ChunkGpu {
     aabb: Aabb,
 }
 
-struct TrackChunk {
-    quads: Vec<ChunkQuad>,
+/// Keep insertion order even when several units with different fade times
+/// share a texture. A short-lived mark can expire anywhere in a chunk.
+/// Repack and remeasure only the blocks where this actually happened.
+const QUADS_PER_BLOCK: usize = 64;
+
+#[derive(Default)]
+struct QuadBlock {
+    quads: VecDeque<ChunkQuad>,
+    bounds: TrackBounds,
+}
+
+struct TrackBounds {
     bounds_min: Vec3,
     bounds_max: Vec3,
     min_fade_start: f32,
     min_t1: f32,
+    max_t1: f32,
+}
+
+impl Default for TrackBounds {
+    fn default() -> Self {
+        Self {
+            bounds_min: Vec3::splat(f32::INFINITY),
+            bounds_max: Vec3::splat(f32::NEG_INFINITY),
+            min_fade_start: f32::INFINITY,
+            min_t1: f32::INFINITY,
+            max_t1: f32::NEG_INFINITY,
+        }
+    }
+}
+
+impl TrackBounds {
+    #[inline]
+    fn include(&mut self, q: &ChunkQuad) {
+        for p in &q.pos {
+            let v = Vec3::from_array(*p);
+            self.bounds_min = self.bounds_min.min(v);
+            self.bounds_max = self.bounds_max.max(v);
+        }
+        self.min_fade_start = self.min_fade_start.min(q.fade_start);
+        self.min_t1 = self.min_t1.min(q.t1);
+        self.max_t1 = self.max_t1.max(q.t1);
+    }
+
+    #[inline]
+    fn merge(&mut self, other: &Self) {
+        self.bounds_min = self.bounds_min.min(other.bounds_min);
+        self.bounds_max = self.bounds_max.max(other.bounds_max);
+        self.min_fade_start = self.min_fade_start.min(other.min_fade_start);
+        self.min_t1 = self.min_t1.min(other.min_t1);
+        self.max_t1 = self.max_t1.max(other.max_t1);
+    }
+}
+
+impl QuadBlock {
+    fn measure(&mut self) {
+        self.bounds = TrackBounds::default();
+        for q in &self.quads {
+            self.bounds.include(q);
+        }
+    }
+}
+
+struct TrackChunk {
+    blocks: VecDeque<QuadBlock>,
+    count: usize,
+    bounds: TrackBounds,
     dirty: bool,
     last_upload_now: f32,
     has_uploaded_mesh: bool,
@@ -689,11 +767,9 @@ struct TrackChunk {
 impl Default for TrackChunk {
     fn default() -> Self {
         Self {
-            quads: Vec::new(),
-            bounds_min: Vec3::splat(f32::INFINITY),
-            bounds_max: Vec3::splat(f32::NEG_INFINITY),
-            min_fade_start: f32::INFINITY,
-            min_t1: f32::INFINITY,
+            blocks: VecDeque::new(),
+            count: 0,
+            bounds: TrackBounds::default(),
             dirty: false,
             last_upload_now: f32::NEG_INFINITY,
             has_uploaded_mesh: false,
@@ -704,75 +780,94 @@ impl Default for TrackChunk {
 }
 
 impl TrackChunk {
+    fn quads(&self) -> impl Iterator<Item = &ChunkQuad> {
+        self.blocks.iter().flat_map(|b| b.quads.iter())
+    }
+
     fn push(&mut self, q: ChunkQuad) {
-        if self.quads.len() >= MAX_QUADS_PER_CHUNK {
-            // Evict oldest quads (closest to expiring) to guarantee bounded memory.
-            let drop_n = self.quads.len() - MAX_QUADS_PER_CHUNK + 1;
-            self.quads.drain(..drop_n);
+        if self.count == MAX_QUADS_PER_CHUNK {
+            // Keep the existing one-in, one-out limit without shifting all
+            // 8,191 remaining quads for every new wheel mark.
+            let first = self.blocks.front_mut().unwrap();
+            first.quads.pop_front();
+            if first.quads.is_empty() {
+                self.blocks.pop_front();
+            } else {
+                first.measure();
+            }
+            self.count -= 1;
             self.recompute_metadata();
         }
-        for p in &q.pos {
-            let v = Vec3::from_array(*p);
-            self.bounds_min = self.bounds_min.min(v);
-            self.bounds_max = self.bounds_max.max(v);
+        if self.blocks.back().is_none_or(|b| b.quads.len() == QUADS_PER_BLOCK) {
+            self.blocks.push_back(QuadBlock::default());
         }
-        self.min_fade_start = self.min_fade_start.min(q.fade_start);
-        self.min_t1 = self.min_t1.min(q.t1);
-        self.quads.push(q);
+        let block = self.blocks.back_mut().unwrap();
+        block.bounds.include(&q);
+        block.quads.push_back(q);
+        self.bounds.merge(&block.bounds);
+        self.count += 1;
         self.dirty = true;
         self.empty_since = None;
     }
 
     fn recompute_metadata(&mut self) {
-        if self.quads.is_empty() {
-            self.bounds_min = Vec3::splat(f32::INFINITY);
-            self.bounds_max = Vec3::splat(f32::NEG_INFINITY);
-            self.min_fade_start = f32::INFINITY;
-            self.min_t1 = f32::INFINITY;
-            return;
+        self.bounds = TrackBounds::default();
+        for block in &self.blocks {
+            self.bounds.merge(&block.bounds);
         }
-        let mut bmin = Vec3::splat(f32::INFINITY);
-        let mut bmax = Vec3::splat(f32::NEG_INFINITY);
-        let mut min_fs = f32::INFINITY;
-        let mut min_t1 = f32::INFINITY;
-        for q in &self.quads {
-            for p in &q.pos {
-                let v = Vec3::from_array(*p);
-                bmin = bmin.min(v);
-                bmax = bmax.max(v);
-            }
-            if q.fade_start < min_fs {
-                min_fs = q.fade_start;
-            }
-            if q.t1 < min_t1 {
-                min_t1 = q.t1;
-            }
-        }
-        self.bounds_min = bmin;
-        self.bounds_max = bmax;
-        self.min_fade_start = min_fs;
-        self.min_t1 = min_t1;
     }
 
     /// Drop quads whose fade end has passed (0x7198A0). Also rejects NaN `t1`.
     fn expire(&mut self, now: f32) -> bool {
-        if self.quads.is_empty() || now <= self.min_t1 {
+        if self.count == 0 || now <= self.bounds.min_t1 {
             return false;
         }
-        let prev_len = self.quads.len();
-        self.quads.retain(|q| q.t1 >= now);
-        if self.quads.len() == prev_len {
+        let prev_len = self.count;
+        let mut remaining = TrackBounds::default();
+        self.blocks.retain_mut(|block| {
+            if now <= block.bounds.min_t1 {
+                remaining.merge(&block.bounds);
+                return true;
+            }
+            let len = block.quads.len();
+            if now > block.bounds.max_t1 {
+                self.count -= len;
+                return false;
+            }
+            // With one track type, expiry removes a prefix. Simply advance
+            // the ring head instead of copying all remaining vertices.
+            // Mixed lifetimes can leave holes. Compact and measure in one pass.
+            while block.quads.front().is_some_and(|q| q.t1 < now) {
+                block.quads.pop_front();
+            }
+            let mut bounds = TrackBounds::default();
+            block.quads.retain(|q| {
+                if q.t1 >= now {
+                    bounds.include(q);
+                    true
+                } else {
+                    false
+                }
+            });
+            self.count -= len - block.quads.len();
+            if block.quads.is_empty() {
+                return false;
+            }
+            if block.quads.len() * 4 < block.quads.capacity() {
+                block.quads.shrink_to(block.quads.len().max(4));
+            }
+            block.bounds = bounds;
+            remaining.merge(&block.bounds);
+            true
+        });
+        if self.count == prev_len {
             return false;
         }
         self.dirty = true;
-        self.recompute_metadata();
-        if self.quads.is_empty() {
+        self.bounds = remaining;
+        if self.count == 0 {
             self.empty_since = Some(now);
-            if self.quads.capacity() > 512 {
-                self.quads.shrink_to(0);
-            }
-        } else if self.quads.capacity() > 1024 && self.quads.len() * 4 < self.quads.capacity() {
-            self.quads.shrink_to(self.quads.len().max(256));
+            self.blocks.shrink_to(0);
         }
         true
     }
@@ -781,13 +876,14 @@ impl TrackChunk {
     /// terrain heights & smooth terrain normals, deduplicating shared
     /// continuous-strip edge vertices in a small direct-mapped stack cache.
     fn conform_pending(&mut self, ground: &dyn Fn(Vec2) -> f32, normal_at: &dyn Fn(Vec2) -> [f32; 3]) {
-        let mut any = false;
+        // Conformation covers the complete chunk. Only appended quads can
+        // still need terrain samples, even after expiry removes older marks.
+        let first = self.blocks.iter().rposition(|b| b.quads.back().is_some_and(|q| q.conformed)).map_or(0, |i| i + 1);
+        if first == self.blocks.len() {
+            return;
+        }
         let mut cache: [((u32, u32), f32, [f32; 3]); 64] = [((u32::MAX, u32::MAX), 0.0, [0.0, 1.0, 0.0]); 64];
-        for q in &mut self.quads {
-            if q.conformed {
-                continue;
-            }
-            any = true;
+        let mut conform = |q: &mut ChunkQuad| {
             for i in 0..4 {
                 let x = q.pos[i][0];
                 let rz = q.pos[i][2];
@@ -806,42 +902,48 @@ impl TrackChunk {
                 q.normals[i] = n;
             }
             q.conformed = true;
+        };
+        for block in self.blocks.range_mut(first..) {
+            for q in &mut block.quads {
+                if !q.conformed {
+                    conform(q);
+                }
+            }
+            block.measure();
         }
-        if any {
-            self.recompute_metadata();
-        }
+        self.recompute_metadata();
     }
 
     #[inline]
     fn entity_aabb(&self) -> Aabb {
-        Aabb::from_min_max(self.bounds_min - ENTITY_AABB_PAD, self.bounds_max + ENTITY_AABB_PAD)
+        Aabb::from_min_max(self.bounds.bounds_min - ENTITY_AABB_PAD, self.bounds.bounds_max + ENTITY_AABB_PAD)
     }
 
     #[inline]
     fn frustum_test_aabb(&self) -> Aabb {
-        Aabb::from_min_max(self.bounds_min - FRUSTUM_TEST_PAD, self.bounds_max + FRUSTUM_TEST_PAD)
+        Aabb::from_min_max(self.bounds.bounds_min - FRUSTUM_TEST_PAD, self.bounds.bounds_max + FRUSTUM_TEST_PAD)
     }
 
     #[inline]
     fn needs_upload(&self, now: f32, new_tick: bool) -> bool {
-        if self.quads.is_empty() {
+        if self.count == 0 {
             return false;
         }
         if self.dirty || !self.has_uploaded_mesh {
             return true;
         }
-        let fading = now > self.min_fade_start;
+        let fading = now > self.bounds.min_fade_start;
         fading && (new_tick || (now - self.last_upload_now).abs() >= FADE_REFRESH_INTERVAL_SEC)
     }
 
     fn build_mesh(&self, now: f32) -> Mesh {
-        let count = self.quads.len();
+        let count = self.count;
         let mut pos = Vec::with_capacity(count * 4);
         let mut normals = Vec::with_capacity(count * 4);
         let mut uvs = Vec::with_capacity(count * 4);
         let mut colors = Vec::with_capacity(count * 4);
         let mut indices = Vec::with_capacity(count * 6);
-        for q in &self.quads {
+        for q in self.quads() {
             let base = pos.len() as u32;
             let a = q.alpha(now);
             let col = [1.0, 1.0, 1.0, a];
@@ -880,6 +982,8 @@ pub(crate) struct Tracks {
     chunks: HashMap<ChunkKey, TrackChunk>,
     /// Reusable scratch buffer for newly emitted quads on a tick.
     scratch_made: Vec<Quad>,
+    /// Dense projection of the view query, reused in the same order.
+    scratch_inputs: Vec<TrackInput>,
     /// Last simulation tick processed for actor emission (`None` before first tick).
     last_tick: Option<u64>,
     /// Last view clock `now` seen (detects backwards time jumps).
@@ -998,7 +1102,7 @@ impl Tracks {
 
     #[cfg(test)]
     fn total_quads(&self) -> usize {
-        self.chunks.values().map(|c| c.quads.len()).sum()
+        self.chunks.values().map(|c| c.count).sum()
     }
 }
 
@@ -1125,6 +1229,53 @@ fn step_part(
     state.prev = Some(cur);
 }
 
+#[derive(Debug, PartialEq)]
+enum TrackAction {
+    Skip,
+    Clear,
+    Draw { body: Option<usize>, trailer: Option<usize> },
+}
+
+/// Resolve eligibility from the current world, including visibility and
+/// hangars. Only the ordered pass changes histories or appends geometry.
+fn track_action(battle: &Battle, defs: &[DefTrackCache], id: ActorId, towing: bool) -> TrackAction {
+    let world = &battle.world;
+    let Some(actor) = world.actor(id) else { return TrackAction::Clear };
+    let tracked = |def: &usize| defs.get(*def).is_some_and(|c| !c.defs.is_empty());
+    let body = Some(actor.def as usize).filter(tracked);
+    let trailer = if towing && !matches!(actor.activity, Activity::Dying | Activity::Dead) {
+        world.data.def(actor.def).trailer.map(|tid| tid as usize).filter(tracked)
+    } else {
+        None
+    };
+    if body.is_none() && trailer.is_none() {
+        TrackAction::Skip
+    } else if !crate::ui::fog::sees(battle, id) {
+        TrackAction::Clear
+    } else {
+        TrackAction::Draw { body, trailer }
+    }
+}
+
+struct TrackInput {
+    id: ActorId,
+    translation: Vec3,
+    tow: Option<(Vec3, Vec2)>,
+    action: TrackAction,
+}
+
+fn prepare_tracks(inputs: &mut [TrackInput], battle: &Battle, defs: &[DefTrackCache]) {
+    use rayon::prelude::*;
+    let inspect = |row: &mut TrackInput| {
+        row.action = track_action(battle, defs, row.id, row.tow.is_some());
+    };
+    if inputs.len() >= 1024 && rayon::current_num_threads() > 1 {
+        inputs.par_iter_mut().with_min_len(192).for_each(inspect);
+    } else {
+        inputs.iter_mut().for_each(inspect);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn update(
     mut commands: Commands,
@@ -1223,44 +1374,35 @@ pub(crate) fn update(
         if draw {
             let mut made = std::mem::take(&mut tracks.scratch_made);
             made.clear();
-            for (view, transform) in &views {
-                let Some(actor) = world.actor(view.id) else {
-                    tracks.clear_actor(view.id);
-                    continue;
+            let mut inputs = std::mem::take(&mut tracks.scratch_inputs);
+            inputs.clear();
+            inputs.extend(views.iter().map(|(view, tf)| TrackInput {
+                id: view.id,
+                translation: tf.translation,
+                tow: view.trailer_track_positions(),
+                action: TrackAction::Skip,
+            }));
+            prepare_tracks(&mut inputs, &battle, &tracks.def_cache);
+            for TrackInput { id, translation, tow, action } in inputs.drain(..) {
+                let (body, trailer) = match action {
+                    TrackAction::Skip => continue,
+                    TrackAction::Clear => {
+                        tracks.clear_actor(id);
+                        continue;
+                    }
+                    TrackAction::Draw { body, trailer } => (body, trailer),
                 };
-                let body_def_idx = actor.def as usize;
-                let has_body = tracks.def_cache.get(body_def_idx).is_some_and(|c| !c.defs.is_empty());
-                let def = world.data.def(actor.def);
-                let trailer_info = if !matches!(actor.activity, Activity::Dying | Activity::Dead) {
-                    def.trailer.and_then(|tid| {
-                        let has_t = tracks.def_cache.get(tid as usize).is_some_and(|c| !c.defs.is_empty());
-                        if has_t {
-                            view.trailer_track_positions().map(|(cur, xy)| (tid as usize, cur, xy))
-                        } else {
-                            None
-                        }
-                    })
-                } else {
-                    None
-                };
-                if !has_body && trailer_info.is_none() {
-                    continue;
-                }
-                if !crate::ui::fog::sees(&battle, view.id) {
-                    // Start a fresh strip when this unit becomes visible again.
-                    tracks.clear_actor(view.id);
-                    continue;
-                }
+                let actor = &world.actors[id as usize];
                 let walking = actor.activity == Activity::Moving;
                 let speed = actor.motion.speed;
-                if has_body {
+                if let Some(body_def_idx) = body {
                     let cache = &tracks.def_cache[body_def_idx];
-                    let slot = ensure_actor_slot(&mut tracks.actor_slots, &mut tracks.live_actors, view.id);
+                    let slot = ensure_actor_slot(&mut tracks.actor_slots, &mut tracks.live_actors, id);
                     let state = slot.body.get_or_insert_with(|| ActorTracks::from_cache(cache));
                     step_part(
                         state,
                         cache,
-                        native(transform.translation),
+                        native(translation),
                         actor.pos.truncate(),
                         world.tick,
                         world.time,
@@ -1271,9 +1413,9 @@ pub(crate) fn update(
                         &mut made,
                     );
                 }
-                if let Some((t_def_idx, t_cur, t_xy)) = trailer_info {
+                if let Some((t_def_idx, (t_cur, t_xy))) = trailer.zip(tow) {
                     let cache = &tracks.def_cache[t_def_idx];
-                    let slot = ensure_actor_slot(&mut tracks.actor_slots, &mut tracks.live_actors, view.id);
+                    let slot = ensure_actor_slot(&mut tracks.actor_slots, &mut tracks.live_actors, id);
                     let state = slot.trailer.get_or_insert_with(|| ActorTracks::from_cache(cache));
                     step_part(
                         state,
@@ -1288,12 +1430,13 @@ pub(crate) fn update(
                         &ground,
                         &mut made,
                     );
-                } else if let Some(slot) = tracks.actor_slots.get_mut(view.id as usize)
+                } else if let Some(slot) = tracks.actor_slots.get_mut(id as usize)
                     && slot.trailer.is_some()
                 {
                     slot.trailer = None;
                 }
             }
+            tracks.scratch_inputs = inputs;
             for q in &made {
                 tracks.push_emitted(q);
             }
@@ -1396,7 +1539,7 @@ fn sync_chunks(
 
         // 2. Empty chunk: hide GPU entity immediately without uploading dummy
         //    geometry, and despawn/reclaim GPU slab memory after TTL.
-        if chunk.quads.is_empty() {
+        if chunk.count == 0 {
             if let Some(gpu) = chunk.gpu.as_mut() {
                 if gpu.visible {
                     if let Ok((_, mut vis)) = chunk_entities.get_mut(gpu.entity) {
@@ -1425,10 +1568,10 @@ fn sync_chunks(
                 if frustum.intersects_obb_identity(&test_aabb) {
                     true
                 } else if let Some((target_xy, radius)) = cam_jump_box {
-                    let min_nx = chunk.bounds_min.x - FRUSTUM_TEST_PAD.x;
-                    let max_nx = chunk.bounds_max.x + FRUSTUM_TEST_PAD.x;
-                    let min_ny = -chunk.bounds_max.z - FRUSTUM_TEST_PAD.z;
-                    let max_ny = -chunk.bounds_min.z + FRUSTUM_TEST_PAD.z;
+                    let min_nx = chunk.bounds.bounds_min.x - FRUSTUM_TEST_PAD.x;
+                    let max_nx = chunk.bounds.bounds_max.x + FRUSTUM_TEST_PAD.x;
+                    let min_ny = -chunk.bounds.bounds_max.z - FRUSTUM_TEST_PAD.z;
+                    let max_ny = -chunk.bounds.bounds_min.z + FRUSTUM_TEST_PAD.z;
                     max_nx >= target_xy.x - radius
                         && min_nx <= target_xy.x + radius
                         && max_ny >= target_xy.y - radius
@@ -1563,6 +1706,50 @@ mod tests {
     }
 
     #[test]
+    fn track_preparation_keeps_actor_order_and_active_trailers() {
+        let data = aa_play::GameData {
+            defs: vec![
+                aa_play::Def { trailer: Some(1), ..Default::default() },
+                aa_play::Def::default(),
+                aa_play::Def::default(),
+            ],
+            ..Default::default()
+        };
+        let mut world = aa_play::World::empty(Arc::new(data), Default::default(), 1);
+        for d in [0, 0, 2, 0] {
+            world.spawn_actor(d, None, Vec3::ZERO, 0.);
+        }
+        world.actors[1].activity = Activity::Dying;
+        world.actors[3].removed = true;
+        let battle = Battle::new(world, 0);
+        let defs = [
+            DefTrackCache { defs: vec![def(false)].into(), ..Default::default() },
+            DefTrackCache { defs: vec![def(true)].into(), ..Default::default() },
+            DefTrackCache::default(),
+        ];
+        for threads in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            let mut rows: Vec<_> = (0..2051u32).map(|i| TrackInput {
+                id: 4 - i % 5,
+                translation: Vec3::X * i as f32,
+                tow: (i % 2 == 0).then_some((Vec3::ZERO, Vec2::ZERO)),
+                action: TrackAction::Skip,
+            }).collect();
+            pool.install(|| prepare_tracks(&mut rows, &battle, &defs));
+            for (i, row) in rows.iter().enumerate() {
+                let expected = match 4 - i % 5 {
+                    0 => TrackAction::Draw { body: Some(0), trailer: (i % 2 == 0).then_some(1) },
+                    1 => TrackAction::Draw { body: Some(0), trailer: None },
+                    2 => TrackAction::Skip,
+                    _ => TrackAction::Clear,
+                };
+                assert_eq!(row.action, expected);
+                assert_eq!(row.translation.x, i as f32);
+            }
+        }
+    }
+
+    #[test]
     fn frame_offsets_across_and_along() {
         let t = Track::new(def(true));
         // Driving along native +X: the side is +Y, offset.x moves to -side.
@@ -1586,6 +1773,23 @@ mod tests {
         // Not moving: no quad.
         t.continuous(Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), 1.1, None, &ground, &mut out);
         assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn history_cursor_preserves_order_across_wrap_and_nonmonotonic_timestamps() {
+        let mut history = History::new(2.0);
+        for i in 1..=40 {
+            let time = if i % 5 == 0 { i as f32 - 2.0 } else { i as f32 };
+            history.moved(i * TICK_COUNT_PER_TRACK_PLACEMENT, time, Vec2::new(i as f32, 1.0));
+            for since in [0.0, time - 1.0, time, time + 1.0, time + 2.0] {
+                let n = history.samples.len();
+                let count = (history.write + n - history.read) % n;
+                let expected = (0..count)
+                    .map(|j| history.samples[(history.read + j) % n])
+                    .skip_while(|s| s.1 <= since);
+                assert!(history.after(since).eq(expected));
+            }
+        }
     }
 
     #[test]
@@ -1761,7 +1965,7 @@ mod tests {
             }
             tracks.chunks.retain(|_, chunk| {
                 chunk.expire(now);
-                !chunk.quads.is_empty()
+                chunk.count != 0
             });
             max_live_quads = max_live_quads.max(tracks.total_quads());
             max_chunks = max_chunks.max(tracks.chunks.len());
@@ -1777,7 +1981,7 @@ mod tests {
         let end_now = 2_400.0 * aa_play::DT + 6.0;
         tracks.chunks.retain(|_, chunk| {
             chunk.expire(end_now);
-            !chunk.quads.is_empty()
+            chunk.count != 0
         });
         assert_eq!(tracks.total_quads(), 0);
         assert_eq!(tracks.chunks.len(), 0);
@@ -1788,7 +1992,72 @@ mod tests {
             let q = Quad::new(Vec3::ZERO, Vec3::Y, Vec3::X, Vec3::new(1.0, 1.0, 0.0), &tread_l, 0.0, 1.0, i as f32 * 0.0001);
             single.push(ChunkQuad::from_emitted(&q));
         }
-        assert_eq!(single.quads.len(), MAX_QUADS_PER_CHUNK);
+        assert_eq!(single.count, MAX_QUADS_PER_CHUNK);
+        assert_eq!(single.quads().count(), MAX_QUADS_PER_CHUNK);
+        for (i, actual) in single.quads().enumerate() {
+            assert_eq!(actual.t0, (20_000 - MAX_QUADS_PER_CHUNK + i) as f32 * 0.0001);
+        }
+    }
+
+    #[test]
+    fn expiry_drops_complete_blocks_and_retains_the_exact_fade_boundary() {
+        let mut chunk = TrackChunk::default();
+        let mut tread = def(true);
+        tread.fade_sec = 1.0;
+        for i in 0..(QUADS_PER_BLOCK * 3) {
+            let q = Quad::new(Vec3::ZERO, Vec3::Y, Vec3::X, Vec3::ONE, &tread, 0.0, 1.0, i as f32);
+            chunk.push(ChunkQuad::from_emitted(&q));
+        }
+        let now = (QUADS_PER_BLOCK + 5) as f32;
+        assert!(chunk.expire(now));
+        assert_eq!(chunk.blocks.len(), 2);
+        assert_eq!(chunk.quads().next().unwrap().t1, now);
+        assert_eq!(chunk.bounds.min_t1, now);
+        assert_eq!(chunk.bounds.max_t1, (QUADS_PER_BLOCK * 3) as f32);
+        assert_eq!(chunk.count, QUADS_PER_BLOCK * 2 - 4);
+        assert!(!chunk.expire(now));
+        assert!(chunk.expire(chunk.bounds.max_t1 + 1.0));
+        assert_eq!(chunk.count, 0);
+        assert!(chunk.blocks.is_empty());
+    }
+
+    #[test]
+    fn chunk_blocks_match_flat_order_bounds_and_alpha_after_interleaved_expiry() {
+        let mut chunk = TrackChunk::default();
+        let mut expected = Vec::new();
+        let ground = |xy: Vec2| xy.x - xy.y;
+        for phase in 0..3 {
+            for i in 0..(QUADS_PER_BLOCK * 3 + 7) {
+                let mut tread = def(true);
+                tread.fade_sec = [1.0, 4.0, 7.0][i % 3];
+                let p = Vec3::new(i as f32, phase as f32, 2.0);
+                let q = Quad::new(p, p + Vec3::Y, p + Vec3::X, p + Vec3::ONE, &tread, p.x, p.x + 1.0, phase as f32);
+                let mut flat = ChunkQuad::from_emitted(&q);
+                chunk.push(flat);
+                for point in &mut flat.pos {
+                    point[1] = ground(Vec2::new(point[0], -point[2])) + LIFT;
+                }
+                expected.push(flat);
+            }
+            chunk.conform_pending(&ground, &|_| Vec3::Y.to_array());
+            for now in [phase as f32 + 1.0, phase as f32 + 1.0625] {
+                let count = expected.len();
+                expected.retain(|q| q.t1 >= now);
+                assert_eq!(chunk.expire(now), count != expected.len());
+                assert_eq!(chunk.count, expected.len());
+                assert_eq!(chunk.quads().count(), expected.len());
+                let mut bounds = TrackBounds::default();
+                for (q, other) in chunk.quads().zip(&expected) {
+                    assert_eq!((q.pos, q.normals, q.uvs, q.alpha(now)), (other.pos, other.normals, other.uvs, other.alpha(now)));
+                    bounds.include(other);
+                }
+                assert_eq!((chunk.bounds.bounds_min, chunk.bounds.bounds_max), (bounds.bounds_min, bounds.bounds_max));
+                assert_eq!((chunk.bounds.min_t1, chunk.bounds.min_fade_start), (bounds.min_t1, bounds.min_fade_start));
+            }
+        }
+        assert!(chunk.expire(10.0));
+        assert_eq!(chunk.count, 0);
+        assert_eq!(chunk.empty_since, Some(10.0));
     }
 
     #[test]
@@ -1800,7 +2069,7 @@ mod tests {
         let q1 = Quad::new(Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 0.0), Vec3::new(2.0, 0.0, 0.0), Vec3::new(2.0, 1.0, 0.0), &tread, 1.0, 2.0, 1.0625);
         chunk.push(ChunkQuad::from_emitted(&q0));
         chunk.push(ChunkQuad::from_emitted(&q1));
-        assert!(chunk.quads.iter().all(|q| !q.conformed));
+        assert!(chunk.quads().all(|q| !q.conformed));
 
         let ground_calls = Cell::new(0usize);
         let ground = |p: Vec2| -> f32 {
@@ -1822,15 +2091,19 @@ mod tests {
         // Once visible, conform runs and deduplicates the 2 shared edge vertices
         // (6 unique vertices instead of 8 -> 30 ground() calls instead of 40).
         chunk.conform_pending(&ground, &normal_at);
-        assert!(chunk.quads.iter().all(|q| q.conformed));
+        assert!(chunk.quads().all(|q| q.conformed));
         assert_eq!(ground_calls.get(), 30);
         // Verify exact conformed height & slope normal on corner (1.0, 0.0).
         let expected_h = 2.0 + 0.5 * 1.0 + LIFT;
         let expected_n = Vec3::new(-0.5, 1.0, 0.25).normalize().to_array();
-        assert!((chunk.quads[0].pos[1][1] - expected_h).abs() < 1e-6);
-        assert_eq!(chunk.quads[0].pos[1], chunk.quads[1].pos[0]);
-        for k in 0..3 {
-            assert!((chunk.quads[0].normals[1][k] - expected_n[k]).abs() < 1e-5);
+        {
+            let mut quads = chunk.quads();
+            let first = quads.next().unwrap();
+            assert!((first.pos[1][1] - expected_h).abs() < 1e-6);
+            assert_eq!(first.pos[1], quads.next().unwrap().pos[0]);
+            for k in 0..3 {
+                assert!((first.normals[1][k] - expected_n[k]).abs() < 1e-5);
+            }
         }
 
         // Re-running conform on already-conformed quads performs ZERO terrain lookups.
@@ -1953,7 +2226,7 @@ mod tests {
         assert_eq!(run_step(&mut world, 1.3, false, None), 1);
         assert_eq!(world.resource::<Assets<Mesh>>().len(), 2);
         assert!(world.resource::<Tracks>().chunks[&far_key].gpu.is_some());
-        assert!(world.resource::<Tracks>().chunks[&far_key].quads[0].conformed);
+        assert!(world.resource::<Tracks>().chunks[&far_key].quads().next().unwrap().conformed);
 
         // Expire all quads at now=5.5 (fade_sec=4.0 ended at 5.0): zero uploads, entities hidden immediately.
         assert_eq!(run_step(&mut world, 5.5, true, None), 0);

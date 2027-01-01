@@ -129,6 +129,26 @@ pub fn normalize(vector: &mut [f32; 3], precision: Precision) -> Result<Binary> 
 }
 
 pub(crate) fn normalize_fast(vector: &mut [f32; 3], precision: Precision) -> Result<Fast> {
+    if precision == Precision::Double53 {
+        // Squares of finite binary32 values and their sum fit binary64,
+        // including the square of the smallest binary32 subnormal.
+        let [x, y, z] = vector.map(f64::from);
+        let length = (x * x + y * y + z * z).sqrt();
+        if length.is_finite() {
+            if length <= f64::from(f32::from_bits(crate::NATIVE_EPSILON_BITS)) {
+                *vector = [0.0; 3];
+                return Ok(Fast::zero(false));
+            }
+            // Preserve the single extended reciprocal and three multiplies.
+            let inverse = 1.0 / length;
+            *vector = [x, y, z].map(|v| (inverse * v) as f32);
+            return Ok(Fast::from_f64(length)?);
+        }
+    }
+    normalize_general(vector, precision)
+}
+
+fn normalize_general(vector: &mut [f32; 3], precision: Precision) -> Result<Fast> {
     let [x, y, z] = vector.map(bin);
     let (x, y, z) = (x?, y?, z?);
     let length = x
@@ -145,6 +165,29 @@ pub(crate) fn normalize_fast(vector: &mut [f32; 3], precision: Precision) -> Res
         *component = store(&inverse.mul(&bin(*component)?, precision)?)?;
     }
     Ok(length)
+}
+
+#[test]
+fn normalized_components_and_length_match_general_pc53() {
+    let p = Precision::Double53;
+    let epsilon = crate::NATIVE_EPSILON_BITS;
+    let inputs = [
+        0.0, -0.0, 1.0, -1.0, 2.1, -1890.7, f32::from_bits(epsilon - 1),
+        f32::from_bits(epsilon), f32::from_bits(epsilon + 1), f32::from_bits(1),
+        -f32::MIN_POSITIVE, f32::MAX, f32::NAN, f32::INFINITY,
+    ];
+    for x in inputs {
+        for y in inputs {
+            for z in inputs {
+                let mut actual = [x, y, z];
+                let mut expected = actual;
+                let a = normalize_fast(&mut actual, p).map_err(|e| e.to_string());
+                let b = normalize_general(&mut expected, p).map_err(|e| e.to_string());
+                assert_eq!(a, b);
+                assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
+            }
+        }
+    }
 }
 
 fn begin_common<W: FallingWorld>(

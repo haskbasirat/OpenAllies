@@ -153,6 +153,7 @@ pub(crate) fn run<W: LowPathWorld>(
     } = solver;
     let mut run = Run {
         window,
+        centers: super::window::Centers::new(),
         goal,
         grid: env.grid,
         path,
@@ -207,7 +208,7 @@ fn core<W: LowPathWorld>(
         return Ok(0);
     }
     state.closest_cell = start;
-    state.closest_distance_bits = st(&run.heuristic(start)?)?;
+    state.closest_distance_bits = heuristic;
     state.current_cell = start;
     loop {
         let Some(entry) = queue.pop() else {

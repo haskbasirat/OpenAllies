@@ -27,8 +27,8 @@
 use crate::MoveState;
 use crate::low_path::{
     self, ActorPose, Continuation, ContinuationInput, ContinuationWorld, EPSILON, Environment,
-    FLT_MAX, HALF, LowPathSolver, NEGATIVE_ONE, ONE, ZERO, f, node, normalize, pop_front_kind0,
-    push_front, st,
+    FLT_MAX, HALF, LowPathSolver, NEGATIVE_ONE, ONE, ZERO, node, normalize, pop_front_kind0,
+    push_front,
 };
 use crate::result_plan::Object;
 use aa_numeric::{Binary, Precision};
@@ -260,6 +260,14 @@ pub enum ThingOutcome {
     Proceeded,
 }
 
+// The virtual actor accessors supply Binary values, unlike the internal
+// low-path window. Preserve their arithmetic and error type at this boundary.
+fn f(bits: u32) -> low_path::Result<Binary> {
+    Ok(Binary::from_f32_bits(bits)?)
+}
+fn st(value: &Binary) -> low_path::Result<u32> {
+    Ok(value.store_f32()?)
+}
 fn less(a: &Binary, b: &Binary) -> bool {
     a.compare(b) == Ordering::Less
 }

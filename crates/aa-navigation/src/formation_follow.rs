@@ -11,14 +11,16 @@
 //! Every other effect (leader moving predicate, stop, timer, state finish) is
 //! a required callback, called in native order.
 use crate::{ActorState, Error, MoveState, OwnedPath, PathNode, Result};
-use aa_numeric::{Binary, Precision};
+use aa_numeric::{Binary, Fast, Precision};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
-fn b(bits: u32) -> Result<Binary> {
-    Ok(Binary::from_f32_bits(bits)?)
+// Keep all intermediate arithmetic in Fast. Only callers requesting an
+// extended result through the public API need to materialize a Binary.
+fn b(bits: u32) -> Result<Fast> {
+    Ok(Fast::from_f32_bits(bits)?)
 }
-fn store(value: &Binary) -> Result<u32> {
+fn store(value: &Fast) -> Result<u32> {
     Ok(value.store_f32()?)
 }
 /// Native binary32 0.5 (0x9fbdb8), 0.2 (0xa0145c), -0.25 (0xa34d3c),
@@ -75,6 +77,10 @@ fn first(path: &OwnedPath) -> Result<&PathNode> {
 /// Original `0x52ce70`: extended sum, over every node, of
 /// `sqrt(dx*dx + dy*dy)` from the previous point (start = `from`).
 pub fn path_length(nodes: &[PathNode], from: [u32; 2], p: Precision) -> Result<Binary> {
+    Ok(path_length_fast(nodes, from, p)?.to_binary())
+}
+
+fn path_length_fast(nodes: &[PathNode], from: [u32; 2], p: Precision) -> Result<Fast> {
     let mut total = b(0)?;
     let mut previous_y = b(from[1])?;
     let mut previous_x = from[0];
@@ -98,7 +104,16 @@ pub fn path_length_difference(
     organization: &FollowOrganization,
     p: Precision,
 ) -> Result<Binary> {
-    let leg = |dx: &Binary, dy: &Binary| -> Result<Binary> {
+    Ok(path_length_difference_fast(state, actor, organization, p)?.to_binary())
+}
+
+fn path_length_difference_fast(
+    state: &MoveState,
+    actor: &ActorState,
+    organization: &FollowOrganization,
+    p: Precision,
+) -> Result<Fast> {
+    let leg = |dx: &Fast, dy: &Fast| -> Result<Fast> {
         Ok(dy.mul(dy, p)?.add(&dx.mul(dx, p)?, p)?.sqrt(p)?)
     };
     let mut member_total = 0u32;
@@ -131,6 +146,10 @@ pub fn vectors_differ(a: [u32; 2], c: [u32; 2]) -> bool {
 
 /// Original `0x45d880`: `(c.y-a.y)^2 + (c.x-a.x)^2`, extended.
 pub fn squared_distance(a: [u32; 2], c: [u32; 2], p: Precision) -> Result<Binary> {
+    Ok(squared_distance_fast(a, c, p)?.to_binary())
+}
+
+fn squared_distance_fast(a: [u32; 2], c: [u32; 2], p: Precision) -> Result<Fast> {
     let dy = b(c[1])?.sub(&b(a[1])?, p)?;
     let dx = b(c[0])?.sub(&b(a[0])?, p)?;
     Ok(dx.mul(&dx, p)?.add(&dy.mul(&dy, p)?, p)?)
@@ -143,6 +162,15 @@ pub fn slot_lag(
     element: &FollowElement,
     p: Precision,
 ) -> Result<Binary> {
+    Ok(slot_lag_fast(state, actor, element, p)?.to_binary())
+}
+
+fn slot_lag_fast(
+    state: &MoveState,
+    actor: &ActorState,
+    element: &FollowElement,
+    p: Precision,
+) -> Result<Fast> {
     let organization = element
         .organization
         .as_ref()
@@ -153,10 +181,10 @@ pub fn slot_lag(
             .leader
             .as_ref()
             .ok_or_else(|| Error::World("slot lag requires the organization leader (native null read)".into()))?;
-        let leader_length = store(&path_length(&leader.path.nodes, leader.position_bits, p)?)?;
-        let member_length = path_length(&state.path.nodes, actor.position_bits, p)?;
+        let leader_length = store(&path_length_fast(&leader.path.nodes, leader.position_bits, p)?)?;
+        let member_length = path_length_fast(&state.path.nodes, actor.position_bits, p)?;
         let difference = store(&member_length.sub(&b(leader_length)?, p)?)?;
-        let leader_count = Binary::from_i32(state.path.kind1_count.wrapping_sub(leader.path.kind1_count));
+        let leader_count = Fast::from_i32(state.path.kind1_count.wrapping_sub(leader.path.kind1_count));
         if b(difference)?.mul(&leader_count, p)?.compare(&b(0)?) == Ordering::Less {
             return Ok(leader_count.mul(&b(HALF)?, p)?);
         }
@@ -190,7 +218,7 @@ pub fn slot_lag(
     if !vectors_differ(direction, [second.words[2], second.words[3]]) {
         return b(stored);
     }
-    let distance = store(&squared_distance(actor.position_bits, [head.words[0], head.words[1]], p)?)?;
+    let distance = store(&squared_distance_fast(actor.position_bits, [head.words[0], head.words[1]], p)?)?;
     if b(CORNER_RADIUS_SQUARED)?.compare(&b(distance)?) != Ordering::Greater {
         return b(stored);
     }
@@ -221,6 +249,10 @@ pub fn set_mover_speed(actor: &mut ActorState, speed_bits: u32, factor_bits: u32
 /// Original `0x577090`: catch-up SVar (`MoverCatchupSpeed`, cache+0x48) times
 /// the Mover maximum speed, extended.
 pub fn catchup_speed(actor: &ActorState, catchup_factor_bits: u32, p: Precision) -> Result<Binary> {
+    Ok(catchup_speed_fast(actor, catchup_factor_bits, p)?.to_binary())
+}
+
+fn catchup_speed_fast(actor: &ActorState, catchup_factor_bits: u32, p: Precision) -> Result<Fast> {
     Ok(b(catchup_factor_bits)?.mul(&b(actor.mover_maximum_speed_bits)?, p)?)
 }
 
@@ -248,11 +280,11 @@ pub fn formation_speed<W: FollowWorld>(
     let head = *first(&state.path)?;
     let speed = if head.words[4] != 0 {
         let mut speed = store(
-            &slot_lag(state, actor, element, p)?
+            &slot_lag_fast(state, actor, element, p)?
                 .mul(&b(HALF)?, p)?
                 .add(&b(state.requested_speed_bits)?, p)?,
         )?;
-        let catchup = catchup_speed(actor, catchup_factor_bits, p)?;
+        let catchup = catchup_speed_fast(actor, catchup_factor_bits, p)?;
         let too_slow = if b(speed)?.compare(&b(MINIMUM_FORMATION_SPEED)?) == Ordering::Less {
             true
         } else {
@@ -275,7 +307,7 @@ pub fn formation_speed<W: FollowWorld>(
         }
         speed
     } else {
-        let blend = path_length_difference(state, actor, organization, p)?
+        let blend = path_length_difference_fast(state, actor, organization, p)?
             .mul(&b(PATH_DIFFERENCE_SCALE)?, p)?;
         let mut weight = store(&blend)?;
         if blend.compare(&b(0)?) == Ordering::Less {
@@ -283,7 +315,7 @@ pub fn formation_speed<W: FollowWorld>(
         } else if b(weight)?.compare(&b(ONE)?) == Ordering::Greater {
             weight = ONE;
         }
-        let catchup = catchup_speed(actor, catchup_factor_bits, p)?;
+        let catchup = catchup_speed_fast(actor, catchup_factor_bits, p)?;
         store(
             &catchup.mul(&b(weight)?, p)?.add(
                 &b(ONE)?
@@ -300,4 +332,37 @@ fn finish_speed(state: &MoveState, actor: &mut ActorState, speed: u32, p: Precis
     let factor = store(&b(speed)?.div(&b(state.requested_speed_bits)?, p)?)?;
     set_mover_speed(actor, speed, factor);
     Ok(true)
+}
+
+#[test]
+fn formation_paths_match_binary_before_any_final_rounding() {
+    let coords = [
+        [0., -0.],
+        [f32::from_bits(1), f32::MIN_POSITIVE],
+        [-0.75, 2.5],
+        [1023.99994, -500.25],
+        [137.1, 94.7],
+        [137.1, 94.7],
+        [f32::MAX, -f32::MAX],
+        [-f32::MAX, 0.],
+    ];
+    let nodes = coords.map(|[x, y]| PathNode { words: [x.to_bits(), y.to_bits(), 0, 0, 1, 0, 0, 0] });
+    for p in [Precision::Single24, Precision::Double53, Precision::Extended64] {
+        let mut total = Binary::from_u32(0);
+        let mut from = [0, 0];
+        for (i, node) in nodes.iter().enumerate() {
+            let to = [node.words[0], node.words[1]];
+            let difference = |j: usize| {
+                let start = Binary::from_f32_bits(from[j]).unwrap();
+                Binary::from_f32_bits(to[j]).unwrap().sub(&start, p).unwrap()
+            };
+            let (x, y) = (difference(0), difference(1));
+            let square = x.mul(&x, p).unwrap().add(&y.mul(&y, p).unwrap(), p).unwrap();
+            total = total.add(&square.sqrt(p).unwrap(), p).unwrap();
+            assert_eq!(squared_distance(from, to, p).unwrap().compare(&square), Ordering::Equal);
+            assert_eq!(path_length(&nodes[..=i], [0; 2], p).unwrap().compare(&total), Ordering::Equal);
+            from = to;
+        }
+        assert!(squared_distance(from, [f32::NAN.to_bits(), 0], p).is_err());
+    }
 }

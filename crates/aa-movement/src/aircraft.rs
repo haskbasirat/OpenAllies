@@ -36,7 +36,7 @@
 //! `0x576BB0`, the terrain height `0x4F0E50` and group virtual +0x14. The
 //! segment free `0x6F7430` is the allocator: popping a segment here drops it.
 //!
-//! All arithmetic is `aa_numeric::Binary` at an explicit x87 precision with the
+//! All arithmetic uses an explicit x87 precision with the
 //! native binary32 store points. Nonfinite operands are outside that domain
 //! and stop with an error, except the two native division-by-zero/overflow
 //! shapes that the original resolves to finite state (a zero-length segment's
@@ -51,6 +51,8 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 
+#[path = "aircraft_curve.rs"]
+mod curve;
 #[path = "aircraft_legs.rs"]
 mod legs;
 pub use legs::{
@@ -746,6 +748,20 @@ pub fn evaluate_curve(
     t: f32,
     pc: Precision,
 ) -> AircraftResult<[f32; 3]> {
+    if pc == Precision::Double53
+        && let Some(point) = curve::evaluate(basis, control, t)
+    {
+        return Ok(point);
+    }
+    evaluate_curve_general(basis, control, t, pc)
+}
+
+fn evaluate_curve_general(
+    basis: &[f32; 16],
+    control: &[[f32; 3]; 4],
+    t: f32,
+    pc: Precision,
+) -> AircraftResult<[f32; 3]> {
     let t = b(t)?;
     let poly = |row: usize| -> AircraftResult<Fast> {
         Ok(t.mul(&b(basis[4 * row])?, pc)?
@@ -801,17 +817,27 @@ pub(crate) fn arc_length_fast(
     t1: f32,
     pc: Precision,
 ) -> AircraftResult<Fast> {
+    curve::Probe::new(basis, segment, t0, pc).arc(t1)
+}
+
+fn arc_length_general(
+    basis: &[f32; 16],
+    segment: &PathSegment,
+    t0: f32,
+    t1: f32,
+    pc: Precision,
+) -> AircraftResult<Fast> {
     let half = k(HALF)?;
     let h = st(&b(t1)?.sub(&b(t0)?, pc)?.mul(&k(THIRD)?, pc)?)?;
-    let a = evaluate_curve(basis, &segment.control, t0, pc)?;
-    let b1 = evaluate_curve(basis, &segment.control, st(&b(h)?.add(&b(t0)?, pc)?)?, pc)?;
-    let c = evaluate_curve(
+    let a = evaluate_curve_general(basis, &segment.control, t0, pc)?;
+    let b1 = evaluate_curve_general(basis, &segment.control, st(&b(h)?.add(&b(t0)?, pc)?)?, pc)?;
+    let c = evaluate_curve_general(
         basis,
         &segment.control,
         st(&b(h)?.add(&b(h)?, pc)?.add(&b(t0)?, pc)?)?,
         pc,
     )?;
-    let d = evaluate_curve(basis, &segment.control, t1, pc)?;
+    let d = evaluate_curve_general(basis, &segment.control, t1, pc)?;
     let chord = st(&length_zyx(&sub3(d, a, pc)?, pc)?)?;
     let ab = sub3(b1, a, pc)?;
     let ab = [b(st(&ab[0])?)?, b(st(&ab[1])?)?, b(st(&ab[2])?)?];
@@ -830,8 +856,8 @@ pub(crate) fn arc_length_fast(
         {
             return Err(AircraftError::UnboundedRecursion);
         }
-        let first = st(&arc_length_fast(basis, segment, t0, mid, pc)?)?;
-        let second = arc_length_fast(basis, segment, mid, t1, pc)?;
+        let first = st(&arc_length_general(basis, segment, t0, mid, pc)?)?;
+        let second = arc_length_general(basis, segment, mid, t1, pc)?;
         return Ok(second.add(&b(first)?, pc)?);
     }
     Ok(polyline.add(&b(chord)?, pc)?.mul(&half, pc)?)
@@ -909,14 +935,14 @@ pub fn advance_path(
         let length = b(segment.length)?;
         let mut dt = stored_quotient(&distance_ext, &length, pc)?;
         let tolerance = st(&b(distance)?.mul(&tenth, pc)?)?;
+        let mut probe = curve::Probe::new(&path.basis, &segment, path.t, pc);
         let mut step = dt;
         if length.compare(&k(HUNDREDTH)?) != Ordering::Less {
             let negative_tolerance = b(negate(tolerance)?)?;
             for _ in 0..4 {
                 let current = dt.finite()?;
                 let end = st(&b(current)?.add(&b(path.t)?, pc)?)?;
-                let error =
-                    arc_length_fast(&path.basis, &segment, path.t, end, pc)?.sub(&b(distance)?, pc)?;
+                let error = probe.arc(end)?.sub(&b(distance)?, pc)?;
                 if error.compare(&negative_tolerance) == Ordering::Less {
                     let halved = b(step.finite()?)?.mul(&half, pc)?;
                     step = Step::Finite(st(&halved)?);
@@ -945,7 +971,7 @@ pub fn advance_path(
         };
         match inside {
             None => {
-                let rest = arc_length_fast(&path.basis, &segment, path.t, 1.0, pc)?;
+                let rest = probe.arc(1.0)?;
                 let time = rest.div(&b(path.speed)?, pc)?;
                 local.position = segment.control[3];
                 local.direction = segment.end_direction;
@@ -958,7 +984,7 @@ pub fn advance_path(
                 let next = st(&next)?;
                 path.t = next;
                 remaining = 0.0;
-                local.position = evaluate_curve(&path.basis, &segment.control, next, pc)?;
+                local.position = probe.position(next)?;
                 let ahead_t = b(next)?.add(&b(step_time)?, pc)?;
                 if ahead_t.compare(&one) == Ordering::Greater {
                     local.direction = segment.end_direction;

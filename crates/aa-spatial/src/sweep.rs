@@ -7,11 +7,11 @@ use crate::{
     index::SpatialIndex,
     query::{self, Hit, PreparedQuery, QueryGeometry, QueryPolicy},
 };
-use aa_numeric::{Binary, Precision};
-fn b(bits: u32) -> Result<Binary> {
-    Ok(Binary::from_f32_bits(bits)?)
+use aa_numeric::{Fast, Precision};
+fn b(bits: u32) -> Result<Fast> {
+    Ok(Fast::from_f32_bits(bits)?)
 }
-fn stored(value: Binary) -> Result<Binary> {
+fn stored(value: Fast) -> Result<Fast> {
     b(value.store_f32()?)
 }
 

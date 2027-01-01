@@ -1295,8 +1295,7 @@ impl AiState {
         let (travel, exponent, border) = ego.map_or((45.0, 1.5, 300.0), |e| (e.cv_influence_max_travel_time, e.cv_influence_exponent, e.border_influence_range));
         // 4D0180 of standing actors: Performer +60, as the think's view reads them
         // (`view::standing_values`); the definitions' table (bound.cv) is +1E4.
-        let standing = view::standing_values(world);
-        let standing = |d: crate::data::DefId| standing.get(d as usize).copied().unwrap_or(0.0);
+        let standing = view::standing_lookup(world);
         let mut sources = Vec::new();
         for org in world.orgs.iter().filter(|o| o.alive) {
             let Some(owner) = view::kingdom_index(world, org.kingdom) else { continue };

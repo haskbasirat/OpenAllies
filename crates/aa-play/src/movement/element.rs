@@ -63,7 +63,11 @@ pub(super) fn node_words(pos: Vec2, dir: Vec2, kind: u32) -> PathNode {
     PathNode { words: [p[0], p[1], d[0], d[1], kind, 0, p[0], p[1]] }
 }
 pub(super) fn new_payload() -> Box<Payload> {
-    Box::new(Payload {
+    Box::new(empty_payload())
+}
+
+fn empty_payload() -> Payload {
+    Payload {
         plan: result_plan::State {
             movement: MoveState {
                 target_id: 0,
@@ -82,7 +86,7 @@ pub(super) fn new_payload() -> Box<Payload> {
         collision_vector: [0, 0],
         detached_time_bits: 0,
         word78: 0,
-    })
+    }
 }
 
 struct NoDraws;
@@ -287,10 +291,13 @@ fn with_mind<T>(ms: &mut MovementState, world: &mut World, rules: MoveRules, id:
 /// [`with_mind`] when the arena is already in the caller's hands (a regiment's Think
 /// delivering to its members).
 pub(super) fn with_mind_in<T>(ms: &mut MovementState, world: &mut World, rules: MoveRules, id: ActorId, arena: &mut Arena, f: impl FnOnce(&mut Host<'_>, &mut Payload, &mut Arena) -> T) -> (T, Option<[u32; 2]>, bool) {
-    // `ensure_mind` works on the store's arena.
-    std::mem::swap(&mut world.books.minds.arena, arena);
-    ensure_mind(ms, world, id);
-    std::mem::swap(&mut world.books.minds.arena, arena);
+    // Only installation needs the store's arena. An existing Element is
+    // identified by its hosted record, independent of the arena's location.
+    if ms.actors[id as usize].payload.is_none() || !world.books.minds.is_hosted(id, HostedKind::Element) {
+        std::mem::swap(&mut world.books.minds.arena, arena);
+        ensure_mind(ms, world, id);
+        std::mem::swap(&mut world.books.minds.arena, arena);
+    }
     let mut p = ms.actors[id as usize].payload.take().unwrap_or_else(new_payload);
     let (r, unpack, died) = {
         let mut host = Host { ms, world, rules, id, unpack: None, died: false, resetting: false, go_site: GO_SITE };
@@ -497,7 +504,7 @@ impl aa_mind::World for Stack<'_, '_> {
         if was_resting != resting
             && !world.actors[id as usize].org.and_then(|o| self.host.ms.orgs.get(o as usize)).is_some_and(|s| s.resting)
             && world.data.actor_states.get("mind_resting").is_some_and(|s| !s.properties.is_empty())
-            && let Some(c) = world.combat.actors.get_mut(id as usize)
+            && let Some(c) = world.combat.actors.row_mut(id as usize)
         {
             c.reset_credit_snapshot();
         }
@@ -762,10 +769,8 @@ impl Host<'_> {
         let position = bits(self.position());
         self.with_space(|s, policy| {
             let mut q = space::query_for(s, policy, id, false)?;
-            let (from, goal) = match origin {
-                Some(from) => (from, aa_spatial::actor_context::explicit_origin_goal(from, direction, distance, PC).ok()?),
-                None => (position, aa_spatial::actor_context::current_actor_goal(position, direction, distance, PC).ok()?),
-            };
+            let from = origin.unwrap_or(position);
+            let goal = probe_goal(from, direction, distance, origin.is_none())?;
             q.set_position(&s.index, from, policy).ok()?;
             q.placement.facing = direction;
             q.descriptor.ignore_actor = target;
@@ -807,7 +812,7 @@ impl Host<'_> {
         {
             // `0x52CED0`: the regiment path's kind-1 node as far from its tail as this
             // node is from the tail of its own path, the node the slot's was made from.
-            let regiment = regiment::owned_path(&self.ms.orgs[o as usize].order);
+            let regiment = regiment::route_view(&self.ms.orgs[o as usize].order);
             let mut left = p.plan.movement.path.kind1_count - 1;
             if regiment.kind1_count > left {
                 for n in regiment.nodes.iter().rev() {
@@ -1363,6 +1368,13 @@ impl Host<'_> {
                 &mut self.am().bad_targets, space::actor_key(t), now.to_bits(), blocker, [0; 2],
             );
         }
+        if self.world.unpack_retry_slot.is_some() && self.is_current(a, offsets::UNPACK)? && self.near_enough_to_unpack()? {
+            let at = self.am().unpack_at;
+            self.unpack = Some(bits(at));
+            crate::orders::group::leave(self.world, Unit::Actor(id));
+            aa_mind::pop(mind, a, &mut Stack { host: self, p })?;
+            return Ok(true);
+        }
         // 0x537839: a truck with no organization cannot reach its Unpack's point:
         // tai_error_unpack, the order ends. A member's goes through its regiment.
         if self.is_current(a, offsets::UNPACK)? && self.org().is_none() {
@@ -1383,6 +1395,21 @@ impl Host<'_> {
             self.lone_order_over();
         }
         Ok(true)
+    }
+    /// When enabled for this player's map slot, a truck whose drive failed still unpacks when it
+    /// stands within the 0.5 m of an ordinary arrival (`0x52E130`) and its building fits.
+    /// An Unpack wants 0.1 m (`0x537B90`, mode 1), and a last turn can leave the truck 0.2 m
+    /// beside a good spot, where the original gives up. Computers keep the original's rule.
+    fn near_enough_to_unpack(&mut self) -> aa_mind::Result<bool> {
+        let Some(slot) = self.world.unpack_retry_slot else { return Ok(false) };
+        let at = self.am().unpack_at;
+        let person = self.world.actors[self.id as usize].kingdom
+            .filter(|&k| self.world.ids.kingdom_slot(k) == Some(slot))
+            .and_then(|k| self.world.kingdoms.get(k as usize))
+            .is_some_and(|k| k.controller == crate::world::Controller::Human);
+        Ok(person
+            && element_move::near_point(bits(self.position()), bits(at), 0x3e80_0000, PC)?
+            && crate::deploy::can_unpack_now(self.world, self.id))
     }
     /// `0x52F7A0` EventReachedDestination: the actor's shape must be clear where
     /// it stands (`0x553BA0`, static blockers only), else it redeploys to a spot
@@ -1843,35 +1870,94 @@ fn reattach_speed_follows_regiment_motion_after_guard_path_failure() {
     });
 }
 
-/// The regiment path as the port's collection (Regiment Mind+9C).
-fn regiment_path(om: &OrgMove) -> OwnedPath {
-    regiment::owned_path(&om.order)
+/// Formation speed reads the collection counts even on branches where it
+/// never traverses that route. Copy only the header for those branches.
+fn path_header(path: &OwnedPath) -> OwnedPath {
+    OwnedPath {
+        nodes: Vec::new(),
+        kind1_count: path.kind1_count,
+        kind2_count: path.kind2_count,
+        dirty: path.dirty,
+        word18: path.word18,
+    }
 }
 
-/// actor+0x80 as `aa_navigation::formation_follow` reads it.
+/// Inputs for `formation_speed` only. A kind-0 head compares regiment
+/// distance, other heads compare either leader distance or slot offset.
+/// All path reads precede the first callback.
 fn follow_element(host: &Host<'_>, state: &MoveState) -> Option<follow::FollowElement> {
     let o = host.org()?;
     let world = &*host.world;
     let om = &host.ms.orgs[o as usize];
-    let leader = om.leader.filter(|&l| alive(world, l)).map(|l| follow::FollowLeader {
-        position_bits: bits(pos2(world, l)),
-        path: if l == host.id { state.path.clone() } else { host.ms.actors[l as usize].payload.as_ref().map_or_else(|| state.path.clone(), |p| p.plan.movement.path.clone()) },
+    let regiment = regiment::route_view(&om.order);
+    let compare_regiment = state.path.nodes.first().is_some_and(|head| head.words[4] == 0);
+    let compare_leader = !compare_regiment && state.path.kind1_count != regiment.kind1_count;
+    let leader = om.leader.filter(|&l| alive(world, l)).map(|l| {
+        let route = if l == host.id {
+            &state.path
+        } else {
+            host.ms.actors[l as usize].payload.as_ref().map_or(&state.path, |p| &p.plan.movement.path)
+        };
+        follow::FollowLeader {
+            position_bits: bits(pos2(world, l)),
+            path: if compare_leader { route.clone() } else { path_header(route) },
+        }
     });
-    let mut slots: Vec<[u32; 2]> = om.slots.iter().map(|&s| bits(s)).collect();
     let slot = member_slot(world, o, host.id);
-    if slots.len() <= slot {
-        slots.resize(slot + 1, [0, 0]);
+    let mut slots = Vec::new();
+    if !compare_regiment && !compare_leader {
+        slots.resize(slot + 1, [0; 2]);
+        if let Some(&offset) = om.slots.get(slot) {
+            slots[slot] = bits(offset);
+        }
     }
     Some(follow::FollowElement {
         slot: slot as i32,
         organization: Some(follow::FollowOrganization {
             position_bits: bits(world.orgs[o as usize].anchor),
             facing_bits: bits(om.facing),
-            path: regiment_path(om),
+            path: if compare_regiment { regiment.into_owned() } else { path_header(&regiment) },
             slot_positions_bits: slots,
             leader,
         }),
     })
+}
+
+#[test]
+fn formation_inputs_match_complete_routes_on_each_speed_branch() {
+    let (mut world, [leader, id, ..]) = super::infantry_before_retreat();
+    let mut ms = MovementState::default();
+    ms.ensure(&world);
+    let rules = ms.prepare(&world);
+    let om = &mut ms.orgs[0];
+    om.leader = Some(leader);
+    om.facing = Vec2::X;
+    om.slots = vec![Vec2::ZERO, Vec2::new(2., 3.)];
+    om.order.path.push(crate::path::Waypoint { pos: Vec2::splat(6.), dir: Vec2::X });
+    with_mind(&mut ms, &mut world, rules, id, |host, p, _| {
+        let actor = host.action_actor();
+        let state = &mut p.plan.movement;
+        for (kind, count) in [(0, 0), (1, 1), (1, 2)] {
+            state.path.nodes = vec![node_words(Vec2::new(4., 1.), Vec2::X, kind)];
+            state.path.kind1_count = count;
+            let projected = follow_element(host, state).unwrap();
+            let chosen = projected.organization.as_ref().unwrap();
+            let mut complete = projected.clone();
+            let all = complete.organization.as_mut().unwrap();
+            all.path = regiment::owned_path(&host.ms.orgs[0].order);
+            all.leader.as_mut().unwrap().path = state.path.clone();
+            all.slot_positions_bits = host.ms.orgs[0].slots.iter().copied().map(bits).collect();
+            if kind == 0 {
+                let a = follow::path_length_difference(state, &actor, chosen, PC).unwrap();
+                let b = follow::path_length_difference(state, &actor, all, PC).unwrap();
+                assert!(a.compare(&b).is_eq());
+            } else {
+                let a = follow::slot_lag(state, &actor, &projected, PC).unwrap();
+                let b = follow::slot_lag(state, &actor, &complete, PC).unwrap();
+                assert!(a.compare(&b).is_eq());
+            }
+        }
+    });
 }
 
 #[test]
@@ -2113,10 +2199,17 @@ impl element_move::World for Host<'_> {
             last_step_speed: m.last_step.to_bits(),
             speed: m.speed.to_bits(),
             maximum_speed: max_speed_ro(self.ms, self.world, mover).to_bits(),
-            locked: false,
+            locked: element_move::World::mover_locked(self, mover)?,
             turning: m.turning,
-            falling: crate::transport::is_falling(self.world, mover),
+            falling: element_move::World::mover_falling(self, mover)?,
         })
+    }
+    fn mover_locked(&self, _: u32) -> aa_mind::Result<bool> {
+        // The hosted ground Mover has no independent lock flag.
+        Ok(false)
+    }
+    fn mover_falling(&self, mover: u32) -> aa_mind::Result<bool> {
+        Ok(crate::transport::is_falling(self.world, mover))
     }
     fn resolve(&self, id: u32) -> aa_mind::Result<Option<u32>> {
         if id == 0 {
@@ -2298,6 +2391,9 @@ impl element_move::World for Host<'_> {
     }
     fn region_neighbors(&self, region: u32) -> aa_mind::Result<Vec<u32>> {
         Ok(self.ms.regions.as_ref().map_or_else(Vec::new, |r| r.neighbors(region).to_vec()))
+    }
+    fn region_has_neighbor(&self, region: u32, neighbor: u32) -> aa_mind::Result<bool> {
+        Ok(self.ms.regions.as_ref().is_some_and(|r| r.neighbors(region).contains(&neighbor)))
     }
     /// `0x5336B0` with the callbacks of [`PlanHost`], and what they left for
     /// the payload.
@@ -2509,10 +2605,7 @@ impl result_plan::World for PlanHost<'_, '_> {
     }
     fn update_waypoint_offset(&mut self, state: &mut result_plan::State, _: &mut result_plan::Actor) -> result_plan::Result<()> {
         let radius = turn_radius(def_of(self.host.world, self.host.id)).to_bits();
-        let mut whole = Payload { plan: state.clone(), collision: [0; 4], collision_vector: [0, 0], detached_time_bits: 0, word78: 0 };
-        cont::waypoint_offset(&mut whole, radius, PC, true).map_err(plan_err)?;
-        state.movement.waypoint_offset_bits = whole.plan.movement.waypoint_offset_bits;
-        Ok(())
+        update_plan_offset(state, radius).map_err(plan_err)
     }
     fn action_go(&mut self, speed: u32, state: &mut result_plan::State, _: &mut result_plan::Actor) -> result_plan::Result<()> {
         let mut actor = self.host.action_actor();
@@ -2712,6 +2805,106 @@ impl cont::RecoveryGeometryWorld for Host<'_> {
     }
 }
 
+// These PC53 expressions use binary32 inputs. Products and sums stay
+// within the normal f64 exponent range. The two sweeps differ in the X
+// store. Y always rounds before the origin is added.
+fn probe_goal(from: [u32; 2], direction: [u32; 2], distance: u32, store_x: bool) -> Option<[u32; 2]> {
+    use aa_numeric::pc53::{load, store};
+    let distance = load(distance)?;
+    let x = load(direction[0])? * distance;
+    let x = if store_x { f64::from(store(x)?) } else { x };
+    let y = f64::from(store(load(direction[1])? * distance)?);
+    Some([
+        store(x + load(from[0])?)?.to_bits(),
+        store(y + load(from[1])?)?.to_bits(),
+    ])
+}
+
+// The waypoint calculation has no world callbacks and only writes the
+// offset. Lend it the full plan, preserving the path allocation even on
+// a failed turn. A zero turn radius always gives a zero offset.
+fn update_plan_offset(state: &mut result_plan::State, radius: u32) -> aa_mind::Result<()> {
+    if f32::from_bits(radius) == 0.0 {
+        state.movement.waypoint_offset_bits = 0;
+        return Ok(());
+    }
+    let mut whole = empty_payload();
+    std::mem::swap(&mut whole.plan, state);
+    let result = cont::waypoint_offset(&mut whole, radius, PC, true);
+    std::mem::swap(&mut whole.plan, state);
+    result
+}
+
+// A blocked Mover normalizes its direction at PC53. Round the reciprocal
+// before multiplication, then store each component. Invalid inputs fall
+// back to the original routine for its partial writes and diagnostics.
+fn save_ground_collision(p: &mut Payload, words: [u32; 4], direction: [u32; 2]) -> aa_mind::Result<()> {
+    let [x, y] = direction.map(f32::from_bits).map(f64::from);
+    if !x.is_finite() || !y.is_finite() {
+        return cont::save_collision(p, words, direction, PC);
+    }
+    p.collision = words;
+    let length = (x * x + y * y).sqrt();
+    p.collision_vector = if length > f64::from(f32::from_bits(IMMEDIATE_BITS)) {
+        let inverse = 1.0 / length;
+        [((inverse * x) as f32).to_bits(), ((inverse * y) as f32).to_bits()]
+    } else {
+        [0; 2]
+    };
+    Ok(())
+}
+
+#[test]
+fn movement_probes_and_blocked_vectors_match_extended_arithmetic() {
+    let (mut actual, mut reference) = (empty_payload(), empty_payload());
+    let mut seed = 16565u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed
+    };
+    for i in 0..1024 {
+        let from = [next(), next()];
+        let distance = next();
+        let d = match i {
+            0 => [0, (-0f32).to_bits()],
+            1 => [IMMEDIATE_BITS, 0],
+            2 => [IMMEDIATE_BITS + 1, 0],
+            3 => [1, f32::MAX.to_bits()],
+            4 => [f32::NAN.to_bits(), 0],
+            _ => [next(), next()],
+        };
+        let words = [2, i, 0, 0];
+        let fast = save_ground_collision(&mut actual, words, d);
+        let full = cont::save_collision(&mut reference, words, d, PC);
+        assert_eq!(fast.is_ok(), full.is_ok());
+        assert_eq!(actual.collision, reference.collision);
+        assert_eq!(actual.collision_vector, reference.collision_vector);
+        let explicit = aa_spatial::actor_context::explicit_origin_goal(from, d, distance, PC);
+        let current = aa_spatial::actor_context::current_actor_goal(from, d, distance, PC);
+        assert_eq!(probe_goal(from, d, distance, false), explicit.ok());
+        assert_eq!(probe_goal(from, d, distance, true), current.ok());
+    }
+}
+
+#[test]
+fn waypoint_offsets_retain_path_allocation_on_turn_and_error() {
+    let mut actual = empty_payload();
+    actual.plan.movement.path.nodes = vec![
+        node_words(Vec2::ZERO, Vec2::X, 1),
+        node_words(Vec2::splat(5.), Vec2::Y, 1),
+    ];
+    let ptr = actual.plan.movement.path.nodes.as_ptr();
+    for radius in [0., -0., 2.5, f32::NAN] {
+        actual.plan.movement.waypoint_offset_bits = ONE_BITS;
+        let mut reference = actual.clone();
+        let full = cont::waypoint_offset(&mut reference, radius.to_bits(), PC, true);
+        let fast = update_plan_offset(&mut actual.plan, radius.to_bits());
+        assert_eq!(fast.is_ok(), full.is_ok());
+        assert_eq!(actual.plan.movement, reference.plan.movement);
+        assert_eq!(actual.plan.movement.path.nodes.as_ptr(), ptr);
+    }
+}
+
 /// A collision as the native 16-byte result: kind 2 with the thing, kind 1 with
 /// the tile.
 fn collision_words(blocker: Option<Blocker>) -> [u32; 4] {
@@ -2746,7 +2939,7 @@ impl node_reached::World for Host<'_> {
         Ok(())
     }
     fn waypoint_offset(&mut self, _: StateId, p: &mut Payload, _: &mut Arena) -> aa_mind::Result<()> {
-        cont::waypoint_offset(p, turn_radius(def_of(self.world, self.id)).to_bits(), PC, true)
+        update_plan_offset(&mut p.plan, turn_radius(def_of(self.world, self.id)).to_bits())
     }
     /// `0x554350(actor, false)`.
     fn begin_query(&mut self, actor: u32, _: &mut Payload, _: &mut Arena) -> aa_mind::Result<Self::Query> {
@@ -3130,11 +3323,11 @@ pub(super) fn mover_call(ms: &mut MovementState, world: &mut World, rules: MoveR
                 node_reached::apply(state, p, a, PC, host)?;
             }
             MoverCall::TurnCompleted => {
-                cont::waypoint_offset(p, turn_radius(def_of(host.world, host.id)).to_bits(), PC, true)?;
+                update_plan_offset(&mut p.plan, turn_radius(def_of(host.world, host.id)).to_bits())?;
             }
             MoverCall::Blocked(blocker, facing) => {
                 let words = collision_words(Some(*blocker));
-                cont::save_collision(p, words, [facing[0].to_bits(), facing[1].to_bits()], PC)?;
+                save_ground_collision(p, words, facing.map(f32::to_bits))?;
                 host.blocked_response(p);
             }
             MoverCall::Failed => {
@@ -3695,6 +3888,58 @@ fn failed_unpack_keeps_the_trucks_next_think() {
     flush(&mut ms, &mut world);
     assert_eq!(world.sched.entries(crate::scheduler::THINK), scheduled);
     assert_eq!(ms.actors[id as usize].seen, Some(Order::Idle));
+}
+
+/// A failed drive can finish only for the explicitly enabled human map slot,
+/// strictly inside the arrival radius, and where the building still fits.
+#[test]
+fn a_failed_drive_still_unpacks_on_the_spot_for_a_person() {
+    use crate::world::{Controller, Kingdom};
+    let hq = Def {
+        class: Some(crate::data::DefClass::Building), health: 100.0, thing_flags: 0x2081_6500, tile_locked: true, axis_locked: true,
+        blocking_size: Some([10.0, 10.0]), blocking_words: [3, 50f32.sqrt().to_bits(), (-5f32).to_bits(), (-5f32).to_bits(), 5f32.to_bits(), 5f32.to_bits()],
+        ..Default::default()
+    };
+    let truck = Def { health: 100.0, speed_max: 2.0, unpacks_to: Some(0), ..Default::default() };
+    let data = std::sync::Arc::new(GameData { defs: vec![hq, truck], ..Default::default() });
+    for (controller, slot, off, water, unpacks) in [
+        (Controller::Human, Some(3), 0.19, false, true),
+        (Controller::Human, None, 0.19, false, false),
+        (Controller::Human, Some(0), 0.19, false, false),
+        (Controller::Computer(1), Some(3), 0.19, false, false),
+        (Controller::Human, Some(3), 0.5, false, false),
+        (Controller::Human, Some(3), 0.6, false, false),
+        (Controller::Human, Some(3), 0.19, true, false),
+    ] {
+        let mut flags = vec![0; 32 * 32];
+        if water {
+            flags[16 * 32 + 18] = crate::map::NOT_LAND_PASSABLE;
+        }
+        let map = crate::map::GameMap { width: 32, height: 32, cell_size: 2.0, world_extents: [64.0, 64.0], heights: vec![0.0; 33 * 33], flags, speed_limit: vec![crate::map::NO_SPEED_LIMIT; 32 * 32], ..Default::default() };
+        let mut world = World::empty(data.clone(), map.into(), 1);
+        world.kingdoms.push(Kingdom {
+            id: 0, name: String::new(), nation: String::new(), team: 0, color: [0; 3], controller, stockpile: Default::default(), income: Default::default(),
+            unit_limit: 0.0, units_used: 0.0, defeated: false, independent: false,
+        });
+        world.ids.bind_kingdom(0, 3);
+        world.unpack_retry_slot = slot;
+        let id = world.spawn_actor(1, Some(0), glam::Vec3::new(20.0, 32.0, 0.0), 0.0);
+        let mut ms = MovementState::default();
+        ms.ensure(&world);
+        let rules = ms.prepare(&world);
+        ensure_mind(&mut ms, &mut world, id);
+        world.actors[id as usize].order = Order::Deploy { at: Vec2::splat(32.0), facing: -std::f32::consts::FRAC_PI_2 };
+        sync_orders(&mut ms, &mut world);
+        assert_eq!(world.books.minds.top_offset(id), Some(offsets::UNPACK));
+        world.actors[id as usize].pos = glam::Vec3::new(32.0 - off, 32.0, 0.0);
+        ms.ensure(&world);
+        let (failed, unpack, _) = with_mind(&mut ms, &mut world, rules, id, |host, p, a| host.failed(p, a));
+        assert!(failed.unwrap());
+        assert_eq!(unpack.is_some(), unpacks, "{controller:?} {slot:?} {off} m off, water {water}");
+        assert_eq!(world.books.minds.top_offset(id), Some(offsets::SLEEP));
+        // The order stands until the building replaces the truck (`deploy::unpack_now`).
+        assert_eq!(world.actors[id as usize].order != Order::Idle, unpacks);
+    }
 }
 
 #[test]

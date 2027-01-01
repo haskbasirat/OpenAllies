@@ -5,7 +5,7 @@ use crate::{
     element_move::{Payload, owner, parent},
     element_move_continuation,
 };
-use aa_numeric::{Binary, Precision};
+use aa_numeric::{Fast, Precision};
 #[derive(Clone, Copy, Debug)]
 pub struct Actor {
     pub position: [u32; 2],
@@ -62,8 +62,8 @@ pub trait World {
 fn fail(e: impl std::fmt::Display) -> Error {
     Error::World(format!("Element node reached: {e}"))
 }
-fn b(v: u32) -> Result<Binary> {
-    Binary::from_f32_bits(v).map_err(fail)
+fn b(v: u32) -> Result<Fast> {
+    Fast::from_f32_bits(v).map_err(fail)
 }
 fn n<T>(v: aa_numeric::Result<T>) -> Result<T> {
     v.map_err(fail)
@@ -97,12 +97,48 @@ fn normalize(v: [u32; 2], pc: Precision) -> Result<[u32; 2]> {
     if !length.compare(&b(0x38d1b717)?).is_gt() {
         return Ok([0, 0]);
     }
-    let inverse = n(Binary::from_i32(1).div(&length, pc))?;
+    let inverse = n(Fast::from_i32(1).div(&length, pc))?;
     Ok([
         n(n(inverse.mul(&x, pc))?.store_f32())?,
         n(n(inverse.mul(&y, pc))?.store_f32())?,
     ])
 }
+
+#[test]
+fn node_direction_matches_binary_at_threshold_and_extremes() {
+    use aa_numeric::Binary;
+    fn reference(v: [u32; 2], pc: Precision) -> aa_numeric::Result<[u32; 2]> {
+        let x = Binary::from_f32_bits(v[0])?;
+        let y = Binary::from_f32_bits(v[1])?;
+        let length = x.mul(&x, pc)?.add(&y.mul(&y, pc)?, pc)?.sqrt(pc)?;
+        if !length.compare(&Binary::from_f32_bits(0x38d1_b717)?).is_gt() {
+            return Ok([0; 2]);
+        }
+        let inverse = Binary::from_i32(1).div(&length, pc)?;
+        Ok([
+            inverse.mul(&x, pc)?.store_f32()?,
+            inverse.mul(&y, pc)?.store_f32()?,
+        ])
+    }
+    for pc in [
+        Precision::Single24,
+        Precision::Double53,
+        Precision::Extended64,
+    ] {
+        for v in [
+            [0, (-0f32).to_bits()],
+            [0x38d1_b716, 0],
+            [0x38d1_b717, 0],
+            [0x38d1_b718, 0],
+            [f32::MAX.to_bits(), 1],
+            [(-3.25f32).to_bits(), 4.6f32.to_bits()],
+            [f32::INFINITY.to_bits(), 0],
+        ] {
+            assert_eq!(normalize(v, pc).ok(), reference(v, pc).ok());
+        }
+    }
+}
+
 ///Ordinary Element concrete vtable only. No cloned path survives callbacks.
 pub fn apply(
     state: StateId,
@@ -154,7 +190,7 @@ pub fn apply(
             let y = n(b(node.words[1])?.sub(&b(position[1])?, pc))?;
             let dot =
                 n(n(b(direction[1])?.mul(&y, pc))?.add(&n(x.mul(&b(direction[0])?, pc))?, pc))?;
-            if dot.compare(&Binary::from_i32(0)).is_gt() {
+            if dot.compare(&Fast::from_i32(0)).is_gt() {
                 break;
             }
         }

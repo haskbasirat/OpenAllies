@@ -4,6 +4,9 @@ use aa_parity::playback::{FilmEvent, FilmPlayer};
 use aa_play::{Command, KingdomId, SkirmishSetup, Unit, World};
 use bevy::prelude::*;
 
+mod worker;
+pub(crate) use worker::{Present, PresentationClock, install_worker};
+
 #[derive(States, Default, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AppState {
     /// Original front-end menus (main menu, Single Player, Custom setup).
@@ -72,6 +75,13 @@ pub struct PendingLocalKingdom(pub Option<KingdomId>);
 #[derive(Resource)]
 pub struct Battle {
     pub world: World,
+    benchmark_speed: Option<(u64, f32)>,
+    /// A local custom game, including a restored one. Independent of seat
+    /// count and of whether a recording or worker is available.
+    pub(crate) local_custom: bool,
+    /// Only a locally created skirmish may hand its World to the dedicated thread.
+    pub(crate) parallel_local: bool,
+    work: worker::Phase,
     /// The kingdom the views read (`0x5C0E50`): the local player's kingdom,
     /// or, without one, the kingdom an observer looks through (interface
     /// +0x1E0, `0x5C0E90`), [`NO_KINGDOM`] for none. An id outside the world
@@ -120,9 +130,58 @@ pub struct Battle {
 /// No kingdom: the value of [`Battle::local`] without a view kingdom.
 pub const NO_KINGDOM: KingdomId = KingdomId::MAX;
 
+/// Highest selectable live battle multiplier. Films have their own range.
+const MAX_LIVE_SPEED: f32 = 4.0;
+
 impl Battle {
+    /// Per-present interval. Other Update systems receive the total elapsed
+    /// time since they last owned the world, including intervening frames.
+    pub(crate) fn display_delta(&self, fallback: f32) -> f32 {
+        self.work.display_dt.unwrap_or(fallback)
+    }
+
+    pub(crate) fn motion_fraction(&self) -> Option<f32> {
+        self.work.motion_alpha.filter(|_| self.work.alpha.is_some())
+    }
+
+    /// The script and the HUD run before step_battle. A returned tick has
+    /// already advanced the world, so they need its matching event batch.
+    pub(crate) fn pre_step_events(&self) -> &[aa_play::Event] {
+        match &self.work.completed {
+            Some(events) => events,
+            None if self.work.alpha.is_some() => &[],
+            None => &self.frame_events,
+        }
+    }
+
+    pub(crate) fn consumed_by_worker(&self) -> usize {
+        if self.work.completed.is_some() { self.work.consumed } else { 0 }
+    }
+
     pub fn new(world: World, local: KingdomId) -> Self {
-        Self { world, local, selection: Vec::new(), pending: Vec::new(), paused: false, speed: 1.0, accumulator: 0.0, frame_events: Vec::new(), trailer_samples: Default::default(), observer: false, film: None, film_events: Vec::new(), recorder: None, admin_clock: Default::default(), lan: None }
+        let benchmark_speed = std::env::var("AA_BEVY_FX_BENCH_SPEED").ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|speed| speed.is_finite() && *speed > 0.0)
+            .map(|speed| {
+                let tick = std::env::var("AA_BEVY_BENCH_WARMUP_TICKS").ok()
+                    .and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                (tick, speed)
+            });
+        Self { world, benchmark_speed, local_custom: false, parallel_local: false, work: Default::default(), local, selection: Vec::new(), pending: Vec::new(), paused: false, speed: 1.0, accumulator: 0.0, frame_events: Vec::new(), trailer_samples: Default::default(), observer: false, film: None, film_events: Vec::new(), recorder: None, admin_clock: Default::default(), lan: None }
+    }
+
+    /// A test speed change takes effect between simulation ticks, even
+    /// when a single slow render frame straddles the chosen boundary.
+    fn apply_benchmark_speed(&mut self) {
+        if let Some((tick, speed)) = self.benchmark_speed
+            && self.world.tick >= tick
+        {
+            self.benchmark_speed = None;
+            let speed = self.limited_speed(speed);
+            self.accumulator *= speed / self.speed.max(0.001);
+            self.speed = speed;
+            info!("Benchmark speed {speed}x after {} ticks", self.world.tick);
+        }
     }
 
     /// The player's kingdom (0x5C0E30): none while observing.
@@ -160,6 +219,7 @@ impl Battle {
     /// `0x61EE60`: ClearSelection, then the player's kingdom is none and the
     /// view has no kingdom (interface+0x1E0 is still 0).
     pub fn observe(&mut self) {
+        self.speed = self.limited_speed(self.speed);
         self.selection.clear();
         self.pending.clear();
         self.observer = true;
@@ -171,21 +231,20 @@ impl Battle {
         self.film.is_some()
     }
 
+    /// Apply the live cap to direct multipliers as well as slider input.
+    pub(crate) fn limited_speed(&self, speed: f32) -> f32 {
+        if self.in_film() { speed } else { speed.min(MAX_LIVE_SPEED) }
+    }
+
     /// The speed limits as exponents (`0x76B360` minimum, `0x76B3A0`
-    /// maximum): SVars GameSpeedMin / GameSpeedMax, in film state (not
-    /// networked here, Session+0xF4) GameSpeedFilmMin / GameSpeedFilmMax; the
-    /// maximum also with GWorld+0x275 set.
+    /// maximum). Only film playback uses the wider film range.
     pub fn speed_limits(&self) -> (f32, f32) {
         let rule = |name: &str| self.world.data.rule_ci(name);
-        let min = match self.in_film() {
-            true => rule("GameSpeedFilmMin").unwrap_or(-4.0),
-            false => rule("GameSpeedMin").unwrap_or(-2.0),
-        };
-        let max = match self.in_film() || aa_play::triggers::cutscene(&self.world) {
-            true => rule("GameSpeedFilmMax").unwrap_or(4.0),
-            false => rule("GameSpeedMax").unwrap_or(2.0),
-        };
-        (min, max)
+        if self.in_film() {
+            return (rule("GameSpeedFilmMin").unwrap_or(-4.0), rule("GameSpeedFilmMax").unwrap_or(4.0));
+        }
+        let max = rule("GameSpeedMax").unwrap_or(2.0).min(MAX_LIVE_SPEED.log2());
+        (rule("GameSpeedMin").unwrap_or(-2.0).min(max), max)
     }
 
     /// `0x76F370`: the speed clamped to [`Self::speed_limits`].
@@ -335,10 +394,18 @@ fn should_step_more(steps: usize, elapsed_secs: f32, speed: f32) -> bool {
 }
 
 /// Fixed 16 Hz simulation, decoupled from the frame rate.
-pub fn step_battle(time: Res<Time>, battle: Option<ResMut<Battle>>) {
+pub fn step_battle(time: Res<Time>, battle: Option<ResMut<Battle>>, clock: Option<Res<PresentationClock>>) {
     let _profile = crate::frame_profile::span(crate::frame_profile::SIM);
     let Some(mut battle) = battle else { return };
-    battle.trailer_samples.begin_frame();
+    // The HUD reads the preceding events before this system. Publish this
+    // delivery exactly once, before actor sync, effects and audio.
+    let returned = battle.work.completed.take();
+    let credited = std::mem::take(&mut battle.work.credited);
+    battle.work.display_dt = None;
+    let just_returned = returned.is_some();
+    if !just_returned {
+        battle.trailer_samples.begin_frame();
+    }
     // a LAN battle: the session's frame driver (0x75CA70) runs it
     if battle.lan.is_some() {
         let before = battle.world.clock.tick;
@@ -348,41 +415,80 @@ pub fn step_battle(time: Res<Time>, battle: Option<ResMut<Battle>>) {
         return;
     }
     battle.frame_events.clear();
+    if let Some(events) = returned {
+        battle.frame_events = events;
+    }
     // an observer has no kingdom to give orders for (0x61EE60)
     if battle.local_kingdom().is_none() {
         battle.selection.clear();
         battle.pending.clear();
     }
+    // A stale speed must not survive a paused restore or earn extra time
+    // before the world is passed to either simulation driver.
+    battle.speed = battle.limited_speed(battle.speed);
     // Neither the pause nor the speed reaches a film: the original's film of a
     // game with both has no 73, 75, 76, 80 or 81, only 311s further apart in
     // records at a higher speed.
     if battle.paused {
+        // Preserve the displayed pose until play resumes.
+        if just_returned {
+            battle.work.alpha = Some(1.0);
+            battle.work.motion_alpha = Some(1.0);
+        }
         return;
     }
-    battle.accumulator += time.delta_secs() * battle.speed;
-    // Natively the world ticks on its own thread and none is dropped: the admin clock
-    // (0x755290, 0x76B780) keeps the game time it owes, however long the frames take.
-    // Here they share the frame: always run at least one due tick, then continue only
-    // while within a bounded time budget and step cap so heavy battles never spiral
-    // into 160-400 ms UI lockups while fast-forward stays responsive.
+    battle.apply_benchmark_speed();
+    battle.accumulator += time.delta().saturating_sub(credited).as_secs_f32() * battle.speed;
+    if battle.parallel_local && battle.film.is_none() && !battle.observer
+        && battle.world.winner.is_none() && battle.world.tick >= 16
+        && let Some(clock) = clock.filter(|c| c.enabled)
+    {
+        // A restored large battle can already owe several ticks on its
+        // first Update. Let First see the populated world once so hybrid
+        // rendering can measure its workload before the worker takes it.
+        let initialized = battle.work.alpha.is_some();
+        if !initialized {
+            battle.work.alpha = Some((battle.accumulator / aa_play::DT).min(1.0));
+        } else {
+            battle.work.alpha = Some(clock.alpha);
+        }
+        battle.work.dispatch = initialized && battle.accumulator >= aa_play::DT;
+        battle.work.motion_alpha = clock.motion_fraction();
+        battle.work.display_dt = Some(clock.delta_seconds);
+        return;
+    }
+    battle.work.alpha = None;
+    advance_due(&mut battle);
+}
+
+fn advance_due(battle: &mut Battle) {
+    advance_with_budget(battle, |steps, elapsed, battle| should_step_more(steps, elapsed, battle.speed));
+}
+
+// Both simulation drivers use the same clock, order delivery and event
+// sequence. The caller decides only when to return ownership to the views.
+fn advance_with_budget(battle: &mut Battle, mut more: impl FnMut(usize, f32, &Battle) -> bool) {
     let started = std::time::Instant::now();
     let mut steps = 0;
-    while battle.accumulator >= aa_play::DT && should_step_more(steps, started.elapsed().as_secs_f32(), battle.speed) {
+    while battle.accumulator >= aa_play::DT && more(steps, started.elapsed().as_secs_f32(), battle) {
         battle.accumulator -= aa_play::DT;
         // a film's world tick: its record, then the update (0x752AE0); the
         // viewer gives no commands (the order gate, input.rs)
         let b = &mut *battle;
         b.trailer_samples.before_step(&b.world);
+        // Preserve the same order boundaries as the 4x clock, including
+        // when continuing a recording made by a faster test client.
+        let order_speed = b.limited_speed(b.speed);
         match b.film.as_mut() {
             Some(film) => {
                 b.pending.clear();
                 b.film_events.extend(film.step(&mut b.world));
             }
             None => match b.recorder.as_mut() {
-                Some(recorder) => recorder.step_at_speed(&mut b.world, &mut b.pending, b.speed),
+                Some(recorder) => recorder.step_at_speed(&mut b.world, &mut b.pending, order_speed),
                 None => {
-                    b.world.ai.set_order_speed(b.speed);
-                    if b.admin_clock.before_step(b.world.clock.tick, b.speed) > 0 {
+                    b.world.ai.set_order_speed(order_speed);
+                    if b.admin_clock.before_step(b.world.clock.tick, order_speed) > 0 {
                         b.world.step(std::mem::take(&mut b.pending));
                     } else {
                         b.world.step_between_orders();
@@ -393,6 +499,7 @@ pub fn step_battle(time: Res<Time>, battle: Option<ResMut<Battle>>) {
         let events = std::mem::take(&mut battle.world.events);
         battle.frame_events.extend(events.iter().cloned());
         battle.world.events = events;
+        battle.apply_benchmark_speed();
         steps += 1;
     }
     let owed = 2.0 * battle.speed;
@@ -403,7 +510,7 @@ pub fn step_battle(time: Res<Time>, battle: Option<ResMut<Battle>>) {
 
 /// Fraction of the way to the next tick, for smooth drawing between ticks.
 pub fn tick_fraction(battle: &Battle) -> f32 {
-    (battle.accumulator / aa_play::DT).clamp(0.0, 1.0)
+    battle.work.alpha.unwrap_or_else(|| (battle.accumulator / aa_play::DT).clamp(0.0, 1.0))
 }
 
 /// Set together with `PendingSetup` by the staging screen's launch: the
@@ -426,6 +533,108 @@ pub struct ObjectAnimations(pub std::collections::HashMap<aa_play::ActorId, (Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn speed_test_battle(custom: bool) -> Battle {
+        let mut b = Battle::new(World::empty(Default::default(), Default::default(), 71), 0);
+        b.benchmark_speed = None;
+        b.local_custom = custom;
+        b
+    }
+
+    #[test]
+    fn custom_game_speed_controls_stop_at_four_and_keep_lower_rates() {
+        let mut b = speed_test_battle(true);
+        assert_eq!(b.speed_limits(), (-2., 2.));
+        for expected in [2f32.sqrt(), 2., 2f32.powf(1.5), 4., 4., 4.] {
+            b.speed_step(1.);
+            assert_eq!(b.speed, expected);
+        }
+        for expected in [2f32.powf(1.5), 2., 2f32.sqrt()] {
+            b.speed_step(-1.);
+            assert_eq!(b.speed, expected);
+        }
+        for speed in [0.25f32, 1., 4., 5., 6., 16.] {
+            b.set_speed_exponent(speed.log2());
+            assert_eq!(b.speed, speed.min(4.));
+        }
+    }
+
+    #[test]
+    fn oversized_game_speed_rules_cannot_raise_the_live_cap() {
+        let mut b = speed_test_battle(false);
+        let data = std::sync::Arc::make_mut(&mut b.world.data);
+        data.rules.insert("GameSpeedMax".into(), 4.);
+        data.rules.insert("GameSpeedMin".into(), 3.);
+        assert_eq!(b.speed_limits(), (2., 2.));
+        b.set_speed_exponent(6f32.log2());
+        b.speed_step(1.);
+        assert_eq!(b.speed, 4.);
+        b.observe();
+        b.speed_step(1.);
+        assert_eq!(b.speed, 4.);
+    }
+
+    #[test]
+    fn paused_restore_discards_stale_speed_before_accumulating_time() {
+        let mut b = speed_test_battle(true);
+        b.parallel_local = true;
+        b.paused = true;
+        b.speed = 6.;
+        let mut app = App::new();
+        app.init_resource::<Time>().insert_resource(b).add_systems(Update, step_battle);
+        app.update();
+        assert_eq!(app.world().resource::<Battle>().speed, 4.);
+        app.world_mut().resource_mut::<Battle>().paused = false;
+        app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(10));
+        app.update();
+        let b = app.world().resource::<Battle>();
+        assert!((b.accumulator - 0.04).abs() < 1e-6);
+        assert_eq!(b.world.tick, 0);
+    }
+
+    #[test]
+    fn benchmark_speed_is_capped_before_order_boundaries_and_checkpoints() {
+        for recorded in [false, true] {
+            let run = |pace: f32| {
+                let mut b = speed_test_battle(true);
+                if recorded {
+                    b.recorder = Some(aa_parity::recording::Recorder::new(&b.world, Default::default(), None));
+                }
+                b.benchmark_speed = Some((0, pace));
+                b.accumulator = aa_play::DT * 0.5;
+                b.apply_benchmark_speed();
+                assert_eq!(b.speed, 4.);
+                assert_eq!(b.accumulator, aa_play::DT * 0.5 * 4.);
+                let mut checks = Vec::new();
+                for tick in 0..96 {
+                    b.pending.push(Command::Stop { kingdom: 0, units: Vec::new() });
+                    b.accumulator = aa_play::DT;
+                    advance_due(&mut b);
+                    assert_eq!(b.world.ai.order_speed(), 4.);
+                    assert_eq!(b.pending.len(), tick % 4);
+                    checks.push((b.world.tick, b.world.native_rng.state, b.world.trace.checkpoint()));
+                }
+                checks
+            };
+            let reference = run(4.);
+            assert_eq!(run(5.), reference);
+            assert_eq!(run(6.), reference);
+            assert_eq!(run(16.), reference);
+        }
+    }
+
+    #[test]
+    fn benchmark_warmup_counts_simulation_ticks_once() {
+        let mut b = Battle::new(World::empty(Default::default(), Default::default(), 1), 0);
+        b.benchmark_speed = Some((2, 4.0));
+        b.accumulator = aa_play::DT * 0.5;
+        for tick in [0, 1, 1, 2, 2, 3] {
+            b.world.tick = tick;
+            b.apply_benchmark_speed();
+            assert_eq!(b.speed, if tick < 2 { 1.0 } else { 4.0 });
+            assert_eq!(b.accumulator, aa_play::DT * if tick < 2 { 0.5 } else { 2.0 });
+        }
+    }
 
     /// Only the own side and its allies tell how they are supplied; a viewer of a
     /// whole film is told of everybody.

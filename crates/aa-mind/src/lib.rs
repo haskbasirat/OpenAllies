@@ -35,6 +35,10 @@ pub mod element_speed;
 pub mod element_move;
 pub mod element_move_continuation;
 pub mod moving_target;
+mod mind_table;
+pub use mind_table::MindTable;
+mod state_table;
+pub use state_table::StateTable;
 pub mod recover_select;
 pub mod rout_score;
 pub mod rout_select;
@@ -49,7 +53,7 @@ pub mod uai_thinks;
 pub mod x87;
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -108,19 +112,23 @@ pub struct State {
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Arena {
-    pub minds: BTreeMap<MindId, Mind>,
-    pub states: BTreeMap<StateId, State>,
+    pub minds: MindTable,
+    pub states: StateTable,
 }
 impl Arena {
+    #[inline]
     pub fn mind(&self, id: MindId) -> Result<&Mind> {
         self.minds.get(&id).ok_or(Error::MissingMind(id.0))
     }
+    #[inline]
     pub fn mind_mut(&mut self, id: MindId) -> Result<&mut Mind> {
         self.minds.get_mut(&id).ok_or(Error::MissingMind(id.0))
     }
+    #[inline]
     pub fn state(&self, id: StateId) -> Result<&State> {
         self.states.get(&id).ok_or(Error::MissingState(id.0))
     }
+    #[inline]
     pub fn state_mut(&mut self, id: StateId) -> Result<&mut State> {
         self.states.get_mut(&id).ok_or(Error::MissingState(id.0))
     }
@@ -181,8 +189,8 @@ pub fn push<W: World>(
     arena: &mut Arena,
     world: &mut W,
 ) -> Result<()> {
-    if arena.top(mind)?.is_some() {
-        leave_top(mind, arena, world)?;
+    if let Some(previous) = arena.top(mind)? {
+        world.leave(previous, arena)?;
         if let Some(top) = arena.top(mind)?
             && arena.state(top)?.discard_on_suspend
         {

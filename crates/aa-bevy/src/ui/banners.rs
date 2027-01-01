@@ -190,6 +190,52 @@ struct Anchor {
     tick: u64,
     prev: Vec2,
     cur: Vec2,
+    shown: Vec2,
+}
+
+impl Anchor {
+    fn completed(old: Option<Self>, tick: u64, point: Vec2, motion: Option<f32>, fraction: f32) -> Self {
+        let (prev, cur) = match old {
+            // A preview can lack a group centre (no watched member in
+            // sight). Supply the authoritative endpoint without starting
+            // the same interval again from its already interpolated pose.
+            Some(a) if a.tick == tick => (a.prev, if motion.is_some() { point } else { a.cur }),
+            Some(a) if tick > a.tick && (tick - a.tick <= 2 || (point - a.cur).length_squared() < 4.0) => {
+                (if motion.is_some() { a.shown } else { a.cur }, point)
+            }
+            _ => (point, point),
+        };
+        Self { tick, prev, cur, shown: prev.lerp(cur, motion.unwrap_or(fraction)) }
+    }
+}
+
+/// Positions for the last frame approved by the battle's visibility checks.
+/// Indices refer to the existing flag, banner, focus and morale draws.
+struct BannerPose {
+    anchor: Option<Anchor>,
+    members: std::ops::Range<usize>,
+    centre: Vec2,
+    ground: f32,
+    offset: f32,
+    flag: Option<usize>,
+    layers: [Option<usize>; 3],
+}
+
+impl BannerPose {
+    fn centre_at(&self, alpha: f32, members: &[u32], position: impl Fn(u32) -> Option<Vec3>) -> Option<Vec2> {
+        if let Some(anchor) = self.anchor {
+            return Some(anchor.prev.lerp(anchor.cur, alpha.clamp(0.0, 1.0)));
+        }
+        let mut sum = Vec3::ZERO;
+        let mut count = 0;
+        for &id in &members[self.members.clone()] {
+            if let Some(point) = position(id) {
+                sum += point;
+                count += 1;
+            }
+        }
+        (count != 0).then(|| Vec2::new(sum.x, -sum.z) / count as f32)
+    }
 }
 
 #[derive(Component)]
@@ -289,6 +335,10 @@ pub struct BannerArt {
     morale_center: f32,
     raise: Vec<Option<Raise>>,
     anchors: Vec<Option<Anchor>>,
+    poses: Vec<BannerPose>,
+    pose_members: Vec<u32>,
+    pose_time: f32,
+    dots_draw_slots: Vec<Option<crate::dots::DotsSlotId>>,
     raise_settings: Option<(f32, f32)>,
     pool: Vec<Entity>,
     bevy_pool_active: bool,
@@ -510,6 +560,9 @@ impl BannerArt {
     }
 
     fn clear_stale(&mut self, mut hide: impl FnMut(Entity)) {
+        self.poses.clear();
+        self.pose_members.clear();
+        self.dots_draw_slots.clear();
         if self.bevy_pool_active || !self.placed.is_empty() || self.selected.is_some() || !self.by_org.is_empty() {
             for &e in &self.pool {
                 hide(e);
@@ -716,8 +769,14 @@ impl BannerArt {
         }
         let mut img = super::tex::make_image(64, 64, out, super::tex::Variant::default(), false);
         img.sampler = bevy::image::ImageSampler::linear();
+        let texture = images.add(img);
+        if std::env::var_os("AA_DOTS_TEXTURE_TRACE").is_some() {
+            let pixels = images.get(&texture).and_then(|img| img.data.as_deref()).unwrap_or_default();
+            let opaque = pixels.chunks_exact(4).filter(|p| p[3] > 130).count();
+            info!("legacy banner: {:?}, {opaque}/4096 opaque pixels, {key:?}", texture.id());
+        }
         let m = materials.add(StandardMaterial {
-            base_color_texture: Some(images.add(img)),
+            base_color_texture: Some(texture),
             unlit: true,
             alpha_mode: AlphaMode::Mask(130.5 / 255.0),
             double_sided: true,
@@ -776,6 +835,38 @@ fn regiment_badge(w: &aa_play::World, org: &aa_play::Organization, hq_org: Optio
 mod badge_tests {
     use super::*;
     use aa_ui::fs::DataRoot;
+
+    #[test]
+    fn completed_anchor_restores_missing_preview_without_reapplying_progress() {
+        let frozen = Anchor { tick: 12, prev: Vec2::X, cur: Vec2::X, shown: Vec2::X };
+        let target = Vec2::X * 5.;
+        let half = Anchor::completed(Some(frozen), 12, target, Some(0.5), 0.);
+        assert_eq!(half.shown, Vec2::X * 3.);
+        let repeat = Anchor::completed(Some(half), 12, target, Some(0.5), 0.);
+        assert_eq!(repeat.shown, half.shown);
+        let next = Anchor::completed(Some(repeat), 13, target, Some(0.5), 0.);
+        assert_eq!(next.shown, Vec2::X * 4.);
+    }
+
+    #[test]
+    fn pending_banner_follows_the_group_anchor_or_only_its_cached_members() {
+        let mut pose = BannerPose {
+            anchor: Some(Anchor { tick: 2, prev: Vec2::new(1., 3.), cur: Vec2::new(5., 7.), shown: Vec2::ZERO }),
+            members: 1..3,
+            centre: Vec2::ZERO,
+            ground: 0.,
+            offset: 0.,
+            flag: None,
+            layers: [None; 3],
+        };
+        let members = [100, 2, 4];
+        let position = |id| Some(Vec3::new(id as f32, 0., -6.));
+        assert_eq!(pose.centre_at(0.5, &members, position), Some(Vec2::new(3., 5.)));
+        assert_eq!(pose.centre_at(1.5, &members, position), Some(Vec2::new(5., 7.)));
+        pose.anchor = None;
+        assert_eq!(pose.centre_at(0.5, &members, position), Some(Vec2::new(3., 6.)));
+        assert_eq!(pose.centre_at(0.5, &members, |_| None), None);
+    }
 
     #[test]
     fn banner_tint_uses_emissive_and_ambient_before_texture_modulation() {
@@ -931,6 +1022,41 @@ mod badge_tests {
     }
 
     #[test]
+    fn legacy_banner_keeps_its_composed_image_when_registered_after_warmup() {
+        let mut art = BannerArt { org_mat: vec![None], ..default() };
+        let mut images = Assets::<Image>::default();
+        let mut materials = Assets::<StandardMaterial>::default();
+        let data = aa_ui::fs::DataRoot::new("unused");
+        let team = art.intern_layer("Organizations/Banners/Shared/BannerPlayerColor.png");
+        let base = art.intern_layer("test-banner");
+        let mut mask = image::RgbaImage::new(64, 64);
+        mask.put_pixel(1, 0, image::Rgba([255; 4]));
+        let mut icon = image::RgbaImage::new(64, 64);
+        icon.put_pixel(2, 0, image::Rgba([214, 200, 12, 255]));
+        art.layers.insert(team, Some(mask));
+        art.layers.insert(base, Some(icon));
+        let key = CompactKey::new([1, 50, 200], base, NO_LAYER, NO_LAYER, false, false, false, false, false, 0);
+        let mat = art.material(&data, key, &mut images, &mut materials);
+        assert!(!art.ready_look(0, key, mat).1);
+        art.frame += 3;
+        let mat = art.material(&data, key, &mut images, &mut materials);
+        let (ready, visible) = art.ready_look(0, key, mat);
+        assert!(visible && ready.is_strong());
+        let material = materials.get(&ready).unwrap();
+        let texture = material.base_color_texture.as_ref().unwrap();
+        assert!(texture.is_strong());
+        let pixels = images.get(texture).unwrap().data.as_ref().unwrap();
+        assert_eq!(&pixels[..12], &[0, 0, 0, 0, 1, 50, 200, 255, 214, 200, 12, 255]);
+
+        let mut dots = crate::dots::DotsSceneBridge::default();
+        let id = dots.register_banner_material(ready.id(), material);
+        let delta = dots.take_delta(true, false);
+        let info = delta.materials_snapshot.unwrap()[id.0 as usize].tex_info;
+        assert_ne!(info[2] & crate::dots::buffers::mat_flags::HAS_TEXTURE, 0);
+        assert_eq!(delta.texture_table.unwrap()[info[0] as usize][0], texture.id());
+    }
+
+    #[test]
     fn banner_quads_and_materials_register_into_dots_bridge() {
         let mut meshes = Assets::<Mesh>::default();
         let mut materials = Assets::<StandardMaterial>::default();
@@ -1076,9 +1202,9 @@ pub fn update(
     sel: Res<Selecting>,
     time: Res<Time>,
     flash: Res<super::objectives::ViewFlash>,
-    cameras: Query<(&GlobalTransform, &NativeCamera, Option<&Frustum>, &Camera)>,
+    cameras: Query<(&Transform, &NativeCamera, Option<&Frustum>, &Camera), Without<BannerEntity>>,
     sun: Option<Res<crate::look::SceneSun>>,
-    views: Query<(&ActorView, &GlobalTransform)>,
+    views: Query<(&ActorView, &Transform), Without<BannerEntity>>,
     (mut images, mut materials, mut meshes): (
         ResMut<Assets<Image>>,
         ResMut<Assets<StandardMaterial>>,
@@ -1108,8 +1234,8 @@ pub fn update(
         art.dots_banner_mesh = None;
     }
     let Ok((cam, camera, frustum, lens)) = cameras.single() else { return };
-    let cam_pos = cam.translation();
-    let cam_rot = cam.compute_transform().rotation;
+    let cam_pos = cam.translation;
+    let cam_rot = cam.rotation;
     let up = cam_rot * Vec3::Y;
     // How much of the window's height a metre takes at a point, by its distance.
     let (ahead, reach) = (cam_rot * Vec3::NEG_Z, lens.clip_from_view().y_axis.y * 0.5);
@@ -1151,7 +1277,7 @@ pub fn update(
     }
     for (v, tf) in &views {
         if let Some(slot) = art.view_pos.get_mut(v.id as usize) {
-            *slot = (view_gen, tf.translation());
+            *slot = (view_gen, tf.translation);
         }
     }
     let flash_on = (time.elapsed_secs() / FLASH_SECONDS) as u64 % 2 == 0;
@@ -1179,6 +1305,11 @@ pub fn update(
     want.clear();
     let mut placed = std::mem::take(&mut art.placed);
     placed.clear();
+    let mut poses = std::mem::take(&mut art.poses);
+    let mut members = std::mem::take(&mut art.pose_members);
+    poses.clear();
+    members.clear();
+    art.pose_time = w.time;
     let mut flags = std::mem::take(&mut art.flags);
     flags.clear();
     // the object display's banner: the first selected organization's, or
@@ -1214,6 +1345,7 @@ pub fn update(
         let combat = aa_play::combat::org_state(w, o.id);
         let native = combat.map(|c| c.position).filter(|p| p.length_squared() > 0.0);
         // Check for at least one drawn alive member without allocating a Vec.
+        let first_member = members.len();
         let centre = match native {
             Some(p) => {
                 let any_drawn = o.members.iter().any(|&m| {
@@ -1227,20 +1359,9 @@ pub fn update(
                 // MoverCatchupSpeed anchor across ticks so moving banners keep
                 // their native trailing lag behind the leader.
                 let slot = &mut art.anchors[o.id as usize];
-                let anchor = match *slot {
-                    Some(a) if a.tick == w.tick => a,
-                    Some(a) if w.tick > a.tick && (w.tick <= a.tick + 2 || (p - a.cur).length_squared() < 4.0) => {
-                        let next = Anchor { tick: w.tick, prev: a.cur, cur: p };
-                        *slot = Some(next);
-                        next
-                    }
-                    _ => {
-                        let next = Anchor { tick: w.tick, prev: p, cur: p };
-                        *slot = Some(next);
-                        next
-                    }
-                };
-                anchor.prev.lerp(anchor.cur, frac)
+                let anchor = Anchor::completed(*slot, w.tick, p, b.motion_fraction(), frac);
+                *slot = Some(anchor);
+                anchor.shown
             }
             None => {
                 let mut sum = Vec3::ZERO;
@@ -1252,6 +1373,7 @@ pub fn update(
                     {
                         sum += vp;
                         count += 1;
+                        members.push(m);
                     }
                 }
                 if count == 0 {
@@ -1279,6 +1401,16 @@ pub fn update(
             size * 0.5
         };
         placed.push((o.id, center, half));
+        poses.push(BannerPose {
+            anchor: native.and(art.anchors[o.id as usize]),
+            members: first_member..members.len(),
+            centre,
+            ground: ground.z,
+            offset: def_info.z_offset,
+            flag: None,
+            layers: [None; 3],
+        });
+        let pose = poses.last_mut().unwrap();
         let in_frustum = frustum.is_none_or(|f| {
             f.intersects_sphere(&Sphere { center: center.into(), radius: cull_radius }, true)
         });
@@ -1291,6 +1423,7 @@ pub fn update(
                 };
                 art.layer_by_id(data, badge);
                 let badge = art.layer_paths.get(badge as usize).cloned();
+                pose.flag = Some(flags.len());
                 flags.push(FlagSpot { org: o.id, at: center, badge });
             }
             continue;
@@ -1342,6 +1475,7 @@ pub fn update(
         if !in_frustum || !ready {
             continue;
         }
+        pose.layers[0] = Some(want.len());
         want.push((art.banner_quad.clone(), m, Transform::from_translation(center).with_rotation(bb_rot).with_scale(Vec3::new(size, size, 1.0))));
         if focused.contains(&o.id) {
             let relation = aa_play::setup::relation(w, Some(b.local), Some(o.kingdom)) as usize;
@@ -1349,6 +1483,7 @@ pub fn update(
                 let focus_pivot = pos + focus_dummy;
                 let focus_rot = billboard_always_face(focus_pivot, cam_pos, up, cam_rot);
                 let focus_center = focus_pivot + focus_rot * focus_local;
+                pose.layers[1] = Some(want.len());
                 want.push((art.quad.clone(), f, Transform::from_translation(focus_center).with_rotation(focus_rot).with_scale(Vec3::new(focus_size, focus_size, 1.0))));
             }
         }
@@ -1358,10 +1493,14 @@ pub fn update(
             let i = morale_frame(o.morale, maximum, frames.len());
             let at = morale_position(pos, up, k, art.banner_top, art.morale_center);
             let morale_rot = billboard_always_face(at, cam_pos, up, cam_rot);
+            pose.layers[2] = Some(want.len());
             want.push((art.quad.clone(), frames[i].clone(), Transform::from_translation(at).with_rotation(morale_rot).with_scale(morale_size.extend(1.0))));
         }
     }
     art.placed = placed;
+    art.poses = poses;
+    art.pose_members = members;
+    art.dots_draw_slots.clear();
     art.flags = flags;
     art.selected_buf = selected;
     art.focused_buf = focused;
@@ -1398,7 +1537,8 @@ pub fn update(
         let mut used = 0usize;
         if let (Some(quad_id), Some(banner_id)) = (quad_id, banner_id) {
             let banner_asset = art.banner_quad.id();
-            for (qm, m, t) in &want {
+            art.dots_draw_slots.resize(want.len(), None);
+            for (i, (qm, m, t)) in want.iter().enumerate() {
                 let Some(mat_asset) = materials.get(m) else { continue };
                 let mesh_id = if qm.id() == banner_asset { banner_id } else { quad_id };
                 let mat_id = dots.register_banner_material(m.id(), mat_asset);
@@ -1413,6 +1553,8 @@ pub fn update(
                     let slot = dots.alloc_slot(mesh_id, mat_id, mat4, crate::dots::flags::BANNER_DEFAULT);
                     art.dots_slots.push(slot);
                 }
+                let slot = art.dots_slots[used];
+                art.dots_draw_slots[i] = Some(slot);
                 used += 1;
             }
         }
@@ -1474,4 +1616,93 @@ pub fn update(
         art.bevy_pool_active = !want.is_empty();
     }
     art.want_buf = want;
+}
+
+/// The worker owns the battle. Reposition the already accepted draws only.
+pub(super) fn present(
+    mut art: ResMut<BannerArt>,
+    clock: Res<crate::session::PresentationClock>,
+    cameras: Query<(&Transform, &NativeCamera, &Camera), Without<BannerEntity>>,
+    actors: Res<crate::battle_view::ActorEntityMap>,
+    views: Query<(&ActorView, &Transform, &Visibility), Without<BannerEntity>>,
+    ground: Option<Res<crate::camera::Ground>>,
+    mut dots: Option<ResMut<crate::dots::DotsSceneBridge>>,
+    mut entities: Query<&mut Transform, With<BannerEntity>>,
+) {
+    let _profile = crate::frame_profile::span(crate::frame_profile::BANNERS);
+    let Ok((cam, camera, lens)) = cameras.single() else { return };
+    let art = &mut *art;
+    let zoom = camera.zoom;
+    let up = cam.rotation * Vec3::Y;
+    let ahead = cam.rotation * Vec3::NEG_Z;
+    let reach = lens.clip_from_view().y_axis.y * 0.5;
+    let now = art.pose_time + clock.alpha.clamp(0.0, 1.0) * aa_play::DT;
+    for (pose, (org, at, half)) in art.poses.iter_mut().zip(&mut art.placed) {
+        // A clipped marker has no mesh or UI flag to move. The next full
+        // update recomputes all pick positions before a click is processed.
+        if pose.flag.is_none() && pose.layers.iter().all(Option::is_none) {
+            continue;
+        }
+        if let Some(a) = &mut pose.anchor && let Some(frame) = &clock.frame && frame.tick > a.tick {
+            a.prev = a.shown;
+            a.cur = frame.anchors.get(org).copied().unwrap_or(a.shown);
+            a.tick = frame.tick;
+        }
+        let motion = clock.motion_fraction().unwrap_or(clock.alpha);
+        let Some(centre) = pose.centre_at(motion, &art.pose_members, |id| {
+            let (actor, tf, vis) = views.get(actors.get(id)?).ok()?;
+            Some(actor.presentation_position(tf, vis, clock.alpha))
+        }) else { continue };
+        if let Some(a) = &mut pose.anchor {
+            a.shown = centre;
+            art.anchors[*org as usize] = Some(*a);
+        }
+        let height = if centre == pose.centre {
+            pose.ground
+        } else {
+            ground.as_ref().map_or(pose.ground, |g| (g.0)(centre.x, -centre.y))
+        };
+        let raised = match (art.raise_settings, art.raise[*org as usize]) {
+            (Some((height, duration)), Some(r)) => lift(&mut Some(r), r.moving, now, height, duration),
+            _ => 0.0,
+        };
+        let pos = to_render(Vec3::new(centre.x, centre.y, height + pose.offset + raised));
+        let face = |pivot| billboard_always_face(pivot, cam.translation, up, cam.rotation);
+        let pivot = pos + art.banner_dummy * zoom;
+        let rotation = face(pivot);
+        *at = pivot + rotation * (art.banner_local * zoom);
+        *half = if art.modern {
+            super::modern::flags::half_metres(reach / (*at - cam.translation).dot(ahead).max(0.1))
+        } else {
+            art.size * zoom * 0.5
+        };
+        if let Some(i) = pose.flag {
+            art.flags[i].at = *at;
+        }
+        for (layer, draw) in pose.layers.iter().enumerate() {
+            let Some(i) = *draw else { continue };
+            let (center, rot, size) = match layer {
+                0 => (*at, rotation, Vec2::splat(art.size * zoom)),
+                1 => {
+                    let pivot = pos + art.focus_dummy * zoom;
+                    let rot = face(pivot);
+                    (pivot + rot * (art.focus_local * zoom), rot, Vec2::splat(art.focus_size * zoom))
+                }
+                _ => {
+                    let center = morale_position(pos, up, zoom, art.banner_top, art.morale_center);
+                    (center, face(center), art.morale_size * zoom)
+                }
+            };
+            let next = Transform::from_translation(center).with_rotation(rot).with_scale(size.extend(1.0));
+            if art.bevy_pool_active {
+                if let Ok(mut t) = entities.get_mut(art.pool[i]) {
+                    t.set_if_neq(next);
+                }
+            } else if let Some(Some(slot)) = art.dots_draw_slots.get(i)
+                && let Some(bridge) = dots.as_deref_mut()
+            {
+                bridge.set_transform(*slot, next.to_matrix());
+            }
+        }
+    }
 }

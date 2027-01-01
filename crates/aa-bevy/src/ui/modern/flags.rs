@@ -45,6 +45,7 @@ const POLE: f32 = 4.0;
 const HEART: Vec2 = Vec2::new(POLE + CLOTH.x * 0.5, (PLATE_TOP + PLATE_H) * 0.5);
 /// Strips the cloth is cut into so that it can wave.
 const FOLDS: usize = 9;
+type Cloth = [[Vec2; 2]; FOLDS + 1];
 
 #[derive(Clone, Copy, Default)]
 struct Cell {
@@ -211,6 +212,22 @@ struct Sewing {
 }
 
 impl Sewing {
+    /// Adjacent folds share both corners along their common edge. Keep
+    /// the same triangles, winding and texture coordinates as separate quads.
+    fn cloth(&mut self, strip: &Cloth, c: Cell, ink: [f32; 4]) {
+        let start = self.pos.len() as u32;
+        for (i, &[top, bottom]) in strip.iter().enumerate() {
+            let u = c.lo.x + (c.hi.x - c.lo.x) * (i as f32 / FOLDS as f32);
+            self.pos.extend([[top.x, top.y, 0.0], [bottom.x, bottom.y, 0.0]]);
+            self.uv.extend([[u, c.lo.y], [u, c.hi.y]]);
+            self.ink.extend([ink; 2]);
+            if i < FOLDS {
+                let n = start + 2 * i as u32;
+                self.idx.extend([n, n + 1, n + 2, n + 2, n + 1, n + 3]);
+            }
+        }
+    }
+
     fn corners(&mut self, p: [Vec2; 4], c: Cell, u: (f32, f32), ink: [f32; 4]) {
         let n = self.pos.len() as u32;
         let (u0, u1) = (c.lo.x + (c.hi.x - c.lo.x) * u.0, c.lo.x + (c.hi.x - c.lo.x) * u.1);
@@ -296,6 +313,8 @@ fn ink(c: Color) -> [f32; 4] {
 /// What one flag shows.
 #[derive(Clone, Default)]
 struct Flag {
+    /// Index in the last visibility-checked banner list.
+    spot: usize,
     /// The pole's top left, in window pixels from the middle, y up.
     at: Vec2,
     /// Window pixels for a design pixel.
@@ -325,30 +344,24 @@ fn sew(m: &mut Sewing, sheet: &Sheet, f: &Flag) {
     m.quad(f.at, v(-1.0, -5.0), v(5.0, 110.0), cell("pole"), PAPER);
     m.quad(f.at, v(-4.0, -13.0), v(8.0, -1.0), cell("knob"), PAPER);
     // The cloth and all that is on it moves like water, more towards the loose end.
-    let wave = |x: f32| {
+    let cloth = |lo: Vec2, size: Vec2| -> Cloth { std::array::from_fn(|i| {
+        let x = lo.x + size.x * (i as f32 / FOLDS as f32);
         let t = (x / CLOTH.x).clamp(0.0, 1.0);
-        2.4 * t * (std::f32::consts::TAU * (t * 0.85) - f.phase).sin()
-    };
+        let d = 2.4 * t * (std::f32::consts::TAU * (t * 0.85) - f.phase).sin();
+        let at = |y: f32| f.at + Vec2::new((POLE + x) * s, -y * s);
+        [at(lo.y + d), at(lo.y + size.y + d)]
+    }) };
     let k = CLOTH.x / 84.0;
-    let mut cloth = |name: &str, lo: Vec2, size: Vec2, ink: [f32; 4]| {
-        let c = cell(name);
-        for i in 0..FOLDS {
-            let (u0, u1) = (i as f32 / FOLDS as f32, (i + 1) as f32 / FOLDS as f32);
-            let (x0, x1) = (lo.x + size.x * u0, lo.x + size.x * u1);
-            let (d0, d1) = (wave(x0), wave(x1));
-            let at = |x: f32, y: f32| f.at + Vec2::new((POLE + x) * s, -y * s);
-            m.corners([at(x0, lo.y + d0), at(x1, lo.y + d1), at(x1, lo.y + size.y + d1), at(x0, lo.y + size.y + d0)], c, (u0, u1), ink);
-        }
-    };
-    let (lo, size) = (Vec2::new(-1.0, -4.0) * k, Vec2::new(86.0, 60.0) * k);
-    cloth("cloth", lo, size, f.cloth);
-    cloth("fold", lo, size, PAPER);
+    let field = cloth(Vec2::new(-1.0, -4.0) * k, Vec2::new(86.0, 60.0) * k);
+    m.cloth(&field, cell("cloth"), f.cloth);
+    m.cloth(&field, cell("fold"), PAPER);
     match f.edge {
-        Some(light) => cloth("glow", lo, size, light),
-        None => cloth("edge", lo, size, ink(Color::srgba(0.07, 0.055, 0.04, 0.75))),
+        Some(light) => m.cloth(&field, cell("glow"), light),
+        None => m.cloth(&field, cell("edge"), ink(Color::srgba(0.07, 0.055, 0.04, 0.75))),
     }
     let paint = if f.kind == "s_hq" { Color::srgb_u8(0xFF, 0xD8, 0x4A) } else { Color::WHITE };
-    cloth(f.kind, Vec2::new(9.33, 9.33) * k, Vec2::new(65.33, 33.33) * k, ink(paint));
+    let icon = cloth(Vec2::new(9.33, 9.33) * k, Vec2::new(65.33, 33.33) * k);
+    m.cloth(&icon, cell(f.kind), ink(paint));
     // One bar for each man or vehicle, and the regiment's morale under them.
     m.field(f.at, v(POLE, PLATE_TOP), v(POLE + PLATE_W, PLATE_TOP + PLATE_H), white, ground);
     let (left, right, top) = (POLE + 3.0, POLE + PLATE_W - 3.0, PLATE_TOP + 3.0);
@@ -393,6 +406,8 @@ struct Ring {
     entity: Entity,
     mesh: Handle<Mesh>,
     org: Option<u32>,
+    members: Vec<u32>,
+    room: f32,
     at: Vec3,
     drawn: Option<Vec3>,
 }
@@ -412,13 +427,33 @@ impl Ring {
                 RingMark,
             ))
             .id();
-        Self { entity, mesh, org: None, at: Vec3::ZERO, drawn: None }
+        Self { entity, mesh, org: None, members: Vec::new(), room: 0., at: Vec3::ZERO, drawn: None }
+    }
+
+    fn target(points: impl Iterator<Item = Vec2> + Clone, room: f32) -> Option<Vec3> {
+        let first = points.clone().next()?;
+        let (lo, hi) = points.clone().fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p)));
+        let c = (lo + hi) * 0.5;
+        let r = points.map(|p| p.distance(c)).fold(0.0, f32::max);
+        Some(Vec3::new(c.x, c.y, (r + room).min(60.0)))
+    }
+
+    fn lay(&mut self, meshes: &mut Assets<Mesh>, height: &dyn Fn(f32, f32) -> f32, step: f32) {
+        if self.drawn.is_none_or(|d| d.distance(self.at) > 0.03) {
+            let t = Transform::from_xyz(self.at.x, 0.0, self.at.y)
+                .with_rotation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2))
+                .with_scale(Vec3::new(self.at.z * 2.0, self.at.z * 2.0, 1.0));
+            let _ = meshes.insert(self.mesh.id(), crate::ui::selection::ground_decal(height, &t, step));
+            self.drawn = Some(self.at);
+        }
     }
 }
 
 #[derive(Resource, Default)]
 pub struct Flags {
     sheet: Option<Sheet>,
+    items: Vec<Flag>,
+    ground_step: f32,
     material: Handle<ColorMaterial>,
     mesh: Handle<Mesh>,
     entity: Option<Entity>,
@@ -444,7 +479,13 @@ pub struct RingMark;
 pub fn plugin(app: &mut App) {
     app.init_resource::<Flags>()
         .add_systems(PreUpdate, say_who_draws)
-        .add_systems(Update, (sync_flags, sync_rings).chain().after(crate::ui::banners::update).after(crate::ui::selection::update).after(crate::ui::order_marks::fill_waypoints));
+        .add_systems(Update, (sync_flags, draw_flags, sync_rings).chain().after(crate::ui::banners::update).after(crate::ui::selection::update).after(crate::ui::order_marks::fill_waypoints))
+        .add_systems(
+            crate::session::Present,
+            (draw_flags, present_rings)
+                .after(crate::ui::banners::present)
+                .after(crate::ui::selection::present),
+        );
 }
 
 /// With the Modern interface the original banners and bars only say where they are.
@@ -476,7 +517,6 @@ fn men(w: &aa_play::World, org: &aa_play::Organization) -> Vec<f32> {
 
 #[allow(clippy::too_many_arguments)]
 fn sync_flags(
-    mut commands: Commands,
     mut flags: ResMut<Flags>,
     banners: Res<BannerArt>,
     (bars, orders): (Res<SelectionArt>, Option<Res<ModernOrderLines>>),
@@ -484,32 +524,17 @@ fn sync_flags(
     battle: Option<Res<Battle>>,
     sel: Res<crate::input::Selecting>,
     flash: Res<crate::ui::objectives::ViewFlash>,
-    settings: Option<Res<VisualSettings>>,
     time: Res<Time>,
-    cameras: Query<(&Camera, &GlobalTransform), With<crate::camera::NativeCamera>>,
-    (mut images, mut materials, mut meshes): (ResMut<Assets<Image>>, ResMut<Assets<ColorMaterial>>, ResMut<Assets<Mesh>>),
-    mut sheets: Query<&mut Visibility, With<FlagSheet>>,
 ) {
     let flags = &mut *flags;
     let shown = banners.modern && front.page == Page::Game && battle.is_some() && !(banners.flags.is_empty() && bars.bars.is_empty() && orders.as_ref().is_none_or(|o| o.lines.is_empty()));
     flags.shown = shown;
-    let mut show = |entity: Option<Entity>, on: bool| {
-        if let Some(mut v) = entity.and_then(|e| sheets.get_mut(e).ok()) {
-            v.set_if_neq(if on { Visibility::Visible } else { Visibility::Hidden });
-        }
-    };
-    let (Some(b), Ok((camera, cam)), true) = (battle, cameras.single(), shown) else {
-        show(flags.entity, false);
-        return;
-    };
-    let Some(view) = camera.logical_viewport_size() else { return };
+    flags.items.clear();
+    let (Some(b), true) = (battle, shown) else { return };
     let sheet = flags.sheet.get_or_insert_with(Sheet::new);
     let w = &b.world;
     let now = time.elapsed_secs();
     let blink = (now / 0.5) as u64 % 2 == 0;
-    let ui = settings.as_ref().map_or(1.0, |s| s.ui_scale);
-    let vp = view / ui.max(0.1);
-    let scale = look::Scale::of(vp).within(vp).0 * ui;
     let picked = |o: u32| {
         b.selection.iter().any(|u| match u {
             Unit::Org(x) => *x == o,
@@ -518,18 +543,8 @@ fn sync_flags(
     };
     let pointed = sel.hover.and_then(|id| w.actor(id)).and_then(|a| a.org);
     let boxed: Vec<u32> = sel.box_candidates.iter().filter_map(|u| if let Unit::Org(o) = u { Some(*o) } else { None }).collect();
-    let mut out: Vec<Flag> = Vec::with_capacity(banners.flags.len());
-    for spot in &banners.flags {
+    for (index, spot) in banners.flags.iter().enumerate() {
         let Some(org) = w.orgs.get(spot.org as usize).filter(|o| o.alive) else { continue };
-        let Ok(p) = camera.world_to_viewport_with_depth(cam, spot.at) else { continue };
-        // The original's banner grows as the camera draws back, which hides a camp behind
-        // its flag. Ours gets smaller with the ground below it, but slower, to stay readable.
-        let metre = camera.clip_from_view().y_axis.y * view.y * 0.5 / p.z.max(0.1);
-        let near = near_size(metre / view.y);
-        let s = scale * near;
-        if p.x < -140.0 * s || p.y < -140.0 * s || p.x > view.x + 140.0 * s || p.y > view.y + 140.0 * s {
-            continue;
-        }
         let combat = aa_play::combat::org_state(w, org.id);
         let mut signs = Vec::new();
         if combat.is_some_and(|c| c.routing.is_some()) && blink {
@@ -578,11 +593,8 @@ fn sync_flags(
         let kind = *flags.kinds.entry(org.def).or_insert_with(|| super::hud::field::unit_look(&b, Unit::Org(org.id)).map_or("s_rifle", |l| l.0));
         let color = w.kingdoms.iter().find(|k| k.id == org.kingdom).map_or(look::OFF, |k| look::rgb(k.color));
         let top = combat.filter(|c| c.initialized).map_or(1.0, |c| c.morale_max).max(0.01);
-        let corner = Vec2::new(p.x, p.y) - HEART * s;
-        out.push(Flag {
-            at: Vec2::new((corner.x - view.x * 0.5).round(), (view.y * 0.5 - corner.y).round()),
-            s,
-            far: p.z,
+        flags.items.push(Flag {
+            spot: index,
             kind,
             cloth: ink(color),
             edge,
@@ -591,8 +603,59 @@ fn sync_flags(
             signs,
             rank: combat.map_or(0, |c| c.level as usize),
             badge,
-            phase: now * 2.6 + org.id as f32 * 1.7,
+            ..default()
         });
+    }
+}
+
+/// Rebuild the same sheet from the accepted flags and the current camera
+/// on both full frames and frames while the simulation is in flight.
+#[allow(clippy::too_many_arguments)]
+fn draw_flags(
+    mut commands: Commands,
+    mut flags: ResMut<Flags>,
+    banners: Res<BannerArt>,
+    (bars, orders): (Res<SelectionArt>, Option<Res<ModernOrderLines>>),
+    settings: Option<Res<VisualSettings>>,
+    time: Res<Time>,
+    cameras: Query<(&Camera, &Transform), With<crate::camera::NativeCamera>>,
+    (battle, ground): (Option<Res<Battle>>, Option<Res<crate::camera::Ground>>),
+    (mut images, mut materials, mut meshes): (ResMut<Assets<Image>>, ResMut<Assets<ColorMaterial>>, ResMut<Assets<Mesh>>),
+    mut sheets: Query<&mut Visibility, With<FlagSheet>>,
+) {
+    let _profile = crate::frame_profile::span(crate::frame_profile::BANNERS);
+    let flags = &mut *flags;
+    let mut show = |entity: Option<Entity>, on: bool| {
+        if let Some(mut v) = entity.and_then(|e| sheets.get_mut(e).ok()) {
+            v.set_if_neq(if on { Visibility::Visible } else { Visibility::Hidden });
+        }
+    };
+    let (Ok((camera, transform)), true) = (cameras.single(), flags.shown) else {
+        show(flags.entity, false);
+        return;
+    };
+    let cam = &GlobalTransform::from(*transform);
+    let Some(view) = camera.logical_viewport_size() else { return };
+    let Some(sheet) = flags.sheet.as_mut() else { return };
+    let now = time.elapsed_secs();
+    let ui = settings.as_ref().map_or(1.0, |s| s.ui_scale);
+    let vp = view / ui.max(0.1);
+    let scale = look::Scale::of(vp).within(vp).0 * ui;
+    let mut out = Vec::with_capacity(flags.items.len());
+    for flag in &mut flags.items {
+        let Some(spot) = banners.flags.get(flag.spot) else { continue };
+        let Ok(p) = camera.world_to_viewport_with_depth(cam, spot.at) else { continue };
+        let metre = camera.clip_from_view().y_axis.y * view.y * 0.5 / p.z.max(0.1);
+        let s = scale * near_size(metre / view.y);
+        if p.x < -140.0 * s || p.y < -140.0 * s || p.x > view.x + 140.0 * s || p.y > view.y + 140.0 * s {
+            continue;
+        }
+        let corner = p.xy() - HEART * s;
+        flag.at = Vec2::new((corner.x - view.x * 0.5).round(), (view.y * 0.5 - corner.y).round());
+        flag.s = s;
+        flag.far = p.z;
+        flag.phase = now * 2.6 + spot.org as f32 * 1.7;
+        out.push(&*flag);
     }
     out.sort_by(|a, b| b.far.total_cmp(&a.far));
     let mut m = Sewing::default();
@@ -613,7 +676,11 @@ fn sync_flags(
         }
         let a = ((3.4 - age) / 0.7).clamp(0.0, 1.0);
         let screen = |p: Vec2| -> Option<Vec2> {
-            let q = camera.world_to_viewport(cam, crate::battle_view::to_render(Vec3::new(p.x, p.y, w.ground(p).z + 0.15))).ok()?;
+            let height = match battle.as_ref() {
+                Some(b) => b.world.ground(p).z,
+                None => (ground.as_ref()?.0)(p.x, -p.y),
+            };
+            let q = camera.world_to_viewport(cam, crate::battle_view::to_render(Vec3::new(p.x, p.y, height + 0.15))).ok()?;
             Some(Vec2::new(q.x - view.x * 0.5, view.y * 0.5 - q.y))
         };
         let (from, to) = (l.from.truncate(), l.to.truncate());
@@ -724,7 +791,9 @@ fn sync_rings(
     mut flags: ResMut<Flags>,
     banners: Res<BannerArt>,
     (battle, sel, settings): (Option<Res<Battle>>, Res<crate::input::Selecting>, Option<Res<VisualSettings>>),
-    time: Res<Time>,
+    // The generic Update clock also includes frames drawn while the worker
+    // was busy. Ring motion has already consumed those frames in Present.
+    time: Res<Time<Virtual>>,
     views: Query<(&crate::battle_view::ActorView, &Transform), Without<RingMark>>,
     (drawn_ground, terrain): (Option<Res<crate::camera::Ground>>, Option<Res<crate::scene::TerrainQuality>>),
     (mut images, mut materials, mut meshes): (ResMut<Assets<Image>>, ResMut<Assets<StandardMaterial>>, ResMut<Assets<Mesh>>),
@@ -740,7 +809,7 @@ fn sync_rings(
         flags.aim = None;
     }
     let w = &b.world;
-    let mut want: Vec<(u32, Vec3)> = Vec::new();
+    let mut want = Vec::new();
     let marked = banners.modern && settings.is_none_or(|s| s.ground_marks);
     if marked && !b.selection.is_empty() {
         let mut at: HashMap<u32, Vec2> = HashMap::new();
@@ -757,14 +826,12 @@ fn sync_rings(
             }
         }
         for o in chosen {
-            let men: Vec<Vec2> = o.members.iter().filter(|&&m| w.actor(m).is_some_and(|a| a.alive && !a.removed)).filter_map(|m| at.get(m).copied()).collect();
-            let Some(&first) = men.first() else { continue };
-            let (lo, hi) = men.iter().fold((first, first), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
-            let c = (lo + hi) * 0.5;
-            let r = men.iter().map(|p| p.distance(c)).fold(0.0, f32::max);
+            let men: Vec<u32> = o.members.iter().copied().filter(|&m| w.actor(m).is_some_and(|a| a.alive && !a.removed) && at.contains_key(&m)).collect();
             let on_foot = look::on_foot(w.data.def(o.def).icon.as_deref().unwrap_or_default());
             let room = if on_foot { 2.6 } else { 4.5 };
-            want.push((o.id, Vec3::new(c.x, c.y, (r + room).min(60.0))));
+            if let Some(target) = Ring::target(men.iter().map(|id| at[id]), room) {
+                want.push((o.id, target, men, room));
+            }
         }
     }
     // How far the operation in hand reaches, where the pointer is.
@@ -783,16 +850,7 @@ fn sync_rings(
         _ => w.map.height_at(Vec2::new(x, -z)),
     };
     let step = surface.map_or(w.map.cell_size, |s| s.step);
-    // The circle lies on the ground it covers: a new one is cut whenever it moves.
-    let lay = |ring: &mut Ring, meshes: &mut Assets<Mesh>| {
-        if ring.drawn.is_none_or(|d| d.distance(ring.at) > 0.03) {
-            let t = Transform::from_xyz(ring.at.x, 0.0, ring.at.y)
-                .with_rotation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2))
-                .with_scale(Vec3::new(ring.at.z * 2.0, ring.at.z * 2.0, 1.0));
-            let _ = meshes.insert(ring.mesh.id(), crate::ui::selection::ground_decal(&height, &t, step));
-            ring.drawn = Some(ring.at);
-        }
-    };
+    flags.ground_step = step;
     // What lies on the ground inside a circle must be far fainter on the dark
     // ground of a night map: light adds to it.
     let night = crate::look::is_night();
@@ -829,7 +887,7 @@ fn sync_rings(
         vis.set_if_neq(if aim.is_some() { Visibility::Visible } else { Visibility::Hidden });
         if let Some((at, good)) = aim {
             ring.at = at;
-            lay(ring, &mut meshes);
+            ring.lay(&mut meshes, &height, step);
             let c = if good { Color::srgb_u8(0xFF, 0xF1, 0xCE) } else { Color::srgb_u8(0xFF, 0x7A, 0x5C) };
             if materials.get(look.id()).is_some_and(|m| m.base_color != c)
                 && let Some(mut m) = materials.get_mut(look.id())
@@ -845,24 +903,88 @@ fn sync_rings(
     let ease = 1.0 - (-time.delta_secs() * 9.0).exp();
     for (i, ring) in flags.rings.iter_mut().enumerate() {
         let Ok(mut vis) = marks.get_mut(ring.entity) else { continue };
-        let Some(&(org, to)) = want.get(i) else {
+        let Some((org, to, members, room)) = want.get_mut(i) else {
             ring.org = None;
             vis.set_if_neq(Visibility::Hidden);
             continue;
         };
+        let (org, to) = (*org, *to);
+        ring.members = std::mem::take(members);
+        ring.room = *room;
         if ring.org != Some(org) || ring.at.xy().distance(to.xy()) > 25.0 {
             (ring.org, ring.at, ring.drawn) = (Some(org), to, None);
         } else {
             ring.at = ring.at.lerp(to, ease);
         }
-        lay(ring, &mut meshes);
+        ring.lay(&mut meshes, &height, step);
         vis.set_if_neq(Visibility::Visible);
+    }
+}
+
+fn present_rings(
+    mut flags: ResMut<Flags>,
+    clock: Res<crate::session::PresentationClock>,
+    actors: Res<crate::battle_view::ActorEntityMap>,
+    views: Query<(&crate::battle_view::ActorView, &Transform, &Visibility)>,
+    time: Res<Time<Virtual>>,
+    terrain: Option<Res<crate::scene::TerrainQuality>>,
+    drawn_ground: Option<Res<crate::camera::Ground>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+) {
+    if flags.rings.is_empty() { return }
+    let surface = terrain.as_ref().and_then(|q| q.surface.as_ref());
+    if surface.is_none() && drawn_ground.is_none() { return }
+    let step = surface.map_or(flags.ground_step, |s| s.step);
+    let height = |x: f32, z: f32| surface.map_or_else(|| (drawn_ground.as_ref().unwrap().0)(x, z), |s| s.corner(x, z));
+    let ease = 1.0 - (-time.delta_secs() * 9.0).exp();
+    for ring in flags.rings.iter_mut().filter(|r| r.org.is_some()) {
+        let points = ring.members.iter().filter_map(|&id| {
+            let (actor, tf, vis) = views.get(actors.get(id)?).ok()?;
+            Some(actor.presentation_position(tf, vis, clock.alpha).xz())
+        });
+        if let Some(to) = Ring::target(points, ring.room) {
+            ring.at = ring.at.lerp(to, ease);
+            ring.lay(&mut meshes, &height, step);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_cloth_edges_preserve_every_triangle_and_uv() {
+        let strip: Cloth = std::array::from_fn(|i| {
+            let a = Vec2::new(i as f32 * 3.25, (i as f32).sin());
+            [a, a - Vec2::Y * 8.5]
+        });
+        let mut old = Sewing::default();
+        let mut new = Sewing::default();
+        let c = Cell { lo: Vec2::new(0.1, 0.25), hi: Vec2::new(0.6, 1.0) };
+        for tint in [[1.0; 4], [0.6, 0.8, 0.0, 0.3]] {
+            new.cloth(&strip, c, tint);
+            for (i, pair) in strip.windows(2).enumerate() {
+                let uv = (i as f32 / FOLDS as f32, (i + 1) as f32 / FOLDS as f32);
+                old.corners([pair[0][0], pair[1][0], pair[1][1], pair[0][1]], c, uv, tint);
+            }
+        }
+        assert_eq!(new.pos.len(), 4 * (FOLDS + 1));
+        assert_eq!(new.idx.len(), old.idx.len());
+        for (&a, &b) in old.idx.iter().zip(&new.idx) {
+            let (a, b) = (a as usize, b as usize);
+            assert_eq!((old.pos[a], old.uv[a], old.ink[a]), (new.pos[b], new.uv[b], new.ink[b]));
+        }
+    }
+
+    #[test]
+    fn selection_ring_follows_the_centres_and_spread_of_drawn_members() {
+        assert_eq!(Ring::target(std::iter::empty(), 2.6), None);
+        let at = |dx: f32| Ring::target([Vec2::new(1. + dx, -2.), Vec2::new(7. + dx, 6.)].into_iter(), 4.5);
+        assert_eq!(at(0.), Some(Vec3::new(4., 2., 9.5)));
+        assert_eq!(at(0.5), Some(Vec3::new(4.5, 2., 9.5)));
+        assert_eq!(Ring::target([Vec2::ZERO, Vec2::X * 150.].into_iter(), 4.5).unwrap().z, 60.);
+    }
 
     #[test]
     fn flags_get_smaller_with_the_ground_but_slower() {

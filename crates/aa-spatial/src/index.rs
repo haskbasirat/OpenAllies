@@ -6,9 +6,13 @@ use crate::{
     collision::{self, Actor, Grid, Shape},
     geometry::{Placement, TileRect, marks_blocker, tile_rectangle},
 };
-use aa_numeric::{Binary, Precision};
+use aa_numeric::{Fast, Precision};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+#[path = "index_storage.rs"]
+mod storage;
+use storage::{Members, QueryLinks};
 
 pub type ActorKey = u32;
 pub type NodeKey = u32;
@@ -43,13 +47,13 @@ pub fn normalized_facing(
     three_dimensional: bool,
     p: Precision,
 ) -> Result<[u32; 3]> {
-    let x = Binary::from_f32_bits(input[0])?;
-    let y = Binary::from_f32_bits(input[1])?;
+    let x = Fast::from_f32_bits(input[0])?;
+    let y = Fast::from_f32_bits(input[1])?;
     let squared = x.mul(&x, p)?.add(&y.mul(&y, p)?, p)?;
-    let one = Binary::from_i32(1);
-    let epsilon = Binary::from_f32_bits(0x38d1_b717)?;
+    let one = Fast::from_i32(1);
+    let epsilon = Fast::from_f32_bits(0x38d1_b717)?;
     let scale = if three_dimensional {
-        let length = squared.add(&Binary::from_i32(0), p)?.sqrt(p)?;
+        let length = squared.add(&Fast::from_i32(0), p)?.sqrt(p)?;
         if length.compare(&epsilon).is_gt() {
             one.div(&length, p)?
         } else {
@@ -94,6 +98,32 @@ pub struct Member {
     pub actor_category: bool,
     /// Actual instantiated Wall component, actor+90/slot12.
     pub wall_present: bool,
+}
+
+// All cells of one membership update have the same identity and wall
+// eligibility. The cell loop only mutates lists, flags and the event log.
+// Avoid one or two tree searches per tile for ordinary non-wall movers.
+#[derive(Clone, Copy)]
+struct CellMember {
+    key: ActorKey,
+    reference: u32,
+    can_be_wall: bool,
+    definition: u32,
+    radius_bits: u32,
+    initial_flags: u32,
+}
+
+impl CellMember {
+    fn new(key: ActorKey, m: &Member) -> Self {
+        Self {
+            key,
+            reference: m.reference,
+            can_be_wall: m.actor_category && m.wall_present,
+            definition: m.actor.definition,
+            radius_bits: m.blocking.radius_bits,
+            initial_flags: m.actor.flags,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -455,7 +485,10 @@ pub struct SpatialIndex {
     grid: Grid,
     precision: Precision,
     tiles: Vec<Tile>,
-    members: BTreeMap<ActorKey, Member>,
+    /// Optional change set for clients that retain a read-only copy of
+    /// nearby actor keys between scans. No actor data is cached here.
+    changed_cells: Vec<u64>,
+    members: Members,
     /// Slot -> current generation and object. A stale GTID never resolves by
     /// casting its low bits to an object key.
     references: BTreeMap<u16, (u16, ActorKey)>,
@@ -481,7 +514,7 @@ pub struct SpatialIndex {
     free_nodes: Vec<NodeKey>,
     /// Native GThing+10 intrusive query links. Shared across nested queries;
     /// a fresh source create/load shell has no active traversal mark.
-    query_links: BTreeMap<ActorKey, ActorKey>,
+    query_links: QueryLinks,
     capture_events: bool,
     events: Vec<Event>,
 }
@@ -524,7 +557,7 @@ impl Drop for LoadFields<'_> {
     fn drop(&mut self) {
         //`members` is left empty exactly as before; its allocation is parked
         //for reuse by the next lease_load_fields_by_ref.
-        self.index.parked = std::mem::take(&mut self.index.members);
+        self.index.parked = std::mem::take(&mut self.index.members).into_parked();
     }
 }
 impl SpatialIndex {
@@ -623,7 +656,7 @@ impl SpatialIndex {
             for member in &fields {
                 self.validate_load_fields(member)?;
             }
-            self.members = fields.into_iter().map(|member| (member.key, member)).collect();
+            self.members = Members::leased(fields.into_iter().map(|member| (member.key, member)).collect());
             return Ok(LoadFields { index: self });
         }
         let mut members = BTreeMap::new();
@@ -633,7 +666,7 @@ impl SpatialIndex {
                 return Err(Error::World("duplicate load field identity".into()));
             }
         }
-        self.members = members;
+        self.members = Members::leased(members);
         Ok(LoadFields { index: self })
     }
     /// `lease_load_fields(fields.iter().map(|m| (*m).clone()).collect())`,
@@ -685,17 +718,17 @@ impl SpatialIndex {
         for member in added {
             map.insert(member.key, member.clone());
         }
-        self.members = map;
+        self.members = Members::leased(map);
         Ok(LoadFields { index: self })
     }
     /// One-time staging transfer attaches the actual moved placement fields to
     /// existing membership. It never registers/reorders tile-list nodes again.
     pub fn attach_loaded_fields(&mut self, member: Member) -> Result<()> {
         self.validate_load_fields(&member)?;
-        if self.members.contains_key(&member.key) {
+        if self.members.get(&member.key).is_some() {
             return Err(Error::World("loaded fields already attached".into()));
         }
-        self.members.insert(member.key, member);
+        self.members.insert(member);
         Ok(())
     }
     /// Original4EE5C0 for ordinary immutable shape getters. Membership sees
@@ -719,7 +752,7 @@ impl SpatialIndex {
     ///This prefix is not a completed native position operation.
     pub fn commit_position_fields(&mut self, key: ActorKey, position: [u32; 3]) -> Result<()> {
         for bits in position {
-            Binary::from_f32_bits(bits)?;
+            aa_numeric::Fast::from_f32_bits(bits)?;
         }
         let member = self.member(key)?;
         if member.actor.flags & (1 << 26) != 0 {
@@ -729,7 +762,8 @@ impl SpatialIndex {
             let mut new_b = old_b.clone();
             new_a.position = [position[0], position[1]];
             new_b.position = new_a.position;
-            self.update_tiles(key, &old_b, &new_b, &old_a, &new_a)?;
+            let identity = CellMember::new(key, member);
+            self.update_member_tiles(identity, &old_b, &new_b, &old_a, &new_a)?;
         }
         let member = self
             .members
@@ -738,6 +772,46 @@ impl SpatialIndex {
         member.actor.position = [position[0], position[1]];
         member.height_bits = position[2];
         Ok(())
+    }
+
+    /// Flush a deferred movement pose with one member lookup when it leaves
+    /// the tile lists untouched. A false result leaves the old pose intact
+    /// and requires the caller to perform the normal ordered commits.
+    pub fn try_commit_deferred_mover(
+        &mut self,
+        key: ActorKey,
+        facing: Option<[u32; 2]>,
+        position: Option<[u32; 3]>,
+    ) -> bool {
+        let Some(member) = self.members.get_mut(&key) else { return false };
+        // Static blockers can change the primary blocker even on the same
+        // tiles. Two box updates must also check the intermediate pose.
+        if member.actor.flags & ((1 << 26) | (1 << 29)) != (1 << 26)
+            || (member.soft.kind > 1 && facing.is_some() && position.is_some())
+            || position.is_some_and(|p| !f32::from_bits(p[2]).is_finite())
+        {
+            return false;
+        }
+        let old = member.placement(false);
+        let mut new = old.clone();
+        if let Some(f) = facing {
+            new.facing = f;
+        }
+        if let Some([x, y, _]) = position {
+            new.position = [x, y];
+        }
+        let Ok(before) = tile_rectangle(&self.grid, &old, self.precision) else { return false };
+        if (new.position != old.position || member.soft.kind > 1)
+            && tile_rectangle(&self.grid, &new, self.precision).ok() != Some(before)
+        {
+            return false;
+        }
+        member.actor.facing = new.facing;
+        member.actor.position = new.position;
+        if let Some(p) = position {
+            member.height_bits = p[2];
+        }
+        true
     }
     /// Original4EEBE0/4EE9F0. Unlike position updates, facing is committed
     /// before membership effects, so primary-reference scans see the new facing.
@@ -770,7 +844,8 @@ impl SpatialIndex {
         let new_a = member.placement(true);
         let new_b = member.placement(false);
         if member.actor.flags & (1 << 26) != 0 {
-            self.update_tiles(key, &old_b, &new_b, &old_a, &new_a)?;
+            let identity = CellMember::new(key, member);
+            self.update_member_tiles(identity, &old_b, &new_b, &old_a, &new_a)?;
         }
         if callbacks.world_phase() != 6 && callbacks.presentation_available() {
             callbacks.presentation_facing_changed(self, key)?;
@@ -800,7 +875,8 @@ impl SpatialIndex {
             grid,
             precision,
             tiles,
-            members: BTreeMap::new(),
+            changed_cells: Vec::new(),
+            members: Members::default(),
             references: BTreeMap::new(),
             reference_slots: BTreeMap::new(),
             checked_rects: std::collections::HashMap::default(),
@@ -808,7 +884,7 @@ impl SpatialIndex {
             parked: BTreeMap::new(),
             nodes: Vec::new(),
             free_nodes: Vec::new(),
-            query_links: BTreeMap::new(),
+            query_links: QueryLinks::default(),
             capture_events: false,
             events: Vec::new(),
         })
@@ -822,6 +898,7 @@ impl SpatialIndex {
     pub fn members(&self) -> impl Iterator<Item = &Member> {
         self.members.values()
     }
+    #[inline]
     pub fn member(&self, key: ActorKey) -> Result<&Member> {
         self.members
             .get(&key)
@@ -933,15 +1010,15 @@ impl SpatialIndex {
     /// `0x4EEBE0` for a facing already normalized by the mover, without its
     /// presentation callbacks.
     pub fn set_facing_fields(&mut self, key: ActorKey, facing: [u32; 2]) -> Result<()> {
-        let member = self.member(key)?;
+        let member = self.member_mut(key)?;
         let old_a = member.placement(true);
         let old_b = member.placement(false);
-        let member = self.member_mut(key)?;
         member.actor.facing = facing;
         let new_a = member.placement(true);
         let new_b = member.placement(false);
         if member.actor.flags & (1 << 26) != 0 {
-            self.update_tiles(key, &old_b, &new_b, &old_a, &new_a)?;
+            let identity = CellMember::new(key, member);
+            self.update_member_tiles(identity, &old_b, &new_b, &old_a, &new_a)?;
         }
         Ok(())
     }
@@ -973,8 +1050,8 @@ impl SpatialIndex {
         let xy = self.member(key)?.actor.position;
         let shift = self.grid.coordinate_shift & 31;
         let expected = [
-            Binary::from_f32_bits(xy[0])?.truncate_i32()? >> shift,
-            Binary::from_f32_bits(xy[1])?.truncate_i32()? >> shift,
+            Fast::from_f32_bits(xy[0])?.truncate_i32()? >> shift,
+            Fast::from_f32_bits(xy[1])?.truncate_i32()? >> shift,
         ];
         if expected != tile {
             return Err(Error::World(
@@ -984,9 +1061,32 @@ impl SpatialIndex {
         self.member_mut(key)?.cached_tile = tile;
         Ok(())
     }
+    /// Mark the current lists and flags20 as the baseline. Consumers
+    /// must discard or revalidate old copies before resetting this set.
+    pub fn watch_cell_lists(&mut self) {
+        self.changed_cells.resize(self.tiles.len().div_ceil(64), 0);
+        self.changed_cells.fill(0);
+    }
+
+    #[inline]
+    fn note_cell_change(&mut self, i: usize) {
+        if let Some(bits) = self.changed_cells.get_mut(i / 64) {
+            *bits |= 1u64 << (i % 64);
+        }
+    }
+
+    /// True only for an unedited, valid tile since watch_cell_lists.
+    /// An unchanged list does not imply that its members stayed still.
+    #[inline]
+    pub fn cell_list_unchanged(&self, cell: [i32; 2]) -> bool {
+        let Ok(i) = self.tile_index(cell) else { return false };
+        self.changed_cells.get(i / 64).is_some_and(|bits| bits & (1u64 << (i % 64)) == 0)
+    }
+
     pub fn tile(&self, cell: [i32; 2]) -> Result<&Tile> {
         Ok(&self.tiles[self.tile_index(cell)?])
     }
+    #[inline]
     pub fn node(&self, key: NodeKey) -> Result<&Node> {
         self.nodes
             .get(key as usize)
@@ -1040,7 +1140,7 @@ impl SpatialIndex {
                 "null actor identity/GTID slot cannot be registered".into(),
             ));
         }
-        if self.members.contains_key(&member.key)
+        if self.members.get(&member.key).is_some()
             || self.references.contains_key(&(member.reference as u16))
         {
             return Err(Error::World("duplicate spatial identity/GTID slot".into()));
@@ -1052,7 +1152,7 @@ impl SpatialIndex {
             member.reference as u16,
             ((member.reference >> 16) as u16, member.key),
         );
-        self.members.insert(member.key, member);
+        self.members.insert(member);
         Ok(())
     }
     /// Native GTID retirement can precede object storage reclamation. Geometry
@@ -1063,7 +1163,7 @@ impl SpatialIndex {
         }
     }
     pub fn unregister(&mut self, key: ActorKey) -> Result<Member> {
-        if self.query_links.contains_key(&key) {
+        if self.query_links.get(key).is_some() {
             return Err(Error::World(
                 "cannot reclaim an actor held by a spatial query".into(),
             ));
@@ -1089,16 +1189,37 @@ impl SpatialIndex {
         }
         Ok(out)
     }
+    /// Mark once, returning the same validated member for the immediate
+    /// flag check. A nested scan must leave the outer scan's marks alone.
+    #[inline]
+    pub(crate) fn mark_member(&mut self, head: &mut Option<ActorKey>, key: ActorKey) -> Result<Option<&Member>> {
+        let member = self.members.get(&key)
+            .ok_or_else(|| Error::World(format!("missing spatial actor {key}")))?;
+        if *head == Some(key) || !self.query_links.mark(key, head.unwrap_or(key)) {
+            return Ok(None);
+        }
+        *head = Some(key);
+        Ok(Some(member))
+    }
+
+    /// The first visited actor points to itself as a tail sentinel.
+    #[inline]
+    pub(crate) fn unmark_member(&mut self, key: ActorKey) -> Result<Option<ActorKey>> {
+        self.member(key)?;
+        Ok(self.query_links.remove(key).filter(|&next| next != key))
+    }
+
+    #[cfg(test)]
     pub(crate) fn query_link(&self, key: ActorKey) -> Result<Option<ActorKey>> {
         self.member(key)?;
-        Ok(self.query_links.get(&key).copied())
+        Ok(self.query_links.get(key))
     }
+    #[cfg(test)]
     pub(crate) fn set_query_link(&mut self, key: ActorKey, link: Option<ActorKey>) -> Result<()> {
         self.member(key)?;
+        self.query_links.remove(key);
         if let Some(link) = link {
-            self.query_links.insert(key, link);
-        } else {
-            self.query_links.remove(&key);
+            self.query_links.mark(key, link);
         }
         Ok(())
     }
@@ -1161,35 +1282,38 @@ impl SpatialIndex {
     }
     /// Original54F6F0: push-front, preserve first tail, then select a Wall
     /// reference only if the existing generation-bearing handle is unresolved.
-    fn insert_cell(&mut self, key: ActorKey, cell: [i32; 2]) -> Result<()> {
+    fn insert_cell(&mut self, member: CellMember, cell: [i32; 2]) -> Result<()> {
+        let key = member.key;
         let i = self.tile_index(cell)?;
         let node = self.allocate_node(Node {
             actor: key,
             next: self.tiles[i].first_node,
         })?;
+        self.note_cell_change(i);
         self.tiles[i].first_node = Some(node);
         if self.tiles[i].last_node.is_none() {
             self.tiles[i].last_node = Some(node);
         }
         self.emit(Event::Insert { cell, actor: key })?;
-        if self
-            .resolve_reference(self.tiles[i].primary_reference)
-            .is_none()
+        if member.can_be_wall
+            && self.resolve_reference(self.tiles[i].primary_reference).is_none()
             && self.wall_overlaps(key, cell)?
         {
-            self.set_primary(cell, self.member(key)?.reference)?;
+            self.set_primary(cell, member.reference)?;
         }
         Ok(())
     }
     /// Original4F1430 removes only the first matching actor, repairing the tail.
     ///54F780 then rescans from the surviving head if that actor held the primary.
-    fn remove_cell(&mut self, key: ActorKey, cell: [i32; 2]) -> Result<()> {
+    fn remove_cell(&mut self, member: CellMember, cell: [i32; 2]) -> Result<()> {
+        let key = member.key;
         let i = self.tile_index(cell)?;
         let mut previous = None;
         let mut cursor = self.tiles[i].first_node;
         while let Some(node_key) = cursor {
             let node = self.node(node_key)?.clone();
             if node.actor == key {
+                self.note_cell_change(i);
                 if let Some(previous) = previous {
                     self.nodes[previous as usize].as_mut().unwrap().next = node.next;
                 } else {
@@ -1206,7 +1330,7 @@ impl SpatialIndex {
             cursor = node.next;
         }
         self.emit(Event::Remove { cell, actor: key })?;
-        if self.tiles[i].primary_reference == self.member(key)?.reference {
+        if self.tiles[i].primary_reference == member.reference {
             self.set_primary(cell, 0)?;
             let mut cursor = self.tiles[i].first_node;
             while let Some(node_key) = cursor {
@@ -1242,7 +1366,7 @@ impl SpatialIndex {
         }
         Ok(None)
     }
-    fn member_flag(&mut self, key: ActorKey, indexed: bool) -> Result<()> {
+    fn member_flag(&mut self, key: ActorKey, indexed: bool) -> Result<u32> {
         let m = self
             .members
             .get_mut(&key)
@@ -1258,10 +1382,12 @@ impl SpatialIndex {
             actor: key,
             before,
             after,
-        })
+        })?;
+        Ok(after)
     }
     fn blocker_flag(&mut self, cell: [i32; 2], set: bool) -> Result<()> {
         let i = self.tile_index(cell)?;
+        self.note_cell_change(i);
         let before = self.tiles[i].flags20;
         self.tiles[i].flags20 = if set { before | 0x400 } else { before & !0x400 };
         self.emit(Event::Flags {
@@ -1272,32 +1398,41 @@ impl SpatialIndex {
     }
     fn full_membership(
         &mut self,
-        key: ActorKey,
+        member: CellMember,
         soft: &Placement,
         blocking: &Placement,
         insert: bool,
     ) -> Result<()> {
         let rect = tile_rectangle(&self.grid, soft, self.precision)?;
+        self.full_membership_rect(member, rect, blocking, insert)
+    }
+
+    fn full_membership_rect(
+        &mut self,
+        member: CellMember,
+        rect: TileRect,
+        blocking: &Placement,
+        insert: bool,
+    ) -> Result<()> {
         for x in rect.min[0]..=rect.max[0] {
             for y in rect.min[1]..=rect.max[1] {
                 if insert {
-                    self.insert_cell(key, [x, y])?;
+                    self.insert_cell(member, [x, y])?;
                 } else {
-                    self.remove_cell(key, [x, y])?;
+                    self.remove_cell(member, [x, y])?;
                 }
             }
         }
-        self.member_flag(key, insert)?;
-        let member = self.member(key)?;
+        let flags = self.member_flag(member.key, insert)?;
         if marks_blocker(
-            member.actor.flags,
-            member.blocking.radius_bits,
+            flags,
+            member.radius_bits,
             self.grid.cell_size_bits,
             self.precision,
         )? {
             let actor = Actor {
-                definition: member.actor.definition,
-                flags: member.actor.flags,
+                definition: member.definition,
+                flags,
                 position: blocking.position,
                 facing: blocking.facing,
             };
@@ -1321,13 +1456,13 @@ impl SpatialIndex {
         let member = self.member(key)?;
         let soft = member.placement(false);
         let blocking = member.placement(true);
-        self.full_membership(key, &soft, &blocking, true)
+        self.full_membership(CellMember::new(key, member), &soft, &blocking, true)
     }
     pub fn remove(&mut self, key: ActorKey) -> Result<()> {
         let member = self.member(key)?;
         let soft = member.placement(false);
         let blocking = member.placement(true);
-        self.full_membership(key, &soft, &blocking, false)
+        self.full_membership(CellMember::new(key, member), &soft, &blocking, false)
     }
     /// Original5539B0. Member's authoritative transform is deliberately still
     /// its native current transform throughout the membership side effects.
@@ -1339,27 +1474,46 @@ impl SpatialIndex {
         old_blocking: &Placement,
         new_blocking: &Placement,
     ) -> Result<()> {
-        let m = self.member(key)?;
-        if m.actor.flags & (1 << 26) == 0 {
+        let member = CellMember::new(key, self.member(key)?);
+        self.update_member_tiles(member, old_soft, new_soft, old_blocking, new_blocking)
+    }
+
+    fn update_member_tiles(
+        &mut self,
+        member: CellMember,
+        old_soft: &Placement,
+        new_soft: &Placement,
+        old_blocking: &Placement,
+        new_blocking: &Placement,
+    ) -> Result<()> {
+        if member.initial_flags & (1 << 26) == 0 {
             return Ok(());
         }
         let old = tile_rectangle(&self.grid, old_soft, self.precision)?;
-        let new = tile_rectangle(&self.grid, new_soft, self.precision)?;
+        let new = if old_soft.shape.kind <= 1
+            && old_soft.shape == new_soft.shape
+            && old_soft.position == new_soft.position
+        {
+            // The bounds of points and circles ignore changes in facing.
+            old
+        } else {
+            tile_rectangle(&self.grid, new_soft, self.precision)?
+        };
         if marks_blocker(
-            m.actor.flags,
-            m.blocking.radius_bits,
+            member.initial_flags,
+            member.radius_bits,
             self.grid.cell_size_bits,
             self.precision,
         )? {
-            self.full_membership(key, old_soft, old_blocking, false)?;
-            return self.full_membership(key, new_soft, new_blocking, true);
+            self.full_membership_rect(member, old, old_blocking, false)?;
+            return self.full_membership_rect(member, new, new_blocking, true);
         }
         if old == new {
             return Ok(());
         }
         if !old.overlaps_strict(new) {
-            self.full_membership(key, old_soft, old_blocking, false)?;
-            return self.full_membership(key, new_soft, new_blocking, true);
+            self.full_membership_rect(member, old, old_blocking, false)?;
+            return self.full_membership_rect(member, new, new_blocking, true);
         }
         let union: TileRect = old.union(new);
         for y in union.min[1]..=union.max[1] {
@@ -1367,13 +1521,231 @@ impl SpatialIndex {
                 let cell = [x, y];
                 if old.contains(cell) {
                     if !new.contains(cell) {
-                        self.remove_cell(key, cell)?;
+                        self.remove_cell(member, cell)?;
                     }
                 } else if new.contains(cell) {
-                    self.insert_cell(key, cell)?;
+                    self.insert_cell(member, cell)?;
                 }
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod deferred_mover_tests {
+    use super::*;
+
+    fn index(precision: Precision) -> SpatialIndex {
+        let grid = Grid { dimensions: [6, 5], coordinate_shift: 1, cell_size_bits: 2f32.to_bits() };
+        let mut index = SpatialIndex::new(grid, vec![0; 30], precision).unwrap();
+        for key in 1..=3 {
+            let shape = Shape { kind: 1, radius_bits: 0.5f32.to_bits(), bounds: [0; 4] };
+            index.register(Member {
+                key,
+                reference: key,
+                actor: Actor {
+                    definition: 1,
+                    flags: 1 << 10,
+                    position: [3f32.to_bits(); 2],
+                    facing: [1f32.to_bits(), 0],
+                },
+                height_bits: 0,
+                facing_z_bits: 0,
+                cached_tile: [1, 1],
+                blocking: shape.clone(),
+                soft: shape.clone(),
+                target: shape,
+                actor_category: true,
+                wall_present: false,
+            }).unwrap();
+            index.insert(key).unwrap();
+        }
+        index.set_event_capture(true);
+        index
+    }
+
+    #[test]
+    fn watched_cells_notice_interior_removal_reinsertion_and_blocker_flags() {
+        let mut s = index(Precision::Double53);
+        assert!(!s.cell_list_unchanged([1, 1]));
+        s.watch_cell_lists();
+        s.commit_position_fields(2, [3.1f32.to_bits(), 3f32.to_bits(), 0]).unwrap();
+        assert!(s.cell_list_unchanged([1, 1]));
+        s.remove(2).unwrap();
+        assert!(!s.cell_list_unchanged([1, 1]));
+        assert!(s.cell_list_unchanged([2, 1]));
+        s.watch_cell_lists();
+        s.insert(2).unwrap();
+        assert!(!s.cell_list_unchanged([1, 1]));
+        s.blocker_flag([2, 1], true).unwrap();
+        assert!(!s.cell_list_unchanged([2, 1]));
+        assert!(!s.cell_list_unchanged([6, 4]));
+    }
+
+    fn assert_same(a: &mut SpatialIndex, b: &mut SpatialIndex) {
+        for key in 1..=3 {
+            assert_eq!(a.member(key).unwrap(), b.member(key).unwrap());
+        }
+        for y in 0..5 {
+            for x in 0..6 {
+                let cell = [x, y];
+                assert_eq!(a.actors_at(cell).unwrap(), b.actors_at(cell).unwrap());
+                let (ta, tb) = (a.tile(cell).unwrap(), b.tile(cell).unwrap());
+                assert_eq!((ta.flags20, ta.primary_reference, ta.first_node, ta.last_node),
+                           (tb.flags20, tb.primary_reference, tb.first_node, tb.last_node));
+            }
+        }
+        assert_eq!(a.take_events(), b.take_events());
+    }
+
+    #[test]
+    fn live_members_keep_key_order_and_mixed_query_links_after_reuse() {
+        let mut index = index(Precision::Double53);
+        let mut expected = index.members().map(|m| (m.key, m.clone())).collect::<BTreeMap<_, _>>();
+        // Include page boundaries, the storage cutoff and keys with the same
+        // low word as a live actor but unrelated native references.
+        let keys = [0x4000_0001, 64, u32::MAX, 0x3fff, 63, 0x4000, 65, 0x2000_4000];
+        for (n, key) in keys.into_iter().enumerate() {
+            let mut m = index.member(1).unwrap().clone();
+            m.key = key;
+            m.reference = 100 + n as u32;
+            m.actor.flags &= !(1 << 26);
+            index.register(m.clone()).unwrap();
+            assert!(index.register(m.clone()).is_err());
+            expected.insert(key, m);
+        }
+        assert!(index.members().eq(expected.values()));
+        assert!(index.member(500).is_err());
+        assert!(index.member(62).is_err());
+        assert!(index.lease_load_fields(Vec::new()).is_err());
+        let (mut outer, mut inner) = (None, None);
+        for key in keys {
+            assert_eq!(index.mark_member(&mut outer, key).unwrap(), Some(&expected[&key]));
+            assert!(index.unregister(key).is_err());
+        }
+        index.mark_member(&mut inner, 1).unwrap();
+        for key in keys {
+            assert!(index.mark_member(&mut inner, key).unwrap().is_none());
+        }
+        crate::query::clear(&mut index, &mut inner).unwrap();
+        assert_eq!(index.query_link(64).unwrap(), Some(0x4000_0001));
+        crate::query::clear(&mut index, &mut outer).unwrap();
+        assert!(index.query_links.is_empty());
+        for key in keys {
+            let mut m = index.unregister(key).unwrap();
+            assert_eq!(expected.remove(&key), Some(m.clone()));
+            assert!(index.member(key).is_err());
+            assert!(index.members().eq(expected.values()));
+            m.reference += 1 << 16;
+            m.actor.flags ^= 0x80;
+            expected.insert(key, m.clone());
+            index.register(m).unwrap();
+            assert_eq!(index.member(key).unwrap(), &expected[&key]);
+            assert!(index.members().eq(expected.values()));
+        }
+    }
+
+    #[test]
+    fn load_leases_park_and_rebind_low_keys_before_live_attachment() {
+        let mut index = index(Precision::Double53);
+        let mut rows = Vec::new();
+        for key in 1..=3 {
+            index.remove(key).unwrap();
+            let row = index.unregister(key).unwrap();
+            index.register_load_reference(key, row.reference).unwrap();
+            rows.push(row);
+        }
+        {
+            let mut lease = index.lease_load_fields(rows[..2].to_vec()).unwrap();
+            lease.index_mut().attach_loaded_fields(rows[2].clone()).unwrap();
+            assert!(lease.index().members().eq(rows.iter()));
+            lease.index_mut().member_mut(2).unwrap().height_bits = 9;
+        }
+        assert!(index.members().next().is_none());
+        assert!(index.member(2).is_err());
+        {
+            let lease = index.lease_load_fields_by_ref(&[&rows[0], &rows[1]]).unwrap();
+            assert!(lease.index().members().eq(rows[..2].iter()));
+            assert!(lease.index().member(3).is_err());
+        }
+        for m in rows.iter().rev() {
+            index.attach_loaded_fields(m.clone()).unwrap();
+        }
+        assert!(index.members().eq(rows.iter()));
+    }
+
+    #[test]
+    fn nested_marks_clear_only_their_own_chain_and_validate_missing_actors() {
+        let mut index = index(Precision::Double53);
+        for _ in 0..3 {
+            let (mut outer, mut inner) = (None, None);
+            assert_eq!(index.mark_member(&mut outer, 1).unwrap().unwrap().key, 1);
+            assert_eq!(index.mark_member(&mut outer, 2).unwrap().unwrap().key, 2);
+            assert!(index.mark_member(&mut inner, 1).unwrap().is_none());
+            assert_eq!(index.mark_member(&mut inner, 3).unwrap().unwrap().key, 3);
+            assert!(index.mark_member(&mut inner, 3).unwrap().is_none());
+            assert!(index.mark_member(&mut inner, 99).is_err());
+            assert_eq!(inner, Some(3));
+            crate::query::clear(&mut index, &mut inner).unwrap();
+            assert_eq!(index.query_link(3).unwrap(), None);
+            assert_eq!(index.query_link(2).unwrap(), Some(1));
+            assert_eq!(index.query_link(1).unwrap(), Some(1));
+            crate::query::clear(&mut index, &mut outer).unwrap();
+            assert!(index.query_links.is_empty());
+        }
+    }
+
+    #[test]
+    fn non_wall_mover_crossing_a_cell_preserves_order_and_primary_cleanup() {
+        let mut index = index(Precision::Double53);
+        let cell = [1, 1];
+        // A formerly primary member can lose its wall before leaving its
+        // old cells. Removal must still clear its reference and rescan.
+        index.set_primary(cell, 2).unwrap();
+        let _ = index.take_events();
+        let before = index.member(2).unwrap().actor.flags;
+        let cleared = before & !(1 << 26);
+        index.commit_position_fields(2, [3.75f32.to_bits(), 3f32.to_bits(), 0]).unwrap();
+        assert_eq!(index.actors_at(cell).unwrap(), [2, 3, 1]);
+        assert_eq!(index.actors_at([2, 1]).unwrap(), [2]);
+        assert_eq!(index.tile(cell).unwrap().primary_reference, 0);
+        assert_eq!(index.take_events(), [
+            Event::Remove { cell, actor: 2 },
+            Event::Primary { cell, before: 2, after: 0 },
+            Event::MemberFlags { actor: 2, before, after: cleared },
+            Event::Insert { cell, actor: 2 },
+            Event::Insert { cell: [2, 1], actor: 2 },
+            Event::MemberFlags { actor: 2, before: cleared, after: before },
+        ]);
+    }
+
+    #[test]
+    fn pose_only_commits_preserve_rows_node_order_and_fallback_effects() {
+        for pc in [Precision::Single24, Precision::Double53, Precision::Extended64] {
+            let (mut fast, mut normal) = (index(pc), index(pc));
+            let facing = [0, (-1f32).to_bits()];
+            let pos = [3.25f32.to_bits(), 3f32.to_bits(), (-0f32).to_bits()];
+            assert!(fast.try_commit_deferred_mover(2, Some(facing), Some(pos)));
+            normal.set_facing_fields(2, facing).unwrap();
+            normal.commit_position_fields(2, pos).unwrap();
+            assert_same(&mut fast, &mut normal);
+
+            // A change in the listed cells can precede a centre tile change.
+            for x in [3.75f32, 7., 3.] {
+                let moved = [x.to_bits(), pos[1], pos[2]];
+                assert!(!fast.try_commit_deferred_mover(2, None, Some(moved)));
+                assert_same(&mut fast, &mut normal);
+                fast.commit_position_fields(2, moved).unwrap();
+                normal.commit_position_fields(2, moved).unwrap();
+                assert_same(&mut fast, &mut normal);
+            }
+            assert!(!fast.try_commit_deferred_mover(2, Some(facing), Some([0, 0, f32::NAN.to_bits()])));
+            assert_same(&mut fast, &mut normal);
+            fast.set_thing_flags(2, 0x2000_0400).unwrap();
+            normal.set_thing_flags(2, 0x2000_0400).unwrap();
+            assert!(!fast.try_commit_deferred_mover(2, Some(facing), Some(pos)));
+            assert_same(&mut fast, &mut normal);
+        }
     }
 }

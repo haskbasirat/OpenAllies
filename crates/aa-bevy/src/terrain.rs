@@ -139,10 +139,11 @@ struct Metadata {
     transition_sets: BTreeMap<String, String>,
     texels_per_meter: u32,
 }
-/// Terrain cells per spatial chunk (128 cells = 512 m; cuts static terrain
-/// draw calls and visibility culling overhead ~4x while keeping frustum
-/// culling and local `follow_ground` rebuilds fast).
-const CHUNK_CELLS: u16 = 128;
+/// A single building pad used to replace several multi-megabyte terrain
+/// meshes on large maps. Limit the upload area without changing tessellation.
+fn chunk_cells(width: u32, height: u32) -> u16 {
+    if width.max(height) >= 256 { 64 } else { 128 }
+}
 
 // TERRAIN_LAYER packs the array index (0..15), surface kind (16..19),
 // local water level (20..27) and array selector (31). The extra data is
@@ -265,8 +266,9 @@ pub fn build(map: &TerrainMap, terrain: &PreparedTerrain) -> Result<Vec<Draw>> {
         } else {
             aa_assets::terrain_transition_set_index([x, y], map.width as i32, prefixes.len())?
         };
-        let chunk_x = (x as u16) / CHUNK_CELLS;
-        let chunk_y = (y as u16) / CHUNK_CELLS;
+        let cells = chunk_cells(map.width as u32, map.height as u32);
+        let chunk_x = (x as u16) / cells;
+        let chunk_y = (y as u16) / cells;
         let mut overlay_slot = 0u8;
         for layer in layers {
             let palette = &map.palette[&layer.palette_index];

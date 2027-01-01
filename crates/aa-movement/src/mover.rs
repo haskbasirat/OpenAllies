@@ -108,11 +108,12 @@ pub fn near_destination(
     precision_radius: f32,
     precision: Precision,
 ) -> Result<bool> {
-    let dx = bin(mover.destination[0])?.sub(&bin(actor.position[0])?, precision)?;
-    let dy = bin(mover.destination[1])?.sub(&bin(actor.position[1])?, precision)?;
-    let sum = dx.mul(&dx, precision)?.add(&dy.mul(&dy, precision)?, precision)?;
-    let radius = bin(precision_radius)?;
-    Ok(radius.mul(&radius, precision)?.compare(&sum) == Ordering::Greater)
+    Ok(crate::compare_range(
+        crate::xy(mover.destination),
+        crate::xy(actor.position),
+        precision_radius,
+        precision,
+    )? == Ordering::Less)
 }
 
 /// Original `0x5768a0`: clears turning, optionally speed, reported speed,

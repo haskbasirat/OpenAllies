@@ -211,12 +211,16 @@ pub(crate) fn kingdom_properties_changed(world: &mut World, kingdom: KingdomId) 
 /// organization (its Updatable +0x14, one second in its bucket; the
 /// scheduler's delivery): the moves since the last observe first.
 pub fn detection_delivery(world: &mut World, key: crate::zones::Key) {
+    detection_delivery_in(world, key, None);
+}
+
+pub(crate) fn detection_delivery_in(world: &mut World, key: crate::zones::Key, roster: Option<&crate::scheduler::MaintenanceActors>) {
     let Some(mut e) = take_engine(world) else { return };
     e.observe_update(world);
     e.observe_key(world, key);
     // FogOfWar NONE makes every tile visible. The Detection component
     // still updates zone membership and the reveal mask on its own tick.
-    e.detection_key_tick(world, key);
+    e.detection_key_tick_in(world, key, roster);
     put_engine(world, e);
 }
 
@@ -370,7 +374,7 @@ fn settle(world: &mut World) {
     let Some(e) = world.fog.engine.as_mut() else { return };
     let ticks = e.take_pending_ticks();
     let entries = e.take_entered();
-    for key in ticks {
+    for &key in &ticks {
         let owner = match key {
             crate::zones::Key::Actor(a) => crate::scheduler::Owner::Component(a, crate::zones::DETECTION_SLOT),
             crate::zones::Key::Org(o) => crate::scheduler::Owner::OrgComponent(o, crate::zones::DETECTION_SLOT),
@@ -386,7 +390,7 @@ fn settle(world: &mut World) {
         st.prepare(world);
         world.combat = st;
     }
-    for entry in entries {
+    for &entry in &entries {
         match entry {
             crate::zones::Entered::City(city, who) => crate::supply::city_entered(world, city, who),
             crate::zones::Entered::Organization(o, who) => {
@@ -396,6 +400,9 @@ fn settle(world: &mut World) {
             }
             crate::zones::Entered::Defender(owner, who) => crate::combat::defender::entered(world, owner, who),
         }
+    }
+    if let Some(e) = world.fog.engine.as_mut() {
+        e.recycle_callbacks(ticks, entries);
     }
 }
 
@@ -418,30 +425,45 @@ pub(crate) fn member_created(world: &mut World, a: ActorId) {
     }
 }
 
-/// Read-only check that `key_moved(world, key)` is a no-op (tile and listed
-/// footprint unchanged and city blocks already attached).
+/// Whether the tile and listed footprint are unchanged and city blocks
+/// already attached. Moving actors still need their latest pose recorded.
 #[inline]
 pub(crate) fn key_moved_unchanged(world: &World, key: crate::zones::Key) -> bool {
     world.fog.blocks_attached
         && world.fog.engine.as_ref().is_some_and(|e| e.fits(world) && e.key_unchanged(world, key))
 }
 
+/// Finish a move that requires no zone callbacks. Recheck each pose even
+/// when several moves occur during one tick. On false, no state changed.
+#[inline]
+pub(crate) fn try_key_moved_unchanged(world: &mut World, key: crate::zones::Key) -> bool {
+    if !key_moved_unchanged(world, key) {
+        return false;
+    }
+    if let crate::zones::Key::Actor(id) = key
+        && let Some(e) = world.fog.engine.as_mut()
+    {
+        let a = &world.actors[id as usize];
+        e.set_actor_pose(id, [a.pos.x.to_bits(), a.pos.y.to_bits(), a.facing.to_bits()]);
+    }
+    true
+}
+
+/// Complete a move after the unchanged check failed, with the movement
+/// state available to any synchronous callbacks.
+pub(crate) fn observe_moved_key(world: &mut World, key: crate::zones::Key) {
+    if let Some(mut e) = take_engine(world) {
+        e.observe_key(world, key);
+        put_engine(world, e);
+    }
+}
+
 /// Synchronous `0x4EB820 -> 0x4D6350` on a position commit (`0x4EE5C0 ->
 /// 0x4D0EE0`): update this actor or organization's tile and fire any zone
 /// entries before the element notifies its org or later Queue-0 movers step.
 pub fn key_moved(world: &mut World, key: crate::zones::Key) {
-    if key_moved_unchanged(world, key) {
-        if let crate::zones::Key::Actor(id) = key
-            && let Some(e) = world.fog.engine.as_mut()
-        {
-            let a = &world.actors[id as usize];
-            e.set_actor_pose(id, [a.pos.x.to_bits(), a.pos.y.to_bits(), a.facing.to_bits()]);
-        }
-        return;
-    }
-    if let Some(mut e) = take_engine(world) {
-        e.observe_key(world, key);
-        put_engine(world, e);
+    if !try_key_moved_unchanged(world, key) {
+        observe_moved_key(world, key);
     }
 }
 
@@ -698,11 +720,25 @@ pub fn shade(world: &World, viewer: Option<KingdomId>, gray: u8, out: &mut Vec<u
         out.resize(n, 0);
         return;
     };
-    out.extend((0..n).map(|t| match view(e.tile_fog(t), m) {
+    let byte = |word| match view(word, m) {
         TileView::Visible => 0,
         TileView::Explored => gray,
         TileView::Unexplored => 255,
-    }));
+    };
+    // Read only the completed tile array. The large map and the minimap
+    // can each span hundreds of thousands of non-contiguous fog words.
+    if n >= 131_072 && e.map.tiles.len() >= n {
+        use rayon::prelude::*;
+        let block = n.div_ceil(6);
+        out.resize(n, 0);
+        out.par_chunks_mut(block).zip(e.map.tiles[..n].par_chunks(block)).for_each(|(dst, src)| {
+            for (pixel, tile) in dst.iter_mut().zip(src) {
+                *pixel = byte(tile.fog);
+            }
+        });
+    } else {
+        out.extend((0..n).map(|t| byte(e.tile_fog(t))));
+    }
 }
 
 #[cfg(test)]

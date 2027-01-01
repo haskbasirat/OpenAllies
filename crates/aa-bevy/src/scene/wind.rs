@@ -3,6 +3,7 @@
 use crate::{preload::WindSwivel, session, terrain::CloudScroll};
 use bevy::prelude::*;
 use bevy::render::storage::ShaderBuffer;
+use rayon::prelude::*;
 use std::f32::consts::{FRAC_PI_4, PI};
 
 const MAX_ANGLE: f32 = 0.10471976; // six degrees (458060)
@@ -110,14 +111,28 @@ impl Wind {
             return false;
         }
         self.last = Some(now);
-        let mut changed = false;
-        for (joint, pose) in self.joints.iter_mut().zip(self.poses.chunks_exact_mut(2)) {
-            if let Some(rotation) = joint.advance(now as f32, (now - last) as f32, velocity * self.motion) {
+        let dt = (now - last) as f32;
+        let speed = velocity * self.motion;
+        let advance = |(joint, pose): (&mut Joint, &mut [Vec4])| {
+            if let Some(rotation) = joint.advance(now as f32, dt, speed) {
                 pose[1] = Vec4::from_array(rotation.to_array());
-                changed = true;
+                true
+            } else {
+                false
             }
+        };
+        // Each swivel owns a spring and a distinct pair of GPU values.
+        // Always advance every spring, even after the first changed pose.
+        if self.joints.len() >= 4096 {
+            self.joints.par_iter_mut()
+                .zip(self.poses.par_chunks_exact_mut(2))
+                .with_min_len(512)
+                .map(advance)
+                .reduce(|| false, |a, b| a | b)
+        } else {
+            self.joints.iter_mut().zip(self.poses.chunks_exact_mut(2))
+                .fold(false, |changed, item| advance(item) | changed)
         }
-        changed
     }
 }
 
@@ -161,6 +176,35 @@ mod tests {
         assert!((j.velocity + 0.000050025).abs() < 1e-8);
         j.advance(0.25, 1.0, 5.0);
         assert_eq!((j.angle, j.velocity), (MAX_ANGLE, PI));
+    }
+
+    #[test]
+    fn large_forest_matches_sequential_springs_and_pose_bytes() {
+        let make = || {
+            let mut wind = Wind::default();
+            for i in 0..4123 {
+                let tf = Transform::from_xyz(i as f32, 0.5, 0.0).with_rotation(Quat::from_rotation_y(i as f32 * 0.03));
+                wind.register(PINE, &tf, Vec2::new(0.4, -0.8) / 128.0);
+            }
+            wind
+        };
+        let (mut parallel, mut sequential) = (make(), make());
+        let mut prev = 0.;
+        assert!(!parallel.step(prev, false, 0.6));
+        for now in [0.016, 0.04, 0.16, 0.176] {
+            let mut changed = false;
+            for (joint, pose) in sequential.joints.iter_mut().zip(sequential.poses.chunks_exact_mut(2)) {
+                if let Some(q) = joint.advance(now as f32, (now - prev) as f32, 0.6 * sequential.motion) {
+                    pose[1] = Vec4::from_array(q.to_array());
+                    changed = true;
+                }
+            }
+            assert_eq!(parallel.step(now, false, 0.6), changed);
+            for (a, b) in parallel.poses.iter().zip(&sequential.poses) {
+                assert_eq!(a.to_array().map(f32::to_bits), b.to_array().map(f32::to_bits));
+            }
+            prev = now;
+        }
     }
 
     #[test]

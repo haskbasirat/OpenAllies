@@ -426,6 +426,7 @@ fn recover_think(c: &Ctx<'_, '_>, player: &mut Player, o: usize, rng: &mut SaiRn
 }
 
 /// One thing of a `7B01F0` hostile list: `{thing, value assigned to it}`.
+#[derive(Clone, Copy)]
 struct Hostile {
     thing: Unit,
     actor: ActorId,
@@ -438,24 +439,43 @@ struct Hostile {
     assigned: f32,
 }
 
-/// `7B01F0`: the things hostile to the player in the regions within `depth` of
-/// `region` (`7BB1C0`) that it knows of: the mobile ones, and the structures
-/// without a settlement of their own.
-fn hostile_list(c: &Ctx<'_, '_>, region: u32, depth: i32) -> Vec<Hostile> {
-    let w = c.view.world;
-    let mut out: Vec<Hostile> = Vec::new();
-    for r in c.regions.route_regions(region, depth.max(0) as u32) {
-        for h in c.view.orgs.iter().filter(|h| c.view.hostile[h.owner] && c.region_of(h.pos) == r) {
-            let thing = Unit::Org(h.id);
-            let Some(actor) = crate::ids::target_actor(w, thing) else { continue };
-            out.push(Hostile { thing, actor, pos: h.pos, cv: h.cv, city: false, engaged: h.engaged, assigned: 0.0 });
+/// Index the visible roster once per reaction. Formation checks include
+/// positive-value enemies even when they cannot be attack targets.
+#[derive(Default)]
+struct RegionEnemies {
+    valued: bool,
+    targets: Vec<Hostile>,
+}
+
+type Enemies = HashMap<u32, RegionEnemies>;
+
+fn enemies_by_region(c: &Ctx<'_, '_>) -> Enemies {
+    let mut enemies = Enemies::new();
+    for h in c.view.orgs.iter().filter(|h| c.view.hostile[h.owner]) {
+        let list = enemies.entry(c.region_of(h.pos)).or_default();
+        list.valued |= h.cv > 0.;
+        let thing = Unit::Org(h.id);
+        let Some(actor) = crate::ids::target_actor(c.view.world, thing) else { continue };
+        list.targets.push(Hostile { thing, actor, pos: h.pos, cv: h.cv, city: false, engaged: h.engaged, assigned: 0. });
+    }
+    for b in c.view.buildings.iter().filter(|b| b.owner.is_some_and(|o| c.view.hostile[o])) {
+        let list = enemies.entry(c.region_of(b.pos)).or_default();
+        list.valued |= b.cv > 0.;
+        let d = c.def(b.def);
+        if !b.city && !d.invulnerable && d.targetable {
+            list.targets.push(Hostile { thing: Unit::Actor(b.id), actor: b.id, pos: b.pos, cv: b.cv, city: false, engaged: false, assigned: 0. });
         }
-        for b in c.view.buildings.iter().filter(|b| b.owner.is_some_and(|o| c.view.hostile[o]) && !b.city && c.region_of(b.pos) == r) {
-            let d = c.def(b.def);
-            if d.invulnerable || !d.targetable {
-                continue;
-            }
-            out.push(Hostile { thing: Unit::Actor(b.id), actor: b.id, pos: b.pos, cv: b.cv, city: false, engaged: false, assigned: 0.0 });
+    }
+    enemies
+}
+
+/// 7B01F0 follows route order, then organizations before buildings in
+/// view order. Each assignment needs its own copy of the assigned CV.
+fn hostile_list(c: &Ctx<'_, '_>, enemies: &Enemies, region: u32, depth: i32) -> Vec<Hostile> {
+    let mut out = Vec::new();
+    for r in c.regions.route_regions(region, depth.max(0) as u32) {
+        if let Some(list) = enemies.get(&r) {
+            out.extend_from_slice(&list.targets);
         }
     }
     out
@@ -530,7 +550,7 @@ pub(crate) fn guard_order(c: &Ctx<'_, '_>, o: OrgId, thing: Option<Unit>, region
 /// fight count (`7AEDE0`). The free take targets up to min, then max advantage;
 /// with none free the busy up to min. The rest hold the goal's region, and one
 /// standing outside it is told to guard again.
-fn defend_think(c: &Ctx<'_, '_>, player: &mut Player, region: u32, actors: &[usize], commands: &mut Vec<Command>) {
+fn defend_think(c: &Ctx<'_, '_>, enemies: &Enemies, player: &mut Player, region: u32, actors: &[usize], commands: &mut Vec<Command>) {
     let r = &c.ego.reactive;
     let mut free = Vec::new();
     let mut busy = Vec::new();
@@ -545,7 +565,7 @@ fn defend_think(c: &Ctx<'_, '_>, player: &mut Player, region: u32, actors: &[usi
             free.push(o);
         }
     }
-    let mut hostile = hostile_list(c, region, r.attack_distance);
+    let mut hostile = hostile_list(c, enemies, region, r.attack_distance);
     let own: f32 = free.iter().chain(busy.iter()).map(|&o| c.view.orgs[o].cv).sum();
     let foe: f32 = hostile.iter().map(|h| h.cv).sum();
     if foe != 0.0 && own / foe < r.min_attack_advantage {
@@ -653,7 +673,7 @@ fn artillery_target(
 
 /// 7B7D30 assigns nearby ground forces before retargeting the artillery.
 /// A settlement target comes last, as a move onto it.
-fn attack_think(c: &Ctx<'_, '_>, player: &mut Player, a: &Assignment, actors: &[usize], commands: &mut Vec<Command>) {
+fn attack_think(c: &Ctx<'_, '_>, enemies: &Enemies, player: &mut Player, a: &Assignment, actors: &[usize], commands: &mut Vec<Command>) {
     let r = &c.ego.reactive;
     let w = c.view.world;
     let me = c.view.kingdom;
@@ -690,7 +710,7 @@ fn attack_think(c: &Ctx<'_, '_>, player: &mut Player, a: &Assignment, actors: &[
         assign(c, player, &mut first, &mut near, r.max_attack_advantage, commands);
     }
     if !near.is_empty() || !bombarders.is_empty() {
-        hostile = hostile_list(c, a.region, r.attack_distance);
+        hostile = hostile_list(c, enemies, a.region, r.attack_distance);
     }
     if !near.is_empty() && !hostile.is_empty() {
         assign(c, player, &mut hostile, &mut near, r.min_attack_advantage, commands);
@@ -718,10 +738,11 @@ fn attack_think(c: &Ctx<'_, '_>, player: &mut Player, a: &Assignment, actors: &[
 /// `7BAFD0`: how a region stands for the player: 3 with a known hostile thing of
 /// value in it or next to it (`7BA740`), 1 while the hostile over the own
 /// influence is under threatened_region_influence_ratio (+8BC), else 2.
-fn region_class(c: &Ctx<'_, '_>, region: u32) -> usize {
-    let hop = c.regions.within(region, 1);
-    let hostile_in = |r: u32| c.view.orgs.iter().any(|h| c.view.hostile[h.owner] && h.cv > 0.0 && c.region_of(h.pos) == r) || c.view.buildings.iter().any(|b| b.owner.is_some_and(|o| c.view.hostile[o]) && b.cv > 0.0 && c.region_of(b.pos) == r);
-    if hop.iter().any(|&r| hostile_in(r)) {
+fn region_class(c: &Ctx<'_, '_>, enemies: &Enemies, region: u32) -> usize {
+    // A one-hop presence query needs neither a visited set nor a queue.
+    if std::iter::once(region).chain(c.regions.neighbors(region)).any(|r| {
+        c.regions.passable.get(r as usize) == Some(&true) && enemies.get(&r).is_some_and(|list| list.valued)
+    }) {
         return 3;
     }
     let own = c.inf.at(&c.inf.mobile, region, c.view.me) + c.inf.at(&c.inf.settlement, region, c.view.me);
@@ -737,7 +758,7 @@ fn region_class(c: &Ctx<'_, '_>, region: u32) -> usize {
 /// goal's type, DefaultFormation without a goal) and region class, or the
 /// stopped_formation (+91C) for one at rest with a stopped formation named. A
 /// formation it does not have (`4C1CC0`), or none, changes nothing.
-fn formations(c: &Ctx<'_, '_>, player: &Player, commands: &mut Vec<Command>) {
+fn formations(c: &Ctx<'_, '_>, enemies: &Enemies, player: &Player, commands: &mut Vec<Command>) {
     let w = c.view.world;
     // 7B4C50 marks +20 as each order is added, before 7B4FE0 and before
     // 7AD550 schedules the batch. An idle unit ordered to advance on this
@@ -758,7 +779,7 @@ fn formations(c: &Ctx<'_, '_>, player: &Player, commands: &mut Vec<Command>) {
             let kind = player.memory.assigned.get(&ov.id).and_then(response::kind);
             let list = kind.and_then(|k| c.ego.goal_formations.get(&k)).unwrap_or(&c.ego.default_formation);
             let region = c.region_of(ov.pos);
-            list[*classes.entry(region).or_insert_with(|| region_class(c, region)) - 1].as_deref()
+            list[*classes.entry(region).or_insert_with(|| region_class(c, enemies, region)) - 1].as_deref()
         } else {
             c.ego.stopped_formation.as_deref()
         };
@@ -803,9 +824,10 @@ pub fn think(view: &View<'_>, bound: &Bound, data: &AiData, regions: &Regions, i
         };
         groups.entry((phase, a.key)).or_insert_with(|| (a.clone(), Vec::new())).1.push(i);
     }
+    let enemies = enemies_by_region(&c);
     for ((_, key), (a, actors)) in &groups {
         if let Key::Defend(region) = key {
-            defend_think(&c, player, *region, actors, &mut commands);
+            defend_think(&c, &enemies, player, *region, actors, &mut commands);
         } else if matches!(key, Key::Attack(_)) {
             // 7B7D30 builds the goal's list head-first and reruns 7A5E10
             // after a recovering regiment was replenished. Health may have
@@ -824,7 +846,7 @@ pub fn think(view: &View<'_>, bound: &Bound, data: &AiData, regions: &Regions, i
                     continue;
                 }
             }
-            attack_think(&c, player, a, actors, &mut commands);
+            attack_think(&c, &enemies, player, a, actors, &mut commands);
         } else if let Key::Construct(_, def) = key {
             // 7B8540 excludes crews capable of building this definition
             // (7C13F0), leaving them on the construction order.
@@ -833,7 +855,7 @@ pub fn think(view: &View<'_>, bound: &Bound, data: &AiData, regions: &Regions, i
                     && !player.rai.recovering(c.view.orgs[i].id)
             }).collect();
             if !escorts.is_empty() {
-                defend_think(&c, player, a.region, &escorts, &mut commands);
+                defend_think(&c, &enemies, player, a.region, &escorts, &mut commands);
             }
         } else if let Key::Unpack(truck) = key {
             // 7B8800 (UNPACK): living escorts assigned to an unpack goal
@@ -849,13 +871,13 @@ pub fn think(view: &View<'_>, bound: &Bound, data: &AiData, regions: &Regions, i
                 })
                 .collect();
             if !escorts.is_empty() {
-                defend_think(&c, player, a.region, &escorts, &mut commands);
+                defend_think(&c, &enemies, player, a.region, &escorts, &mut commands);
             }
         }
     }
     stale_targets(&c, player);
     response::think(&c, player, &index, rng, &mut commands);
-    formations(&c, player, &mut commands);
+    formations(&c, &enemies, player, &mut commands);
     let profile = &data.profiles[player.profile];
     enqueue(player, data, c.now, r.reaction_time, profile.max_rai_commands, commands);
 }
@@ -1055,6 +1077,35 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn reactive_targets_use_route_then_roster_order_and_separate_threat_from_eligibility() {
+        let (mut w, _, inf, data, bound, _) = test_world_and_ai();
+        let regions = Regions::squares(&w.map, 8);
+        let a = regions.centers[0];
+        let b = regions.centers[1];
+        let city = regions.centers[63];
+        let building = Def { class: Some(DefClass::Building), targetable: true, ..Default::default() };
+        Arc::make_mut(&mut w.data).defs.extend([building.clone(), Def { city: true, ..building }]);
+        let (other, _) = spawn_org(&mut w, 3, 1, 1, b);
+        let structure = w.spawn_actor(4, Some(1), a.extend(0.), 0.);
+        let (first, _) = spawn_org(&mut w, 3, 1, 1, a);
+        spawn_org(&mut w, 3, 1, 0, a);
+        let (second, _) = spawn_org(&mut w, 3, 1, 1, a);
+        let city_id = w.spawn_actor(5, Some(1), city.extend(0.), 0.);
+        let mut view = View::build(&w, &bound, 0);
+        view.buildings.iter_mut().find(|x| x.id == city_id).unwrap().cv = 1.;
+        let c = Ctx { view: &view, bound: &bound, ego: &data.egos[0], regions: &regions, inf: &inf, now: 0. };
+        let enemies = enemies_by_region(&c);
+        let mut found = hostile_list(&c, &enemies, 0, 1);
+        assert_eq!(found.iter().map(|h| h.thing).collect::<Vec<_>>(),
+            [Unit::Org(first), Unit::Org(second), Unit::Actor(structure), Unit::Org(other)]);
+        found[0].assigned = 50.;
+        assert_eq!(hostile_list(&c, &enemies, 0, 0)[0].assigned, 0.);
+        assert!(hostile_list(&c, &enemies, 63, 0).is_empty());
+        assert_eq!(region_class(&c, &enemies, 62), 3);
+        assert_eq!(region_class(&c, &enemies, 61), 2);
+    }
+
+    #[test]
     fn formation_accounts_for_commands_issued_earlier_in_the_same_reaction() {
         let (mut w, regions, inf, mut data, bound, player) = test_world_and_ai();
         let def = &mut Arc::make_mut(&mut w.data).defs[3];
@@ -1070,10 +1121,11 @@ pub(super) mod tests {
         let view = View::build(&w, &bound, 0);
         let c = Ctx { view: &view, bound: &bound, ego, regions: &regions, inf: &inf, now: 0. };
         let mut commands = Vec::new();
-        formations(&c, &player, &mut commands);
+        let enemies = enemies_by_region(&c);
+        formations(&c, &enemies, &player, &mut commands);
         assert!(commands.is_empty());
         commands.push(Command::Follow { kingdom: 0, units: vec![Unit::Org(sender)], target });
-        formations(&c, &player, &mut commands);
+        formations(&c, &enemies, &player, &mut commands);
         assert!(matches!(&commands[..], [_, Command::SetFormation { orgs, formation: 1, .. }] if orgs == &[sender]));
     }
 
@@ -1316,8 +1368,9 @@ pub(super) mod tests {
         };
         player.rai.states.insert(gun, OrderState { region: Some(region), ..OrderState::new(StateKind::Defend) });
         let mut orders = Vec::new();
-        attack_think(&c, &mut player, &assignment, &[0], &mut orders);
-        attack_think(&c, &mut player, &assignment, &[0], &mut orders);
+        let enemies = enemies_by_region(&c);
+        attack_think(&c, &enemies, &mut player, &assignment, &[0], &mut orders);
+        attack_think(&c, &enemies, &mut player, &assignment, &[0], &mut orders);
         assert!(matches!(&orders[..], [Command::Attack { target, .. }] if *target == a), "{orders:?}");
         assert_eq!(player.rai.states[&gun].region, Some(region));
     }
@@ -1337,13 +1390,15 @@ pub(super) mod tests {
         let mut orders = Vec::new();
         view.orgs[0].routing = true;
         let c = Ctx { view: &view, bound: &bound, ego: &ai_data.egos[0], regions: &regions, inf: &inf, now: 0. };
-        attack_think(&c, &mut player, &assignment, &[0], &mut orders);
-        defend_think(&c, &mut player, region, &[0], &mut orders);
+        let enemies = enemies_by_region(&c);
+        attack_think(&c, &enemies, &mut player, &assignment, &[0], &mut orders);
+        defend_think(&c, &enemies, &mut player, region, &[0], &mut orders);
         assert!(orders.is_empty());
         assert!(!player.rai.states.contains_key(&gun));
         view.orgs[0].routing = false;
         let c = Ctx { view: &view, bound: &bound, ego: &ai_data.egos[0], regions: &regions, inf: &inf, now: 0. };
-        attack_think(&c, &mut player, &assignment, &[0], &mut orders);
+        let enemies = enemies_by_region(&c);
+        attack_think(&c, &enemies, &mut player, &assignment, &[0], &mut orders);
         assert!(!orders.is_empty());
     }
 

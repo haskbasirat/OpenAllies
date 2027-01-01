@@ -36,6 +36,7 @@ use super::*;
 use crate::ai::SaiRng;
 use crate::ai::value::Val;
 use aa_numeric::math;
+use std::cell::OnceCell;
 
 #[derive(Clone, Debug, Default)]
 pub struct SaiState {
@@ -70,6 +71,52 @@ pub struct PowerGoal {
     prepared: Option<Vec<PowerOrder>>,
 }
 
+/// Orders are fixed for a whole decision. Area queries can look up a
+/// narrow X interval, but must sum actors in kingdom and roster order.
+struct PowerCandidates {
+    ordered: Vec<(ActorId, Vec2)>,
+    by_x: OnceCell<Vec<(f32, usize)>>,
+}
+
+impl PowerCandidates {
+    fn within(&self, at: Vec2, radius: f32) -> Vec<ActorId> {
+        let r2 = f64::from(radius * radius);
+        let scan = || self.ordered.iter().filter_map(|&(id, pos)| {
+            (radius < 0.0 || squared(at, pos) <= r2).then_some(id)
+        }).collect();
+        if self.ordered.len() < 96 || radius < 0.0 || !r2.is_finite() || !at.is_finite() {
+            return scan();
+        }
+        let sorted = self.by_x.get_or_init(|| {
+            let mut entries: Vec<_> = self.ordered.iter().enumerate()
+                .filter_map(|(i, &(_, pos))| pos.x.is_finite().then_some((pos.x, i)))
+                .collect();
+            entries.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            entries
+        });
+        // The squared radius rounds to f32 before comparison. Use the
+        // exact same X difference and square as the final distance test.
+        // Computing at.x +/- radius in f32 could reject a boundary point.
+        let dx = |x: f32| f64::from(at.x) - f64::from(x);
+        let first = sorted.partition_point(|&(x, _)| {
+            let d = dx(x);
+            d > 0. && d * d > r2
+        });
+        let last = sorted.partition_point(|&(x, _)| {
+            let d = dx(x);
+            d >= 0. || d * d <= r2
+        });
+        if last - first >= self.ordered.len() / 2 {
+            return scan();
+        }
+        let mut hits: Vec<_> = sorted[first..last].iter()
+            .filter_map(|&(_, i)| (squared(at, self.ordered[i].1) <= r2).then_some(i))
+            .collect();
+        hits.sort_unstable();
+        hits.into_iter().map(|i| self.ordered[i].0).collect()
+    }
+}
+
 /// The evaluation context of one player's think.
 struct Eval<'a> {
     world: &'a World,
@@ -77,6 +124,10 @@ struct Eval<'a> {
     player: &'a crate::ai::Player,
     val: Option<&'a Val<'a, 'a, 'a>>,
     rng: &'a mut SaiRng,
+    // The world cannot change while this player scores general powers.
+    // Build each relation mask only on demand and drop it after the think.
+    candidates_by_mask: [OnceCell<PowerCandidates>; 8],
+    actor_values: OnceCell<Vec<OnceCell<f32>>>,
 }
 
 impl Eval<'_> {
@@ -90,25 +141,21 @@ impl Eval<'_> {
     /// `radius` of `at` (all with a negative radius), prepended.
     fn candidates(&self, friendly: bool, hostile: bool, owned: bool, at: Vec2, radius: f32) -> Vec<ActorId> {
         let w = self.world;
-        let mut out = Vec::new();
-        let r2 = f64::from(radius * radius);
-        for k in &w.kingdoms {
-            let kid = Some(k.id);
-            let take = (friendly && allied(w, Some(self.me), kid)) || (owned && k.id == self.me) || (hostile && enemy(w, Some(self.me), kid));
-            if !take {
-                continue;
+        let mask = usize::from(friendly) | (usize::from(hostile) << 1) | (usize::from(owned) << 2);
+        let candidates = self.candidates_by_mask[mask].get_or_init(|| {
+            let mut out = Vec::new();
+            for k in &w.kingdoms {
+                let kid = Some(k.id);
+                if (friendly && allied(w, Some(self.me), kid)) || (owned && k.id == self.me) || (hostile && enemy(w, Some(self.me), kid)) {
+                    // Prepending reverses the roster within each kingdom.
+                    out.extend(w.actors.iter().rev()
+                        .filter(|a| a.kingdom == kid && a.alive && !a.removed)
+                        .map(|a| (a.id, a.pos.truncate())));
+                }
             }
-            let mut list: Vec<ActorId> = w
-                .actors
-                .iter()
-                .filter(|a| a.kingdom == kid && a.alive && !a.removed)
-                .filter(|a| radius < 0.0 || squared(at, a.pos.truncate()) <= r2)
-                .map(|a| a.id)
-                .collect();
-            list.reverse();
-            out.extend(list);
-        }
-        out
+            PowerCandidates { ordered: out, by_x: OnceCell::new() }
+        });
+        candidates.within(at, radius)
     }
 
     /// `4A6A70`: must_be_friendly (owner +138 me), must_be_enemy (owner
@@ -141,9 +188,12 @@ impl Eval<'_> {
     /// `4AC240` (definition, owner, 1, 0, 0, 1, actor).
     fn value(&self, a: ActorId) -> f32 {
         let Some(val) = self.val else { return 0.0 };
-        let x = &self.world.actors[a as usize];
-        let mobile = self.world.data.def(x.def).speed_max > 0.0;
-        val.actor_value(x.def, x.kingdom, self.cv(a), mobile, x.pos.truncate(), false)
+        let values = self.actor_values.get_or_init(|| vec![OnceCell::new(); self.world.actors.len()]);
+        *values[a as usize].get_or_init(|| {
+            let x = &self.world.actors[a as usize];
+            let mobile = self.world.data.def(x.def).speed_max > 0.0;
+            val.actor_value(x.def, x.kingdom, self.cv(a), mobile, x.pos.truncate(), false)
+        })
     }
 
     /// `4A8030` (CV) / `4ACFA0` (ActorValue): NEAR_ACTOR sums the considered
@@ -342,6 +392,9 @@ impl Eval<'_> {
         let mut best = 0.0f32;
         let mut place = None;
         let summon = op.summon().and_then(|s| self.world.data.find(&s.object));
+        // A general scores many candidate points in the same immutable
+        // world. Share one ordered snapshot across all their ring searches.
+        let blockers = OnceCell::<Vec<SpotBlocker>>::new();
         let [width, height] = map_extent(self.world);
         for a in self.candidates(r.friendly, r.enemy, r.owned, Vec2::splat(-1.0), -1.0) {
             if !crate::ai::view::knows(self.world, a, self.me) || !alive(self.world, OpTarget::Actor(a)) {
@@ -363,10 +416,11 @@ impl Eval<'_> {
                 let distance = unit(self.draw()) * f64::from(pc.radius);
                 let y_offset = (f64::from(dy) * distance) as f32;
                 let mut at = Vec2::new((distance * f64::from(dx) + f64::from(origin.x)) as f32, (f64::from(y_offset) + f64::from(origin.y)) as f32);
-                if let Some(def) = summon
-                    && !open_position_within(self.world, def, &mut at, actor_radius + actor_radius)
-                {
-                    continue;
+                if let Some(def) = summon {
+                    let list = blockers.get_or_init(|| spot_blockers(self.world).collect());
+                    if !open_position_within(self.world, def, &mut at, actor_radius + actor_radius, Some(list)) {
+                        continue;
+                    }
                 }
                 if !(at.x >= 0.0 && at.x < width && at.y >= 0.0 && at.y < height) {
                     continue;
@@ -505,7 +559,10 @@ fn plan(world: &World, player: &crate::ai::Player, ego: &crate::ai::data::Ego, v
     if let Some(start) = start && let Some(suffix) = list.get_mut(start..) {
         ping_pong(suffix, rng);
     }
-    let mut eval = Eval { world, me: player.kingdom, player, val, rng };
+    let mut eval = Eval {
+        world, me: player.kingdom, player, val, rng,
+        candidates_by_mask: Default::default(), actor_values: OnceCell::new(),
+    };
     let orders = decide(&mut eval, general, &list, c.experience);
     let first_flagged = orders.first().and_then(|(a, _, _)| list.iter().position(|(id, _)| id == a));
     PowerGoal { owner, order: list.iter().map(|(a, _)| *a).collect(), first_flagged, prepared: Some(orders) }
@@ -597,6 +654,117 @@ fn standalone(world: &World, pi: usize, me: KingdomId, ego: &crate::ai::data::Eg
         _ => None,
     };
     plan(world, player, ego, valuation, rng)
+}
+
+#[test]
+fn summon_snapshot_keeps_exact_contacts_and_first_free_ring_point() {
+    use crate::data::Def;
+    let circle = Def {
+        health: 10., blocking: true, blocking_shape: Some("circle".into()),
+        blocking_size: Some([1., 1.]), ..Default::default()
+    };
+    let rect = Def { blocking_shape: Some("Box".into()), blocking_size: Some([4., 2.]), ..circle.clone() };
+    let data = GameData { defs: vec![circle, rect], ..Default::default() };
+    let mut map = crate::map::GameMap { width: 32, height: 32, cell_size: 1., flags: vec![0; 1024], ..Default::default() };
+    map.flags[24 * 32 + 24] = crate::map::BLOCKED;
+    let mut world = World::empty(data.into(), map.into(), 1);
+    for (def, x) in [(0, 8.), (1, 18.), (0, 27.), (1, 4.)] {
+        world.spawn_actor_no_overlaps(def, None, Vec2::new(x, 10.).extend(0.), 0.);
+    }
+    world.actors[2].alive = false;
+    world.actors[3].removed = true;
+    let blockers: Vec<_> = spot_blockers(&world).collect();
+    assert_eq!(blockers.len(), 2);
+    for (x, expected) in [(4., true), (8., false), (10., true), (15., true), (16., false), (21., true), (27., true)] {
+        assert_eq!(spot_open_in(&world, 0, Vec2::new(x, 10.), Some(&blockers)), expected);
+    }
+    for def in [0, 1] {
+        for x in 0..32 {
+            for y in [0., 9.5, 10., 11., 24., 31.] {
+                let mut live = Vec2::new(x as f32, y);
+                let mut cached = live;
+                let found = open_position_within(&world, def, &mut live, 5., None);
+                assert_eq!(open_position_within(&world, def, &mut cached, 5., Some(&blockers)), found);
+                assert_eq!(cached.to_array().map(f32::to_bits), live.to_array().map(f32::to_bits));
+            }
+        }
+    }
+}
+
+#[test]
+fn indexed_area_queries_match_roster_order_at_float_boundaries() {
+    let mut ordered = vec![
+        (1008, Vec2::new(3., 4.)),
+        (1001, Vec2::new(-5., 0.)),
+        (1007, Vec2::new(-0., 0.)),
+        (1003, Vec2::ZERO),
+        (1006, Vec2::new(5., 0.)),
+        (1002, Vec2::new(f32::from_bits(5f32.to_bits() + 1), 0.)),
+        (1010, Vec2::new(f32::NAN, 0.)),
+        (1011, Vec2::new(2., f32::INFINITY)),
+        (1012, Vec2::new(f32::NEG_INFINITY, 0.)),
+    ];
+    // The roster position, actor ID and sorted X need not agree.
+    ordered.extend((0..751u32).map(|i| {
+        (750 - i, Vec2::new((37 * i % 523) as f32 - 260., (71 * i % 29) as f32 - 13.))
+    }));
+    let index = PowerCandidates { ordered, by_x: OnceCell::new() };
+    for at in [Vec2::ZERO, Vec2::new(71., 4.), Vec2::new(-112.25, 0.5), Vec2::splat(f32::NAN)] {
+        for radius in [-1., -0., 0., 0.25, 5., 30., 700., f32::MAX, f32::INFINITY, f32::NAN] {
+            let expected: Vec<_> = index.ordered.iter().filter_map(|&(id, pos)| {
+                (radius < 0. || squared(at, pos) <= f64::from(radius * radius)).then_some(id)
+            }).collect();
+            assert_eq!(index.within(at, radius), expected, "{at:?} {radius}");
+        }
+    }
+    assert!(index.by_x.get().is_some());
+}
+
+#[test]
+fn cached_power_candidates_keep_order_radius_and_random_stream() {
+    let data = GameData { defs: vec![crate::data::Def { health: 10., ..Default::default() }], ..Default::default() };
+    let map = crate::map::GameMap { width: 32, height: 32, cell_size: 1., flags: vec![0; 1024], ..Default::default() };
+    let mut world = World::empty(data.into(), map.into(), 1);
+    for (id, team) in [(0, 0), (1, 1), (2, 0)] {
+        world.kingdoms.push(crate::world::Kingdom {
+            id, team, name: format!("k{id}"), nation: "rus".into(), color: [0; 3],
+            controller: crate::world::Controller::Human, stockpile: [0.; 3], income: [0.; 3],
+            unit_limit: 0., units_used: 0., defeated: false, independent: false,
+        });
+    }
+    for (i, owner) in [Some(0), Some(1), Some(2), None, Some(1), Some(0), Some(1), Some(2)].into_iter().enumerate() {
+        let pos = Vec2::new(10. + i as f32, 10.);
+        world.spawn_actor_no_overlaps(0, owner, pos.extend(0.), 0.);
+    }
+    world.actors[1].alive = false;
+    world.actors[5].removed = true;
+    let player = crate::ai::Player::default();
+    let mut rng = SaiRng::from_seed(123);
+    let original = rng.state;
+    let eval = Eval {
+        world: &world, me: 0, player: &player, val: None, rng: &mut rng,
+        candidates_by_mask: Default::default(), actor_values: OnceCell::new(),
+    };
+    for mask in 0..8 {
+        let (friendly, hostile, owned) = (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0);
+        for radius in [-1f32, 0., 2., 3., 20., f32::NAN] {
+            let at = Vec2::new(14., 10.);
+            let mut expected = Vec::new();
+            for k in &world.kingdoms {
+                let kid = Some(k.id);
+                if (friendly && allied(&world, Some(0), kid)) || (owned && k.id == 0) || (hostile && enemy(&world, Some(0), kid)) {
+                    let mut list: Vec<_> = world.actors.iter()
+                        .filter(|a| a.kingdom == kid && a.alive && !a.removed)
+                        .filter(|a| radius < 0. || squared(at, a.pos.truncate()) <= f64::from(radius * radius))
+                        .map(|a| a.id).collect();
+                    list.reverse();
+                    expected.extend(list);
+                }
+            }
+            assert_eq!(eval.candidates(friendly, hostile, owned, at, radius), expected);
+        }
+    }
+    assert_eq!(eval.rng.state, original);
 }
 
 /// 7C3A60: in priority order, while experience covers the cost.

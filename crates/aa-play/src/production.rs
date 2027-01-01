@@ -434,6 +434,30 @@ fn matching_technologies<'a>(
         .flat_map(|p| p.modifiers.iter())
 }
 
+// Most technologies don't affect the attribute a unit just requested.
+// Test applicability only once a matching modifier actually exists.
+// Keep technology, handicap and modifier order, including repeated amounts.
+fn multipliers<'a>(
+    world: &'a World, kingdom: KingdomId, own: &'a [String], inherited: &'a [String], attr: &'a str,
+) -> impl Iterator<Item = f32> + 'a {
+    let k = world.books.kingdom(kingdom);
+    k.map_or(&[][..], |k| k.technologies.as_slice()).iter()
+        .chain(k.and_then(|k| k.handicap.as_ref()))
+        .filter_map(move |name| world.data.property(name))
+        .flat_map(move |p| {
+            let mut applies = None;
+            p.modifiers.iter().filter_map(move |m| {
+                if m.kind != "MULTIPLY" || m.attribute.as_deref().is_none_or(|id| !id.eq_ignore_ascii_case(attr)) {
+                    return None;
+                }
+                let ok = *applies.get_or_insert_with(|| p.required_properties.iter().all(|r| {
+                    own.iter().chain(inherited).any(|q| q.eq_ignore_ascii_case(r))
+                }));
+                ok.then_some(m.amount)
+            })
+        })
+}
+
 /// 502A70 MULTIPLY aggregation for one attribute: 1 + sum (cost attributes
 /// STRUCTURE_COST/RECRUIT_COST negate the amounts, 4FED70), floored at
 /// ModifierAttributeClampMultiply.
@@ -447,9 +471,8 @@ pub(crate) fn multiply_factor_with_inherited(
     world: &World, kingdom: KingdomId, properties: &[String], inherited: &[String], attribute: &str,
 ) -> f32 {
     let negate = attribute.eq_ignore_ascii_case("RECRUIT_COST") || attribute.eq_ignore_ascii_case("STRUCTURE_COST");
-    let sum: f32 = matching_technologies(world, kingdom, properties, inherited)
-        .filter(|m| m.kind == "MULTIPLY" && m.attribute.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(attribute)))
-        .map(|m| if negate { -m.amount } else { m.amount })
+    let sum: f32 = multipliers(world, kingdom, properties, inherited, attribute)
+        .map(|amount| if negate { -amount } else { amount })
         .sum();
     let clamp = world.data.rule_ci("ModifierAttributeClampMultiply").unwrap_or(0.05);
     (1.0 + sum).max(clamp)
@@ -460,10 +483,7 @@ pub(crate) fn multiply_factor_with_inherited(
 /// any experience level amount, floored at ModifierAttributeClampMultiply).
 pub fn health_amount(world: &World, kingdom: Option<KingdomId>, def: DefId) -> f32 {
     let Some(k) = kingdom else { return 0.0 };
-    technology_modifiers(world, k, &world.data.def(def).properties)
-        .filter(|m| m.kind == "MULTIPLY" && m.attribute.as_deref().is_some_and(|a| a.eq_ignore_ascii_case("HEALTH")))
-        .map(|m| m.amount)
-        .sum()
+    multipliers(world, k, &world.data.def(def).properties, &[], "HEALTH").sum()
 }
 
 /// Maximum health of an actor of `def` owned by `kingdom` (handicap and
@@ -1006,14 +1026,18 @@ pub(crate) fn stop_on_death(world: &mut World, building: ActorId) {
 
 /// Non-combat removals and owner changes can bypass corpse decay. Clean
 /// their queues before the update's queue-0 deliveries.
+pub(crate) fn lost_queue_owner(world: &World, id: ActorId) -> bool {
+    let a = &world.actors[id as usize];
+    a.removed || a.kingdom.is_none() || (!a.alive && world.combat.actor(id).is_none_or(|s| s.died_at.is_none()))
+}
+
 pub fn sweep(world: &mut World) {
     let n = world.books.actors.len().min(world.actors.len());
     for id in 0..n as ActorId {
         if world.books.actors[id as usize].queue.items.is_empty() {
             continue;
         }
-        let a = &world.actors[id as usize];
-        if a.removed || a.kingdom.is_none() || (!a.alive && world.combat.actor(id).is_none_or(|s| s.died_at.is_none())) {
+        if lost_queue_owner(world, id) {
             cancel_all(world, id);
         }
     }
@@ -1049,6 +1073,34 @@ pub fn process(world: &mut World, building: ActorId) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attribute_filter_keeps_requirements_and_exact_modification_order() {
+        use crate::data::{GameData, Modifier, PropertyDef};
+        let mut data = GameData::default();
+        for (i, name) in ["fast", "slow", "handicap"].iter().enumerate() {
+            let modifier = |attr: &str, amount| Modifier {
+                kind: "MULTIPLY".into(), attribute: Some(attr.into()), amount, ..Default::default()
+            };
+            data.properties.insert(name.to_string(), PropertyDef {
+                required_properties: vec!["tank".into(), "formation".into()],
+                modifiers: vec![modifier("other", 9.), modifier("Speed", i as f32), modifier("speed", -0.1)],
+                ..Default::default()
+            });
+        }
+        let mut world = World::empty(data.into(), Default::default(), 1);
+        let k = world.books.kingdom_mut(0, 0);
+        k.technologies = vec!["slow".into(), "FAST".into(), "missing".into()];
+        k.handicap = Some("Handicap".into());
+        let own = vec!["Tank".into()];
+        for inherited in [vec![], vec!["FORMATION".into()]] {
+            let reference: Vec<_> = matching_technologies(&world, 0, &own, &inherited)
+                .filter(|m| m.kind == "MULTIPLY" && m.attribute.as_deref().is_some_and(|a| a.eq_ignore_ascii_case("speed")))
+                .map(|m| m.amount.to_bits()).collect();
+            let actual: Vec<_> = multipliers(&world, 0, &own, &inherited, "SPEED").map(f32::to_bits).collect();
+            assert_eq!(actual, reference);
+        }
+    }
 
     #[test]
     fn field_recruit_uses_the_exhausted_regiments_control_radius() {

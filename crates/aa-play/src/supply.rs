@@ -214,8 +214,9 @@ pub fn flood_tiles(map: &crate::map::GameMap, sx: i32, sy: i32, radius: f32) -> 
 /// order.
 pub fn publish_zone_tiles(world: &mut World) {
     let Some(e) = world.fog.engine.as_ref() else { return };
-    let tiles = world.books.zones.iter().map(|z| e.supply_tiles.get(&z.provider).cloned().unwrap_or_default()).collect();
-    world.books.zone_tiles = tiles;
+    let tiles = &mut world.books.zone_tiles;
+    tiles.clear();
+    tiles.extend(world.books.zones.iter().map(|z| e.supply_tiles.get(&z.provider).cloned().unwrap_or_default()));
 }
 
 /// The native key of a thing (the aa-zones key: actor `i` -> `i + 1`,
@@ -336,6 +337,10 @@ fn definition(d: &crate::data::Def) -> SupplyDefinition {
 /// The native supply fields of one thing from the battle world and the zone
 /// engine; None when it is not in the GTID table any more.
 fn snapshot(world: &World, e: Option<&Engine>, key: Key) -> Option<SupplyActor> {
+    snapshot_for(world, e, key, true)
+}
+
+fn snapshot_for(world: &World, e: Option<&Engine>, key: Key, ticking: bool) -> Option<SupplyActor> {
     let has = |d: &crate::data::Def, bit: u32| d.components & (1 << bit) != 0;
     match key {
         Key::Actor(a) => {
@@ -349,8 +354,10 @@ fn snapshot(world: &World, e: Option<&Engine>, key: Key) -> Option<SupplyActor> 
                 }
             };
             set(STATE_OUT_OF_SUPPLY, b.is_some_and(|b| b.out_of_supply));
-            // 0x4D6660
-            set(STATE_UNDER_SIEGE, under_siege(world, a));
+            // Only provides_supply on the ticking supplier reads state 20.
+            // Relay traversal reads the out-of-supply bit and link, never
+            // a provider's guard zone or recent damage record.
+            set(STATE_UNDER_SIEGE, ticking && d.has_supply && under_siege(world, a));
             // +0x100 bit 21: placed by BuildActor (an unpacking building is
             // bit 26, the film's st 0x4001000)
             set(STATE_CONSTRUCTION, b.is_some_and(|b| b.constructing));
@@ -440,12 +447,16 @@ fn large(world: &World, engine: Option<&Engine>, raw: u32) -> bool {
 }
 
 /// The supply port's world (aa-economy `SupplyWorld`) over the battle: the
-/// native fields of the ticking thing and of every supplier, the zone
+/// native fields of the ticking thing and any suppliers it visits, the zone
 /// engine for the tile queries and the supply zone, and the SVars.
 struct Binding<'a> {
     w: &'a World,
     e: Option<&'a mut Engine>,
-    store: BTreeMap<u32, SupplyActor>,
+    /// Most deliveries need just this row and sometimes its regiment.
+    /// Reserve the allocating map for actual relay searches.
+    ticking: Option<SupplyActor>,
+    regiment: Option<SupplyActor>,
+    providers: BTreeMap<u32, SupplyActor>,
     /// `Some(a)` while `MapRestore` (`0x4FC600`, `0x5A3031..0x5A311A`) runs
     /// `SupplyComponent::InitExisting` (`0x58B0E0 -> 0x58AE10(0.0)`) on actor `a`:
     /// `0x4F0460` returns true (preserving the loaded relay link) and only actors
@@ -456,47 +467,65 @@ struct Binding<'a> {
 }
 
 impl<'a> Binding<'a> {
-    /// Only a relay's Tick reads other suppliers (the search and 0x58ADB0);
-    /// everything else asks about the ticking thing and its organization.
-    fn new(w: &'a World, e: Option<&'a mut Engine>, ticking: Key, loading_upto: Option<ActorId>) -> Self {
-        let mut store = BTreeMap::new();
-        {
-            let er = e.as_deref();
-            let mut keys = vec![ticking];
-            if let Key::Actor(a) = ticking
-                && let Some(x) = w.actors.get(a as usize)
-            {
-                if let Some(o) = x.org {
-                    keys.push(Key::Org(o));
-                }
-                let d = w.data.def(x.def);
-                if d.has_supply && d.supply_relay {
-                    if let Some(engine) = er
-                        && engine.parts.actors.len() == w.actors.len()
-                    {
-                        keys.extend(
-                            engine
-                                .parts
-                                .supply_actors
-                                .iter()
-                                .copied()
-                                .filter(|&id| w.actors[id as usize].on_map())
-                                .map(Key::Actor),
-                        );
-                    } else {
-                        keys.extend(w.actors.iter().filter(|x| x.on_map() && w.data.def(x.def).has_supply).map(|x| Key::Actor(x.id)));
-                    }
-                }
-            }
-            for k in keys {
-                if !store.contains_key(&raw(k))
-                    && let Some(s) = snapshot(w, er, k)
-                {
-                    store.insert(raw(k), s);
-                }
-            }
+    /// Only a relay search needs other suppliers. Their snapshots are taken
+    /// on demand from the same immutable world during relay_candidates.
+    fn new(w: &'a World, e: Option<&'a mut Engine>, key: Key, loading_upto: Option<ActorId>) -> Self {
+        let ticking = snapshot(w, e.as_deref(), key);
+        let regiment = match key {
+            Key::Actor(a) => w.actors.get(a as usize).and_then(|x| x.org)
+                .and_then(|o| snapshot(w, e.as_deref(), Key::Org(o))),
+            Key::Org(_) => None,
+        };
+        Binding { w, e, ticking, regiment, providers: BTreeMap::new(), loading_upto, stop: false }
+    }
+
+    #[inline]
+    fn row(&self, id: u32) -> Option<&SupplyActor> {
+        self.ticking.as_ref().filter(|s| s.gtid == id)
+            .or_else(|| self.regiment.as_ref().filter(|s| s.gtid == id))
+            .or_else(|| self.providers.get(&id))
+    }
+
+    #[inline]
+    fn row_mut(&mut self, id: u32) -> Option<&mut SupplyActor> {
+        if let Some(s) = self.ticking.as_mut().filter(|s| s.gtid == id) {
+            return Some(s);
         }
-        Binding { w, e, store, loading_upto, stop: false }
+        if let Some(s) = self.regiment.as_mut().filter(|s| s.gtid == id) {
+            return Some(s);
+        }
+        self.providers.get_mut(&id)
+    }
+
+    /// Include the complete relay chain, even when intermediate suppliers
+    /// are outside the candidate's tile. A repeated id ends the copy only:
+    /// the supply rules still resolve the links and report cycles themselves.
+    fn include_chain(&mut self, mut a: ActorId) {
+        loop {
+            let key = Key::Actor(a);
+            // A relay loop may return to the ticking row. Its component
+            // can already have been modified by the current delivery.
+            if self.ticking.as_ref().is_some_and(|s| s.gtid == raw(key)) {
+                return;
+            }
+            let std::collections::btree_map::Entry::Vacant(entry) = self.providers.entry(raw(key)) else { return };
+            let engine = self.e.as_deref();
+            // grow appends ids in order and removals retain that order.
+            let listed = match engine {
+                Some(e) if e.parts.actors.len() == self.w.actors.len() => e.parts.supply_actors.binary_search(&a).is_ok(),
+                _ => self.w.actors.get(a as usize).is_some_and(|x| self.w.data.def(x.def).has_supply),
+            };
+            if !listed {
+                return;
+            }
+            let Some(s) = snapshot_for(self.w, engine, key, false) else { return };
+            let s = entry.insert(s);
+            if !s.definition.relay {
+                return;
+            }
+            let Some(Key::Actor(next)) = s.supply.as_ref().and_then(|c| key_of(c.relay)) else { return };
+            a = next;
+        }
     }
 }
 
@@ -506,10 +535,10 @@ fn missing(actor: u32) -> EconomyError {
 
 impl SupplyWorld for Binding<'_> {
     fn actor(&self, actor: u32) -> Result<&SupplyActor, EconomyError> {
-        self.store.get(&actor).ok_or_else(|| missing(actor))
+        self.row(actor).ok_or_else(|| missing(actor))
     }
     fn actor_mut(&mut self, actor: u32) -> Result<&mut SupplyActor, EconomyError> {
-        self.store.get_mut(&actor).ok_or_else(|| missing(actor))
+        self.row_mut(actor).ok_or_else(|| missing(actor))
     }
     fn resolve(&self, gtid: u32) -> Option<u32> {
         // 0xB364C0: still in the GTID table (a dead thing until it is removed).
@@ -569,7 +598,11 @@ impl SupplyWorld for Binding<'_> {
         let (Some(e), Some(Key::Actor(a))) = (self.e.as_deref_mut(), key_of(actor)) else { return Ok(Vec::new()) };
         let list = e.supply_candidates(w, a, kingdom, large);
         // A provider can have died before its own periodic zone cleanup.
-        Ok(list.into_iter().filter(|&c| live(w, c)).map(|c| raw(Key::Actor(c))).filter(|c| self.store.contains_key(c)).collect())
+        Ok(list.into_iter().filter(|&c| live(w, c)).filter_map(|c| {
+            self.include_chain(c);
+            let id = raw(Key::Actor(c));
+            self.row(id).is_some().then_some(id)
+        }).collect())
     }
     fn set_state(&mut self, actor: u32, state: u32, enabled: bool) -> Result<(), EconomyError> {
         let a = self.actor_mut(actor)?;
@@ -600,7 +633,7 @@ impl SupplyWorld for Binding<'_> {
         if let (Some(e), Some(Key::Actor(a))) = (self.e.as_deref_mut(), key_of(actor)) {
             e.supply_release(w, a);
             let z = e.supply_zone(a).map(|z| F32Bits(z.radius_bits));
-            if let Some(s) = self.store.get_mut(&actor) {
+            if let Some(s) = self.row_mut(actor) {
                 s.zone_word8 = z;
             }
         }
@@ -611,7 +644,7 @@ impl SupplyWorld for Binding<'_> {
         if let (Some(e), Some(Key::Actor(a))) = (self.e.as_deref_mut(), key_of(actor)) {
             e.supply_place(w, a, [position[0].0, position[1].0], radius.0);
             let z = e.supply_zone(a).map(|z| F32Bits(z.radius_bits));
-            if let Some(s) = self.store.get_mut(&actor) {
+            if let Some(s) = self.row_mut(actor) {
                 s.zone_word8 = z;
             }
         }
@@ -676,15 +709,15 @@ fn run_inner(world: &mut World, key: Key, loading_upto: Option<ActorId>, f: impl
         e.observe_update(world);
         e.observe_key(world, key);
     }
-    let (store, stop, failed) = {
+    let (ticking, stop, failed) = {
         let mut b = Binding::new(world, engine.as_mut(), key, loading_upto);
         let failed = f(&mut b, raw(key)).err();
-        (b.store, b.stop, failed)
+        (b.ticking, b.stop, failed)
     };
     if let Some(err) = failed {
         refused(engine.as_mut(), &err);
     }
-    if let Some(s) = store.get(&raw(key)) {
+    if let Some(s) = ticking.as_ref() {
         write_back(world, engine.as_mut(), key, s);
     }
     if let Some(e) = engine {
@@ -867,9 +900,9 @@ fn publish_zones(world: &mut World) {
     };
     let tiles_changed = e.refresh_supply_tiles();
     let use_index = e.parts.actors.len() == world.actors.len();
-    let mut same = !tiles_changed && world.books.zone_tiles.len() == world.books.zones.len();
-    let mut matched = 0usize;
-    if use_index {
+    if use_index && !tiles_changed && world.books.zone_tiles.len() == world.books.zones.len() {
+        let mut matched = 0usize;
+        let mut same = true;
         for &a in &e.parts.supply_actors {
             let x = &world.actors[a as usize];
             if !x.on_map() {
@@ -877,26 +910,25 @@ fn publish_zones(world: &mut World) {
             }
             let (Some(z), Some(k)) = (e.supply_zone(a).filter(|z| z.active()), x.kingdom) else { continue };
             let next = SupplyZone { provider: a, kingdom: k, centre: x.pos.truncate(), radius: f32::from_bits(z.radius_bits) };
-            if same {
-                if let Some(prev) = world.books.zones.get(matched)
-                    && prev.provider == next.provider
-                    && prev.kingdom == next.kingdom
-                    && prev.centre == next.centre
-                    && prev.radius.to_bits() == next.radius.to_bits()
-                {
-                    matched += 1;
-                    continue;
-                }
-                same = false;
-                break;
+            if let Some(prev) = world.books.zones.get(matched)
+                && prev.provider == next.provider
+                && prev.kingdom == next.kingdom
+                && prev.centre == next.centre
+                && prev.radius.to_bits() == next.radius.to_bits()
+            {
+                matched += 1;
+                continue;
             }
+            same = false;
+            break;
         }
         if same && matched == world.books.zones.len() {
             world.fog.engine = Some(e);
             return;
         }
     }
-    let mut zones = Vec::new();
+    let mut zones = std::mem::take(&mut world.books.zones);
+    zones.clear();
     if use_index {
         for &a in &e.parts.supply_actors {
             let x = &world.actors[a as usize];
@@ -995,21 +1027,33 @@ fn tick_inner(world: &mut World, loading: bool) {
 /// name the actor, and the zone keys are identities only, so the swap has to
 /// reach them.
 fn relay_links_follow_the_swap(world: &mut World) {
-    let swaps: Vec<(ActorId, ActorId)> = world
-        .books
-        .notices
-        .iter()
-        .filter_map(|n| match n {
-            crate::books::Notice::Replaced { old, new } => Some((*old, *new)),
-            _ => None,
-        })
-        .collect();
-    for (old, new) in swaps {
-        for b in world.books.actors.iter_mut() {
-            if b.supply_relay == Some(old) {
+    // Notices stay in the battle log. Compose the substitutions backwards
+    // so a link follows exactly the replacements *after* its own, including
+    // chains and repeated ids, with just one pass over the actor books.
+    // Only keyed reads occur here. Notice order, including repeated swaps,
+    // is fixed by the reverse walk and never by the table's iteration order.
+    let mut swaps = std::collections::HashMap::<ActorId, ActorId, aa_zones::set::FxBuild>::default();
+    for n in world.books.notices.iter().rev() {
+        if let crate::books::Notice::Replaced { old, new } = n {
+            let end = swaps.get(new).copied().unwrap_or(*new);
+            swaps.insert(*old, end);
+        }
+    }
+    if swaps.is_empty() {
+        return;
+    }
+    use rayon::prelude::*;
+    let apply = |books: &mut [crate::books::ActorBooks]| {
+        for b in books {
+            if let Some(old) = b.supply_relay && let Some(&new) = swaps.get(&old) {
                 b.supply_relay = Some(new);
             }
         }
+    };
+    if world.books.actors.len() >= 4096 && rayon::current_num_threads() > 1 {
+        world.books.actors.par_chunks_mut(2048).for_each(apply);
+    } else {
+        apply(&mut world.books.actors);
     }
 }
 
@@ -1066,12 +1110,16 @@ fn update_control_zone(world: &mut World, o: OrgId) {
 /// upkeep; then behind the 0x579110 gate the regeneration 0x57B5A0 of one
 /// slot.
 pub fn org_maintenance(world: &mut World, o: OrgId, elapsed: f32) {
+    org_maintenance_in(world, o, elapsed, None);
+}
+
+pub(crate) fn org_maintenance_in(world: &mut World, o: OrgId, elapsed: f32, roster: Option<&crate::scheduler::MaintenanceActors>) {
     if !world.orgs.get(o as usize).is_some_and(|x| x.alive) {
         return;
     }
     // 0x57C8E9 -> 0x4D7DA0: update actor state `targeted` (and member speed caps) on Queue 1 tick.
     crate::movement::update_org_targeted(world, o);
-    crate::morale::maintenance_delivery(world, o, elapsed);
+    crate::morale::maintenance_delivery(world, o, elapsed, roster);
     if !world.orgs.get(o as usize).is_some_and(|x| x.alive) {
         return;
     }
@@ -1565,9 +1613,7 @@ fn regenerate(world: &mut World, o: OrgId, dt: f32) {
         let shortage = world.books.kingdom(org.kingdom).map_or(0.0, |k| k.shortage_ratio);
         let factor = if shortage > 0.0 { 1.0 - shortage } else { 1.0 };
         let slots = def.slots.len();
-        let member_at = |slot: usize| {
-            org.members.iter().copied().find(|&m| live(world, m) && world.actors[m as usize].slot == Some(slot as u16))
-        };
+        let member_at = crate::combat::live_slots(world, org, crate::combat::SlotLookup::Assigned);
         // 5617C0 against Body +14, the actual maximum (handicap, technology
         // and experience HEALTH modifiers).
         let damaged = |m: ActorId| world.actors[m as usize].health < member_max_health(world, m);
@@ -1641,6 +1687,102 @@ mod tests {
     use crate::map::GameMap;
     use glam::Vec3;
     use std::sync::Arc;
+
+    #[test]
+    fn relay_replacements_follow_the_original_notice_order() {
+        let mut world = World::empty(Default::default(), Default::default(), 1);
+        for a in 0..7 {
+            world.books.actor_mut(a).supply_relay = (a < 6).then_some(a);
+        }
+        // Include a partial final chunk and both sides of a worker boundary.
+        for id in [2047, 2048, 4097] {
+            world.books.actor_mut(id).supply_relay = Some(1);
+        }
+        // Includes a repeated source, a cycle, and a link to an earlier source.
+        let swaps = [(0, 1), (1, 2), (0, 3), (2, 4), (4, 2), (5, 0)];
+        for (old, new) in swaps {
+            world.books.notices.push(crate::books::Notice::Replaced { old, new });
+        }
+        let mut expected: Vec<_> = world.books.actors.iter().map(|b| b.supply_relay).collect();
+        for _ in 0..2 {
+            for (old, new) in swaps {
+                for link in &mut expected {
+                    if *link == Some(old) {
+                        *link = Some(new);
+                    }
+                }
+            }
+            relay_links_follow_the_swap(&mut world);
+            assert_eq!(world.books.actors.iter().map(|b| b.supply_relay).collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn relay_search_follows_only_reachable_suppliers_and_preserves_cycle_errors() {
+        let relay = Def { health: 100., has_supply: true, supply_relay: true, ..Default::default() };
+        let source = Def { supply_relay: false, ..relay.clone() };
+        let data = GameData { defs: vec![relay, source], ..Default::default() };
+        let mut world = World::empty(data.into(), Default::default(), 1);
+        for def in [0, 0, 0, 1, 1] {
+            world.spawn_actor_no_overlaps(def, None, Vec3::ZERO, 0.);
+        }
+        world.books.actor_mut(1).supply_relay = Some(2);
+        world.books.actor_mut(2).supply_relay = Some(3);
+        let mut b = Binding::new(&world, None, Key::Actor(0), None);
+        assert!(b.ticking.is_some() && b.regiment.is_none() && b.providers.is_empty());
+        b.include_chain(1);
+        assert!(native::relay_reaches_source(&b, raw(Key::Actor(1))).unwrap());
+        assert!(b.row(raw(Key::Actor(4))).is_none());
+
+        world.books.actor_mut(2).supply_relay = Some(1);
+        let mut b = Binding::new(&world, None, Key::Actor(0), None);
+        b.include_chain(1);
+        assert!(native::relay_reaches_source(&b, raw(Key::Actor(1))).is_err());
+    }
+
+    #[test]
+    fn relay_lookup_ignores_siege_but_the_provider_tick_reads_it() {
+        let depot = Def { health: 10., has_supply: true, ..Default::default() };
+        let data = GameData { defs: vec![depot], ..Default::default() };
+        let mut world = World::empty(data.into(), Default::default(), 1);
+        let a = world.spawn_actor_no_overlaps(0, None, Vec3::ZERO, 0.);
+        let b = world.books.actor_mut(a);
+        b.saved_siege = true;
+        b.out_of_supply = true;
+        let key = Key::Actor(a);
+        let ticking = snapshot(&world, None, key).unwrap();
+        let provider = snapshot_for(&world, None, key, false).unwrap();
+        assert_eq!(ticking.states ^ provider.states, 1u64 << STATE_UNDER_SIEGE);
+        assert_ne!(provider.states & (1u64 << STATE_OUT_OF_SUPPLY), 0);
+        assert_eq!(ticking.supply, provider.supply);
+    }
+
+    #[test]
+    fn relay_returning_to_the_ticking_member_reads_its_pending_change() {
+        let member = Def { health: 10., has_supply: true, supply_relay: true, components: 1 << ELEMENT_SLOT, ..Default::default() };
+        let org = Def { supply_used: true, class: Some(DefClass::Organization), ..Default::default() };
+        let data = GameData { defs: vec![member, org], ..Default::default() };
+        let mut world = World::empty(data.into(), Default::default(), 1);
+        for _ in 0..2 {
+            world.spawn_actor_no_overlaps(0, None, Vec3::ZERO, 0.);
+        }
+        world.actors[0].org = Some(0);
+        world.orgs.push(crate::world::Organization {
+            id: 0, def: 1, kingdom: 0, members: vec![0], hq: None, anchor: Vec2::ZERO,
+            heading: 0., order: crate::world::Order::Idle, morale: 1., experience: 0., alive: true,
+        });
+        world.books.actor_mut(0).supply_relay = Some(1);
+        world.books.actor_mut(1).supply_relay = Some(0);
+        let mut b = Binding::new(&world, None, Key::Actor(0), None);
+        let id = raw(Key::Actor(0));
+        assert!(native::in_supply(&mut b, id).unwrap());
+        b.set_state(raw(Key::Org(0)), STATE_OUT_OF_SUPPLY, true).unwrap();
+        assert!(!native::in_supply(&mut b, id).unwrap());
+        b.actor_mut(id).unwrap().supply.as_mut().unwrap().relay = 0;
+        b.include_chain(1);
+        assert_eq!(b.providers.len(), 1);
+        assert!(!native::relay_reaches_source(&b, raw(Key::Actor(1))).unwrap());
+    }
 
     #[test]
     fn destroyed_relay_keeps_its_last_reserves_until_removal() {

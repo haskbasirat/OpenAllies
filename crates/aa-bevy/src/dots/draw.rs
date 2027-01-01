@@ -2,6 +2,7 @@
 //! shadow cascade rendering, main opaque/transparent indirect passes, and
 //! non-blocking telemetry readback for Mode C.
 
+use core::mem::{size_of, size_of_val};
 use std::sync::atomic::Ordering;
 
 use bevy::camera::{MainPassResolutionOverride, Viewport, primitives::Frustum};
@@ -26,17 +27,18 @@ use bevy::render::view::{ExtractedView, Msaa, ViewDepthStencilTexture, ViewTarge
 use bevy::render::{Extract, MainWorld};
 
 use crate::camera::RtsCamera;
-use crate::dots::bridge::{DotsSceneBridge, ExtractedDotsDelta};
+use crate::dots::bridge::{DotsSceneBridge, ExtractedDotsDelta, PendingMeshUpload};
 use crate::dots::buffers::{
-    BatchBaseOffsetUniform, CULL_FLAG_COMPACT_BY_BUCKET, CULL_FLAG_USE_FIRST_INSTANCE,
+    BatchBaseOffsetUniform, CULL_FLAG_COMPACT_BY_BUCKET, CULL_FLAG_COLLECT_STATS,
     CascadeGpuData, CullStats, CullUniform, DotsCapabilities, DotsViewUniform,
     DrawIndexedIndirectArgs, IndirectTier, MAX_SHADOW_CASCADES, MainPsoBucket, NO_TEXTURE,
     NUM_MAIN_BUCKETS, NUM_SHADOW_BUCKETS, ShadowCascadeUniform, ShadowPsoBucket,
-    TextureBindingTier, as_bytes, flags, sanitize_materials_for_bindless, sanitize_plane,
-    sphere_intersects_frustum,
+    TextureBindingTier, as_bytes, flags, sanitize_materials_for_bindless, sanitize_plane, slice_as_bytes,
+    localize_texture_indices, sphere_intersects_frustum,
 };
 use crate::dots::pipeline::{
-    DotsGpuState, DotsPipelines, MAP_ERR, MAP_OK, MAP_PENDING, ReadbackSlotState,
+    BindlessTextureGroups, DotsGpuState, DotsPipelines, MAP_ERR, MAP_OK, MAP_PENDING,
+    ReadbackSlotState, SHADOW_TEXTURE_BINDINGS,
 };
 use crate::gpu_stats::DotsFrameStats;
 use crate::render_mode::RenderModeState;
@@ -79,12 +81,94 @@ pub fn extract_dots_scene(
         .is_some_and(|c| c.indirect_tier == IndirectTier::DirectInstanced);
 
     if let Some(mut bridge) = main_world.get_resource_mut::<DotsSceneBridge>() {
-        *out_delta = bridge.take_delta(active, need_cpu_fallback);
+        let per_texture = !caps.as_deref().is_some_and(DotsCapabilities::is_bindless);
+        let previous = core::mem::take(&mut out_delta.dirty_instances);
+        *out_delta = bridge.extract_reusing(active, need_cpu_fallback, per_texture, previous);
     } else {
         *out_delta = ExtractedDotsDelta {
             active: false,
             ..default()
         };
+    }
+}
+
+/// Combine only adjacent allocations in registration order. Recycled
+/// geometry may overwrite an older range in this same frame, so never
+/// reorder the chunks. Bound each temporary mapping during scene loading.
+fn upload_run_len(chunks: &[PendingMeshUpload]) -> usize {
+    const MAX_BYTES: usize = 2 * 1024 * 1024;
+    let Some(first) = chunks.first() else { return 0 };
+    let mut bytes = size_of_val(first.vertices.as_slice()) + size_of_val(first.indices.as_slice());
+    for (i, pair) in chunks.windows(2).enumerate() {
+        let (a, b) = (&pair[0], &pair[1]);
+        bytes += size_of_val(b.vertices.as_slice()) + size_of_val(b.indices.as_slice());
+        if bytes > MAX_BYTES
+            || a.base_vertex + a.vertices.len() as u32 != b.base_vertex
+            || a.first_index + a.indices.len() as u32 != b.first_index
+        {
+            return i + 1;
+        }
+    }
+    chunks.len()
+}
+
+#[test]
+fn adjacent_geometry_uploads_stop_at_recycled_offsets_and_retain_order() {
+    let chunk = |base_vertex, first_index| PendingMeshUpload {
+        base_vertex,
+        first_index,
+        vertices: vec![super::buffers::DotsVertex::default(); 4],
+        indices: vec![0, 1, 2, 2, 1, 3],
+    };
+    let chunks = [chunk(0, 0), chunk(4, 6), chunk(8, 12), chunk(0, 0), chunk(4, 6), chunk(8, 26)];
+    assert_eq!(upload_run_len(&[]), 0);
+    assert_eq!(upload_run_len(&chunks), 3);
+    assert_eq!(upload_run_len(&chunks[3..]), 2);
+    assert_eq!(upload_run_len(&chunks[5..]), 1);
+    assert_eq!(upload_run_len(&[chunk(0, 0), chunk(14, 6)]), 1);
+}
+
+fn upload_geometry(mega: &mut super::buffers::GeometryMegaBuffer, queue: &RenderQueue, run: &[PendingMeshUpload]) {
+    let first = &run[0];
+    if run.len() == 1 {
+        mega.write_chunk(queue, first.base_vertex, first.first_index, &first.vertices, &first.indices);
+        return;
+    }
+    let last = &run[run.len() - 1];
+    let end_vertex = last.base_vertex + last.vertices.len() as u32;
+    let end_index = last.first_index + last.indices.len() as u32;
+    let vertex_stride = size_of::<super::buffers::DotsVertex>() as u64;
+    let index_stride = size_of::<u32>() as u64;
+    let vertices = queue.write_buffer_with(
+        &mega.vertex_buffer, u64::from(first.base_vertex) * vertex_stride,
+        BufferSize::new(u64::from(end_vertex - first.base_vertex) * vertex_stride).unwrap(),
+    );
+    let indices = queue.write_buffer_with(
+        &mega.index_buffer, u64::from(first.first_index) * index_stride,
+        BufferSize::new(u64::from(end_index - first.first_index) * index_stride).unwrap(),
+    );
+    match (vertices, indices) {
+        (Some(mut verts), Some(mut idx)) => {
+            let (mut v, mut i) = (0, 0);
+            for chunk in run {
+                let vb = slice_as_bytes(&chunk.vertices);
+                let ib = slice_as_bytes(&chunk.indices);
+                verts.slice(v..v + vb.len()).copy_from_slice(vb);
+                idx.slice(i..i + ib.len()).copy_from_slice(ib);
+                v += vb.len();
+                i += ib.len();
+            }
+            mega.vertex_len = mega.vertex_len.max(end_vertex);
+            mega.index_len = mega.index_len.max(end_index);
+        }
+        partial => {
+            // Finish any partial mapping before falling back to individual
+            // writes so the actual geometry always wins.
+            drop(partial);
+            for c in run {
+                mega.write_chunk(queue, c.base_vertex, c.first_index, &c.vertices, &c.indices);
+            }
+        }
     }
 }
 
@@ -95,12 +179,30 @@ pub fn prepare_dots_gpu_resources(
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     pipeline_cache: Res<PipelineCache>,
-    delta: Res<ExtractedDotsDelta>,
+    mut delta: ResMut<ExtractedDotsDelta>,
     mut pipelines: ResMut<DotsPipelines>,
     mut state: ResMut<DotsGpuState>,
     battle_cam: Query<(&ViewTarget, &ViewDepthStencilTexture, Option<&Msaa>), With<DotsBattleCamera>>,
 ) {
+    // Visible indices and draw arguments live in per-view GPU buffers. They
+    // remain valid across draws until an input to cull.wesl changes. Invalidate
+    // inactive cascades too, as they may be enabled again on a later frame.
+    if delta.reset_scene
+        || delta.total_slots != state.total_slots
+        || delta.active != state.active
+        || !delta.dirty_instances.is_empty()
+        || delta.batch_update.is_some()
+    {
+        for view in &mut state.views {
+            view.cull_dirty = true;
+        }
+    }
     let prev_slots = if delta.reset_scene { 0 } else { state.total_slots };
+    // Inactive frames skip bind-group preparation, including GPU image
+    // change detection. Recheck residency once when returning to DOTS.
+    if delta.active && !state.active {
+        state.texture_table_changed = true;
+    }
     state.active = delta.active && pipelines.capabilities.vertex_storage_supported;
     state.total_slots = delta.total_slots;
     state.resident_instances = delta.resident_instances;
@@ -109,13 +211,19 @@ pub fn prepare_dots_gpu_resources(
     state.frame_indirect_commands = 0;
 
     if delta.reset_scene {
+        if !state.texture_assets.is_empty() {
+            info!(
+                "DOTS scene closed with {} texture pairs, tier: {:?}",
+                state.texture_assets.len(), pipelines.capabilities.texture_tier,
+            );
+        }
         state.mega.reset();
         state.batches.clear();
         state.layout = default();
         state.texture_assets.clear();
-        state.texture_ready.clear();
-        state.all_textures_ready = false;
-        state.bindless_texture_bg = None;
+        state.texture_views.clear();
+        state.texture_table_changed = true;
+        state.texture_pages.clear();
         state.per_texture_bgs.clear();
         state.fallback_instances.clear();
     }
@@ -131,36 +239,37 @@ pub fn prepare_dots_gpu_resources(
         let add_verts = verts - state.mega.vertex_len;
         let add_indices = indices - state.mega.index_len;
         state.mega.reserve(&device, &queue, add_verts, add_indices);
-        for chunk in &delta.pending_meshes {
-            state.mega.write_chunk(
-                &queue,
-                chunk.base_vertex,
-                chunk.first_index,
-                &chunk.vertices,
-                &chunk.indices,
-            );
+        let mut remaining = delta.pending_meshes.as_slice();
+        while !remaining.is_empty() {
+            let (run, rest) = remaining.split_at(upload_run_len(remaining));
+            upload_geometry(&mut state.mega, &queue, run);
+            remaining = rest;
         }
     }
 
-    // 2. Upload materials snapshot only when materials were added/modified.
-    if let Some(mats) = &delta.materials_snapshot
+    // 2. The GPU sees a page-local texture index, while CPU batches
+    // always retain their global IDs to select the right bind group.
+    let pair_count = delta.texture_table.as_ref().map_or(state.texture_assets.len(), Vec::len);
+    let page_size = match pipelines.capabilities.texture_tier {
+        TextureBindingTier::BindlessArray { max_textures } if pair_count > max_textures as usize => {
+            Some(max_textures)
+        }
+        _ => None,
+    };
+    if let Some(mats) = &mut delta.materials_snapshot
         && !mats.is_empty()
     {
-        state
-            .materials
-            .ensure_capacity(&device, &queue, mats.len() as u32, 0);
-        if let TextureBindingTier::BindlessArray { max_textures } =
-            pipelines.capabilities.texture_tier
-            && let Some(sanitized) = sanitize_materials_for_bindless(mats, max_textures)
+        state.materials.ensure_capacity(&device, &queue, mats.len() as u32, 0);
+        if pipelines.capabilities.is_bindless()
+            && let Some(sanitized) = sanitize_materials_for_bindless(mats, pair_count as u32)
         {
-            warn_once!(
-                "dots renderer: texture count exceeded bindless array cap ({max_textures}); \
-                 clamped overflow material textures to untextured fallback"
-            );
-            state.materials.write_slice(&queue, 0, &sanitized);
-        } else {
-            state.materials.write_slice(&queue, 0, mats);
+            warn_once!("dots renderer: material references an invalid texture ID");
+            *mats = sanitized;
         }
+        if let Some(size) = page_size {
+            localize_texture_indices(mats, size);
+        }
+        state.materials.write_slice(&queue, 0, mats);
     }
 
     // 3. Upload ONLY coalesced dirty instance slices to persistent GPU instance buffer!
@@ -176,13 +285,14 @@ pub fn prepare_dots_gpu_resources(
     }
 
     // 4. Upload updated batch metadata table & resize per-view indirect/visible buffers.
-    if let Some((gpu_batches, layout)) = &delta.batch_update {
+    let rebuild_runs = delta.batch_update.is_some() || delta.texture_table.is_some();
+    if let Some((gpu_batches, layout)) = delta.batch_update.take() {
         let batch_count = gpu_batches.len() as u32;
         if batch_count > 0 {
             state
                 .batches_buf
                 .ensure_capacity(&device, &queue, batch_count, 0);
-            state.batches_buf.write_slice(&queue, 0, gpu_batches);
+            state.batches_buf.write_slice(&queue, 0, &gpu_batches);
         }
         let vis_cap = layout.total_visible_capacity.max(1);
         for view_buf in &mut state.views {
@@ -230,25 +340,40 @@ pub fn prepare_dots_gpu_resources(
             }
         }
 
-        state.batches = gpu_batches.clone();
-        state.layout = layout.clone();
+        state.batches = gpu_batches;
+        state.layout = layout;
     }
 
     // 5. Record updated texture table (resolved into BindGroup in `prepare_dots_bind_groups`).
-    if let Some(tex_table) = &delta.texture_table {
+    if let Some(tex_table) = delta.texture_table.take() {
         let tex_len = tex_table.len();
-        state.texture_assets = tex_table.clone();
-        state.texture_ready.clear();
-        state.texture_ready.resize(tex_len, false);
-        state.all_textures_ready = false;
-        state.bindless_texture_bg = None;
-        state.per_texture_bgs.clear();
-        state.per_texture_bgs.resize(tex_len, None);
+        let previous = state.texture_assets.len();
+        if previous / 256 != tex_len / 256 || (previous == 0 && tex_len > 0) {
+            info!("DOTS texture pairs: {tex_len}, tier: {:?}", pipelines.capabilities.texture_tier);
+        }
+        // The table is append-only between scene resets. Complete pages
+        // remain valid, but adding even a missing image to a partial page
+        // must increase its descriptor count immediately.
+        if let TextureBindingTier::BindlessArray { max_textures } = pipelines.capabilities.texture_tier {
+            if previous <= max_textures as usize && tex_len > max_textures as usize {
+                info!("DOTS texture paging enabled: {tex_len} pairs, {max_textures} pairs per page");
+            }
+            state.texture_pages.truncate(previous / max_textures as usize);
+        } else {
+            state.per_texture_bgs.resize(tex_len, None);
+        }
+        state.texture_assets = tex_table;
+        state.texture_views.resize(tex_len, [None; 2]);
+        state.texture_table_changed = true;
+    }
+    if rebuild_runs && let Some(size) = page_size {
+        let gpu = &mut *state;
+        gpu.layout.build_texture_runs(&gpu.batches, Some(size));
     }
 
     // 6. Keep CPU instance copy ONLY on `DirectInstanced` fallback.
-    if let Some(all) = &delta.fallback_all_instances {
-        state.fallback_instances = all.clone();
+    if let Some(all) = delta.fallback_all_instances.take() {
+        state.fallback_instances = all;
     }
 
     // 7. Ensure main pipelines are queued for the battlefield camera's color/depth/MSAA formats.
@@ -313,8 +438,11 @@ pub fn prepare_dots_bind_groups(
         ));
     }
 
-    // Rebuild bindless or per-texture bind groups ONLY when dirty or streaming textures become ready.
-    update_texture_bind_groups(&device, &pipelines, &mut state, &gpu_images, &fallback_image);
+    // Only inspect the table on a registry change or GPU upload/eviction.
+    // Replacing a GPU view can leave both source handles unchanged.
+    if state.texture_table_changed || gpu_images.is_changed() {
+        update_texture_bind_groups(&device, &pipelines, &mut state, &gpu_images, &fallback_image);
+    }
 
     let Ok((
         cam_entity,
@@ -417,7 +545,9 @@ pub fn prepare_dots_bind_groups(
         ];
     }
 
-    queue.write_buffer(&state.view_uniform_buffer, 0, as_bytes(&view_uniform));
+    if uniform_changed(&mut state.uploaded_view, &view_uniform) {
+        queue.write_buffer(&state.view_uniform_buffer, 0, as_bytes(&view_uniform));
+    }
 
     // Rebuild main view bind group ONLY when shadow-map or fog TextureViewId changes.
     let shadow_array_view = maybe_shadow_bindings
@@ -466,16 +596,8 @@ pub fn prepare_dots_bind_groups(
 
     // Write CullUniform for slot 0 (main camera) and slots 1..=N (directional shadow cascades).
     let caps = pipelines.capabilities;
-    let mut cull_flags = 0u32;
-    if caps.indirect_first_instance {
-        cull_flags |= CULL_FLAG_USE_FIRST_INSTANCE;
-    }
-    if matches!(
-        caps.indirect_tier,
-        IndirectTier::MultiDrawIndirect | IndirectTier::MultiDrawIndirectCount
-    ) {
-        cull_flags |= CULL_FLAG_COMPACT_BY_BUCKET;
-    }
+    let cull_flags = caps.main_cull_flags(state.texture_pages.len(), crate::gpu_stats::is_enabled());
+    let shadow_flags = caps.cull_flags(true, false);
 
     let instance_count = state.total_slots;
     let batch_count = state.batches.len() as u32;
@@ -493,7 +615,10 @@ pub fn prepare_dots_bind_groups(
     state.last_main_frustum = cam_frustum.0;
     state.views[0].cull_instance_count = instance_count;
     state.views[0].cull_batch_count = batch_count;
-    queue.write_buffer(&state.views[0].cull_uniform, 0, as_bytes(&main_cull));
+    if uniform_changed(&mut state.views[0].uploaded_cull, &main_cull) {
+        state.views[0].cull_dirty = true;
+        queue.write_buffer(&state.views[0].cull_uniform, 0, as_bytes(&main_cull));
+    }
 
     // Shadow cascades
     state.active_shadow_cascades = [None; MAX_SHADOW_CASCADES];
@@ -528,24 +653,25 @@ pub fn prepare_dots_bind_groups(
                 clip_from_world: cascade_clip.to_cols_array_2d(),
                 flags: [emulate_unclipped, 0.0, 0.0, 0.0],
             };
-            queue.write_buffer(
-                &state.shadow_cascade_uniforms[cascade_index],
-                0,
-                as_bytes(&su),
-            );
+            if uniform_changed(&mut state.uploaded_shadow[cascade_index], &su) {
+                queue.write_buffer(&state.shadow_cascade_uniforms[cascade_index], 0, as_bytes(&su));
+            }
 
             let planes =
                 core::array::from_fn(|i| sanitize_plane(shadow_frustum.half_spaces[i].normal_d()));
             state.last_shadow_frusta[cascade_index] = planes;
             let scull = CullUniform {
                 frustum: planes,
-                counts: [instance_count, batch_count, 1, cull_flags],
+                counts: [instance_count, batch_count, 1, shadow_flags],
                 bucket_bases: shadow_bucket_bases,
                 hiz_info: [0.0; 4],
             };
             state.views[view_slot].cull_instance_count = instance_count;
             state.views[view_slot].cull_batch_count = batch_count;
-            queue.write_buffer(&state.views[view_slot].cull_uniform, 0, as_bytes(&scull));
+            if uniform_changed(&mut state.views[view_slot].uploaded_cull, &scull) {
+                state.views[view_slot].cull_dirty = true;
+                queue.write_buffer(&state.views[view_slot].cull_uniform, 0, as_bytes(&scull));
+            }
 
             let out_idx = state.active_shadow_cascade_count;
             state.active_shadow_cascades[out_idx] = Some(crate::dots::pipeline::ActiveShadowCascade {
@@ -618,6 +744,7 @@ pub fn prepare_dots_bind_groups(
                     ],
                 ));
                 view_buf.cull_bg_gens = want_cull_gens;
+                view_buf.cull_dirty = true;
             }
         }
 
@@ -717,82 +844,142 @@ fn update_texture_bind_groups(
     gpu_images: &RenderAssets<GpuImage>,
     fallback_image: &FallbackImage,
 ) {
-    if state.all_textures_ready {
+    let mut changed = core::mem::take(&mut state.texture_table_changed);
+    let limit = state.texture_assets.len();
+    let page_size = match pipelines.capabilities.texture_tier {
+        TextureBindingTier::BindlessArray { max_textures } => max_textures as usize,
+        TextureBindingTier::PerTextureBatched => limit.max(1),
+    };
+    // Empty scenes still need a valid fallback binding for untextured models.
+    for page in 0..limit.max(1).div_ceil(page_size) {
+        let start = page * page_size;
+        let end = (start + page_size).min(limit);
+        let mut page_changed = page >= state.texture_pages.len();
+        for i in start..end {
+            let [diffuse, detail] = resolve_map_pair(state.texture_assets[i], |id| gpu_images.get(id));
+            let views = [diffuse, detail].map(|img| img.map(|i| i.texture_view.id()));
+            if state.texture_views[i] == views {
+                continue;
+            }
+            state.texture_views[i] = views;
+            changed = true;
+            page_changed = true;
+            if !pipelines.capabilities.is_bindless() {
+                state.per_texture_bgs[i] = diffuse.map(|img| {
+                    let map = detail.map_or(&fallback_image.d2.texture_view, |d| &d.texture_view);
+                    create_single_texture_bg(device, pipelines, &img.texture_view, map)
+                });
+            }
+        }
+        if pipelines.capabilities.is_bindless() && page_changed {
+            let groups = make_texture_page(
+                device, pipelines, &state.texture_assets[start..end], gpu_images, fallback_image,
+            );
+            if let Some(old) = state.texture_pages.get_mut(page) {
+                *old = groups;
+            } else {
+                state.texture_pages.push(groups);
+            }
+        }
+    }
+    if !changed {
         return;
     }
-    match pipelines.capabilities.texture_tier {
-        TextureBindingTier::BindlessArray { max_textures } => {
-            let limit = (max_textures as usize).min(state.texture_assets.len());
-            let mut need_rebuild = state.bindless_texture_bg.is_none();
-            let mut all_ready = true;
-            for i in 0..limit {
-                let is_ready = state.texture_assets[i].iter().all(|id| gpu_images.get(*id).is_some());
-                if !is_ready {
-                    all_ready = false;
-                }
-                if is_ready != state.texture_ready[i] {
-                    state.texture_ready[i] = is_ready;
-                    need_rebuild = true;
-                }
-            }
-            if !need_rebuild {
-                state.all_textures_ready = all_ready;
-                return;
-            }
-            let fallback_view: &WgpuTextureView = &fallback_image.d2.texture_view;
-            let mut views: Vec<&WgpuTextureView> = Vec::with_capacity(limit.max(1));
-            let mut details: Vec<&WgpuTextureView> = Vec::with_capacity(limit.max(1));
-            for &[diffuse, detail] in &state.texture_assets[..limit] {
-                views.push(gpu_images.get(diffuse).map_or(fallback_view, |img| &img.texture_view));
-                details.push(gpu_images.get(detail).map_or(fallback_view, |img| &img.texture_view));
-            }
-            if views.is_empty() {
-                views.push(fallback_view);
-                details.push(fallback_view);
-            }
-            state.bindless_texture_bg = Some(device.create_bind_group(
-                Some("dots_bindless_tex_bg"),
-                &pipelines.texture_layout,
-                &[
-                    BindGroupEntry {
-                        binding: 0,
-                        resource: BindingResource::TextureViewArray(&views),
-                    },
-                    BindGroupEntry {
-                        binding: 3,
-                        resource: BindingResource::TextureViewArray(&details),
-                    },
-                    BindGroupEntry {
-                        binding: 1,
-                        resource: BindingResource::Sampler(&pipelines.repeat_trilinear_sampler),
-                    },
-                    BindGroupEntry {
-                        binding: 2,
-                        resource: BindingResource::Sampler(&pipelines.clamp_linear_sampler),
-                    },
-                ],
-            ));
-            state.all_textures_ready = all_ready;
-        }
-        TextureBindingTier::PerTextureBatched => {
-            let mut all_ready = true;
-            for i in 0..state.texture_assets.len() {
-                if state.texture_ready[i] && state.per_texture_bgs[i].is_some() {
-                    continue;
-                }
-                let [diffuse, detail] = state.texture_assets[i];
-                if let (Some(img), Some(map)) = (gpu_images.get(diffuse), gpu_images.get(detail)) {
-                    state.per_texture_bgs[i] = Some(create_single_texture_bg(
-                        device, pipelines, &img.texture_view, &map.texture_view,
-                    ));
-                    state.texture_ready[i] = true;
-                } else {
-                    all_ready = false;
-                }
-            }
-            state.all_textures_ready = all_ready;
-        }
+    if crate::gpu_stats::is_enabled() || std::env::var_os("AA_DOTS_TEXTURE_TRACE").is_some() {
+        let views = &state.texture_views[..limit];
+        let missing_diffuse = views.iter().filter(|v| v[0].is_none()).count();
+        let missing_detail = views.iter().filter(|v| v[1].is_none()).count();
+        let first_missing = views.iter().position(|p| p.contains(&None))
+            .map(|i| (i, state.texture_assets[i]));
+        info!(
+            "DOTS textures: {} pairs, {:?}, {} pages, missing diffuse {missing_diffuse}, missing surface {missing_detail}, first missing {first_missing:?}",
+            state.texture_assets.len(), pipelines.capabilities.texture_tier, state.texture_pages.len(),
+        );
     }
+}
+
+fn make_texture_page(
+    device: &RenderDevice,
+    pipelines: &DotsPipelines,
+    assets: &[[bevy::asset::AssetId<Image>; 2]],
+    gpu_images: &RenderAssets<GpuImage>,
+    fallback_image: &FallbackImage,
+) -> BindlessTextureGroups {
+    let fallback_view: &WgpuTextureView = &fallback_image.d2.texture_view;
+    let mut views: Vec<&WgpuTextureView> = Vec::with_capacity(assets.len().max(1));
+    let mut details: Vec<&WgpuTextureView> = Vec::with_capacity(assets.len().max(1));
+    for &ids in assets {
+        let [diffuse, detail] = resolve_map_pair(ids, |id| gpu_images.get(id));
+        views.push(diffuse.map_or(fallback_view, |img| &img.texture_view));
+        details.push(detail.map_or(fallback_view, |img| &img.texture_view));
+    }
+    if views.is_empty() {
+        views.push(fallback_view);
+        details.push(fallback_view);
+    }
+    let entries = [
+        BindGroupEntry {
+            binding: 0,
+            resource: BindingResource::TextureViewArray(&views),
+        },
+        BindGroupEntry {
+            binding: 1,
+            resource: BindingResource::Sampler(&pipelines.repeat_trilinear_sampler),
+        },
+        BindGroupEntry {
+            binding: 2,
+            resource: BindingResource::Sampler(&pipelines.clamp_linear_sampler),
+        },
+        BindGroupEntry {
+            binding: 3,
+            resource: BindingResource::TextureViewArray(&details),
+        },
+    ];
+    BindlessTextureGroups {
+        main: device.create_bind_group(
+            Some("dots_bindless_tex_bg"),
+            &pipelines.texture_layout,
+            &entries,
+        ),
+        shadow: device.create_bind_group(
+            Some("dots_shadow_bindless_tex_bg"),
+            &pipelines.shadow_texture_layout,
+            &entries[..SHADOW_TEXTURE_BINDINGS],
+        ),
+    }
+}
+
+/// A material without a separate surface map uses its diffuse ID twice.
+/// Resolve each distinct ID independently so a late optional map cannot
+/// mask the arrival of the base texture.
+fn resolve_map_pair<Id: Copy + Eq, V: Copy>(
+    [base, map]: [Id; 2],
+    mut lookup: impl FnMut(Id) -> Option<V>,
+) -> [Option<V>; 2] {
+    let diffuse = lookup(base);
+    let detail = if base == map { diffuse } else { lookup(map) };
+    [diffuse, detail]
+}
+
+#[test]
+fn diffuse_can_arrive_before_surface_and_change_without_a_new_asset_id() {
+    let views = |resident: [Option<u32>; 2]| resolve_map_pair([0usize, 1], |i| resident[i]);
+    let loading = views([None, None]);
+    let base = views([Some(3), None]);
+    assert_ne!(loading, base);
+    assert_eq!(base, [Some(3), None]);
+    let complete = views([Some(3), Some(7)]);
+    assert_ne!(base, complete);
+    assert_ne!(complete, views([Some(9), Some(7)]));
+    assert_ne!(complete, views([Some(3), Some(11)]));
+    assert_ne!(complete, views([None, Some(7)]));
+    let mut calls = 0;
+    let same = resolve_map_pair([5, 5], |id| {
+        calls += 1;
+        Some(id)
+    });
+    assert_eq!(same, [Some(5), Some(5)]);
+    assert_eq!(calls, 1);
 }
 
 /// CPU frustum cull fallback matching `cull.wesl` bit-for-bit (used ONLY on `DirectInstanced`).
@@ -921,30 +1108,35 @@ pub fn dots_cull_and_shadow_pass(
             return;
         };
 
-        let do_compact = matches!(
+        let multi_draw = matches!(
             caps.indirect_tier,
             IndirectTier::MultiDrawIndirect | IndirectTier::MultiDrawIndirectCount
         );
+        let main_flags = caps.main_cull_flags(state.texture_pages.len(), crate::gpu_stats::is_enabled());
+        let compact_main = main_flags & (CULL_FLAG_COMPACT_BY_BUCKET | CULL_FLAG_COLLECT_STATS) != 0;
 
         let mut active_slots = [0usize; crate::dots::buffers::MAX_CULL_VIEWS];
-        let mut active_slot_count = 1usize;
+        let collect_stats = crate::gpu_stats::is_enabled();
+        let mut active_slot_count = usize::from(state.views[0].cull_dirty || collect_stats);
         for c in state
             .active_shadow_cascades
             .iter()
             .take(state.active_shadow_cascade_count)
             .flatten()
         {
-            active_slots[active_slot_count] = c.cull_view_slot;
-            active_slot_count += 1;
+            if state.views[c.cull_view_slot].cull_dirty || collect_stats {
+                active_slots[active_slot_count] = c.cull_view_slot;
+                active_slot_count += 1;
+            }
         }
 
-        {
+        if active_slot_count > 0 {
             let mut cpass = ctx.command_encoder().begin_compute_pass(&ComputePassDescriptor {
                 label: Some("dots_gpu_cull_and_compact"),
                 timestamp_writes: None,
             });
             for &slot in &active_slots[..active_slot_count] {
-                let view_buf = &state.views[slot];
+                let view_buf = &mut state.views[slot];
                 let Some(bg) = &view_buf.cull_bind_group else {
                     continue;
                 };
@@ -959,10 +1151,11 @@ pub fn dots_cull_and_shadow_pass(
                 cpass.set_pipeline(cull_pl);
                 cpass.dispatch_workgroups(inst_wg, 1, 1);
 
-                if do_compact {
+                if multi_draw && (slot != 0 || compact_main) {
                     cpass.set_pipeline(compact_pl);
                     cpass.dispatch_workgroups(batch_wg, 1, 1);
                 }
+                view_buf.cull_dirty = false;
             }
         }
 
@@ -1229,11 +1422,12 @@ fn emit_main_bucket_draws<'a>(
     if caps.indirect_first_instance {
         rpass.set_bind_group(1, scene_bg, &[]);
     }
-    if caps.is_bindless() {
-        let Some(tex_bg) = &state.bindless_texture_bg else {
+    let single_page = caps.is_bindless() && state.texture_pages.len() <= 1;
+    if single_page {
+        let Some(groups) = state.texture_pages.first() else {
             return (0, 0);
         };
-        rpass.set_bind_group(2, tex_bg, &[]);
+        rpass.set_bind_group(2, &groups.main, &[]);
     }
 
     let mut api_draws = 0u32;
@@ -1250,7 +1444,7 @@ fn emit_main_bucket_draws<'a>(
         };
         rpass.set_render_pipeline(pl);
 
-        if caps.is_bindless() {
+        if single_page {
             match caps.indirect_tier {
                 IndirectTier::MultiDrawIndirectCount => {
                     rpass.multi_draw_indexed_indirect_count(
@@ -1326,12 +1520,12 @@ fn emit_main_bucket_draws<'a>(
                 }
             }
         } else {
-            // Non-bindless fallback (`PerTextureBatched`): bind 1 texture per contiguous run!
+            // Per-texture fallback or a contiguous run within one bindless page.
             for &(run_bucket, tex_idx, start_batch, run_count) in &state.layout.per_texture_main_runs {
                 if run_bucket != b_idx as u32 || run_count == 0 {
                     continue;
                 }
-                let Some(tex_bg) = resolve_per_texture_bg(state, tex_idx) else {
+                let Some(tex_bg) = resolve_run_bg(state, tex_idx, false) else {
                     continue;
                 };
                 rpass.set_bind_group(2, tex_bg, &[]);
@@ -1436,12 +1630,13 @@ fn emit_shadow_bucket_draws<'a>(
         rpass.set_render_pipeline(pl);
 
         // Opaque shadow buckets never sample textures, so they always use full bucket compaction.
-        let use_compacted_bucket = !is_alpha_test || caps.is_bindless();
-        if is_alpha_test && caps.is_bindless() {
-            let Some(tex_bg) = &state.bindless_texture_bg else {
+        let single_page = caps.is_bindless() && state.texture_pages.len() <= 1;
+        let use_compacted_bucket = !is_alpha_test || single_page;
+        if is_alpha_test && single_page {
+            let Some(groups) = state.texture_pages.first() else {
                 continue;
             };
-            rpass.set_bind_group(2, tex_bg, &[]);
+            rpass.set_bind_group(2, &groups.shadow, &[]);
         }
 
         if use_compacted_bucket {
@@ -1520,14 +1715,14 @@ fn emit_shadow_bucket_draws<'a>(
                 }
             }
         } else {
-            // Alpha-tested shadow bucket in `PerTextureBatched` fallback.
+            // Alpha-tested shadows must use the same page as their main draw.
             for &(run_bucket, tex_idx, start_batch, run_count) in
                 &state.layout.per_texture_shadow_runs
             {
                 if run_bucket != b_idx as u32 || run_count == 0 {
                     continue;
                 }
-                let Some(tex_bg) = resolve_per_texture_bg(state, tex_idx) else {
+                let Some(tex_bg) = resolve_run_bg(state, tex_idx, true) else {
                     continue;
                 };
                 rpass.set_bind_group(2, tex_bg, &[]);
@@ -1597,10 +1792,15 @@ fn emit_shadow_bucket_draws<'a>(
     (api_draws, batch_cmds)
 }
 
-fn resolve_per_texture_bg(
+fn resolve_run_bg(
     state: &DotsGpuState,
     tex_idx: u32,
+    shadow: bool,
 ) -> Option<&bevy::render::render_resource::BindGroup> {
+    if !state.texture_pages.is_empty() {
+        let page = state.texture_pages.get(tex_idx as usize)?;
+        return Some(if shadow { &page.shadow } else { &page.main });
+    }
     if tex_idx == NO_TEXTURE {
         return state.fallback_texture_bg.as_ref();
     }
@@ -1609,4 +1809,34 @@ fn resolve_per_texture_bg(
         .get(tex_idx as usize)
         .and_then(|o| o.as_ref())
         .or(state.fallback_texture_bg.as_ref())
+}
+
+/// Cached beside its fixed-size GPU buffer, so replacing that buffer also
+/// resets this snapshot. Compare exactly the bytes that wgpu would upload.
+fn uniform_changed<T: super::buffers::PodBytes>(uploaded: &mut Option<T>, next: &T) -> bool {
+    if uploaded.as_ref().is_some_and(|old| as_bytes(old) == as_bytes(next)) {
+        return false;
+    }
+    *uploaded = Some(*next);
+    true
+}
+
+#[test]
+fn uniform_cache_detects_projection_and_batch_changes() {
+    let mut uploaded = None;
+    let mut cull = CullUniform {
+        frustum: [[0.; 4]; 6],
+        counts: [1500, 127, 0, 0],
+        bucket_bases: [[0; 4]; 2],
+        hiz_info: [0.; 4],
+    };
+    assert!(uniform_changed(&mut uploaded, &cull));
+    assert!(!uniform_changed(&mut uploaded, &cull));
+    cull.frustum[5][3] = -0.0;
+    assert!(uniform_changed(&mut uploaded, &cull));
+    cull.bucket_bases[1][2] = 93;
+    assert!(uniform_changed(&mut uploaded, &cull));
+    cull.counts[1] += 1;
+    assert!(uniform_changed(&mut uploaded, &cull));
+    assert!(!uniform_changed(&mut uploaded, &cull));
 }

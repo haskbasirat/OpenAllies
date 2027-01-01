@@ -97,7 +97,9 @@ struct Queue {
 }
 impl Queue {
     fn push(&mut self, entry: QueueEntry) -> Result<bool> {
-        Binary::from_f32_bits(entry.priority_bits)?;
+        if !f32::from_bits(entry.priority_bits).is_finite() {
+            return Err(aa_numeric::Error::NonFiniteInput.into());
+        }
         if self.limit.is_some_and(|n| n > 0 && self.entries.len() == n) {
             return Ok(false);
         }
@@ -154,7 +156,7 @@ impl RegionGraph {
     pub(crate) fn node(&self, id: u32) -> Result<&RegionNode> {
         self.nodes.get(id as usize).ok_or(Error::InvalidNode(id))
     }
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         for (id, node) in self.nodes.iter().enumerate() {
             if node.neighbors.len() > 255 {
                 return Err(Error::AdjacencyCount);
@@ -180,20 +182,6 @@ impl RegionGraph {
         let n = self.node(id)?;
         Ok(n.visit_epoch == self.epoch && n.parent_neighbor != 255)
     }
-    fn mark(&mut self, from: u32, to: u32) -> Result<()> {
-        let index = self
-            .node(to)?
-            .neighbors
-            .iter()
-            .position(|&n| n == from)
-            .map(|v| v as u8)
-            .unwrap_or(254);
-        let epoch = self.epoch;
-        let n = &mut self.nodes[to as usize];
-        n.visit_epoch = epoch;
-        n.parent_neighbor = index;
-        Ok(())
-    }
     /// Original7BB420 cache lookup and7B9A60 fallback: X difference is stored to
     /// binary32, Y remains extended until the squared distance and square root.
     pub fn distance(&self, from: u32, to: u32, p: Precision) -> Result<Binary> {
@@ -211,6 +199,26 @@ impl RegionGraph {
         let dy = b(a.position_bits[1])?.sub(&b(z.position_bits[1])?, p)?;
         Ok(dx.mul(&dx, p)?.add(&dy.mul(&dy, p)?, p)?.sqrt(p)?)
     }
+
+    // The table already stores binary32 distances. Adding two such values
+    // at PC53 and storing once is exact with the checked host operations.
+    // Preserve the original geometry routine for uncached edges.
+    #[inline]
+    pub(crate) fn add_distance(&self, from: u32, to: u32, acc: u32, p: Precision) -> Result<u32> {
+        if p == Precision::Double53 && from != to
+            && let Some(&distance) = self.node(from)?.distance_cache.get(&to)
+            && let Some(sum) = sum_pc53(distance, acc)
+        {
+            return Ok(sum);
+        }
+        Ok(self.distance(from, to, p)?.add(&b(acc)?, p)?.store_f32()?)
+    }
+}
+
+#[inline]
+fn sum_pc53(a: u32, b: u32) -> Option<u32> {
+    use aa_numeric::pc53;
+    Some(pc53::store(pc53::add(pc53::load(a)?, pc53::load(b)?)?)?.to_bits())
 }
 fn push_node(path: &mut Vec<u32>, id: u32) -> Result<()> {
     path.try_reserve(1)?;
@@ -239,12 +247,16 @@ impl Mode<'_> {
     }
     /// 0x53F230: the flag-1 cache record 0x53F120 precedes the epoch/parent mark.
     fn mark(&mut self, graph: &mut RegionGraph, start: u32, from: u32, to: u32) -> Result<()> {
-        if let Mode::Cached(cache) = self
-            && from != to
-        {
-            route_cache::record(cache.as_deref_mut(), graph, start, from, to)?;
-        }
-        graph.mark(from, to)
+        let parent = match self {
+            Mode::Cached(cache) if from != to => {
+                route_cache::record(cache.as_deref_mut(), graph, start, from, to)?
+            }
+            _ => route_cache::adjacency_index(graph, to, from)?,
+        };
+        let n = &mut graph.nodes[to as usize];
+        n.visit_epoch = graph.epoch;
+        n.parent_neighbor = parent;
+        Ok(())
     }
     /// 0x53EBD0. Its boolean result is discarded by every native caller.
     fn finish(&self, graph: &RegionGraph, request: Request, path: &mut Vec<u32>) -> Result<()> {
@@ -297,9 +309,21 @@ pub(crate) fn run(
     request: Request,
     state: &mut State,
     path: &mut Vec<u32>,
-    mut mode: Mode<'_>,
+    mode: Mode<'_>,
 ) -> Result<Outcome> {
     graph.validate()?;
+    run_validated::<true>(graph, request, state, path, mode)
+}
+
+/// Repeated cost-only queries on a graph with fixed topology do not need
+/// copies of every node popped and every edge traversed.
+pub(crate) fn run_validated<const TRACE: bool>(
+    graph: &mut RegionGraph,
+    request: Request,
+    state: &mut State,
+    path: &mut Vec<u32>,
+    mut mode: Mode<'_>,
+) -> Result<Outcome> {
     graph.node(request.start)?;
     graph.node(request.goal)?;
     state.output_linked = true;
@@ -336,7 +360,8 @@ pub(crate) fn run(
     let heuristic = graph.distance(request.start, request.goal, p)?;
     let h_bits = heuristic.store_f32()?;
     let mut best = request.start;
-    let mut best_bits = h_bits;
+    // The heuristic is fixed and the new best always stores the same h_bits.
+    let improves = heuristic.compare(&b(h_bits)?) == Ordering::Less;
     let mut queue = Queue {
         entries: Vec::new(),
         limit: request.queue_limit,
@@ -352,11 +377,12 @@ pub(crate) fn run(
         return Ok(outcome(0, popped, discovered));
     }
     while let Some(current) = queue.pop() {
-        popped.try_reserve(1)?;
-        popped.push(current);
-        if heuristic.compare(&b(best_bits)?) == Ordering::Less {
+        if TRACE {
+            popped.try_reserve(1)?;
+            popped.push(current);
+        }
+        if improves {
             best = current.node;
-            best_bits = h_bits;
         }
         if current.depth >= 255 {
             if best == request.start {
@@ -371,8 +397,10 @@ pub(crate) fn run(
         }
         for i in 0..graph.node(current.node)?.neighbors.len() {
             let next = graph.node(current.node)?.neighbors[i];
-            discovered.try_reserve(1)?;
-            discovered.push([current.node, next]);
+            if TRACE {
+                discovered.try_reserve(1)?;
+                discovered.push([current.node, next]);
+            }
             if graph.visited(next)? {
                 continue;
             }
@@ -385,11 +413,12 @@ pub(crate) fn run(
             if graph.node(next)?.category != graph.node(request.start)?.category {
                 continue;
             }
-            let cost = graph
-                .distance(current.node, next, p)?
-                .add(&b(current.cost_bits)?, p)?
-                .store_f32()?;
-            let priority = b(cost)?.add(&b(h_bits)?, p)?.store_f32()?;
+            let cost = graph.add_distance(current.node, next, current.cost_bits, p)?;
+            let priority = if p == Precision::Double53 && let Some(sum) = sum_pc53(cost, h_bits) {
+                sum
+            } else {
+                b(cost)?.add(&b(h_bits)?, p)?.store_f32()?
+            };
             if !queue.push(QueueEntry {
                 node: next,
                 depth: current.depth.wrapping_add(1),

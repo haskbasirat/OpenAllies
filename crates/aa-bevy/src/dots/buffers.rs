@@ -367,9 +367,7 @@ impl Default for GpuMaterial {
     }
 }
 
-/// Guard bindless descriptor indexing on devices with small `max_binding_array_elements_per_shader_stage`.
-/// Returns `None` on the fast path when all textured materials are in-bounds (`tex_idx < max_textures`);
-/// otherwise returns a sanitized copy clearing `HAS_TEXTURE` on any out-of-bounds material.
+/// Guard malformed IDs outside the actual texture table, before page remapping.
 pub fn sanitize_materials_for_bindless(
     mats: &[GpuMaterial],
     max_textures: u32,
@@ -388,6 +386,16 @@ pub fn sanitize_materials_for_bindless(
         }
     }
     Some(out)
+}
+
+/// Batches retain the global texture ID for sorting. The shader indexes
+/// only the page bound for the current draw run. Keep NO_TEXTURE intact.
+pub(super) fn localize_texture_indices(materials: &mut [GpuMaterial], page_size: u32) {
+    for mat in materials {
+        if mat.tex_info[2] & mat_flags::HAS_TEXTURE != 0 {
+            mat.tex_info[0] %= page_size;
+        }
+    }
 }
 
 /// 32-byte GPU batch metadata entry (one per unique `(mesh_id, material_id)` pair with resident instances).
@@ -443,6 +451,39 @@ const _: () = assert!(core::mem::size_of::<CullUniform>() == 160);
 /// Cull uniform flags in `CullUniform::counts[3]`.
 pub const CULL_FLAG_USE_FIRST_INSTANCE: u32 = 1 << 0;
 pub const CULL_FLAG_COMPACT_BY_BUCKET: u32 = 1 << 1;
+pub const CULL_FLAG_COLLECT_STATS: u32 = 1 << 2;
+pub const CULL_FLAG_CLEAR_TAIL: u32 = 1 << 3;
+
+impl DotsCapabilities {
+    /// Paged main draws read contiguous runs of the original commands.
+    /// Skip the otherwise-unused bucket compaction without changing stats.
+    pub(super) fn main_cull_flags(self, pages: usize, stats: bool) -> u32 {
+        let flags = self.cull_flags(false, stats);
+        if pages > 1 {
+            flags & !(CULL_FLAG_COMPACT_BY_BUCKET | CULL_FLAG_CLEAR_TAIL)
+        } else {
+            flags
+        }
+    }
+
+    /// Per-texture main draws read the original batch commands. Opaque
+    /// shadow draws still consume compacted buckets on those devices.
+    pub(super) fn cull_flags(self, shadow: bool, stats: bool) -> u32 {
+        let mut flags = if self.indirect_first_instance { CULL_FLAG_USE_FIRST_INSTANCE } else { 0 };
+        if stats && !shadow {
+            flags |= CULL_FLAG_COLLECT_STATS;
+        }
+        if (shadow || self.is_bindless())
+            && matches!(self.indirect_tier, IndirectTier::MultiDrawIndirect | IndirectTier::MultiDrawIndirectCount)
+        {
+            flags |= CULL_FLAG_COMPACT_BY_BUCKET;
+            if self.indirect_tier == IndirectTier::MultiDrawIndirect {
+                flags |= CULL_FLAG_CLEAR_TAIL;
+            }
+        }
+        flags
+    }
+}
 
 /// 16-byte atomic statistics struct written by `cull.wesl` per view.
 #[repr(C)]
@@ -512,7 +553,9 @@ const _: () = assert!(core::mem::size_of::<BatchBaseOffsetUniform>() == 16);
 /// Coalesces sparse dirty slot indices into minimal contiguous ranges for `queue.write_buffer`.
 #[derive(Default, Debug, Clone)]
 pub struct DirtyRangeTracker {
-    dirty_slots: Vec<u32>,
+    // Each touched word is queued once. A wave of 2,048 consecutive
+    // instance changes sorts 32 keys instead of 2,048.
+    dirty_words: Vec<usize>,
     dirty_bits: Vec<u64>,
     full_dirty: bool,
 }
@@ -523,20 +566,18 @@ impl DirtyRangeTracker {
             return;
         }
         let word = (slot / 64) as usize;
-        let bit = 1u64 << (slot % 64);
         if word >= self.dirty_bits.len() {
             self.dirty_bits.resize(word + 1, 0);
         }
-        if (self.dirty_bits[word] & bit) == 0 {
-            self.dirty_bits[word] |= bit;
-            self.dirty_slots.push(slot);
+        if self.dirty_bits[word] == 0 {
+            self.dirty_words.push(word);
         }
+        self.dirty_bits[word] |= 1u64 << (slot % 64);
     }
 
     pub fn mark_all_dirty(&mut self) {
+        self.clear();
         self.full_dirty = true;
-        self.dirty_slots.clear();
-        self.dirty_bits.fill(0);
     }
 
     pub fn is_full_dirty(&self) -> bool {
@@ -544,55 +585,103 @@ impl DirtyRangeTracker {
     }
 
     pub fn is_empty(&self) -> bool {
-        !self.full_dirty && self.dirty_slots.is_empty()
+        !self.full_dirty && self.dirty_words.is_empty()
     }
 
     pub fn clear(&mut self) {
         self.full_dirty = false;
-        for &slot in &self.dirty_slots {
-            let word = (slot / 64) as usize;
-            if let Some(w) = self.dirty_bits.get_mut(word) {
-                *w = 0;
-            }
+        for word in self.dirty_words.drain(..) {
+            self.dirty_bits[word] = 0;
         }
-        self.dirty_slots.clear();
     }
 
-    /// Drain dirty slots into sorted, merged half-open ranges `[start, end)`.
-    /// Ranges separated by `<= merge_gap` slots are coalesced to avoid tiny PCIe submits.
+    /// Drain contiguous runs of set bits, including runs spanning words.
+    /// Retain the caller's exact merge gap and half-open upload ranges.
     pub fn take_ranges(&mut self, total_len: u32, merge_gap: u32) -> Vec<(u32, u32)> {
-        if self.full_dirty {
-            self.full_dirty = false;
-            self.dirty_slots.clear();
-            self.dirty_bits.fill(0);
+        if core::mem::take(&mut self.full_dirty) {
             return if total_len > 0 { vec![(0, total_len)] } else { Vec::new() };
         }
-        if self.dirty_slots.is_empty() {
-            return Vec::new();
-        }
-        // Clear bitset before sorting & consuming.
-        for &slot in &self.dirty_slots {
-            let word = (slot / 64) as usize;
-            if let Some(w) = self.dirty_bits.get_mut(word) {
-                *w = 0;
-            }
-        }
-        self.dirty_slots.sort_unstable();
+        self.dirty_words.sort_unstable();
         let mut ranges: Vec<(u32, u32)> = Vec::new();
-        for &slot in &self.dirty_slots {
-            if slot >= total_len {
-                continue;
-            }
-            if let Some(last) = ranges.last_mut()
-                && slot <= last.1.saturating_add(merge_gap)
-            {
-                last.1 = last.1.max(slot + 1);
-            } else {
-                ranges.push((slot, slot + 1));
+        for word in self.dirty_words.drain(..) {
+            let mut bits = core::mem::take(&mut self.dirty_bits[word]);
+            while bits != 0 {
+                let lo = bits.trailing_zeros();
+                let hi = lo + (bits >> lo).trailing_ones();
+                let start = word as u32 * 64 + lo;
+                if start >= total_len {
+                    break;
+                }
+                let end = start.saturating_add(hi - lo).min(total_len);
+                if let Some(last) = ranges.last_mut()
+                    && start <= last.1.saturating_add(merge_gap)
+                {
+                    last.1 = end;
+                } else {
+                    ranges.push((start, end));
+                }
+                if hi == 64 {
+                    break;
+                }
+                bits &= u64::MAX << hi;
             }
         }
-        self.dirty_slots.clear();
         ranges
+    }
+}
+
+#[test]
+fn dirty_words_preserve_sparse_and_dense_ranges_across_boundaries() {
+    let mut tracker = DirtyRangeTracker::default();
+    for len in [0u32, 1, 63, 64, 65, 130, 1025, 4096] {
+        for gap in [0, 1, 4, 16, 64] {
+            let mut expected: Vec<(u32, u32)> = Vec::new();
+            let dirty = |slot: u32| slot < 130 || slot % 127 < 7 || slot % 53 == 0;
+            for slot in (0..len + 64).rev().filter(|&s| dirty(s)) {
+                tracker.mark_dirty(slot);
+                tracker.mark_dirty(slot);
+            }
+            for slot in (0..len).filter(|&s| dirty(s)) {
+                if let Some(last) = expected.last_mut()
+                    && slot <= last.1 + gap
+                {
+                    last.1 = slot + 1;
+                } else {
+                    expected.push((slot, slot + 1));
+                }
+            }
+            assert_eq!(tracker.take_ranges(len, gap), expected);
+            assert!(tracker.is_empty());
+        }
+    }
+}
+
+#[test]
+fn cull_flags_clear_fixed_count_tails_and_keep_main_only_stats() {
+    for tier in [IndirectTier::DirectInstanced, IndirectTier::SingleDrawIndirect,
+        IndirectTier::MultiDrawIndirect, IndirectTier::MultiDrawIndirectCount] {
+        for texture_tier in [TextureBindingTier::PerTextureBatched, TextureBindingTier::BindlessArray { max_textures: 2048 }] {
+            let caps = DotsCapabilities {
+                indirect_tier: tier, texture_tier, indirect_first_instance: true,
+                depth_clip_control: true, compute_supported: tier.uses_gpu_cull(), vertex_storage_supported: true,
+            };
+            for shadow in [false, true] {
+                for stats in [false, true] {
+                    let flags = caps.cull_flags(shadow, stats);
+                    let compact = (shadow || caps.is_bindless()) && tier.mdi_level() >= 2;
+                    if !shadow {
+                        assert_eq!(caps.main_cull_flags(1, stats), flags);
+                        let paged = caps.main_cull_flags(2, stats);
+                        assert_eq!(paged & (CULL_FLAG_COMPACT_BY_BUCKET | CULL_FLAG_CLEAR_TAIL), 0);
+                        assert_eq!(paged & CULL_FLAG_COLLECT_STATS != 0, stats);
+                        assert_ne!(paged & CULL_FLAG_USE_FIRST_INSTANCE, 0);
+                    }
+                    assert_eq!(flags & CULL_FLAG_COLLECT_STATS != 0, stats && !shadow);
+                    assert_eq!(flags & CULL_FLAG_COMPACT_BY_BUCKET != 0, compact);
+                    assert_eq!(flags & CULL_FLAG_CLEAR_TAIL != 0, compact && tier == IndirectTier::MultiDrawIndirect);
+                }
+            }
+        }
     }
 }
 
@@ -654,14 +743,22 @@ pub struct PackedBatchLayout {
     pub main_bucket_ranges: [(u32, u32); NUM_MAIN_BUCKETS],
     /// Per shadow-pass bucket `[base_draw_idx, count)` in `compacted_indirect[]` (length `NUM_SHADOW_BUCKETS`).
     pub shadow_bucket_ranges: [(u32, u32); NUM_SHADOW_BUCKETS],
-    /// Contiguous `(pso_bucket, texture_index, start_batch, batch_count)` runs for `PerTextureBatched` mode.
+    /// Contiguous (PSO bucket, texture or page index, first batch, count) runs.
     pub per_texture_main_runs: Vec<(u32, u32, u32, u32)>,
-    /// Contiguous `(shadow_bucket, texture_index, start_batch, batch_count)` runs for `PerTextureBatched` alpha-test shadow mode.
+    /// Same indexing for alpha-tested shadow runs.
     pub per_texture_shadow_runs: Vec<(u32, u32, u32, u32)>,
 }
 
 /// Compute `base_instance_offset` and bucket slice ranges for a list of batches.
 pub fn pack_batch_offsets(batches: &mut [GpuBatchMeta], resident_counts: &[u32]) -> PackedBatchLayout {
+    pack_batch_offsets_for_renderer(batches, resident_counts, true)
+}
+
+pub(super) fn pack_batch_offsets_for_renderer(
+    batches: &mut [GpuBatchMeta],
+    resident_counts: &[u32],
+    per_texture: bool,
+) -> PackedBatchLayout {
     debug_assert_eq!(batches.len(), resident_counts.len());
     let mut layout = PackedBatchLayout::default();
     let mut cursor = 0u32;
@@ -692,40 +789,56 @@ pub fn pack_batch_offsets(batches: &mut [GpuBatchMeta], resident_counts: &[u32])
         sbase += shadow_counts[b];
     }
 
-    // Build contiguous per-texture runs over the sorted batch order.
-    for (idx, batch) in batches.iter().enumerate() {
-        let idx = idx as u32;
-        if (batch.pso_bucket as usize) < NUM_MAIN_BUCKETS {
-            if let Some(last) = layout.per_texture_main_runs.last_mut()
-                && last.0 == batch.pso_bucket
-                && last.1 == batch.texture_index
-                && last.2 + last.3 == idx
-            {
-                last.3 += 1;
-            } else {
-                layout.per_texture_main_runs.push((batch.pso_bucket, batch.texture_index, idx, 1));
-            }
-        }
-        if (batch.shadow_bucket as usize) < NUM_SHADOW_BUCKETS {
-            // Opaque shadow buckets do not sample textures, so collapse texture key to NO_TEXTURE.
-            let tex = if batch.shadow_bucket >= ShadowPsoBucket::MaskBack as u32 {
-                batch.texture_index
-            } else {
-                NO_TEXTURE
+    if per_texture {
+        layout.build_texture_runs(batches, None);
+    }
+    layout
+}
+
+impl PackedBatchLayout {
+    /// A run binds one texture pair on fallback devices, or one page of
+    /// pairs in a large bindless scene. Preserve the original batch order.
+    pub(super) fn build_texture_runs(&mut self, batches: &[GpuBatchMeta], page_size: Option<u32>) {
+        self.per_texture_main_runs.clear();
+        self.per_texture_shadow_runs.clear();
+        // Build contiguous per-texture runs over the sorted batch order.
+        for (idx, batch) in batches.iter().enumerate() {
+            let idx = idx as u32;
+            let texture_key = match page_size {
+                Some(_) if batch.texture_index == NO_TEXTURE => 0,
+                Some(size) => batch.texture_index / size,
+                None => batch.texture_index,
             };
-            if let Some(last) = layout.per_texture_shadow_runs.last_mut()
-                && last.0 == batch.shadow_bucket
-                && last.1 == tex
-                && last.2 + last.3 == idx
-            {
-                last.3 += 1;
-            } else {
-                layout.per_texture_shadow_runs.push((batch.shadow_bucket, tex, idx, 1));
+            if (batch.pso_bucket as usize) < NUM_MAIN_BUCKETS {
+                if let Some(last) = self.per_texture_main_runs.last_mut()
+                    && last.0 == batch.pso_bucket
+                    && last.1 == texture_key
+                    && last.2 + last.3 == idx
+                {
+                    last.3 += 1;
+                } else {
+                    self.per_texture_main_runs.push((batch.pso_bucket, texture_key, idx, 1));
+                }
+            }
+            if (batch.shadow_bucket as usize) < NUM_SHADOW_BUCKETS {
+                // Opaque shadow buckets do not sample textures, so collapse texture key to NO_TEXTURE.
+                let tex = if batch.shadow_bucket >= ShadowPsoBucket::MaskBack as u32 {
+                    texture_key
+                } else {
+                    NO_TEXTURE
+                };
+                if let Some(last) = self.per_texture_shadow_runs.last_mut()
+                    && last.0 == batch.shadow_bucket
+                    && last.1 == tex
+                    && last.2 + last.3 == idx
+                {
+                    last.3 += 1;
+                } else {
+                    self.per_texture_shadow_runs.push((batch.shadow_bucket, tex, idx, 1));
+                }
             }
         }
     }
-
-    layout
 }
 
 /// Shared append-only GPU geometry mega-buffer (single vertex buffer + single u32 index buffer).
@@ -936,4 +1049,69 @@ impl<T: PodBytes> PersistentGpuBuffer<T> {
         let byte_offset = u64::from(start_elem) * core::mem::size_of::<T>() as u64;
         queue.write_buffer(&self.buffer, byte_offset, slice_as_bytes(data));
     }
+}
+
+#[test]
+fn texture_pages_keep_material_flags_and_reconstruct_global_indices() {
+    let page = MAX_BINDLESS_TEXTURES;
+    let ids = [0, page - 1, page, page + 1, 2 * page - 1, 2 * page, NO_TEXTURE];
+    let mut mats = ids.map(|id| GpuMaterial {
+        tex_info: [
+            id,
+            1,
+            if id == NO_TEXTURE { 0 } else { mat_flags::HAS_TEXTURE | mat_flags::ALPHA_TEST },
+            MainPsoBucket::MaskBack as u32,
+        ],
+        ..Default::default()
+    });
+    let total = 2 * page + 1;
+    assert!(sanitize_materials_for_bindless(&mats, total).is_none());
+    let original = mats;
+    localize_texture_indices(&mut mats, page);
+    for (old, new) in original.iter().zip(&mats) {
+        assert_eq!(new.tex_info[1..], old.tex_info[1..]);
+        let id = old.tex_info[0];
+        if id == NO_TEXTURE {
+            assert_eq!(new.tex_info[0], NO_TEXTURE);
+        } else {
+            assert!(new.tex_info[0] < page);
+            assert_eq!(id / page * page + new.tex_info[0], id);
+        }
+    }
+}
+
+#[test]
+fn texture_runs_preserve_group_order_across_pages_and_shadow_gaps() {
+    let mask = MainPsoBucket::MaskDouble as u32;
+    let shadow = ShadowPsoBucket::MaskDouble as u32;
+    let blend = MainPsoBucket::BlendDouble as u32;
+    let mut batches = [0, 3, 4, 5, 7, 8, NO_TEXTURE, 4, 5].map(|texture_index| GpuBatchMeta {
+        texture_index,
+        pso_bucket: mask,
+        shadow_bucket: shadow,
+        ..Default::default()
+    });
+    batches[3].shadow_bucket = ShadowPsoBucket::None as u32;
+    for b in &mut batches[7..] {
+        b.pso_bucket = blend;
+        b.shadow_bucket = ShadowPsoBucket::None as u32;
+    }
+    let mut layout = pack_batch_offsets_for_renderer(&mut batches, &[1; 9], false);
+    let main_offsets = layout.main_bucket_ranges;
+    let shadow_offsets = layout.shadow_bucket_ranges;
+    assert!(layout.per_texture_main_runs.is_empty());
+    layout.build_texture_runs(&batches, Some(4));
+    assert_eq!(layout.per_texture_main_runs, [
+        (mask, 0, 0, 2), (mask, 1, 2, 3), (mask, 2, 5, 1), (mask, 0, 6, 1),
+        (blend, 1, 7, 2),
+    ]);
+    assert_eq!(layout.per_texture_shadow_runs, [
+        (shadow, 0, 0, 2), (shadow, 1, 2, 1), (shadow, 1, 4, 1),
+        (shadow, 2, 5, 1), (shadow, 0, 6, 1),
+    ]);
+    assert_eq!(layout.main_bucket_ranges, main_offsets);
+    assert_eq!(layout.shadow_bucket_ranges, shadow_offsets);
+    layout.build_texture_runs(&batches, None);
+    assert_eq!(layout.per_texture_main_runs.len(), 9);
+    assert_eq!(layout.per_texture_main_runs[6].1, NO_TEXTURE);
 }

@@ -561,7 +561,7 @@ fn recruit_definition_values_the_building_limit_consumed_by_a_truck() {
     data.defs.push(truck);
     let world = crate::World::empty(data.into(), Default::default(), 1);
     let view = View {
-        world: &world, placements: None, me: 0, kingdom: 0, team: 0, hostile: vec![], allied: vec![],
+        world: &world, sites: crate::deploy::SiteSearch::new(&world), placements: None, me: 0, kingdom: 0, team: 0, hostile: vec![], allied: vec![],
         orgs: vec![], buildings: vec![], trucks: vec![], ghosts: vec![], income: [0.; 3], stockpile: [0.; 3],
     };
     let ego = Ego { other_short_need: 20., scaling_mult: 0.3, ..Default::default() };

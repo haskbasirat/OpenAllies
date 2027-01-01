@@ -237,6 +237,11 @@ impl Ctx<'_, '_> {
     /// `7A3860` of the goal engine on `cost` (`affordable_7a3860`), with the
     /// kingdom's books: +0x1A0 provided and +0x1B8 consumed per resource.
     pub fn affordable(&self, cost: &[f32], have: &[f32], relaxed: bool) -> bool {
+        // No resource slots to check and no settlement reserve in this
+        // context. A nonempty all-zero cost still checks negative stocks.
+        if cost.is_empty() {
+            return true;
+        }
         let v = self.view;
         let books = v.world.books.kingdom(v.kingdom);
         let kinds = self.purchase_kinds();
@@ -382,7 +387,7 @@ pub struct Goal {
 }
 
 impl Goal {
-    fn new(key: Key, kind: usize, raw: f32, region: u32, target: Vec2) -> Self {
+    pub(super) fn new(key: Key, kind: usize, raw: f32, region: u32, target: Vec2) -> Self {
         Goal {
             key,
             kind,
@@ -733,7 +738,14 @@ fn apply_flares(c: &Ctx<'_, '_>, player: &Player, goals: &mut [Goal]) {
 fn order_buckets(goals: &mut [Goal], memory: &Memory) {
     // Stable for new offers. Reused goals keep the previous list order
     // even when the current priority would put them in a different order.
-    goals.sort_by_key(|g| (g.kind, memory.bucket_order.get(&g.key).copied()));
+    // Computing a rank requires a tree lookup. On large rosters query it
+    // once per goal, keeping the same stable ordering for equal keys.
+    let rank = |g: &Goal| (g.kind, memory.bucket_order.get(&g.key).copied());
+    if goals.len() >= 128 && !memory.bucket_order.is_empty() {
+        goals.sort_by_cached_key(rank);
+    } else {
+        goals.sort_by_key(rank);
+    }
 }
 
 /// Evaluate each bucket once, in registration order. The length of the
@@ -755,7 +767,10 @@ fn finalize(g: &mut Goal, ego: &Ego, memory: &Memory, rng: &mut SaiRng) {
         g.base = g.raw;
         return;
     }
-    let gp = ego.goal(g.kind);
+    // Only the scalar priority settings are read here. Borrow the record
+    // so a full preference list is not cloned for every offered target.
+    let neutral = data::GoalPriority::default();
+    let gp = ego.goal_priorities.get(g.kind).unwrap_or(&neutral);
     let fuzziness = if gp.fuzziness < 0.0 { ego.fuzziness } else { gp.fuzziness };
     let inertia = if gp.inertia < 0.0 { ego.goal_inertia } else { gp.inertia };
     let mut p = g.raw * gp.multiplier + gp.bonus;
@@ -788,7 +803,8 @@ fn finalize(g: &mut Goal, ego: &Ego, memory: &Memory, rng: &mut SaiRng) {
 /// (+28), the final base. Nothing is written for a goal whose priority before fuzz is
 /// not above zero and at its minimum.
 fn goal_row(c: &Ctx<'_, '_>, g: &Goal, memory: &Memory) -> Option<String> {
-    let gp = c.ego.goal(g.kind);
+    let neutral = data::GoalPriority::default();
+    let gp = c.ego.goal_priorities.get(g.kind).unwrap_or(&neutral);
     let before = g.raw * gp.multiplier + gp.bonus;
     if g.raw <= 0.0 || before <= 0.0 || before < gp.minimum {
         return None;
@@ -849,10 +865,11 @@ fn unpack_placement(world: &crate::World, truck: ActorId, building: DefId, point
     crate::deploy::placement(world, building, origin, crate::deploy::unpack_facing(None))
 }
 
-fn unpack_site_clear(world: &crate::World, truck: ActorId, building: DefId, point: Vec2) -> bool {
+fn unpack_site_clear(sites: &crate::deploy::SiteSearch<'_>, truck: ActorId, building: DefId, point: Vec2) -> bool {
+    let world = sites.world();
     let (at, facing) = unpack_placement(world, truck, building, point);
     let direction = crate::deploy::placement_direction(world.data.def(building).axis_locked, facing);
-    crate::deploy::spot_clear_facing(world, building, at, direction, Some(truck)).is_ok()
+    sites.clear(building, at, direction, Some(truck))
 }
 
 /// A truck that stopped short may already be on the right construction
@@ -866,7 +883,7 @@ pub(super) fn same_unpack_site(world: &crate::World, truck: ActorId, requested: 
     {
         return None;
     }
-    unpack_site_clear(world, truck, building, here).then_some(here)
+    unpack_site_clear(&crate::deploy::SiteSearch::new(world), truck, building, here).then_some(here)
 }
 
 #[test]
@@ -893,8 +910,9 @@ fn ai_unpack_respects_the_snapped_padded_footprint_and_truck_offset() {
     assert_eq!(unpack_spacing(&w, 1), 5.0);
     // The neighboring structure starts at x=47. The padded HQ extends
     // five meters either side of its snapped center (42 or 43).
-    assert!(unpack_site_clear(&w, truck, 1, Vec2::new(44.4, 50.0)));
-    assert!(!unpack_site_clear(&w, truck, 1, Vec2::new(44.6, 50.0)));
+    let sites = crate::deploy::SiteSearch::new(&w);
+    assert!(unpack_site_clear(&sites, truck, 1, Vec2::new(44.4, 50.0)));
+    assert!(!unpack_site_clear(&sites, truck, 1, Vec2::new(44.6, 50.0)));
     w.actors[truck as usize].pos.x = 44.4;
     assert_eq!(same_unpack_site(&w, truck, Vec2::new(44.2, 50.)), Some(Vec2::new(44.4, 50.)));
     assert_eq!(same_unpack_site(&w, truck, Vec2::new(44.6, 50.)), None);
@@ -929,7 +947,7 @@ fn find_site(c: &Ctx<'_, '_>, def: DefId, region: u32, truck: ActorId, from: Vec
         c.view.buildings.iter().all(|b| b.pos.distance(p) >= b.radius + radius + pad)
             && crate::movement::deploy_spot_problem(w, truck, p).is_none()
             && reach.reachable(from, p)
-            && unpack_site_clear(w, truck, def, p)
+            && unpack_site_clear(&c.view.sites, truck, def, p)
     })
 }
 
@@ -940,7 +958,7 @@ pub(super) fn air_recruit_site(c: &Ctx<'_, '_>, def: DefId, region: u32, rng: &m
     region_site(c, def, region, rng, |p| {
         let (at, facing) = crate::deploy::placement(w, def, p, crate::deploy::unpack_facing(None));
         let direction = crate::deploy::placement_direction(w.data.def(def).axis_locked, facing);
-        crate::deploy::spot_clear_facing(w, def, at, direction, None).is_ok()
+        c.view.sites.clear(def, at, direction, None)
     })
 }
 
@@ -2106,7 +2124,7 @@ fn attach_goals(c: &Ctx<'_, '_>, val: &Val<'_, '_, '_>, goals: &mut Vec<Goal>) {
 /// ActorPreference contributions of one organization to a goal type:
 /// additive value and, per preference, the number of matches.
 fn preferences(c: &Ctx<'_, '_>, kind: usize, o: &super::view::OrgView) -> (f32, Vec<u32>) {
-    let gp = c.ego.goal(kind);
+    let Some(gp) = c.ego.goal_priorities.get(kind) else { return (0., Vec::new()) };
     let w = c.view.world;
     let org = &w.orgs[o.id as usize];
     let mut add = 0.0;
@@ -2130,7 +2148,7 @@ fn preferences(c: &Ctx<'_, '_>, kind: usize, o: &super::view::OrgView) -> (f32, 
 }
 
 fn pref_mult(c: &Ctx<'_, '_>, kind: usize, counts: &[u32], companies: &[u32]) -> f32 {
-    let gp = c.ego.goal(kind);
+    let Some(gp) = c.ego.goal_priorities.get(kind) else { return 1. };
     let mut m = 1.0;
     for (i, pref) in gp.preferences.iter().enumerate() {
         let n = counts.get(i).copied().unwrap_or(0);
@@ -2917,6 +2935,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn free_goals_do_not_check_stock_but_zero_cost_entries_do() {
+        let (world, regions, inf, data, bound, _) = crate::ai::rai::tests::test_world_and_ai();
+        let view = View::build(&world, &bound, 0);
+        let c = Ctx { view: &view, bound: &bound, ego: &data.egos[0], regions: &regions, inf: &inf, now: 0. };
+        assert!(c.affordable(&[], &[-1.], true));
+        assert!(!c.affordable(&[0.], &[-1.], true));
+    }
+
+    #[test]
     fn priority_draws_follow_type_buckets_then_insertion_order() {
         let mut goals = [
             Goal::new(Key::Defend(1), data::DEFEND_REGION, 50., 1, Vec2::ZERO),
@@ -2949,6 +2976,35 @@ mod tests {
         let mut goals = [2, 3, 4, 5].map(|r| Goal::new(Key::Attack(r), data::ATTACK_REGION, 1., r, Vec2::ZERO));
         order_buckets(&mut goals, &memory);
         assert_eq!(goals.map(|g| g.region), [3, 5, 4, 2]);
+    }
+
+    #[test]
+    fn cached_bucket_ranks_preserve_offer_order_and_priority_draws() {
+        let mut memory = Memory::default();
+        let mut goals: Vec<_> = (0..301).map(|i| {
+            let r = (i * 71) % 301;
+            let (key, kind) = match i % 3 {
+                0 => (Key::Attack(r), data::ATTACK_REGION),
+                1 => (Key::Defend(r), data::DEFEND_REGION),
+                _ => (Key::Bombard(r), data::BOMBARD),
+            };
+            if i % 5 != 0 {
+                memory.bucket_order.insert(key, (i % 23) as usize);
+            }
+            Goal::new(key, kind, 20., r, Vec2::ZERO)
+        }).collect();
+        let mut reference = goals.clone();
+        reference.sort_by_key(|g| (g.kind, memory.bucket_order.get(&g.key).copied()));
+        order_buckets(&mut goals, &memory);
+        let ego = Ego { fuzziness: 200., ..Default::default() };
+        let mut rng = SaiRng::from_seed(47);
+        let mut expected = rng;
+        for (g, other) in goals.iter_mut().zip(&mut reference) {
+            finalize(g, &ego, &memory, &mut rng);
+            finalize(other, &ego, &memory, &mut expected);
+            assert_eq!((g.key, g.base.to_bits(), g.fuzzy.to_bits()), (other.key, other.base.to_bits(), other.fuzzy.to_bits()));
+        }
+        assert_eq!(rng.state, expected.state);
     }
 
     #[test]

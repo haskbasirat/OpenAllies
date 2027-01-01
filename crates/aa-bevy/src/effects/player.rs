@@ -208,6 +208,18 @@ impl Player {
             player.age = 0.0;
         }
         player.eval_nodes();
+        // Local matrices and inherited visibility in a controller-free
+        // branch never change. The attachment transform is applied later,
+        // so keep these exact initial results across moves and substeps.
+        for (i, node) in fx.nodes.iter().enumerate() {
+            let dynamic_parent = node.p >= 0 && (node.p as usize) < i && player.needed[node.p as usize] != 0;
+            if !dynamic_parent && node.kf.is_none() && node.vis.is_none() {
+                player.needed[i] = 0;
+            }
+        }
+        while player.needed.last() == Some(&0) {
+            player.needed.pop();
+        }
         player
     }
 
@@ -235,8 +247,8 @@ impl Player {
 
     fn eval_nodes_masked(&mut self, mask: u8) {
         let t = self.age.max(0.0);
-        for (i, node) in self.fx.nodes.iter().enumerate() {
-            if self.needed[i] & mask == 0 {
+        for (i, (&needed, node)) in self.needed.iter().zip(&self.fx.nodes).enumerate() {
+            if needed & mask == 0 {
                 continue;
             }
             let local = node.local(t);
@@ -726,6 +738,38 @@ mod tests {
     fn dust() -> Player {
         let fx = dust_effect();
         Player::new(Box::leak(Box::new(fx)), Mat4::IDENTITY, 1.0, f32::INFINITY, 19, 0)
+    }
+
+    #[test]
+    fn cached_static_nodes_match_full_evaluation_across_attachment_moves() {
+        let mut fx = dust_effect();
+        fx.nodes = serde_json::from_str(r#"[
+            {"p":-1,"t":[4,5,6],"q":[0,0,0,1],"s":1},
+            {"p":0,"t":[0,1,0],"q":[0,0,0,1],"s":2,
+             "kf":{"start":0,"stop":1,"t":{"k":[[0,0,1,0],[1,0,5,0]]}},
+             "vis":{"start":0,"stop":1,"k":[[0,1],[0.5,0]]}},
+            {"p":1,"t":[1,0,0],"q":[0,0,0,1],"s":1},
+            {"p":0,"t":[0,0,2],"q":[0,0,0,1],"s":1}
+        ]"#).unwrap();
+        fx.emitters[0].node = 2;
+        fx.emitters[0].emitter.obj = 3;
+        let fx: &'static NifEffect = Box::leak(Box::new(fx));
+        let make = || Player::new(fx, Mat4::IDENTITY, 1., f32::INFINITY, 19, 0);
+        let mut cached = make();
+        let mut reference = make();
+        reference.needed = needed_nodes(fx);
+        assert_eq!(cached.needed, [0, 1, 1]);
+        for i in 1..=18 {
+            let place = Mat4::from_translation(Vec3::X * i as f32);
+            cached.set_placement(place);
+            reference.set_placement(place);
+            assert_eq!(cached.update(0.075, 80), reference.update(0.075, 80));
+            assert_eq!(cached.world, reference.world);
+            assert_eq!(cached.visible, reference.visible);
+            assert_eq!(cached.rng.0, reference.rng.0);
+            let positions = |p: &Player| p.emitters[0].particles.iter().map(|v| v.pos).collect::<Vec<_>>();
+            assert_eq!(positions(&cached), positions(&reference));
+        }
     }
 
     fn dust_effect() -> NifEffect {

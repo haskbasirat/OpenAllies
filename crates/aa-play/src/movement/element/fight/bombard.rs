@@ -60,7 +60,7 @@ pub(in crate::movement) fn bombard_in(
             // already uses the lower cap (Kursk, T8045–8051). Without
             // Targeted there is no overlapping grant (LastFilm_0, T5054).
             let before = max_speed_with(&mut host.ms.speeds, host.world, id, MemberProperties::LeavingEngage);
-            if let Some(c) = host.world.combat.actors.get_mut(id as usize) {
+            if let Some(c) = host.world.combat.actors.row_mut(id as usize) {
                 c.credit_speed_before_removal = Some(before);
             }
         }

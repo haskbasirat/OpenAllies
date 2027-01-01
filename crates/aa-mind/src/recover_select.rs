@@ -12,7 +12,10 @@
 use crate::{
     Error, Result,
     rout_score::{self, Candidate, RoutWorld, tile_coordinate},
-    x87::{n, num, store, unit_random},
+    x87::{
+        fast::{n, store, unit_random},
+        num,
+    },
 };
 use aa_numeric::Precision;
 use serde::{Deserialize, Serialize};
@@ -141,7 +144,7 @@ pub fn select(
                     moved_from: context.moved_from,
                     recover: true,
                 };
-                let value = rout_score::score(&candidate, &context.score, world, p)?;
+                let value = rout_score::score_register(&candidate, &context.score, world, p)?;
                 if value.compare(&n(best)?) == Ordering::Greater {
                     best = store(value)?;
                     best_position = position;

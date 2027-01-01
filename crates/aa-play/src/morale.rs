@@ -135,20 +135,19 @@ impl RegimentState {
     }
 }
 
-/// The hosted Mind's Unpack state (Mind +0x280) is on top of the stack.
-fn unpack_current(world: &World, id: OrgId) -> bool {
-    world.books.minds.top_offset(crate::minds::ORGANIZATION_MIND | id) == Some(0x280)
-}
-
 /// The regiment's current Mind state, read from what holds it: `crate::combat`
 /// (rout, reform, exhausted, engage, tasks), `crate::orders`, the hosted Mind.
 pub fn regiment_state(world: &World, id: OrgId) -> RegimentState {
-    state_in(world, &world.combat, id)
+    state_in(world, world.combat.org(id), id)
 }
 
 /// 520250 reports mind_resting without leaving the Move Mind state.
 pub(crate) fn reported_state(world: &World, st: &CombatState, id: OrgId) -> RegimentState {
-    let state = state_in(world, st, id);
+    reported_row(world, st.org(id), id)
+}
+
+fn reported_row(world: &World, row: Option<&combat::OrgCombat>, id: OrgId) -> RegimentState {
+    let state = state_in(world, row, id);
     if state == RegimentState::Move && world.books.org(id).is_some_and(|b| b.follow_resting) {
         RegimentState::Sleep
     } else {
@@ -157,12 +156,12 @@ pub(crate) fn reported_state(world: &World, st: &CombatState, id: OrgId) -> Regi
 }
 
 /// [`regiment_state`] while the combat state is taken out of the world.
-fn state_in(world: &World, st: &CombatState, id: OrgId) -> RegimentState {
+fn state_in(world: &World, row: Option<&combat::OrgCombat>, id: OrgId) -> RegimentState {
     let top = world.books.minds.top_offset(crate::minds::ORGANIZATION_MIND | id);
     if top == Some(aa_mind::cai_thinks::RAMPAGE_OFFSET) {
         return RegimentState::Rampage;
     }
-    let Some(o) = st.org(id) else { return RegimentState::Sleep };
+    let Some(o) = row else { return RegimentState::Sleep };
     if o.routing.is_some() {
         return RegimentState::Rout;
     }
@@ -172,8 +171,9 @@ fn state_in(world: &World, st: &CombatState, id: OrgId) -> RegimentState {
     if o.reform.is_some() {
         return RegimentState::Reform;
     }
-    // The regiment Mind's fighting states.
-    match crate::movement::fight_state(world, id) {
+    // The hosted stack cannot change during this read. Reuse the same
+    // offset for the fighting states, Unpack and Move.
+    match crate::movement::fight_state_at(top) {
         Some(crate::movement::FightState::Engage) => return RegimentState::Engage,
         Some(crate::movement::FightState::Chasing) => return RegimentState::Chasing,
         Some(crate::movement::FightState::Reform) => return RegimentState::Reform,
@@ -195,7 +195,7 @@ fn state_in(world: &World, st: &CombatState, id: OrgId) -> RegimentState {
     if crate::orders::exploring(world, id) {
         return RegimentState::Explore;
     }
-    if unpack_current(world, id) {
+    if top == Some(0x280) {
         return RegimentState::Unpack;
     }
     match world.orgs[id as usize].order {
@@ -265,12 +265,11 @@ fn property_recipients(world: &World, id: OrgId, p: &crate::data::PropertyDef) -
             && p.required_properties.iter().all(|r| d.properties.iter().chain(extra).any(|q| q.eq_ignore_ascii_case(r)))
     };
     let direct = qualifies(def, &[]);
-    let member = |slot: usize| org.members.iter().filter_map(|&a| world.actor(a))
-        .find(|a| a.alive && !a.removed && a.slot == Some(slot as u16));
+    let member = combat::live_slots(world, org, combat::SlotLookup::Assigned);
     let mut inherited = false;
     let mut count = 0;
     for slot in 0..def.slots.len() {
-        if let Some(a) = member(slot) {
+        if let Some(a) = member(slot).map(|m| &world.actors[m as usize]) {
             let extra = world.books.actor(a.id).map_or(&[][..], |b| b.properties.as_slice());
             if qualifies(world.data.def(a.def), extra) {
                 inherited = true;
@@ -339,9 +338,10 @@ fn maximum_with_modifiers(world: &World, st: &CombatState, id: OrgId, member_tra
             max = fstp(x87::add(ld(through(world.data.def(world.actors[m as usize].def).morale_value, 0.0)), ld(max)));
         }
     } else {
+        let member_at = combat::live_slots(world, &world.orgs[i], combat::SlotLookup::Assigned);
         for slot in 0..def.slots.len() {
             let Some(d) = crate::production::slot_element(world, id, slot).filter(|&d| d != crate::data::NO_DEF) else { continue };
-            let member = world.orgs[i].members.iter().copied().find(|&m| world.actors.get(m as usize).is_some_and(|a| a.alive && !a.removed && a.slot == Some(slot as u16)));
+            let member = member_at(slot);
             let value = world.data.def(d).morale_value;
             // The regiment's own properties are in its members' modifier state too:
             // a recon regiment (MORALE +3) reads 25 + 3 + 3 per living member.
@@ -438,7 +438,13 @@ fn is_actual_eff_state(state: RegimentState) -> bool {
     )
 }
 
-fn formation_desired_efficiency(world: &World, st: &CombatState, id: OrgId, state: RegimentState) -> Option<f32> {
+fn formation_desired_efficiency(
+    world: &World,
+    modifiers: &combat::SharedModifiers,
+    row: &combat::OrgCombat,
+    id: OrgId,
+    state: RegimentState,
+) -> Option<f32> {
     let i = id as usize;
     let def = world.data.def(world.orgs[i].def);
     // What the state reports at its vtable +0x20 (`51D8F0`, `520250`, `51DC20`,
@@ -449,18 +455,24 @@ fn formation_desired_efficiency(world: &World, st: &CombatState, id: OrgId, stat
         // COMBAT: mind_engaged, mind_bombard, mind_guarding and mind_attacking.
         RegimentState::Engage | RegimentState::Bombard => def.combat_formation,
         RegimentState::Guard if crate::movement::org_guard_actor_state(world, id) != crate::movement::GuardActorState::Move => def.combat_formation,
-        RegimentState::Kill if !st.orgs[i].kill_is_move => def.combat_formation,
+        RegimentState::Kill if !row.kill_is_move => def.combat_formation,
         // 520250: the Move state's command kind 0 reports mind_attacking (COMBAT),
         // kind 7 reports mind_retreating (RETREAT).
-        RegimentState::Move if st.orgs[i].move_is_kill => def.combat_formation,
+        RegimentState::Move if row.move_is_kill => def.combat_formation,
         RegimentState::Move if crate::orders::retreating(world, id) => def.retreat_formation,
         // DESIRED: mind_moving (a move command's Kill state, `51D8F0` kind 5;
         // a Guard state walking), mind_exploring, mind_unpacking, mind_joining...
         _ => crate::player_orders::desired_formation(world, id),
     };
-    let mods = formation
-        .and_then(|f| def.formations.get(f))
-        .and_then(|f| world.data.formation_modifiers.get(&f.id.to_ascii_lowercase()))?;
+    modifiers.formation_efficiency(world, world.orgs[i].def, formation?)
+}
+
+pub(crate) fn formation_efficiency_from_data(data: &crate::data::GameData, name: &str) -> Option<f32> {
+    let mods = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+        data.formation_modifiers.get(&name.to_ascii_lowercase())
+    } else {
+        data.formation_modifiers.get(name)
+    }?;
     let mut found = false;
     let mut sum = 0.0f32;
     for m in mods {
@@ -480,10 +492,9 @@ fn formation_desired_efficiency(world: &World, st: &CombatState, id: OrgId, stat
     Some(if value > 0.0 { value } else { 1.0 })
 }
 
-fn desired_efficiency(world: &World, st: &mut CombatState, id: OrgId) -> f32 {
-    let state = reported_state(world, st, id);
+fn desired_efficiency(world: &World, modifiers: &combat::SharedModifiers, o: &mut combat::OrgCombat, id: OrgId) -> f32 {
+    let state = reported_row(world, Some(o), id);
     let active = is_actual_eff_state(state);
-    let o = &mut st.orgs[id as usize];
     if active {
         o.actual_eff_state = true;
         o.eff_actual_locked = true;
@@ -494,7 +505,7 @@ fn desired_efficiency(world: &World, st: &mut CombatState, id: OrgId) -> f32 {
     if o.eff_actual_locked {
         return 1.0;
     }
-    match formation_desired_efficiency(world, st, id, state) {
+    match formation_desired_efficiency(world, modifiers, o, id, state) {
         Some(v) if v > 0.0 => v,
         _ => 1.0,
     }
@@ -506,11 +517,21 @@ fn desired_efficiency(world: &World, st: &mut CombatState, id: OrgId) -> f32 {
 /// the periodic queues and the morale pass have run.
 pub(crate) fn refresh_efficiency_targets(world: &mut World) {
     let mut st = std::mem::take(&mut world.combat);
-    for (i, org) in world.orgs.iter().enumerate().take(st.orgs.len()) {
-        if org.alive && !st.orgs[i].destroyed {
-            let desired = desired_efficiency(world, &mut st, i as OrgId);
-            st.orgs[i].attack_efficiency_desired = desired;
+    // Only the final target publication is independent. Timed maintenance
+    // still advances the stored value in delivery order, including reactions.
+    let modifiers = &st.shared_modifiers;
+    let len = world.orgs.len().min(st.orgs.len());
+    let rows = &mut st.orgs.as_mut_slice()[..len];
+    let publish = |(i, row): (usize, &mut combat::OrgCombat)| {
+        if world.orgs[i].alive && !row.destroyed {
+            row.attack_efficiency_desired = desired_efficiency(world, modifiers, row, i as OrgId);
         }
+    };
+    if len >= 384 && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        rows.par_iter_mut().enumerate().with_min_len(64).for_each(publish);
+    } else {
+        rows.iter_mut().enumerate().for_each(publish);
     }
     world.combat = st;
 }
@@ -529,7 +550,7 @@ pub(crate) fn restore_saved_efficiency(world: &mut World) {
         let state = reported_state(world, &st, o);
         st.orgs[i].eff_actual_locked = true;
         st.orgs[i].actual_eff_state = is_actual_eff_state(state);
-        if let Some(desired) = formation_desired_efficiency(world, &st, o, state)
+        if let Some(desired) = formation_desired_efficiency(world, &st.shared_modifiers, &st.orgs[i], o, state)
             && desired != 1.0
         {
             st.orgs[i].attack_efficiency_desired = 1.0;
@@ -544,7 +565,9 @@ fn refresh_level_values(world: &mut World, st: &mut CombatState, id: OrgId) {
     let def = world.data.def(world.orgs[i].def);
     let breakpoint_add = level(world, st, id).map_or(0., |l| l.morale_breakpoint);
     st.orgs[i].breakpoint = def.morale_breakpoint - breakpoint_add;
-    for m in world.orgs[i].members.clone() {
+    // The health refresh changes only the member and its combat state.
+    for slot in 0..world.orgs[i].members.len() {
+        let m = world.orgs[i].members[slot];
         // (core) 502A70: the level amount adds to the handicap/technology
         // HEALTH amounts (and the enchantments') in one multiplier.
         crate::combat::refresh_max_health(world, st, m);
@@ -1044,12 +1067,12 @@ pub(crate) fn rout_handler(world: &mut World, st: &mut CombatState, id: OrgId) {
 /// The first steps of TickMaintenance `57C8E0` (queue 1, once a second in its
 /// bucket), the scheduler's delivery: morale `57A0A0`, engagement experience
 /// `579600`, attack efficiency `5785D0`.
-pub(crate) fn maintenance_delivery(world: &mut World, id: OrgId, elapsed: f32) {
+pub(crate) fn maintenance_delivery(world: &mut World, id: OrgId, elapsed: f32, roster: Option<&crate::scheduler::MaintenanceActors>) {
     if !world.orgs.get(id as usize).is_some_and(|o| o.alive) {
         return;
     }
     let mut st = std::mem::take(&mut world.combat);
-    st.prepare(world);
+    st.prepare_in(world, roster);
     maintenance(world, &mut st, id, elapsed);
     world.combat = st;
 }
@@ -1063,7 +1086,6 @@ fn maintenance(world: &mut World, st: &mut CombatState, id: OrgId, dt: f32) {
     }
     let rules = st.rules.clone().expect("prepared");
     let desc = descriptor(world, st, id);
-    let lvl = level(world, st, id).cloned().unwrap_or_default();
     // 57A0A0: replenish (the supply bonus unless out of supply, +100 bit19):
     // fstp(rate * dt), then fstp(that * MORALE_RECOVERY_RATE (+44)).
     if desc.morale_replenish {
@@ -1073,7 +1095,7 @@ fn maintenance(world: &mut World, st: &mut CombatState, id: OrgId, dt: f32) {
         if in_supply {
             rate = x87::add(rate, ld(rules.morale_supply_bonus));
         }
-        let recovery = (1.0 + lvl.morale_recovery).max(rules.clamp_multiply);
+        let recovery = (1.0 + level(world, st, id).map_or(0.0, |lvl| lvl.morale_recovery)).max(rules.clamp_multiply);
         let amount = fstp(x87::mul(ld(fstp(x87::mul(rate, ld(dt)))), ld(recovery)));
         gain(world, st, id, amount);
     }
@@ -1121,7 +1143,7 @@ fn maintenance(world: &mut World, st: &mut CombatState, id: OrgId, dt: f32) {
         let maximum = morale_maximum(world, st, id);
         rescale_morale(world, st, id, maximum);
     }
-    let desired = desired_efficiency(world, st, id);
+    let desired = desired_efficiency(world, &st.shared_modifiers, &mut st.orgs[i], id);
     let o = &mut st.orgs[i];
     o.attack_efficiency_desired = desired;
     if o.attack_efficiency > o.attack_efficiency_desired {
@@ -1167,7 +1189,7 @@ pub(crate) fn check_entrenchment(world: &World, st: &mut CombatState, id: OrgId)
         // refresh, superseding the last removal snapshot.
         for &m in &world.orgs[i].members {
             if st.extras().def(world.actors[m as usize].def).entrench_dv != 0.0
-                && let Some(c) = st.actors.get_mut(m as usize)
+                && let Some(c) = st.actors.row_mut(m as usize)
             {
                 c.reset_credit_snapshot();
             }
@@ -1261,6 +1283,77 @@ mod tests {
         st.orgs[0].breakpoint = 50.0;
         w.orgs[0].morale = 40.0;
         (w, st)
+    }
+
+    #[test]
+    fn final_efficiency_publication_matches_serial_across_same_tick_state_changes() {
+        let (mut world, mut st) = scene();
+        let template = world.orgs[0].clone();
+        world.orgs.resize(581, template);
+        st.orgs.resize_with(579, combat::OrgCombat::default);
+        for (i, org) in world.orgs.iter_mut().enumerate() {
+            org.id = i as OrgId;
+            org.alive = i % 11 != 0;
+            org.order = if i % 3 == 0 { Order::Move { to: Vec2::X, attack_move: false } } else { Order::Idle };
+        }
+        for (i, row) in st.orgs.iter_mut().enumerate() {
+            row.destroyed = i % 7 == 0;
+            row.actual_eff_state = i % 2 == 0;
+            row.eff_actual_locked = i % 5 == 0;
+            row.attack_efficiency = 0.73;
+            row.attack_efficiency_desired = 0.81;
+            row.task = (i % 3 == 1).then_some(combat::tasks::Task::Repair(0));
+        }
+        let serial = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let parallel = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        for pass in 0..3 {
+            world.combat = st.clone();
+            serial.install(|| refresh_efficiency_targets(&mut world));
+            let reference = std::mem::replace(&mut world.combat, st);
+            parallel.install(|| refresh_efficiency_targets(&mut world));
+            st = std::mem::take(&mut world.combat);
+            assert_eq!(st.orgs.len(), 579);
+            for (i, (row, expected)) in st.orgs.iter_mut().zip(reference.orgs.iter()).enumerate() {
+                assert_eq!(row.actual_eff_state, expected.actual_eff_state);
+                assert_eq!(row.eff_actual_locked, expected.eff_actual_locked);
+                assert_eq!(row.attack_efficiency_desired.to_bits(), expected.attack_efficiency_desired.to_bits());
+                assert_eq!(row.attack_efficiency.to_bits(), 0.73f32.to_bits());
+                row.task = ((i + pass) % 2 == 0).then_some(combat::tasks::Task::Repair(0));
+                row.exhausted_state = (i + pass) % 13 == 0;
+            }
+        }
+    }
+
+    #[test]
+    fn shared_efficiency_matches_direct_lookup_before_and_after_definition_edits() {
+        use crate::data::{Formation, Modifier};
+        let (mut w, mut st) = scene();
+        let data = Arc::make_mut(&mut w.data);
+        data.defs[1].formations = ["MiXeD", "unknown", "column"].map(|name| Formation {
+            id: name.into(), ..Default::default()
+        }).to_vec();
+        for (name, amounts) in [("mixed", vec![16_777_216., -16_777_216., 0.25]), ("column", vec![-1.])] {
+            data.formation_modifiers.insert(name.into(), amounts.into_iter().map(|amount| Modifier {
+                kind: "multiply".into(), attribute: Some("attack_efficiency_desired".into()), amount, ..Default::default()
+            }).collect());
+        }
+        let check = |w: &World, st: &CombatState| {
+            for (i, f) in w.data.def(1).formations.iter().enumerate() {
+                let direct = formation_efficiency_from_data(&w.data, &f.id);
+                assert_eq!(st.shared_modifiers.formation_efficiency(w, 1, i).map(f32::to_bits), direct.map(f32::to_bits));
+            }
+            assert_eq!(st.shared_modifiers.formation_efficiency(w, 1, 4), None);
+        };
+        let _shared = w.data.clone();
+        st.definition_tables(&w);
+        check(&w, &st);
+        assert_eq!(st.shared_modifiers.formation_efficiency(&w, 1, 0), Some(1.25));
+        Arc::make_mut(&mut w.data).formation_modifiers.get_mut("mixed").unwrap()[2].amount = 0.5;
+        check(&w, &st);
+        let _new_shared = w.data.clone();
+        st.definition_tables(&w);
+        check(&w, &st);
+        assert_eq!(st.shared_modifiers.formation_efficiency(&w, 1, 0), Some(1.5));
     }
 
     /// The regiment's Mind as `4CF480` case 4 builds it, in the arena.
@@ -1631,6 +1724,28 @@ mod tests {
         let mind = w.books.minds.arena.minds.get_mut(&mind_id(ORGANIZATION_MIND)).unwrap();
         mind.stack.push_back(Some(exhausted));
         assert_eq!(state_exact(&mut w, &mut st, 0), 0, "a suspended Exhausted state counts");
+    }
+
+    #[test]
+    fn reported_state_tracks_each_same_tick_change_to_the_hosted_stack() {
+        let (mut w, st) = scene();
+        host_mind(&mut w);
+        w.combat = st;
+        let tick = w.tick;
+        for (offset, expected) in [
+            (aa_mind::cai_thinks::KILL_OFFSET, RegimentState::Kill),
+            (0x120, RegimentState::Chasing),
+            (0x1cc, RegimentState::Engage),
+            (0x1b8, RegimentState::Reform),
+            (0x280, RegimentState::Unpack),
+            (aa_mind::cai_thinks::SLEEP_OFFSET, RegimentState::Sleep),
+        ] {
+            let top = w.books.minds.state(ORGANIZATION_MIND, offset).unwrap();
+            w.books.minds.arena.mind_mut(mind_id(ORGANIZATION_MIND)).unwrap().stack.push_front(Some(top));
+            assert_eq!(crate::movement::fight_state_at(Some(offset)), crate::movement::fight_state(&w, 0));
+            assert_eq!(reported_state(&w, &w.combat, 0), expected);
+            assert_eq!(w.tick, tick);
+        }
     }
 
     #[test]

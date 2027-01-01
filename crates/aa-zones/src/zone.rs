@@ -13,10 +13,10 @@
 //! 5 ZOG (`0x568040`), 7 (`0x4DCDA0`), 8 (City AfterInit `0x563FE0`, component
 //! slot 29, virtual `+0x14`; reachable only through the vtable).
 use crate::fpu;
-use crate::query::KINGDOM_BITS;
+use crate::query::kingdom_indices;
 use crate::set::ActorKey;
 use crate::solver;
-use crate::tile::{ComponentEffect, ZoneMap, ZoneWorld, hide, occupy, reveal, unoccupy};
+use crate::tile::{ComponentEffect, TileZones, ZoneMap, ZoneWorld, hide, occupy, reveal, reveal_tiles, unoccupy};
 use crate::{Error, Result};
 use aa_numeric::Precision;
 use serde::{Deserialize, Serialize};
@@ -281,15 +281,9 @@ pub fn on_tile_added<W: ZoneWorld + ?Sized>(map: &mut ZoneMap, w: &mut W, zone: 
         }
     }
     if lo & 2 != 0 {
-        let mut mask = reveal_mask(w, zone.actor)?;
-        let mut i = 0;
-        while i < KINGDOM_BITS && mask != 0 {
-            if mask & (1 << i) != 0 {
-                let k = w.kingdom_slot(i)?;
-                reveal(map, w, t, k, false, true)?;
-                mask &= !(1 << i);
-            }
-            i += 1;
+        for i in kingdom_indices(reveal_mask(w, zone.actor)?) {
+            let k = w.kingdom_slot(i)?;
+            reveal(map, w, t, k, false, true)?;
         }
     }
     Ok(())
@@ -310,15 +304,9 @@ pub fn on_tile_removed<W: ZoneWorld + ?Sized>(map: &mut ZoneMap, w: &mut W, zone
         }
     }
     if lo & 2 != 0 {
-        let mut mask = reveal_mask(w, zone.actor)?;
-        let mut i = 0;
-        while i < KINGDOM_BITS && mask != 0 {
-            if mask & (1 << i) != 0 {
-                let k = w.kingdom_slot(i)?;
-                hide(map, w, t, k)?;
-                mask &= !(1 << i);
-            }
-            i += 1;
+        for i in kingdom_indices(reveal_mask(w, zone.actor)?) {
+            let k = w.kingdom_slot(i)?;
+            hide(map, w, t, k)?;
         }
     }
     Ok(())
@@ -480,8 +468,10 @@ pub fn actor_entered_tile<W: EnterWorld + ?Sized>(map: &mut ZoneMap, w: &mut W, 
         return Ok(());
     }
     let Some(set) = map.tile(t)?.set else { return Ok(()) };
-    for e in map.pool.entries(Some(set))? {
-        leaf_actor_entered(map, w, e.actor, e.flags, actor, p)?;
+    // Only types 2, 3, 4, 5 and 8 can invoke a callback. Their discovery
+    // reveals can modify fog but never the pool being traversed.
+    for e in map.pool.iter_masked(set, 0x13c)? {
+        entered_on_tiles(&mut map.tiles, w, e.actor, e.flags, actor, p)?;
     }
     Ok(())
 }
@@ -510,6 +500,17 @@ fn zone_or_entered<W: EnterWorld + ?Sized>(w: &mut W, owner_actor: ActorKey, ind
 /// with actor flag bit 30 cleared during the call).
 pub fn leaf_actor_entered<W: EnterWorld + ?Sized>(
     map: &mut ZoneMap,
+    w: &mut W,
+    zone_actor: ActorKey,
+    flags: u16,
+    actor: ActorKey,
+    p: Precision,
+) -> Result<()> {
+    entered_on_tiles(&mut map.tiles, w, zone_actor, flags, actor, p)
+}
+
+fn entered_on_tiles<W: EnterWorld + ?Sized>(
+    tiles: &mut [TileZones],
     w: &mut W,
     zone_actor: ActorKey,
     flags: u16,
@@ -555,7 +556,7 @@ pub fn leaf_actor_entered<W: EnterWorld + ?Sized>(
     let size = fpu::load(w.actor_size(zone_actor)?)?;
     let radius = fpu::f32_store(&fpu::add(&size, &pad, p)?)?;
     for t in w.discovery_tiles(zone_actor, radius)? {
-        reveal(map, w, t, owner, true, false)?;
+        reveal_tiles(tiles, w, t, owner, true, false)?;
     }
     let f = w.actor_flags(zone_actor)?;
     w.set_actor_flags(zone_actor, f & 0xbfff_ffff)?;

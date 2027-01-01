@@ -51,7 +51,10 @@ pub use window::segment as segment_parameter_53a3a0;
 use crate::result_plan::{CollisionContext, Object};
 use crate::search::SearchGrid;
 use crate::{OwnedPath, PathNode};
-use aa_numeric::{Binary, Precision};
+// Low path inputs are binary32 and signed cell indices. Keep each
+// operation's original precision and its explicit stores, without heap
+// arithmetic in the window/heuristic loop.
+use aa_numeric::{Fast as Binary, Precision};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, thiserror::Error)]
@@ -356,10 +359,26 @@ pub(crate) fn source(context: &CollisionContext) -> Option<Object> {
 /// 0x52CF40: remove leading kind-0 nodes (the low-path waypoints of a previous
 /// solve); each removal marks the path dirty. Counts are untouched.
 pub fn pop_front_kind0(path: &mut OwnedPath) {
-    while path.nodes.first().is_some_and(|node| node.words[4] == 0) {
-        path.nodes.remove(0);
+    let count = path.nodes.iter().take_while(|node| node.words[4] == 0).count();
+    if count != 0 {
+        path.nodes.drain(..count);
         path.dirty = true;
     }
+}
+
+#[test]
+fn removing_low_waypoints_preserves_later_nodes_counts_and_dirty_state() {
+    let mut path = OwnedPath {
+        nodes: [0, 0, 0, 1, 0, 2].map(|kind| node([0; 2], [0; 2], kind)).to_vec(),
+        kind1_count: 1, kind2_count: 1, dirty: false, word18: 42,
+    };
+    pop_front_kind0(&mut path);
+    assert!(path.dirty);
+    assert_eq!(path.nodes.iter().map(|n| n.words[4]).collect::<Vec<_>>(), [1, 0, 2]);
+    assert_eq!((path.kind1_count, path.kind2_count, path.word18), (1, 1, 42));
+    path.dirty = false;
+    pop_front_kind0(&mut path);
+    assert!(!path.dirty);
 }
 /// 0x52D180 push_front with 0x52D000's copy and kind counting.
 pub(crate) fn push_front(path: &mut OwnedPath, node: PathNode) -> Result<()> {

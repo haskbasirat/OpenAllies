@@ -94,6 +94,11 @@ fn state_hash(world: &World) -> Result<String> {
 }
 
 impl BattleSave {
+    pub fn unpack_retry_slot(&self) -> Option<usize> {
+        let (_, kind, value) = self.film_rules.iter().find(|r| r.0 == crate::recording::UNPACK_RETRY_RULE)?;
+        crate::recording::unpack_retry_slot(*kind, *value)
+    }
+
     pub fn fog_mode(&self) -> FogMode {
         self.launch.fog.as_deref().and_then(FogMode::from_ids).unwrap_or_default()
     }
@@ -172,6 +177,7 @@ impl BattleSave {
     ) -> Result<Recorder> {
         ensure!(!cancel.load(Ordering::Relaxed), "Battle restore cancelled");
         ensure!(world.clock.tick == 0, "Restoring a battle requires a fresh world");
+        world.unpack_retry_slot = self.unpack_retry_slot();
         aa_play::fog::set_mode(world, self.fog_mode());
         aa_play::fog::ensure(world);
         let registries = Arc::new(Registries::cached(root, None)?);
@@ -244,7 +250,7 @@ fn capture(mut launch: Launch, world: &World, recorder: &Recorder, local: Kingdo
         local,
         pending: pending.to_vec(),
         tick: recorder.stats().records,
-        film_rules: recorder.film_rules.clone(),
+        film_rules: crate::recording::with_unpack_retry(recorder.film_rules.clone(), world.unpack_retry_slot),
         journal: recorder.journal.clone(),
         counter: recorder.counter,
         due: recorder.due,

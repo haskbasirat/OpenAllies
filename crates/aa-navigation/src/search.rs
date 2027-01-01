@@ -79,19 +79,16 @@ impl SearchGrid {
         {
             return Err(SearchError::InvalidGrid);
         }
-        for x in 0..self.width {
-            if self.cell([x, 0])?.flags20 & 1 == 0
-                || self.cell([x, self.height - 1])?.flags20 & 1 == 0
-            {
-                return Err(SearchError::UnprotectedBoundary);
-            }
-        }
-        for y in 0..self.height {
-            if self.cell([0, y])?.flags20 & 1 == 0
-                || self.cell([self.width - 1, y])?.flags20 & 1 == 0
-            {
-                return Err(SearchError::UnprotectedBoundary);
-            }
+        // The checked dimensions above guarantee complete rows. Scan the
+        // perimeter once without converting coordinates for every cell.
+        let width = self.width as usize;
+        let mut rows = self.cells.chunks_exact(width);
+        let open = |row: &[SearchCell]| row.iter().any(|cell| cell.flags20 & 1 == 0);
+        if rows.next().is_some_and(open)
+            || rows.next_back().is_some_and(open)
+            || rows.any(|row| row[0].flags20 & row[width - 1].flags20 & 1 == 0)
+        {
+            return Err(SearchError::UnprotectedBoundary);
         }
         Ok(())
     }
@@ -119,6 +116,29 @@ impl SearchGrid {
         self.cells[index].visit_epoch = self.epoch;
         self.cells[index].predecessor_direction = direction;
         Ok(())
+    }
+}
+
+#[test]
+fn grid_validation_checks_every_edge_even_for_single_rows_and_columns() {
+    for (width, height) in [(1, 1), (1, 5), (5, 1), (2, 3), (6, 7)] {
+        let blocked = SearchCell { flags20: 1, ..SearchCell::default() };
+        let mut grid = SearchGrid {
+            width, height, coordinate_shift: 1, cell_size_bits: 2.0f32.to_bits(),
+            epoch: 0, cells: vec![blocked; (width * height) as usize],
+        };
+        grid.validate().unwrap();
+        for y in 0..height {
+            for x in 0..width {
+                let index = grid.index([x, y]).unwrap();
+                grid.cells[index].flags20 = 2;
+                let edge = x == 0 || x == width - 1 || y == 0 || y == height - 1;
+                assert_eq!(matches!(grid.validate(), Err(SearchError::UnprotectedBoundary)), edge);
+                grid.cells[index] = blocked;
+            }
+        }
+        grid.cells.pop();
+        assert!(matches!(grid.validate(), Err(SearchError::InvalidGrid)));
     }
 }
 

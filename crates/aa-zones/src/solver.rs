@@ -21,7 +21,7 @@
 //! `0xA36910`, `0x4F4050` with `0xA368C0`); see
 //! [`crate::flood`].
 use crate::fpu;
-use crate::query::{KINGDOM_BITS, tile_has_zone};
+use crate::query::{kingdom_indices, tile_has_zone};
 use crate::tile::{ZoneMap, ZoneWorld, hide, reveal};
 use crate::flood;
 use crate::zone::{Zone, ZoneObjectWorld, on_tile_added, on_tile_removed};
@@ -149,6 +149,23 @@ pub fn circle_bits(c: &Circle) -> Result<([u32; 2], u32)> {
 /// `(x, y, width)` in native order (pairs of rows `cy + dy`, `cy - dy` from
 /// the outermost row inwards, then the centre row).
 pub fn circle_spans(cx: i32, cy: i32, r_tiles_bits: u32, p: Precision) -> Result<Vec<(i32, i32, i32)>> {
+    let mut out = Vec::new();
+    visit_circle(cx, cy, r_tiles_bits, p, |row| {
+        out.push(row);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Consume rows in builder order. A moving sight zone makes two passes
+/// per cell crossing, neither of which needs to retain its rows.
+fn visit_circle(
+    cx: i32,
+    cy: i32,
+    r_tiles_bits: u32,
+    p: Precision,
+    visit: impl FnMut((i32, i32, i32)) -> Result<()>,
+) -> Result<()> {
     let fast = (p == Precision::Double53)
         .then(|| {
             let r = fpu::pc53::load(r_tiles_bits)?;
@@ -162,18 +179,22 @@ pub fn circle_spans(cx: i32, cy: i32, r_tiles_bits: u32, p: Precision) -> Result
             (fpu::ftol(&r)?, fpu::ftol(&fpu::mul(&r, &r, p)?)?)
         }
     };
-    Ok(spans(cx, cy, rad, rr))
+    visit_spans(cx, cy, rad, rr, visit)
 }
 
 /// [`circle_spans`] in the Binary model.
 pub fn circle_spans_exact(cx: i32, cy: i32, r_tiles_bits: u32, p: Precision) -> Result<Vec<(i32, i32, i32)>> {
     let r = fpu::load(r_tiles_bits)?;
     let (rad, rr) = (fpu::ftol(&r)?, fpu::ftol(&fpu::mul(&r, &r, p)?)?);
-    Ok(spans(cx, cy, rad, rr))
+    let mut out = Vec::new();
+    visit_spans(cx, cy, rad, rr, |row| {
+        out.push(row);
+        Ok(())
+    })?;
+    Ok(out)
 }
 
-fn spans(cx: i32, cy: i32, rad: i32, rr: i32) -> Vec<(i32, i32, i32)> {
-    let mut out = Vec::new();
+fn visit_spans(cx: i32, cy: i32, rad: i32, rr: i32, mut visit: impl FnMut((i32, i32, i32)) -> Result<()>) -> Result<()> {
     let neg = rad.wrapping_neg();
     let mut err = neg.wrapping_mul(neg).wrapping_sub(1);
     let mut dx: i32 = 0;
@@ -189,19 +210,63 @@ fn spans(cx: i32, cy: i32, rad: i32, rr: i32) -> Vec<(i32, i32, i32)> {
                 dx = dx.wrapping_sub(1);
             }
             let w = 1i32.wrapping_sub(dx.wrapping_mul(2));
-            out.push((cx.wrapping_add(dx), cy.wrapping_add(dy), w));
-            out.push((cx.wrapping_add(dx), cy.wrapping_sub(dy), w));
+            visit((cx.wrapping_add(dx), cy.wrapping_add(dy), w))?;
+            visit((cx.wrapping_add(dx), cy.wrapping_sub(dy), w))?;
             err = err.wrapping_add(dy.wrapping_mul(2)).wrapping_add(1);
             dy = dy.wrapping_add(1);
             if dy >= 0 {
                 break;
             }
         }
-        out.push((cx.wrapping_add(neg), cy.wrapping_add(dy), 1i32.wrapping_sub(neg.wrapping_mul(2))));
-    } else {
-        out.push((cx.wrapping_add(neg), cy.wrapping_add(dy), 1i32.wrapping_sub(neg.wrapping_mul(2))));
     }
-    out
+    visit((cx.wrapping_add(neg), cy.wrapping_add(dy), 1i32.wrapping_sub(neg.wrapping_mul(2))))
+}
+
+/// The Y term of the PC53 distance test is constant across a horizontal
+/// span. Keep the same binary32 store, squaring order and inclusive edge.
+#[derive(Clone, Copy)]
+struct CircleRow {
+    cx: f64,
+    half: f64,
+    dy2: f64,
+    r2: f64,
+}
+
+impl CircleRow {
+    #[inline]
+    fn new(circle: &Circle, y: i32, shift: u32) -> Option<Self> {
+        let Circle::Pc53 { centre, half, r2 } = *circle else { return None };
+        let ty32 = f64::from((f64::from(y.wrapping_shl(shift)) + half) as f32);
+        let dy = centre[1] - ty32;
+        Some(Self { cx: centre[0], half, dy2: dy * dy, r2 })
+    }
+
+    #[inline]
+    fn contains(self, shifted_x: f64) -> bool {
+        let dx = self.cx - (shifted_x + self.half);
+        !(self.r2 < self.dy2 + dx * dx)
+    }
+
+    /// Columns outside this circle, in increasing order. Before the first
+    /// signed shift overflow, x centres are monotone. The same rounded
+    /// distance predicate therefore covers one contiguous interval. Find
+    /// both edges without a sqrt or rounding-sensitive radius inversion.
+    #[inline]
+    fn outside(self, start: i32, end: i32, shift: u32) -> Option<[std::ops::Range<i32>; 2]> {
+        if start < 0 || start >= end || end - 1 > (i32::MAX >> (shift & 31)) {
+            return None;
+        }
+        let inside = |x: i32| self.contains(f64::from(x.wrapping_shl(shift)));
+        let mut left = start;
+        while left < end && !inside(left) {
+            left += 1;
+        }
+        let mut right = end;
+        while right > left && !inside(right - 1) {
+            right -= 1;
+        }
+        Some([start..left, right..end])
+    }
 }
 
 fn span<W: ZoneWorld + ?Sized>(
@@ -222,25 +287,57 @@ fn span<W: ZoneWorld + ?Sized>(
     if last < end {
         end = last;
     }
+    let shift = map.geometry.shift;
+    let old = CircleRow::new(&b.old, y, shift);
+    let new = CircleRow::new(&b.new, y, shift);
+    // Incremental sight moves normally change just the rim. The add
+    // pass excludes the old circle, the remove pass excludes the new one.
+    // A release (radius -1) never excludes anything during removal.
+    if b.moved && kind != Span::Fog && zone.radius_bits != fpu::MINUS_ONE_BITS
+        && end.saturating_sub(x) >= 8
+        && let (Some(old), Some(new)) = (old, new)
+    {
+        let (include, exclude) = if kind == Span::Add { (new, old) } else { (old, new) };
+        if let Some(ranges) = exclude.outside(x, end, shift) {
+            for range in ranges {
+                for col in range {
+                    if include.contains(f64::from(col.wrapping_shl(shift))) {
+                        let t = map.index(col, y).ok_or(Error::TileOutside(i64::from(col)))?;
+                        if kind == Span::Add {
+                            tile_add(map, w, zone, t)?;
+                        } else {
+                            tile_remove(map, w, zone, t)?;
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+    }
     while x < end {
         let t = map.index(x, y).ok_or(Error::TileOutside(i64::from(x)))?;
+        let shifted_x = f64::from(x.wrapping_shl(shift));
+        let inside = |row: Option<CircleRow>, c: &Circle| match row {
+            Some(row) => Ok(row.contains(shifted_x)),
+            None => in_circle(map, c, x, y, p),
+        };
         match kind {
             Span::Add => {
-                let skip = b.moved && in_circle(map, &b.old, x, y, p)?;
-                if !skip && in_circle(map, &b.new, x, y, p)? {
+                let skip = b.moved && inside(old, &b.old)?;
+                if !skip && inside(new, &b.new)? {
                     tile_add(map, w, zone, t)?;
                 }
             }
             Span::Remove => {
-                if b.moved && in_circle(map, &b.old, x, y, p)? {
-                    let gone = zone.radius_bits == fpu::MINUS_ONE_BITS || !in_circle(map, &b.new, x, y, p)?;
+                if b.moved && inside(old, &b.old)? {
+                    let gone = zone.radius_bits == fpu::MINUS_ONE_BITS || !inside(new, &b.new)?;
                     if gone {
                         tile_remove(map, w, zone, t)?;
                     }
                 }
             }
             Span::Fog => {
-                if in_circle(map, &b.new, x, y, p)? {
+                if inside(new, &b.new)? {
                     if b.set {
                         reveal(map, w, t, b.kingdom, false, true)?;
                     } else {
@@ -256,18 +353,16 @@ fn span<W: ZoneWorld + ?Sized>(
 
 /// `0x54FA10(zone, zone.flags)` on tile `t`, then zone virtual `+0x14`.
 pub fn tile_add<W: ZoneWorld + ?Sized>(map: &mut ZoneMap, w: &mut W, zone: &Zone, t: usize) -> Result<()> {
-    let mut slot = map.tile(t)?.set;
-    map.pool.tile_add(&mut slot, zone.actor, zone.flags)?;
-    map.tiles[t].set = slot;
+    let slot = &mut map.tiles.get_mut(t).ok_or(Error::TileOutside(t as i64))?.set;
+    map.pool.tile_add(slot, zone.actor, zone.flags)?;
     on_tile_added(map, w, zone, t, zone.flags)
 }
 
 /// `0x54FA80(zone)` on tile `t` (XOR of the zone's flags), then zone virtual
 /// `+0x10`.
 pub fn tile_remove<W: ZoneWorld + ?Sized>(map: &mut ZoneMap, w: &mut W, zone: &Zone, t: usize) -> Result<()> {
-    let mut slot = map.tile(t)?.set;
-    map.pool.tile_remove(&mut slot, zone.actor, zone.flags)?;
-    map.tiles[t].set = slot;
+    let slot = &mut map.tiles.get_mut(t).ok_or(Error::TileOutside(t as i64))?.set;
+    map.pool.tile_remove(slot, zone.actor, zone.flags)?;
     on_tile_removed(map, w, zone, t)
 }
 
@@ -345,14 +440,10 @@ fn fast_move<W: ZoneWorld + ?Sized>(
     let MovePlan { old, new, rn_tiles, ro_tiles, add } = plan;
     let b = Builder { moved, old, new, kingdom: 0, set: false };
     if add {
-        for s in circle_spans(x, y, rn_tiles, p)? {
-            span(map, w, &b, zone, Span::Add, s, p)?;
-        }
+        visit_circle(x, y, rn_tiles, p, |s| span(map, w, &b, zone, Span::Add, s, p))?;
     }
     if moved {
-        for s in circle_spans(old_x, old_y, ro_tiles, p)? {
-            span(map, w, &b, zone, Span::Remove, s, p)?;
-        }
+        visit_circle(old_x, old_y, ro_tiles, p, |s| span(map, w, &b, zone, Span::Remove, s, p))?;
     }
     Ok(())
 }
@@ -442,10 +533,7 @@ pub fn fast_kingdom_pass<W: ZoneWorld + ?Sized>(
         }
     };
     let b = Builder { moved: false, old, new, kingdom, set };
-    for s in circle_spans(zone.x, zone.y, tiles, p)? {
-        span(map, w, &b, zone, Span::Fog, s, p)?;
-    }
-    Ok(())
+    visit_circle(zone.x, zone.y, tiles, p, |s| span(map, w, &b, zone, Span::Fog, s, p))
 }
 
 /// `0x5406D0(zone, set_mask, changed_mask)`: for an active zone, every
@@ -462,30 +550,21 @@ pub fn kingdom_mask_changed<W: ZoneObjectWorld + ?Sized>(
     if changed == 0 || !zone.active() {
         return Ok(());
     }
-    let mut rest = changed;
-    let mut i = 0;
-    while i < KINGDOM_BITS {
-        if rest == 0 {
-            return Ok(());
+    for i in kingdom_indices(changed) {
+        let k = w.kingdom_slot(i)?;
+        let on = set_mask & (1 << i) != 0;
+        if zone.fast_eligible() && w.fast_detection_zones()? {
+            fast_kingdom_pass(map, w, zone, k, on, p)?;
+        } else {
+            let z = *zone;
+            with_state(map, |map, st| flood::kingdom_pass(map, st, w, &z, k, on))?;
         }
-        let b = 1u32 << i;
-        if rest & b != 0 {
-            rest &= !b;
-            let k = w.kingdom_slot(i)?;
-            let on = set_mask & b != 0;
-            if zone.fast_eligible() && w.fast_detection_zones()? {
-                fast_kingdom_pass(map, w, zone, k, on, p)?;
-            } else {
-                let z = *zone;
-                with_state(map, |map, st| flood::kingdom_pass(map, st, w, &z, k, on))?;
-            }
-        }
-        i += 1;
     }
     Ok(())
 }
 
 /// `0x54EF40(zone)` used by the slow add path on the start tile.
+#[inline]
 pub fn tile_has_zone_entry(map: &ZoneMap, t: usize, zone: &Zone) -> Result<bool> {
     tile_has_zone(&map.pool, map.tile(t)?.set, Some((zone.actor, zone.flags)))
 }
@@ -497,4 +576,54 @@ pub fn effects_pass<W: ZoneObjectWorld + ?Sized>(map: &mut ZoneMap, w: &mut W, z
         return Ok(());
     }
     with_state(map, |map, st| flood::effects_pass(map, st, w, zone)).map(|_| ())
+}
+
+#[cfg(test)]
+mod row_tests {
+    use super::*;
+    use crate::tile::MapGeometry;
+
+    #[test]
+    fn moving_rim_preserves_scalar_column_order_and_rounded_boundaries() {
+        for shift in [0, 2, 5, 30, 31, 32] {
+            for (start, end) in [(0, 21), (2, 17), (16_777_210, 16_777_228), (i32::MAX - 32, i32::MAX)] {
+                for half in [0.5, 2., 3.75] {
+                    let x0 = f64::from((start + 8_i32).wrapping_shl(shift)) + half;
+                    for cx in [x0 - 1., x0, x0 + 4.] {
+                        for r2 in [0., 1., 25., f64::from(f32::from_bits(25f32.to_bits() - 1)), 10000.] {
+                            let row = CircleRow { cx, half, dy2: 0., r2 };
+                            let Some(ranges) = row.outside(start, end, shift) else {
+                                assert!(end - 1 > (i32::MAX >> (shift & 31)));
+                                continue;
+                            };
+                            let full = (start..end).filter(|&x| !row.contains(f64::from(x.wrapping_shl(shift))));
+                            assert!(ranges.into_iter().flatten().eq(full));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn row_membership_matches_scalar_at_edges_and_rounded_centres() {
+        for (shift, half) in [(0, 0.5), (2, 2.0), (3, 3.75), (30, 1.0)] {
+            let geometry = MapGeometry {
+                width: 1, height: 1, shift,
+                tile_size_bits: ((half * 2.0) as f32).to_bits(),
+                extent_bits: [0; 2],
+            };
+            let map = ZoneMap::new(geometry).unwrap();
+            for r2 in [-1., 0., 1., 4., 25., f64::from(f32::from_bits(25f32.to_bits() - 1))] {
+                let circle = Circle::Pc53 { centre: [half, half], half, r2 };
+                for y in [-1, 0, 3, 4, 5, 16_777_217, i32::MAX] {
+                    let row = CircleRow::new(&circle, y, shift).unwrap();
+                    for x in [-3_i32, -1, 0, 1, 3, 4, 5, 16_777_217, i32::MAX] {
+                        let reference = in_circle(&map, &circle, x, y, Precision::Double53).unwrap();
+                        assert_eq!(row.contains(f64::from(x.wrapping_shl(shift))), reference);
+                    }
+                }
+            }
+        }
+    }
 }

@@ -22,7 +22,7 @@ use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Texture offsets a tread mesh is pre-built for (one texture repeat).
 pub const TREAD_STEPS: usize = 64;
@@ -760,19 +760,21 @@ struct AnimFrameSlot {
     handle: Option<Handle<Mesh>>,
 }
 
+// Each team uses the same geometry, including the first upload's handle.
+type SharedFrames = Arc<Mutex<Vec<AnimFrameSlot>>>;
+
+fn shared_frames(frames: Vec<Mesh>) -> SharedFrames {
+    Arc::new(Mutex::new(frames.into_iter().map(|mesh| AnimFrameSlot { mesh: Some(mesh), handle: None }).collect()))
+}
+
 /// One merged material group of an animated aspect model whose per-frame meshes
 /// are uploaded to `Assets<Mesh>` lazily on first display instead of upfront.
 pub struct AnimPart {
-    frames: std::sync::Mutex<Vec<AnimFrameSlot>>,
+    frames: SharedFrames,
     pub material: Handle<crate::look::OriginalMaterial>,
 }
 
 impl AnimPart {
-    pub fn from_meshes(frames: Vec<Mesh>, material: Handle<crate::look::OriginalMaterial>) -> Self {
-        let slots = frames.into_iter().map(|mesh| AnimFrameSlot { mesh: Some(mesh), handle: None }).collect();
-        Self { frames: std::sync::Mutex::new(slots), material }
-    }
-
     pub fn frame(&self, index: usize, meshes: &mut Assets<Mesh>) -> Option<Handle<Mesh>> {
         let mut frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
         let len = frames.len();
@@ -803,10 +805,46 @@ pub struct AnimModel {
     pub src: Vec<(Option<String>, aa_assets::Material)>,
 }
 
-type Decoded = (Vec<(Vec<Mesh>, aa_assets::Material, Option<(Image, Option<Image>)>)>, usize, bool, f32);
+type Geometry = (Vec<(SharedFrames, aa_assets::Material)>, usize, bool, f32);
+type Decoded = (Vec<(SharedFrames, aa_assets::Material, Option<SharedTexture>)>, usize, bool, f32);
+
+type ImageHandles = (Option<Handle<Image>>, Option<Handle<Image>>);
+enum AspectTexture {
+    Pixels(Option<Box<(Image, Option<Image>)>>),
+    Uploaded(ImageHandles),
+}
+
+impl AspectTexture {
+    // Only the main world touches this state after the loader publishes it.
+    fn upload(&mut self, images: &mut Assets<Image>) -> ImageHandles {
+        let handles = match self {
+            Self::Uploaded(handles) => return handles.clone(),
+            Self::Pixels(pixels) => pixels.take().map_or((None, None), |pair| {
+                let (image, detail) = *pair;
+                (Some(images.add(image)), detail.map(|m| images.add(m)))
+            }),
+        };
+        *self = Self::Uploaded(handles.clone());
+        handles
+    }
+}
+
+type SharedTexture = Arc<OnceLock<Mutex<AspectTexture>>>;
+
+#[derive(Default)]
+struct AspectTextures(Mutex<HashMap<(String, crate::textures::Kind), SharedTexture>>);
+
+impl AspectTextures {
+    fn load(&self, url: &str, kind: crate::textures::Kind, decode: impl FnOnce() -> Option<(Image, Option<Image>)>) -> SharedTexture {
+        // Drop the map lock before I/O. The complete Kind includes any team tint.
+        let cell = self.0.lock().unwrap().entry((url.to_owned(), kind)).or_default().clone();
+        cell.get_or_init(|| Mutex::new(AspectTexture::Pixels(decode().map(Box::new))));
+        cell
+    }
+}
 
 enum Slot {
-    Loading(Arc<std::sync::Mutex<Option<Option<Decoded>>>>),
+    Loading(Arc<Mutex<Option<Option<Decoded>>>>),
     Ready(Option<Arc<AnimModel>>),
 }
 
@@ -816,6 +854,8 @@ pub struct AnimatedModels {
     store: Arc<aa_assets::AssetStore>,
     fixes: Arc<crate::model_fixes::ModelFixes>,
     data_root: std::path::PathBuf,
+    geometry: HashMap<String, Arc<OnceLock<Option<Geometry>>>>,
+    textures: Arc<AspectTextures>,
     slots: HashMap<(String, [u8; 3]), Slot>,
     pub failures: Vec<String>,
 }
@@ -823,7 +863,7 @@ pub struct AnimatedModels {
 impl AnimatedModels {
     pub fn new(store: Arc<aa_assets::AssetStore>, fixes: Arc<crate::model_fixes::ModelFixes>) -> Self {
         let data_root = super::reconstruction_root().map(|r| r.join("assets/original/Data")).unwrap_or_default();
-        Self { store, fixes, data_root, slots: HashMap::new(), failures: Vec::new() }
+        Self { store, fixes, data_root, geometry: HashMap::new(), textures: Arc::default(), slots: HashMap::new(), failures: Vec::new() }
     }
 
     /// Start decoding `path` (Data-relative) for `team`.
@@ -832,11 +872,15 @@ impl AnimatedModels {
         if self.slots.contains_key(&key) {
             return;
         }
-        let slot = Arc::new(std::sync::Mutex::new(None));
+        let slot = Arc::new(Mutex::new(None));
         let out = slot.clone();
+        let geometry = self.geometry.entry(key.0.clone()).or_default().clone();
+        let textures = self.textures.clone();
         let (store, fixes, root, path) = (self.store.clone(), self.fixes.clone(), self.data_root.clone(), path.to_owned());
         rayon::spawn(move || {
-            let decoded = (|| -> Option<Decoded> {
+            // Only workers wait for this path. Keep the initializer serial:
+            // nested Rayon work could steal a second request for its own cell.
+            let geometry = geometry.get_or_init(|| {
                 let mut model = store.load_model(&path).ok()?.prepare_serial().ok()?;
                 let _ = fixes.apply(&store, &mut model);
                 let meshes: Vec<&aa_assets::PreparedMesh> = model.meshes.iter().filter(|m| !m.indices.is_empty()).collect();
@@ -865,7 +909,8 @@ impl AnimatedModels {
                 let mut group_idx: HashMap<_, usize> = HashMap::new();
                 for (i, mesh) in meshes.iter().enumerate() {
                     let mat_key = (
-                        mesh.material.texture.as_deref().map(str::to_ascii_lowercase),
+                        mesh.material.texture.as_deref(),
+                        mesh.material.team_color_mask,
                         crate::look::scenery_material_key(&mesh.material, None),
                     );
                     if let Some(&g) = group_idx.get(&mat_key) {
@@ -878,13 +923,9 @@ impl AnimatedModels {
                 }
                 let frame_total = baked.as_ref().map_or(1, |b| b.frames.max(1));
                 let mut parts = Vec::with_capacity(groups.len());
+                let mut geometry_bytes = 0usize;
                 for (rep, members) in groups {
                     let rep_mat = &meshes[rep].material;
-                    let texture = rep_mat.texture.as_ref().and_then(|t| {
-                        let image = crate::textures::load(&store, t, crate::scene::kind(rep_mat, team)).ok()?;
-                        let detail = crate::look::surface::bake(t, &image);
-                        Some((image, detail))
-                    });
                     let any_anim = members.iter().any(|&i| baked.as_ref().and_then(|b| b.parts.get(i)).and_then(|p| p.frames.as_ref()).is_some());
                     let out_frames = if any_anim { frame_total } else { 1 };
                     let mut total_verts = 0usize;
@@ -893,6 +934,7 @@ impl AnimatedModels {
                         total_verts += meshes[i].vertices.len();
                         total_indices += meshes[i].indices.len();
                     }
+                    geometry_bytes += out_frames * (32 * total_verts + 4 * total_indices);
                     let mut uvs = Vec::with_capacity(total_verts);
                     let mut indices = Vec::with_capacity(total_indices);
                     for &i in &members {
@@ -924,10 +966,27 @@ impl AnimatedModels {
                         m.insert_indices(bevy::mesh::Indices::U32(indices.clone()));
                         merged_frames.push(m);
                     }
-                    parts.push((merged_frames, rep_mat.clone(), texture));
+                    parts.push((shared_frames(merged_frames), rep_mat.clone()));
+                }
+                if std::env::var_os("AA_BEVY_FX_STATS").is_some() {
+                    bevy::log::info!("aspect geometry {path}: {frame_total} frames, {geometry_bytes} vertex and index bytes");
                 }
                 Some((parts, baked.as_ref().map_or(1, |b| b.frames), baked.as_ref().is_some_and(|b| b.looping), baked.as_ref().map_or(0.0, |b| b.duration)))
-            })();
+            });
+            let decoded = geometry.as_ref().map(|(groups, frames, looping, duration)| {
+                let parts = groups.iter().map(|(geometry, material)| {
+                    let texture = material.texture.as_ref().map(|url| {
+                        let kind = crate::scene::kind(material, team);
+                        textures.load(url, kind, || {
+                            let image = crate::textures::load(&store, url, kind).ok()?;
+                            let detail = crate::look::surface::bake(url, &image);
+                            Some((image, detail))
+                        })
+                    });
+                    (geometry.clone(), material.clone(), texture)
+                }).collect();
+                (parts, *frames, *looping, *duration)
+            });
             *out.lock().unwrap() = Some(decoded);
         });
         self.slots.insert(key, Slot::Loading(slot));
@@ -939,7 +998,7 @@ impl AnimatedModels {
         let key = (path.to_ascii_lowercase(), team);
         let decoded = match self.slots.get(&key)? {
             Slot::Ready(m) => return Some(m.clone()),
-            Slot::Loading(slot) => slot.lock().unwrap().take()?,
+            Slot::Loading(slot) => slot.try_lock().ok()?.take()?,
         };
         let model = decoded.map(|(list, frames, looping, duration)| {
             let src = list.iter().map(|(_, m, _)| (m.texture.clone(), m.clone())).collect();
@@ -948,10 +1007,11 @@ impl AnimatedModels {
                 parts: list
                     .into_iter()
                     .map(|(frames, material, image)| {
-                        let (texture, detail) = image.map_or((None, None), |(i, map)| {
-                            (Some(images.add(i)), map.map(|m| images.add(m)))
+                        let (texture, detail) = image.map_or((None, None), |cell| {
+                            let texture = cell.get().expect("loader published the texture before the model");
+                            texture.lock().unwrap().upload(images)
                         });
-                        AnimPart::from_meshes(frames, materials.add(crate::look::surface::material(&material, texture, detail)))
+                        AnimPart { frames, material: materials.add(crate::look::surface::material(&material, texture, detail)) }
                     })
                     .collect(),
                 frames,
@@ -983,11 +1043,13 @@ mod anim_part_tests {
     #[test]
     fn anim_part_uploads_frames_lazily_and_clamps_index() {
         let mut meshes = Assets::<Mesh>::default();
-        let part = AnimPart::from_meshes(vec![tri_mesh(0.0), tri_mesh(1.0), tri_mesh(2.0)], Handle::default());
+        let frames = shared_frames(vec![tri_mesh(0.0), tri_mesh(1.0), tri_mesh(2.0)]);
+        let part = AnimPart { frames: frames.clone(), material: Handle::default() };
+        let teammate = AnimPart { frames, material: Handle::default() };
         assert_eq!(meshes.len(), 0);
         let h1 = part.frame(1, &mut meshes).unwrap();
         assert_eq!(meshes.len(), 1);
-        let h1_again = part.frame(1, &mut meshes).unwrap();
+        let h1_again = teammate.frame(1, &mut meshes).unwrap();
         assert_eq!(h1.id(), h1_again.id());
         assert_eq!(meshes.len(), 1);
         let h_last = part.frame(99, &mut meshes).unwrap();
@@ -996,5 +1058,65 @@ mod anim_part_tests {
         let h2 = part.frame(2, &mut meshes).unwrap();
         assert_eq!(h2.id(), h_last.id());
         assert_eq!(meshes.len(), 2);
+    }
+
+    #[test]
+    fn aspect_textures_share_both_uploads_only_for_the_same_path_and_tint() {
+        use crate::textures::Kind;
+        let cache = AspectTextures::default();
+        let decode = || Some((Image::default(), Some(Image::default())));
+        let red = Kind::Team([255, 0, 0]);
+        let first = cache.load("paint", red, decode);
+        let repeat = cache.load("paint", red, || panic!("decoded twice"));
+        let mut images = Assets::<Image>::default();
+        let mut upload = |cell: &SharedTexture| cell.get().unwrap().lock().unwrap().upload(&mut images);
+        let pair = upload(&first);
+        assert_eq!(pair, upload(&repeat));
+        for cell in [
+            cache.load("paint", Kind::Color, decode),
+            cache.load("paint", Kind::Team([0, 0, 255]), decode),
+            cache.load("other", red, decode),
+        ] {
+            let other = upload(&cell);
+            assert_ne!(pair.0, other.0);
+            assert_ne!(pair.1, other.1);
+        }
+        assert_eq!(images.len(), 8);
+    }
+
+    #[test]
+    fn concurrent_team_preloads_share_geometry_and_leave_materials_separate() {
+        let Some(root) = crate::effects::reconstruction_root() else { return };
+        let mut models = AnimatedModels::new(crate::preload::store(&root).unwrap(), crate::preload::fixes(&root).unwrap());
+        let path = "Buildings/GER/GERCorps/GERCorpsUnpack.nif";
+        let teams = [[255, 0, 0], [0, 0, 255], [0, 255, 0]];
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        pool.install(|| {
+            for team in teams {
+                models.request(path, team);
+            }
+        });
+        let mut meshes = Assets::<Mesh>::default();
+        let mut materials = Assets::<crate::look::OriginalMaterial>::default();
+        let mut images = Assets::<Image>::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let loaded = teams.map(|team| loop {
+            if let Some(model) = models.get(path, team, &mut meshes, &mut materials, &mut images) {
+                break model.expect("the multi-part original model must load");
+            }
+            assert!(std::time::Instant::now() < deadline, "aspect preload stalled");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        });
+        assert_eq!(models.geometry.len(), 1);
+        assert!(!loaded[0].parts.is_empty());
+        for model in &loaded[1..] {
+            assert_eq!(model.parts.len(), loaded[0].parts.len());
+            for (first, other) in loaded[0].parts.iter().zip(&model.parts) {
+                assert!(Arc::ptr_eq(&first.frames, &other.frames));
+                assert_eq!(first.frame(0, &mut meshes), other.frame(0, &mut meshes));
+                assert_ne!(first.material.id(), other.material.id());
+            }
+        }
+        assert_eq!(meshes.len(), loaded[0].parts.len());
     }
 }

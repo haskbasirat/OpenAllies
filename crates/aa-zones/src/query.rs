@@ -74,8 +74,19 @@ pub trait ZoneActors {
 /// visible bits) and of saved games, not an engine buffer cap.
 pub const KINGDOM_BITS: u32 = 16;
 
-fn masked(flags: u16, mask: u16) -> bool {
-    flags & mask != 0
+/// Only populated low-half slots have callbacks. Clear the lowest set
+/// bit after each visit to retain the original ascending kingdom order.
+#[inline]
+pub(crate) fn kingdom_indices(mask: u32) -> impl Iterator<Item = u32> {
+    let mut bits = mask & ((1u32 << KINGDOM_BITS) - 1);
+    std::iter::from_fn(move || {
+        if bits == 0 {
+            return None;
+        }
+        let index = bits.trailing_zeros();
+        bits &= bits - 1;
+        Some(index)
+    })
 }
 
 /// Leaf `0x5149F0`/`0x514AA0`/`0x514B10` tail: first set bit below 9 of the
@@ -89,11 +100,11 @@ fn zone_of<W: ZoneActors + ?Sized>(w: &mut W, actor: ActorKey, mask: u16) -> Res
     Ok(0)
 }
 
-fn first<R, F>(pool: &ZonePool, set: SetRef, mut f: F) -> Result<Option<R>>
+fn first_masked<R, F>(pool: &ZonePool, set: SetRef, mask: u16, mut f: F) -> Result<Option<R>>
 where
     F: FnMut(Entry) -> Result<Option<R>>,
 {
-    for e in pool.iter(Some(set))? {
+    for e in pool.iter_masked(set, mask)? {
         if let Some(r) = f(e)? {
             return Ok(Some(r));
         }
@@ -105,7 +116,12 @@ fn any<F>(pool: &ZonePool, set: SetRef, mut f: F) -> Result<bool>
 where
     F: FnMut(Entry) -> Result<bool>,
 {
-    Ok(first(pool, set, |e| Ok(f(e)?.then_some(())))?.is_some())
+    for e in pool.iter(Some(set))? {
+        if f(e)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Slot `+0x14`: an entry with `flags & mask`, `actor != exclude` and
@@ -118,14 +134,18 @@ pub fn any_owned_by<W: ZoneActors + ?Sized>(
     mask: u16,
     exclude: ActorKey,
 ) -> Result<bool> {
-    any(pool, set, |e| {
-        Ok(masked(e.flags, mask) && e.actor != exclude && w.owner(e.actor)? == kingdom)
-    })
+    for e in pool.iter_masked(set, mask)? {
+        if e.actor != exclude && w.owner(e.actor)? == kingdom {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Slots `+0x18`/`+0x34`: an entry of `actor` with `flags & mask`.
+#[inline]
 pub fn contains(pool: &ZonePool, set: SetRef, actor: ActorKey, mask: u16) -> Result<bool> {
-    any(pool, set, |e| Ok(e.actor == actor && masked(e.flags, mask)))
+    pool.contains_flags(set, actor, mask)
 }
 
 /// Slot `+0x1C`: first zone object of an entry with `flags & mask`, whose
@@ -139,8 +159,8 @@ pub fn first_zone<W: ZoneActors + ?Sized>(
     exclude_actor: ActorKey,
     exclude_word4: u32,
 ) -> Result<u32> {
-    Ok(first(pool, set, |e| {
-        if mask == 0 || !masked(e.flags, mask) || (exclude_actor != 0 && e.actor == exclude_actor) {
+    Ok(first_masked(pool, set, mask, |e| {
+        if exclude_actor != 0 && e.actor == exclude_actor {
             return Ok(None);
         }
         if exclude_word4 != 0 && w.word4(e.actor)? == exclude_word4 {
@@ -161,8 +181,8 @@ pub fn first_enemy_zone<W: ZoneActors + ?Sized>(
     kingdom: u32,
     mask: u16,
 ) -> Result<u32> {
-    Ok(first(pool, set, |e| {
-        if mask == 0 || !masked(e.flags, mask) || !w.enemy(e.actor, kingdom)? {
+    Ok(first_masked(pool, set, mask, |e| {
+        if !w.enemy(e.actor, kingdom)? {
             return Ok(None);
         }
         let z = zone_of(w, e.actor, mask)?;
@@ -179,8 +199,8 @@ pub fn first_owned_zone<W: ZoneActors + ?Sized>(
     kingdom: u32,
     mask: u16,
 ) -> Result<u32> {
-    Ok(first(pool, set, |e| {
-        if mask == 0 || !masked(e.flags, mask) || w.owner(e.actor)? != kingdom {
+    Ok(first_masked(pool, set, mask, |e| {
+        if w.owner(e.actor)? != kingdom {
             return Ok(None);
         }
         let z = zone_of(w, e.actor, mask)?;
@@ -246,9 +266,12 @@ pub fn any_allied<W: ZoneActors + ?Sized>(
     mask: u16,
     exclude: ActorKey,
 ) -> Result<bool> {
-    any(pool, set, |e| {
-        Ok(masked(e.flags, mask) && e.actor != exclude && w.allied(e.actor, kingdom)?)
-    })
+    for e in pool.iter_masked(set, mask)? {
+        if e.actor != exclude && w.allied(e.actor, kingdom)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Caller-owned actor list `{head, tail}` of `{actor, next}` nodes, kept in
@@ -272,9 +295,8 @@ pub fn collect_allied<W: ZoneActors + ?Sized>(
     exclude: ActorKey,
 ) -> Result<bool> {
     let mut leaf_result = false;
-    for e in pool.iter(Some(set))? {
-        leaf_result = false;
-        if masked(e.flags, mask) && e.actor != exclude && w.allied(e.actor, kingdom)? {
+    for e in pool.iter_masked(set, mask)? {
+        if e.actor != exclude && w.allied(e.actor, kingdom)? {
             if !list.items.contains(&e.actor) {
                 list.items.insert(0, e.actor);
             }
@@ -344,15 +366,10 @@ pub fn visit<W: VisitWorld + ?Sized, V: DetectionVisitor + ?Sized>(
             }
         }
         if e.flags & 2 != 0 {
-            let mut mask = w.reveal_mask(e.actor)?.ok_or(Error::NativeNull("actor+0xB8 detection component"))?;
-            let mut i = 0;
-            while i < KINGDOM_BITS && mask != 0 {
-                if mask & (1 << i) != 0 {
-                    let k = w.kingdom_slot(i)?;
-                    v.reveal(k, false, true)?;
-                    mask &= !(1 << i);
-                }
-                i += 1;
+            let mask = w.reveal_mask(e.actor)?.ok_or(Error::NativeNull("actor+0xB8 detection component"))?;
+            for i in kingdom_indices(mask) {
+                let k = w.kingdom_slot(i)?;
+                v.reveal(k, false, true)?;
             }
         }
     }
@@ -384,6 +401,7 @@ pub fn notify_type<W: ZoneActors + ?Sized>(
 /// `0x54EF40(zone)`: with no zone, whether the tile has a set; else whether
 /// the set contains the zone's actor with any of its flags (`0x514940` ->
 /// slot `+0x18(zone.actor, zone.flags)`).
+#[inline]
 pub fn tile_has_zone(pool: &ZonePool, set: Option<SetRef>, zone: Option<(ActorKey, u16)>) -> Result<bool> {
     match (set, zone) {
         (s, None) => Ok(s.is_some()),
@@ -527,5 +545,67 @@ pub fn tile_collect_allied<W: ZoneActors + ?Sized>(
     match set {
         None => Ok(false),
         Some(s) => collect_allied(pool, s, w, list, kingdom, type_mask(zone_type), exclude),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_kingdom_masks_keep_slot_order_and_ignore_high_bits() {
+        for mask in 0..=u16::MAX {
+            let bits = u32::from(mask) | 0xffff_0000;
+            let expected = (0..KINGDOM_BITS).filter(|&i| bits & (1 << i) != 0);
+            assert!(kingdom_indices(bits).eq(expected));
+        }
+    }
+
+    #[derive(Default)]
+    struct Relations(Vec<ActorKey>);
+
+    impl ZoneActors for Relations {
+        fn allied(&mut self, actor: ActorKey, _: u32) -> Result<bool> {
+            self.0.push(actor);
+            Ok(actor != 31)
+        }
+        fn owner(&mut self, _: ActorKey) -> Result<u32> { unreachable!() }
+        fn enemy(&mut self, _: ActorKey, _: u32) -> Result<bool> { unreachable!() }
+        fn zone_slot(&mut self, _: ActorKey, _: u32) -> Result<u32> { unreachable!() }
+        fn word4(&mut self, _: ActorKey) -> Result<u32> { unreachable!() }
+        fn component_b0(&mut self, _: ActorKey) -> Result<u32> { unreachable!() }
+        fn reveal_mask(&mut self, _: ActorKey) -> Result<Option<u32>> { unreachable!() }
+    }
+
+    #[test]
+    fn relay_queries_keep_virtual_calls_and_prepend_only_first_encounters() -> Result<()> {
+        let mut pool = ZonePool::new();
+        let mut w = Relations::default();
+        let mut list = ActorList::default();
+        let mut tile = None;
+        for actor in 1..=80 {
+            let flags = match actor {
+                1 | 31 | 66 => 1,
+                7 => 0x41,
+                55 => 0x11,
+                _ if actor % 3 == 0 => 0x10,
+                _ => 0x42,
+            };
+            pool.tile_add(&mut tile, actor, flags)?;
+        }
+        assert!(!tile_collect_allied(&pool, tile, &mut w, &mut list, 9, 0, 55)?);
+        assert_eq!(w.0, [66, 31, 7, 1]);
+        assert_eq!(list.items, [1, 7, 66]);
+        w.0.clear();
+        pool.tile_add(&mut tile, 28, 1)?;
+        assert!(!tile_collect_allied(&pool, tile, &mut w, &mut list, 9, 0, 55)?);
+        assert_eq!(w.0, [66, 31, 28, 7, 1]);
+        assert_eq!(list.items, [28, 1, 7, 66]);
+        w.0.clear();
+        assert!(any_allied(&pool, tile.unwrap(), &mut w, 9, 1, 66)?);
+        assert_eq!(w.0, [55]);
+        assert!(collect_allied(&pool, tile.unwrap(), &mut w, &mut ActorList::default(), 9, 0, 0)?);
+        assert_eq!(w.0, [55]);
+        Ok(())
     }
 }

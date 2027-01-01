@@ -18,7 +18,7 @@
 use crate::{Result, x87::num};
 use aa_navigation::region_search::{NATIVE_QUEUE_LIMIT, RegionGraph, Request, State};
 use aa_navigation::route_cache::{RouteCache, route_cost};
-use aa_numeric::{Binary, Precision};
+use aa_numeric::{Binary, Fast, Precision};
 
 /// binary32 -1.0 at [9FDC48] (also the empty-route cost of `53E5B0`).
 pub const UNAVAILABLE_BITS: u32 = 0xbf80_0000;
@@ -77,11 +77,14 @@ pub fn travel_time(
     if world.unavailable(actor)? {
         return num(Binary::from_f32_bits(UNAVAILABLE_BITS));
     }
-    let cost = num(Binary::from_f32_bits(travel_cost(
-        world, actor, location, p,
-    )?))?;
+    let cost = num(Fast::from_f32_bits(travel_cost(world, actor, location, p)?))?;
     let speed = world.speed(actor)?;
-    num(cost.div(&speed, p))
+    // Read the route on every call. Its shared graph can change between
+    // candidates. Only the final, unstored division is local.
+    match Fast::from_binary(&speed) {
+        Some(v) => Ok(num(cost.div(&v, p))?.to_binary()),
+        None => num(cost.to_binary().div(&speed, p)),
+    }
 }
 
 /// The persistent SAI route solver state the route query runs on: the

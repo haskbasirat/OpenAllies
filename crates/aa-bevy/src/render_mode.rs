@@ -1135,9 +1135,12 @@ fn update_render_mode_state(
     let in_battle = app_state
         .as_deref()
         .is_some_and(|s| *s.get() == AppState::Battle);
-    let auto_workload = battle
-        .as_deref()
-        .map_or(0u32, |b| b.world.actors.iter().filter(|a| !a.removed).count() as u32);
+    // During interpolation the simulation owns the battle. Keep the last
+    // confirmed workload so the GPU path doesn't switch twice per tick.
+    let auto_workload = battle.as_deref().map_or_else(
+        || if in_battle { state.active_instance_count } else { 0 },
+        |b| b.world.actors.iter().filter(|a| !a.removed).count() as u32,
+    );
     let workload = state.reported_workload.take().unwrap_or(auto_workload);
     state.active_instance_count = workload;
 

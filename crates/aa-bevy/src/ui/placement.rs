@@ -32,10 +32,12 @@
 //!   facing (Command::Deploy for the truck, Command::Construct for the
 //!   selection), then leaves the state.
 //! * A right press cancels the mode.
-//! * The legality test is the ghost list's (`0x6202C0` -> `0x6887A0` ->
-//!   `0x693EF0`) for both: the structure's footprint fits there. For Unpack
-//!   the truck must also be able to drive there (the checks Command::Deploy
-//!   makes).
+//! * The legality test of a construct item is the ghost list's (`0x6202C0` ->
+//!   `0x6887A0` -> `0x693EF0`): the structure's footprint fits there. For
+//!   Unpack it is the truck's own test on arrival, and the truck must be able
+//!   to drive there ([`aa_play::deploy::UnpackPreview`]): the original's
+//!   ghost leaves out the building's padding, so a truck could drive to a
+//!   spot shown as legal and refuse to unpack.
 //!
 //! The ghost and the arrow are drawn by the battle view (effects owner)
 //! from [`Ghost`].
@@ -49,6 +51,7 @@ pub const DEFAULT_FACING: f32 = -std::f32::consts::FRAC_PI_2;
 #[derive(Resource, Default, Debug)]
 pub struct Placement {
     pub active: Option<Active>,
+    pub unpack: aa_play::deploy::UnpackPreview,
 }
 
 #[derive(Clone, Debug)]
@@ -95,24 +98,14 @@ pub struct GhostModel {
     pub illegal: bool,
 }
 
-/// Check the footprint at the ghost's current facing (rad), and whether
-/// the truck can reach the spot. For Unpack the footprint test is
-/// `0x4F3640` on the ghost's record (`0x693EF0` -> `0x6215D0`, kind 0 with the truck's
-/// GTID): the unpadded blocking shape at the ghost's facing, an axis_locked one at
-/// native (0, -1) ([`aa_play::deploy::ghost_spot_clear`]). A construct item keeps the
-/// rendition [`aa_play::deploy::spot_clear`].
-pub fn problem_facing(world: &aa_play::World, truck: Option<ActorId>, building: DefId, at: Vec2, facing: f32) -> Option<String> {
-    let clear = match truck {
-        Some(_) => {
-            let words = aa_play::deploy::placement_direction(world.data.def(building).axis_locked, facing);
-            aa_play::deploy::ghost_spot_clear(world, building, at, words, truck)
-        }
-        None => aa_play::deploy::spot_clear(world, building, at, truck),
-    };
-    if let Err(e) = clear {
-        return Some(e);
+/// Why the building does not go there at the ghost's current facing (rad): for a
+/// truck what it will find when it arrives ([`aa_play::deploy::UnpackPreview`]), for
+/// a construct item the rendition [`aa_play::deploy::spot_clear`].
+pub fn problem_facing(world: &aa_play::World, unpack: &mut aa_play::deploy::UnpackPreview, truck: Option<ActorId>, building: DefId, at: Vec2, facing: f32) -> Option<String> {
+    match truck {
+        Some(t) => unpack.problem(world, t, building, at, facing),
+        None => aa_play::deploy::spot_clear(world, building, at, None).err(),
     }
-    truck.and_then(|t| aa_play::movement::deploy_spot_problem(world, t, at))
 }
 
 /// The ghost of this frame from the placement state.

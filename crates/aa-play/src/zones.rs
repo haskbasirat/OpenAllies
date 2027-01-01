@@ -347,10 +347,10 @@ fn modifier_add_in(world: &World, key: Key, attribute: &str, include_technology:
     if d.properties.is_empty() && extra.is_empty() && parent.is_none() && !kingdom_props {
         return Some(0.0);
     }
-    let mut props: Vec<String> = d.properties.clone();
+    let mut props = std::borrow::Cow::Borrowed(d.properties.as_slice());
     for p in extra {
         if !props.iter().any(|q| q.eq_ignore_ascii_case(p)) {
-            props.push(p.clone());
+            props.to_mut().push(p.clone());
         }
     }
     let applies = |p: &crate::data::PropertyDef| p.required_properties.iter().all(|r| props.iter().any(|q| q.eq_ignore_ascii_case(r)));
@@ -471,6 +471,8 @@ pub struct Parts {
     pub orgs: Vec<Slot>,
     /// Tile +8 actor lists in insertion order (the head is the last).
     lists: Vec<Vec<ActorKey>>,
+    /// Reuse the preceding mover's old rectangle for the next membership delta.
+    tile_scratch: Vec<usize>,
     /// Tile +0x14 fog words, mirrored through the SAI hooks for the reads
     /// made while aa-zones holds the map (`0x4EC1B0`).
     mirror: Vec<u32>,
@@ -484,6 +486,8 @@ pub struct Parts {
     pub memory: Vec<BTreeMap<ActorId, Memory>>,
     /// Reveal sources (0x56EDC0) per actor key of this tick.
     engaged: Vec<u32>,
+    /// Reused lists of combat rows carrying a reveal source.
+    reveal_batches: Vec<RevealBatch>,
     /// Sources on the detection owner that do not propagate to its parent.
     owner_reveal: Vec<u32>,
     /// Kingdom reveal bytes (0x4CF110) of this tick, by kingdom id.
@@ -528,8 +532,12 @@ pub struct Parts {
     /// Actors/orgs with a DetectionComponent not scheduled on queue 1.
     unregistered_actors: Vec<ActorId>,
     unregistered_orgs: Vec<OrgId>,
-    /// Reusable scratch buffer for O(N) `refresh_membership`.
+    /// The current pass fills only listed members. Member words retain
+    /// the preceding pass's IDs so departures are still observed.
     member_scratch: Vec<Option<OrgId>>,
+    member_words: Vec<u64>,
+    /// One flag per live actor for the ordered observation pass.
+    observation_scratch: Vec<bool>,
     /// Cached `EngagementShowReverseRZOD` rule (keyed by data ptr + rules len).
     reverse_rzod_key: (usize, usize),
     reverse_rzod: bool,
@@ -541,8 +549,11 @@ pub struct Parts {
 /// The zone engine of one battle.
 #[derive(Debug)]
 pub struct Engine {
-    pub map: ZoneMap,
-    pub parts: Parts,
+    // Every synchronous component delivery takes the engine from FogState
+    // and puts it back. Keep both large tables at stable addresses so each
+    // handoff only moves their pointers and the supply index.
+    pub map: Box<ZoneMap>,
+    pub parts: Box<Parts>,
     /// The tiles of each provider's supply zone (sorted), from the tile sets.
     pub supply_tiles: BTreeMap<ActorId, Arc<Vec<u32>>>,
 }
@@ -611,12 +622,13 @@ impl Engine {
         let n = (world.map.width * world.map.height) as usize;
         let fast_zones = world.data.rule_ci("ZoneBuilderFastDetectionZones").is_none_or(|v| v != 0.0);
         Some(Engine {
-            map,
-            parts: Parts {
+            map: Box::new(map),
+            parts: Box::new(Parts {
                 geometry,
                 actors: Vec::new(),
                 orgs: Vec::new(),
                 lists: vec![Vec::new(); n],
+                tile_scratch: Vec::new(),
                 mirror: vec![0; n],
                 fog_changes: 0,
                 kingdoms: Vec::new(),
@@ -624,6 +636,7 @@ impl Engine {
                 fast_zones,
                 memory: vec![BTreeMap::new(); KINGDOM_BITS as usize],
                 engaged: Vec::new(),
+                reveal_batches: Vec::new(),
                 owner_reveal: Vec::new(),
                 reveal_bytes: Vec::new(),
                 member: Vec::new(),
@@ -651,11 +664,13 @@ impl Engine {
                 unregistered_actors: Vec::new(),
                 unregistered_orgs: Vec::new(),
                 member_scratch: Vec::new(),
+                member_words: Vec::new(),
+                observation_scratch: Vec::new(),
                 reverse_rzod_key: ((&*world.data as *const crate::data::GameData) as usize, world.data.rules.len()),
                 reverse_rzod: world.data.rule_ci("EngagementShowReverseRZOD").is_some_and(|v| v != 0.0),
                 clamp_add: world.data.rule_ci("ModifierAttributeClampAdd").unwrap_or(1.0),
                 zod_adds: HashMap::default(),
-            },
+            }),
             supply_tiles: BTreeMap::new(),
         })
     }
@@ -791,8 +806,9 @@ impl Engine {
             self.parts.member.resize(n, None);
         }
         let mut scratch = std::mem::take(&mut self.parts.member_scratch);
-        scratch.clear();
         scratch.resize(n, None);
+        let mut words = std::mem::take(&mut self.parts.member_words);
+        words.resize(n.div_ceil(64), 0);
         for (o, g) in world.orgs.iter().enumerate() {
             if !g.alive {
                 continue;
@@ -806,23 +822,36 @@ impl Engine {
                     && !a.removed
                 {
                     scratch[idx] = Some(oid);
+                    words[idx / 64] |= 1u64 << (idx % 64);
                 }
             }
         }
-        for i in 0..n {
-            let target = scratch[i];
-            let slot = &mut self.parts.member[i];
-            if slot.map(|s| s.0) != target {
-                *slot = target.map(|o| (o, true));
-                self.parts.elements_changed = true;
-                // A newly recruited member's component can predate its
-                // attachment. Apply the regiment's shared sight modifier now.
-                if self.parts.actors.get(i).is_some_and(|s| s.comp.is_some()) {
-                    self.refresh_detection_radius(world, Key::Actor(i as ActorId));
+        // Ascending set bits preserve actor order, including transfers
+        // between regiments. The untouched historical rows stay empty.
+        for (block, word) in words.iter_mut().enumerate() {
+            let mut pending = std::mem::take(word);
+            while pending != 0 {
+                let bit = pending.trailing_zeros();
+                pending &= pending - 1;
+                let i = block * 64 + bit as usize;
+                if i >= n { break; }
+                let target = scratch[i].take();
+                if target.is_some() {
+                    *word |= 1u64 << bit;
+                }
+                let slot = &mut self.parts.member[i];
+                if slot.map(|s| s.0) != target {
+                    *slot = target.map(|o| (o, true));
+                    self.parts.elements_changed = true;
+                    // A component can predate attachment to the regiment.
+                    if self.parts.actors.get(i).is_some_and(|s| s.comp.is_some()) {
+                        self.refresh_detection_radius(world, Key::Actor(i as ActorId));
+                    }
                 }
             }
         }
         self.parts.member_scratch = scratch;
+        self.parts.member_words = words;
     }
 
     /// `0x5709D0`: the byte `+0x1C` of member `a`: the organization's leader
@@ -1036,6 +1065,21 @@ impl Engine {
         entries
     }
 
+    /// Callback delivery can recurse through another movement or activation.
+    /// Never replace records queued by the nested call. Retain the larger
+    /// empty buffers for the next movement instead of reallocating them.
+    pub(crate) fn recycle_callbacks(&mut self, mut ticks: Vec<Key>, mut entries: Vec<Entered>) {
+        let p = &mut *self.parts;
+        if p.pending_ticks.is_empty() && p.pending_ticks.capacity() < ticks.capacity() {
+            ticks.clear();
+            p.pending_ticks = ticks;
+        }
+        if p.entered.is_empty() && p.entered.capacity() < entries.capacity() {
+            entries.clear();
+            p.entered = entries;
+        }
+    }
+
     /// `0x5147C0` on the ZOC of `key` (`0x57C8E0` when the organization's
     /// byte `+0x8E` is set: it has just turned aggressive): the effects walk
     /// `0x540690`, `0x54F7F0` on every tile holding the zone.
@@ -1052,8 +1096,7 @@ impl Engine {
     /// `0x515620`) of the leaves that have one: types 2, 3, 4, 5, 8.
     fn entered(&mut self, world: &World, key: ActorKey, t: usize) {
         let Some(set) = self.map.tiles.get(t).and_then(|x| x.set) else { return };
-        let Ok(mut iter) = self.map.pool.iter(Some(set)) else { return };
-        if iter.any(|e| e.flags & ENTERED_FLAGS != 0) {
+        if self.map.pool.has_any_flags(set, ENTERED_FLAGS).unwrap_or(false) {
             self.with(world, |map, c| zone::actor_entered_tile(map, c, t, key, PC));
         }
     }
@@ -1193,13 +1236,53 @@ impl Engine {
             self.parts.unregistered_orgs.retain(|&o| !orgs[o as usize].gone);
             self.parts.live_orgs_dirty = false;
         }
-        for idx in 0..self.parts.live_actors.len() {
-            let id = self.parts.live_actors[idx];
-            self.observe_actor(world, id, false);
-        }
+        self.observe_live_actors(world);
         for idx in 0..self.parts.live_orgs.len() {
             let o = self.parts.live_orgs[idx];
             self.observe_org(world, o);
+        }
+    }
+
+    fn observe_live_actors(&mut self, world: &World) {
+        let ids = &self.parts.live_actors;
+        let slots = &self.parts.actors;
+        let actors = &world.actors;
+        // No other actor's callbacks can change these placement fields.
+        // A stationary actor can still change owners, disappear or finish
+        // reassembly. Always send those cases through the original path.
+        let changed = |id: ActorId| {
+            let s = &slots[id as usize];
+            let a = &actors[id as usize];
+            !a.on_map() || s.reassembly || s.owner != Some(a.kingdom)
+                || s.pose != Some([a.pos.x.to_bits(), a.pos.y.to_bits(), a.facing.to_bits()])
+        };
+        if ids.len() >= 2048 && rayon::current_num_threads() > 1 {
+            use rayon::prelude::*;
+            let mut flags = std::mem::take(&mut self.parts.observation_scratch);
+            flags.resize(ids.len(), false);
+            let batch = ids.len().div_ceil(rayon::current_num_threads().min(8)).max(512);
+            let meter = crate::perf_trace::BatchMeter::enabled();
+            flags.par_chunks_mut(batch).zip(ids.par_chunks(batch)).for_each(|(flags, ids)| {
+                let mut scan = || {
+                    for (flag, &id) in flags.iter_mut().zip(ids) {
+                        *flag = changed(id);
+                    }
+                };
+                if let Some(m) = &meter { m.measure(scan) } else { scan() }
+            });
+            if let Some(m) = meter { m.report("zone_observation"); }
+            // Keep the native ordering for all list changes and zone effects.
+            for (idx, &flag) in flags.iter().enumerate() {
+                if flag {
+                    self.observe_actor(world, self.parts.live_actors[idx], false);
+                }
+            }
+            self.parts.observation_scratch = flags;
+        } else {
+            for idx in 0..self.parts.live_actors.len() {
+                let id = self.parts.live_actors[idx];
+                self.observe_actor(world, id, false);
+            }
         }
     }
 
@@ -1314,6 +1397,11 @@ impl Engine {
             self.destroy(world, key);
             return;
         }
+        let pose = [a.pos.x.to_bits(), a.pos.y.to_bits(), a.facing.to_bits()];
+        let s = &self.parts.actors[i];
+        if !s.reassembly && s.owner == Some(a.kingdom) && s.pose == Some(pose) {
+            return;
+        }
         if let Some(old) = self.parts.actors[i].owner
             && old != a.kingdom
         {
@@ -1331,7 +1419,6 @@ impl Engine {
             }
         }
         // the tiles only depend on the pose: skip unmoved actors
-        let pose = [a.pos.x.to_bits(), a.pos.y.to_bits(), a.facing.to_bits()];
         if self.parts.actors[i].pose == Some(pose) {
             return;
         }
@@ -1361,7 +1448,9 @@ impl Engine {
             {
                 return;
             }
-            let mut tiles = Vec::with_capacity(expected_len);
+            let mut tiles = std::mem::take(&mut self.parts.tile_scratch);
+            tiles.clear();
+            tiles.reserve(expected_len);
             for y in y0..=y1 {
                 let row = (y * g.width) as usize;
                 for x in x0..=x1 {
@@ -1372,7 +1461,7 @@ impl Engine {
                 let r = zod_radius(world, Key::Actor(id), &d);
                 self.parts.actors[i].comp = Some(DetectionComponent { actor: key, reveal_mask: 0, zod_radius_bits: r.to_bits() });
             }
-            self.tile_change(world, key, tile, tiles, fresh);
+            self.tile_change(world, key, tile, tiles, fresh, Some((id, &d)));
             if fresh {
                 let waits = assembling(world, id);
                 let s = &mut self.parts.actors[i];
@@ -1396,14 +1485,15 @@ impl Engine {
         {
             return;
         }
-        let (tile, tiles) = occupancy(&self.parts.geometry, &d, pos, a.facing);
+        let buffer = std::mem::take(&mut self.parts.tile_scratch);
+        let (tile, tiles) = occupancy_into(&self.parts.geometry, &d, pos, a.facing, buffer);
         if fresh || s.tile != Some(tile) || s.tiles != tiles {
             if fresh && d.component {
                 // 0x56EA10 at the creation's modifier pass: +0x14 through the context
                 let r = zod_radius(world, Key::Actor(id), &d);
                 self.parts.actors[i].comp = Some(DetectionComponent { actor: key, reveal_mask: 0, zod_radius_bits: r.to_bits() });
             }
-            self.tile_change(world, key, tile, tiles, fresh);
+            self.tile_change(world, key, tile, tiles, fresh, Some((id, &d)));
             if fresh {
                 let waits = assembling(world, id);
                 let s = &mut self.parts.actors[i];
@@ -1421,6 +1511,8 @@ impl Engine {
                 // 0x4F9510 -> 0x4D62F0 -> 0x4CFEA0
                 self.entered_all(world, key);
             }
+        } else {
+            self.parts.tile_scratch = tiles;
         }
     }
 
@@ -1445,14 +1537,15 @@ impl Engine {
         let s = &self.parts.orgs[o];
         let fresh = s.tile.is_none();
         if fresh || s.tile != Some(tile_of(&self.parts.geometry, p)) {
-            let (tile, tiles) = occupancy(&self.parts.geometry, &DefDetection::default(), p, 0.0);
+            let buffer = std::mem::take(&mut self.parts.tile_scratch);
+            let (tile, tiles) = occupancy_into(&self.parts.geometry, &DefDetection::default(), p, 0.0, buffer);
             let d = self.def_of(world, Key::Org(id));
             if fresh && d.component {
                 // The first zone uses the definition before the organization's
                 // own and kingdom property callbacks reach the component.
                 self.parts.orgs[o].comp = Some(DetectionComponent { actor: key, reveal_mask: 0, zod_radius_bits: d.zod.to_bits() });
             }
-            self.tile_change(world, key, tile, tiles, fresh);
+            self.tile_change(world, key, tile, tiles, fresh, None);
             if fresh {
                 // Defender InitExisting 0x566DB0 and Organization AfterInit
                 // 0x579DD0 (slot 7): the ZOC (one zone, the same range: both
@@ -1499,7 +1592,7 @@ impl Engine {
 
     /// The reveal sources (0x56EDC0) and kingdom reveal bytes (0x4CF110) of
     /// this update, read by the component ticks.
-    fn prepare_reveal(&mut self, world: &World) {
+    fn prepare_reveal(&mut self, world: &World, roster: Option<&crate::scheduler::MaintenanceActors>) {
         if self.parts.reveal_tick == Some(world.tick) && self.parts.engaged.len() == world.actors.len() {
             return;
         }
@@ -1510,13 +1603,11 @@ impl Engine {
             self.parts.reverse_rzod = world.data.rule_ci("EngagementShowReverseRZOD").is_some_and(|v| v != 0.0);
         }
         let reverse = self.parts.reverse_rzod;
-        let mut actors = std::mem::take(&mut self.parts.engaged);
-        let mut orgs = std::mem::take(&mut self.parts.org_engaged);
-        let mut owner_reveal = std::mem::take(&mut self.parts.owner_reveal);
-        engagements_into(world, reverse, &mut actors, &mut orgs, &mut owner_reveal);
-        self.parts.engaged = actors;
-        self.parts.org_engaged = orgs;
-        self.parts.owner_reveal = owner_reveal;
+        let p = &mut *self.parts;
+        // The queue's roster proves that each actor ID equals its array
+        // position, including actors appended during this dispatch.
+        let dense = roster.and_then(|r| r.candidates(world.actors.len())).is_some();
+        engagements_into(world, reverse, dense, &mut p.engaged, &mut p.org_engaged, &mut p.owner_reveal, &mut p.reveal_batches);
         self.parts.reveal_bytes.clear();
         self.parts.reveal_bytes.extend(
             world
@@ -1562,12 +1653,25 @@ impl Engine {
                 (x.def, Some(x.kingdom), false)
             }
         };
-        if own || stale_radii(world, key) {
+        // A real component mask without Properties always takes the raw
+        // range. Synthetic definitions (mask zero) still use modifiers.
+        if !d.modifiers && world.data.def(def).components != 0 {
+            return d.zod;
+        }
+        if own {
             return zod_radius(world, key, d);
         }
+        // While a loaded actor retains its saved technology revision its
+        // range excludes every kingdom modifier, just like an unowned
+        // actor. The parent and definition still contribute as usual.
+        let stale = stale_radii(world, key);
+        let kingdom = kingdom.filter(|_| !stale);
         let (rev, handicap) = kingdom.and_then(|k| world.books.kingdom(k)).map_or((0, false), |b| (b.tech_revision, b.handicap.is_some()));
         let parent = detection_parent(world, key);
         let add = *self.parts.zod_adds.entry((def, parent, kingdom, rev, handicap)).or_insert_with(|| modifier_add(world, key, "DETECTION_RANGE").unwrap_or(f32::NAN));
+        if stale && add.is_nan() {
+            return zod_radius(world, key, d);
+        }
         if add.is_nan() { d.zod } else { clamp_add(d.zod, add, self.parts.clamp_add) }
     }
 
@@ -1576,21 +1680,63 @@ impl Engine {
     /// the modifier context gives it (`0x56EA10`), then the ZOD, the reveal
     /// mask and the RZOD.
     pub fn detection_key_tick(&mut self, world: &World, key: Key) {
-        self.prepare_reveal(world);
+        self.detection_key_tick_in(world, key, None);
+    }
+
+    pub(crate) fn detection_key_tick_in(&mut self, world: &World, key: Key, roster: Option<&crate::scheduler::MaintenanceActors>) {
+        self.prepare_reveal(world, roster);
         let d = self.def_of(world, key);
         let k = match key {
             Key::Actor(a) => actor_key(a),
             Key::Org(o) => org_key(o),
         };
-        let r = self.zod_of(world, key, &d).to_bits();
         let Some(s) = self.slot_mut(k) else { return };
-        if s.gone || s.tile.is_none() {
+        if s.gone || s.tile.is_none() || s.comp.is_none() {
             return;
         }
-        let Some(c) = s.comp.as_mut() else { return };
-        c.zod_radius_bits = r;
+        let r = self.zod_of(world, key, &d).to_bits();
+        if let Some(c) = self.slot_mut(k).and_then(|s| s.comp.as_mut()) {
+            c.zod_radius_bits = r;
+        }
         self.parts.stats.component_ticks += 1;
+        if let Key::Actor(a) = key
+            && self.attached(a) == Some(true)
+            && self.parts.actors[a as usize].zones.slots.is_empty()
+            && f32::from_bits(r).is_finite() && d.rzod.is_finite()
+            && !under_construction(world, a)
+            && let Some(mask) = self.attached_reveal(world, a)
+        {
+            // 56EA30 and 56EC10 both disable sight for an attached
+            // member. With no slots to release 56EFC0 only writes +10.
+            if let Some(c) = self.parts.actors[a as usize].comp.as_mut() {
+                c.reveal_mask = mask;
+            }
+            return;
+        }
         self.with(world, |map, c| component::tick(map, c, k, PC));
+    }
+
+    fn attached_reveal(&self, world: &World, id: ActorId) -> Option<u32> {
+        let p = &self.parts;
+        let a = world.actors.get(id as usize)?;
+        if !a.alive || a.removed || p.owner_override.is_some() {
+            return None;
+        }
+        // Only the sign bit of the kingdom flag contributes. Defer to the
+        // general routine for enchantments, unknown slots and non-dense IDs.
+        if p.kingdoms.iter().enumerate().any(|(i, k)| {
+            k.key != kingdom_key(i as u32) || p.reveal_bytes.get(i) != Some(&0)
+        }) {
+            return None;
+        }
+        let mut mask = *p.owner_reveal.get(id as usize)? | *p.engaged.get(id as usize)?;
+        if let Some(owner) = a.kingdom {
+            let k = p.kingdoms.get(owner as usize)?;
+            if k.nonmajor == 0 {
+                mask &= !1u32.wrapping_shl(k.index);
+            }
+        }
+        Some(mask)
     }
 
     /// The detection component ticks (`0x56F140`) of this update for the
@@ -1644,64 +1790,77 @@ impl Engine {
     }
 
     /// `0x4D6350`: the actor moved to another tile (or was placed).
-    fn tile_change(&mut self, world: &World, key: ActorKey, tile: (i32, i32), tiles: Vec<usize>, fresh: bool) {
+    fn tile_change(&mut self, world: &World, key: ActorKey, tile: (i32, i32), tiles: Vec<usize>, fresh: bool, actor: Option<(ActorId, &DefDetection)>) {
         let Some(s) = self.slot_mut(key) else { return };
         let old = std::mem::take(&mut s.tiles);
         let supply = s.supply_active();
         let same_tile = s.tile == Some(tile);
         let g = self.parts.geometry;
-        let actor = match decode(key) {
-            Ok(Key::Actor(a)) => Some((a, self.def_of(world, Key::Actor(a)))),
-            _ => None,
-        };
-        let multi = actor.is_some_and(|(_, d)| multi_tile(&d, f32::from_bits(g.tile_size_bits)));
+        let multi = actor.is_some_and(|(_, d)| multi_tile(d, f32::from_bits(g.tile_size_bits)));
         // 0x5539B0 retains the order of shared cells on a strictly
         // overlapping move. Touching rectangles take the full update.
         let rect = |cells: &[usize]| {
             let xy = |t: usize| [(t % g.width as usize) as i32, (t / g.width as usize) as i32];
             Some(aa_spatial::geometry::TileRect { min: xy(*cells.first()?), max: xy(*cells.last()?) })
         };
-        let delta = !multi && rect(&old).zip(rect(&tiles)).is_some_and(|(a, b)| a == b || a.overlaps_strict(b));
-        for &t in &old {
-            if delta && tiles.binary_search(&t).is_ok() {
-                continue;
+        if multi || old != tiles {
+            // Two different rectangles of at most two cells each have
+            // no strict 2D overlap. Most soft edges have exactly this size.
+            let delta = !multi && (old.len() > 2 || tiles.len() > 2)
+                && rect(&old).zip(rect(&tiles)).is_some_and(|(a, b)| a == b || a.overlaps_strict(b));
+            for &t in &old {
+                if delta && tiles.binary_search(&t).is_ok() {
+                    continue;
+                }
+                if let Some(l) = self.parts.lists.get_mut(t)
+                    && let Some(i) = l.iter().rposition(|k| *k == key)
+                {
+                    l.remove(i);
+                }
             }
-            if let Some(l) = self.parts.lists.get_mut(t)
-                && let Some(i) = l.iter().rposition(|k| *k == key)
-            {
-                l.remove(i);
+            for &t in &tiles {
+                if delta && old.binary_search(&t).is_ok() {
+                    continue;
+                }
+                if let Some(l) = self.parts.lists.get_mut(t) {
+                    l.push(key);
+                }
             }
         }
-        for &t in &tiles {
-            if delta && old.binary_search(&t).is_ok() {
-                continue;
-            }
-            if let Some(l) = self.parts.lists.get_mut(t) {
-                l.push(key);
-            }
-        }
-        let shape = match actor {
-            Some((a, d)) => {
-                let x = &world.actors[a as usize];
+        self.parts.tile_scratch = old;
+        if let Some(s) = self.slot_mut(key) {
+            s.tiles = tiles;
+            if let Some((a, d)) = actor {
                 // 0x5539B0 can change a mover's list membership without a
                 // 0x4D6350 tile transition. Keep its centre-only occupancy.
                 if same_tile && !multi {
-                    self.parts.actors[a as usize].tiles = tiles;
                     return;
                 }
-                shape_tiles(&g, &d, x.pos.truncate(), x.facing, &tiles, tile)
+                let x = &world.actors[a as usize];
+                shape_tiles(&g, d, x.pos.truncate(), x.facing, &s.tiles, tile, &mut s.shape);
+            } else {
+                s.shape.clone_from(&s.tiles);
             }
-            _ => tiles.clone(),
-        };
-        self.parts.stats.tile_changes += 1;
-        if let Some(s) = self.slot_mut(key) {
-            s.tiles = tiles;
-            s.shape = shape;
             s.tile = Some(tile);
         }
-        self.with(world, |map, c| detection::tile_changed(map, c, key));
+        self.parts.stats.tile_changes += 1;
+        // Mobile units and organizations only write their sight word. The
+        // generic path also maintains ghosts and partial writes on a refusal.
+        let sight = if actor.is_some_and(|(_, d)| d.keeps_memory) {
+            None
+        } else {
+            let ctx = Ctx { w: world, p: &mut self.parts };
+            ctx.moving_sight_word(&self.map, key)
+        };
+        if let Some(word) = sight {
+            if let Some(s) = self.slot_mut(key) {
+                s.word = word;
+            }
+        } else {
+            self.with(world, |map, c| detection::tile_changed(map, c, key));
+        }
         if !fresh {
-            if supply && let Ok(Key::Actor(a)) = decode(key) {
+            if supply && let Some((a, _)) = actor {
                 self.parts.supply_changed.insert(a);
             }
             if self.slot_mut(key).is_some_and(|s| s.zones.slots.iter().flatten().any(Zone::active)) {
@@ -1932,12 +2091,27 @@ impl Engine {
     pub fn supply_candidates(&mut self, world: &World, a: ActorId, kingdom: Option<KingdomId>, large: bool) -> Vec<ActorId> {
         let Some((at, tiles)) = self.placement(Key::Actor(a)) else { return Vec::new() };
         let g = self.parts.geometry;
-        let tiles: Vec<usize> = if large { tiles.to_vec() } else { vec![(at.1.clamp(0, g.height - 1) * g.width + at.0.clamp(0, g.width - 1)) as usize] };
+        let count = if large { tiles.len() } else { 1 };
         let owner = kingdom.map_or(0, kingdom_key);
         let mut list = aa_zones::query::ActorList::default();
-        for t in tiles {
-            let Some(set) = self.map.tiles.get(t).map(|x| x.set) else { continue };
-            self.with(world, |map, c| aa_zones::query::tile_collect_allied(&map.pool, set, c, &mut list, owner, ZOS, actor_key(a)));
+        // The query only reads ownership. It cannot change the footprint
+        // or the interned sets, and repeated providers are never prepended.
+        let mut last = None;
+        for i in 0..count {
+            let t = if large {
+                self.parts.actors[a as usize].shape[i]
+            } else {
+                (at.1.clamp(0, g.height - 1) * g.width + at.0.clamp(0, g.width - 1)) as usize
+            };
+            let Some(set) = self.map.tiles.get(t).and_then(|x| x.set) else { continue };
+            if last != Some(set)
+                && self.with(world, |map, c| {
+                    aa_zones::query::tile_collect_allied(&map.pool, Some(set), c, &mut list, owner, ZOS, actor_key(a))
+                }).is_some()
+            {
+                // Refused queries must still be counted on every tile.
+                last = Some(set);
+            }
         }
         list.items.into_iter().filter_map(|k| match decode(k) {
             Ok(Key::Actor(x)) => Some(x),
@@ -1954,38 +2128,62 @@ impl Engine {
             return false;
         }
         let changed = std::mem::take(&mut self.parts.supply_changed);
-        let g = self.parts.geometry;
-        let tile = f32::from_bits(g.tile_size_bits);
-        for a in changed {
-            let key = actor_key(a);
-            let Some(z) = self.parts.actors.get(a as usize).and_then(|s| s.zone(ZOS)).filter(|z| z.active()) else {
-                self.supply_tiles.remove(&a);
-                continue;
-            };
-            let reach = (f32::from_bits(z.radius_bits) / tile).ceil().max(0.0) as i32 + 1;
-            let mut cache: HashMap<SetRef, bool> = HashMap::new();
-            let map = &self.map;
-            let mut holds = |t: usize| -> bool {
-                let Some(set) = map.tiles[t].set else { return false };
-                *cache.entry(set).or_insert_with(|| aa_zones::query::contains(&map.pool, set, key, 1).unwrap_or(false))
-            };
-            let mut out: BTreeSet<u32> = BTreeSet::new();
-            for &t in self.supply_tiles.get(&a).map_or(&[][..], |v| v.as_slice()) {
-                if holds(t as usize) {
-                    out.insert(t);
-                }
+        if changed.len() >= 8 && rayon::current_num_threads() > 1 {
+            use rayon::prelude::*;
+            // Each search reads the same finished map and only its own
+            // provider's previous coverage. Publish in provider order.
+            let jobs: Vec<_> = changed.into_iter().collect();
+            let results: Vec<_> = jobs.par_iter().map(|&a| self.provider_tiles(a)).collect();
+            for (a, result) in jobs.into_iter().zip(results) {
+                self.publish_provider(a, result);
             }
-            for y in (z.y - reach).max(0)..=(z.y + reach).min(g.height - 1) {
-                for x in (z.x - reach).max(0)..=(z.x + reach).min(g.width - 1) {
-                    let t = (y * g.width + x) as usize;
-                    if holds(t) {
-                        out.insert(t as u32);
-                    }
-                }
+        } else {
+            for a in changed {
+                self.publish_provider(a, self.provider_tiles(a));
             }
-            self.supply_tiles.insert(a, Arc::new(out.into_iter().collect()));
         }
         true
+    }
+
+    fn publish_provider(&mut self, a: ActorId, tiles: Option<Vec<u32>>) {
+        if let Some(tiles) = tiles {
+            self.supply_tiles.insert(a, Arc::new(tiles));
+        } else {
+            self.supply_tiles.remove(&a);
+        }
+    }
+
+    fn provider_tiles(&self, a: ActorId) -> Option<Vec<u32>> {
+        let z = self.supply_zone(a).filter(|z| z.active())?;
+        let g = self.parts.geometry;
+        let tile = f32::from_bits(g.tile_size_bits);
+        let reach = (f32::from_bits(z.radius_bits) / tile).ceil().max(0.0) as i32 + 1;
+        let key = actor_key(a);
+        let mut cache: HashMap<SetRef, bool, aa_zones::set::FxBuild> = HashMap::default();
+        let mut holds = |t: u32| -> bool {
+            let Some(set) = self.map.tiles[t as usize].set else { return false };
+            *cache.entry(set).or_insert_with(|| aa_zones::query::contains(&self.map.pool, set, key, 1).unwrap_or(false))
+        };
+        // Both inputs are row-major. Merge before testing membership to
+        // visit shared cells once and retain any surviving outlying tiles.
+        let previous = self.supply_tiles.get(&a).map_or(&[][..], |v| v.as_slice());
+        let mut out = Vec::with_capacity(previous.len());
+        let mut old = previous.iter().copied().peekable();
+        for y in (z.y - reach).max(0)..=(z.y + reach).min(g.height - 1) {
+            for x in (z.x - reach).max(0)..=(z.x + reach).min(g.width - 1) {
+                let t = (y * g.width + x) as u32;
+                while let Some(v) = old.next_if(|&v| v <= t) {
+                    if v != t && holds(v) {
+                        out.push(v);
+                    }
+                }
+                if holds(t) {
+                    out.push(t);
+                }
+            }
+        }
+        out.extend(old.filter(|&v| holds(v)));
+        Some(out)
     }
 
     /// The tile holds zone type `index` of `actor`.
@@ -2153,10 +2351,14 @@ fn shape_tile_rect_pc53(g: &MapGeometry, words: [u32; 6], pos: Vec2, facing: f32
 /// The tile under an actor (actor +0x44 / +0x48) and the tiles it is listed on
 /// (the soft rectangle `0x5534F0`, including movers), row-major.
 pub fn occupancy(g: &MapGeometry, d: &DefDetection, pos: Vec2, facing: f32) -> ((i32, i32), Vec<usize>) {
+    occupancy_into(g, d, pos, facing, Vec::new())
+}
+
+fn occupancy_into(g: &MapGeometry, d: &DefDetection, pos: Vec2, facing: f32, mut out: Vec<usize>) -> ((i32, i32), Vec<usize>) {
     let tile = f32::from_bits(g.tile_size_bits);
     let index = |x: i32, y: i32| (x >= 0 && y >= 0 && x < g.width && y < g.height).then(|| (y * g.width + x) as usize);
     let at = tile_of(g, pos);
-    let mut out = Vec::new();
+    out.clear();
     if d.soft_shape.is_none() && d.half == Vec2::ZERO {
         out.extend(index(at.0, at.1));
         return (at, out);
@@ -2198,12 +2400,16 @@ pub fn occupancy(g: &MapGeometry, d: &DefDetection, pos: Vec2, facing: f32) -> (
 /// The tiles of `0x554CC0`: without `0x4EE700` the tile under the thing; with
 /// it the rectangle's tiles whose centre is inside the shape (`0x5541F0`, its
 /// point mode; the centre tile stays whatever the test says).
-fn shape_tiles(g: &MapGeometry, d: &DefDetection, pos: Vec2, facing: f32, listed: &[usize], at: (i32, i32)) -> Vec<usize> {
+fn shape_tiles(g: &MapGeometry, d: &DefDetection, pos: Vec2, facing: f32, listed: &[usize], at: (i32, i32), out: &mut Vec<usize>) {
     let own = (at.0 >= 0 && at.1 >= 0 && at.0 < g.width && at.1 < g.height).then(|| (at.1 * g.width + at.0) as usize);
+    out.clear();
     if !multi_tile(d, f32::from_bits(g.tile_size_bits)) {
-        return own.into_iter().collect();
+        out.extend(own);
+    } else if let Some(tiles) = d.shape.and_then(|words| footprint_tiles(g, words, pos, facing)) {
+        *out = tiles;
+    } else {
+        out.extend_from_slice(listed);
     }
-    d.shape.and_then(|words| footprint_tiles(g, words, pos, facing)).unwrap_or_else(|| listed.to_vec())
 }
 
 fn footprint_tiles(g: &MapGeometry, words: [u32; 6], pos: Vec2, facing: f32) -> Option<Vec<usize>> {
@@ -2230,11 +2436,91 @@ fn footprint_tiles(g: &MapGeometry, words: [u32; 6], pos: Vec2, facing: f32) -> 
 fn engagements(world: &World) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
     let reverse = world.data.rule_ci("EngagementShowReverseRZOD").is_some_and(|v| v != 0.0);
     let (mut actors, mut orgs, mut owner_reveal) = (Vec::new(), Vec::new(), Vec::new());
-    engagements_into(world, reverse, &mut actors, &mut orgs, &mut owner_reveal);
+    engagements_into(world, reverse, false, &mut actors, &mut orgs, &mut owner_reveal, &mut Vec::new());
     (actors, orgs, owner_reveal)
 }
 
-fn engagements_into(world: &World, reverse: bool, actors: &mut Vec<u32>, orgs: &mut Vec<u32>, owner_reveal: &mut Vec<u32>) {
+#[derive(Debug, Default)]
+struct RevealBatch {
+    reverse: Vec<usize>,
+    combat: Vec<usize>,
+}
+
+/// The combat rows span the whole battle history. Read their large, sparse
+/// records once per reveal rebuild. Each range has a fixed position in both
+/// output lists, preserving the original actor order even on a partial tail.
+fn reveal_sources(world: &World, reverse: bool, dense: bool, batches: &mut Vec<RevealBatch>) {
+    let rows = world.combat.actors.as_slice();
+    let actors = world.actors.as_slice();
+    // Combat tracks writes since its last link pass, including active
+    // Defenders, and remembers unchanged sources. Consult the current
+    // rows for every candidate, never cached target data. A bombardment
+    // can outlive the shooter; only the reverse source requires a live one.
+    if (!reverse || dense)
+        && let Some((dirty, bombard, engage)) = world.combat.actors.reveal_candidates()
+    {
+        batches.resize_with(1, RevealBatch::default);
+        let batch = &mut batches[0];
+        batch.reverse.clear();
+        batch.combat.clear();
+        for (block, &changed) in dirty.iter().enumerate() {
+            let direct = changed | bombard[block];
+            let targets = if reverse { changed | engage[block] } else { 0 };
+            let mut pending = direct | targets;
+            while pending != 0 {
+                let bit = pending.trailing_zeros();
+                pending &= pending - 1;
+                let idx = block * 64 + bit as usize;
+                let Some(c) = rows.get(idx) else { continue };
+                if direct & (1u64 << bit) != 0 && (!c.bombarding.is_empty() || !c.defender.engaged.is_empty()) {
+                    batch.combat.push(idx);
+                }
+                if targets & (1u64 << bit) != 0 && c.engage_target.is_some()
+                    && actors.get(idx).is_some_and(|a| a.alive && !a.removed)
+                {
+                    batch.reverse.push(idx);
+                }
+            }
+        }
+        return;
+    }
+    let n = rows.len().max(actors.len());
+    let workers = if n >= 4096 { rayon::current_num_threads().min(8) } else { 1 };
+    let width = n.div_ceil(workers).max(512);
+    batches.resize_with(n.div_ceil(width), RevealBatch::default);
+    let scan = |(i, batch): (usize, &mut RevealBatch)| {
+        batch.reverse.clear();
+        batch.combat.clear();
+        for idx in i * width..((i + 1) * width).min(n) {
+            if let Some(c) = rows.get(idx)
+                && (!c.bombarding.is_empty() || !c.defender.engaged.is_empty())
+            {
+                batch.combat.push(idx);
+            }
+            if reverse && let Some(a) = actors.get(idx)
+                && a.alive && !a.removed && rows.get(a.id as usize).is_some_and(|c| c.engage_target.is_some())
+            {
+                batch.reverse.push(idx);
+            }
+        }
+    };
+    if workers > 1 {
+        use rayon::prelude::*;
+        let meter = crate::perf_trace::BatchMeter::enabled();
+        batches.par_iter_mut().enumerate().for_each(|item| {
+            if let Some(m) = &meter { m.measure(|| scan(item)) } else { scan(item) }
+        });
+        if let Some(m) = meter { m.report("zone_reveal_sources"); }
+    } else {
+        batches.iter_mut().enumerate().for_each(scan);
+    }
+}
+
+fn engagements_into(
+    world: &World, reverse: bool, dense: bool, actors: &mut Vec<u32>, orgs: &mut Vec<u32>,
+    owner_reveal: &mut Vec<u32>, batches: &mut Vec<RevealBatch>,
+) {
+    reveal_sources(world, reverse, dense, batches);
     actors.clear();
     actors.resize(world.actors.len(), 0);
     owner_reveal.clear();
@@ -2254,7 +2540,8 @@ fn engagements_into(world: &World, reverse: bool, actors: &mut Vec<u32>, orgs: &
         crate::combat::TargetRef::Org(o) => world.orgs.get(o as usize).filter(|x| x.alive).map(|x| x.kingdom),
     };
     if reverse {
-        for a in world.actors.iter().filter(|a| a.alive && !a.removed) {
+        for &idx in batches.iter().flat_map(|batch| &batch.reverse) {
+            let a = &world.actors[idx];
             // 535F10 reads the actor or organization held by Engage (+13C).
             // Kill (+108) can temporarily be pursuing a different actor.
             let Some(t) = world.combat.actor(a.id).and_then(|c| c.engage_target) else { continue };
@@ -2283,11 +2570,16 @@ fn engagements_into(world: &World, reverse: bool, actors: &mut Vec<u32>, orgs: &
             *m |= bit(world.actor(e.truck).and_then(|truck| truck.kingdom));
         }
     }
-    for (a, c) in world.combat.actors.iter().enumerate() {
+    for &a in batches.iter().flat_map(|batch| &batch.combat) {
+        let c = &world.combat.actors[a];
         for e in &c.bombarding {
             if let Some(m) = actors.get_mut(a) {
                 *m |= bit(owner(e.target));
             }
+        }
+        // Both Defender sources below derive solely from this list.
+        if c.defender.engaged.is_empty() {
+            continue;
         }
         if let Some(actor) = world.actors.get(a).filter(|x| x.alive && !x.removed) {
             // `0x56EECF..0x56EF34`: Defender `+0x24` engaged targets reveal this actor
@@ -2355,6 +2647,48 @@ pub struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
+    /// 0x4EC270 for a thing that never keeps memory. In this binding
+    /// actor_container is zero and announces_first_sighting is false, so
+    /// each reveal can only set bits. Type 6 sets explored and visible,
+    /// type 1 sets only visible. A stale set, missing source or unexpected
+    /// kingdom layout restarts the original routine before any writes.
+    fn moving_sight_word(&self, map: &ZoneMap, key: ActorKey) -> Option<u32> {
+        use aa_zones::tile::VISIBLE_SHIFT;
+        let s = self.slot(key).ok()?;
+        let mut word = s.word & EXPLORED_ALL;
+        let mut remote = 0u32;
+        for &t in &s.shape {
+            let Some(set) = map.tiles.get(t)?.set else { continue };
+            for e in map.pool.iter(Some(set)).ok()? {
+                if e.flags & 0x40 != 0 && let Some(owner) = self.owner_id(e.actor).ok()? {
+                    let kingdom = self.p.kingdoms.get(owner as usize)?;
+                    if kingdom.nonmajor == 0 {
+                        if kingdom.index >= KINGDOM_BITS { return None; }
+                        let bit = 1u32 << kingdom.index;
+                        word |= bit | (bit << VISIBLE_SHIFT);
+                    }
+                }
+                if e.flags & 2 != 0 {
+                    remote |= self.slot(e.actor).ok()?.comp?.reveal_mask;
+                }
+            }
+        }
+        remote &= EXPLORED_ALL;
+        while remote != 0 {
+            let i = remote.trailing_zeros();
+            let kingdom = self.p.kingdoms.get(i as usize)?;
+            if kingdom.key != kingdom_key(i) {
+                return None;
+            }
+            if kingdom.nonmajor == 0 {
+                if kingdom.index >= KINGDOM_BITS { return None; }
+                word |= 1u32 << (kingdom.index + VISIBLE_SHIFT);
+            }
+            remote &= remote - 1;
+        }
+        Some(word)
+    }
+
     #[inline]
     fn slot(&self, key: ActorKey) -> Result<&Slot> {
         match decode(key)? {
@@ -2964,6 +3298,339 @@ mod creation_tests {
     }
 
     #[test]
+    fn nested_zone_callbacks_keep_their_pending_events() {
+        let world = detection_world();
+        let mut engine = Engine::new(&world).unwrap();
+        let key = Key::Actor(0);
+        let entry = Entered::City(1, key);
+        engine.recycle_callbacks(vec![key; 16], vec![entry; 16]);
+        let ticks = engine.take_pending_ticks();
+        let entries = engine.take_entered();
+        assert!(ticks.is_empty() && ticks.capacity() >= 16);
+        assert!(entries.is_empty() && entries.capacity() >= 16);
+        engine.parts.pending_ticks.push(key);
+        engine.parts.entered.push(entry);
+        engine.recycle_callbacks(ticks, entries);
+        assert_eq!(engine.take_pending_ticks(), [key]);
+        assert_eq!(engine.take_entered(), [entry]);
+    }
+
+    #[test]
+    fn moving_sight_replays_the_same_word_as_detection_callbacks() {
+        let mut world = detection_world();
+        world.kingdoms.push(crate::world::Kingdom { id: 2, independent: true, ..world.kingdoms[0].clone() });
+        for owner in [Some(0), Some(1), Some(2), None] {
+            world.spawn_actor_no_overlaps(0, owner, Vec3::ZERO, 0.);
+        }
+        let mut engine = Engine::new(&world).unwrap();
+        engine.grow(&world);
+        engine.refresh_kingdoms(&world);
+        let mover = actor_key(0);
+        for (tile, source, flags) in [(0, 0, 0x40), (0, 1, 2), (1, 2, 0x42), (2, 3, 0x40), (3, 1, 0x40)] {
+            engine.map.pool.tile_add(&mut engine.map.tiles[tile].set, actor_key(source), flags).unwrap();
+        }
+        for mask in [0, 1, 2, 3, 4, 7, 0xffff_0002] {
+            for a in [1, 2] {
+                engine.parts.actors[a].comp = Some(DetectionComponent {
+                    actor: actor_key(a as ActorId), reveal_mask: mask, zod_radius_bits: 0,
+                });
+            }
+            for footprint in [vec![], vec![0], vec![0, 1, 2], vec![0, 1, 2, 3]] {
+                engine.parts.actors[0].shape = footprint;
+                for initial in [0, 0x8001_aa11, u32::MAX] {
+                    engine.parts.actors[0].word = initial;
+                    let mut ctx = Ctx { w: &world, p: &mut engine.parts };
+                    let fast = ctx.moving_sight_word(&engine.map, mover);
+                    detection::tile_changed(&engine.map, &mut ctx, mover).unwrap();
+                    assert_eq!(fast, Some(ctx.p.actors[0].word));
+                }
+            }
+        }
+        // A missing source component must still take the original path and
+        // keep any word changes made before the failure.
+        engine.parts.actors[1].comp = None;
+        let mut ctx = Ctx { w: &world, p: &mut engine.parts };
+        assert_eq!(ctx.moving_sight_word(&engine.map, mover), None);
+        assert!(detection::tile_changed(&engine.map, &mut ctx, mover).is_err());
+    }
+
+    #[test]
+    fn saved_sight_cache_excludes_technology_until_its_revision_changes() {
+        let mut world = detection_world();
+        for _ in 0..2 {
+            world.spawn_actor_no_overlaps(0, Some(0), Vec3::ZERO, 0.);
+        }
+        let k = world.books.kingdom_mut(0, 0);
+        k.technologies.push("optics".into());
+        k.tech_revision = 1;
+        world.books.actor_mut(0).saved_techs = Some(1);
+        let mut e = Engine::new(&world).unwrap();
+        let d = e.def_of(&world, Key::Actor(0));
+        for rev in [1, 2] {
+            world.books.kingdom_mut(0, 0).tech_revision = rev;
+            for a in [0, 1, 0] {
+                let key = Key::Actor(a);
+                let r = e.zod_of(&world, key, &d);
+                assert_eq!(r.to_bits(), zod_radius(&world, key, &d).to_bits());
+                assert_eq!(r, if a == 0 && rev == 1 { 12. } else { 15. });
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_membership_keeps_detachments_transfers_and_departures() {
+        let mut world = detection_world();
+        for _ in 0..131 {
+            world.spawn_actor_no_overlaps(0, Some(0), Vec3::ZERO, 0.);
+        }
+        add_org(&mut world, 1, Vec2::ZERO);
+        add_org(&mut world, 1, Vec2::ZERO);
+        for id in [1, 63, 64, 65, 130] {
+            world.actors[id].org = Some(0);
+            world.orgs[0].members.push(id as ActorId);
+        }
+        let mut engine = Engine::new(&world).unwrap();
+        engine.grow(&world);
+        engine.refresh_membership(&world);
+        engine.parts.member[63] = Some((0, false));
+        world.actors[64].alive = false;
+        world.actors[65].org = Some(1);
+        world.orgs[1].members.push(65);
+        world.orgs[0].members.retain(|&m| m != 130);
+        engine.refresh_membership(&world);
+        assert_eq!(engine.attached(63), Some(false));
+        assert_eq!(engine.attached(64), None);
+        assert_eq!(engine.parts.member[65], Some((1, true)));
+        assert_eq!(engine.attached(130), None);
+        engine.parts.elements_changed = false;
+        engine.refresh_membership(&world);
+        assert!(!engine.parts.elements_changed);
+        world.orgs[0].alive = false;
+        engine.refresh_membership(&world);
+        assert_eq!(engine.attached(63), None);
+        assert_eq!(engine.attached(65), Some(true));
+    }
+
+    #[test]
+    fn indexed_reveal_matches_full_scan_before_and_after_combat_writes() {
+        use crate::combat::{BombardTarget, TargetRef};
+        let mut world = detection_world();
+        Arc::make_mut(&mut world.data).defs[0].class = Some(DefClass::Member);
+        for i in 0..130 {
+            world.spawn_actor_no_overlaps(0, Some(i % 2), Vec3::ZERO, 0.);
+        }
+        let target = TargetRef::Actor(1);
+        let mut st = std::mem::take(&mut world.combat);
+        st.actors[63].engage_target = Some(target);
+        st.actors[64].bombarding.push(BombardTarget { target, at: 0., timeout: 2. });
+        st.actors[129].defender.engaged.push((1, target));
+        st.prepare(&mut world);
+        world.combat = st;
+        let masks = |world: &World, dense| {
+            let (mut a, mut o, mut r) = (Vec::new(), Vec::new(), Vec::new());
+            engagements_into(world, true, dense, &mut a, &mut o, &mut r, &mut Vec::new());
+            (a, o, r)
+        };
+        assert!(world.combat.actors.reveal_candidates().is_some());
+        assert_eq!(masks(&world, true), masks(&world, false));
+        world.combat.actors[0].engage_target = Some(target);
+        world.combat.actors[129].defender.engaged.clear();
+        world.actors[63].removed = true;
+        world.actors[64].alive = false;
+        let got = masks(&world, true);
+        assert_eq!(got, masks(&world, false));
+        assert_eq!((got.0[64], got.2[0], got.2[63]), (2, 2, 0));
+    }
+
+    #[test]
+    fn attached_reveal_without_zones_agrees_with_component_delivery() {
+        let mut world = detection_world();
+        let a = world.spawn_actor_no_overlaps(0, Some(0), Vec3::ZERO, 0.);
+        add_org(&mut world, 1, Vec2::ZERO);
+        world.actors[0].org = Some(0);
+        world.orgs[0].members.push(a);
+        let mut e = Engine::new(&world).unwrap();
+        e.grow(&world);
+        e.refresh_kingdoms(&world);
+        e.refresh_membership(&world);
+        e.prepare_reveal(&world, None);
+        e.parts.actors[0].comp = Some(DetectionComponent { actor: actor_key(a), reveal_mask: 0, zod_radius_bits: 12f32.to_bits() });
+        for (direct, local) in [(3, 0), (0, 2), (1, 1), (0, 0)] {
+            e.parts.engaged[0] = direct;
+            e.parts.owner_reveal[0] = local;
+            let predicted = e.attached_reveal(&world, a);
+            e.with(&world, |m, c| component::tick(m, c, actor_key(a), PC)).unwrap();
+            assert_eq!(predicted, Some(e.parts.actors[0].comp.unwrap().reveal_mask));
+            assert!(e.parts.actors[0].zones.slots.is_empty());
+        }
+        e.parts.reveal_bytes[1] = 0x80;
+        assert_eq!(e.attached_reveal(&world, a), None);
+    }
+
+    #[test]
+    fn sparse_reveal_batches_preserve_defender_bombard_and_reverse_sources() {
+        use crate::combat::{BombardTarget, TargetRef};
+        let run = |workers| rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap().install(|| {
+            let mut world = detection_world();
+            Arc::make_mut(&mut world.data).defs[0].class = Some(DefClass::Member);
+            world.spawn_actor_no_overlaps(0, Some(0), Vec3::ZERO, 0.);
+            let template = world.actors[0].clone();
+            world.actors.resize(4609, template);
+            for (i, a) in world.actors.iter_mut().enumerate() {
+                a.id = i as ActorId;
+            }
+            world.actors[1].kingdom = Some(1);
+            world.actors[512].alive = false;
+            world.actors[513].removed = true;
+            let target = TargetRef::Actor(1);
+            for id in [0, 512, 513, 4608] {
+                world.combat.actors[id].engage_target = Some(target);
+            }
+            world.combat.actors[514].defender.engaged.push((1, target));
+            world.combat.actors[2048].bombarding.push(BombardTarget { target, at: 0., timeout: 2. });
+            let (mut actors, mut orgs, mut owners, mut batches) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            engagements_into(&world, true, false, &mut actors, &mut orgs, &mut owners, &mut batches);
+            assert_eq!((owners[0], owners[512], owners[513], owners[514], owners[4608]), (2, 0, 0, 2, 2));
+            assert_eq!((actors[1], actors[2048]), (1, 2));
+            let initial = (actors.clone(), owners.clone());
+            world.combat.actors[514].defender.engaged.clear();
+            world.combat.actors[2048].bombarding.clear();
+            engagements_into(&world, false, false, &mut actors, &mut orgs, &mut owners, &mut batches);
+            assert!(actors.iter().chain(&owners).all(|&mask| mask == 0));
+            initial
+        });
+        assert_eq!(run(1), run(4));
+    }
+
+    #[test]
+    fn parallel_observation_keeps_stationary_changes_and_move_order() {
+        let run = |threads| rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
+            let mut data = GameData::default();
+            data.defs.push(Def { health: 20.0, ..Default::default() });
+            let mut world = test_world(data);
+            for i in 0..2053 {
+                let pos = Vec3::new((i % 32) as f32 * 2. + 1., (i / 32 % 32) as f32 * 2. + 1., 0.);
+                world.spawn_actor_no_overlaps(0, Some(0), pos, 0.);
+            }
+            let mut engine = Engine::new(&world).unwrap();
+            engine.observe(&world);
+            world.actors[3].kingdom = None;
+            world.actors[512].retained = true;
+            world.actors[1040].removed = true;
+            engine.parts.actors[2049].reassembly = true;
+            for id in [1, 700, 1500, 2052] {
+                world.actors[id].pos = Vec3::new(1., 1., 0.);
+            }
+            engine.observe(&world);
+            engine.observe(&world);
+            assert_eq!(engine.parts.actors[3].owner, Some(None));
+            assert!(engine.parts.actors[512].gone && engine.parts.actors[1040].gone);
+            assert!(!engine.parts.actors[2049].reassembly);
+            assert!(engine.parts.lists[0].ends_with(&[1, 700, 1500, 2052].map(actor_key)));
+            (engine.parts.lists, engine.parts.live_actors, engine.parts.stats.tile_changes)
+        });
+        assert_eq!(run(1), run(4));
+    }
+
+    #[test]
+    fn relay_search_preserves_first_encounter_order_across_repeated_sets() {
+        let mut world = detection_world();
+        for k in [0, 0, 0, 1] {
+            world.spawn_actor(0, Some(k), Vec3::new(1., 1., 0.), 0.);
+        }
+        let mut engine = Engine::new(&world).unwrap();
+        engine.grow(&world);
+        engine.parts.actors[0].tile = Some((0, 0));
+        engine.parts.actors[0].shape = vec![0, 1, 2, 3, 4, 5];
+        for (t, id) in [1, 1, 2, 3, 0, 1].into_iter().enumerate() {
+            engine.map.pool.tile_add(&mut engine.map.tiles[t].set, actor_key(id), 1).unwrap();
+        }
+        assert_eq!(engine.supply_candidates(&world, 0, Some(0), true), [2, 1]);
+        assert_eq!(engine.supply_candidates(&world, 0, Some(0), false), [1]);
+        assert!(engine.parts.stats.refusals.is_empty());
+    }
+
+    #[test]
+    fn parallel_supply_at_map_edge_matches_the_ordered_clipped_scan() {
+        rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap().install(|| {
+            let mut world = detection_world();
+            for i in 0..10 {
+                world.spawn_actor(0, Some(0), Vec3::new(3. + i as f32 * 2., 9., 0.), 0.);
+            }
+            let mut engine = Engine::new(&world).unwrap();
+            engine.observe(&world);
+            let g = engine.parts.geometry;
+            for shift in [0., 6., 0.] {
+                for a in 0..10 {
+                    let x = 3. + a as f32 * 2. + shift;
+                    engine.supply_place(&world, a, [x.to_bits(), 9f32.to_bits()], 8f32.to_bits());
+                }
+                // Independently reproduce the pre-batching scan. A linear
+                // flood can reach a neighbouring row across the left edge.
+                let mut expected = Vec::new();
+                for a in 0..10 {
+                    let z = engine.parts.actors[a as usize].zone(ZOS).unwrap();
+                    let reach = (8.0 / f32::from_bits(g.tile_size_bits)).ceil() as i32 + 1;
+                    let mut tiles = std::collections::BTreeSet::new();
+                    if let Some(old) = engine.supply_tiles.get(&a) {
+                        tiles.extend(old.iter().copied().filter(|&t| engine.covers(a, t as usize)));
+                    }
+                    for y in (z.y - reach).max(0)..=(z.y + reach).min(g.height - 1) {
+                        for x in (z.x - reach).max(0)..=(z.x + reach).min(g.width - 1) {
+                            let t = (y * g.width + x) as usize;
+                            if engine.covers(a, t) { tiles.insert(t as u32); }
+                        }
+                    }
+                    assert!(!tiles.is_empty());
+                    expected.push((a, tiles.into_iter().collect::<Vec<_>>()));
+                }
+                assert!(engine.refresh_supply_tiles());
+                for (a, tiles) in expected {
+                    assert_eq!(engine.supply_tiles[&a].as_slice(), tiles.as_slice());
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn parallel_supply_refresh_matches_tile_sets_after_moves_and_release() {
+        rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap().install(|| {
+            let mut world = detection_world();
+            // The native flood uses unchecked linear offsets and expects
+            // impassable map borders. Keep this all-land fixture's floods
+            // inside the map so the full-map scan is a valid reference.
+            let origin = Vec3::new(15., 25., 0.);
+            for i in 0..10 {
+                world.spawn_actor(0, Some(0), origin + Vec3::X * (i as f32 * 2.), 0.);
+            }
+            let mut engine = Engine::new(&world).unwrap();
+            engine.observe(&world);
+            for pass in 0..2 {
+                for a in 0..10 {
+                    if pass == 1 && a == 4 {
+                        engine.supply_release(&world, a);
+                    } else {
+                        let x = origin.x + a as f32 * 2. + pass as f32 * 6.;
+                        engine.supply_place(&world, a, [x.to_bits(), origin.y.to_bits()], 8f32.to_bits());
+                    }
+                }
+                assert!(engine.refresh_supply_tiles());
+                assert!(!engine.refresh_supply_tiles());
+                for a in 0..10 {
+                    let expected: Vec<_> = (0..engine.map.tiles.len()).filter(|&t| engine.covers(a, t)).map(|t| t as u32).collect();
+                    if pass == 1 && a == 4 {
+                        assert!(!engine.supply_tiles.contains_key(&a));
+                    } else {
+                        assert!(!expected.is_empty());
+                        assert_eq!(engine.supply_tiles[&a].as_slice(), expected.as_slice());
+                    }
+                }
+            }
+            assert!(engine.parts.stats.refusals.is_empty());
+        });
+    }
+
+    #[test]
     fn later_detection_in_the_same_bucket_sees_a_new_engager() {
         use crate::combat::{EngageTarget, TargetRef};
 
@@ -3197,6 +3864,32 @@ mod footprint_tests {
         assert!(visible.contains(&(CENTER + 1)));
         assert!(!visible.contains(&(CENTER + 2)));
         assert_eq!(c.occupancy_tiles(key).unwrap(), [CENTER]);
+    }
+
+    #[test]
+    fn alternating_movers_reuse_only_storage_and_keep_tile_order() {
+        let (mut world, mut engine, first) = placed(Def {
+            class: Some(DefClass::Member),
+            components: 1 << MOVER_SLOT,
+            speed_max: 3.0,
+            blocking: true,
+            blocking_words: [1, 0.5_f32.to_bits(), 0, 0, 0, 0],
+            soft_shape: [1, 0.5_f32.to_bits(), 0, 0, 0, 0],
+            ..Default::default()
+        });
+        let second = world.spawn_actor(0, None, Vec3::new(11.0, 9.0, 0.0), 0.0);
+        engine.observe(&world);
+        for (id, x) in [(first, 9.75), (second, 9.0), (first, 11.0), (second, 11.0)] {
+            world.actors[id as usize].pos.x = x;
+            engine.observe_key(&world, Key::Actor(id));
+        }
+        assert!(engine.parts.lists[CENTER].is_empty());
+        assert_eq!(engine.parts.lists[CENTER + 1], [actor_key(first), actor_key(second)]);
+        for id in [first, second] {
+            let s = &engine.parts.actors[id as usize];
+            assert_eq!(s.tiles, [CENTER + 1]);
+            assert_eq!(s.shape, [CENTER + 1]);
+        }
     }
 
     #[test]

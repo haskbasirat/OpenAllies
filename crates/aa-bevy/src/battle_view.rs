@@ -94,7 +94,7 @@ fn animation_time(time: f32, alpha: f32) -> f32 {
 pub struct BattleViewPlugin;
 impl Plugin for BattleViewPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<ActorEntityMap>();
+        app.init_resource::<ActorEntityMap>().init_resource::<PendingActors>();
         app.add_systems(Update, sync_actors.after(crate::session::step_battle).run_if(in_state(crate::session::AppState::Battle)));
         app.add_systems(Update, draw_ghost.after(crate::input::battle_input).run_if(in_state(crate::session::AppState::Battle)));
         app.init_resource::<ActorTints>().add_systems(
@@ -185,7 +185,9 @@ pub struct Library {
     /// Reusable per-frame map of actors that fired this frame.
     fired_buf: HashMap<ActorId, u32>,
     /// Cached per-`DefId` FX & render metadata (populated once when FxTables arrive).
-    def_meta: Vec<Option<DefRenderMeta>>,
+    // A building can keep its metadata while mutating other caches. Share
+    // the record so each tick avoids copying skin and falling-model paths.
+    def_meta: Vec<Option<Arc<DefRenderMeta>>>,
     def_meta_tables: Option<usize>,
     /// What the bakes of a model share (`BakeBase`), shared with the loader
     /// threads.
@@ -428,7 +430,7 @@ impl Library {
         });
     }
 
-    fn def_meta(&mut self, world: &World, tables: &crate::effects::data::FxTables, def_id: aa_play::DefId) -> &DefRenderMeta {
+    fn def_meta(&mut self, world: &World, tables: &crate::effects::data::FxTables, def_id: aa_play::DefId) -> &Arc<DefRenderMeta> {
         let ptr = tables as *const crate::effects::data::FxTables as usize;
         if self.def_meta_tables != Some(ptr) {
             self.def_meta.clear();
@@ -450,12 +452,12 @@ impl Library {
                 .as_deref()
                 .and_then(|f| aspect_model(f, "falling"))
                 .map(str::to_owned);
-            self.def_meta[idx] = Some(DefRenderMeta {
+            self.def_meta[idx] = Some(Arc::new(DefRenderMeta {
                 fx,
                 size_height,
                 normal_skin,
                 falling_model,
-            });
+            }));
         }
         self.def_meta[idx].as_ref().unwrap()
     }
@@ -1135,6 +1137,10 @@ impl BakeBase {
     fn bake(&self, tracks: &Tracks, length: f32, looping: bool) -> Option<KfDecoded> {
         let baked = crate::effects::anim::bake_clip(&self.file, tracks, length, looping, &self.converted)?;
         let mut frames = Vec::with_capacity(baked.frames);
+        if std::env::var_os("AA_BEVY_FX_STATS").is_some() {
+            let bytes = baked.frames * self.parts.iter().map(|p| 32 * p.vertices.len() + 4 * p.indices.len()).sum::<usize>();
+            info!("character geometry: {} frames, {bytes} vertex and index bytes", baked.frames);
+        }
         for f in 0..baked.frames {
             let mut list = Vec::with_capacity(self.parts.len());
             for (i, mesh) in self.parts.iter().enumerate() {
@@ -1589,6 +1595,9 @@ struct Character {
     /// and held poses still use the library's timed cache.
     ready_clip: Option<Arc<KfClip>>,
     ready_frame: Option<usize>,
+    /// Only the visible walk clip chosen on the last full update. Holding
+    /// the shared clip also covers a timed blend or a pose with held nodes.
+    walk_sample: Option<(f32, Arc<KfClip>)>,
     mode: Mode,
     /// When the idle repetitions, the fidget or the ability use end.
     until: f32,
@@ -1637,6 +1646,7 @@ impl Character {
             current: None,
             ready_clip: None,
             ready_frame: None,
+            walk_sample: None,
             mode: Mode::None,
             until: 0.0,
             started: now,
@@ -1967,6 +1977,7 @@ impl Character {
         self.current = want;
         self.ready_clip = None;
         self.ready_frame = None;
+        self.walk_sample = None;
         self.mode = mode;
         self.started = now;
         self.cues = 0;
@@ -2399,10 +2410,23 @@ impl AspectPlay {
     }
 }
 
+/// Aim from the last completed tick. Presentation-only frames never query
+/// the actor, its weapon, or the target in the running simulation.
+struct TurretMotion {
+    mount: view::TurretView,
+    yaw: f32,
+    target: Option<Vec3>,
+    def: Option<aa_play::data::TurretDef>,
+}
+
 /// The original view-animation state of one drawn actor.
 #[derive(Default)]
 struct Look {
     setup: bool,
+    /// A stationary mover can start moving while the worker owns the world.
+    mobile: bool,
+    /// Most recent worker endpoint already bound to prev/cur, if any.
+    preview_tick: Option<u64>,
     model: String,
     team: [u8; 3],
     extras: Option<Arc<Extras>>,
@@ -2423,7 +2447,9 @@ struct Look {
     /// The aspect skin the parts wear (None: the model's own textures).
     skin: Option<String>,
     /// Per Performer turret: its node's parts, turned by the sim's yaw.
-    turrets: Vec<Option<view::TurretView>>,
+    turrets: Vec<Option<TurretMotion>>,
+    /// Vertical displacement for construction and corpses on this tick.
+    sink: f32,
     /// An aircraft waiting in its hangar (parts hidden).
     in_hangar: bool,
     /// What falls (StanceFalling, actor state 24): AspectFalling's own model, shown over
@@ -2432,11 +2458,58 @@ struct Look {
     /// True while outside the padded camera frustum or fog-hidden, so per-frame
     /// mesh/bone/turret updates skip cleanly until re-entering view.
     culled: bool,
-    /// Last `native_terrain.changes.len()` observed for static building placement.
+    /// Last terrain edit count observed for building and parked vehicle placement.
     terrain_changes: usize,
+    /// The sampled origin can be above the simulation's Z on a slope.
+    /// Keep the source Z and type so even a vertical-only move invalidates it.
+    ground_source: Option<(aa_play::DefId, f32)>,
 }
 
 impl Look {
+    /// The camera keeps panning between full frustum tests. Keep movers
+    /// near the edge on the live clock, including their walking samples.
+    fn presentation_radius(&self, worker_motion: bool) -> f32 {
+        if self.building || (worker_motion && self.mobile) { 24.0 } else { 12.0 }
+    }
+
+    fn needs_skin(&self, skin: Option<&str>) -> bool {
+        self.aspect.as_ref().is_none_or(|a| a.ids == "aspect_normal") && skin != self.skin.as_deref()
+    }
+
+    fn needs_model(&self, want: &str) -> bool {
+        self.aspect.as_ref().map_or(want != "aspect_normal" || !self.static_normal, |a| a.ids != want)
+    }
+
+    fn equipment_needs_update(&self) -> bool {
+        !self.in_hangar && !self.waiting_aspect && self.falling.is_none()
+            && !self.equipment.is_empty() && self.applied.as_ref() != Some(&self.hidden)
+    }
+
+    /// Cache the terrain projection only. Interpolation, sinking, wheel and
+    /// turret animation, visibility and model changes still run every tick.
+    fn next_placement(
+        &mut self,
+        world: &World,
+        actor: &aa_play::Actor,
+        previous: Placement,
+        terrain_changes: usize,
+    ) -> Placement {
+        let stationary = self.terrain_changes == terrain_changes
+            && previous.origin.x == actor.pos.x
+            && previous.origin.y == actor.pos.y
+            && previous.facing == actor.facing;
+        if stationary && (self.building || self.ground_source == Some((actor.def, actor.pos.z))) {
+            return previous;
+        }
+        let def = world.data.def(actor.def);
+        // The placement of a generated city block can depend on its
+        // parent's height. Never introduce a new cache hit for those.
+        let tracked = !def.conform_to_terrain || world.map.native_terrain.is_some() || world.map.heights.is_empty();
+        self.ground_source = (tracked && !def.structure).then_some((actor.def, actor.pos.z));
+        self.terrain_changes = terrain_changes;
+        Placement::with_def(world, actor, def)
+    }
+
     fn initial_visibility(&self, index: usize) -> Visibility {
         if self.in_hangar || self.waiting_aspect || self.equipment.get(index).and_then(Option::as_ref).is_some_and(|eq| self.hidden.contains(eq)) {
             Visibility::Hidden
@@ -2519,10 +2592,21 @@ pub struct ActorView {
 }
 
 impl ActorView {
+    /// A partially seen regiment's banner can use a member under fog.
+    /// Sample its position without moving that hidden hierarchy.
+    pub(crate) fn presentation_position(&self, tf: &Transform, vis: &Visibility, alpha: f32) -> Vec3 {
+        if *vis == Visibility::Hidden && self.prev != self.cur && self.look.trailer.is_none() {
+            let origin = self.prev.origin.lerp(self.cur.origin, alpha.clamp(0.0, 1.0));
+            to_render(origin - Vec3::Z * self.look.sink)
+        } else {
+            tf.translation
+        }
+    }
+
     /// The exact actor-local transform already applied to the drawn barrel.
     /// Non-instanced models may have no part state to read it from.
     pub(crate) fn turret_pose(&self, i: usize) -> Option<Mat4> {
-        let t = self.look.turrets.get(i)?.as_ref()?;
+        let t = &self.look.turrets.get(i)?.as_ref()?.mount;
         if !t.shown.is_finite() {
             return None;
         }
@@ -2551,6 +2635,74 @@ impl ActorView {
 #[derive(Resource, Default)]
 pub struct ActorTints(pub HashMap<ActorId, ([f32; 3], [f32; 4])>);
 
+/// Only a full Update changes actor membership, fog or the pair of tick
+/// samples. Collect eligible roots in that pass rather than scanning all
+/// actors again on every intervening presentation frame.
+#[derive(Resource, Default)]
+pub(crate) struct PendingActors {
+    pub(crate) watched: Vec<ActorId>,
+    moving: Vec<Entity>,
+    // Small subset still sampling worker motion when background interpolation
+    // has reached its endpoint. Trailers and turrets remain in animated.
+    moving_in_view: Vec<Entity>,
+    animated: Vec<Entity>,
+    /// Once the background pose holds, only visible part animation can
+    /// still advance. The drawbar itself always uses the background clock.
+    animated_held: Vec<Entity>,
+    last_sample: Option<(f32, f32)>,
+}
+
+impl PendingActors {
+    fn sample_clocks(&mut self, alpha: f32, motion: f32, new_frame: bool) -> (bool, bool) {
+        let last = self.last_sample.replace((alpha, motion));
+        let background_held = last.is_some_and(|(a, _)| a == alpha);
+        let all_held = !new_frame && last == Some((alpha, motion));
+        (background_held, all_held)
+    }
+}
+
+/// Only the transforms of the units already drawn for the local player.
+/// No commands, events, AI state or world references cross this boundary.
+pub(crate) struct MotionFrame {
+    pub(crate) tick: u64,
+    actors: HashMap<ActorId, Placement>,
+    pub(crate) anchors: HashMap<u32, Vec2>,
+}
+
+impl MotionFrame {
+    pub(crate) fn capture(b: &Battle, watched: &[ActorId]) -> Self {
+        let w = &b.world;
+        let mut actors = HashMap::with_capacity(watched.len());
+        let mut anchors = HashMap::new();
+        for &id in watched {
+            let Some(a) = w.actor_on_map(id) else { continue };
+            if !a.alive || !crate::ui::fog::sees(b, id) {
+                continue;
+            }
+            actors.insert(id, Placement::of(w, a));
+            if let Some(org) = a.org && !anchors.contains_key(&org)
+                && let Some(c) = aa_play::combat::org_state(w, org)
+                && c.position.length_squared() > 0.0
+            {
+                anchors.insert(org, c.position);
+            }
+        }
+        Self { tick: w.tick, actors, anchors }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.actors.len()
+    }
+}
+
+impl ActorView {
+    // Towing uses its own drawbar history. Foundations and sinking wrecks
+    // must retain their full-update ground and construction adjustments.
+    fn streams_motion(&self) -> bool {
+        !self.look.culled && self.look.trailer.is_none() && !self.look.building && self.look.sink == 0.0
+    }
+}
+
 /// A part wearing a copy of its material with the actor's tint.
 #[derive(Component)]
 struct TintedPart {
@@ -2572,7 +2724,8 @@ fn apply_tints(
         Option<Res<crate::render_mode::RenderModeState>>,
         Option<ResMut<DotsSceneBridge>>,
     ),
-    mut views: Query<(&mut ActorView, &Visibility)>,
+    mut views: Query<(Entity, &mut ActorView, &Visibility)>,
+    mut pending: ResMut<PendingActors>,
     mut trailer_vis: Query<&mut Visibility, (With<TrailerRoot>, Without<ActorView>)>,
     mut parts: Query<(&mut MeshMaterial3d<OriginalMaterial>, Option<&mut TintedPart>)>,
     mut materials: ResMut<Assets<OriginalMaterial>>,
@@ -2583,8 +2736,39 @@ fn apply_tints(
         .as_deref()
         .is_some_and(crate::render_mode::RenderModeState::use_dots_renderer)
         && dots.is_some();
-    for (mut view, vis) in &mut views {
+    pending.moving.clear();
+    pending.moving_in_view.clear();
+    pending.animated.clear();
+    pending.animated_held.clear();
+    pending.watched.clear();
+    pending.last_sample = None;
+    for (entity, mut view, vis) in &mut views {
         let pv = *vis != Visibility::Hidden;
+        let in_view = pv && !view.look.culled;
+        let walking = in_view && view.look.character.as_ref().is_some_and(|ch| ch.walk_sample.is_some());
+        let turret = in_view && !view.look.turrets.is_empty();
+        let moving = pv && view.prev != view.cur;
+        // A unit can receive a move order before it has a nonzero stride.
+        // Collect such roots for both capture and playback on this very turn.
+        let watched = pv && (moving || turret || walking || view.look.mobile) && view.streams_motion();
+        if watched {
+            pending.watched.push(view.id);
+        }
+        // A turret can keep pitching after interpolation reaches the end
+        // of a tick. Drawbars have a separate pose and wheel state.
+        if view.look.trailer.is_some() || turret {
+            pending.animated.push(entity);
+            if turret || walking || (in_view && view.look.running.is_some()) {
+                pending.animated_held.push(entity);
+            }
+        } else if moving || walking || watched {
+            // A stride can continue while a placement is stationary.
+            // Include off-camera moving roots: they can still cast shadows.
+            pending.moving.push(entity);
+            if !view.look.culled {
+                pending.moving_in_view.push(entity);
+            }
+        }
         if view.dots_active {
             if use_dots
                 && let Some(dots) = dots.as_deref_mut()
@@ -2615,7 +2799,7 @@ fn apply_tints(
             continue;
         }
         let Some(entity) = actor_map.get(id) else { continue };
-        let Ok((mut view, _)) = views.get_mut(entity) else { continue };
+        let Ok((_, mut view, _)) = views.get_mut(entity) else { continue };
         view.last_tint = None;
         if view.dots_active {
             if let Some(dots) = dots.as_deref_mut() {
@@ -2655,7 +2839,7 @@ fn apply_tints(
     for (&id, &(mul, lirp)) in &tints.0 {
         next_tinted.push(id);
         let Some(entity) = actor_map.get(id) else { continue };
-        let Ok((mut view, _)) = views.get_mut(entity) else { continue };
+        let Ok((_, mut view, _)) = views.get_mut(entity) else { continue };
         view.last_tint = Some((mul, lirp));
         if view.dots_active {
             if let Some(dots) = dots.as_deref_mut() {
@@ -2747,11 +2931,19 @@ struct Placement {
 
 impl Placement {
     fn of(world: &World, actor: &aa_play::Actor) -> Self {
+        Self::with_def(world, actor, world.data.def(actor.def))
+    }
+
+    fn with_def(world: &World, actor: &aa_play::Actor, def: &aa_play::Def) -> Self {
         let mut result = Self { origin: actor.pos, up: Vec3::Z, facing: actor.facing, rise: None };
+        // Upright actors already have the exact position, up and yaw. The
+        // forward vector built by orientation() is unused on this path.
+        if !def.conform_to_terrain && !(def.structure && def.thing_flags & 0x2000 != 0) {
+            return result;
+        }
         if let Some(o) = aa_play::movement::orientation(world, actor.id) {
             result.origin = o.position;
             result.up = o.up.normalize_or(Vec3::Z);
-            let def = world.data.def(actor.def);
             // In a generated city layout (5644F0, creation mode 6), 4EB500
             // levels each block's ground to its parent's Z. replay_generated
             // preserves the actor's earlier, pre-brush Z for simulation. Draw
@@ -2930,6 +3122,7 @@ fn set_up(
 ) {
     look.setup = true;
     let def = world.data.def(actor.def);
+    look.mobile = def.speed_max > 0.0 || matches!(def.class, Some(DefClass::Member | DefClass::Truck));
     look.building = def.class == Some(DefClass::Building);
     let Some(fx) = tables.actors.get(&def.id.to_ascii_lowercase()) else { return };
     look.construction_raise = look.building && fx.enter.iter().any(|f| {
@@ -2948,8 +3141,9 @@ fn set_up(
             .enumerate()
             .map(|(i, ids)| {
                 let mut t = view::TurretView::new(&extras.info, &node(ids))?;
-                t.pitch = def.turrets.get(i).map_or(0.0, |d| d.pitch_start);
-                Some(t)
+                let td = def.turrets.get(i).cloned();
+                t.pitch = td.as_ref().map_or(0.0, |d| d.pitch_start);
+                Some(TurretMotion { mount: t, yaw: 0.0, target: None, def: td })
             })
             .collect();
         // View WhenCreated FXC_Equipment (e.g. a mortar team carries its tube).
@@ -3079,56 +3273,31 @@ fn set_up(
     }
 }
 
-/// Sample the same animation both when spawning a unit's parts and on
-/// later frames. Returns false when the fallback rig needs to be drawn.
-#[allow(clippy::too_many_arguments)]
-fn animate_character(
+/// The actor-local part of animation playback, with no shared asset writes.
+/// Report changes to the ordered pass so profiling uses the same workers.
+fn advance_character(
     ch: &mut Character,
     actor: &aa_play::Actor,
     world: &World,
     now: f32,
     tick_changed: bool,
-    in_view: bool,
     fired: Option<u32>,
-    log: bool,
     hidden: &mut HashSet<String>,
-    all_meshes: bool,
-    model: &str,
-    library: &mut Library,
-    meshes: &mut Assets<Mesh>,
-    dots: Option<&mut DotsSceneBridge>,
-    draw: impl FnOnce(&[Handle<Mesh>], Option<&mut DotsSceneBridge>),
 ) -> bool {
+    ch.walk_sample = None;
+    let mut changed = false;
     // Character::update only inspects tick-rate simulation state (`world.time`,
     // activity, speed, stance, performer, fired). Skip it on interpolated frames
     // between 16 Hz ticks once initialized.
     if tick_changed || fired.is_some() || ch.current.is_none() {
         let death = death_clip(world, actor);
-        if ch.update(actor, world, fired, death, hidden) {
-            if ch.mode == Mode::Die {
-                ch.started = actor.activity_since;
-                ch.anim_start = actor.activity_since;
-            }
-            if log {
-                let c = ch.current.as_ref();
-                info!(
-                    "character: actor {} {} [{}] {:?} speed {:.2} -> {:?} {} {} ({}) length {} blend {}",
-                    actor.id,
-                    world.data.def(actor.def).id,
-                    ch.set.map_or("normal", |i| ch.def.sets[i].0.as_str()),
-                    actor.activity,
-                    actor.motion.speed,
-                    ch.mode,
-                    c.map_or("-", |a| a.kind.as_str()),
-                    c.map_or("-", |a| a.ids.as_str()),
-                    c.map_or("-", |a| a.kf.as_str()),
-                    c.map_or(0.0, |a| a.length),
-                    if ch.pending.as_ref().is_some_and(|p| p.1.is_some()) { ch.def.blend_time } else { 0.0 }
-                );
-            }
+        changed = ch.update(actor, world, fired, death, hidden);
+        if changed && ch.mode == Mode::Die {
+            ch.started = actor.activity_since;
+            ch.anim_start = actor.activity_since;
         }
     }
-    let Some(a) = ch.current.as_ref() else { return false };
+    let Some(a) = ch.current.as_ref() else { return changed };
     // WhenDoAtTime cues (gameplay seconds into the animation) run even off-screen
     // so equipment visibility stays synchronized when panning back into view.
     let cues = &a.at_time;
@@ -3139,17 +3308,64 @@ fn animate_character(
             ch.cues += 1;
         }
     }
+    changed
+}
+
+fn report_character(ch: &Character, actor: &aa_play::Actor, world: &World) {
+    let c = ch.current.as_ref();
+    info!(
+        "character: actor {} {} [{}] {:?} speed {:.2} -> {:?} {} {} ({}) length {} blend {}",
+        actor.id,
+        world.data.def(actor.def).id,
+        ch.set.map_or("normal", |i| ch.def.sets[i].0.as_str()),
+        actor.activity,
+        actor.motion.speed,
+        ch.mode,
+        c.map_or("-", |a| a.kind.as_str()),
+        c.map_or("-", |a| a.ids.as_str()),
+        c.map_or("-", |a| a.kf.as_str()),
+        c.map_or(0.0, |a| a.length),
+        if ch.pending.as_ref().is_some_and(|p| p.1.is_some()) { ch.def.blend_time } else { 0.0 }
+    );
+}
+
+fn finish_culled_character(ch: &mut Character) -> bool {
+    if ch.current.is_none() {
+        return false;
+    }
+    if ch.pending.take().is_some() {
+        ch.held = None;
+        ch.blend = None;
+        ch.blend_end = None;
+    }
+    ch.ready_frame = None;
+    ch.drawn
+}
+
+/// Sample the same animation both when spawning a unit's parts and on
+/// later frames. Returns false when the fallback rig needs to be drawn.
+#[allow(clippy::too_many_arguments)]
+fn animate_character(
+    ch: &mut Character,
+    actor: &aa_play::Actor,
+    world: &World,
+    now: f32,
+    walk_now: f32,
+    in_view: bool,
+    log: bool,
+    all_meshes: bool,
+    model: &str,
+    library: &mut Library,
+    meshes: &mut Assets<Mesh>,
+    dots: Option<&mut DotsSceneBridge>,
+    draw: impl FnOnce(&[Handle<Mesh>], Option<&mut DotsSceneBridge>),
+) -> bool {
     // Off-screen or fog-hidden actors never trigger blend bakes, lazy GPU mesh
     // uploads, or `Mesh3d` component mutations.
     if !in_view {
-        if ch.pending.take().is_some() {
-            ch.held = None;
-            ch.blend = None;
-            ch.blend_end = None;
-        }
-        ch.ready_frame = None;
-        return ch.drawn;
+        return finish_culled_character(ch);
     }
+    let Some(a) = ch.current.as_ref() else { return false };
     // The animation started: determine held nodes and compact blend start key.
     if let Some((shown, blend_at)) = ch.pending.take() {
         let base = library.ready_base(model, all_meshes);
@@ -3218,10 +3434,12 @@ fn animate_character(
             ch.seq_new = false;
         }
     }
+    let walking = ch.mode == Mode::Move && a.kind == "MOVE";
+    let sample_time = if walking { walk_now } else { now };
     if let Some((_, start)) = &ch.blend {
         let end = start + ch.def.blend_time;
         ch.offset = -end;
-        if now >= end {
+        if sample_time >= end {
             ch.blend = None;
         }
     }
@@ -3231,7 +3449,7 @@ fn animate_character(
         let time = ch.def.blend_time;
         match library.blend_clip(model, &from, &a.kf, time, all_meshes, now) {
             Some(Some(c)) => {
-                let f = crate::effects::anim::frame_at(c.len(), false, now - start);
+                let f = crate::effects::anim::frame_at(c.len(), false, sample_time - start);
                 if f < c.len() {
                     blended = Some((c, f));
                     ch.shown = Some(Shown::Blend { from, anim: a.clone(), time, frame: f as u32 });
@@ -3252,13 +3470,17 @@ fn animate_character(
             }
         }
     }
+    if walking {
+        let active = blended.as_ref().map(|(clip, _)| clip).or(clip.as_ref());
+        ch.walk_sample = active.map(|clip| (world.time, clip.clone()));
+    }
     let mut dots = dots;
     let frame = if let Some((c, f)) = &blended {
         ch.ready_frame = None;
         c.frame(*f, meshes, dots.as_deref_mut())
     } else {
         let Some(c) = clip.as_ref() else { return ch.drawn };
-        let t = ch.seq_rate * (now + ch.offset);
+        let t = ch.seq_rate * (sample_time + ch.offset);
         let f = c.frame_at(looping, t);
         if ch.ready_frame == Some(f) {
             return true;
@@ -3276,9 +3498,634 @@ fn animate_character(
     true
 }
 
+/// A one-tick segment displays tick - 1 + alpha, while the animation
+/// convention samples tick + alpha. A buffered segment can span several
+/// ticks, so use its displayed position rather than its newest endpoint.
+fn walk_progress(displayed_tick: f64, full_tick: u64) -> f32 {
+    (displayed_tick - full_tick as f64 + 1.0) as f32
+}
+
+/// Present only the sampled geometry. The full update still owns clip
+/// selection, blend transitions, random draws, equipment and event cues.
+fn sample_walk(
+    ch: &mut Character,
+    alpha: f32,
+    meshes: &mut Assets<Mesh>,
+    dots: Option<&mut DotsSceneBridge>,
+) -> Option<Arc<Vec<Handle<Mesh>>>> {
+    let (time, clip) = ch.walk_sample.as_ref()?;
+    let now = animation_time(*time, alpha);
+    let (shown, index) = match ch.shown.as_mut()? {
+        Shown::Kf { frame, .. } => (frame, clip.frame_at(true, ch.seq_rate * (now + ch.offset))),
+        Shown::Blend { frame, .. } => {
+            let (_, start) = ch.blend.as_ref()?;
+            (frame, crate::effects::anim::frame_at(clip.len(), false, now - *start))
+        }
+    };
+    if *shown as usize == index {
+        return None;
+    }
+    let frame = clip.frame(index, meshes, dots)?;
+    // A subsequent blend must start from the pose the player actually saw.
+    *shown = index as u32;
+    if ch.ready_frame.is_some() {
+        ch.ready_frame = Some(index);
+    }
+    Some(frame)
+}
+
+/// Both full updates and worker presentations use identical part ownership
+/// and mesh registration rules. Treads and other independent parts stay put.
+fn draw_actor_frame(
+    frame: &[Handle<Mesh>],
+    own_mesh: &[bool],
+    part_states: &mut [PartState],
+    parts: &[Entity],
+    dots_active: bool,
+    mut dots: Option<&mut DotsSceneBridge>,
+    parts_q: &mut Query<(&mut Mesh3d, &mut Transform, &mut Visibility), Without<ActorView>>,
+) {
+    for (i, mesh) in frame.iter().enumerate() {
+        if own_mesh.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        if let Some(ps) = part_states.get_mut(i)
+            && ps.mesh != *mesh
+        {
+            ps.mesh = mesh.clone();
+            if dots_active
+                && let Some(slot) = ps.slot
+                && let Some(dots) = dots.as_deref_mut()
+                && let Some(mid) = dots.mesh_id(mesh.id())
+            {
+                dots.set_mesh(slot, mid);
+            }
+        }
+        if !dots_active
+            && let Some(&part) = parts.get(i)
+            && let Ok((mut m, _, _)) = parts_q.get_mut(part)
+            && m.0 != *mesh
+        {
+            m.0 = mesh.clone();
+        }
+    }
+}
+
+/// Interpolate only the last two committed placements. A delayed worker
+/// holds the end pose rather than extrapolating or steering the trailer.
+pub(crate) fn interpolate_pending(
+    clock: Res<crate::session::PresentationClock>,
+    mut pending: ResMut<PendingActors>,
+    mut meshes: Option<ResMut<Assets<Mesh>>>,
+    render_mode: Option<Res<crate::render_mode::RenderModeState>>,
+    mut dots: Option<ResMut<DotsSceneBridge>>,
+    mut views: Query<(&mut ActorView, &mut Transform, &Visibility)>,
+    mut parts_q: Query<(&mut Mesh3d, &mut Transform, &mut Visibility), Without<ActorView>>,
+    mut trailers: Query<(&mut Transform, &mut Visibility), (Without<ActorView>, Without<Mesh3d>)>,
+) {
+    let _profile = crate::frame_profile::span(crate::frame_profile::VIEWS);
+    let alpha = clock.alpha.clamp(0.0, 1.0);
+    let motion = clock.motion_fraction().unwrap_or(alpha);
+    // The two clocks can settle on different frames. Always display the
+    // final worker pose, even when the background was already at 1.0.
+    let (background_held, held) = pending.sample_clocks(alpha, motion, clock.frame.is_some());
+    let register = render_mode.as_deref().is_some_and(crate::render_mode::RenderModeState::should_register_dots_assets);
+    let moving = if held {
+        &[][..]
+    } else if background_held {
+        pending.moving_in_view.as_slice()
+    } else {
+        pending.moving.as_slice()
+    };
+    let animated = if background_held { &pending.animated_held } else { &pending.animated };
+    let mut active = views.iter_many_mut(animated.iter().chain(moving));
+    while let Some(item) = active.fetch_next() {
+        // A despawn can invalidate one entry without retiring the rest of the list.
+        let Ok((mut view, mut transform, visibility)) = item else { continue };
+        let in_view = !view.look.culled && *visibility != Visibility::Hidden;
+        let view = &mut *view;
+        let stream = in_view && view.streams_motion();
+        if stream && let Some(frame) = clock.frame.as_ref() {
+            view.accept_preview(frame);
+        }
+        let root_alpha = if stream { motion } else { alpha };
+        let root_mat = if held || (background_held && !stream) {
+            // The sampled endpoints and this root's interpolation fraction
+            // are unchanged. Turret pitch can still advance on frame time.
+            transform.to_matrix()
+        } else {
+            let pose = view.root_pose(root_alpha);
+            apply_root_pose(view, &mut transform, pose, dots.as_deref_mut())
+        };
+        if in_view && !held
+            && let Some(ch) = view.look.character.as_mut()
+            && ch.walk_sample.is_some()
+            && let Some(meshes) = meshes.as_deref_mut()
+        {
+            let mut d = if register { dots.as_deref_mut() } else { None };
+            let progress = if stream && clock.motion_fraction().is_some() {
+                walk_progress(clock.motion.displayed_tick(), view.tick)
+            } else {
+                clock.motion.tick.saturating_sub(view.tick) as f32 + root_alpha
+            };
+            if let Some(frame) = sample_walk(ch, progress, meshes, d.as_deref_mut()) {
+                draw_actor_frame(&frame, &view.look.own_mesh, &mut view.part_states, &view.parts, view.dots_active, d, &mut parts_q);
+            }
+        }
+        if in_view && (view.look.running.is_some() || !view.look.turrets.is_empty()) {
+            sample_vehicle(view, root_mat, alpha, clock.delta_seconds, None, false, dots.as_deref_mut(), &mut parts_q);
+        }
+        if !background_held && let Some(t) = &view.look.trailer {
+            let alive = t.visible;
+            sample_trailer(view, alpha, visibility, alive, dots.as_deref_mut(), &mut parts_q, &mut trailers);
+        }
+    }
+}
+
+impl ActorView {
+    fn accept_preview(&mut self, frame: &MotionFrame) {
+        if frame.tick <= self.look.preview_tick.unwrap_or(self.tick) {
+            return;
+        }
+        // Carry the last displayed pose once per new endpoint. A missing
+        // actor stays where it was last visible until authoritative fog.
+        self.prev = self.pose;
+        self.cur = frame.actors.get(&self.id).copied().unwrap_or(self.pose);
+        self.look.preview_tick = Some(frame.tick);
+        self.look.ground_source = None;
+    }
+
+    #[inline]
+    fn root_pose(&self, alpha: f32) -> Placement {
+        let mut pose = self.prev.between(self.cur, alpha);
+        pose.origin -= Vec3::Z * self.look.sink;
+        pose
+    }
+
+    /// A camera pan may move an actor between the two interpolation clocks.
+    /// Test the actor's padded sphere, then start the new clock at
+    /// the last displayed pose, before writing any transforms or GPU slots.
+    fn full_update_pose(
+        &mut self,
+        alpha: f32,
+        motion: Option<f32>,
+        visible: bool,
+        frustum: Option<&Frustum>,
+    ) -> (Placement, bool) {
+        let was_culled = self.look.culled;
+        let streaming = visible && self.streams_motion();
+        let mut pose = self.root_pose(if streaming { motion.unwrap_or(alpha) } else { alpha });
+        let radius = self.look.presentation_radius(motion.is_some());
+        self.look.culled = !visible || frustum.is_some_and(|f| {
+            !f.intersects_sphere(&Sphere { center: to_render(pose.origin).into(), radius }, true)
+        });
+        let now_streaming = self.streams_motion();
+        if let Some(motion) = motion && now_streaming != streaming {
+            self.prev = self.pose;
+            pose = self.root_pose(if now_streaming { motion } else { alpha });
+        }
+        (pose, was_culled && !self.look.culled)
+    }
+}
+
+fn apply_root_pose(view: &mut ActorView, transform: &mut Mut<'_, Transform>, pose: Placement, dots: Option<&mut DotsSceneBridge>) -> Mat4 {
+    let changed = update_root_transform(view, transform, pose);
+    publish_root_pose(view, transform, changed, dots)
+}
+
+fn update_root_transform(view: &mut ActorView, transform: &mut Mut<'_, Transform>, pose: Placement) -> bool {
+    let mut root_changed = false;
+    if view.pose != pose {
+        // Matrix orientation is independent of position. Keep the same
+        // basis on straight, level movement and vertical construction.
+        let next_tf = if pose.facing == view.pose.facing && pose.up == view.pose.up && pose.rise == view.pose.rise {
+            view.model_matrix.w_axis = pose.origin.extend(1.0);
+            Transform { translation: to_render(pose.origin), ..**transform }
+        } else {
+            view.model_matrix = pose.matrix();
+            view::render_transform(view.model_matrix)
+        };
+        view.pose = pose;
+        if **transform != next_tf {
+            **transform = next_tf;
+            root_changed = true;
+        }
+    }
+    root_changed
+}
+
+fn publish_root_pose(view: &ActorView, transform: &Transform, root_changed: bool, dots: Option<&mut DotsSceneBridge>) -> Mat4 {
+    let root_mat = transform.to_matrix();
+    if root_changed && view.dots_active && let Some(d) = dots {
+        for p in &view.part_states {
+            if let Some(slot) = p.slot {
+                d.set_transform(slot, root_mat * p.local_tf.to_matrix());
+            }
+        }
+        for sp in &view.shadow_states {
+            if let Some(slot) = sp.slot {
+                d.set_transform(slot, root_mat * sp.local_tf.to_matrix());
+            }
+        }
+        if let Some(f) = &view.look.falling {
+            for p in &f.part_states {
+                if let Some(slot) = p.slot {
+                    d.set_transform(slot, root_mat * p.local_tf.to_matrix());
+                }
+            }
+        }
+    }
+    root_mat
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sample_vehicle(
+    view: &mut ActorView,
+    root_mat: Mat4,
+    alpha: f32,
+    frame_dt: f32,
+    sim: Option<(&World, &aa_play::Actor)>,
+    log_now: bool,
+    mut dots: Option<&mut DotsSceneBridge>,
+    parts_q: &mut Query<(&mut Mesh3d, &mut Transform, &mut Visibility), Without<ActorView>>,
+) {
+    let model = view.model_matrix;
+    // Tires and treads (453600 / 73D1E0): update only when visible on screen.
+    if let Some(r) = view.look.running.as_mut() {
+        let changes = r.update(model);
+        if log_now && let Some((_, actor)) = sim && actor.activity == Activity::Moving {
+            info!("view: actor {} moving: {}", actor.id, r.state());
+        }
+        for (i, tf) in changes.transforms {
+            if let Some(ps) = view.part_states.get_mut(i)
+                && ps.local_tf != tf
+            {
+                ps.local_tf = tf;
+                if view.dots_active
+                    && let Some(slot) = ps.slot
+                    && let Some(d) = dots.as_deref_mut()
+                {
+                    d.set_transform(slot, root_mat * tf.to_matrix());
+                }
+            }
+            if !view.dots_active
+                && let Some(&part) = view.parts.get(i)
+                && let Ok((_, mut t, _)) = parts_q.get_mut(part)
+                && *t != tf
+            {
+                *t = tf;
+            }
+        }
+        for (i, h) in changes.meshes {
+            if let Some(ps) = view.part_states.get_mut(i)
+                && ps.mesh != h
+            {
+                ps.mesh = h.clone();
+                if view.dots_active
+                    && let Some(slot) = ps.slot
+                    && let Some(d) = dots.as_deref_mut()
+                    && let Some(mid) = d.mesh_id(h.id())
+                {
+                    d.set_mesh(slot, mid);
+                }
+            }
+            if !view.dots_active
+                && let Some(&part) = view.parts.get(i)
+                && let Ok((mut m, _, _)) = parts_q.get_mut(part)
+                && m.0 != h
+            {
+                m.0 = h;
+            }
+        }
+    }
+    // Turrets turned to the sim's yaw, raised by the view's own pitch
+    // (453130 / 4521D0). Skip when off-screen.
+    if !view.look.turrets.is_empty() {
+        for (i, t) in view.look.turrets.iter_mut().enumerate() {
+            let Some(aim) = t else { continue };
+            let t = &mut aim.mount;
+            if let Some((world, actor)) = sim {
+                aim.yaw = view::turret_turn(world, actor.id, i).unwrap_or(0.0);
+                aim.target = turret_target(world, actor, i);
+            } else if !t.shown.is_finite() {
+                // Newly spawned or just revealed, without a sampled turn yet.
+                continue;
+            }
+            let rel = t.sample_turn(view.tick, aim.yaw, alpha);
+            if let Some(td) = aim.def.as_ref() {
+                let want = aim.target.map(|pos| t.pitch_to(model, pos));
+                t.step_pitch(td, want, frame_dt);
+            }
+            let pitch_moved = (t.pitch - t.shown_pitch).abs() > 1e-4;
+            if log_now && let (Some((world, actor)), Some(pos)) = (sim, aim.target) {
+                let d = pos.truncate() - actor.pos.truncate();
+                let want = (d.y.atan2(d.x) - actor.facing).to_degrees().rem_euclid(360.0);
+                info!("turret: actor {} {} turret {i} at {:.1} deg from the hull, target at {:?} deg, {:?}", actor.id, world.data.def(actor.def).id, rel.to_degrees().rem_euclid(360.0), want, actor.activity);
+            }
+            if (rel - t.shown).abs() > 1e-4 || t.shown.is_nan() || pitch_moved {
+                t.shown = rel;
+                t.shown_pitch = t.pitch;
+                let tf = t.transform(rel, t.pitch);
+                let world_tf = root_mat * tf.to_matrix();
+                for &p in &t.parts {
+                    if let Some(ps) = view.part_states.get_mut(p)
+                        && ps.local_tf != tf
+                    {
+                        ps.local_tf = tf;
+                        if view.dots_active
+                            && let Some(slot) = ps.slot
+                            && let Some(d) = dots.as_deref_mut()
+                        {
+                            d.set_transform(slot, world_tf);
+                        }
+                    }
+                    if !view.dots_active
+                        && let Some(&part) = view.parts.get(p)
+                        && let Ok((_, mut pt, _)) = parts_q.get_mut(part)
+                        && *pt != tf
+                    {
+                        *pt = tf;
+                    }
+                }
+                for sp in &mut view.shadow_states {
+                    if sp.path.iter().any(|n| n == &t.node) && sp.local_tf != tf {
+                        sp.local_tf = tf;
+                        if view.dots_active
+                            && let Some(slot) = sp.slot
+                            && let Some(d) = dots.as_deref_mut()
+                        {
+                            d.set_transform(slot, world_tf);
+                        }
+                    }
+                }
+                if !view.dots_active {
+                    for (se, path) in &view.shadow_parts {
+                        if path.iter().any(|n| n == &t.node)
+                            && let Ok((_, mut pt, _)) = parts_q.get_mut(*se)
+                            && *pt != tf
+                        {
+                            *pt = tf;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn sample_trailer(
+    view: &mut ActorView,
+    alpha: f32,
+    visibility: &Visibility,
+    alive_vis: bool,
+    mut dots: Option<&mut DotsSceneBridge>,
+    parts_q: &mut Query<(&mut Mesh3d, &mut Transform, &mut Visibility), Without<ActorView>>,
+    trailers: &mut Query<(&mut Transform, &mut Visibility), (Without<ActorView>, Without<Mesh3d>)>,
+) {
+    let model = view.model_matrix;
+    let facing = view.pose.facing;
+    // The towed trailer follows the truck's Hitch (45CC40).
+    if let Some(t) = view.look.trailer.as_mut() {
+        let h = model.transform_point3(t.truck_hitch);
+        let moved = t.state.mirror(h, Vec2::from_angle(facing), alpha);
+        let m = t.state.matrix();
+        let next = view::render_transform(m);
+        let tf_changed = t.world_tf != next;
+        if tf_changed {
+            t.world_tf = next;
+        }
+        let vis_changed = t.visible != alive_vis;
+        t.visible = alive_vis;
+        let t_root = t.world_tf.to_matrix();
+        if view.dots_active {
+            if (tf_changed || vis_changed) && let Some(d) = dots.as_deref_mut() {
+                let show = view.dots_parent_visible && t.visible;
+                for ps in &t.part_states {
+                    if let Some(slot) = ps.slot {
+                        if tf_changed {
+                            d.set_transform(slot, t_root * ps.local_tf.to_matrix());
+                        }
+                        if vis_changed {
+                            d.set_visible(slot, show && ps.local_visible);
+                        }
+                    }
+                }
+            }
+        } else if let Some(te) = t.entity
+            && let Ok((mut tf, mut vis)) = trailers.get_mut(te)
+        {
+            if *tf != next {
+                *tf = next;
+            }
+            let want = if alive_vis && *visibility != Visibility::Hidden { Visibility::Inherited } else { Visibility::Hidden };
+            if *vis != want {
+                *vis = want;
+            }
+        }
+        if !view.look.culled && moved && let Some(r) = t.running.as_mut() {
+            let changes = r.update(m);
+            for (i, tf) in changes.transforms {
+                if let Some(ps) = t.part_states.get_mut(i)
+                    && ps.local_tf != tf
+                {
+                    ps.local_tf = tf;
+                    if view.dots_active
+                        && let Some(slot) = ps.slot
+                        && let Some(d) = dots.as_deref_mut()
+                    {
+                        d.set_transform(slot, t_root * tf.to_matrix());
+                    }
+                }
+                if !view.dots_active
+                    && let Some(&part) = t.parts.get(i)
+                    && let Ok((_, mut pt, _)) = parts_q.get_mut(part)
+                    && *pt != tf
+                {
+                    *pt = tf;
+                }
+            }
+        }
+    }
+}
+
+/// Inputs shared read-only by the existing actor roots on a full update.
+/// Each root owns its clock, random sequence, equipment and tow history.
+struct FullViewFrame<'a> {
+    world: &'a World,
+    trailers: &'a TrailerSamples,
+    fired: &'a HashMap<ActorId, u32>,
+    frustum: Option<&'a Frustum>,
+    terrain_changes: usize,
+    alpha: f32,
+    motion: Option<f32>,
+    now: f32,
+    log: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PreparedView {
+    tick_changed: bool,
+    reentered: bool,
+    root_changed: bool,
+    hangar: bool,
+    falling: bool,
+    report_sink: bool,
+    report_character: bool,
+    culled_complete: bool,
+}
+
+impl PreparedView {
+    /// An ordinary culled actor has no visible animation sample, no part
+    /// changes and no renderer or asset work. Finish its local playback in
+    /// the same worker. Changed DOTS roots still publish in query order.
+    fn finish_culled(
+        &self,
+        look: &mut Look,
+        parent_visible: bool,
+        world: &World,
+        actor: &aa_play::Actor,
+        meta: Option<&DefRenderMeta>,
+    ) -> bool {
+        if !look.culled || look.trailer.is_some() || look.waiting_aspect
+            || self.hangar || look.in_hangar || self.falling || look.falling.is_some()
+            || self.report_sink || self.report_character || look.equipment_needs_update()
+        {
+            return false;
+        }
+        // A building can change stance even outside the frustum. Check the
+        // actual selected skin and model. Cold caches and all replacements
+        // stay with the renderer, including requests for a still-loading KF.
+        if look.building && (self.tick_changed || look.aspect.is_some()) {
+            let Some(meta) = meta else { return false };
+            if (self.tick_changed || !look.static_normal) && let Some(fx) = meta.fx.as_deref() {
+                let want = active_building_aspect(world, actor, fx);
+                if look.needs_skin(want.skin) || (want.path.is_some() && look.needs_model(want.ids)) {
+                    return false;
+                }
+            }
+        }
+        if parent_visible && let Some(ch) = look.character.as_mut() {
+            finish_culled_character(ch);
+        }
+        true
+    }
+}
+
+type ViewRoot<'w> = ((Entity, Mut<'w, ActorView>, Mut<'w, Transform>, &'w Visibility), Option<PreparedView>);
+
+impl FullViewFrame<'_> {
+    fn prepare_batch(&self, batch: &mut [ViewRoot<'_>], use_dots: bool, cached: &[Option<Arc<DefRenderMeta>>]) {
+        use rayon::prelude::*;
+        let chunk = batch.len().div_ceil(rayon::current_num_threads().min(8) * 2).max(96);
+        batch.par_chunks_mut(chunk).for_each(|group| {
+            for ((_, view, transform, visibility), prepared) in group {
+                let Some(actor) = self.world.actor_on_map(view.id) else { continue };
+                if !view.look.setup || view.dots_active != use_dots
+                    || (view.tick != self.world.tick && view.look.team != team_of(self.world, actor))
+                {
+                    continue;
+                }
+                let meta = cached.get(actor.def as usize).and_then(Option::as_deref);
+                let height = if actor.activity == Activity::Dead {
+                    let Some(meta) = meta else { continue };
+                    meta.size_height
+                } else {
+                    0.0
+                };
+                let was_towing = view.look.trailer.is_some();
+                let parent_visible = **visibility != Visibility::Hidden;
+                let mut sample = self.prepare(view, transform, actor, parent_visible, was_towing, false, height);
+                sample.culled_complete = sample.finish_culled(&mut view.look, parent_visible, self.world, actor, meta);
+                *prepared = Some(sample);
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare(
+        &self,
+        view: &mut ActorView,
+        transform: &mut Mut<'_, Transform>,
+        actor: &aa_play::Actor,
+        parent_visible: bool,
+        was_towing: bool,
+        just_setup: bool,
+        size_height: f32,
+    ) -> PreparedView {
+        let world = self.world;
+        let tick_changed = view.tick != world.tick;
+        if tick_changed {
+            let next = view.look.next_placement(world, actor, view.cur, self.terrain_changes);
+            let streamed = self.motion.is_some() && view.streams_motion() && parent_visible;
+            // A preview can return as a full world at the same clock tick.
+            // Rebasing again would apply the same fraction twice.
+            let same_preview = view.look.preview_tick.take() == Some(world.tick) && view.cur == next;
+            if !streamed || !same_preview {
+                view.prev = if streamed { view.pose } else { view.cur };
+            }
+            view.cur = next;
+            if was_towing && let Some(t) = view.look.trailer.as_mut() {
+                let skipped = self.trailers.by_truck.get(&actor.id).map(Vec::as_slice).unwrap_or_default();
+                let ground = |p| world.map.height_at(p);
+                let registered = aa_play::movement::trailer_pose(world, actor.id);
+                if view.tick + skipped.len() as u64 + 1 == world.tick {
+                    for &pose in skipped {
+                        pose.advance(view.prev, &mut t.state, t.truck_hitch, ground);
+                        view.prev = pose.truck;
+                    }
+                    TowSample { truck: view.cur, registered, parked: actor.activity == Activity::Idle }
+                        .advance(view.prev, &mut t.state, t.truck_hitch, ground);
+                } else {
+                    let h = view.cur.matrix().transform_point3(t.truck_hitch);
+                    t.state.seed(h, Vec2::from_angle(view.cur.facing), registered, ground);
+                    view.prev = view.cur;
+                }
+            }
+            view.tick = world.tick;
+            if let Some(r) = view.look.running.as_mut() {
+                r.tick(view.cur.origin);
+            }
+        }
+        let sink = if actor.activity == Activity::Dead {
+            corpse_sink(world, actor, size_height, self.alpha)
+        } else if view.look.construction_raise {
+            construction_sink(world, actor, true)
+        } else {
+            0.0
+        };
+        let report_sink = self.log && sink > 0.0 && world.tick % 5 == 0 && tick_changed;
+        view.look.sink = sink;
+        let (pose, reentered) = view.full_update_pose(
+            self.alpha, self.motion, parent_visible, self.frustum,
+        );
+        let root_changed = update_root_transform(view, transform, pose);
+        if reentered {
+            if let Some(ch) = view.look.character.as_mut() {
+                ch.ready_frame = None;
+            }
+            if let Some(a) = view.look.aspect.as_mut() {
+                a.shown = usize::MAX;
+            }
+            for t in view.look.turrets.iter_mut().flatten() {
+                t.mount.shown = f32::NAN;
+            }
+        }
+        let mut report_character = false;
+        if parent_visible && let Some(ch) = view.look.character.as_mut() {
+            let weapon = if self.fired.is_empty() { None } else { self.fired.get(&actor.id).copied() };
+            let changed = advance_character(ch, actor, world, self.now, tick_changed || reentered || just_setup, weapon, &mut view.look.hidden);
+            report_character = self.log && changed;
+        }
+        let hangar = (tick_changed || view.look.in_hangar || just_setup) && in_hangar(world, actor.id);
+        let falling = (tick_changed || view.look.falling.is_some()) && aa_play::transport::is_falling(world, actor.id);
+        PreparedView { tick_changed, reentered, root_changed, hangar, falling, report_sink, report_character, culled_complete: false }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn sync_actors(
     mut commands: Commands,
+    clock: Option<Res<crate::session::PresentationClock>>,
     (battle, library, fx): (
         Option<Res<Battle>>,
         Option<ResMut<Library>>,
@@ -3299,7 +4146,7 @@ pub fn sync_actors(
         ResMut<Assets<OriginalMaterial>>,
         ResMut<Assets<Image>>,
     ),
-    (object_animations, time): (Option<Res<crate::session::ObjectAnimations>>, Res<Time>),
+    (object_animations, time): (Option<Res<crate::session::ObjectAnimations>>, Res<Time<Virtual>>),
     mut log_timer: Local<f32>,
 ) {
     let _profile = crate::frame_profile::span(crate::frame_profile::VIEWS);
@@ -3325,8 +4172,11 @@ pub fn sync_actors(
     let object = |id: ActorId| object_animations.as_ref().and_then(|o| o.0.get(&id)).map(|(n, t)| (n.as_str(), *t));
     let alpha = tick_fraction(&battle);
     let now = animation_time(world.time, alpha);
+    let walk_now = clock.as_deref()
+        .filter(|c| !battle.paused && battle.motion_fraction().is_some() && c.motion.tick == world.tick)
+        .map_or(now, |c| animation_time(world.time, walk_progress(c.motion.displayed_tick(), world.tick)));
     let tables = fx.as_ref().map(|f| f.0.clone());
-    let frame_dt = if battle.paused { 0.0 } else { time.delta_secs() * battle.speed };
+    let frame_dt = if battle.paused { 0.0 } else { battle.display_delta(time.delta_secs() * battle.speed) };
     // An ability used at an actor or at a ground point (a bombard) plays the
     // same fire animation. Reuse the map across frames to avoid allocations.
     let mut fired = std::mem::take(&mut library.fired_buf);
@@ -3339,8 +4189,41 @@ pub fn sync_actors(
             _ => {}
         }
     }
-    // Update and remove existing views.
-    for (entity, mut view, mut transform, visibility) in &mut views {
+    let frame = FullViewFrame {
+        world,
+        trailers: &battle.trailer_samples,
+        fired: &fired,
+        frustum: cam_frustum.as_ref(),
+        terrain_changes,
+        alpha,
+        motion: battle.motion_fraction(),
+        now,
+        log: log_characters,
+    };
+    // Bevy's compute pool runs inline here. Split only large rosters on
+    // Rayon using the disjoint root borrows returned by the query. Keep
+    // cache misses, renderer changes, logging and all uploads in query order.
+    let mut roots = views.iter_mut().map(|entry| (entry, None::<PreparedView>));
+    let mut batch = Vec::new();
+    if roots.len() >= 384 && rayon::current_num_threads() > 1 {
+        batch.extend(roots.by_ref());
+        // Read only entries for this exact FX table, following def_meta's
+        // invalidation rule. The ordered pass owns cache fills and resets.
+        let cached = match tables.as_deref() {
+            Some(t) if library.def_meta_tables == Some(std::ptr::from_ref(t) as usize) => library.def_meta.as_slice(),
+            _ => &[],
+        };
+        frame.prepare_batch(&mut batch, use_dots, cached);
+    }
+    // Ordered effects consume the same iterator, including exceptions
+    // that need setup, a new team material, or a corpse height lookup.
+    for ((entity, mut view, mut transform, visibility), prepared) in batch.into_iter().chain(roots) {
+        if let Some(sample) = prepared && sample.culled_complete {
+            if sample.root_changed && view.dots_active {
+                publish_root_pose(&view, &transform, true, dots.as_deref_mut());
+            }
+            continue;
+        }
         let Some(actor) = world.actor_on_map(view.id) else {
             actor_map.remove(view.id);
             if let Some(d) = dots.as_deref_mut() {
@@ -3385,7 +4268,7 @@ pub fn sync_actors(
         } else {
             false
         };
-        if tick_changed || just_setup {
+        if prepared.is_none() && (tick_changed || just_setup) {
             let current_team = team_of(world, actor);
             if current_team != view.look.team {
                 view.look.team = current_team;
@@ -3463,132 +4346,27 @@ pub fn sync_actors(
                 }
             }
         }
-        if tick_changed {
-            view.prev = view.cur;
-            let static_building_unchanged = view.look.building
-                && view.look.terrain_changes == terrain_changes
-                && view.cur.origin.x == actor.pos.x
-                && view.cur.origin.y == actor.pos.y
-                && view.cur.facing == actor.facing;
-            if !static_building_unchanged {
-                view.cur = Placement::of(world, actor);
-                view.look.terrain_changes = terrain_changes;
-            }
-            if was_towing && let Some(t) = view.look.trailer.as_mut() {
-                let skipped = battle.trailer_samples.by_truck.get(&actor.id).map(Vec::as_slice).unwrap_or_default();
-                let ground = |p| world.map.height_at(p);
-                let registered = aa_play::movement::trailer_pose(world, actor.id);
-                if view.tick + skipped.len() as u64 + 1 == world.tick {
-                    for &pose in skipped {
-                        pose.advance(view.prev, &mut t.state, t.truck_hitch, ground);
-                        view.prev = pose.truck;
-                    }
-                    TowSample { truck: view.cur, registered, parked: actor.activity == Activity::Idle }
-                        .advance(view.prev, &mut t.state, t.truck_hitch, ground);
-                } else {
-                    let h = view.cur.matrix().transform_point3(t.truck_hitch);
-                    t.state.seed(h, Vec2::from_angle(view.cur.facing), registered, ground);
-                    view.prev = view.cur;
-                }
-            }
-            view.tick = world.tick;
-            if let Some(r) = view.look.running.as_mut() {
-                r.tick(view.cur.origin);
-            }
-        }
-        let sink = if actor.activity == Activity::Dead {
-            let h = tables.as_deref().map_or(0.0, |t| library.def_meta(world, t, actor.def).size_height);
-            corpse_sink(world, actor, h, alpha)
-        } else if view.look.construction_raise {
-            construction_sink(world, actor, true)
-        } else {
-            0.0
-        };
-        if log_characters && sink > 0.0 && world.tick % 5 == 0 && tick_changed {
+        let PreparedView { tick_changed, reentered, root_changed, hangar, falling, report_sink, report_character: changed, .. } = prepared.unwrap_or_else(|| {
+            let height = if actor.activity == Activity::Dead {
+                tables.as_deref().map_or(0.0, |t| library.def_meta(world, t, actor.def).size_height)
+            } else {
+                0.0
+            };
+            frame.prepare(view, &mut transform, actor, parent_visible, was_towing, just_setup, height)
+        });
+        if report_sink {
+            let sink = view.look.sink;
             info!("corpse: actor {} {} sunk {sink:.2} m at {:.2}", actor.id, world.data.def(actor.def).id, world.time);
         }
-        let mut root_changed = false;
-        if view.prev != view.cur || sink != 0.0 || view.pose != view.cur {
-            let mut pose = view.prev.between(view.cur, alpha);
-            pose.origin -= Vec3::Z * sink;
-            if view.pose != pose {
-                view.pose = pose;
-                view.model_matrix = pose.matrix();
-                let next_tf = view::render_transform(view.model_matrix);
-                if *transform != next_tf {
-                    *transform = next_tf;
-                    root_changed = true;
-                }
-            }
+        if changed && let Some(ch) = &view.look.character {
+            report_character(ch, actor, world);
         }
-        let root_mat = transform.to_matrix();
-        if root_changed && view.dots_active && let Some(d) = dots.as_deref_mut() {
-            for p in &view.part_states {
-                if let Some(slot) = p.slot {
-                    d.set_transform(slot, root_mat * p.local_tf.to_matrix());
-                }
-            }
-            for sp in &view.shadow_states {
-                if let Some(slot) = sp.slot {
-                    d.set_transform(slot, root_mat * sp.local_tf.to_matrix());
-                }
-            }
-            if let Some(f) = &view.look.falling {
-                for p in &f.part_states {
-                    if let Some(slot) = p.slot {
-                        d.set_transform(slot, root_mat * p.local_tf.to_matrix());
-                    }
-                }
-            }
-        }
-        let model = view.model_matrix;
-        let facing = view.pose.facing;
-        let hidden = *visibility == Visibility::Hidden;
-        let cull_radius = if view.look.building { 24.0 } else { 12.0 };
-        let in_view = !hidden
-            && cam_frustum.as_ref().is_none_or(|f| {
-                f.intersects_sphere(&Sphere { center: transform.translation.into(), radius: cull_radius }, true)
-            });
-        let reentered = view.look.culled && in_view;
-        view.look.culled = !in_view;
-        if reentered {
-            if let Some(ch) = view.look.character.as_mut() {
-                ch.ready_frame = None;
-            }
-            if let Some(a) = view.look.aspect.as_mut() {
-                a.shown = usize::MAX;
-            }
-            for t in view.look.turrets.iter_mut().flatten() {
-                t.shown = f32::NAN;
-            }
-        }
-        let fired_weapon = if fired.is_empty() { None } else { fired.get(&actor.id).copied() };
+        let root_mat = publish_root_pose(view, &transform, root_changed, dots.as_deref_mut());
+        let hidden = !parent_visible;
+        let in_view = !view.look.culled;
         if !hidden {
-            let mut draw = |frame: &[Handle<Mesh>], mut d: Option<&mut DotsSceneBridge>| {
-                for (i, mesh) in frame.iter().enumerate() {
-                    if view.look.own_mesh.get(i).copied().unwrap_or(false) {
-                        continue;
-                    }
-                    if let Some(ps) = view.part_states.get_mut(i)
-                        && ps.mesh != *mesh
-                    {
-                        ps.mesh = mesh.clone();
-                        if view.dots_active
-                            && let Some(slot) = ps.slot
-                            && let Some(dots) = d.as_deref_mut()
-                            && let Some(mid) = dots.mesh_id(mesh.id())
-                        {
-                            dots.set_mesh(slot, mid);
-                        }
-                    }
-                    if !view.dots_active
-                        && let Some(&part) = view.parts.get(i)
-                        && let Ok((mut m, _, _)) = parts_q.get_mut(part)
-                        && m.0 != *mesh
-                    {
-                        m.0 = mesh.clone();
-                    }
-                }
+            let mut draw = |frame: &[Handle<Mesh>], d: Option<&mut DotsSceneBridge>| {
+                draw_actor_frame(frame, &view.look.own_mesh, &mut view.part_states, &view.parts, view.dots_active, d, &mut parts_q);
             };
             let drawn = view.look.character.as_mut().is_some_and(|ch| {
                 animate_character(
@@ -3596,11 +4374,9 @@ pub fn sync_actors(
                     actor,
                     world,
                     now,
-                    tick_changed || reentered || just_setup,
+                    walk_now,
                     in_view,
-                    fired_weapon,
                     log_characters,
-                    &mut view.look.hidden,
                     view.rig.is_some(),
                     &view.look.model,
                     &mut library,
@@ -3627,8 +4403,7 @@ pub fn sync_actors(
             if let Some(fx) = meta.fx.as_deref() {
                 if tick_changed || view.look.waiting_aspect || just_setup || !view.look.static_normal {
                     let BuildingAspect { ids: want, path, skin } = active_building_aspect(world, actor, fx);
-                    let normal_parts = view.look.aspect.as_ref().is_none_or(|a| a.ids == "aspect_normal");
-                    if normal_parts && skin != view.look.skin.as_deref() {
+                    if view.look.needs_skin(skin) {
                         let normal_skin = meta.normal_skin.as_deref();
                         let team = view.look.team;
                         let list = match (skin, normal_skin, view.look.aspect.as_ref()) {
@@ -3661,8 +4436,7 @@ pub fn sync_actors(
                     }
                     // Hide the original parts only while a replacement decodes.
                     // Cancelling packing or a failed decode must bring them back.
-                    let needs_model = view.look.aspect.as_ref().map_or(want != "aspect_normal" || !view.look.static_normal, |a| a.ids != want);
-                    let requested = path.filter(|_| needs_model);
+                    let requested = path.filter(|_| view.look.needs_model(want));
                     let loaded = requested.and_then(|p| library.animated.get(p, view.look.team, &mut meshes, &mut materials, &mut images));
                     let waiting = want != "aspect_normal" && requested.is_some() && loaded.is_none();
                     if waiting || view.look.waiting_aspect {
@@ -3820,127 +4594,13 @@ pub fn sync_actors(
                 }
             }
         }
-        // Tires and treads (453600 / 73D1E0): update only when visible on screen.
-        if in_view && let Some(r) = view.look.running.as_mut() {
-            let changes = r.update(model);
-            if log_now && actor.activity == Activity::Moving {
-                info!("view: actor {} moving: {}", actor.id, r.state());
-            }
-            for (i, tf) in changes.transforms {
-                if let Some(ps) = view.part_states.get_mut(i)
-                    && ps.local_tf != tf
-                {
-                    ps.local_tf = tf;
-                    if view.dots_active
-                        && let Some(slot) = ps.slot
-                        && let Some(d) = dots.as_deref_mut()
-                    {
-                        d.set_transform(slot, root_mat * tf.to_matrix());
-                    }
-                }
-                if !view.dots_active
-                    && let Some(&part) = view.parts.get(i)
-                    && let Ok((_, mut t, _)) = parts_q.get_mut(part)
-                    && *t != tf
-                {
-                    *t = tf;
-                }
-            }
-            for (i, h) in changes.meshes {
-                if let Some(ps) = view.part_states.get_mut(i)
-                    && ps.mesh != h
-                {
-                    ps.mesh = h.clone();
-                    if view.dots_active
-                        && let Some(slot) = ps.slot
-                        && let Some(d) = dots.as_deref_mut()
-                        && let Some(mid) = d.mesh_id(h.id())
-                    {
-                        d.set_mesh(slot, mid);
-                    }
-                }
-                if !view.dots_active
-                    && let Some(&part) = view.parts.get(i)
-                    && let Ok((mut m, _, _)) = parts_q.get_mut(part)
-                    && m.0 != h
-                {
-                    m.0 = h;
-                }
-            }
-        }
-        // Turrets turned to the sim's yaw, raised by the view's own pitch
-        // (453130 / 4521D0). Skip when off-screen.
-        if in_view && !view.look.turrets.is_empty() {
-            let tdefs = &world.data.def(actor.def).turrets;
-            for (i, t) in view.look.turrets.iter_mut().enumerate() {
-                let Some(t) = t else { continue };
-                let yaw = view::turret_turn(world, actor.id, i).unwrap_or(0.0);
-                let rel = t.sample_turn(world.tick, yaw, alpha);
-                let target = turret_target(world, actor, i);
-                if let Some(td) = tdefs.get(i) {
-                    let want = target.map(|pos| t.pitch_to(model, pos));
-                    t.step_pitch(td, want, frame_dt);
-                }
-                let pitch_moved = (t.pitch - t.shown_pitch).abs() > 1e-4;
-                if log_now && let Some(pos) = target {
-                    let d = pos.truncate() - actor.pos.truncate();
-                    let want = (d.y.atan2(d.x) - actor.facing).to_degrees().rem_euclid(360.0);
-                    info!("turret: actor {} {} turret {i} at {:.1} deg from the hull, target at {:?} deg, {:?}", actor.id, world.data.def(actor.def).id, rel.to_degrees().rem_euclid(360.0), want, actor.activity);
-                }
-                if (rel - t.shown).abs() > 1e-4 || t.shown.is_nan() || pitch_moved {
-                    t.shown = rel;
-                    t.shown_pitch = t.pitch;
-                    let tf = t.transform(rel, t.pitch);
-                    let world_tf = root_mat * tf.to_matrix();
-                    for &p in &t.parts {
-                        if let Some(ps) = view.part_states.get_mut(p)
-                            && ps.local_tf != tf
-                        {
-                            ps.local_tf = tf;
-                            if view.dots_active
-                                && let Some(slot) = ps.slot
-                                && let Some(d) = dots.as_deref_mut()
-                            {
-                                d.set_transform(slot, world_tf);
-                            }
-                        }
-                        if !view.dots_active
-                            && let Some(&part) = view.parts.get(p)
-                            && let Ok((_, mut pt, _)) = parts_q.get_mut(part)
-                            && *pt != tf
-                        {
-                            *pt = tf;
-                        }
-                    }
-                    for sp in &mut view.shadow_states {
-                        if sp.path.iter().any(|n| n == &t.node) && sp.local_tf != tf {
-                            sp.local_tf = tf;
-                            if view.dots_active
-                                && let Some(slot) = sp.slot
-                                && let Some(d) = dots.as_deref_mut()
-                            {
-                                d.set_transform(slot, world_tf);
-                            }
-                        }
-                    }
-                    if !view.dots_active {
-                        for (se, path) in &view.shadow_parts {
-                            if path.iter().any(|n| n == &t.node)
-                                && let Ok((_, mut pt, _)) = parts_q.get_mut(*se)
-                                && *pt != tf
-                            {
-                                *pt = tf;
-                            }
-                        }
-                    }
-                }
-            }
+        if in_view && (view.look.running.is_some() || !view.look.turrets.is_empty()) {
+            sample_vehicle(view, root_mat, alpha, frame_dt, Some((world, actor)), log_now, dots.as_deref_mut(), &mut parts_q);
         }
         // An aircraft in its hangar: every part hidden (the fog system owns
         // the root's visibility); released, the parts come back and the
         // equipment state below is applied again.
         if tick_changed || view.look.in_hangar || just_setup {
-            let hangar = in_hangar(world, actor.id);
             if hangar || view.look.in_hangar {
                 let want = if hangar { Visibility::Hidden } else { Visibility::Inherited };
                 let local_vis = !hangar;
@@ -3970,7 +4630,6 @@ pub fn sync_actors(
         // and parachute, with `disable_animations` (template_aspect_aa.tgi); the
         // WhenLeave parachute_close plays where it ends.
         if tick_changed || view.look.falling.is_some() {
-            let falling = aa_play::transport::is_falling(world, actor.id);
             if falling && view.look.falling.is_none()
                 && let Some(tables) = tables.as_deref()
                 && let Some(path) = library.def_meta(world, tables, actor.def).falling_model.clone()
@@ -4088,7 +4747,7 @@ pub fn sync_actors(
             }
         }
         // Equipment shown / hidden (FXC_Equipment).
-        if !view.look.in_hangar && !view.look.waiting_aspect && view.look.falling.is_none() && !view.look.equipment.is_empty() && view.look.applied.as_ref() != Some(&view.look.hidden) {
+        if view.look.equipment_needs_update() {
             for (i, eq) in view.look.equipment.iter().enumerate() {
                 let Some(eq) = eq else { continue };
                 let local_vis = !view.look.hidden.contains(eq);
@@ -4115,68 +4774,9 @@ pub fn sync_actors(
             }
             view.look.applied = Some(view.look.hidden.clone());
         }
-        // The towed trailer follows the truck's Hitch (45CC40).
-        if let Some(t) = view.look.trailer.as_mut() {
-            let h = model.transform_point3(t.truck_hitch);
-            let moved = t.state.mirror(h, Vec2::from_angle(facing), alpha);
-            let m = t.state.matrix();
-            let next = view::render_transform(m);
-            let tf_changed = t.world_tf != next;
-            if tf_changed {
-                t.world_tf = next;
-            }
-            let alive_vis = trailer_should_show(actor, view.look.in_hangar);
-            let vis_changed = t.visible != alive_vis;
-            t.visible = alive_vis;
-            let t_root = t.world_tf.to_matrix();
-            if view.dots_active {
-                if (tf_changed || vis_changed) && let Some(d) = dots.as_deref_mut() {
-                    let show = view.dots_parent_visible && t.visible;
-                    for ps in &t.part_states {
-                        if let Some(slot) = ps.slot {
-                            if tf_changed {
-                                d.set_transform(slot, t_root * ps.local_tf.to_matrix());
-                            }
-                            if vis_changed {
-                                d.set_visible(slot, show && ps.local_visible);
-                            }
-                        }
-                    }
-                }
-            } else if let Some(te) = t.entity
-                && let Ok((mut tf, mut vis)) = trailers.get_mut(te)
-            {
-                if *tf != next {
-                    *tf = next;
-                }
-                let want = if alive_vis && *visibility != Visibility::Hidden { Visibility::Inherited } else { Visibility::Hidden };
-                if *vis != want {
-                    *vis = want;
-                }
-            }
-            if in_view && moved && let Some(r) = t.running.as_mut() {
-                let changes = r.update(m);
-                for (i, tf) in changes.transforms {
-                    if let Some(ps) = t.part_states.get_mut(i)
-                        && ps.local_tf != tf
-                    {
-                        ps.local_tf = tf;
-                        if view.dots_active
-                            && let Some(slot) = ps.slot
-                            && let Some(d) = dots.as_deref_mut()
-                        {
-                            d.set_transform(slot, t_root * tf.to_matrix());
-                        }
-                    }
-                    if !view.dots_active
-                        && let Some(&part) = t.parts.get(i)
-                        && let Ok((_, mut pt, _)) = parts_q.get_mut(part)
-                        && *pt != tf
-                    {
-                        *pt = tf;
-                    }
-                }
-            }
+        if view.look.trailer.is_some() {
+            let alive = trailer_should_show(actor, view.look.in_hangar);
+            sample_trailer(view, alpha, visibility, alive, dots.as_deref_mut(), &mut parts_q, &mut trailers);
         }
     }
     // Spawn views for new actors.
@@ -4239,11 +4839,12 @@ pub fn sync_actors(
         } else {
             construction_sink(world, actor, look.construction_raise)
         };
+        look.sink = sink;
         let drawn = Placement { origin: placement.origin - Vec3::Z * sink, ..placement };
         let model_matrix = drawn.matrix();
         let transform = view::render_transform(model_matrix);
         let root_mat = transform.to_matrix();
-        let spawn_cull_radius = if look.building { 24.0 } else { 12.0 };
+        let spawn_cull_radius = look.presentation_radius(frame.motion.is_some());
         let spawn_in_view = cam_frustum.as_ref().is_none_or(|f| {
             f.intersects_sphere(&Sphere { center: transform.translation.into(), radius: spawn_cull_radius }, true)
         });
@@ -4253,16 +4854,17 @@ pub fn sync_actors(
         let mut pose = Vec::new();
         if let Some(ch) = look.character.as_mut() {
             let fw = if fired.is_empty() { None } else { fired.get(&actor.id).copied() };
+            if advance_character(ch, actor, world, now, true, fw, &mut look.hidden) && log_characters {
+                report_character(ch, actor, world);
+            }
             animate_character(
                 ch,
                 actor,
                 world,
                 now,
-                true,
+                walk_now,
                 spawn_in_view,
-                fw,
                 log_characters,
-                &mut look.hidden,
                 rig.is_some(),
                 &model,
                 &mut library,
@@ -4612,6 +5214,48 @@ mod blend_tests {
     }
 
     #[test]
+    fn parked_vehicle_projection_revalidates_movement_terrain_and_model() {
+        let mut world = actor_world(aa_play::Def {
+            conform_to_terrain: true, ..Default::default()
+        });
+        let mut look = Look::default();
+        let original = Placement::of(&world, &world.actors[0]);
+        let _ = look.next_placement(&world, &world.actors[0], original, 5);
+        // Emulate a projected model origin above its simulation position.
+        let projected = Placement { origin: original.origin + Vec3::Z, ..original };
+        assert_eq!(look.next_placement(&world, &world.actors[0], projected, 5).origin, projected.origin);
+        assert_eq!(look.next_placement(&world, &world.actors[0], projected, 6).origin, original.origin);
+        world.actors[0].pos.z += 3.0;
+        let raised = look.next_placement(&world, &world.actors[0], projected, 6);
+        assert_eq!(raised.origin, world.actors[0].pos);
+        world.actors[0].pos.x += 2.0;
+        world.actors[0].facing = 0.75;
+        let moved = look.next_placement(&world, &world.actors[0], raised, 6);
+        assert_eq!(moved.origin, world.actors[0].pos);
+        assert_eq!(moved.facing, 0.75);
+        Arc::make_mut(&mut world.data).defs.push(aa_play::Def::default());
+        world.actors[0].def = 1;
+        let changed = look.next_placement(&world, &world.actors[0], Placement {
+            origin: moved.origin + Vec3::Z, ..moved
+        }, 6);
+        assert_eq!(changed.origin, moved.origin);
+        assert_eq!(look.ground_source, Some((1, moved.origin.z)));
+    }
+
+    #[test]
+    fn upright_actor_placement_keeps_exact_height_and_facing() {
+        let mut world = actor_world(aa_play::Def::default());
+        world.actors[0].pos = Vec3::new(9.25, 2.5, 11.75);
+        world.actors[0].facing = -0.73;
+        let pose = Placement::of(&world, &world.actors[0]);
+        let expected = aa_play::movement::orientation(&world, 0).unwrap();
+        assert_eq!(pose.origin, expected.position);
+        assert_eq!(pose.up, expected.up);
+        assert_eq!(pose.facing, world.actors[0].facing);
+        assert_eq!(pose.rise, None);
+    }
+
+    #[test]
     fn generated_city_blocks_draw_at_the_layout_level_without_moving_actors() {
         let mut world = actor_world(aa_play::Def { city: true, ..Default::default() });
         world.actors[0].pos.z = 3.0;
@@ -4787,6 +5431,151 @@ mod blend_tests {
     }
 
     #[test]
+    fn batched_full_views_match_serial_clocks_character_state_and_query_order() {
+        use bevy::camera::{CameraProjection, PerspectiveProjection};
+        let mut world = actor_world(Default::default());
+        for i in 1..401 {
+            world.spawn_actor(0, None, Vec3::new(i as f32, 1., 0.), i as f32 * 0.03);
+        }
+        world.tick = 3;
+        world.time = 0.1875;
+        for actor in &mut world.actors {
+            if actor.id % 3 == 0 {
+                actor.activity = Activity::Moving;
+                actor.motion.speed = 2.;
+            }
+        }
+        world.actors[17].activity = Activity::Dead;
+        let def = Arc::new(CharacterDef::new(&character_fx()));
+        let frustum = PerspectiveProjection::default()
+            .compute_frustum(&GlobalTransform::from_translation(Vec3::new(10., 0., 30.)));
+        let cached = [Some(Arc::new(DefRenderMeta {
+            fx: None, size_height: 0., normal_skin: None, falling_model: None,
+        }))];
+        let run = |parallel: bool, log: bool, warm: bool| {
+            let frame = FullViewFrame {
+                world: &world, trailers: &TrailerSamples::default(), fired: &HashMap::new(), frustum: Some(&frustum),
+                terrain_changes: 0, alpha: 0.25, motion: Some(0.75), now: animation_time(world.time, 0.25), log,
+            };
+            let mut ecs = bevy::ecs::world::World::new();
+            let initial = Placement { origin: Vec3::ZERO, up: Vec3::Z, facing: 0., rise: None };
+            for actor in world.actors.iter().rev() {
+                let id = actor.id;
+                let visibility = if id % 5 == 0 { Visibility::Hidden } else { Visibility::Inherited };
+                let look = Look {
+                    setup: id != 99, team: team_of(&world, actor), culled: id % 7 == 0,
+                    character: Some(Character::new(def.clone(), id, 0.)), ..Default::default()
+                };
+                ecs.spawn((visibility, Transform::IDENTITY, ActorView {
+                    id, rig: None, parts: vec![], shadow_parts: vec![], dots_active: false,
+                    dots_parent_visible: true, last_tint: None, pick_proxy: None, part_states: vec![], shadow_states: vec![],
+                    prev: initial, cur: initial, pose: initial, model_matrix: initial.matrix(), tick: 1, look,
+                }));
+            }
+            let mut q = ecs.query::<(Entity, &mut ActorView, &mut Transform, &Visibility)>();
+            let mut batch: Vec<ViewRoot<'_>> = q.iter_mut(&mut ecs).map(|entry| (entry, None)).collect();
+            if parallel {
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+                pool.install(|| frame.prepare_batch(&mut batch, false, if warm { &cached } else { &[] }));
+                assert!(batch.iter().any(|(_, s)| s.is_some_and(|s| s.culled_complete)));
+                assert_eq!(batch.iter().any(|(_, s)| s.is_some_and(|s| s.report_character)), log);
+            }
+            batch.into_iter().map(|((_, mut view, mut transform, visible), prepared)| {
+                let actor = &world.actors[view.id as usize];
+                assert_eq!(prepared.is_some(), parallel && actor.id != 99 && (warm || actor.id != 17));
+                let sample = prepared.unwrap_or_else(|| {
+                    frame.prepare(&mut view, &mut transform, actor, *visible != Visibility::Hidden, false, false, 0.)
+                });
+                if !sample.culled_complete && *visible != Visibility::Hidden && view.look.culled {
+                    finish_culled_character(view.look.character.as_mut().unwrap());
+                }
+                let ch = view.look.character.as_ref().unwrap();
+                let matrix = publish_root_pose(&view, &transform, sample.root_changed, None);
+                (
+                    view.id, view.tick, sample.tick_changed, sample.reentered, sample.root_changed, view.look.culled,
+                    matrix.to_cols_array().map(f32::to_bits), view.model_matrix.to_cols_array().map(f32::to_bits),
+                    (ch.mode, ch.rng, ch.started.to_bits(), ch.state_rate.to_bits(), ch.pending.is_some()),
+                    (sample.report_character, sample.report_sink),
+                )
+            }).collect::<Vec<_>>()
+        };
+        for log in [false, true] {
+            let serial = run(false, log, false);
+            assert_eq!(serial, run(true, log, false));
+            assert_eq!(serial, run(true, log, true));
+        }
+    }
+
+    #[test]
+    fn culled_completion_preserves_pending_diagnostics_and_equipment_changes() {
+        let world = actor_world(Default::default());
+        let def = Arc::new(CharacterDef::new(&character_fx()));
+        let mut ch = Character::new(def.clone(), 0, 0.);
+        ch.current = Some(def.base[0].clone());
+        ch.ready_frame = Some(7);
+        ch.pending = Some((None, Some(0.25)));
+        ch.blend_end = Some(0.5);
+        let mut look = Look { culled: true, character: Some(ch), ..Default::default() };
+        let sample = PreparedView {
+            tick_changed: true, reentered: false, root_changed: true, hangar: false, falling: false,
+            report_sink: false, report_character: false, culled_complete: false,
+        };
+        let finish = |s: PreparedView, look: &mut Look, visible| {
+            s.finish_culled(look, visible, &world, &world.actors[0], None)
+        };
+        assert!(!finish(PreparedView { report_character: true, ..sample }, &mut look, true));
+        assert!(!finish(PreparedView { report_sink: true, ..sample }, &mut look, true));
+        assert!(!finish(PreparedView { hangar: true, ..sample }, &mut look, true));
+        assert!(!finish(PreparedView { falling: true, ..sample }, &mut look, true));
+        look.equipment.push(Some("kit".to_owned()));
+        look.hidden.insert("kit".to_owned());
+        assert!(!finish(sample, &mut look, true));
+        look.applied = Some(look.hidden.clone());
+        assert!(finish(sample, &mut look, false));
+        let ch = look.character.as_ref().unwrap();
+        assert!(ch.pending.is_some());
+        assert_eq!(ch.ready_frame, Some(7));
+        assert_eq!(ch.blend_end, Some(0.5));
+        assert!(finish(sample, &mut look, true));
+        let ch = look.character.as_ref().unwrap();
+        assert!(ch.pending.is_none() && ch.ready_frame.is_none() && ch.blend_end.is_none());
+    }
+
+    #[test]
+    fn culled_buildings_still_request_new_models_and_restore_normal_skins() {
+        use crate::effects::data::{ActorFx, AspectFx};
+        let mut world = actor_world(Default::default());
+        let mut fx = ActorFx::default();
+        for name in ["aspect_normal", "aspect_packing"] {
+            fx.view.aspects.push(AspectFx { ids: name.into(), model: Some(format!("{name}.nif")), skin: None });
+        }
+        let meta = DefRenderMeta {
+            fx: Some(Arc::new(fx)), size_height: 0., normal_skin: None, falling_model: None,
+        };
+        let mut look = Look { culled: true, building: true, static_normal: true, ..Default::default() };
+        let sample = PreparedView {
+            tick_changed: true, reentered: false, root_changed: false, hangar: false, falling: false,
+            report_sink: false, report_character: false, culled_complete: false,
+        };
+        let finish = |w: &World, look: &mut Look| {
+            sample.finish_culled(look, true, w, &w.actors[0], Some(&meta))
+        };
+        assert!(!sample.finish_culled(&mut look, true, &world, &world.actors[0], None));
+        assert!(finish(&world, &mut look));
+        look.skin = Some("damaged".to_owned());
+        assert!(!finish(&world, &mut look));
+        look.skin = None;
+        world.actors[0].activity = Activity::Packing;
+        assert!(!finish(&world, &mut look));
+        world.actors[0].activity = Activity::Idle;
+        look.waiting_aspect = true;
+        assert!(!finish(&world, &mut look));
+        look.waiting_aspect = false;
+        look.static_normal = false;
+        assert!(!finish(&world, &mut look));
+    }
+
+    #[test]
     fn projected_vehicle_heading_matches_native_cross_slope_and_hq_is_unchanged() {
         use bevy::camera::CameraProjection;
         use crate::camera::{HEIGHT, NativeProjection, PITCH_DEG, YAW_DEG, ZOOM_DEFAULT};
@@ -4851,6 +5640,26 @@ mod blend_tests {
         assert_eq!(short.frame_at(true, 0.375), 0);
         assert_eq!(short.frame_at(true, 0.375 * 31.0 + 0.125), 2);
         assert_eq!(short.frame_at(false, 0.375), 7);
+    }
+
+    #[test]
+    fn pending_walk_blends_hold_the_last_frame_and_stop_on_a_clip_switch() {
+        let def = Arc::new(CharacterDef::new(&character_fx()));
+        let mut ch = Character::new(def.clone(), 1, 8.0);
+        let from = BlendFrom::KfFrame { kf: "IDLE".into(), frame: 2 };
+        ch.mode = Mode::Move;
+        ch.current = Some(def.base[1].clone());
+        ch.blend = Some((from.clone(), 8.0));
+        ch.shown = Some(Shown::Blend { from, anim: def.base[1].clone(), time: 0.1, frame: 0 });
+        ch.walk_sample = Some((8.0, Arc::new(KfClip::from_handles(vec![vec![]; 2], 0.1))));
+        let mut meshes = Assets::default();
+        assert!(sample_walk(&mut ch, 0.25, &mut meshes, None).is_none());
+        assert!(sample_walk(&mut ch, 1.0, &mut meshes, None).is_some());
+        assert!(sample_walk(&mut ch, 1.0, &mut meshes, None).is_none());
+        assert!(matches!(&ch.shown, Some(Shown::Blend { frame: 1, .. })));
+        assert_eq!(ch.ready_frame, None);
+        ch.switch(Some(def.base[0].clone()), Mode::Idle, 8.1, &mut HashSet::new());
+        assert!(ch.walk_sample.is_none());
     }
 
     #[test]
@@ -5307,10 +6116,7 @@ mod blend_tests {
         assert!(!trailer_should_show(&world.actors[0], false));
     }
 
-    #[test]
-    fn trailer_fog_visibility_and_shadow_sync_has_zero_leaks_in_bevy_and_dots() {
-        use bevy::ecs::system::RunSystemOnce;
-
+    fn truck_views() -> (bevy::ecs::world::World, [Entity; 3], [DotsSlotId; 3]) {
         let mut app_world = bevy::ecs::world::World::new();
         let mut meshes = Assets::<Mesh>::default();
         let mut materials = Assets::<OriginalMaterial>::default();
@@ -5447,11 +6253,371 @@ mod blend_tests {
         actor_map.set(1, bevy_truck);
         actor_map.set(2, dots_truck);
         app_world.insert_resource(ActorTints::default());
+        app_world.init_resource::<PendingActors>();
         app_world.insert_resource(actor_map);
         app_world.insert_resource(render_mode);
         app_world.insert_resource(dots);
+        app_world.insert_resource(meshes);
         app_world.insert_resource(materials);
+        (app_world, [bevy_truck, bevy_trailer_root, dots_truck], [truck_slot, shadow_slot, trailer_slot])
+    }
 
+    #[test]
+    fn pending_walk_advances_bevy_and_dots_once_per_pose_without_a_battle() {
+        use bevy::ecs::system::RunSystemOnce;
+        use crate::session::PresentationClock;
+
+        let (mut app, [cpu, _, gpu], _) = truck_views();
+        let first = app.get::<ActorView>(gpu).unwrap().part_states[0].mesh.clone();
+        let triangle = app.resource::<Assets<Mesh>>().get(&first).unwrap().clone();
+        let clip = Arc::new(KfClip::from_decoded(vec![vec![], vec![triangle.clone()], vec![triangle]], 0.15));
+        let part = app.spawn((Mesh3d(first.clone()), Transform::IDENTITY, Visibility::Inherited)).id();
+        let mut fx = character_fx();
+        fx.view.animations[1].at_time.push(crate::effects::data::Fxc { time: 0.01, ..Default::default() });
+        let def = Arc::new(CharacterDef::new(&fx));
+        let rng = Character::new(def.clone(), 1, 8.0).rng;
+        for id in [gpu, cpu] {
+            let mut walk = Character::new(def.clone(), 1, 8.0);
+            walk.current = Some(def.base[1].clone());
+            walk.mode = Mode::Move;
+            walk.seq_rate = 2.0;
+            walk.ready_frame = Some(0);
+            walk.ready_clip = Some(clip.clone());
+            walk.walk_sample = Some((8.0, clip.clone()));
+            walk.shown = Some(Shown::Kf { anim: def.base[1].clone(), frame: 0, held: None });
+            app.entity_mut(id).insert((Transform::IDENTITY, Visibility::Inherited));
+            let mut v = app.get_mut::<ActorView>(id).unwrap();
+            v.look.trailer = None;
+            v.look.character = Some(walk);
+            if id == cpu {
+                v.parts.push(part);
+            }
+        }
+        app.init_resource::<PresentationClock>();
+        app.run_system_once(apply_tints).unwrap();
+        assert_eq!(app.resource::<PendingActors>().moving.len(), 2);
+        for (alpha, index) in [(0.25, 0), (0.5, 1), (0.75, 1), (1.0, 2), (1.25, 2)] {
+            app.resource_mut::<PresentationClock>().alpha = alpha;
+            app.run_system_once(interpolate_pending).unwrap();
+            for id in [gpu, cpu] {
+                let ch = app.get::<ActorView>(id).unwrap().look.character.as_ref().unwrap();
+                assert_eq!(ch.ready_frame, Some(index));
+                assert!(matches!(&ch.shown, Some(Shown::Kf { frame, .. }) if *frame as usize == index));
+                assert_eq!((ch.rng, ch.cues, ch.started), (rng, 0, 8.0));
+            }
+            let current = &app.get::<Mesh3d>(part).unwrap().0;
+            assert_eq!(current, &app.get::<ActorView>(gpu).unwrap().part_states[0].mesh);
+            assert!(app.resource::<DotsSceneBridge>().mesh_id(current.id()).is_some());
+            assert_eq!(app.resource::<Assets<Mesh>>().len(), 1 + index);
+        }
+        app.entity_mut(cpu).insert(Visibility::Hidden);
+        app.get_mut::<ActorView>(gpu).unwrap().look.culled = true;
+        app.run_system_once(apply_tints).unwrap();
+        assert!(app.resource::<PendingActors>().moving.is_empty());
+    }
+
+    #[test]
+    fn camera_reentry_starts_at_the_displayed_pose_on_the_worker_clock() {
+        use bevy::camera::{CameraProjection, PerspectiveProjection};
+
+        let (mut app, [cpu, _, gpu], _) = truck_views();
+        let at = |x| Placement { origin: Vec3::new(x, 0., 0.), up: Vec3::Z, facing: 0., rise: None };
+        let camera = |x| PerspectiveProjection::default()
+            .compute_frustum(&GlobalTransform::from_translation(Vec3::new(x, 0., 30.)));
+        let near = camera(0.);
+        let far = camera(500.);
+        for entity in [cpu, gpu] {
+            let mut v = app.get_mut::<ActorView>(entity).unwrap();
+            v.look.trailer = None;
+            v.prev = at(1.);
+            v.cur = at(5.);
+            v.pose = at(2.);
+            v.look.culled = true;
+            let (off, entered) = v.full_update_pose(0., Some(0.25), true, Some(&far));
+            assert!(!entered && v.look.culled);
+            assert_eq!(off.origin.x, 1.);
+            let (on, entered) = v.full_update_pose(0., Some(0.25), true, Some(&near));
+            assert!(entered && !v.look.culled);
+            assert_eq!(on.origin.x, 2.75);
+            assert_eq!(v.root_pose(0.25).origin, on.origin);
+            assert_eq!(v.root_pose(1.).origin, v.cur.origin);
+            v.pose = on;
+            let (exit, entered) = v.full_update_pose(0., Some(0.5), true, Some(&far));
+            assert!(!entered && v.look.culled);
+            assert_eq!(exit.origin, on.origin);
+            let (_, entered) = v.full_update_pose(0.3, Some(0.5), false, Some(&near));
+            assert!(!entered && v.look.culled, "panning never reveals a fog-hidden actor");
+            let (ordinary, entered) = v.full_update_pose(0.5, None, true, Some(&near));
+            assert!(entered);
+            assert_eq!(ordinary.origin, on.between(at(5.), 0.5).origin);
+        }
+    }
+
+    #[test]
+    fn held_background_does_not_skip_last_worker_sample_or_new_endpoints() {
+        let mut pending = PendingActors::default();
+        assert_eq!(pending.sample_clocks(1., 0.5, false), (false, false));
+        assert_eq!(pending.sample_clocks(1., 0.75, false), (true, false));
+        assert_eq!(pending.sample_clocks(1., 1., false), (true, false));
+        assert_eq!(pending.sample_clocks(1., 1., false), (true, true));
+        assert_eq!(pending.sample_clocks(1., 1., true), (true, false));
+        assert_eq!(pending.sample_clocks(0., 1., false), (false, false));
+    }
+
+    #[test]
+    fn idle_movers_receive_the_first_worker_step_without_reapplying_a_preview() {
+        use bevy::ecs::system::RunSystemOnce;
+        use crate::session::PresentationClock;
+
+        let (mut app, [cpu, _, gpu], _) = truck_views();
+        let mut world = actor_world(Default::default());
+        let mut actors = HashMap::new();
+        for entity in [cpu, gpu] {
+            app.entity_mut(entity).insert((Transform::IDENTITY, Visibility::Inherited));
+            let mut view = app.get_mut::<ActorView>(entity).unwrap();
+            view.look.trailer = None;
+            view.look.mobile = true;
+            assert!(view.prev == view.cur);
+            let id = world.spawn_actor(0, None, Vec3::X * 4., 0.);
+            assert_eq!(id, view.id);
+            actors.insert(id, Placement::of(&world, &world.actors[id as usize]));
+        }
+        app.init_resource::<PresentationClock>();
+        app.run_system_once(apply_tints).unwrap();
+        assert_eq!(app.resource::<PendingActors>().watched.len(), 2);
+        app.resource_mut::<PresentationClock>().frame = Some(MotionFrame { tick: 1, actors, anchors: HashMap::new() });
+        // A repeated publication changes the fraction, not the endpoints.
+        for alpha in [0.25, 0.5] {
+            app.resource_mut::<PresentationClock>().alpha = alpha;
+            app.run_system_once(interpolate_pending).unwrap();
+            for entity in [cpu, gpu] {
+                assert_eq!(app.get::<Transform>(entity).unwrap().translation.x, 4. * alpha);
+            }
+        }
+        world.tick = 1;
+        let frame = FullViewFrame {
+            world: &world, trailers: &TrailerSamples::default(), fired: &HashMap::new(), frustum: None,
+            terrain_changes: 0, alpha: 0., motion: Some(0.75), now: aa_play::DT, log: false,
+        };
+        let mut q = app.query::<(&mut ActorView, &mut Transform)>();
+        for (mut view, mut transform) in q.iter_mut(&mut app) {
+            let actor = &world.actors[view.id as usize];
+            frame.prepare(&mut view, &mut transform, actor, true, false, false, 0.);
+            assert_eq!(transform.translation.x, 3.);
+            assert_eq!(view.look.preview_tick, None);
+        }
+    }
+
+    #[test]
+    fn buffered_walk_time_is_continuous_when_the_world_catches_up() {
+        assert_eq!(walk_progress(99.25, 100), 0.25);
+        for displayed in [100.25, 100.5, 101.75, 102.5] {
+            let at = |tick| animation_time(tick as f32 * aa_play::DT, walk_progress(displayed, tick));
+            assert_eq!(at(100), at(104));
+            assert_eq!(at(104), (displayed as f32 + 1.) * aa_play::DT);
+        }
+    }
+
+    #[test]
+    fn intermediate_steps_start_at_the_displayed_pose_for_both_renderers() {
+        use bevy::ecs::system::RunSystemOnce;
+        use crate::session::PresentationClock;
+        let (mut app, [cpu, _, gpu], _) = truck_views();
+        let p = Placement { origin: Vec3::ZERO, up: Vec3::Z, facing: 0.0, rise: None };
+        let at = |x| Placement { origin: Vec3::new(x, 0., 0.), ..p };
+        let mut actors = HashMap::new();
+        for entity in [cpu, gpu] {
+            app.entity_mut(entity).insert((Transform::IDENTITY, Visibility::Inherited));
+            let mut v = app.get_mut::<ActorView>(entity).unwrap();
+            v.look.trailer = None;
+            v.look.culled = false;
+            v.prev = p;
+            v.cur = at(2.);
+            v.pose = at(1.);
+            v.model_matrix = v.pose.matrix();
+            actors.insert(v.id, at(3.));
+        }
+        app.init_resource::<PresentationClock>();
+        app.run_system_once(apply_tints).unwrap();
+        assert_eq!(app.resource::<PendingActors>().watched.len(), 2);
+        let mut c = app.resource_mut::<PresentationClock>();
+        c.alpha = 0.25;
+        c.frame = Some(MotionFrame { tick: 2, actors, anchors: HashMap::new() });
+        app.run_system_once(interpolate_pending).unwrap();
+        for entity in [cpu, gpu] {
+            let v = app.get::<ActorView>(entity).unwrap();
+            assert_eq!(v.pose.origin.x, 1.5);
+            assert_eq!(v.tick, 0);
+            assert_eq!(app.get::<Transform>(entity).unwrap().translation.x, 1.5);
+        }
+    }
+
+    #[test]
+    fn pending_frames_interpolate_both_renderers_and_keep_the_hitch_attached_without_a_battle() {
+        use bevy::ecs::system::RunSystemOnce;
+        use crate::dots::buffers::GpuInstance;
+        use crate::session::PresentationClock;
+
+        let (mut app, [truck, trailer, gpu_truck], [body_slot, shadow_slot, trailer_slot]) = truck_views();
+        let from = Placement { origin: Vec3::ZERO, up: Vec3::Z, facing: -0.1, rise: None };
+        let to = Placement { origin: Vec3::new(4.0, 1.0, 0.0), facing: 0.1, ..from };
+        for id in [truck, gpu_truck] {
+            app.entity_mut(id).insert((view::render_transform(from.matrix()), Visibility::Inherited));
+            let mut v = app.get_mut::<ActorView>(id).unwrap();
+            v.prev = from;
+            v.cur = to;
+            v.pose = from;
+            v.model_matrix = from.matrix();
+            let t = v.look.trailer.as_mut().unwrap();
+            t.state.seed(from.matrix().transform_point3(t.truck_hitch), Vec2::from_angle(from.facing), None, |_| 0.0);
+            t.state.advance(to.matrix().transform_point3(t.truck_hitch), Vec2::from_angle(to.facing), |_| 0.0);
+        }
+        app.init_resource::<PresentationClock>();
+        app.run_system_once(apply_tints).unwrap();
+        assert_eq!(app.resource::<PendingActors>().animated.len(), 2);
+        assert!(app.resource::<PendingActors>().animated_held.is_empty());
+        for alpha in [0.25_f32, 0.5, 0.75, 1.0, 1.25] {
+            app.resource_mut::<PresentationClock>().alpha = alpha;
+            app.run_system_once(interpolate_pending).unwrap();
+            let expected = from.between(to, alpha.min(1.0));
+            let body = view::render_transform(expected.matrix());
+            assert_eq!(*app.get::<Transform>(truck).unwrap(), body);
+            assert_eq!(*app.get::<Transform>(gpu_truck).unwrap(), body);
+            for id in [truck, gpu_truck] {
+                let v = app.get::<ActorView>(id).unwrap();
+                assert!(v.prev == from && v.cur == to && v.pose == expected);
+                let t = v.look.trailer.as_ref().unwrap();
+                let hitch = v.model_matrix.transform_point3(t.truck_hitch);
+                assert!(hitch.distance(t.state.matrix().transform_point3(t.state.hitch)) < 1e-5);
+                assert_eq!(*app.get::<Transform>(trailer).unwrap(), t.world_tf);
+            }
+            let delta = app.resource_mut::<DotsSceneBridge>().take_delta(true, true);
+            let all = delta.fallback_all_instances.unwrap();
+            for (slot, tf) in [(body_slot, body), (shadow_slot, body), (trailer_slot, *app.get::<Transform>(trailer).unwrap())] {
+                let instance = &all[slot.0 as usize];
+                assert_eq!((instance.world_row0, instance.world_row1, instance.world_row2), GpuInstance::rows_from_mat4(tf.to_matrix()));
+            }
+            if alpha > 1.0 {
+                assert_eq!(delta.dirty_slot_count, 0, "waiting at the last completed pose");
+            }
+        }
+    }
+
+    #[test]
+    fn pending_frames_skip_hidden_roots_but_keep_banner_positions_and_off_camera_shadows() {
+        use bevy::ecs::system::RunSystemOnce;
+        use crate::dots::buffers::GpuInstance;
+        use crate::session::PresentationClock;
+
+        let (mut app, [truck, _, gpu_truck], [body, shadow, _]) = truck_views();
+        let from = Placement { origin: Vec3::new(10.0, 7.0, 3.0), up: Vec3::Z, facing: 0.75, rise: Some(0.125) };
+        let to = Placement { origin: Vec3::new(12.0, 0.0, 5.0), ..from };
+        for id in [truck, gpu_truck] {
+            app.entity_mut(id).insert(view::render_transform(from.matrix()));
+            let mut v = app.get_mut::<ActorView>(id).unwrap();
+            v.prev = from;
+            v.cur = to;
+            v.pose = from;
+            v.model_matrix = from.matrix();
+            v.look.culled = true;
+            v.look.trailer = None;
+        }
+        app.init_resource::<PresentationClock>();
+        app.resource_mut::<PresentationClock>().alpha = 0.5;
+        app.run_system_once(apply_tints).unwrap();
+        assert!(app.resource::<PendingActors>().moving.is_empty());
+        app.run_system_once(interpolate_pending).unwrap();
+        let half = from.between(to, 0.5);
+        for id in [truck, gpu_truck] {
+            let v = app.get::<ActorView>(id).unwrap();
+            let tf = app.get::<Transform>(id).unwrap();
+            assert_eq!(*tf, view::render_transform(from.matrix()));
+            assert_eq!(v.presentation_position(tf, &Visibility::Hidden, 0.5), to_render(half.origin));
+            app.entity_mut(id).insert(Visibility::Inherited);
+        }
+        // Reusing the same alpha after a new Update must still sample the
+        // newly visible roots. Their camera frustum status hasn't changed.
+        app.run_system_once(apply_tints).unwrap();
+        assert_eq!(app.resource::<PendingActors>().moving.len(), 2);
+        assert!(app.resource::<PendingActors>().moving_in_view.is_empty());
+        for alpha in [0.5, 1.0, 1.0] {
+            app.resource_mut::<PresentationClock>().alpha = alpha;
+            app.run_system_once(interpolate_pending).unwrap();
+            let expected = from.between(to, alpha).matrix();
+            let tf = view::render_transform(expected);
+            for id in [truck, gpu_truck] {
+                assert_eq!(app.get::<ActorView>(id).unwrap().model_matrix, expected);
+                assert_eq!(*app.get::<Transform>(id).unwrap(), tf);
+            }
+            let all = app.resource_mut::<DotsSceneBridge>().take_delta(true, true).fallback_all_instances.unwrap();
+            for slot in [body, shadow] {
+                let i = &all[slot.0 as usize];
+                assert_eq!((i.world_row0, i.world_row1, i.world_row2), GpuInstance::rows_from_mat4(tf.to_matrix()));
+            }
+        }
+    }
+
+    #[test]
+    fn pending_frames_turn_a_stationary_turret_and_its_shadow_from_the_last_tick() {
+        use bevy::ecs::system::RunSystemOnce;
+        use crate::dots::buffers::GpuInstance;
+        use crate::session::PresentationClock;
+
+        let (mut app, [truck, _, gpu_truck], [gun_slot, shadow_slot, _]) = truck_views();
+        let mut info = view::ModelInfo::default();
+        info.parts.push(view::PartInfo { path: vec!["gun".into()], ..Default::default() });
+        info.nodes.insert("gun".into(), view::NodeBind { pivot: Mat4::IDENTITY, r0: Mat3::IDENTITY, global: Mat4::IDENTITY });
+        let gun = app.spawn((Mesh3d::default(), Transform::IDENTITY, Visibility::Inherited)).id();
+        let shadow = app.spawn((Mesh3d::default(), Transform::IDENTITY, Visibility::Inherited)).id();
+        for id in [truck, gpu_truck] {
+            app.entity_mut(id).insert((Transform::IDENTITY, Visibility::Inherited));
+            let mut v = app.get_mut::<ActorView>(id).unwrap();
+            v.look.trailer = None;
+            if v.dots_active {
+                v.shadow_states[0].path = vec!["gun".into()];
+            } else {
+                v.parts.push(gun);
+                v.shadow_parts.push((shadow, vec!["gun".into()]));
+            }
+            v.tick = 22;
+            let mut mount = view::TurretView::new(&info, "gun").unwrap();
+            mount.sample_turn(21, 0.0, 1.0);
+            mount.shown = mount.sample_turn(22, 1.0, 0.0);
+            v.look.turrets.push(Some(TurretMotion {
+                mount,
+                yaw: 1.0,
+                target: Some(Vec3::Z * 10.0),
+                def: Some(aa_play::data::TurretDef { pitch_rate: 2.0, pitch_max: 1.0, ..Default::default() }),
+            }));
+        }
+        app.init_resource::<PresentationClock>();
+        app.run_system_once(apply_tints).unwrap();
+        app.resource_mut::<PresentationClock>().delta_seconds = 0.01;
+        // A repeated background fraction still advances turret pitch.
+        for (alpha, pitch) in [(0.25, 0.02), (0.75, 0.04), (0.75, 0.06)] {
+            app.resource_mut::<PresentationClock>().alpha = alpha;
+            app.run_system_once(interpolate_pending).unwrap();
+            let v = app.get::<ActorView>(truck).unwrap();
+            let mount = &v.look.turrets[0].as_ref().unwrap().mount;
+            assert_eq!(mount.shown, alpha);
+            assert!((mount.shown_pitch - pitch).abs() < 1e-6);
+            let tf = mount.transform(alpha, mount.shown_pitch);
+            assert_eq!(*app.get::<Transform>(gun).unwrap(), tf);
+            assert_eq!(*app.get::<Transform>(shadow).unwrap(), tf);
+            assert_eq!(app.get::<ActorView>(gpu_truck).unwrap().turret_pose(0), Some(tf.to_matrix()));
+            let all = app.resource_mut::<DotsSceneBridge>().take_delta(true, true).fallback_all_instances.unwrap();
+            for slot in [gun_slot, shadow_slot] {
+                let instance = &all[slot.0 as usize];
+                assert_eq!((instance.world_row0, instance.world_row1, instance.world_row2), GpuInstance::rows_from_mat4(tf.to_matrix()));
+            }
+        }
+    }
+
+    #[test]
+    fn trailer_fog_visibility_and_shadow_sync_has_zero_leaks_in_bevy_and_dots() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let (mut app_world, [bevy_truck, bevy_trailer_root, _], [truck_slot, shadow_slot, trailer_slot]) = truck_views();
         app_world.run_system_once(apply_tints).unwrap();
 
         assert_eq!(*app_world.get::<Visibility>(bevy_trailer_root).unwrap(), Visibility::Hidden);

@@ -7,7 +7,7 @@ use crate::{
     index::{ActorKey, SpatialIndex},
     index_world::{CollisionPolicy, CollisionView},
 };
-use aa_numeric::{Binary, Precision};
+use aa_numeric::{Fast, Precision};
 use serde::{Deserialize, Serialize};
 
 pub trait QueryPolicy: CollisionPolicy {
@@ -76,7 +76,7 @@ impl PreparedQuery {
             crate::snap_half_cell(&mut xy, index.grid().cell_size_bits, index.precision())?;
         }
         for bits in xy {
-            Binary::from_f32_bits(bits)?;
+            Fast::from_f32_bits(bits)?;
         }
         self.placement.position = xy;
         Ok(())
@@ -97,15 +97,15 @@ impl QueryGeometry {
         constructor_precision: Precision,
     ) -> Result<Self> {
         for (bits, cells) in extent_bits.into_iter().zip(index.grid().dimensions) {
-            let value = Binary::from_f32_bits(bits)?;
+            let value = Fast::from_f32_bits(bits)?;
             if value.is_negative_nonzero()
                 || value.truncate_i32()? >> (index.grid().coordinate_shift & 31) != cells
             {
                 return Err(Error::InvalidGrid);
             }
         }
-        let half = Binary::from_f32_bits(index.grid().cell_size_bits)?
-            .mul(&Binary::from_f32_bits(0x3f000000)?, constructor_precision)?;
+        let half = Fast::from_f32_bits(index.grid().cell_size_bits)?
+            .mul(&Fast::from_f32_bits(0x3f000000)?, constructor_precision)?;
         let negative = half.clone().negated();
         let radius = half
             .mul(&half, constructor_precision)?
@@ -131,14 +131,24 @@ impl QueryGeometry {
     }
     pub(crate) fn tile_placement(&self, index: &SpatialIndex, cell: [i32; 2]) -> Result<Placement> {
         let p = index.precision();
-        let half = Binary::from_f32_bits(index.grid().cell_size_bits)?
-            .mul(&Binary::from_f32_bits(0x3f000000)?, p)?
+        // Integer tile origins and a stored half-cell fit PC53's normal
+        // binary64 range. Decline invalid inputs before the generic path.
+        if p == Precision::Double53
+            && let Some(size) = aa_numeric::pc53::load(index.grid().cell_size_bits)
+        {
+            let half = f64::from((size * 0.5) as f32);
+            let shift = index.grid().coordinate_shift & 31;
+            let position = cell.map(|v| ((f64::from(v.wrapping_shl(shift)) + half) as f32).to_bits());
+            return Ok(Placement { shape: self.cell_shape.clone(), facing: [0, 0xbf800000], position });
+        }
+        let half = Fast::from_f32_bits(index.grid().cell_size_bits)?
+            .mul(&Fast::from_f32_bits(0x3f000000)?, p)?
             .store_f32()?;
         let mut position = [0; 2];
         for a in 0..2 {
             position[a] =
-                Binary::from_i32(cell[a].wrapping_shl(index.grid().coordinate_shift & 31))
-                    .add(&Binary::from_f32_bits(half)?, p)?
+                Fast::from_i32(cell[a].wrapping_shl(index.grid().coordinate_shift & 31))
+                    .add(&Fast::from_f32_bits(half)?, p)?
                     .store_f32()?;
         }
         Ok(Placement {
@@ -164,7 +174,20 @@ impl Hit {
 /// Original553370: lower extent is inclusive and upper extent strict. General
 /// rotation keeps X half-size extended but stores Y, opposite5534F0's stores.
 pub fn outside(placement: &Placement, extent_bits: [u32; 2], p: Precision) -> Result<bool> {
-    let b = |bits| Binary::from_f32_bits(bits).map_err(Error::from);
+    if p == Precision::Double53 {
+        use aa_numeric::pc53::load;
+        if let [Some(x), Some(y)] = placement.position.map(load)
+            && let [Some(w), Some(h)] = extent_bits.map(load)
+            && let Some([hx, hy]) = crate::geometry::half_extents_pc53(placement, x, y, 1)
+        {
+            return Ok(x - hx < 0.0 || x + hx >= w || y - hy < 0.0 || y + hy >= h);
+        }
+    }
+    outside_general(placement, extent_bits, p)
+}
+
+fn outside_general(placement: &Placement, extent_bits: [u32; 2], p: Precision) -> Result<bool> {
+    let b = |bits| Fast::from_f32_bits(bits).map_err(Error::from);
     let s = &placement.shape;
     let (hx, hy) = if s.kind <= 1 {
         (b(s.radius_bits)?, b(s.radius_bits)?)
@@ -175,7 +198,7 @@ pub fn outside(placement: &Placement, extent_bits: [u32; 2], p: Precision) -> Re
             _ => {
                 let bounds = world_bounds(placement, p)?;
                 let half = b(0x3f000000)?;
-                let abs = |value: Binary| {
+                let abs = |value: Fast| {
                     if value.is_negative_nonzero() {
                         value.negated()
                     } else {
@@ -191,7 +214,7 @@ pub fn outside(placement: &Placement, extent_bits: [u32; 2], p: Precision) -> Re
             }
         }
     };
-    let zero = Binary::from_i32(0);
+    let zero = Fast::from_i32(0);
     for ((position, radius), extent) in placement
         .position
         .into_iter()
@@ -209,17 +232,11 @@ pub fn outside(placement: &Placement, extent_bits: [u32; 2], p: Precision) -> Re
 }
 
 pub(crate) fn mark(index: &mut SpatialIndex, head: &mut Option<ActorKey>, actor: ActorKey) -> Result<bool> {
-    if index.query_link(actor)?.is_some() || *head == Some(actor) {
-        return Ok(true);
-    }
-    index.set_query_link(actor, Some(head.unwrap_or(actor)))?;
-    *head = Some(actor);
-    Ok(false)
+    Ok(index.mark_member(head, actor)?.is_none())
 }
 pub(crate) fn clear(index: &mut SpatialIndex, head: &mut Option<ActorKey>) -> Result<()> {
     while let Some(actor) = *head {
-        *head = index.query_link(actor)?;
-        index.set_query_link(actor, None)?;
+        *head = index.unmark_member(actor)?;
     }
     Ok(())
 }
@@ -325,10 +342,8 @@ fn scan<P: QueryPolicy>(
                             continue;
                         }
                     }
-                    if mark(index, head, actor)? {
-                        continue;
-                    }
-                    if index.member(actor)?.actor.flags & query.required_actor_flags
+                    let Some(member) = index.mark_member(head, actor)? else { continue };
+                    if member.actor.flags & query.required_actor_flags
                         != query.required_actor_flags
                     {
                         continue;
@@ -342,10 +357,11 @@ fn scan<P: QueryPolicy>(
                     {
                         continue;
                     }
-                    let placement = index.member(actor)?.placement(true);
+                    let member = index.member(actor)?;
+                    let placement = member.placement(true);
                     if crate::shape_overlap::overlaps(&query.placement, &placement, p)? {
                         hit.kind = 2;
-                        hit.reference = index.member(actor)?.reference;
+                        hit.reference = member.reference;
                         return Ok(hit);
                     }
                 }
@@ -358,3 +374,25 @@ fn scan<P: QueryPolicy>(
 #[cfg(test)]
 #[path = "query_tests.rs"]
 mod tests;
+
+#[test]
+fn pc53_boundary_matches_general_for_stored_y_and_strict_edges() {
+    let extent = [1024f32.to_bits(), 512f32.to_bits()];
+    for kind in 0..=3 {
+        for facing in [[0f32, -1.], [-1., 0.], [0.8, -0.6], [0.0001, 1.]] {
+            for edge in [0f32, 0.5, 0.75, 1.25, 1.45, 510.75, 511.5, 1022.75, 1023.5] {
+                for v in [edge.next_down(), edge, edge.next_up()] {
+                    for xy in [[v, 8.], [16., v]] {
+                        let p = Placement {
+                            shape: Shape { kind, radius_bits: 0.5f32.to_bits(), bounds: [-1.25f32, -0.75, 1.25, 0.75].map(f32::to_bits) },
+                            position: xy.map(f32::to_bits),
+                            facing: facing.map(f32::to_bits),
+                        };
+                        let pc = Precision::Double53;
+                        assert_eq!(outside(&p, extent, pc).unwrap(), outside_general(&p, extent, pc).unwrap(), "{p:?}");
+                    }
+                }
+            }
+        }
+    }
+}

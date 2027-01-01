@@ -1,5 +1,4 @@
-//! Small exact x87 helpers shared by the AI ports. All arithmetic uses
-//! aa_numeric::Binary with explicit precision control.
+//! Small exact x87 helpers shared by the AI ports, with explicit precision control.
 use crate::{Error, Result};
 use aa_numeric::{Binary, Precision};
 
@@ -27,6 +26,53 @@ pub fn unit_random(value: u32, p: Precision) -> Result<Binary> {
         x = num(x.add(&num(Binary::from_f64_bits(TWO_POW_32_F64))?, p))?;
     }
     num(x.mul(&num(Binary::from_f64_bits(UNIT_SCALE_F64))?, p))
+}
+
+/// Register operations for hot paths where no arithmetic result exceeds
+/// the x87 significand. Preserve the signed FILD and its conditional add:
+/// at PC24 this rounds the high half of the RNG domain before scaling.
+pub(crate) mod fast {
+    use super::{Precision, Result, TWO_POW_32_F64, UNIT_SCALE_F64, num};
+    use aa_numeric::Fast;
+
+    #[inline]
+    pub(crate) fn n(bits: u32) -> Result<Fast> {
+        num(Fast::from_f32_bits(bits))
+    }
+    #[inline]
+    pub(crate) fn store(value: Fast) -> Result<u32> {
+        num(value.store_f32())
+    }
+    pub(crate) fn unit_random(value: u32, p: Precision) -> Result<Fast> {
+        let mut x = Fast::from_i32(value as i32);
+        if (value as i32) < 0 {
+            x = num(x.add(&num(Fast::from_f64_bits(TWO_POW_32_F64))?, p))?;
+        }
+        num(x.mul(&num(Fast::from_f64_bits(UNIT_SCALE_F64))?, p))
+    }
+
+    #[test]
+    fn random_preserves_unstored_register_and_signed_boundary() {
+        for p in [
+            Precision::Single24,
+            Precision::Double53,
+            Precision::Extended64,
+        ] {
+            let mut seed = 3u32;
+            let words = std::iter::from_fn(|| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                Some(seed)
+            });
+            for word in [0, 1, 0x7fff_ffff, 0x8000_0000, 0x8000_0001, u32::MAX]
+                .into_iter()
+                .chain(words.take(512))
+            {
+                let reference = super::unit_random(word, p).unwrap();
+                let actual = unit_random(word, p).unwrap().to_binary();
+                assert!(actual.compare(&reference).is_eq(), "{word:#x} {p:?}");
+            }
+        }
+    }
 }
 
 /// Exact value of a normal (or zero) 80-bit x87 register image. Denormal,

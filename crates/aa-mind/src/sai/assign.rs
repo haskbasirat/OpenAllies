@@ -208,7 +208,11 @@ pub struct SaiActor {
 /// Player and goal actor bookkeeping.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Roster {
-    /// Goal `+0C/+10/+14` actor lists.
+    /// Actor lists for consecutively numbered goals starting at zero.
+    /// The live game knows this range before the allocation passes.
+    pub contiguous_goals: Vec<ActorList>,
+    /// Sparse goal IDs outside that range. A default roster can use any
+    /// caller-provided ID, including a large or non-consecutive one.
     pub goal_actors: BTreeMap<GoalId, ActorList>,
     /// Player `+54`: one pool pointer per category (`None` = null pointer).
     pub pools: Vec<Option<ActorList>>,
@@ -217,12 +221,20 @@ pub struct Roster {
     pub actors: BTreeMap<ActorId, SaiActor>,
 }
 impl Roster {
+    #[inline]
     pub fn goal_list(&self, goal: GoalId) -> Result<&ActorList> {
+        if let Some(list) = self.contiguous_goals.get(goal as usize) {
+            return Ok(list);
+        }
         self.goal_actors
             .get(&goal)
             .ok_or_else(|| Error::World(format!("SAI goal {goal} has no actor list")))
     }
+    #[inline]
     pub fn goal_list_mut(&mut self, goal: GoalId) -> Result<&mut ActorList> {
+        if let Some(list) = self.contiguous_goals.get_mut(goal as usize) {
+            return Ok(list);
+        }
         self.goal_actors
             .get_mut(&goal)
             .ok_or_else(|| Error::World(format!("SAI goal {goal} has no actor list")))
@@ -249,6 +261,26 @@ impl Roster {
         self.actors
             .get(&actor)
             .ok_or_else(|| Error::World(format!("missing SAI actor {actor}")))
+    }
+}
+
+#[test]
+fn contiguous_and_sparse_goal_lists_hold_the_same_nodes() {
+    let mut dense = Roster { contiguous_goals: vec![ActorList::default(); 80], ..Roster::default() };
+    let mut sparse = Roster::default();
+    for id in 0..80 {
+        sparse.goal_actors.insert(id, ActorList::default());
+    }
+    for roster in [&mut dense, &mut sparse] {
+        roster.goal_actors.insert(u32::MAX, ActorList::default());
+        for id in [70, 0, 79, u32::MAX, 1] {
+            *roster.goal_list_mut(id).unwrap() = ActorList::from_actors([Some(id), None, Some(7)], 2);
+        }
+        assert!(roster.goal_list(80).is_err());
+        assert!(roster.goal_list_mut(80).is_err());
+    }
+    for id in (0..80).chain([u32::MAX]) {
+        assert_eq!(dense.goal_list(id).unwrap(), sparse.goal_list(id).unwrap());
     }
 }
 
@@ -348,7 +380,7 @@ fn host(bits: u32) -> f32 {
     f32::from_bits(bits)
 }
 fn positive(v: &Binary) -> bool {
-    v.compare(&Binary::from_i32(0)) == Ordering::Greater
+    !v.is_zero() && !v.is_negative_nonzero()
 }
 /// `fcomp dword`/`test ah,41`: strictly greater than an f32 (false unordered).
 fn greater_bits(v: &Binary, bits: u32) -> Result<bool> {

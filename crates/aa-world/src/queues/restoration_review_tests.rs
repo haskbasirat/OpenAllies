@@ -30,8 +30,8 @@ fn owner_order(q: &Queues, owner: Owner) -> Vec<(u8, u32)> {
         .get(&owner)
         .into_iter()
         .flatten()
-        .map(|id| {
-            let n = &q.nodes[&id.0];
+        .map(|&slot| {
+            let n = q.nodes.get(slot).unwrap();
             (n.queue, n.data)
         })
         .collect()

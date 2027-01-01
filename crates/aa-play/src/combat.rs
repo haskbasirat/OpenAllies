@@ -530,20 +530,82 @@ struct Components {
 }
 impl Components {
     fn of(def: &crate::data::Def) -> Self {
+        // Resolve the five fixed slots without walking the component name
+        // table for every occupied slot of every regiment.
+        let bits = def.components;
         Components {
-            body: def.has_component("BodyComponent") || def.health > 0.0,
-            mover: def.has_component("MoverComponent") || def.speed_max > 0.0,
-            performer: def.has_component("PerformerComponent") || def.weapons.iter().any(|w| !w.defender),
-            element: def.has_component("ElementComponent") || matches!(def.class, Some(DefClass::Member)),
-            experience: def.has_component("ExperienceComponent"),
+            body: bits & 1 != 0 || def.health > 0.0,
+            mover: bits & (1 << 3) != 0 || def.speed_max > 0.0,
+            performer: bits & (1 << performer::SLOT) != 0 || def.weapons.iter().any(|w| !w.defender),
+            element: bits & (1 << 8) != 0 || matches!(def.class, Some(DefClass::Member)),
+            experience: bits & (1 << 17) != 0,
         }
+    }
+}
+
+#[test]
+fn combat_component_slots_match_the_named_components() {
+    for bit in 0..32 {
+        let def = crate::data::Def { components: 1u32 << bit, health: 0., speed_max: 0., ..Default::default() };
+        let c = Components::of(&def);
+        assert_eq!(c.body, def.has_component("BodyComponent"));
+        assert_eq!(c.mover, def.has_component("MoverComponent"));
+        assert_eq!(c.performer, def.has_component("PerformerComponent"));
+        assert_eq!(c.element, def.has_component("ElementComponent"));
+        assert_eq!(c.experience, def.has_component("ExperienceComponent"));
     }
 }
 
 /// The CRT `pow` (`_CIpow` 0x96D890, SSE2 body at PC53; aa_numeric::crt_pow),
 /// the host `powf` only where the port declines.
 fn crt_pow(x: f64, y: f64) -> f64 {
-    aa_numeric::crt_pow::ci_pow(x, y, aa_numeric::crt_pow::CrtEnvironment::SSE2_DOUBLE53).map_or_else(|_| math::powf(x, y), |o| o.value())
+    // Regiment maintenance evaluates the same weapon ranges and areas
+    // across many members. Only memoize this pure operation, never a
+    // member's modifiers or final value. Compare both complete operands,
+    // including the exponent from the current rules and the sign of zero.
+    use std::cell::Cell;
+    type Entry = Option<((u64, u64), f64)>;
+    thread_local! {
+        static POWERS: [Cell<Entry>; 64] = const { [const { Cell::new(None) }; 64] };
+    }
+    let key = (x.to_bits(), y.to_bits());
+    let hash = (key.0 ^ key.1.rotate_right(23)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    POWERS.with(|table| {
+        let slot = &table[(hash >> 58) as usize];
+        if let Some((saved, value)) = slot.get()
+            && saved == key
+        {
+            return value;
+        }
+        let Ok(result) = aa_numeric::crt_pow::ci_pow(x, y, aa_numeric::crt_pow::CrtEnvironment::SSE2_DOUBLE53) else {
+            return math::powf(x, y);
+        };
+        let value = result.value();
+        slot.set(Some((key, value)));
+        value
+    })
+}
+
+#[test]
+fn repeated_combat_powers_match_uncached_bits_across_rules_and_collisions() {
+    let check = |x: f64, y: f64| {
+        let expected = aa_numeric::crt_pow::ci_pow(x, y, aa_numeric::crt_pow::CrtEnvironment::SSE2_DOUBLE53)
+            .map_or_else(|_| math::powf(x, y), |out| out.value());
+        for _ in 0..2 {
+            assert_eq!(crt_pow(x, y).to_bits(), expected.to_bits(), "pow({x}, {y})");
+        }
+    };
+    for _ in 0..2 {
+        for y in [0.5, 1.5, 1.0, 0.0, 3.0] {
+            for x in [0.0, -0.0, 1.0, 3.75, 56.0, f64::from(f32::from_bits(56f32.to_bits() + 1))] {
+                check(x, y);
+            }
+        }
+        // More distinct keys than slots. Replacements cannot change a result.
+        for i in 0..144 {
+            check(1.0 + f64::from(i) * 0.125, 0.75);
+        }
+    }
 }
 
 /// `4BBF90` (aa_combat::combat_value::mean_values) over the combat things
@@ -1160,16 +1222,38 @@ struct Grid {
     w: i32,
     h: i32,
     cells: Vec<Vec<ActorId>>,
+    occupied: Vec<usize>,
+    positions: Vec<(ActorId, Vec2)>,
+    pending: bool,
 }
 impl Grid {
+    /// Area hits use the movement tile lists whenever available. A queued
+    /// impact only needs to rebuild the fallback if it can actually read it.
+    /// Lone targeting still gets a fresh grid unconditionally in tick().
+    fn prepare_area_fallback(&mut self, world: &World) {
+        if !world.movement.has_spatial_index() {
+            self.build(world);
+        }
+    }
+
     fn build(&mut self, world: &World) {
-        for c in &mut self.cells {
-            c.clear();
+        self.positions.clear();
+        self.positions.extend(world.actors.iter().filter(|a| indexed(a)).map(|a| (a.id, a.pos.truncate())));
+        self.pending = true;
+    }
+
+    /// Only lone targeting and the no-tile-list splash fallback need the
+    /// cell lists. Index the captured positions on their first query.
+    fn index_positions(&mut self) {
+        self.pending = false;
+        // Wide maps contain many empty cells. Clear only last build's
+        // occupied cells, before changing the grid origin or row stride.
+        for i in self.occupied.drain(..) {
+            self.cells[i].clear();
         }
         let mut min = Vec2::splat(f32::MAX);
         let mut max = Vec2::splat(f32::MIN);
-        for a in world.actors.iter().filter(|a| indexed(a)) {
-            let p = a.pos.truncate();
+        for &(_, p) in &self.positions {
             min = min.min(p);
             max = max.max(p);
         }
@@ -1185,10 +1269,16 @@ impl Grid {
         if self.cells.len() < n {
             self.cells.resize_with(n, Vec::new);
         }
-        for a in world.actors.iter().filter(|a| indexed(a)) {
-            let i = self.index(a.pos.truncate());
-            self.cells[i].push(a.id);
+        // Keep actor order within a cell and row-major order across cells.
+        for &(id, p) in &self.positions {
+            let i = self.index(p);
+            let cell = &mut self.cells[i];
+            if cell.is_empty() {
+                self.occupied.push(i);
+            }
+            cell.push(id);
         }
+        self.positions.clear();
     }
     fn coord(&self, p: Vec2) -> (i32, i32) {
         (
@@ -1201,8 +1291,11 @@ impl Grid {
         (y * self.w + x) as usize
     }
     /// Every indexed actor in the cells overlapping the circle (unfiltered).
-    fn query(&self, center: Vec2, radius: f32, out: &mut Vec<ActorId>) {
+    fn query(&mut self, center: Vec2, radius: f32, out: &mut Vec<ActorId>) {
         out.clear();
+        if self.pending {
+            self.index_positions();
+        }
         if self.w == 0 || radius.is_nan() || radius < 0.0 {
             return;
         }
@@ -1232,6 +1325,19 @@ fn indexed(a: &crate::world::Actor) -> bool {
 pub struct Rows<T> {
     rows: Vec<T>,
     blank: T,
+    /// Enabled only by a dense actor link pass. A clear bit proves the
+    /// row is initialized and has no defender links to refresh.
+    /// Never serialized. Bulk changes discard the proof.
+    recheck: Vec<u64>,
+    /// Last dense pass's target flags. Clean rows only need a write when
+    /// their bit changes. Ignored whenever recheck has been invalidated.
+    targeted: Vec<u64>,
+    /// Bombard sources can stay active for many maintenance deliveries.
+    /// Their timers are read only by expiry, independently of defender links.
+    bombard_sources: Vec<u64>,
+    /// Last known element targets, including historical actors. The fog
+    /// pass checks live flags and includes new writes from recheck.
+    engage_sources: Vec<u64>,
 }
 impl<T> std::ops::Deref for Rows<T> {
     type Target = Vec<T>;
@@ -1241,6 +1347,7 @@ impl<T> std::ops::Deref for Rows<T> {
 }
 impl<T> std::ops::DerefMut for Rows<T> {
     fn deref_mut(&mut self) -> &mut Vec<T> {
+        self.recheck.clear();
         &mut self.rows
     }
 }
@@ -1252,11 +1359,157 @@ impl<T> std::ops::Index<usize> for Rows<T> {
 }
 impl<T: Default> std::ops::IndexMut<usize> for Rows<T> {
     fn index_mut(&mut self, i: usize) -> &mut T {
-        if self.rows.len() <= i {
+        if self.rows.len() == i {
+            // A newly attached actor can receive a combat write before
+            // prepare grows the table. Appending preserves every old row.
+            self.rows.push(T::default());
+            if !self.recheck.is_empty() {
+                self.recheck.resize(i / 64 + 1, 0);
+            }
+        } else if self.rows.len() < i {
+            self.recheck.clear();
             self.rows.resize_with(i + 1, T::default);
         }
+        self.mark_row(i);
         &mut self.rows[i]
     }
+}
+
+impl<T> Rows<T> {
+    #[inline]
+    fn mark_row(&mut self, i: usize) {
+        if let Some(word) = self.recheck.get_mut(i / 64) {
+            *word |= 1u64 << (i % 64);
+        }
+    }
+}
+
+impl Rows<ActorCombat> {
+    /// Every active Defender, bombard or engage source is marked in at least one
+    /// mask. Direct row writes mark recheck and bulk writes invalidate it.
+    /// The masks may differ in length during append, before the next pass.
+    pub(crate) fn reveal_candidates(&self) -> Option<(&[u64], &[u64], &[u64])> {
+        let words = self.recheck.len();
+        (words != 0 && words == self.bombard_sources.len() && words == self.engage_sources.len())
+            .then_some((&self.recheck, &self.bombard_sources, &self.engage_sources))
+    }
+
+    /// A new actor leaves all older rows at their existing indices. On
+    /// growth retain their dirty bits and visit every new row once. A
+    /// previously invalidated table still needs a full refresh.
+    fn grow_to(&mut self, len: usize) {
+        let old = self.rows.len();
+        if old >= len {
+            return;
+        }
+        self.rows.resize_with(len, ActorCombat::default);
+        if !self.recheck.is_empty() {
+            self.recheck.resize(len.div_ceil(64), 0);
+            for i in old..len {
+                self.mark_row(i);
+            }
+        }
+    }
+
+    /// Mover consumes the pending aim every update. This field has no
+    /// bearing on defender links. Leave existing dirty bits untouched.
+    #[inline]
+    pub(crate) fn clear_pending_facing(&mut self, i: usize) {
+        if let Some(row) = self.rows.get_mut(i)
+            && row.pending_facing.is_some()
+        {
+            row.pending_facing = None;
+        }
+    }
+
+    /// Like get_mut, retaining the exact set of rows to recheck.
+    #[inline]
+    pub(crate) fn row_mut(&mut self, i: usize) -> Option<&mut ActorCombat> {
+        if i >= self.rows.len() {
+            return None;
+        }
+        self.mark_row(i);
+        Some(&mut self.rows[i])
+    }
+}
+
+/// One private target mask per extra scan job. The caller scans the first
+/// range directly into the final mask. No atomics or shared row writes.
+#[derive(Clone, Debug, Default)]
+struct TargetShard {
+    targets: Vec<u64>,
+    dense: bool,
+}
+
+/// Split only large saved battles. Keep the caller doing useful work and
+/// leave small armies on the serial loop. Align ranges to whole mask words.
+fn actor_chunk_size(len: usize) -> usize {
+    if len < 4096 {
+        return len;
+    }
+    len.div_ceil(rayon::current_num_threads().min(4)).next_multiple_of(64).max(1536).min(len)
+}
+
+#[inline]
+fn scan_actor(a: &crate::world::Actor, len: usize, targets: &mut [u64]) -> u32 {
+    if a.removed {
+        return REMOVED_MEMBER;
+    }
+    if !a.alive {
+        return DEAD_MEMBER;
+    }
+    if let Some(t) = a.combat.target && (t as usize) < len {
+        targets[t as usize / 64] |= 1u64 << (t % 64);
+    }
+    a.slot.map_or(NO_MEMBER_SLOT, u32::from)
+}
+
+/// The slot is always indexed by array offset, including transitional
+/// worlds whose actors have not been assigned consecutive IDs yet.
+fn scan_actor_range(
+    actors: &[crate::world::Actor],
+    start: usize,
+    slots: &mut [u32],
+    targets: &mut [u64],
+) -> bool {
+    let mut dense = true;
+    for (i, (a, slot)) in actors[start..].iter().zip(slots).enumerate() {
+        dense &= a.id as usize == start + i;
+        *slot = scan_actor(a, actors.len(), targets);
+    }
+    dense
+}
+
+fn scan_actor_links(
+    actors: &[crate::world::Actor],
+    slots: &mut [u32],
+    targets: &mut [u64],
+    shards: &mut Vec<TargetShard>,
+) -> bool {
+    let chunk = actor_chunk_size(actors.len());
+    if chunk == actors.len() {
+        return scan_actor_range(actors, 0, slots, targets);
+    }
+    let (first, rest) = slots.split_at_mut(chunk);
+    let words = targets.len();
+    shards.resize_with(rest.len().div_ceil(chunk), TargetShard::default);
+    let mut dense = rayon::in_place_scope(|scope| {
+        for (i, (part, shard)) in rest.chunks_mut(chunk).zip(shards.iter_mut()).enumerate() {
+            scope.spawn(move |_| {
+                shard.targets.clear();
+                shard.targets.resize(words, 0);
+                shard.dense = scan_actor_range(actors, (i + 1) * chunk, part, &mut shard.targets);
+            });
+        }
+        scan_actor_range(actors, 0, first, targets)
+    });
+    for shard in shards {
+        dense &= shard.dense;
+        for (word, &hits) in targets.iter_mut().zip(&shard.targets) {
+            *word |= hits;
+        }
+    }
+    dense
 }
 
 /// Combat and morale state of the battle (`World::combat`).
@@ -1266,12 +1519,20 @@ pub struct CombatState {
     pub rules: Option<Arc<Rules>>,
     pub extras: Option<Arc<Extras>>,
     data_key: usize,
+    pub(crate) shared_modifiers: SharedModifiers,
     pub orgs: Rows<OrgCombat>,
     pub actors: Rows<ActorCombat>,
     grid: Grid,
     /// Team of each kingdom id.
     teams: Vec<Option<u32>>,
     scratch: Vec<ActorId>,
+    /// Scratch for prepare only. A defender's target can change within a tick.
+    defender_sources: Vec<usize>,
+    /// Target flags from the current live actor scan.
+    targets_now: Vec<u64>,
+    target_shards: Vec<TargetShard>,
+    /// Rebuilt for each delivery, during the live actor scan.
+    member_slots: Vec<u32>,
     /// What [`or_actors`] found for the member `or_for`, until its choice reads it.
     or_found: Vec<ActorId>,
     or_for: Option<ActorId>,
@@ -1333,6 +1594,9 @@ impl CombatState {
             self.extras = Some(Arc::new(extras));
             self.data_key = key;
         }
+        if self.shared_modifiers.source.as_ptr() != Arc::as_ptr(&world.data) && Arc::strong_count(&world.data) > 1 {
+            self.shared_modifiers = SharedModifiers::new(&world.data);
+        }
     }
 
     /// Initial component state before shared regiment properties arrive.
@@ -1379,49 +1643,164 @@ impl CombatState {
         }).collect();
     }
 
+    fn reset_actor_links(&mut self, world: &World, i: usize, targeted: bool) -> (bool, bool) {
+        let a = &world.actors[i];
+        if !self.actors[a.id as usize].initialized {
+            self.initialize_actor(world, a);
+        }
+        let row = &mut self.actors[a.id as usize];
+        row.targeted = targeted;
+        row.defended_by.clear();
+        if !row.defender.engaged.is_empty() {
+            self.defender_sources.push(i);
+        }
+        // Record this source without forcing a reset on every delivery.
+        (!row.bombarding.is_empty(), row.engage_target.is_some())
+    }
+
+    /// Multiple maintenance deliveries can observe changed targets in the
+    /// same tick. Read the live world every time. The much larger combat
+    /// rows only need resetting when they could have changed since the
+    /// previous pass. Include active defenders even if the row did not
+    /// change, since their victims can die or transfer between calls.
+    fn prepare_actor_links(&mut self, world: &World, roster: Option<&crate::scheduler::MaintenanceActors>) -> bool {
+        self.scratch.clear();
+        self.defender_sources.clear();
+        let words = world.actors.len().div_ceil(64);
+        self.targets_now.clear();
+        self.targets_now.resize(words, 0);
+        // Reuse the actor cache lines loaded for targeting for the morale
+        // scan. Actor references are array indices, even when ids are sparse.
+        self.member_slots.resize(world.actors.len(), DEAD_MEMBER);
+        let len = world.actors.len();
+        let consecutive = if let Some(indices) = roster.and_then(|r| r.candidates(len)) {
+            // Only dead slots at dispatch entry are excluded. Each delivery
+            // observes current targets, slot changes, removals and births.
+            // Defender links use their own dirty rows, including dead ones.
+            self.member_slots.fill(DEAD_MEMBER);
+            let mut dense = true;
+            for i in indices {
+                let actor = &world.actors[i];
+                dense &= actor.id as usize == i;
+                self.member_slots[i] = scan_actor(actor, len, &mut self.targets_now);
+            }
+            dense
+        } else {
+            scan_actor_links(&world.actors, &mut self.member_slots, &mut self.targets_now, &mut self.target_shards)
+        };
+        let dense = consecutive && self.actors.len() == len;
+        let mut recheck = std::mem::take(&mut self.actors.recheck);
+        if dense && !recheck.is_empty() {
+            self.actors.targeted.resize(words, 0);
+            self.actors.bombard_sources.resize(words, 0);
+            self.actors.engage_sources.resize(words, 0);
+            for (block, word) in recheck.iter_mut().enumerate() {
+                let targets = self.targets_now[block];
+                let dirty = std::mem::take(word);
+                // A change on a clean row affects only its target flag.
+                // Dirty rows may have been replaced or written directly.
+                let mut changed = (self.actors.targeted[block] ^ targets) & !dirty;
+                while changed != 0 {
+                    let bit = changed.trailing_zeros();
+                    self.actors.rows[64 * block + bit as usize].targeted = targets & (1u64 << bit) != 0;
+                    changed &= changed - 1;
+                }
+                // Ascending bit order preserves the original defender order.
+                if dirty == 0 {
+                    continue;
+                }
+                let mut bits = dirty;
+                self.actors.bombard_sources[block] &= !dirty;
+                self.actors.engage_sources[block] &= !dirty;
+                while bits != 0 {
+                    let bit = bits.trailing_zeros();
+                    let (bombard, engage) = self.reset_actor_links(world, 64 * block + bit as usize, targets & (1u64 << bit) != 0);
+                    if bombard {
+                        self.actors.bombard_sources[block] |= 1u64 << bit;
+                    }
+                    if engage {
+                        self.actors.engage_sources[block] |= 1u64 << bit;
+                    }
+                    bits &= bits - 1;
+                }
+            }
+        } else {
+            recheck.clear();
+            self.actors.bombard_sources.clear();
+            self.actors.engage_sources.clear();
+            if dense {
+                recheck.resize(words, 0);
+                self.actors.bombard_sources.resize(words, 0);
+                self.actors.engage_sources.resize(words, 0);
+            }
+            for i in 0..world.actors.len() {
+                let targeted = dense && self.targets_now[i / 64] & (1u64 << (i % 64)) != 0;
+                let (bombard, engage) = self.reset_actor_links(world, i, targeted);
+                if bombard && dense {
+                    self.actors.bombard_sources[i / 64] |= 1u64 << (i % 64);
+                }
+                if engage && dense {
+                    self.actors.engage_sources[i / 64] |= 1u64 << (i % 64);
+                }
+            }
+            if !dense {
+                // A sparse table can contain valid targets beyond the actor
+                // array. Resolve those against the final, initialized rows.
+                for a in &world.actors {
+                    if let Some(t) = a.combat.target && a.alive && !a.removed
+                        && let Some(row) = self.actors.rows.get_mut(t as usize)
+                    {
+                        row.targeted = true;
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut self.actors.targeted, &mut self.targets_now);
+        self.actors.recheck = recheck;
+        for &source in &self.defender_sources {
+            self.actors.mark_row(source);
+        }
+        dense
+    }
+
     /// Bring the per-battle tables up to date (data change, new actors and
     /// organizations, kingdom teams, organization positions and engaged-by).
     pub(crate) fn prepare(&mut self, world: &mut World) {
+        self.prepare_in(world, None);
+    }
+
+    pub(crate) fn prepare_in(&mut self, world: &mut World, roster: Option<&crate::scheduler::MaintenanceActors>) {
         self.definition_tables(world);
         self.teams.clear();
+        self.independent.clear();
         for k in &world.kingdoms {
             let i = k.id as usize;
             if self.teams.len() <= i {
                 self.teams.resize(i + 1, None);
             }
             self.teams[i] = Some(k.team);
+            self.independent.push(k.independent);
         }
         self.relations.clone_from(&world.books.relations);
-        self.independent = world.kingdoms.iter().map(|k| k.independent).collect();
         let now = world.time;
-        if self.actors.len() < world.actors.len() {
-            self.actors.resize_with(world.actors.len(), ActorCombat::default);
-        }
-        for a in &world.actors {
-            if !self.actors[a.id as usize].initialized {
-                self.initialize_actor(world, a);
-            }
-            let s = &mut self.actors[a.id as usize];
-            s.targeted = false;
-            s.defended_by.clear();
-        }
-        for a in &world.actors {
-            if a.alive
-                && !a.removed
-                && let Some(t) = a.combat.target
-                && let Some(s) = self.actors.get_mut(t as usize)
-            {
-                s.targeted = true;
-            }
-        }
+        self.actors.grow_to(world.actors.len());
+        let dense = self.prepare_actor_links(world, roster);
         if self.orgs.len() < world.orgs.len() {
             self.orgs.resize_with(world.orgs.len(), OrgCombat::default);
         }
         let mut fresh = Vec::new();
-        for o in &world.orgs {
+        let mut dense_orgs = self.orgs.len() == world.orgs.len();
+        for (i, o) in world.orgs.iter().enumerate() {
+            dense_orgs &= i == o.id as usize;
             let s = &mut self.orgs[o.id as usize];
-            s.engaged_by.clear();
-            s.defended_by.clear();
+            // Most rows have no incoming links and are unchanged between
+            // deliveries. Avoid writing these large rows just to store zero.
+            if !s.engaged_by.is_empty() {
+                s.engaged_by.clear();
+            }
+            if !s.defended_by.is_empty() {
+                s.defended_by.clear();
+            }
             if !s.initialized {
                 s.initialized = true;
                 s.attack_efficiency = 1.0;
@@ -1439,33 +1818,64 @@ impl CombatState {
                 fresh.push(o.id);
             }
         }
+        let initializing = !fresh.is_empty();
         for id in fresh {
             crate::morale::init_org(world, self, id);
         }
-        for o in &world.orgs {
+        for (i, o) in world.orgs.iter().enumerate() {
             let s = &mut self.orgs[o.id as usize];
-            s.position = o.anchor;
-            s.living = living_members(world, o);
-        }
-        for i in 0..self.orgs.len() {
-            if !world.orgs.get(i).is_some_and(|o| o.alive) {
+            if s.position.x.to_bits() != o.anchor.x.to_bits() || s.position.y.to_bits() != o.anchor.y.to_bits() {
+                s.position = o.anchor;
+            }
+            let living = if initializing {
+                // Initialization callbacks can change a member after the scan.
+                living_members(world, o)
+            } else {
+                living_from_slots(&world.data, &self.member_slots, o)
+            };
+            if s.living != living {
+                s.living = living;
+            }
+            if !o.alive {
                 continue;
             }
             for t in 0..self.orgs[i].engage.len() {
-                if let TargetRef::Org(b) = self.orgs[i].engage[t].target
-                    && let Some(s) = self.orgs.get_mut(b as usize)
-                    && !s.engaged_by.contains(&(i as OrgId))
-                {
+                let TargetRef::Org(b) = self.orgs[i].engage[t].target else { continue };
+                let Some(s) = self.orgs.get_mut(b as usize) else { continue };
+                // Every destination started empty and sources arrive in
+                // ascending order. Only the most recent one can be repeated.
+                // Sparse tables and initialization callbacks retain the
+                // original full membership test.
+                let duplicate = if dense_orgs && !initializing {
+                    s.engaged_by.last() == Some(&(i as OrgId))
+                } else {
+                    s.engaged_by.contains(&(i as OrgId))
+                };
+                if !duplicate {
                     s.engaged_by.push(i as OrgId);
                 }
             }
         }
         // 567140 -> 4D3990: a Defender's ability on the target's +118.
-        for a in 0..self.actors.len() {
+        // During creation a combat row can predate its actor. Preserve the
+        // original row order and coverage for these transitional tables.
+        if initializing || !dense || self.actors.len() != world.actors.len() {
+            self.defender_sources.clear();
+            for (i, row) in self.actors.iter().enumerate() {
+                if !row.defender.engaged.is_empty() {
+                    self.defender_sources.push(i);
+                }
+            }
+        }
+        for a in self.defender_sources.drain(..) {
             if self.actors[a].defender.targets.iter().all(|t| t.1.is_none()) {
                 continue;
             }
-            for t in self.actors[a].defender.engaged_with(world) {
+            // Copy one link before mutating its destination. The engagement
+            // list stays fixed even when the destination is the same actor.
+            for i in 0..self.actors[a].defender.engaged.len() {
+                let entry = self.actors[a].defender.engaged[i];
+                let Some(t) = defender::DefenderState::live_holder(world, entry) else { continue };
                 match t {
                     TargetRef::Org(o) => {
                         if let Some(s) = self.orgs.get_mut(o as usize) {
@@ -1473,7 +1883,7 @@ impl CombatState {
                         }
                     }
                     TargetRef::Actor(x) => {
-                        if let Some(s) = self.actors.get_mut(x as usize) {
+                        if let Some(s) = self.actors.row_mut(x as usize) {
                             s.defended_by.push(a as ActorId);
                         }
                     }
@@ -1839,7 +2249,7 @@ fn detached_terrain_changed(world: &mut World, actor: ActorId, before: Vec2, aft
     // A replacement grant supersedes this snapshot after applying (581630).
     let retained = old.last().filter(|_| new.is_empty())
         .map(|p| held.iter().map(|q| terrain_dv(q)).sum::<f32>() + terrain_dv(p));
-    if let Some(c) = world.combat.actors.get_mut(actor as usize) {
+    if let Some(c) = world.combat.actors.row_mut(actor as usize) {
         c.reset_credit_snapshot();
         c.credit_terrain_dv = retained;
     }
@@ -1867,7 +2277,7 @@ pub(crate) fn member_terrain_changed(world: &mut World, actor: ActorId, before: 
         return;
     }
     let dv = new.into_iter().map(terrain_dv).sum::<f32>() + removed.map_or(0.0, terrain_dv);
-    if let Some(c) = world.combat.actors.get_mut(actor as usize) {
+    if let Some(c) = world.combat.actors.row_mut(actor as usize) {
         c.reset_credit_snapshot();
         c.credit_terrain_dv = Some(dv);
     }
@@ -1916,19 +2326,64 @@ pub(crate) fn soft_placement(def: &crate::data::Def, pos: Vec2, facing: f32) -> 
     }
 }
 
+/// 46F100 -> 46E2D0 for a box in its own reference frame. Keep the
+/// intermediate stores in the same order as aa_spatial::range, including
+/// the unrounded X difference in the first projection only. Unsupported
+/// inputs and overflowing stores go back to the general predicate.
+fn box_range_pc53(
+    primary: &aa_spatial::geometry::Placement,
+    other: &aa_spatial::geometry::Placement,
+    range: f32,
+    inverted: bool,
+) -> Option<bool> {
+    use aa_numeric::pc53::{add, load, mul, store, sub};
+    if !matches!(primary.shape.kind, 2 | 3) || !range.is_finite() {
+        return None;
+    }
+    load(primary.shape.radius_bits)?;
+    let radius = add(ld(range), load(other.shape.radius_bits)?)?;
+    if other.shape.kind > 1 {
+        for b in other.shape.bounds {
+            load(b)?;
+        }
+    }
+    for f in other.facing {
+        load(f)?;
+    }
+    let dy = ld(store(sub(load(other.position[1])?, load(primary.position[1])?)?)?);
+    let dx = sub(load(other.position[0])?, load(primary.position[0])?)?;
+    let stored_dx = ld(store(dx)?);
+    let fx = load(primary.facing[0])?;
+    let fy = load(primary.facing[1])?;
+    let x = ld(store(sub(mul(dx, fy)?, mul(dy, fx)?)?)?);
+    let y = ld(store(add(mul(dy, fy)?, mul(stored_dx, fx)?)?)?);
+    let [min_x, min_y, max_x, max_y] = primary.shape.bounds.map(load);
+    let outside = |value: f64, low: f64, high: f64| {
+        if value < low { Some(value - low) } else if value > high { Some(value - high) } else { None }
+    };
+    // Distances from stored binary32 values to their binary32 bounds
+    // fit in a binary64 exponent even for the widest possible separation.
+    let (limit, distance) = match (outside(x, min_x?, max_x?), outside(y, min_y?, max_y?)) {
+        (None, None) => return Some(true), // also inside minimum range mode
+        (Some(d), None) | (None, Some(d)) => (radius, d.abs()),
+        (Some(x), Some(y)) => (mul(radius, radius)?, add(mul(y, y)?, mul(x, x)?)?),
+    };
+    Some(if inverted { limit <= distance } else { limit >= distance })
+}
+
 /// `4EE800` (aa_spatial::range::actors_in_range) at PC53: the shapes of `source`
-/// and `target` within `range`; `inverted` is the minimum-range mode. Two points
-/// or circles take `46EB70` in the x87 helpers, for the cost of a shot's every
-/// update; a rectangle goes through the port (`46E2D0`).
+/// and `target` within `range`; `inverted` is the minimum-range mode.
 pub(crate) fn in_range(world: &World, source: ActorId, target: ActorId, range: f32, inverted: bool) -> bool {
     let (a, b) = (range_placement(world, target), range_placement(world, source));
-    if a.shape.kind > 1 || b.shape.kind > 1 {
-        return aa_spatial::range::shapes_in_range(&b, &a, range.to_bits(), inverted, aa_numeric::Precision::Double53).unwrap_or(false);
-    }
     // 46F100: the higher kind, then the larger radius, is the primary.
     let (ra, rb) = (f32::from_bits(a.shape.radius_bits), f32::from_bits(b.shape.radius_bits));
     let swap = b.shape.kind < a.shape.kind || (a.shape.kind == b.shape.kind && rb < ra);
     let (primary, other, rp, ro) = if swap { (&a, &b, ra, rb) } else { (&b, &a, rb, ra) };
+    if primary.shape.kind > 1 {
+        return box_range_pc53(primary, other, range, inverted).unwrap_or_else(|| {
+            aa_spatial::range::shapes_in_range(&b, &a, range.to_bits(), inverted, aa_numeric::Precision::Double53).unwrap_or(false)
+        });
+    }
     let v = |bits: u32| ld(f32::from_bits(bits));
     let dy = fstp(x87::sub(v(other.position[1]), v(primary.position[1])));
     let dx = fstp(x87::sub(v(other.position[0]), v(primary.position[0])));
@@ -1970,17 +2425,17 @@ pub(crate) fn mind_jitter(word: u32) -> f32 {
 /// PROJECTILE_ABILITY_RANGE (`501D50`) and BOMBARD_ABILITY_RANGE (`501DB0`)
 /// stack on a projectile with flag bit 3, each floored as `501C30`.
 fn modified_range(world: &World, a: ActorId, w: &Weapon) -> f32 {
-    let clamp = world.data.rule_ci("ModifierAttributeClampAdd").unwrap_or(1.0);
+    let clamp = || world.data.rule_ci("ModifierAttributeClampAdd").unwrap_or(1.0);
     let mut range = w.range;
     if w.projectile.is_some()
         && let Some(add) = crate::zones::modifier_add(world, crate::zones::Key::Actor(a), "PROJECTILE_ABILITY_RANGE")
     {
-        range = crate::zones::clamp_add(range, add, clamp);
+        range = crate::zones::clamp_add(range, add, clamp());
     }
     if w.flags & 8 != 0
         && let Some(add) = crate::zones::modifier_add(world, crate::zones::Key::Actor(a), "BOMBARD_ABILITY_RANGE")
     {
-        range = crate::zones::clamp_add(range, add, clamp);
+        range = crate::zones::clamp_add(range, add, clamp());
     }
     range
 }
@@ -2125,7 +2580,7 @@ pub(crate) fn use_performed(world: &mut World, st: &mut CombatState, id: ActorId
     if let Some(r) = world.actors[i].combat.recharge.get_mut(weapon) {
         *r = left.max(0.0);
     }
-    if let Some(c) = st.actors.get_mut(i) {
+    if let Some(c) = st.actors.row_mut(i) {
         c.start_recharge(weapon, world.clock.tick);
     }
     world.set_activity(id, Activity::Attacking);
@@ -2674,6 +3129,528 @@ mod engage_link_tests {
     use super::*;
 
     #[test]
+    fn prepare_refreshes_links_between_deliveries_in_the_same_tick() {
+        let def = crate::data::Def { health: 10., ..Default::default() };
+        let data = GameData { defs: vec![def], ..Default::default() };
+        let mut world = World::empty(data.into(), Default::default(), 1);
+        for _ in 0..3 {
+            world.spawn_actor_no_overlaps(0, None, glam::Vec3::ZERO, 0.);
+        }
+        let mut state = CombatState::default();
+        // Forward and backward references, including two defenders of one actor.
+        world.actors[0].combat.target = Some(2);
+        world.actors[2].combat.target = Some(0);
+        for i in [0, 2] {
+            let d = &mut state.actors[i].defender;
+            d.targets.push((0, Some(1)));
+            d.engaged.push((1, TargetRef::Actor(1)));
+        }
+        state.prepare(&mut world);
+        assert!(state.actors[0].targeted && state.actors[2].targeted);
+        assert_eq!(state.actors[1].defended_by, [0, 2]);
+
+        world.actors[0].removed = true;
+        world.actors[2].combat.target = Some(1);
+        state.actors[0].defender.targets[0].1 = None;
+        state.prepare(&mut world);
+        assert!(!state.actors[0].targeted && !state.actors[2].targeted);
+        assert!(state.actors[1].targeted);
+        assert_eq!(state.actors[1].defended_by, [2]);
+
+        world.actors[2].combat.target = Some(u32::MAX);
+        world.actors[1].alive = false;
+        state.prepare(&mut world);
+        assert_eq!(state.actors.len(), 3);
+        assert!(!state.actors[1].targeted);
+        assert!(state.actors[1].defended_by.is_empty());
+    }
+
+    #[test]
+    fn prepared_living_matches_direct_reads_after_same_tick_transfers_and_casualties() {
+        let mut data = GameData::default();
+        for line in [vec![], vec![false, true], vec![true; usize::from(u16::MAX) + 3]] {
+            data.defs.push(crate::data::Def { health: 10., slot_morale_line: line, ..Default::default() });
+        }
+        let mut w = World::empty(data.into(), Default::default(), 1);
+        for slot in [None, Some(0), Some(1), Some(u16::MAX)] {
+            let actor = w.spawn_actor_no_overlaps(0, None, glam::Vec3::ZERO, 0.);
+            w.actors[actor as usize].slot = slot;
+        }
+        let mut st = CombatState::default();
+        for id in 0..3 {
+            w.orgs.push(crate::world::Organization {
+                id, def: id, kingdom: 0, members: vec![], hq: None, order: crate::world::Order::Idle,
+                anchor: glam::Vec2::ZERO, heading: 0., morale: 1., experience: 0., alive: true,
+            });
+        }
+        st.prepare(&mut w);
+        let check = |w: &mut World, st: &mut CombatState| {
+            st.prepare(w);
+            for o in &w.orgs {
+                assert_eq!(st.orgs[o.id as usize].living, living_members(w, o));
+            }
+        };
+        for o in &mut w.orgs {
+            o.members = vec![0, 1, 2, 3, 2, 4, u32::MAX];
+        }
+        check(&mut w, &mut st);
+        assert_eq!([st.orgs[0].living, st.orgs[1].living, st.orgs[2].living], [5, 2, 4]);
+        w.actors[1].alive = false;
+        w.actors[2].removed = true;
+        w.actors[3].slot = Some(1);
+        w.orgs[0].members.clear();
+        check(&mut w, &mut st);
+        w.actors[1].alive = true;
+        w.actors[2].removed = false;
+        w.actors[2].slot = None;
+        w.spawn_actor_no_overlaps(0, None, glam::Vec3::ZERO, 0.);
+        w.actors[4].slot = Some(1);
+        check(&mut w, &mut st);
+    }
+
+    #[test]
+    fn appending_rows_preserves_pending_corrections_across_bitset_boundaries() {
+        let mut rows = Rows::<ActorCombat>::default();
+        rows.grow_to(63);
+        assert!(rows.recheck.is_empty());
+        rows.recheck.push(0);
+        rows[5].targeted = true;
+        rows.grow_to(65);
+        rows.grow_to(128);
+        rows.grow_to(129);
+        assert_eq!(rows.recheck, [(1u64 << 5) | (1u64 << 63), u64::MAX, 1]);
+        rows.grow_to(12);
+        assert_eq!(rows.len(), 129);
+        assert!(rows[5].targeted);
+        rows.swap(0, 1);
+        rows.grow_to(130);
+        assert!(rows.recheck.is_empty());
+    }
+
+    #[test]
+    fn repeated_preparation_deduplicates_in_source_order_and_preserves_anchor_bits() {
+        let data = GameData { defs: vec![crate::data::Def::default()], ..Default::default() };
+        let mut world = World::empty(data.into(), Default::default(), 1);
+        for id in 0..96 {
+            world.orgs.push(crate::world::Organization {
+                id, def: 0, kingdom: 0, members: Vec::new(), hq: None, order: Order::Idle,
+                anchor: Vec2::ZERO, heading: 0., morale: 1., experience: 0., alive: true,
+            });
+        }
+        let mut st = CombatState::default();
+        st.prepare(&mut world);
+        for (i, s) in st.orgs.iter_mut().enumerate() {
+            for target in [0, 5, 0, 1, 0, 5] {
+                s.engage.push(EngageTarget { target: TargetRef::Org(target), priority: i as i32 });
+            }
+        }
+        for pass in 0..3 {
+            world.orgs[0].anchor.x = [0., -0., 0.][pass];
+            world.orgs[15].alive = pass != 1;
+            st.orgs[0].engaged_by.push(12345);
+            st.prepare(&mut world);
+            assert_eq!(st.orgs[0].position.x.to_bits(), world.orgs[0].anchor.x.to_bits());
+            for (i, s) in st.orgs.iter().enumerate() {
+                let expected: Vec<_> = world.orgs.iter().filter(|o| {
+                    o.alive && st.orgs[o.id as usize].engage.iter().any(|e| e.target == TargetRef::Org(i as OrgId))
+                }).map(|o| o.id).collect();
+                assert_eq!(s.engaged_by, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn tick_candidates_match_full_scans_after_removals_and_appended_actors() {
+        let data = GameData { defs: vec![crate::data::Def { health: 10., ..Default::default() }], ..Default::default() };
+        let mut world = World::empty(data.into(), Default::default(), 1);
+        world.spawn_actor_no_overlaps(0, None, glam::Vec3::ZERO, 0.);
+        let template = world.actors[0].clone();
+        world.actors.resize(5297, template.clone());
+        for (i, a) in world.actors.iter_mut().enumerate() {
+            a.id = i as ActorId;
+            a.removed = i % 5 != 0;
+            a.retained = i % 17 == 0;
+            a.alive = i % 7 != 0;
+        }
+        let mut slots = vec![0; world.actors.len()];
+        let mut targets = vec![0; slots.len().div_ceil(64)];
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        pool.install(|| assert!(scan_actor_links(&world.actors, &mut slots, &mut targets, &mut Vec::new())));
+        let candidates = TickActors::from_slots(&mut slots);
+        for pass in 0..4 {
+            world.actors[pass * 5].removed = true;
+            let mut born = template.clone();
+            born.id = world.actors.len() as ActorId;
+            world.actors.push(born);
+            let live = |&i: &usize| world.actors[i].alive && !world.actors[i].removed;
+            let on_map = |&i: &usize| world.actors[i].on_map();
+            let all = 0..world.actors.len();
+            assert!(candidates.indices(all.end).filter(live).eq(all.clone().filter(live)));
+            assert!(candidates.indices(all.end).filter(on_map).eq(all.filter(on_map)));
+        }
+    }
+
+    #[test]
+    fn reveal_masks_cover_unchanged_and_new_links_and_invalidate_on_bulk_writes() {
+        let data = GameData { defs: vec![crate::data::Def { health: 10., ..Default::default() }], ..Default::default() };
+        let mut world = World::empty(data.into(), Default::default(), 1);
+        for _ in 0..65 {
+            world.spawn_actor_no_overlaps(0, None, glam::Vec3::ZERO, 0.);
+        }
+        let mut st = CombatState::default();
+        let target = TargetRef::Actor(3);
+        st.actors[0].engage_target = Some(target);
+        st.actors[63].bombarding.push(BombardTarget { target, at: 0., timeout: 1. });
+        st.actors[64].defender.engaged.push((3, target));
+        st.prepare(&mut world);
+        st.prepare(&mut world);
+        let (dirty, bombard, engage) = st.actors.reveal_candidates().unwrap();
+        assert_eq!(dirty, &[0, 1]);
+        assert_eq!(bombard, &[1u64 << 63, 0]);
+        assert_eq!(engage, &[1, 0]);
+        st.actors[0].engage_target = None;
+        st.actors[5].engage_target = Some(target);
+        assert_eq!(st.actors.reveal_candidates().unwrap().0, &[33, 1]);
+        st.prepare(&mut world);
+        assert_eq!(st.actors.reveal_candidates().unwrap().2, &[32, 0]);
+        st.actors.swap(0, 5);
+        assert!(st.actors.reveal_candidates().is_none());
+    }
+
+    #[test]
+    fn direct_append_preserves_clean_links_and_initializes_only_the_new_row() {
+        let data = GameData { defs: vec![crate::data::Def { health: 10., ..Default::default() }], ..Default::default() };
+        let mut world = World::empty(data.into(), Default::default(), 1);
+        for _ in 0..64 {
+            world.spawn_actor_no_overlaps(0, None, glam::Vec3::ZERO, 0.);
+        }
+        let mut st = CombatState::default();
+        st.prepare(&mut world);
+        world.spawn_actor_no_overlaps(0, None, glam::Vec3::ZERO, 0.);
+        st.actors[5].targeted = true;
+        st.actors[64].defender.targets.push((0, Some(3)));
+        st.actors[64].defender.engaged.push((3, TargetRef::Actor(3)));
+        assert_eq!(st.actors.recheck, [1 << 5, 1]);
+        let mut reference = st.clone();
+        reference.actors.recheck.clear();
+        reference.prepare(&mut world);
+        st.prepare(&mut world);
+        assert_eq!(st.actors[3].defended_by, [64]);
+        for (got, want) in st.actors.iter().zip(reference.actors.iter()) {
+            assert_eq!(got.targeted, want.targeted);
+            assert_eq!(got.initialized, want.initialized);
+            assert_eq!(got.defended_by, want.defended_by);
+        }
+    }
+
+    #[test]
+    fn consuming_aim_preserves_clean_and_dirty_actor_links() {
+        let data = GameData { defs: vec![crate::data::Def { health: 10., ..Default::default() }], ..Default::default() };
+        let mut world = World::empty(data.into(), Default::default(), 1);
+        for _ in 0..65 {
+            world.spawn_actor_no_overlaps(0, None, glam::Vec3::ZERO, 0.);
+        }
+        let mut state = CombatState::default();
+        state.actors[0].pending_facing = Some((0.0, glam::Vec2::X));
+        state.prepare(&mut world);
+        state.actors[64].pending_facing = Some((1.0, glam::Vec2::Y));
+        state.actors[64].targeted = true;
+        assert_eq!(state.actors.recheck, [0, 1]);
+        for i in 0..=65 {
+            state.actors.clear_pending_facing(i);
+        }
+        assert_eq!(state.actors.len(), 65);
+        assert!(state.actors.iter().all(|row| row.pending_facing.is_none()));
+        assert_eq!(state.actors.recheck, [0, 1]);
+        state.prepare(&mut world);
+        assert!(!state.actors[64].targeted);
+    }
+
+    #[test]
+    fn large_actor_scans_match_direct_reads_after_growth_removal_and_reordering() {
+        let data = GameData { defs: vec![crate::data::Def { health: 10., ..Default::default() }], ..Default::default() };
+        let mut world = World::empty(data.into(), Default::default(), 1);
+        world.spawn_actor_no_overlaps(0, None, glam::Vec3::ZERO, 0.);
+        let template = world.actors[0].clone();
+        for workers in [1, 3, 8] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
+            let mut shards = Vec::new();
+            for (step, count) in [4095usize, 4096, 7165, 7165, 4311].into_iter().enumerate() {
+                world.actors.resize(count, template.clone());
+                for (i, a) in world.actors.iter_mut().enumerate() {
+                    a.id = i as ActorId;
+                    a.alive = (i + step) % 4 != 0;
+                    a.removed = (i + step) % 7 == 0;
+                    a.slot = (i % 3 != 0).then_some(i as u16);
+                    a.combat.target = match i % 6 {
+                        0 => Some(63),
+                        1 => Some(64),
+                        2 => Some(count as ActorId),
+                        3 => None,
+                        4 => Some(u32::MAX),
+                        _ => Some((count - i - 1) as ActorId),
+                    };
+                }
+                if step == 3 {
+                    world.actors.swap(71, count - 1);
+                }
+                let mut slots = vec![0; count];
+                let mut targets = vec![0; count.div_ceil(64)];
+                let dense = pool.install(|| scan_actor_links(&world.actors, &mut slots, &mut targets, &mut shards));
+                assert_eq!(dense, step != 3);
+                let mut expected = vec![false; count];
+                for (i, actor) in world.actors.iter().enumerate() {
+                    let live = actor.alive && !actor.removed;
+                    let slot = if live {
+                        actor.slot.map_or(NO_MEMBER_SLOT, u32::from)
+                    } else if actor.removed {
+                        REMOVED_MEMBER
+                    } else {
+                        DEAD_MEMBER
+                    };
+                    assert_eq!(slots[i], slot);
+                    if live && let Some(t) = actor.combat.target && let Some(hit) = expected.get_mut(t as usize) {
+                        *hit = true;
+                    }
+                }
+                for i in 0..targets.len() * 64 {
+                    let hit = (targets[i / 64] >> (i % 64)) & 1 != 0;
+                    assert_eq!(hit, expected.get(i).copied().unwrap_or(false), "workers {workers} step {step} target {i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_bombard_expiration_matches_full_sweep_across_deliveries() {
+        let data = GameData { defs: vec![crate::data::Def { health: 10., ..Default::default() }], ..Default::default() };
+        let mut world = World::empty(data.into(), Default::default(), 1);
+        for _ in 0..131 {
+            world.spawn_actor_no_overlaps(0, None, glam::Vec3::ZERO, 0.);
+        }
+        let mut st = CombatState::default();
+        st.prepare(&mut world);
+        let add = |state: &mut CombatState, from: ActorId, to: ActorId, timeout: f32| {
+            state.actors[from as usize].bombarding.push(BombardTarget { target: TargetRef::Actor(to), at: 0., timeout });
+            state.actors[to as usize].attacked_by.push(TargetRef::Actor(from));
+        };
+        let check = |world: &World, state: &mut CombatState| {
+            let mut full = state.clone();
+            full.actors.recheck.clear();
+            expire_bombard_targets(world, &mut full);
+            expire_bombard_targets(world, state);
+            for (a, b) in state.actors.iter().zip(full.actors.iter()) {
+                assert_eq!(a.bombarding, b.bombarding);
+                assert_eq!(a.attacked_by, b.attacked_by);
+            }
+        };
+        add(&mut st, 0, 130, 0.5);
+        add(&mut st, 63, 64, 1.);
+        add(&mut st, 64, 64, 2.);
+        add(&mut st, 130, 0, 3.);
+        for _ in 0..3 {
+            st.prepare(&mut world);
+        }
+        assert_eq!(st.actors.recheck, [0, 0, 0]);
+        assert_eq!(st.actors.bombard_sources, [1 | (1u64 << 63), 1, 4]);
+        world.time = 0.5;
+        check(&world, &mut st);
+        st.prepare(&mut world);
+        add(&mut st, 127, 0, 0.75);
+        world.actors[130].alive = false;
+        world.time = 1.;
+        check(&world, &mut st);
+        st.prepare(&mut world);
+        world.actors[64].removed = true;
+        check(&world, &mut st);
+        assert!(st.actors.iter().all(|r| r.bombarding.is_empty() && r.attacked_by.is_empty()));
+        st.prepare(&mut world);
+        assert_eq!(st.actors.bombard_sources, [0, 0, 0]);
+    }
+
+    #[test]
+    fn sharded_recharge_preserves_exact_timer_bits_and_same_tick_uses() {
+        let data = GameData { defs: vec![crate::data::Def { health: 10., ..Default::default() }], ..Default::default() };
+        let mut world = World::empty(data.into(), Default::default(), 1);
+        world.spawn_actor_no_overlaps(0, None, glam::Vec3::ZERO, 0.);
+        let template = world.actors[0].clone();
+        world.actors.resize(6151, template);
+        let timers = [0.0f32, -0.0, DT / 2., DT, 1.5, -5., f32::INFINITY, f32::NAN];
+        for (i, actor) in world.actors.iter_mut().enumerate() {
+            actor.id = i as ActorId;
+            actor.removed = i % 3 == 0;
+            actor.combat.recharge = timers.to_vec();
+            if i % 127 == 0 && i < 5000 {
+                world.combat.actors[i].recharge_tick = vec![0, 9, 8, 9, 9, 9, 8, 9];
+            }
+        }
+        world.clock.tick = 9;
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        pool.install(|| {
+            advance_recharge(&mut world);
+            advance_recharge(&mut world);
+        });
+        for (i, actor) in world.actors.iter().enumerate() {
+            for (w, &timer) in timers.iter().enumerate() {
+                let held = world.combat.actors.get(i).and_then(|s| s.recharge_tick.get(w)).copied() == Some(9);
+                let want = if held { timer } else { (timer - DT).max(0.) };
+                assert_eq!(actor.combat.recharge[w].to_bits(), want.to_bits(), "actor {i} weapon {w}");
+            }
+        }
+    }
+
+    #[test]
+    fn target_changes_match_source_scan_across_delivery_and_row_boundaries() {
+        let data = GameData { defs: vec![crate::data::Def { health: 10., ..Default::default() }], ..Default::default() };
+        let mut world = World::empty(data.into(), Default::default(), 1);
+        let mut state = CombatState::default();
+        for count in [63, 64, 65, 130] {
+            while world.actors.len() < count {
+                world.spawn_actor_no_overlaps(0, None, glam::Vec3::ZERO, 0.);
+            }
+            for step in 0..12 {
+                for (i, a) in world.actors.iter_mut().enumerate() {
+                    a.alive = (i + step) % 7 != 0;
+                    a.removed = (i + step) % 11 == 0;
+                    a.combat.target = match i % 5 {
+                        0 => None,
+                        1 => Some(64),
+                        2 => Some(u32::MAX),
+                        _ => Some(((i * 19 + step) % (count + 2)) as ActorId),
+                    };
+                }
+                if step > 0 {
+                    let changed = (step * 17) % count;
+                    let flag = state.actors[changed].targeted;
+                    state.actors[changed].targeted = !flag;
+                }
+                for _ in 0..2 {
+                    state.prepare(&mut world);
+                    for (id, row) in state.actors.iter().enumerate() {
+                        let expected = world.actors.iter().any(|a| a.alive && !a.removed && a.combat.target == Some(id as ActorId));
+                        assert_eq!(row.targeted, expected, "count {count} step {step} target {id}");
+                    }
+                    assert!(state.actors.recheck.iter().all(|&bits| bits == 0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dirty_actor_links_match_full_refresh_after_mutation_and_growth() {
+        let data = GameData { defs: vec![crate::data::Def { health: 10., ..Default::default() }], ..Default::default() };
+        let mut world = World::empty(data.into(), Default::default(), 1);
+        for _ in 0..131 {
+            world.spawn_actor_no_overlaps(0, None, glam::Vec3::ZERO, 0.);
+        }
+        let mut state = CombatState::default();
+        state.prepare(&mut world);
+        assert_eq!(state.actors.recheck, [0, 0, 0]);
+        for i in [130, 0, 64, 63] {
+            let d = &mut state.actors[i].defender;
+            d.targets.push((0, Some(65)));
+            d.engaged.push((65, TargetRef::Actor(65)));
+        }
+        let check = |state: &mut CombatState, world: &mut World| {
+            let mut full = state.clone();
+            full.actors.recheck.clear();
+            full.prepare(world);
+            state.prepare(world);
+            assert_eq!(state.actors.len(), full.actors.len());
+            for (a, b) in state.actors.iter().zip(full.actors.iter()) {
+                assert_eq!(a.targeted, b.targeted);
+                assert_eq!(a.defended_by, b.defended_by);
+                assert_eq!(a.initialized, b.initialized);
+            }
+        };
+        world.actors[2].combat.target = Some(64);
+        world.actors[3].combat.target = Some(131); // deliberately in the last word's padding
+        check(&mut state, &mut world);
+        assert_eq!(state.actors[65].defended_by, [0, 63, 64, 130]);
+        // World-side targets, deaths and transfers need no combat-row write.
+        world.actors[2].combat.target = Some(80);
+        world.actors[65].alive = false;
+        check(&mut state, &mut world);
+        assert!(!state.actors[64].targeted);
+        assert!(state.actors[80].targeted);
+        assert!(state.actors[65].defended_by.is_empty());
+        world.actors[65].alive = true;
+        state.actors.row_mut(64).unwrap().defender.engaged.clear();
+        state.actors[63].defender.targets.clear();
+        check(&mut state, &mut world);
+        assert_eq!(state.actors[65].defended_by, [0, 130]);
+        state.actors.get_mut(12).unwrap().targeted = true;
+        assert!(state.actors.recheck.is_empty());
+        check(&mut state, &mut world);
+        assert!(!state.actors[12].targeted);
+        state.actors[128] = ActorCombat::default();
+        check(&mut state, &mut world);
+        assert!(state.actors[128].initialized);
+        world.spawn_actor_no_overlaps(0, None, glam::Vec3::ZERO, 0.);
+        check(&mut state, &mut world);
+        assert!(state.actors[131].targeted);
+        state.actors[190].defender.engaged.push((65, TargetRef::Actor(65)));
+        assert!(state.actors.recheck.is_empty());
+        check(&mut state, &mut world);
+        assert!(state.actors.recheck.is_empty());
+    }
+
+    #[test]
+    fn dirty_links_survive_org_revival_self_links_and_reordered_actor_records() {
+        let data = GameData { defs: vec![crate::data::Def { health: 10., ..Default::default() }], ..Default::default() };
+        let mut world = World::empty(data.into(), Default::default(), 1);
+        for _ in 0..64 {
+            world.spawn_actor_no_overlaps(0, None, glam::Vec3::ZERO, 0.);
+        }
+        world.actors[1].org = Some(0);
+        world.orgs.push(crate::world::Organization {
+            id: 0, def: 0, kingdom: 0, members: vec![1], hq: None, order: crate::world::Order::Idle,
+            anchor: glam::Vec2::X, heading: 0., morale: 1., experience: 0., alive: true,
+        });
+        let mut state = CombatState::default();
+        state.prepare(&mut world);
+        for i in [63, 0] {
+            let d = &mut state.actors[i].defender;
+            d.targets = vec![(0, Some(1)), (1, Some(1)), (2, Some(63))];
+            d.engaged = vec![(1, TargetRef::Org(0)), (1, TargetRef::Org(0)), (63, TargetRef::Actor(63))];
+        }
+        // Neither the defenders nor their target slots change between calls.
+        // Duplicates and source order matter when an organization revives.
+        for alive in [true, false, true, true] {
+            world.orgs[0].alive = alive;
+            state.prepare(&mut world);
+            if alive {
+                assert_eq!(state.orgs[0].defended_by, [0, 0, 63, 63]);
+            } else {
+                assert!(state.orgs[0].defended_by.is_empty());
+            }
+            assert_eq!(state.actors[63].defended_by, [0, 63]);
+            assert_eq!(state.actors.recheck, [1 | (1u64 << 63)]);
+        }
+        world.actors.swap(0, 63);
+        state.prepare(&mut world);
+        assert!(state.actors.recheck.is_empty());
+        assert_eq!(state.orgs[0].defended_by, [0, 0, 63, 63]);
+        world.actors.swap(0, 63);
+        state.prepare(&mut world);
+        assert_eq!(state.actors.recheck, [1 | (1u64 << 63)]);
+        assert_eq!(state.actors[63].defended_by, [0, 63]);
+    }
+
+    #[test]
+    fn prepare_keeps_defender_rows_created_before_the_actor() {
+        let def = crate::data::Def { health: 10., ..Default::default() };
+        let data = GameData { defs: vec![def], ..Default::default() };
+        let mut world = World::empty(data.into(), Default::default(), 1);
+        world.spawn_actor_no_overlaps(0, None, glam::Vec3::ZERO, 0.);
+        let mut state = CombatState::default();
+        state.actors[2].defender.targets.push((0, Some(0)));
+        state.actors[2].defender.engaged.push((0, TargetRef::Actor(0)));
+        state.prepare(&mut world);
+        assert_eq!(state.actors[0].defended_by, [2]);
+    }
+
+    #[test]
     fn replacing_engage_list_updates_only_changed_reverse_links() {
         let mut state = CombatState::default();
         state.orgs.resize_with(4, OrgCombat::default);
@@ -3117,16 +4094,78 @@ pub(crate) fn member_record(world: &mut World, st: &mut CombatState, m: ActorId,
 /// an action. 52D820 checks the full performer list while waiting.
 pub(crate) fn better_ability(world: &World, id: ActorId, weapon: usize, exclude_mask: bool) -> bool {
     let def = world.data.def(world.actors[id as usize].def);
-    let bonus = [def.performer_move_bonus, def.performer_use_bonus, def.performer_wait_bonus].map(|v| aa_body::F32(v.to_bits()));
-    let value = |w: &Weapon| -> Option<f32> {
-        let f = |v: f32| aa_body::F32(v.to_bits());
-        let weights = aa_combat::weights::Weights { priority: f(w.priority), factors: [f(w.move_weight), f(w.use_weight), f(w.wait_weight)], bonuses: [f(w.move_bonus), f(w.use_bonus), f(w.wait_bonus)] };
-        let v = aa_combat::weights::maximum(weights, bonus, aa_numeric::Precision::Double53).ok()?;
-        Some(f32::from_bits(v.store_f32().ok()?))
-    };
+    // The active weapon cannot beat itself. Most members have only one.
+    if def.weapons.len() <= 1 {
+        return false;
+    }
     let Some(active) = def.weapons.get(weapon) else { return false };
-    let Some(mine) = value(active) else { return false };
-    def.weapons.iter().filter(|w| !w.defender && (!exclude_mask || w.targets_required != active.targets_required || w.targets_forbidden != active.targets_forbidden)).filter_map(value).any(|v| v > mine)
+    let mut alternatives = def.weapons.iter().enumerate().filter(|(i, w)| {
+        *i != weapon && !w.defender && (!exclude_mask
+            || w.targets_required != active.targets_required || w.targets_forbidden != active.targets_forbidden)
+    }).map(|(_, w)| w);
+    let Some(first) = alternatives.next() else { return false };
+    let bonus = [def.performer_move_bonus, def.performer_use_bonus, def.performer_wait_bonus];
+    let Some(mine) = ability_maximum_pc53(active, bonus) else { return false };
+    std::iter::once(first).chain(alternatives)
+        .filter_map(|w| ability_maximum_pc53(w, bonus))
+        .any(|v| v > mine)
+}
+
+// The three factors are binary32 inputs. The product and ordered additions
+// stay inside the binary64 exponent range. Move and use are stored before
+// the comparison, while the wait score keeps full precision.
+fn ability_maximum_pc53(w: &Weapon, bonus: [f32; 3]) -> Option<f32> {
+    use aa_numeric::pc53::store;
+    let branch = |factor: f32, global: f32, local: f32| {
+        f64::from(factor) * f64::from(w.priority) + f64::from(global) + f64::from(local)
+    };
+    let using = f64::from(store(branch(w.use_weight, bonus[1], w.use_bonus))?);
+    let waiting = branch(w.wait_weight, bonus[2], w.wait_bonus);
+    if !waiting.is_finite() {
+        return None;
+    }
+    let moving = f64::from(store(branch(w.move_weight, bonus[0], w.move_bonus))?);
+    let best = if waiting > moving { waiting } else { moving };
+    store(if using > best { using } else { best })
+}
+
+#[test]
+fn ability_scores_match_original_stores_and_exclusions() {
+    let mut seed = 16565u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        f32::from_bits(seed)
+    };
+    let f = |v: f32| aa_body::F32(v.to_bits());
+    for _ in 0..1024 {
+        let w = Weapon {
+            priority: next(), move_weight: next(), use_weight: next(), wait_weight: next(),
+            move_bonus: next(), use_bonus: next(), wait_bonus: next(), ..Default::default()
+        };
+        let bonus = [next(), next(), next()];
+        let weights = aa_combat::weights::Weights {
+            priority: f(w.priority),
+            factors: [w.move_weight, w.use_weight, w.wait_weight].map(f),
+            bonuses: [w.move_bonus, w.use_bonus, w.wait_bonus].map(f),
+        };
+        let expected = aa_combat::weights::maximum(weights, bonus.map(f), aa_numeric::Precision::Double53)
+            .ok().and_then(|v| v.store_f32().ok());
+        assert_eq!(ability_maximum_pc53(&w, bonus).map(f32::to_bits), expected);
+    }
+    let weapon = |priority, targets_required, defender| Weapon {
+        priority, targets_required, defender, use_weight: 1., ..Default::default()
+    };
+    let mut data = GameData::default();
+    data.defs.push(crate::data::Def {
+        weapons: vec![weapon(1., 1, false), weapon(2., 1, false), weapon(3., 2, true)],
+        ..Default::default()
+    });
+    let mut world = World::empty(data.into(), Default::default(), 1);
+    let id = world.spawn_actor(0, None, glam::Vec3::ZERO, 0.);
+    assert!(!better_ability(&world, id, 0, true));
+    assert!(better_ability(&world, id, 0, false));
+    assert!(!better_ability(&world, id, 1, false));
+    assert!(!better_ability(&world, id, 9, false));
 }
 
 /// Element Mind virtual `+0x1AC` `0x537530`.
@@ -3303,31 +4342,110 @@ pub(crate) fn behavior(world: &World, st: &CombatState, org: OrgId) -> (bool, bo
     }
 }
 
-/// `577FD0` Organization `+AC`: the ZOC's radius, ActorData `+2FC` through the
-/// CONTROL_RANGE multiply of its modifiers (`45D4C0` -> `501520`). In the shipped
-/// data those are the states': mind_guarding +25%, mind_exhausted -25%.
-pub(crate) fn control_radius(world: &World, st: &CombatState, org: OrgId) -> f32 {
-    let s = &st.orgs[org as usize];
+/// A shared set of definitions cannot change in place while the weak
+/// reference exists. A copy-on-write edit gets a new address, including
+/// edits before the next prepare. Unique, editable worlds use direct reads.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SharedModifiers {
+    source: std::sync::Weak<GameData>,
+    factor: [f32; 4],
+    efficiencies: Arc<[Vec<Option<f32>>]>,
+}
+
+impl SharedModifiers {
+    pub(crate) fn formation_efficiency(&self, world: &World, def: DefId, formation: usize) -> Option<f32> {
+        if self.source.as_ptr() == Arc::as_ptr(&world.data) {
+            return self.efficiencies[def as usize].get(formation).copied().flatten();
+        }
+        let name = &world.data.def(def).formations.get(formation)?.id;
+        crate::morale::formation_efficiency_from_data(&world.data, name)
+    }
+
+    fn new(data: &Arc<GameData>) -> Self {
+        Self {
+            source: Arc::downgrade(data),
+            factor: std::array::from_fn(|i| control_factor(data, i & 1 != 0, i & 2 != 0)),
+            efficiencies: data.defs.iter().map(|def| {
+                def.formations.iter().map(|f| crate::morale::formation_efficiency_from_data(data, &f.id)).collect()
+            }).collect(),
+        }
+    }
+}
+
+fn control_factor(data: &GameData, guarding: bool, exhausted: bool) -> f32 {
     let mut sum = 0.0f32;
     let mut state = |id: &str| {
-        let Some(def) = world.data.actor_states.get(id) else { return };
-        for p in def.properties.iter().filter_map(|p| world.data.property(p)) {
+        let Some(def) = data.actor_states.get(id) else { return };
+        for p in def.properties.iter().filter_map(|p| data.property(p)) {
             for m in p.modifiers.iter().filter(|m| m.kind.eq_ignore_ascii_case("MULTIPLY") && m.attribute.as_deref().is_some_and(|a| a.eq_ignore_ascii_case("CONTROL_RANGE"))) {
                 sum += m.amount;
             }
         }
     };
-    if crate::orders::guarding(world, org)
-        && crate::movement::org_guard_actor_state(world, org) == crate::movement::GuardActorState::Guarding
-        && s.auto_order.is_none()
-    {
+    // Sum in property order even when both states are active. Adding
+    // independently rounded totals could change the last bit.
+    if guarding {
         state("mind_guarding");
     }
-    if s.exhausted {
+    if exhausted {
         state("mind_exhausted");
     }
-    let clamp = world.data.rule_ci("ModifierAttributeClampMultiply").unwrap_or(0.05);
-    world.data.def(world.orgs[org as usize].def).control_range * (1.0 + sum).max(clamp)
+    let clamp = data.rule_ci("ModifierAttributeClampMultiply").unwrap_or(0.05);
+    (1.0 + sum).max(clamp)
+}
+
+/// `577FD0` Organization `+AC`: the ZOC's radius, ActorData `+2FC` through the
+/// CONTROL_RANGE multiply of its modifiers (`45D4C0` -> `501520`). In the shipped
+/// data those are the states': mind_guarding +25%, mind_exhausted -25%.
+pub(crate) fn control_radius(world: &World, st: &CombatState, org: OrgId) -> f32 {
+    let s = &st.orgs[org as usize];
+    let guarding = crate::orders::guarding(world, org)
+        && crate::movement::org_guard_actor_state(world, org) == crate::movement::GuardActorState::Guarding
+        && s.auto_order.is_none();
+    let ranges = &st.shared_modifiers;
+    let factor = if ranges.source.as_ptr() == Arc::as_ptr(&world.data) {
+        ranges.factor[usize::from(guarding) | (usize::from(s.exhausted) << 1)]
+    } else {
+        control_factor(&world.data, guarding, s.exhausted)
+    };
+    world.data.def(world.orgs[org as usize].def).control_range * factor
+}
+
+#[test]
+fn control_radius_keeps_live_states_and_order_across_definition_changes() {
+    use crate::data::{ActorStateDef, Def, Modifier, PropertyDef};
+    let mut data = GameData { defs: vec![Def { control_range: 8., ..Default::default() }], ..Default::default() };
+    for (name, amounts) in [("mind_guarding", vec![1.0]), ("mind_exhausted", vec![16_777_216., -16_777_216.])] {
+        data.actor_states.insert(name.into(), ActorStateDef { properties: vec![name.into()], ..Default::default() });
+        data.properties.insert(name.into(), PropertyDef {
+            modifiers: amounts.into_iter().map(|amount| Modifier {
+                kind: "MULTIPLY".into(), attribute: Some("CONTROL_RANGE".into()), amount, ..Default::default()
+            }).collect(),
+            ..Default::default()
+        });
+    }
+    let shared = Arc::new(data);
+    let mut w = World::empty(shared.clone(), Default::default(), 1);
+    w.orgs.push(crate::world::Organization {
+        id: 0, def: 0, kingdom: 0, members: vec![], hq: None, order: crate::world::Order::Idle,
+        anchor: glam::Vec2::ZERO, heading: 0., morale: 1., experience: 0., alive: true,
+    });
+    let mut st = CombatState::default();
+    st.definition_tables(&w);
+    assert_eq!(st.shared_modifiers.source.as_ptr(), Arc::as_ptr(&shared));
+    assert_eq!(control_radius(&w, &st, 0), 8.);
+    w.orders.orgs.insert(0, crate::orders::MindState::Guard);
+    w.books.org_mut(0).guard_actor_state = Some(crate::movement::GuardActorState::Guarding);
+    assert_eq!(control_radius(&w, &st, 0), 16.);
+    st.orgs[0].exhausted = true;
+    assert_eq!(control_radius(&w, &st, 0), 8.);
+    st.orgs[0].exhausted = false;
+    Arc::make_mut(&mut w.data).properties.get_mut("mind_guarding").unwrap().modifiers[0].amount = -0.5;
+    assert_eq!(control_radius(&w, &st, 0), 4.);
+    let other = w.data.clone();
+    st.definition_tables(&w);
+    assert_eq!(st.shared_modifiers.source.as_ptr(), Arc::as_ptr(&other));
+    assert_eq!(control_radius(&w, &st, 0), 4.);
 }
 
 /// `57CD70` for the member an unpack replaces (`4D5EA0` -> `4F6760` destroys the
@@ -3372,13 +4490,56 @@ pub(crate) fn advance_recharge(world: &mut World) {
         return;
     }
     world.combat.recharge_updated = Some(tick);
-    for (id, actor) in world.actors.iter_mut().enumerate() {
-        let state = world.combat.actors.get(id);
-        for (w, left) in actor.combat.recharge.iter_mut().enumerate() {
-            if state.and_then(|s| s.recharge_tick.get(w)).copied() != Some(tick) {
-                *left = (*left - DT).max(0.0);
+    let states = &world.combat.actors;
+    let advance = |start: usize, actors: &mut [crate::world::Actor]| {
+        for (i, actor) in actors.iter_mut().enumerate() {
+            for (w, left) in actor.combat.recharge.iter_mut().enumerate() {
+                // Positive zero is already the stored result. Negative
+                // zero and non-finite values still take the original path.
+                if left.to_bits() != 0 && states.get(start + i).and_then(|s| s.recharge_tick.get(w)).copied() != Some(tick) {
+                    *left = (*left - DT).max(0.0);
+                }
             }
         }
+    };
+    let chunk = actor_chunk_size(world.actors.len());
+    if chunk == world.actors.len() {
+        advance(0, &mut world.actors);
+    } else {
+        let (first, rest) = world.actors.split_at_mut(chunk);
+        rayon::in_place_scope(|scope| {
+            for (i, part) in rest.chunks_mut(chunk).enumerate() {
+                scope.spawn(move |_| advance((i + 1) * chunk, part));
+            }
+            advance(0, first);
+        });
+    }
+}
+
+/// Reuse the slot results of the full, parallel preparation. The four
+/// ordered combat passes all reject removed actors. Slots cannot be
+/// resurrected or reordered inside tick, but earlier callbacks can append
+/// actors. Include the current tail at the beginning of each pass.
+#[derive(Default)]
+struct TickActors<'a> {
+    scanned: usize,
+    present: &'a [ActorId],
+}
+
+impl TickActors<'_> {
+    fn from_slots(slots: &mut [u32]) -> TickActors<'_> {
+        let mut count = 0;
+        for i in 0..slots.len() {
+            if slots[i] != REMOVED_MEMBER {
+                slots[count] = i as ActorId;
+                count += 1;
+            }
+        }
+        TickActors { scanned: slots.len(), present: &slots[..count] }
+    }
+
+    fn indices(&self, len: usize) -> impl Iterator<Item = usize> + '_ {
+        self.present.iter().map(|&i| i as usize).chain(self.scanned..len)
     }
 }
 
@@ -3387,17 +4548,23 @@ pub fn tick(world: &mut World) {
     advance_recharge(world);
     let mut st = std::mem::take(&mut world.combat);
     st.prepare(world);
+    // Slots are scratch after living counts have been published. Hold
+    // them locally so nested prepare calls cannot alter this iteration.
+    let mut slots = std::mem::take(&mut st.member_slots);
+    let actors = TickActors::from_slots(&mut slots);
     expire_bombard_targets(world, &mut st);
-    queue_other_deaths(world, &mut st);
-    st.grid.build(world);
+    queue_other_deaths_and_capture_grid(world, &mut st, &actors);
     for id in 0..world.orgs.len() as OrgId {
         org_think(world, &mut st, id);
     }
     world.orders.move_onto.clear();
-    lone_think(world, &mut st);
-    fire(world, &mut st);
+    lone_think(world, &mut st, &actors);
+    fire(world, &mut st, &actors);
     process_deaths(world, &mut st);
-    corpses(world, &mut st);
+    corpses(world, &mut st, &actors);
+    if slots.capacity() >= st.member_slots.capacity() {
+        st.member_slots = slots;
+    }
     world.combat = st;
 }
 
@@ -3409,9 +4576,7 @@ pub(crate) fn script_kill(world: &mut World, actor: ActorId) {
     let i = actor as usize;
     world.actors[i].health = 0.0;
     let st = &mut world.combat;
-    if st.actors.len() <= i {
-        st.actors.resize_with(i + 1, ActorCombat::default);
-    }
+    st.actors.grow_to(i + 1);
     if !st.actors[i].queued_death {
         st.actors[i].queued_death = true;
         st.deaths.push(actor);
@@ -3422,9 +4587,7 @@ pub(crate) fn script_kill(world: &mut World, actor: ActorId) {
 pub fn aid_kill(world: &mut World, actor: ActorId, by: ActorId) {
     let now = world.time;
     let i = actor as usize;
-    if world.combat.actors.len() <= i {
-        world.combat.actors.resize_with(i + 1, ActorCombat::default);
-    }
+    world.combat.actors.grow_to(i + 1);
     world.combat.actors[i].last_hit = Some((by, now));
     world.combat.actors[i].recent_attacker = Some((by, now));
     if let Some(o) = world.actors[i].org
@@ -3454,9 +4617,16 @@ pub(crate) fn credited(world: &World, record: Option<(ActorId, f32)>) -> Option<
 /// Leave the last hit and its original timestamp for BeginDeath's hostility
 /// and KillCreditTimeout checks. Kingdom and periodic damage handle their
 /// own records before queuing the death.
-fn queue_other_deaths(world: &mut World, st: &mut CombatState) {
-    for id in 0..world.actors.len() {
+fn queue_other_deaths_and_capture_grid(world: &mut World, st: &mut CombatState, actors: &TickActors<'_>) {
+    // This pass changes health and the death queue only. Capture the
+    // pre-Think actor positions here to avoid a second world traversal.
+    st.grid.positions.clear();
+    st.grid.pending = true;
+    for id in actors.indices(world.actors.len()) {
         let a = &world.actors[id];
+        if indexed(a) {
+            st.grid.positions.push((a.id, a.pos.truncate()));
+        }
         if !a.alive || a.removed || a.health > 0.0 || st.actors[id].queued_death {
             continue;
         }
@@ -3533,9 +4703,9 @@ fn org_think(world: &mut World, st: &mut CombatState, id: OrgId) {
 /// Actors with weapons outside an organization (bunkers, defended
 /// buildings): their own target within their weapon range, or the target of
 /// an explicit actor attack order.
-fn lone_think(world: &mut World, st: &mut CombatState) {
+fn lone_think(world: &mut World, st: &mut CombatState, actors: &TickActors<'_>) {
     let now = world.time;
-    for id in 0..world.actors.len() as ActorId {
+    for id in actors.indices(world.actors.len()).map(|i| i as ActorId) {
         let a = &world.actors[id as usize];
         if !a.alive || a.removed || a.org.is_some() || a.kingdom.is_none() || st.actors[id as usize].queued_death {
             continue;
@@ -3549,9 +4719,8 @@ fn lone_think(world: &mut World, st: &mut CombatState) {
         if tasks::lone_think(world, st, id) {
             continue;
         }
-        let data = world.data.clone();
         let a = &world.actors[id as usize];
-        let def = data.def(a.def);
+        let def = world.data.def(a.def);
         // The Defender's abilities have their own list and Tick (`defender`).
         if !def.weapons.iter().any(|w| !w.defender) || matches!(def.class, Some(DefClass::Truck)) {
             continue;
@@ -3590,7 +4759,7 @@ fn lone_think(world: &mut World, st: &mut CombatState) {
 }
 
 /// Performer start (one ability at a time) and hits.
-fn fire(world: &mut World, st: &mut CombatState) {
+fn fire(world: &mut World, st: &mut CombatState, actors: &TickActors<'_>) {
     let now = world.time;
     let data = world.data.clone();
     // Synthetic abilities may specify a flight time without a projectile
@@ -3600,7 +4769,7 @@ fn fire(world: &mut World, st: &mut CombatState) {
             advance_projectile(world, st, i, DT);
         }
     }
-    for id in 0..world.actors.len() {
+    for id in actors.indices(world.actors.len()) {
         let a = &world.actors[id];
         if !a.alive || a.removed || st.actors[id].queued_death {
             continue;
@@ -3608,7 +4777,9 @@ fn fire(world: &mut World, st: &mut CombatState) {
         // 57EF00 runs on the Performer's own queue entry. Only settle
         // interpolation here for actors without an active turret update.
         if !turrets_pending(&st.actors[id]) {
-            for s in &mut st.actors[id].turrets {
+            // Interpolation does not change any actor or defender links.
+            st.actors.grow_to(id + 1);
+            for s in &mut st.actors.rows[id].turrets {
                 s.prev = s.yaw;
             }
         }
@@ -3729,21 +4900,21 @@ fn turret_in_arc(t: &crate::data::TurretDef, pos: Vec2, facing: f32, point: Vec2
 
 /// What `57DEE0`, `57E730` and `57EF00` read of the world and the owner: its turrets
 /// (index 0 alone for one turn or aim) and, for `4C76E0`, the facing angle.
-struct TurretHost {
+struct TurretHost<'a> {
     time: f32,
     pos: Vec2,
     facing: Vec2,
     facing_angle: f32,
-    turrets: Vec<crate::data::TurretDef>,
+    turrets: &'a [crate::data::TurretDef],
 }
 
-impl TurretHost {
-    fn new(time: f32, pos: Vec2, facing: Vec2, t: &crate::data::TurretDef) -> Self {
-        Self { time, pos, facing, facing_angle: 0.0, turrets: vec![t.clone()] }
+impl<'a> TurretHost<'a> {
+    fn new(time: f32, pos: Vec2, facing: Vec2, t: &'a crate::data::TurretDef) -> Self {
+        Self { time, pos, facing, facing_angle: 0.0, turrets: std::slice::from_ref(t) }
     }
 }
 
-impl aa_combat::turret::TurnWorld for TurretHost {
+impl aa_combat::turret::TurnWorld for TurretHost<'_> {
     fn time(&self) -> aa_combat::Result<aa_body::F32> {
         Ok(aa_body::F32(self.time.to_bits()))
     }
@@ -3865,7 +5036,7 @@ fn turret_aim(world: &World, st: &mut CombatState, id: usize, i: usize, t: &crat
     let pos = a.pos.truncate();
     // `0x57E872`: GWorld + 0xE0 (begin of current tick).
     let now = f32::from_bits(world.clock.begin.0);
-    let Some(c) = st.actors.get_mut(id) else { return true };
+    let Some(c) = st.actors.row_mut(id) else { return true };
     // 0x57E8A3: +0x5C goes on, 0x50AC00(1): one getter when the world is back.
     if t.can_reset && !turrets_pending(c) {
         c.turret_draws.push("queue 0 from 57e8a3");
@@ -3892,7 +5063,7 @@ pub(crate) fn turrets_pending(c: &ActorCombat) -> bool {
 
 /// Finish 0x57E8A3 immediately after the immutable borrow in `turret_aim`.
 pub(crate) fn turret_draws(world: &mut World, st: &mut CombatState, id: usize) {
-    if let Some(c) = st.actors.get_mut(id)
+    if let Some(c) = st.actors.row_mut(id)
         && !c.turret_draws.is_empty()
     {
         for site in std::mem::take(&mut c.turret_draws) {
@@ -3943,7 +5114,7 @@ pub(crate) fn other_turrets_aim(world: &mut World, st: &mut CombatState, id: Act
             continue;
         }
         let pending = turrets_pending(&st.actors[i]);
-        let Some(s) = st.actors.get_mut(i).and_then(|c| c.turrets.get_mut(ti)) else { continue };
+        let Some(s) = st.actors.row_mut(i).and_then(|c| c.turrets.get_mut(ti)) else { continue };
         s.aim = Some(point);
         s.active = true;
         if !pending {
@@ -3960,7 +5131,7 @@ pub(crate) fn other_turrets_aim(world: &mut World, st: &mut CombatState, id: Act
 /// busy. A turret that may not reset is not serviced here; its pending aim stays.
 fn turret_reset_tick(world: &World, st: &mut CombatState, id: usize) {
     let def = world.data.def(world.actors[id].def);
-    let Some(c) = st.actors.get_mut(id) else { return };
+    let Some(c) = st.actors.row_mut(id) else { return };
     if !turrets_pending(c) {
         return;
     }
@@ -3972,7 +5143,7 @@ fn turret_reset_tick(world: &World, st: &mut CombatState, id: usize) {
         pos: a.pos.truncate(),
         facing: Vec2::new(math::cos(a.facing), math::sin(a.facing)),
         facing_angle: a.facing,
-        turrets: def.turrets[..count].to_vec(),
+        turrets: &def.turrets[..count],
     };
     let mut record = turret_records(&c.turrets[..count]);
     if aa_combat::turret::reset_update(&mut record, &mut host, aa_numeric::Precision::Double53).is_err() {
@@ -4035,7 +5206,7 @@ fn advance_projectile(world: &mut World, st: &mut CombatState, i: usize, elapsed
             st.prepare(world);
         }
         if world.data.def(world.actors[p.shooter as usize].def).weapons[p.weapon].area > 0.0 {
-            st.grid.build(world);
+            st.grid.prepare_area_fallback(world);
         }
     }
     // 580660 -> 4C8F20 converts a dead, still resolved actor to a location
@@ -4266,7 +5437,7 @@ fn bombard_expired(at: f32, timeout: f32, now: f32) -> bool {
 fn prune_bombards(st: &mut CombatState, source: TargetRef, remove: impl Fn(&BombardTarget) -> bool) {
     let contacts = match source {
         TargetRef::Org(o) => st.orgs.get_mut(o as usize).map(|s| &mut s.bombarding),
-        TargetRef::Actor(a) => st.actors.get_mut(a as usize).map(|s| &mut s.bombarding),
+        TargetRef::Actor(a) => st.actors.rows.get_mut(a as usize).map(|s| &mut s.bombarding),
     };
     let Some(contacts) = contacts else { return };
     let mut over = Vec::new();
@@ -4278,10 +5449,13 @@ fn prune_bombards(st: &mut CombatState, source: TargetRef, remove: impl Fn(&Bomb
             true
         }
     });
+    if !over.is_empty() && contacts.is_empty() && let TargetRef::Actor(id) = source {
+        st.actors.mark_row(id as usize);
+    }
     for recipient in over {
         let list = match recipient {
             TargetRef::Org(o) => st.orgs.get_mut(o as usize).map(|x| &mut x.attacked_by),
-            TargetRef::Actor(a) => st.actors.get_mut(a as usize).map(|x| &mut x.attacked_by),
+            TargetRef::Actor(a) => st.actors.row_mut(a as usize).map(|x| &mut x.attacked_by),
         };
         if let Some(list) = list
             && let Some(i) = list.iter().position(|v| *v == source)
@@ -4324,9 +5498,25 @@ fn expire_bombard_targets(world: &World, st: &mut CombatState) {
             dead || gone || (timed && bombard_expired(e.at, e.timeout, world.time))
         });
     };
-    for i in 0..st.actors.len() {
-        if !st.actors[i].bombarding.is_empty() {
-            sweep(st, TargetRef::Actor(i as ActorId));
+    // Include known sources and possible new contacts from direct writes
+    // after the last preparation, preserving ascending source order.
+    // Removing a reciprocal link can only add an extra row to check.
+    if st.actors.recheck.is_empty() {
+        for i in 0..st.actors.len() {
+            if !st.actors[i].bombarding.is_empty() {
+                sweep(st, TargetRef::Actor(i as ActorId));
+            }
+        }
+    } else {
+        for block in 0..st.actors.recheck.len() {
+            let mut bits = st.actors.recheck[block] | st.actors.bombard_sources.get(block).copied().unwrap_or(0);
+            while bits != 0 {
+                let i = 64 * block + bits.trailing_zeros() as usize;
+                if !st.actors[i].bombarding.is_empty() {
+                    sweep(st, TargetRef::Actor(i as ActorId));
+                }
+                bits &= bits - 1;
+            }
         }
     }
     for i in 0..st.orgs.len() {
@@ -4540,9 +5730,7 @@ pub(crate) fn damage_from_kingdom(world: &mut World, st: &mut CombatState, kingd
     }
     let new_health = (world.actors[i].health - amount).max(0.0);
     let dead = new_health <= 0.0;
-    if st.actors.len() <= i {
-        st.actors.resize_with(i + 1, ActorCombat::default);
-    }
+    st.actors.grow_to(i + 1);
     st.actors[i].last_hit = None;
     st.actors[i].kingdom_hit_at = Some(world.time);
     st.actors[i].last_damage = Some((amount, damage_type));
@@ -4564,9 +5752,7 @@ pub(crate) fn periodic_damage(world: &mut World, st: &mut CombatState, target: A
     let new_health = (world.actors[i].health - amount).max(0.0);
     let dead = new_health <= 0.0;
     crate::movement::set_actor_health_and_siege(world, st, target, new_health, None);
-    if st.actors.len() <= i {
-        st.actors.resize_with(i + 1, ActorCombat::default);
-    }
+    st.actors.grow_to(i + 1);
     st.actors[i].last_hit = None;
     st.actors[i].kingdom_hit_at = None;
     st.actors[i].last_damage = Some((amount, Some(damage_type)));
@@ -4585,9 +5771,7 @@ pub(crate) fn inherit_level_health(world: &mut World, member: ActorId) {
     }
     let mut st = std::mem::take(&mut world.combat);
     let i = member as usize;
-    if st.actors.len() <= i {
-        st.actors.resize_with(i + 1, ActorCombat::default);
-    }
+    st.actors.grow_to(i + 1);
     if !st.actors[i].initialized {
         st.initialize_actor(world, &world.actors[i]);
     }
@@ -4616,9 +5800,7 @@ pub(crate) fn refresh_max_health(world: &mut World, st: &mut CombatState, actor:
     // unstored on the FPU; `+14` keeps it stored.
     let exact = x87::mul(ld(world.data.def(a.def).health), ld((1.0 + sum).max(st.rules().clamp_multiply)));
     let max = fstp(exact);
-    if st.actors.len() <= i {
-        st.actors.resize_with(i + 1, ActorCombat::default);
-    }
+    st.actors.grow_to(i + 1);
     // A new technology, level or enchantment refreshes the Performer.
     st.actors[i].reset_credit_snapshot();
     let old = std::mem::replace(&mut st.actors[i].max_health, max);
@@ -4856,7 +6038,7 @@ pub(crate) fn leave_entrenchment(world: &mut World, o: OrgId) {
             continue;
         }
         let terrain = terrain_properties(world, &world.combat, a).map(terrain_dv).sum::<f32>();
-        if let Some(c) = world.combat.actors.get_mut(id as usize) {
+        if let Some(c) = world.combat.actors.row_mut(id as usize) {
             c.reset_credit_snapshot();
             c.credit_terrain_dv = Some(terrain + dv);
         }
@@ -5159,6 +6341,28 @@ pub fn org_value(_world: &World, st: &CombatState, o: OrgId) -> f32 {
     st.org(o).map_or(0.0, |s| s.maximum_combat_value)
 }
 
+// Every u16 slot is valid. A live member without a slot counts when the
+// layout is empty, while a dead or removed member never counts.
+const NO_MEMBER_SLOT: u32 = u16::MAX as u32 + 1;
+// A repeated byte lets the sparse maintenance pass use a bulk fill.
+const DEAD_MEMBER: u32 = u32::MAX;
+const REMOVED_MEMBER: u32 = u32::MAX - 1;
+
+#[inline]
+fn living_from_slots(data: &GameData, slots: &[u32], org: &crate::world::Organization) -> i32 {
+    if org.members.is_empty() {
+        return 0;
+    }
+    let line = &data.def(org.def).slot_morale_line;
+    if line.is_empty() {
+        return org.members.iter().filter(|&&id| slots.get(id as usize).is_some_and(|&s| s <= NO_MEMBER_SLOT)).count() as i32;
+    }
+    let line = &line[..line.len().min(NO_MEMBER_SLOT as usize)];
+    org.members.iter().filter(|&&id| {
+        slots.get(id as usize).and_then(|&s| line.get(s as usize)).copied().unwrap_or(false)
+    }).count() as i32
+}
+
 /// Organization +64: additions (57CBA0) and removals (57CD70) count only
 /// the layout's morale-line slots, or every member when there is no layout.
 fn living_members(world: &World, org: &crate::world::Organization) -> i32 {
@@ -5168,6 +6372,45 @@ fn living_members(world: &World, org: &crate::world::Organization) -> i32 {
             a.alive && !a.removed && (line.is_empty() || a.slot.is_some_and(|i| line.get(i as usize).copied().unwrap_or(false)))
         })
     }).count() as i32
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SlotLookup {
+    Assigned,
+    AssignedOrOrder,
+    Order,
+}
+
+/// Index the first live occupant of each common slot for one pass. Rebuild
+/// on every call so joins and casualties are immediately visible. Larger
+/// layouts still use the original search for slots beyond the local array.
+pub(crate) fn live_slots<'a>(
+    world: &'a World,
+    org: &'a crate::world::Organization,
+    lookup: SlotLookup,
+) -> impl Fn(usize) -> Option<ActorId> + Copy + 'a {
+    let slot_of = move |(i, &id): (usize, &ActorId)| {
+        let actor = world.actor(id).filter(|a| a.alive)?;
+        let slot = match lookup {
+            SlotLookup::Assigned => usize::from(actor.slot?),
+            SlotLookup::AssignedOrOrder => actor.slot.map_or(i, usize::from),
+            SlotLookup::Order => i,
+        };
+        Some((slot, id))
+    };
+    let mut first = [None; 16];
+    for (slot, id) in org.members.iter().enumerate().filter_map(slot_of) {
+        if let Some(entry) = first.get_mut(slot) {
+            entry.get_or_insert(id);
+        }
+    }
+    move |slot| {
+        let index = if matches!(lookup, SlotLookup::Assigned) { usize::from(slot as u16) } else { slot };
+        if let Some(&id) = first.get(index) {
+            return id;
+        }
+        org.members.iter().enumerate().filter_map(slot_of).find_map(|(i, id)| (i == index).then_some(id))
+    }
 }
 
 /// 5788B0. A live member contributes Performer +60, including Defender
@@ -5190,9 +6433,7 @@ pub(crate) fn refresh_org_value(world: &mut World, o: OrgId, joining: Option<Act
         let mi = m as usize;
         if world.actors.get(mi).is_some_and(|a| a.alive && !a.removed) {
             let mut st = std::mem::take(&mut world.combat);
-            if st.actors.len() <= mi {
-                st.actors.resize_with(mi + 1, ActorCombat::default);
-            }
+            st.actors.grow_to(mi + 1);
             if !st.actors[mi].initialized {
                 st.initialize_actor(world, &world.actors[mi]);
             }
@@ -5207,12 +6448,9 @@ pub(crate) fn refresh_org_value(world: &mut World, o: OrgId, joining: Option<Act
     let mut current = 0.0;
     let mut maximum = 0.0;
     let slots = if def.slots.is_empty() { org.members.len() } else { def.slots.len() };
+    let member_at = live_slots(world, org, if def.slots.is_empty() { SlotLookup::Order } else { SlotLookup::AssignedOrOrder });
     for slot in 0..slots {
-        let member = org.members.iter().enumerate().find_map(|(i, &id)| {
-            let a = world.actors.get(id as usize)?;
-            let index = if def.slots.is_empty() { i } else { a.slot.map_or(i, usize::from) };
-            (a.alive && !a.removed && index == slot).then_some(a)
-        });
+        let member = member_at(slot).map(|id| &world.actors[id as usize]);
         let value = if let Some(a) = member {
             let d = world.data.def(a.def);
             // 4D21A0 leaves +74 unassembled during construction and
@@ -5246,12 +6484,15 @@ pub(crate) fn refresh_org_value(world: &mut World, o: OrgId, joining: Option<Act
 }
 
 /// Dying -> Dead after the death clip; corpse removed after rot + sink.
-fn corpses(world: &mut World, st: &mut CombatState) {
+fn corpses(world: &mut World, st: &mut CombatState, actors: &TickActors<'_>) {
     let now = world.time;
-    for id in 0..world.actors.len() {
-        let Some(died_at) = st.actors[id].died_at else { continue };
+    for id in actors.indices(world.actors.len()) {
         let a = &world.actors[id];
-        if !a.on_map() || (air::flight::flies(world, a.id) && crate::transport::is_falling(world, a.id)) {
+        if !a.on_map() {
+            continue;
+        }
+        let Some(died_at) = st.actors[id].died_at else { continue };
+        if air::flight::flies(world, a.id) && crate::transport::is_falling(world, a.id) {
             continue;
         }
         // The attached trailer starts dying with the truck but has its
@@ -5284,6 +6525,129 @@ pub fn org_state(world: &World, org: OrgId) -> Option<&OrgCombat> {
 #[cfg(test)]
 mod native_tests {
     use super::*;
+
+    #[test]
+    fn live_slots_keep_first_occupant_and_distinguish_missing_slot_policies() {
+        let data = GameData { defs: vec![crate::data::Def { health: 10., ..Default::default() }], ..Default::default() };
+        let mut w = World::empty(data.into(), Default::default(), 1);
+        let org = crate::production::new_organization(&mut w, 0, 0, Vec2::ZERO, 0., None);
+        for slot in [Some(7), None, Some(7), Some(7), Some(19), Some(19)] {
+            let m = w.spawn_actor_no_overlaps(0, None, glam::Vec3::ZERO, 0.);
+            w.actors[m as usize].slot = slot;
+            w.orgs[org as usize].members.push(m);
+        }
+        w.actors[0].alive = false;
+        w.actors[4].removed = true;
+        let group = &w.orgs[org as usize];
+        let member = live_slots(&w, group, SlotLookup::Assigned);
+        assert_eq!(member(1), None);
+        assert_eq!(member(7), Some(2));
+        assert_eq!(member(19), Some(5));
+        assert_eq!(live_slots(&w, group, SlotLookup::AssignedOrOrder)(1), Some(1));
+        assert_eq!(live_slots(&w, group, SlotLookup::Order)(3), Some(3));
+        w.actors[2].removed = true;
+        assert_eq!(live_slots(&w, &w.orgs[org as usize], SlotLookup::Assigned)(7), Some(3));
+    }
+
+    #[test]
+    fn box_weapon_range_matches_spatial_for_both_directions_and_minimum_range() {
+        let bounds = [-2.0f32, -1., 2., 1.].map(f32::to_bits);
+        let defs = [(0, 0.0f32), (1, 0.75), (2, 1.5), (3, 1.5), (3, 2.25)].map(|(kind, radius)| crate::data::Def {
+            health: 10.,
+            soft_shape: [kind, radius.to_bits(), bounds[0], bounds[1], bounds[2], bounds[3]],
+            ..Default::default()
+        });
+        let mut w = World::empty(Arc::new(GameData { defs: defs.into(), ..Default::default() }), Default::default(), 1);
+        for i in 0..5 {
+            w.spawn_actor_no_overlaps(i, None, glam::Vec3::ZERO, 0.);
+        }
+        for (origin, point, angle) in [
+            (Vec2::ZERO, Vec2::ZERO, 0.0),
+            (Vec2::ZERO, Vec2::new(0., 3.), 0.0),
+            (Vec2::ZERO, Vec2::new(2., 0.), 0.0),
+            (Vec2::ZERO, Vec2::new(4., 6.), 0.0),
+            (Vec2::new(0.0003, 286.785), Vec2::new(15.25, 302.281), 0.91245),
+            (Vec2::new(182.441, 0.0001), Vec2::new(0.9321, 21.345), -2.1357),
+        ] {
+            for b in 2..5 {
+                for other in 0..b {
+                    w.actors[b].pos = origin.extend(0.);
+                    w.actors[b].facing = angle;
+                    w.actors[other].pos = point.extend(0.);
+                    w.actors[other].facing = angle + 0.87;
+                    for (source, target) in [(b as u32, other as u32), (other as u32, b as u32)] {
+                        let a = range_placement(&w, source);
+                        let t = range_placement(&w, target);
+                        for r in [0.0f32, 1., 5., 18., 181.] {
+                            for inv in [false, true] {
+                                let exact = aa_spatial::range::shapes_in_range(&a, &t, r.to_bits(), inv, aa_numeric::Precision::Double53).unwrap();
+                                assert_eq!(in_range(&w, source, target, r, inv), exact, "{source} -> {target}, {point:?}, {r}, {inv}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn deferred_combat_grid_uses_the_pre_think_snapshot_and_cell_order() {
+        let data = GameData { defs: vec![crate::data::Def { health: 10., ..Default::default() }], ..Default::default() };
+        let mut world = World::empty(data.into(), Default::default(), 1);
+        let mut st = CombatState::default();
+        for i in 0..128 {
+            let p = Vec2::new((i * 31 % 128) as f32, (i * 3 % 64) as f32);
+            let id = world.spawn_actor_no_overlaps(0, None, p.extend(0.), 0.);
+            world.actors[id as usize].kingdom = Some(0);
+        }
+        let mut expected = Grid::default();
+        expected.build(&world);
+        expected.index_positions();
+        queue_other_deaths_and_capture_grid(&mut world, &mut st, &TickActors::default());
+        assert!(st.grid.cells.is_empty());
+        for a in &mut world.actors {
+            a.pos.x += 200.;
+            a.removed = a.id % 2 == 0;
+        }
+        for radius in [0., 8., 32., 300.] {
+            let mut want = Vec::new();
+            let mut got = Vec::new();
+            expected.query(Vec2::splat(32.), radius, &mut want);
+            st.grid.query(Vec2::splat(32.), radius, &mut got);
+            assert_eq!(got, want);
+        }
+    }
+
+    #[test]
+    fn combat_grid_preserves_cell_order_through_resize_and_empty_rebuild() {
+        let data = GameData { defs: vec![crate::data::Def { health: 10., ..Default::default() }], ..Default::default() };
+        let mut world = World::empty(data.into(), Default::default(), 1);
+        for p in [Vec2::new(32., 0.), Vec2::new(1., 16.), Vec2::ZERO, Vec2::new(1., 3.), Vec2::splat(2048.)] {
+            let id = world.spawn_actor_no_overlaps(0, None, p.extend(0.), 0.);
+            world.actors[id as usize].kingdom = Some(0);
+        }
+        let mut grid = Grid::default();
+        let mut hits = Vec::new();
+        grid.build(&world);
+        grid.query(Vec2::ZERO, 4096., &mut hits);
+        assert_eq!(hits, [2, 3, 0, 1, 4]);
+        world.actors[4].removed = true;
+        world.actors[2].alive = false;
+        grid.build(&world);
+        grid.query(Vec2::ZERO, 4096., &mut hits);
+        assert_eq!(hits, [3, 0, 1]);
+        for a in &mut world.actors {
+            a.kingdom = None;
+        }
+        grid.build(&world);
+        grid.query(Vec2::ZERO, 4096., &mut hits);
+        assert!(hits.is_empty());
+        world.actors[4].removed = false;
+        world.actors[4].kingdom = Some(2);
+        grid.build(&world);
+        grid.query(Vec2::splat(2048.), 1., &mut hits);
+        assert_eq!(hits, [4]);
+    }
 
     #[test]
     fn bomb_splash_uses_the_box_targets_original_facing_vector() {
@@ -5322,6 +6686,35 @@ mod native_tests {
         assert_eq!(hp.to_bits(), 0x439a_5d72);
         world.actors[id as usize].facing = 0.;
         assert_eq!(crate::movement::current_mover_facing(&world, &world.actors[id as usize]), None);
+    }
+
+    #[test]
+    fn splash_builds_the_fallback_only_without_movement_tiles() {
+        let def = crate::data::Def {
+            health: 100., targetable: true, soft_radius: 0.5,
+            soft_shape: [1, 0.5f32.to_bits(), 0, 0, 0, 0],
+            ..Default::default()
+        };
+        let data = GameData { defs: vec![def], ..Default::default() };
+        let map = crate::GameMap { width: 16, height: 16, cell_size: 2., flags: vec![0; 256], ..Default::default() };
+        let mut world = World::empty(data.into(), map.into(), 1);
+        let center = Vec2::splat(9.);
+        let victim = world.spawn_actor(0, None, center.extend(0.), 0.);
+        world.actors[victim as usize].kingdom = Some(0);
+        let mut grid = Grid::default();
+        grid.prepare_area_fallback(&world);
+        let mut hits = Vec::new();
+        grid.query(center, 1., &mut hits);
+        assert_eq!(hits, [victim]);
+
+        // A first spatial query creates tile lists for this same map.
+        crate::movement::actors_in_tile_rectangle(&mut world, center, 1.);
+        let mut grid = Grid::default();
+        grid.prepare_area_fallback(&world);
+        assert!(grid.cells.is_empty());
+        let mut ms = std::mem::take(&mut world.movement);
+        let indexed = crate::movement::circle_actors(&mut ms, &world, [9f32.to_bits(); 2], 1f32.to_bits());
+        assert_eq!(indexed, Some(hits));
     }
 
     #[test]
@@ -5445,7 +6838,7 @@ mod native_tests {
             crate::morale::award(&mut world, &mut st, 0, 1.);
             assert_eq!(st.actors[victim].max_health, promoted_max);
             world.actors[victim].health = 0.;
-            queue_other_deaths(&mut world, &mut st);
+            queue_other_deaths_and_capture_grid(&mut world, &mut st, &TickActors::default());
             process_deaths(&mut world, &mut st);
             assert_eq!(st.actors[survivor].max_health, promoted_max);
             assert_eq!(st.actors[victim].max_health, 150.);
@@ -5591,7 +6984,7 @@ mod native_tests {
                 run.state = Some(attack);
             }
             world.actors[v as usize].health = 0.0;
-            queue_other_deaths(&mut world, &mut st);
+            queue_other_deaths_and_capture_grid(&mut world, &mut st, &TickActors::default());
             st.actors[v as usize].last_damage = Some((damage, Some(damage_type)));
             world.native_rng.state = seed;
             let mut expected = world.native_rng;
@@ -5605,7 +6998,7 @@ mod native_tests {
             assert_eq!(st.actors[v as usize].dead_at, dead_tick as f32 * DT);
             for tick in [dead_tick, dead_tick + 127, dead_tick + 128] {
                 world.time = tick as f32 * DT;
-                corpses(&mut world, &mut st);
+                corpses(&mut world, &mut st, &TickActors::default());
                 assert_eq!(world.actors[v as usize].activity, Activity::Dead);
                 assert_eq!(world.actors[v as usize].removed, tick == dead_tick + 128);
             }
@@ -5753,9 +7146,9 @@ mod native_tests {
             a.health = 0.0;
         }
         world.time = 25.0;
-        queue_other_deaths(&mut world, &mut st);
+        queue_other_deaths_and_capture_grid(&mut world, &mut st, &TickActors::default());
         process_deaths(&mut world, &mut st);
-        corpses(&mut world, &mut st);
+        corpses(&mut world, &mut st, &TickActors::default());
         assert_eq!(world.actors[vehicle as usize].activity, Activity::Dead);
         assert_eq!(world.actors[character as usize].activity, Activity::Dying);
         assert_eq!(st.actors[vehicle as usize].dead_at, 25.0);
@@ -5764,11 +7157,11 @@ mod native_tests {
         // remains for fifteen. Its collision reference lasts until then.
         let trailer = world.ids.trailer(vehicle).expect("trailer created");
         world.time = 25.0 + 31.0 * DT;
-        corpses(&mut world, &mut st);
+        corpses(&mut world, &mut st, &TickActors::default());
         assert_eq!(world.ids.trailer(vehicle), Some(trailer));
         for tick in [32, 160, 176, 239, 240] {
             world.time = 25.0 + tick as f32 * DT;
-            corpses(&mut world, &mut st);
+            corpses(&mut world, &mut st, &TickActors::default());
             assert!(world.ids.trailer(vehicle).is_none());
             assert!(world.actors[effect as usize].removed);
             assert_eq!(world.actors[vehicle as usize].removed, tick == 240, "tick {tick}");
@@ -6079,7 +7472,7 @@ mod native_tests {
             crate::economy::shortfall(&mut world, 1, 1.);
             let before = world.orgs[0].morale;
             let mut st = std::mem::take(&mut world.combat);
-            queue_other_deaths(&mut world, &mut st);
+            queue_other_deaths_and_capture_grid(&mut world, &mut st, &TickActors::default());
             process_deaths(&mut world, &mut st);
             assert!(!world.actors[victim as usize].alive);
             assert_eq!(world.orgs[0].morale > before, credited);
@@ -6224,7 +7617,7 @@ mod native_tests {
     #[test]
     fn expired_recharge_affects_only_credit_until_the_next_property_refresh() {
         use crate::special_ops::{self, Enchantment, OpModifier, PropertiesOwner, RECHARGE_TIME};
-        // Kursk v14: Fear expires on the members of 15641 at T16405–16415.
+        // Kursk v14: Fear expires on the members of 15641 at T16405ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œ16415.
         // Their regiment still reports the old values until they engage.
         let (mut world, soldier, _) = credit_scene();
         let baseline = credit_value(&world, soldier);
@@ -6241,7 +7634,7 @@ mod native_tests {
         assert!(reduced < baseline);
 
         world.clock.begin = aa_simulation::FloatBits(11.0f32.to_bits());
-        special_ops::properties_tick(&mut world, PropertiesOwner::Actor(soldier));
+        special_ops::properties_tick(&mut world, PropertiesOwner::Actor(soldier), None);
         assert_eq!(special_ops::mods(&world, soldier).unwrap().recharge, 0.);
         assert_eq!(credit_value(&world, soldier), reduced);
         let mut st = std::mem::take(&mut world.combat);
@@ -6819,7 +8212,7 @@ mod turret_tests {
 
         let rest = wrap_once(-FRAC_PI_2);
         st.actors[i].turrets[0].yaw = rest + 0.5;
-        fire(&mut world, &mut st);
+        fire(&mut world, &mut st, &TickActors::default());
         assert_eq!(st.actors[i].turrets[0].yaw, rest + 0.5);
         world.combat = st;
         world.clock.advance_fragment();
@@ -6940,7 +8333,7 @@ mod turret_tests {
         let fixed = crate::data::TurretDef { can_reset: false, ..free.clone() };
         let away = TurretState { yaw: rest + 1.0, prev: rest + 1.0, last_used: 0.0, active: true, aim: None };
         let held = TurretState { yaw: rest, prev: rest, last_used: 0.0, active: true, aim: Some(Vec2::new(5.0, 0.0)) };
-        let mut host = TurretHost { time: 10.0, pos: Vec2::ZERO, facing: Vec2::X, facing_angle: 0.0, turrets: vec![free, fixed] };
+        let mut host = TurretHost { time: 10.0, pos: Vec2::ZERO, facing: Vec2::X, facing_angle: 0.0, turrets: &[free, fixed] };
         let mut record = turret_records(&[away, held]);
         aa_combat::turret::reset_update(&mut record, &mut host, aa_numeric::Precision::Double53).unwrap();
         // 57EF00: past reset_time the first steps back toward rest by rate x tick.
@@ -7118,7 +8511,7 @@ mod turret_tests {
             slots: vec![(0, [0.0, 0.0]), (0, [2.0, 0.0])],
             ..Default::default()
         };
-        let mut properties = std::collections::BTreeMap::new();
+        let mut properties = crate::data::PropertyTable::default();
         properties.insert(
             "tech_hp".into(),
             PropertyDef {

@@ -122,6 +122,16 @@ pub struct Selecting {
 }
 
 impl Selecting {
+    // A press and release can straddle a busy simulation turn with no
+    // held-button update in between. Use the release position as well.
+    pub(crate) fn drag_at(&self, cursor: Option<Vec2>, held: bool, released: bool) -> Option<(Vec2, Vec2)> {
+        let (start, _) = self.press?;
+        let end = cursor?;
+        ((held || released) && self.armed.is_none()
+            && (self.drag.is_some() || (end - start).abs().element_sum() >= DRAG_THRESHOLD))
+            .then_some((start, end))
+    }
+
     /// Escape, right-click, and choosing a new order all release the whole
     /// targeting gesture. A mini's selected unit belongs to that gesture.
     fn cancel_target(&mut self) {
@@ -985,7 +995,8 @@ pub fn battle_input(
     let ray = cursor.and_then(|c| camera.viewport_to_world(cam_tf, c / scale).ok());
     // FindObjectAt 0x43D240: every object the ray meets, the nearest by position
     let mut picks = Vec::new();
-    let want_rects = sel.drag.is_some();
+    let want_rects = sel.drag.is_some()
+        || sel.drag_at(cursor, front.left_held, front.pointer.left_released).is_some();
     for (view, tf, children) in &views {
         let Some(a) = b.world.actor(view.id) else { continue };
         // what the fog hides cannot be picked
@@ -1138,7 +1149,8 @@ pub fn battle_input(
                 place.active = Some(placement::Active { truck, building, at: Vec2::ZERO, facing: placement::DEFAULT_FACING, legal: false, problem: None, press: None, turning: false });
             }
             let g = ray.and_then(|r| ground_hit(&b, r)).map(|g| g.truncate()).filter(|_| !front.pointer_over_ui);
-            let a = place.active.as_mut().expect("set");
+            let Placement { active, unpack } = &mut *place;
+            let a = active.as_mut().expect("set");
             match a.press {
                 None => {
                     if let Some(g) = g {
@@ -1163,7 +1175,7 @@ pub fn battle_input(
             let (at, facing) = aa_play::deploy::placement(&b.world, building, a.at, a.facing);
             a.at = at;
             a.facing = facing;
-            a.problem = placement::problem_facing(&b.world, truck, building, at, facing);
+            a.problem = placement::problem_facing(&b.world, unpack, truck, building, at, facing);
             a.legal = a.problem.is_none();
             // the placement state has no hover focus (that is the default
             // state's)
@@ -1204,10 +1216,8 @@ pub fn battle_input(
             }
         }
     }
-    if let (Some((p, _)), Some(c)) = (sel.press, cursor) {
-        if front.left_held && sel.armed.is_none() && ((c - p).abs().element_sum() >= DRAG_THRESHOLD || sel.drag.is_some()) {
-            sel.drag = Some((p, c));
-        }
+    if let Some(rect) = sel.drag_at(cursor, front.left_held, front.pointer.left_released) {
+        sel.drag = Some(rect);
     }
     requests.blocked = sel.drag.is_some();
     // 0x437DC0 -> 0x4371A0: the candidates of the dragged box, every frame (view flag
@@ -1269,7 +1279,16 @@ pub fn battle_input(
                     // the placement: where the press fixed the ghost, with the
                     // facing the drag gave it (native -Y without a drag)
                     TargetOrder::Deploy(truck) => {
-                        if let Some(a) = place.active.take().filter(|a| a.truck == Some(truck) && a.press.is_some()) {
+                        if let Some(a) = place.active.as_mut().filter(|a| a.truck == Some(truck) && a.press.is_some() && !a.legal) {
+                            // turned to where it does not fit: back to choosing a spot
+                            info!("placement: {}", a.problem.as_deref().unwrap_or("illegal spot"));
+                            a.press = None;
+                            a.turning = false;
+                            sel.armed = Some(order);
+                            if let Some(q) = sfx.as_mut() {
+                                q.play.push(crate::audio::Sfx { ids: "error".into(), place: crate::audio::Place::Global, owner: Some(local), voice: None, looping: false });
+                            }
+                        } else if let Some(a) = place.active.take().filter(|a| a.truck == Some(truck) && a.press.is_some()) {
                             b.pending.push(Command::Deploy { kingdom: local, truck, at: a.at, facing: a.facing });
                         }
                     }
@@ -1795,6 +1814,32 @@ pub struct InputPlugin;
 mod selection_tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn held_drag_preview_tracks_live_cursor_without_editing_selection() {
+        let start = Vec2::new(180., 120.);
+        let sel = Selecting { press: Some((start, 0.0)), ..Default::default() };
+        assert_eq!(sel.drag_at(Some(start + Vec2::X), true, false), None);
+        for end in [Vec2::new(280., 90.), Vec2::new(120., 300.)] {
+            assert_eq!(sel.drag_at(Some(end), true, false), Some((start, end)));
+        }
+        assert_eq!(sel.drag_at(None, true, false), None);
+        assert!(sel.drag.is_none() && sel.box_candidates.is_empty());
+    }
+
+    #[test]
+    fn drag_uses_release_even_without_an_intermediate_held_frame() {
+        let p = Vec2::new(50.0, 120.0);
+        let end = p + Vec2::new(25.0, -35.0);
+        let mut sel = Selecting { press: Some((p, 0.0)), ..Default::default() };
+        assert_eq!(sel.drag_at(Some(end), false, true), Some((p, end)));
+        assert_eq!(sel.drag_at(Some(p + Vec2::X), false, true), None);
+        assert_eq!(sel.drag_at(Some(end), false, false), None);
+        sel.drag = Some((p, end));
+        assert_eq!(sel.drag_at(Some(p + Vec2::X), false, true), Some((p, p + Vec2::X)));
+        sel.armed = Some(TargetOrder::Attack);
+        assert_eq!(sel.drag_at(Some(end), false, true), None);
+    }
 
     #[test]
     fn right_click_and_held_drag_each_send_one_move_on_release() {

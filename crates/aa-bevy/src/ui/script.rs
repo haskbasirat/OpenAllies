@@ -70,6 +70,12 @@ pub struct Script {
 }
 
 impl Script {
+    pub(crate) fn count_presentation_frame(&mut self, delta: f32) {
+        self.since_stats.0 += 1;
+        self.since_stats.1 += delta;
+        self.since_stats.2 = self.since_stats.2.max(delta);
+    }
+
     pub fn from_env() -> Option<Self> {
         let path = std::env::var_os("AA_UI_SCRIPT")?;
         let text = std::fs::read_to_string(&path).map_err(|e| error!("AA_UI_SCRIPT {:?}: {e}", path)).ok()?;
@@ -336,7 +342,7 @@ fn log_play(s: &mut Script, b: &crate::session::Battle) {
     let time = w.tick as f32 * aa_play::DT;
     let def = |a: aa_play::ActorId| w.actor(a).map_or("?", |x| w.data.def(x.def).id.as_str());
     let org = |o: aa_play::OrgId| w.orgs.get(o as usize).map_or("?", |g| w.data.def(g.def).id.as_str());
-    for e in &b.frame_events {
+    for e in b.pre_step_events() {
         match e {
             aa_play::Event::Recruited { kingdom, org: o, actor } => info!("play {time:.1} recruited {} {} {}", name(*kingdom), o.map_or("", |o| org(o)), actor.map_or("", |a| def(a))),
             aa_play::Event::Deployed { building } => info!("play {time:.1} deployed {} {} at {:?}", w.actor(*building).and_then(|a| a.kingdom).map_or("?", |k| name(k)), def(*building), w.actor(*building).map(|a| a.pos.truncate())),
@@ -386,6 +392,11 @@ pub fn run(
     mut front: Option<ResMut<super::front::Front>>,
 ) {
     let Some(mut s) = script else { return };
+    // A scripted replay can share the process with the next live battle.
+    // Its clock multiplier belongs to that replay alone.
+    if !battle.as_ref().is_some_and(|b| b.in_film()) && replay_clock.relative_speed() != 1.0 {
+        replay_clock.set_relative_speed(1.0);
+    }
     // A scripted run logs what tells how a side plays, whoever it is.
     if let Some(b) = battle.as_ref() {
         log_play(&mut s, b);
@@ -402,9 +413,7 @@ pub fn run(
         s.next();
         return;
     }
-    s.since_stats.0 += 1;
-    s.since_stats.1 += real.delta_secs();
-    s.since_stats.2 = s.since_stats.2.max(real.delta_secs());
+    s.count_presentation_frame(real.delta_secs());
     // {"tint_actions": [r, g, b]} / {"tint_actions": null}: a verification
     // aid that draws every action button tinted (texture effect mode 2, 3
     // when disabled), for the renderer's tint stages

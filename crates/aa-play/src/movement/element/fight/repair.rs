@@ -51,7 +51,7 @@ pub(super) fn leave(stack: &mut Stack<'_, '_>, state: StateId, a: &mut Arena) ->
     }
     let id = stack.host.id;
     let target = stack.host.word(TARGET);
-    if let Some(actor) = stack.host.world.combat.actors.get_mut(id as usize)
+    if let Some(actor) = stack.host.world.combat.actors.row_mut(id as usize)
         && matches!(actor.aim, Some(Aim::Repair(t)) if thing_gtid(t) == target)
     {
         actor.aim = None;

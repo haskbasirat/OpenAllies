@@ -471,7 +471,7 @@ fn refresh_registration(world: &mut World, id: ActorId, pending: bool, site: &'s
 /// Performer events (`0x50B250`), leave active component; with `+5C` on, register update again.
 pub(crate) fn left_current(world: &mut World, id: ActorId) {
     let i = id as usize;
-    let was_current = world.combat.actors.get_mut(i).is_some_and(|c| std::mem::take(&mut c.performer.current));
+    let was_current = world.combat.actors.row_mut(i).is_some_and(|c| std::mem::take(&mut c.performer.current));
     if !was_current {
         return;
     }
@@ -482,7 +482,7 @@ pub(crate) fn left_current(world: &mut World, id: ActorId) {
 /// Death: unschedule both Queue-0 updates and all deferred events.
 pub(crate) fn cancel(world: &mut World, st: &mut CombatState, id: ActorId) {
     world.unschedule(Owner::Component(id, SLOT));
-    if let Some(a) = st.actors.get_mut(id as usize) {
+    if let Some(a) = st.actors.row_mut(id as usize) {
         a.performer.current = false;
         if let Some(s) = a.performer.state.as_mut() {
             s.stage = DONE;
@@ -498,7 +498,7 @@ pub(crate) fn cancel(world: &mut World, st: &mut CombatState, id: ActorId) {
 /// Switching to Sleep or StartDying interrupts the action, but pending turrets still reset.
 pub(crate) fn cancel_world(world: &mut World, id: ActorId) {
     left_current(world, id);
-    if let Some(a) = world.combat.actors.get_mut(id as usize)
+    if let Some(a) = world.combat.actors.row_mut(id as usize)
         && let Some(s) = a.performer.state.as_mut()
     {
         s.stage = DONE;

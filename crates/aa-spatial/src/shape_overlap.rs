@@ -2,10 +2,10 @@
 //! Authoritative shape words/facing are used directly, without render bounds,
 //! normalized axes, replacement SAT tolerances, or a default x87 precision.
 use crate::{Error, Result, collision::Shape, geometry::Placement};
-use aa_numeric::{Binary, Precision};
+use aa_numeric::{Fast, Precision};
 use std::cmp::Ordering;
-fn b(v: u32) -> Result<Binary> {
-    Ok(Binary::from_f32_bits(v)?)
+fn b(v: u32) -> Result<Fast> {
+    Ok(Fast::from_f32_bits(v)?)
 }
 ///FUCOMPP equality, including unordered NaN and equal signed zeros. The
 ///native facing comparison does not require a finite arithmetic operand.
@@ -14,7 +14,7 @@ fn raw_equal(a:u32,b:u32)->bool {
     let nan=|v:u32|v&0x7f800000==0x7f800000&&v&0x007fffff!=0;
     !nan(a)&&!nan(b)&&(a==b||(a&0x7fffffff==0&&b&0x7fffffff==0))
 }
-fn store(v: Binary) -> Result<Binary> {
+fn store(v: Fast) -> Result<Fast> {
     b(v.store_f32()?)
 }
 fn validate(s: &Shape) -> Result<()> {
@@ -29,7 +29,7 @@ fn validate(s: &Shape) -> Result<()> {
     }
     Ok(())
 }
-fn dot(a: &[Binary; 2], v: &[Binary; 2], p: Precision) -> Result<Binary> {
+fn dot(a: &[Fast; 2], v: &[Fast; 2], p: Precision) -> Result<Fast> {
     Ok(a[1].mul(&v[1], p)?.add(&a[0].mul(&v[0], p)?, p)?)
 }
 
@@ -151,7 +151,7 @@ pub fn footprints_overlap(a: [[u32; 2]; 3], other: [[u32; 2]; 3], p: Precision) 
         store(side_a[0].sub(&dx, p)?)?,
         store(side_a[1].sub(&dy, p)?)?,
     ];
-    let zero = Binary::from_u32(0);
+    let zero = Fast::from_u32(0);
     for (point, axis, want_nonpositive) in [
         (&low, &axis_a, true),
         (&high, &axis_a, false),
@@ -175,7 +175,7 @@ pub fn footprints_overlap(a: [[u32; 2]; 3], other: [[u32; 2]; 3], p: Precision) 
 }
 
 fn rectangle_circle(shape: &Shape, radius: u32, delta: [u32; 2], p: Precision) -> Result<bool> {
-    let outside = |value: u32, lo: u32, hi: u32| -> Result<Option<Binary>> {
+    let outside = |value: u32, lo: u32, hi: u32| -> Result<Option<Fast>> {
         let value = b(value)?;
         let (lo, hi) = (b(lo)?, b(hi)?);
         if value.compare(&lo) == Ordering::Less {
@@ -226,6 +226,125 @@ fn aligned_boxes(a: &Shape, other: &Shape, delta: [u32; 2], p: Precision) -> Res
 ///46EF30. Shape ordering, local-frame stores and equal-facing fast path match
 ///the native dispatch. This is gameplay geometry, without a visual scale factor.
 pub fn overlaps(a: &Placement, other: &Placement, p: Precision) -> Result<bool> {
+    if p == Precision::Double53 && let Some(hit) = overlaps_pc53(a, other) {
+        return Ok(hit);
+    }
+    overlaps_general(a, other, p)
+}
+
+/// With binary32 inputs, the two-factor products and sums here fit the
+/// normal binary64 exponent range at PC53. Preserve every local-coordinate
+/// store. An invalid input or overflowing store goes
+/// through the general implementation with the original operands.
+fn overlaps_pc53(a: &Placement, other: &Placement) -> Option<bool> {
+    use aa_numeric::pc53::{load, store};
+    let valid = |s: &Shape| s.kind <= 3 && s.bounds.iter().all(|&b| f32::from_bits(b).is_finite());
+    if !valid(&a.shape) || !valid(&other.shape) {
+        return None;
+    }
+    let ar = load(a.shape.radius_bits)?;
+    let br = load(other.shape.radius_bits)?;
+    let swap = a.shape.kind < other.shape.kind || (a.shape.kind == other.shape.kind && ar < br);
+    let (a, other, ar, br) = if swap { (other, a, br, ar) } else { (a, other, ar, br) };
+    let dx = f64::from(store(load(other.position[0])? - load(a.position[0])?)?);
+    let dy = f64::from(store(load(other.position[1])? - load(a.position[1])?)?);
+    let eps = f64::from(f32::from_bits(0x38d1_b717));
+    // Facing is not an arithmetic operand for point and circle pairs.
+    if a.shape.kind == 0 {
+        return Some(dx == 0.0 && dy == 0.0);
+    }
+    if a.shape.kind == 1 {
+        let r = if other.shape.kind == 0 { ar } else { br + ar };
+        return Some(r * r >= dy * dy + dx * dx + eps);
+    }
+    let fx = load(a.facing[0])?;
+    let fy = load(a.facing[1])?;
+    let x = f64::from(store(dx * fy - dy * fx)?);
+    let y = f64::from(store(dy * fy + dx * fx)?);
+    let bounds = |s: &Shape| s.bounds.map(|v| f64::from(f32::from_bits(v)));
+    let [left, bottom, right, top] = bounds(&a.shape);
+    if other.shape.kind >= 2 {
+        if !raw_equal(a.facing[0], other.facing[0]) || !raw_equal(a.facing[1], other.facing[1]) {
+            return rotated_boxes_pc53(a, other);
+        }
+        let [lo_x, lo_y, hi_x, hi_y] = bounds(&other.shape);
+        return Some(x + hi_x - eps >= left && x + lo_x + eps <= right
+            && y + lo_y + eps <= top && y + hi_y - eps >= bottom);
+    }
+    let outside = |v: f64, lo: f64, hi: f64| {
+        if v < lo { Some(lo - v) } else if v > hi { Some(v - hi) } else { None }
+    };
+    Some(match (outside(x, left, right), outside(y, bottom, top)) {
+        (None, None) => true,
+        (Some(v), None) | (None, Some(v)) => v < br,
+        (Some(x), Some(y)) => br * br > y * y + x * x,
+    })
+}
+
+// 46E7D0 and 46E810 at PC53. Inputs are binary32 and every product
+// is of two binary32 quantities. Even the smallest nonzero product
+// fits the normal binary64 exponent range. Keep the native FST/FSTP
+// locations, including the different X and Y fourth-corner stores.
+#[inline]
+fn rounded(v: f64) -> Option<f64> {
+    aa_numeric::pc53::store(v).map(f64::from)
+}
+
+fn corners_pc53(p: &Placement) -> Option<[[f64; 2]; 3]> {
+    use aa_numeric::pc53::load;
+    let fx = load(p.facing[0])?;
+    let fy = load(p.facing[1])?;
+    let width = rounded(2.0 * load(p.shape.bounds[2])?)?;
+    let length = rounded(2.0 * load(p.shape.bounds[3])?)?;
+    let forward_x = length * fx * 0.5;
+    let forward_y = rounded(length * fy)? * 0.5;
+    let side_x = rounded(-fy * width * 0.5)?;
+    let side_y = rounded(fx * width * 0.5)?;
+    let x = load(p.position[0])?;
+    let y = load(p.position[1])?;
+    Some([
+        [rounded(x - forward_x - side_x)?, rounded(rounded(y - forward_y)? - side_y)?],
+        [rounded(forward_x + x - side_x)?, rounded(rounded(forward_y + y)? - side_y)?],
+        [rounded(forward_x + x + side_x)?, rounded(rounded(rounded(forward_y)? + y)? + side_y)?],
+    ])
+}
+
+fn rotated_boxes_pc53(a: &Placement, b: &Placement) -> Option<bool> {
+    let [a0, a1, a2] = corners_pc53(a)?;
+    let [b0, b1, b2] = corners_pc53(b)?;
+    let fourth_a = [rounded(a2[0] - (a1[0] - a0[0]))?, a2[1] - (a1[1] - a0[1])];
+    let fourth_b = [rounded(b2[0] - (b1[0] - b0[0]))?, rounded(b2[1] - (b1[1] - b0[1]))?];
+    let diff = |p: [f64; 2], q: [f64; 2]| Some([rounded(p[0] - q[0])?, rounded(p[1] - q[1])?]);
+    let axis_a = diff(a1, a0)?;
+    let side_a = diff(fourth_a, a0)?;
+    let axis_b = diff(b1, b0)?;
+    let side_b = diff(fourth_b, b0)?;
+    let dot = |p: [f64; 2], q: [f64; 2]| p[1] * q[1] + p[0] * q[0];
+    let (corner, edge, side) = match (dot(axis_b, axis_a) < 0.0, dot(axis_b, side_a) < 0.0) {
+        (false, false) => (b0, axis_b, side_b),
+        (false, true) => (b1, side_b, diff(b0, b1)?),
+        (true, false) => (fourth_b, side_b.map(|v| -v), axis_b),
+        (true, true) => (b2, axis_b.map(|v| -v), side_b.map(|v| -v)),
+    };
+    let dx = rounded(corner[0] - a0[0])?;
+    let dy = corner[1] - a0[1];
+    let low = diff(edge.map(|v| -v), [dx, dy])?;
+    let middle = [
+        rounded(-edge[0] - side[0] + axis_a[0] - dx)?,
+        rounded(rounded(-edge[1] - side[1])? + axis_a[1] - dy)?,
+    ];
+    let high = [
+        rounded(rounded(side_a[0] + axis_a[0] - side[0])? - dx)?,
+        rounded(side_a[1] + axis_a[1] - side[1] - dy)?,
+    ];
+    let last = diff(side_a, [dx, dy])?;
+    Some(dot(low, axis_a) <= 0.0 && dot(high, axis_a) >= 0.0
+        && dot(middle, side_a) <= 0.0 && dot(last, side_a) >= 0.0
+        && dot(low, edge) <= 0.0 && dot(high, edge) >= 0.0
+        && dot(middle, side) <= 0.0 && dot(last, side) >= 0.0)
+}
+
+fn overlaps_general(a: &Placement, other: &Placement, p: Precision) -> Result<bool> {
     validate(&a.shape)?;
     validate(&other.shape)?;
     for v in a.position.iter().chain(&other.position) {
@@ -284,3 +403,62 @@ pub fn overlaps(a: &Placement, other: &Placement, p: Precision) -> Result<bool> 
 #[cfg(test)]
 #[path = "shape_overlap_nonfinite_tests.rs"]
 mod nonfinite_tests;
+
+#[test]
+fn pc53_rotated_pairs_match_general_corners_and_projections() {
+    let pc = Precision::Double53;
+    let at = |xy: [f32; 2], facing: [f32; 2], w: f32, h: f32| Placement {
+        shape: Shape { kind: 3, radius_bits: 2.0f32.to_bits(), bounds: [-w, -h, w, h].map(f32::to_bits) },
+        position: xy.map(f32::to_bits),
+        facing: facing.map(f32::to_bits),
+    };
+    for origin in [0f32, 0.0001, 128.99998, 1023.25] {
+        let a = at([origin, origin], [0.6, -0.8], 0.8, 1.25);
+        for i in 0..48 {
+            let (s, c) = (i as f32 * 0.13257).sin_cos();
+            for gap in [0.0f32, 0.4, 1.25, 1.5, 2.5, 3.0] {
+                let b = at([origin + gap * c, origin + gap * s], [c, s], 0.75, 1.35);
+                let corners = corners_pc53(&b).unwrap().map(|xy| xy.map(|v| (v as f32).to_bits()));
+                assert_eq!(corners, footprint(&b, pc).unwrap());
+                for (first, second) in [(&a, &b), (&b, &a)] {
+                    assert_eq!(overlaps_pc53(first, second), Some(overlaps_general(first, second, pc).unwrap()));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn pc53_overlaps_matches_general_at_contacts_and_rotated_local_stores() {
+    let at = |kind: u32, x: f32, y: f32, facing: [f32; 2], radius: f32| Placement {
+        shape: Shape { kind, radius_bits: radius.to_bits(), bounds: [-1.25f32, -0.75, 1.25, 0.75].map(f32::to_bits) },
+        position: [x.to_bits(), y.to_bits()],
+        facing: facing.map(f32::to_bits),
+    };
+    let check = |a: &Placement, b: &Placement| {
+        let expected = overlaps_general(a, b, Precision::Double53);
+        let actual = overlaps(a, b, Precision::Double53);
+        assert_eq!(actual.ok(), expected.ok(), "{a:?} {b:?}");
+    };
+    for kind in 0..=3 {
+        for other in 0..=3 {
+            for facing in [[0., -1.], [0.6, 0.8], [-1., -0.]] {
+                let a = at(kind, -0., 0., facing, 0.75);
+                for x in [0.0f32, 1., 1.25, 1.5, 1.75, 2.5, -2.5, 0.01, f32::from_bits(1)] {
+                    for offset in [x.next_down(), x, x.next_up()] {
+                        for y in [0., 0.75, 1.25, -1.6] {
+                            let b = at(other, offset, y, facing, 0.5);
+                            check(&a, &b);
+                            check(&b, &a);
+                        }
+                    }
+                }
+                check(&a, &at(other, 1., 1., [0.8, -0.6], 0.5));
+            }
+        }
+    }
+    let a = at(1, f32::MAX, 1., [f32::NAN, 0.], 0.5);
+    let b = at(1, -f32::MAX, 1., [0., 0.], 0.5);
+    assert!(overlaps_pc53(&a, &b).is_none());
+    check(&a, &b);
+}

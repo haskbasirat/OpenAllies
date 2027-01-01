@@ -254,9 +254,10 @@ pub fn org_died(world: &mut World, o: OrgId, killer: Option<KingdomId>) {
 /// object, which the economy tick holds at this moment.
 pub fn take_snapshot(world: &mut World, k: KingdomId, statistics: &Statistics) {
     let n = world.data.resources.len();
-    let kb = world.books.kingdom_mut(k, n).clone();
+    world.books.kingdom_mut(k, n);
     let mut scores: Vec<f32> = statistics.scores.iter().map(|s| f(*s)).collect();
     owned_scores(world, k, &mut scores);
+    let kb = &world.books.kingdoms[k as usize];
     let production: Vec<f32> = statistics.production.iter().map(|s| f(*s)).collect();
     // +0x10C, `min(count, 10)` rows: a LIMITED_CONSUMED row (type 2) its consumed,
     // a provider row (+0x2C) its provided, else provided minus consumed for types
@@ -279,14 +280,14 @@ pub fn take_snapshot(world: &mut World, k: KingdomId, statistics: &Statistics) {
         .collect();
     // +0x134: kingdom +0x218, statistic HERO_INVENTORY_SIZE: aa-play has no hero
     // inventory, and no shipped map of the corpus a hero.
-    let mut snapshot = Snapshot { production, scores, rates, word_134: 0.0, derived: Vec::new() };
+    let table = &world.data.statistics;
+    let mut snapshot = Snapshot { production, scores, rates, word_134: 0.0, derived: Vec::with_capacity(table.derived.len()) };
     // 0x58F420: each score's terms over what the snapshot has so far, in the
     // native list order; a score can read an earlier one.
-    let table = world.data.statistics.clone();
     for terms in &table.derived {
         let mut sum = 0.0f32;
         for &(index, weight) in terms {
-            sum = (f64::from(snapshot.value(&table, index as usize)) * f64::from(weight) + f64::from(sum)) as f32;
+            sum = (f64::from(snapshot.value(table, index as usize)) * f64::from(weight) + f64::from(sum)) as f32;
         }
         snapshot.derived.push(sum);
     }
@@ -301,8 +302,14 @@ fn owned_scores(world: &World, k: KingdomId, scores: &mut [f32]) {
         }
     };
     count(ORGANIZATIONS_OWNED, world.orgs.iter().filter(|o| o.alive && o.kingdom == k && !world.data.def(o.def).has_component("HQComponent")).count());
-    let owned: Vec<&crate::data::Def> = world.actors.iter().filter(|a| a.alive && !a.removed && a.kingdom == Some(k)).map(|a| world.data.def(a.def)).collect();
-    count(STRUCTURES_OWNED, owned.iter().filter(|d| d.has_component("StructureComponent")).count());
-    count(BUILDINGS_OWNED, owned.iter().filter(|d| d.has_component("ConstructionComponent")).count());
-    count(CITIES_OWNED, owned.iter().filter(|d| d.has_component("CityComponent")).count());
+    let (mut structures, mut buildings, mut cities) = (0, 0, 0);
+    for a in world.actors.iter().filter(|a| a.alive && !a.removed && a.kingdom == Some(k)) {
+        let d = world.data.def(a.def);
+        structures += usize::from(d.has_component("StructureComponent"));
+        buildings += usize::from(d.has_component("ConstructionComponent"));
+        cities += usize::from(d.has_component("CityComponent"));
+    }
+    count(STRUCTURES_OWNED, structures);
+    count(BUILDINGS_OWNED, buildings);
+    count(CITIES_OWNED, cities);
 }

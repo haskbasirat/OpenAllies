@@ -485,6 +485,13 @@ impl Fast {
                 Precision::Extended64 => {}
             }
         }
+        self.add_wide(other, precision)
+    }
+    // Do not pull the integer conversions and extended significand
+    // arithmetic into every ordinary finite PC53 expression. Splitting
+    // here also lets LLVM eliminate temporary Fast tags between calls.
+    #[inline(never)]
+    fn add_wide(&self, other: &Self, precision: Precision) -> Result<Self> {
         self.wide().add(&other.wide(), precision).map(Fast::from)
     }
     #[inline]
@@ -510,6 +517,10 @@ impl Fast {
                 Precision::Extended64 => {}
             }
         }
+        self.mul_wide(other, precision)
+    }
+    #[inline(never)]
+    fn mul_wide(&self, other: &Self, precision: Precision) -> Result<Self> {
         self.wide().mul(&other.wide(), precision).map(Fast::from)
     }
     #[inline]
@@ -534,6 +545,10 @@ impl Fast {
                 Precision::Extended64 => {}
             }
         }
+        self.div_wide(other, precision)
+    }
+    #[inline(never)]
+    fn div_wide(&self, other: &Self, precision: Precision) -> Result<Self> {
         self.wide().div(&other.wide(), precision).map(Fast::from)
     }
     /// Correctly rounded FSQRT at `precision`; -0 stays -0.
@@ -562,6 +577,10 @@ impl Fast {
                 Precision::Extended64 => {}
             }
         }
+        self.sqrt_wide(precision)
+    }
+    #[inline(never)]
+    fn sqrt_wide(&self, precision: Precision) -> Result<Self> {
         self.wide().sqrt(precision).map(Fast::from)
     }
     /// Exact remainder after a quotient truncated toward zero (FPREM); the

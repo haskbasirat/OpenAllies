@@ -30,7 +30,7 @@
 //! guessed route. As with flag 0, an error leaves the earlier search effects
 //! (epoch, marks, busy, output link, cache writes) in place: no retry is safe.
 use crate::region_search::{self, Mode, Outcome, RegionGraph, Request, Result, State};
-use aa_numeric::{Binary, Precision};
+use aa_numeric::Precision;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -65,6 +65,60 @@ pub enum CacheError {
 }
 fn err(e: CacheError) -> region_search::Error {
     region_search::Error::RouteCache(e)
+}
+
+trait WalkKey: Copy + Default + Eq + std::hash::Hash {
+    fn bucket(self) -> u32;
+}
+
+impl WalkKey for u32 {
+    fn bucket(self) -> u32 {
+        self
+    }
+}
+
+impl WalkKey for (u32, u32) {
+    fn bucket(self) -> u32 {
+        self.0 ^ self.1
+    }
+}
+
+/// Most cached chains are short. Keep the prefix on the stack, preserving
+/// detection of the very first duplicate (including duplicates on long
+/// chains) without allocating a hash table for every reverse hop.
+struct Seen<T> {
+    prefix: [T; 32],
+    buckets: u64,
+    used: usize,
+    spill: Option<HashSet<T>>,
+}
+
+impl<T: WalkKey> Seen<T> {
+    fn new() -> Self {
+        Self {
+            prefix: [T::default(); 32],
+            buckets: 0,
+            used: 0,
+            spill: None,
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, item: T) -> bool {
+        // Only scan the prefix on a possible match. Collisions still
+        // compare the entire ID or pair before reporting a cycle.
+        let bit = 1u64.wrapping_shl(item.bucket());
+        if self.buckets & bit != 0 && self.prefix[..self.used].contains(&item) {
+            return false;
+        }
+        if self.used == self.prefix.len() {
+            return self.spill.get_or_insert_with(HashSet::new).insert(item);
+        }
+        self.buckets |= bit;
+        self.prefix[self.used] = item;
+        self.used += 1;
+        true
+    }
 }
 
 /// Caller-owned native route cache (the manager's +0x40 object).
@@ -158,7 +212,7 @@ fn neighbour(graph: &RegionGraph, region: u32, index: u8) -> Result<u32> {
     })
 }
 /// 0x7B90C0: first adjacency slot of `region` holding `target`, else 0xFE.
-fn adjacency_index(graph: &RegionGraph, region: u32, target: u32) -> Result<u8> {
+pub(crate) fn adjacency_index(graph: &RegionGraph, region: u32, target: u32) -> Result<u8> {
     Ok(graph
         .node(region)?
         .neighbors
@@ -182,27 +236,36 @@ fn hop(cache: &RouteCache, graph: &RegionGraph, x: u32, y: u32, watch: Option<u3
     if x < y {
         return read(x, y);
     }
-    let mut last = None;
-    let mut y = y;
-    if y < x {
-        let mut seen = HashSet::new();
-        loop {
-            if !seen.insert(y) {
-                return Err(err(CacheError::Cycle(y, x)));
-            }
-            last = Some(y);
-            let index = read(y, x)?;
-            y = neighbour(graph, y, index)?;
-            if y >= x {
-                break;
-            }
+    if x == y {
+        return Err(err(CacheError::EqualHopPair(x)));
+    }
+    // This inner walk only reads immutable data. Every continuing vertex
+    // is in 0..x, and revisiting one must repeat the identical suffix.
+    // A terminating walk therefore uses at most x reads. The outer record
+    // loop mutates pairs and must still check duplicates before each write.
+    let step = |at| neighbour(graph, at, read(at, x)?);
+    let mut current = y;
+    for _ in 0..x {
+        let next = step(current)?;
+        if next == x {
+            return adjacency_index(graph, x, current);
         }
+        if next > x {
+            return read(x, next);
+        }
+        current = next;
     }
-    if y != x {
-        return read(x, y);
+    report_cycle(y, x, step)
+}
+
+/// On a malformed cache recover the original first repeated region exactly.
+#[cold]
+fn report_cycle(mut current: u32, x: u32, step: impl Fn(u32) -> Result<u32>) -> Result<u8> {
+    let mut seen = Seen::new();
+    while seen.insert(current) {
+        current = step(current)?;
     }
-    let last = last.ok_or_else(|| err(CacheError::EqualHopPair(x)))?;
-    adjacency_index(graph, x, last)
+    Err(err(CacheError::Cycle(current, x)))
 }
 
 /// 0x5D8560 `ResetPathPlanner` on the manager's cache pointer. The original
@@ -224,39 +287,44 @@ pub(crate) fn early(cache: Option<&RouteCache>, start: u32, goal: u32) -> Result
 
 /// 0x53F120, called by mark 0x53F230 when flag 1 is set and `from != to`.
 /// Every pair (x, to) for x on the cached chain start..from receives the hop
-/// towards `to`, then the (from, to) pair itself.
+/// towards `to`, then the (from, to) pair itself. The reverse adjacency
+/// index read here is also the parent byte of the mark that follows.
 pub(crate) fn record(
     cache: Option<&mut RouteCache>,
     graph: &RegionGraph,
     start: u32,
     from: u32,
     to: u32,
-) -> Result<()> {
+) -> Result<u8> {
     let cache = cache.ok_or_else(|| err(CacheError::Missing))?;
     // Index, in `to`'s adjacency, of `from` (0xFE when absent).
     let back = adjacency_index(graph, to, from)?;
     graph.node(from)?;
     let mut cur = start;
-    let mut seen = HashSet::new();
+    let mut seen = Seen::new();
     while cur != from {
         if !seen.insert(cur) {
             return Err(err(CacheError::Cycle(cur, from)));
         }
-        if cur < to {
+        let index = if cur < to {
             let value = hop(cache, graph, cur, from, Some(to))?;
             cache.set(cur, to, value)?;
+            // The watched region cannot occur in a successful walk.
+            // Writing its pair cannot alter the hop just read.
+            value
         } else {
             cache.set(to, cur, back)?;
-        }
-        let index = hop(cache, graph, cur, from, Some(to))?;
+            hop(cache, graph, cur, from, Some(to))?
+        };
         cur = neighbour(graph, cur, index)?;
     }
     if from < to {
         let value = adjacency_index(graph, from, to)?;
-        cache.set(from, to, value)
+        cache.set(from, to, value)?;
     } else {
-        cache.set(to, from, back)
+        cache.set(to, from, back)?;
     }
+    Ok(back)
 }
 
 /// 0x53E920: the output list rebuilt from the cache. It is cleared first; the
@@ -281,26 +349,39 @@ pub(crate) fn build_path(
         return Ok(false);
     }
     let (mut a, mut b) = (start, goal);
-    let (mut front, mut back) = (Vec::new(), Vec::new());
-    let mut seen = HashSet::new();
+    // The cycle guard already stores the first pairs in traversal order.
+    // Only a chain longer than that prefix needs temporary heap storage.
+    let mut seen = Seen::new();
+    let mut tail = Vec::new();
     while a != b {
         if !seen.insert((a, b)) {
             return Err(err(CacheError::Cycle(a, b)));
         }
+        if seen.spill.is_some() {
+            tail.try_reserve(1)?;
+            tail.push((a, b));
+        }
         if a < b {
-            front.try_reserve(1)?;
-            front.push(a);
             a = neighbour(graph, a, cache.ordered(a, b)?)?;
         } else {
-            back.try_reserve(1)?;
-            back.push(b);
             b = neighbour(graph, b, cache.ordered(b, a)?)?;
         }
     }
-    path.try_reserve_exact(front.len() + back.len() + 1)?;
-    path.extend_from_slice(&front);
-    path.push(a);
-    path.extend(back.iter().rev());
+    let len = seen.used + tail.len() + 1;
+    path.try_reserve_exact(len)?;
+    path.resize(len, a);
+    let (mut first, mut last) = (0, len);
+    for &(x, y) in seen.prefix[..seen.used].iter().chain(&tail) {
+        if x < y {
+            path[first] = x;
+            first += 1;
+        } else {
+            last -= 1;
+            path[last] = y;
+        }
+    }
+    // The single slot left between the two ends holds the meeting node.
+    debug_assert_eq!(first + 1, last);
     Ok(true)
 }
 
@@ -336,12 +417,44 @@ pub fn path_cost(graph: &RegionGraph, path: &[u32], precision: Precision) -> Res
     }
     let mut local = 0u32;
     for pair in path.windows(2) {
-        let distance = graph.distance(pair[0], pair[1], precision)?;
-        local = distance
-            .add(&Binary::from_f32_bits(local)?, precision)?
-            .store_f32()?;
+        local = graph.add_distance(pair[0], pair[1], local, precision)?;
     }
     Ok(local)
+}
+
+/// Owned graph for repeated cost queries. Shared access to topology only:
+/// turns may change visit marks and parents, never adjacency. A malformed
+/// graph still returns the original validation error on every query.
+#[derive(Debug, Clone)]
+pub struct CostGraph {
+    graph: RegionGraph,
+    validated: bool,
+    path: Vec<u32>,
+}
+
+impl CostGraph {
+    pub fn new(graph: RegionGraph) -> Self {
+        Self { graph, validated: false, path: Vec::new() }
+    }
+
+    pub fn graph(&self) -> &RegionGraph {
+        &self.graph
+    }
+
+    pub fn cost(&mut self, request: Request, state: &mut State, cache: Option<&mut RouteCache>) -> Result<u32> {
+        if !self.validated {
+            self.graph.validate()?;
+            self.validated = true;
+        }
+        region_search::run_validated::<false>(
+            &mut self.graph,
+            request,
+            state,
+            &mut self.path,
+            Mode::Cached(cache),
+        )?;
+        path_cost(&self.graph, &self.path, request.precision)
+    }
 }
 
 /// Result of [`route_cost`].
@@ -373,4 +486,157 @@ pub fn route_cost(
         path,
         cost_bits,
     })
+}
+
+#[cfg(test)]
+mod cost_tests {
+    use super::*;
+    use crate::region_search::{Error, RegionNode};
+    use aa_numeric::Binary;
+
+    fn line(count: u32) -> RegionGraph {
+        let nodes = (0..count).map(|i| {
+            let neighbors: Vec<_> = [i.wrapping_sub(1), i + 1].into_iter().filter(|&j| j < count).collect();
+            RegionNode {
+                position_bits: [(i as f32 * 3.0).to_bits(), 0],
+                category: 1,
+                distance_cache: neighbors.iter().map(|&j| (j, 3f32.to_bits())).collect(),
+                neighbors,
+                visit_epoch: 0,
+                parent_neighbor: u8::MAX,
+            }
+        }).collect();
+        RegionGraph { nodes, epoch: 253, ready: true }
+    }
+
+    #[test]
+    fn reverse_hop_handles_full_walks_overshoots_and_the_first_repeated_region() {
+        let mut graph = line(44);
+        let mut cache = RouteCache::build(44).unwrap();
+        let x = 42;
+        for i in 0..x {
+            cache.set(i, x, adjacency_index(&graph, i, i + 1).unwrap()).unwrap();
+        }
+        // The longest possible successful walk reaches x on its x-th read.
+        assert_eq!(hop(&cache, &graph, x, 0, None).unwrap(), 0);
+        assert!(matches!(
+            hop(&cache, &graph, x, 0, Some(31)),
+            Err(Error::RouteCache(CacheError::SelfOverlap(42)))
+        ));
+        cache.set(x, 43, 1).unwrap();
+        graph.nodes[40].neighbors[1] = 43;
+        assert_eq!(hop(&cache, &graph, x, 0, None).unwrap(), 1);
+        for first in [0, 4, 35, 40] {
+            graph.nodes[40].neighbors[1] = first;
+            assert!(matches!(
+                hop(&cache, &graph, x, 0, None),
+                Err(Error::RouteCache(CacheError::Cycle(id, 42))) if id == first
+            ));
+        }
+    }
+
+    #[test]
+    fn cost_only_queries_keep_the_same_marks_epochs_and_cache_rows() {
+        let mut graph = line(39);
+        let mut solver = CostGraph::new(graph.clone());
+        let mut cache = RouteCache::build(graph.nodes.len()).unwrap();
+        let mut copy = cache.clone();
+        let mut state = State { busy: false, output_linked: false };
+        let mut other = state;
+        for (start, goal) in [(38, 0), (0, 38), (19, 19), (3, 13), (13, 3), (2, 37)] {
+            let request = Request { start, goal, precision: Precision::Double53, queue_limit: Some(8192) };
+            let normal = route_cost(&mut graph, request, &mut state, Some(&mut cache)).unwrap();
+            let cost = solver.cost(request, &mut other, Some(&mut copy)).unwrap();
+            assert_eq!(cost, (3.0 * start.abs_diff(goal) as f32).to_bits());
+            assert_eq!(cost, normal.cost_bits);
+            assert_eq!(copy, cache);
+            assert_eq!((other.busy, other.output_linked), (state.busy, state.output_linked));
+            assert_eq!(solver.graph().epoch, graph.epoch);
+            for (a, b) in graph.nodes.iter().zip(&solver.graph().nodes) {
+                assert_eq!((a.visit_epoch, a.parent_neighbor), (b.visit_epoch, b.parent_neighbor));
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_adjacency_never_becomes_valid_after_a_failed_query() {
+        let mut graph = line(4);
+        graph.nodes[3].neighbors.push(55);
+        let mut solver = CostGraph::new(graph);
+        let mut state = State { busy: false, output_linked: false };
+        for _ in 0..2 {
+            let request = Request { start: 0, goal: 0, precision: Precision::Double53, queue_limit: None };
+            assert!(matches!(solver.cost(request, &mut state, None), Err(Error::InvalidNode(55))));
+            assert_eq!(solver.graph().epoch, 253);
+            assert!(!state.busy && !state.output_linked);
+        }
+    }
+
+    #[test]
+    fn cycle_guard_recognizes_duplicates_on_either_side_of_inline_capacity() {
+        let mut visited = Seen::<(u32, u32)>::new();
+        for k in 0..48 {
+            assert!(visited.insert((k, 90)));
+        }
+        for k in [0, 15, 16, 17, 31, 32, 33, 47] {
+            assert!(!visited.insert((k, 90)));
+            assert!(visited.insert((k, 91)));
+        }
+    }
+
+    #[test]
+    fn reconstruction_retains_both_ends_across_inline_capacity() {
+        for count in [2u32, 32, 33, 34, 39, 40] {
+            let mut graph = line(count);
+            let mut cache = RouteCache::build(count as usize).unwrap();
+            // Each step overtakes the other end until the two meet.
+            for i in 0..count - 1 {
+                graph.nodes[i as usize].neighbors = vec![(i + 2).min(count - 1)];
+                cache.set(i, i + 1, 0).unwrap();
+            }
+            let expected: Vec<_> = (0..count)
+                .step_by(2)
+                .chain((1..count).step_by(2).rev())
+                .collect();
+            let mut path = vec![u32::MAX];
+            assert!(build_path(Some(&cache), &graph, 0, 1, &mut path).unwrap());
+            assert_eq!(path, expected);
+            assert!(build_path(Some(&cache), &graph, 1, 0, &mut path).unwrap());
+            path.reverse();
+            assert_eq!(path, expected);
+            cache.set(count - 2, count - 1, 1).unwrap();
+            assert!(matches!(
+                build_path(Some(&cache), &graph, 0, 1, &mut path),
+                Err(Error::RouteCache(CacheError::InvalidHop { .. }))
+            ));
+            assert!(path.is_empty());
+        }
+    }
+
+    #[test]
+    fn cycle_guard_checks_collisions_and_long_walks_against_a_set() {
+        let mut visited = Seen::new();
+        let mut expected = HashSet::new();
+        for id in (0u32..80).chain((0..80).rev()).map(|i| 64 * i + 3) {
+            assert_eq!(visited.insert(id), expected.insert(id));
+        }
+    }
+
+    #[test]
+    fn cached_distance_sums_keep_binary32_stores_and_reject_overflow() {
+        let mut g = line(2);
+        let p = Precision::Double53;
+        let values = [0, 0x8000_0000, 1, 0x0080_0000, 1f32.to_bits(), 0x3f80_0001,
+            0x3380_0000, 0x3380_0001, 0x7f7f_ffff, 0xff7f_ffff, 0x7f80_0000];
+        for d in values {
+            g.nodes[0].distance_cache.insert(1, d);
+            for a in values {
+                let expected = (|| -> Result<u32> {
+                    Ok(g.distance(0, 1, p)?.add(&Binary::from_f32_bits(a)?, p)?.store_f32()?)
+                })();
+                assert_eq!(g.add_distance(0, 1, a, p).map_err(|e| e.to_string()),
+                    expected.map_err(|e| e.to_string()), "{d:x} + {a:x}");
+            }
+        }
+    }
 }

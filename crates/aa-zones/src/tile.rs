@@ -110,6 +110,7 @@ impl ZoneMap {
             .then(|| y as usize * self.geometry.width as usize + x as usize)
     }
 
+    #[inline]
     pub fn tile(&self, t: usize) -> Result<&TileZones> {
         self.tiles.get(t).ok_or(Error::TileOutside(t as i64))
     }
@@ -214,17 +215,20 @@ fn bit(index: u32) -> u32 {
 
 /// `0x54ECB0`: explored by `k` (non-major: true). The original dereferences
 /// a null kingdom.
+#[inline]
 pub fn explored(word: u32, k: Option<&Kingdom>) -> Result<bool> {
     let k = k.ok_or(Error::NativeNull("kingdom (0x54ECB0)"))?;
     Ok(k.nonmajor != 0 || word & bit(k.index) != 0)
 }
 
 /// `0x54EC70`: visible to `k` (non-major: true).
+#[inline]
 pub fn visible(word: u32, k: Option<&Kingdom>) -> Result<bool> {
     let k = k.ok_or(Error::NativeNull("kingdom (0x54EC70)"))?;
     Ok(k.nonmajor != 0 || word & bit(k.index.wrapping_add(VISIBLE_SHIFT)) != 0)
 }
 
+#[inline]
 fn set_bit(word: &mut u32, k: Option<&Kingdom>, offset: u32, on: bool) -> Result<()> {
     let k = k.ok_or(Error::NativeNull("kingdom (fog word update)"))?;
     if k.nonmajor == 0 {
@@ -239,11 +243,13 @@ fn set_bit(word: &mut u32, k: Option<&Kingdom>, offset: u32, on: bool) -> Result
 }
 
 /// `0x54EA80` / `0x54EAB0`: set / clear explored.
+#[inline]
 pub fn set_explored(word: &mut u32, k: Option<&Kingdom>, on: bool) -> Result<()> {
     set_bit(word, k, 0, on)
 }
 
 /// `0x54EAE0` / `0x54EB10`: set / clear visible.
+#[inline]
 pub fn set_visible(word: &mut u32, k: Option<&Kingdom>, on: bool) -> Result<()> {
     set_bit(word, k, VISIBLE_SHIFT, on)
 }
@@ -318,18 +324,35 @@ pub fn reveal<W: ZoneWorld + ?Sized>(
     explore: bool,
     show: bool,
 ) -> Result<()> {
+    reveal_tiles(&mut map.tiles, w, t, kingdom, explore, show)
+}
+
+/// A reveal writes only the fog word. Borrow the tiles separately so a
+/// discovery callback can keep reading its original zone set in place.
+pub(crate) fn reveal_tiles<W: ZoneWorld + ?Sized>(
+    tiles: &mut [TileZones],
+    w: &mut W,
+    t: usize,
+    kingdom: u32,
+    explore: bool,
+    show: bool,
+) -> Result<()> {
     let k = kingdom_of(w, kingdom)?;
+    if !explore && !show {
+        return Ok(());
+    }
+    let fog = &mut tiles.get_mut(t).ok_or(Error::TileOutside(t as i64))?.fog;
     let mut notify = false;
-    if explore && !explored(map.tile(t)?.fog, k.as_ref())? {
-        set_explored(&mut map.tile_mut(t)?.fog, k.as_ref(), true)?;
+    if explore && !explored(*fog, k.as_ref())? {
+        set_explored(fog, k.as_ref(), true)?;
         notify = show;
         if w.sai_enabled()? {
             w.sai(SaiHook::ExploredInc, t, kingdom)?;
         }
     }
-    if show && !visible(map.tile(t)?.fog, k.as_ref())? {
+    if show && !visible(*fog, k.as_ref())? {
         let no_fog = !w.fog_enabled()?;
-        set_visible(&mut map.tile_mut(t)?.fog, k.as_ref(), true)?;
+        set_visible(fog, k.as_ref(), true)?;
         if w.sai_enabled()? && !no_fog {
             w.sai(SaiHook::VisibleInc, t, kingdom)?;
         }
@@ -338,7 +361,7 @@ pub fn reveal<W: ZoneWorld + ?Sized>(
     if !notify {
         return Ok(());
     }
-    let e = explored(map.tile(t)?.fog, k.as_ref())?;
+    let e = explored(*fog, k.as_ref())?;
     for a in w.tile_actors(t)? {
         w.actor_reveal(a, kingdom, e, show)?;
     }

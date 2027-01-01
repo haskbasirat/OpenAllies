@@ -68,6 +68,7 @@ enum Mode {
 
 fn track(
     mut tracker: ResMut<Tracker>,
+    clock: Option<Res<session::PresentationClock>>,
     time: Res<Time<Real>>,
     state: Res<State<AppState>>,
     battle: Option<Res<Battle>>,
@@ -83,13 +84,22 @@ fn track(
                 && !b.in_film()
                 && !b.observer
                 && !windows.is_empty()
-                && !quit.is_some_and(|q| q.requested) =>
+                && !quit.as_deref().is_some_and(|q| q.requested) =>
         {
             if b.paused
                 || f.options_open()
                 || f.ui.message_box.is_some()
                 || f.hud.as_ref().is_some_and(|hud| hud.menu_open())
             {
+                Mode::Paused
+            } else {
+                Mode::Playing
+            }
+        }
+        (None, Some(f)) if clock.is_some_and(|c| c.waiting)
+            && *state.get() == AppState::Battle && f.page == Page::Game
+            && !windows.is_empty() && !quit.is_some_and(|q| q.requested) => {
+            if f.options_open() || f.ui.message_box.is_some() || f.hud.as_ref().is_some_and(|hud| hud.menu_open()) {
                 Mode::Paused
             } else {
                 Mode::Playing

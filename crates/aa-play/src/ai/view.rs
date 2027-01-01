@@ -74,6 +74,7 @@ pub struct TruckView {
 
 pub struct View<'w> {
     pub world: &'w World,
+    pub(super) sites: crate::deploy::SiteSearch<'w>,
     pub(super) placements: Option<&'w crate::movement::PlacementQueries>,
     pub me: usize,
     pub kingdom: KingdomId,
@@ -135,11 +136,17 @@ impl<'w> View<'w> {
         };
         // 4D0180 of standing actors: Performer +60 (57E430), Defender abilities
         // included; the table of definitions (bound.cv) is +1E4.
-        let standing_table = standing_values(world);
-        let standing = |d: DefId| standing_table.get(d as usize).copied().unwrap_or(0.0);
-        let mut orgs = Vec::new();
-        for org in world.orgs.iter().filter(|o| o.alive) {
-            let Some(owner) = kingdom_index(world, org.kingdom) else { continue };
+        let standing = standing_lookup(world);
+        let fog = crate::fog::enabled(world);
+        let others = |owner: Option<usize>| owner.is_some_and(|o| o != me && !allied.get(o).copied().unwrap_or(false));
+        let organization = |org: &crate::world::Organization| {
+            if !org.alive {
+                return None;
+            }
+            let owner = kingdom_index(world, org.kingdom)?;
+            if fog && others(Some(owner)) && !crate::fog::org_visible(world, org.id, Some(kingdom)) {
+                return None;
+            }
             let def = data.def(org.def);
             let published = published_cv(world, org.id);
             let mut cv = published.unwrap_or(0.0);
@@ -176,7 +183,7 @@ impl<'w> View<'w> {
                 }
             }
             if members == 0 {
-                continue;
+                return None;
             }
             let state = world.combat.org(org.id);
             let mut pos = sum / members as f32;
@@ -195,7 +202,7 @@ impl<'w> View<'w> {
             };
             let props = &bound.props[org.def as usize];
             let military = !has(&def.properties, "hq") && truck.is_none() && !has(props, "economic_truck") && cv > 0.0;
-            orgs.push(OrgView {
+            Some(OrgView {
                 id: org.id,
                 owner,
                 def: org.def,
@@ -216,40 +223,109 @@ impl<'w> View<'w> {
                 members,
                 out_of_supply: world.books.org(org.id).is_some_and(|b| b.out_of_supply),
                 builder,
-            });
-        }
-        let mut buildings = Vec::new();
-        let mut trucks = Vec::new();
-        for a in world.actors.iter().filter(|a| a.alive && !a.removed) {
-            let def = data.def(a.def);
-            let owner = a.kingdom.and_then(|k| kingdom_index(world, k));
-            let city = def.city || has(&def.properties, "property_city");
-            match def.class {
-                Some(DefClass::Building) | Some(DefClass::Other) if def.class == Some(DefClass::Building) || city => {
-                    let queue = a.queue.len().max(world.books.actor(a.id).map_or(0, |b| b.queue.items.len()));
-                    let radius = def.blocking_size.map_or(4.0, |s| s[0].max(s[1]) * 0.5);
-                    buildings.push(BuildingView {
-                        id: a.id,
-                        owner,
-                        def: a.def,
-                        pos: a.pos.truncate(),
-                        cv: actor_cv(world, a.id, standing(a.def)),
-                        health: (a.health / max_health(a.id).max(1e-3)).clamp(0.0, 1.0),
-                        city,
-                        recruits: !def.recruits.is_empty(),
-                        queue,
-                        supply_range: def.supply_range,
-                        radius,
-                    });
+            })
+        };
+        let structures = |actors: &[crate::world::Actor]| {
+            let mut buildings = Vec::new();
+            let mut trucks = Vec::new();
+            for a in actors.iter().filter(|a| a.alive && !a.removed) {
+                let def = data.def(a.def);
+                match def.class {
+                    Some(DefClass::Building | DefClass::Other) => {
+                        let city = def.city || has(&def.properties, "property_city");
+                        if def.class != Some(DefClass::Building) && !city {
+                            continue;
+                        }
+                        let owner = a.kingdom.and_then(|k| kingdom_index(world, k));
+                        let mut pos = a.pos.truncate();
+                        if fog && others(owner) {
+                            match crate::fog::sighting(world, a.id, Some(kingdom)) {
+                                crate::fog::Sighting::Remembered(m) => pos = m.pos.truncate(),
+                                crate::fog::Sighting::Hidden if !known_static(world, a.id, kingdom) => continue,
+                                _ => {}
+                            }
+                        }
+                        let queue = a.queue.len().max(world.books.actor(a.id).map_or(0, |b| b.queue.items.len()));
+                        let radius = def.blocking_size.map_or(4.0, |s| s[0].max(s[1]) * 0.5);
+                        buildings.push(BuildingView {
+                            id: a.id,
+                            owner,
+                            def: a.def,
+                            pos,
+                            cv: actor_cv(world, a.id, standing(a.def)),
+                            health: (a.health / max_health(a.id).max(1e-3)).clamp(0.0, 1.0),
+                            city,
+                            recruits: !def.recruits.is_empty(),
+                            queue,
+                            supply_range: def.supply_range,
+                            radius,
+                        });
+                    }
+                    Some(DefClass::Truck) => {
+                        let owner = a.kingdom.and_then(|k| kingdom_index(world, k));
+                        let (Some(owner), Some(unpacks_to)) = (owner, def.unpacks_to) else { continue };
+                        if fog && others(Some(owner)) && !crate::fog::actor_visible(world, a.id, Some(kingdom)) {
+                            continue;
+                        }
+                        let deploying = truck_deploying(world, a.id);
+                        trucks.push(TruckView { id: a.id, owner, org: a.org, def: a.def, pos: a.pos.truncate(), unpacks_to, deploying, speed: def.speed_max });
+                    }
+                    _ => {}
                 }
-                Some(DefClass::Truck) => {
-                    let (Some(owner), Some(unpacks_to)) = (owner, def.unpacks_to) else { continue };
-                    let deploying = truck_deploying(world, a.id);
-                    trucks.push(TruckView { id: a.id, owner, org: a.org, def: a.def, pos: a.pos.truncate(), unpacks_to, deploying, speed: def.speed_max });
-                }
-                _ => {}
             }
-        }
+            (buildings, trucks)
+        };
+        // All reads use the same world snapshot. Keep each organization's
+        // member sums on one worker and concatenate in roster order.
+        let (orgs, (buildings, trucks)) = if world.orgs.len() >= 256 && rayon::current_num_threads() > 1 {
+            use rayon::prelude::*;
+            let meter = crate::perf_trace::BatchMeter::enabled();
+            // Bound the number of partial vectors as old slots accumulate.
+            // Both branches share the pool and publish in original ID order.
+            let lanes = rayon::current_num_threads().min(8);
+            let views = rayon::join(|| {
+                let batch = world.orgs.len().div_ceil(lanes).max(32);
+                let chunks: Vec<_> = world.orgs.par_chunks(batch).map(|chunk| {
+                    let make = || chunk.iter().filter_map(organization).collect::<Vec<_>>();
+                    match &meter {
+                        Some(m) => m.measure(make),
+                        None => make(),
+                    }
+                }).collect();
+                let mut orgs = Vec::with_capacity(chunks.iter().map(Vec::len).sum());
+                for chunk in chunks {
+                    orgs.extend(chunk);
+                }
+                orgs
+            }, || {
+                // In long battles the actor array also includes all dead
+                // slots. Split its scan and visibility checks independently
+                // from the organization scan. Preserve actor ID order.
+                if world.actors.len() < 2048 {
+                    return structures(&world.actors);
+                }
+                let batch = world.actors.len().div_ceil(lanes).max(512);
+                let chunks: Vec<_> = world.actors.par_chunks(batch).map(|actors| {
+                    match &meter {
+                        Some(m) => m.measure(|| structures(actors)),
+                        None => structures(actors),
+                    }
+                }).collect();
+                let mut buildings = Vec::with_capacity(chunks.iter().map(|(bs, _)| bs.len()).sum());
+                let mut trucks = Vec::with_capacity(chunks.iter().map(|(_, ts)| ts.len()).sum());
+                for (bs, ts) in chunks {
+                    buildings.extend(bs);
+                    trucks.extend(ts);
+                }
+                (buildings, trucks)
+            });
+            if let Some(m) = meter {
+                m.report("ai_view");
+            }
+            views
+        } else {
+            (world.orgs.iter().filter_map(organization).collect(), structures(&world.actors))
+        };
         // Fog of war (UI/fog owner hook): a computer player knows the other
         // sides' actors as its kingdom sees them. The region target scan
         // `7BB5E0` asks a mobile target (`79E380` of its definition) its
@@ -264,19 +340,7 @@ impl<'w> View<'w> {
         // enemy Corps HQ first at 270 s). A target it does not see is
         // ordered at its kingdom's record position (`0x7C7C30`/`0x4EA430`).
         let mut ghosts = Vec::new();
-        if crate::fog::enabled(world) {
-            let others = |owner: Option<usize>| owner.is_some_and(|o| o != me && !allied.get(o).copied().unwrap_or(false));
-            orgs.retain(|o| !others(Some(o.owner)) || crate::fog::org_visible(world, o.id, Some(kingdom)));
-            buildings.retain_mut(|b| {
-                if !others(b.owner) {
-                    return true;
-                }
-                if let crate::fog::Sighting::Remembered(m) = crate::fog::sighting(world, b.id, Some(kingdom)) {
-                    b.pos = m.pos.truncate();
-                }
-                knows(world, b.id, kingdom)
-            });
-            trucks.retain(|t| !others(Some(t.owner)) || crate::fog::actor_visible(world, t.id, Some(kingdom)));
+        if fog {
             for (id, m) in crate::fog::memories(world, Some(kingdom)) {
                 if world.actors.get(id as usize).is_some_and(|a| a.alive && !a.removed) {
                     continue;
@@ -298,7 +362,7 @@ impl<'w> View<'w> {
                 }
             }
         }
-        View { world, placements: None, me, kingdom, team, hostile, allied, orgs, buildings, trucks, ghosts, income, stockpile: k.stockpile }
+        View { world, sites: crate::deploy::SiteSearch::new(world), placements: None, me, kingdom, team, hostile, allied, orgs, buildings, trucks, ghosts, income, stockpile: k.stockpile }
     }
 
     pub fn mine(&self, owner: Option<usize>) -> bool {
@@ -322,11 +386,13 @@ impl<'w> View<'w> {
 pub(crate) fn knows(world: &World, actor: ActorId, kingdom: crate::world::KingdomId) -> bool {
     match crate::fog::sighting(world, actor, Some(kingdom)) {
         crate::fog::Sighting::Visible | crate::fog::Sighting::Remembered(_) => true,
-        crate::fog::Sighting::Hidden => {
-            let def = world.data.def(world.actors[actor as usize].def);
-            crate::fog::actor_seen(world, actor, Some(kingdom)) && matches!(def.class, Some(DefClass::Building)) && crate::zones::def_detection(def).keeps_memory
-        }
+        crate::fog::Sighting::Hidden => known_static(world, actor, kingdom),
     }
+}
+
+fn known_static(world: &World, actor: ActorId, kingdom: KingdomId) -> bool {
+    let def = world.data.def(world.actors[actor as usize].def);
+    crate::fog::actor_seen(world, actor, Some(kingdom)) && matches!(def.class, Some(DefClass::Building)) && crate::zones::def_detection(def).keeps_memory
 }
 
 /// A truck is on its way to unpack or unpacking. An HQ regiment's truck
@@ -352,6 +418,83 @@ pub fn standing_values(world: &World) -> Vec<f32> {
         Some(e) => e.defs.iter().map(|d| d.performer_value).collect(),
         None => combat::performer_values(&world.data, &combat::Rules::from_data(&world.data)),
     }
+}
+
+/// A prepared battle already owns the performer table. Unprepared worlds
+/// still need the same fallback calculation once per view.
+pub(super) fn standing_lookup(world: &World) -> impl Fn(DefId) -> f32 + '_ {
+    let prepared = world.combat.extras.as_deref();
+    let fallback = prepared.is_none().then(|| standing_values(world));
+    move |d| match prepared {
+        Some(e) => e.defs.get(d as usize).map_or(0., |v| v.performer_value),
+        None => fallback.as_ref().and_then(|v| v.get(d as usize)).copied().unwrap_or(0.),
+    }
+}
+
+#[test]
+fn performer_lookup_matches_the_full_table_before_and_after_preparation() {
+    let (mut world, ..) = super::rai::tests::test_world_and_ai();
+    let check = |w: &World| {
+        let values = standing_values(w);
+        let lookup = standing_lookup(w);
+        for (i, v) in values.iter().enumerate() {
+            assert_eq!(lookup(i as DefId).to_bits(), v.to_bits());
+        }
+        assert_eq!(lookup(u32::MAX).to_bits(), 0);
+    };
+    assert!(world.combat.extras.is_some());
+    check(&world);
+    world.combat.extras = None;
+    check(&world);
+}
+
+#[test]
+fn parallel_view_keeps_member_values_and_roster_order() {
+    use crate::ai::rai::tests::{spawn_org, test_world_and_ai};
+    let (mut world, _, _, _, bound, _) = test_world_and_ai();
+    for i in 0..271 {
+        let pos = Vec2::new((i % 64) as f32, (i / 64) as f32);
+        let (org, actor) = spawn_org(&mut world, 3, 1, i % 2, pos);
+        world.actors[actor as usize].health = (i % 79 + 1) as f32;
+        world.orgs[org as usize].alive = i % 7 != 0;
+        if i % 4 == 0 {
+            let second = world.spawn_actor(1, Some(i % 2), (pos + Vec2::X).extend(0.), 0.);
+            world.actors[second as usize].org = Some(org);
+            world.orgs[org as usize].members.push(second);
+        }
+    }
+    use crate::data::Def;
+    std::sync::Arc::make_mut(&mut world.data).defs.extend([
+        Def { class: Some(DefClass::Building), health: 125., ..Default::default() },
+        Def { class: Some(DefClass::Truck), unpacks_to: Some(4), ..Default::default() },
+    ]);
+    // Include dead slots, several complete actor chunks and a partial tail.
+    let template = world.actors[0].clone();
+    for id in world.actors.len() as u32..2091 {
+        let mut a = template.clone();
+        a.id = id;
+        a.def = 4 + id % 2;
+        a.org = None;
+        a.kingdom = Some((id / 2) % 2);
+        a.alive = id % 3 == 0;
+        a.removed = id % 7 == 0;
+        a.pos.x = (id % 128) as f32;
+        world.actors.push(a);
+    }
+    let read = |threads| rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
+        let view = View::build(&world, &bound, 0);
+        let orgs = view.orgs.into_iter().map(|o| {
+            (o.id, o.owner, o.members, o.pos.to_array().map(f32::to_bits), o.cv.to_bits(), o.health.to_bits(), o.speed.to_bits())
+        }).collect::<Vec<_>>();
+        let buildings = view.buildings.iter().map(|b| (b.id, b.owner, b.pos.x.to_bits(), b.health.to_bits())).collect::<Vec<_>>();
+        let trucks = view.trucks.iter().map(|t| (t.id, t.owner, t.pos.x.to_bits(), t.deploying)).collect::<Vec<_>>();
+        (orgs, buildings, trucks)
+    });
+    let serial = read(1);
+    assert!(serial.0.len() > 200 && serial.0.windows(2).all(|w| w[0].0 < w[1].0));
+    assert!(serial.1.len() > 200 && serial.1.windows(2).all(|w| w[0].0 < w[1].0));
+    assert!(serial.2.len() > 200 && serial.2.windows(2).all(|w| w[0].0 < w[1].0));
+    assert_eq!(serial, read(4));
 }
 
 #[test]

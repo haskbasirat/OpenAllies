@@ -290,6 +290,9 @@ pub struct World {
     /// Session-local NoWait toggle from a single-player recording. Only the
     /// film driver changes this. It is never a player or network command.
     pub film_no_wait: bool,
+    /// Local custom battle rule. The map slot is stable across film roster
+    /// ordering. Legacy games, LAN and campaigns leave this unset.
+    pub unpack_retry_slot: Option<usize>,
     pub tick: u64,
     /// Battle time in seconds (tick * DT).
     pub time: f32,
@@ -367,6 +370,7 @@ impl World {
             map,
             session_started: false,
             film_no_wait: false,
+            unpack_retry_slot: None,
             tick: 0,
             time: 0.0,
             kingdoms: Vec::new(),

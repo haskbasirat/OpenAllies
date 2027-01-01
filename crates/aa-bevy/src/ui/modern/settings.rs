@@ -1957,8 +1957,9 @@ mod tests {
 
     #[test]
     fn game_speed_drag_reaches_exact_min_and_max_percent() {
-        let lo = -2.0_f32;
-        let hi = 2.0_f32;
+        let mut battle = crate::session::Battle::new(aa_play::World::empty(Default::default(), Default::default(), 71), 0);
+        battle.local_custom = true;
+        let (lo, hi) = battle.speed_limits();
         let t_min = slider_drag_fraction(300.0, 500.0, 220.0); // past left edge
         let t_max = slider_drag_fraction(700.0, 500.0, 220.0); // past right edge
         assert_eq!(t_min, 0.0);

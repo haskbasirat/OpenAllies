@@ -412,8 +412,7 @@ pub fn sync_modern_hud(
     }
 
     update_minimap_frustum(&draw, &refs.frustum_segments, field::map_side(s), s.f(2.0), &mut node_q, &mut ui_tf_q);
-    let stroke = drag_stroke(window.min_element() / to_logical) * to_logical;
-    update_drag_box(&mut commands, &mut refs, selecting.as_deref(), to_logical, stroke, &mut node_q);
+    ensure_drag_box(&mut commands, &mut refs);
     // While an operation is aimed its card stays open, and says what to do next.
     let aiming = selecting.as_deref().and_then(|sel| {
         let Some(crate::ui::hud::TargetOrder::Ability(i)) = sel.armed else { return None };
@@ -793,16 +792,8 @@ fn drag_stroke(short_side: f32) -> f32 {
     (short_side / 540.0).round().clamp(2.0, 6.0)
 }
 
-fn update_drag_box(
-    commands: &mut Commands,
-    refs: &mut ModernHudRefs,
-    selecting: Option<&Selecting>,
-    to_logical: f32,
-    stroke: f32,
-    node_q: &mut Query<(&mut Node, &mut Visibility)>,
-) {
-    let drag = selecting.and_then(|s| s.drag);
-    let entity = *refs.drag_box.get_or_insert_with(|| {
+fn ensure_drag_box(commands: &mut Commands, refs: &mut ModernHudRefs) {
+    refs.drag_box.get_or_insert_with(|| {
         commands
             .spawn((
                 Node {
@@ -821,8 +812,43 @@ fn update_drag_box(
             ))
             .id()
     });
+}
+
+fn drag_geometry(start: Vec2, end: Vec2, to_logical: f32) -> [Val; 4] {
+    let lo = start.min(end) * to_logical;
+    let hi = start.max(end) * to_logical;
+    [lo.x, lo.y, (hi.x - lo.x).max(1.0), (hi.y - lo.y).max(1.0)].map(Val::Px)
+}
+
+/// Update uses the selection after input has handled press/release. Between
+/// turns the worker owns Battle, so only preview the endpoint from the
+/// physical cursor. Scripted frames keep their own pointer coordinates.
+pub(super) fn present_drag_box(
+    mut commands: Commands,
+    refs: Res<ModernHudRefs>,
+    selecting: Option<Res<Selecting>>,
+    clock: Option<Res<crate::session::PresentationClock>>,
+    script: Option<Res<crate::ui::script::Script>>,
+    buttons: Option<Res<ButtonInput<MouseButton>>>,
+    settings: Option<Res<VisualSettings>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut node_q: Query<(&mut Node, &mut Visibility)>,
+) {
+    let Some(entity) = refs.drag_box else { return };
+    let Ok(window) = windows.single() else { return };
+    let drag = selecting.as_deref().and_then(|sel| {
+        if clock.as_deref().is_some_and(|c| c.presented_this_frame) && script.is_none() {
+            let held = window.focused && buttons.as_deref().is_some_and(|b| b.pressed(MouseButton::Left));
+            sel.drag_at(window.physical_cursor_position(), held, false)
+        } else {
+            sel.drag
+        }
+    });
     if let Ok((mut node, mut vis)) = node_q.get_mut(entity) {
         if let Some((a, b)) = drag {
+            let ui_scale = settings.as_deref().map_or(1.0, |s| s.ui_scale.max(0.5));
+            let to_logical = 1.0 / (ui_scale * window.scale_factor());
+            let stroke = drag_stroke(window.physical_width().min(window.physical_height()) as f32) * to_logical;
             let border = UiRect::all(Val::Px(stroke));
             if node.border != border {
                 node.border = border;
@@ -832,13 +858,11 @@ fn update_drag_box(
                     color: Color::srgba(0.02, 0.08, 0.12, 0.68),
                 });
             }
-            let lo = a.min(b) * to_logical;
-            let hi = a.max(b) * to_logical;
-            node.left = Val::Px(lo.x);
-            node.top = Val::Px(lo.y);
-            node.width = Val::Px((hi.x - lo.x).max(1.0));
-            node.height = Val::Px((hi.y - lo.y).max(1.0));
-            *vis = Visibility::Visible;
+            let bounds = drag_geometry(a, b, to_logical);
+            if [node.left, node.top, node.width, node.height] != bounds {
+                [node.left, node.top, node.width, node.height] = bounds;
+            }
+            vis.set_if_neq(Visibility::Visible);
         } else if *vis != Visibility::Hidden {
             *vis = Visibility::Hidden;
         }
@@ -1129,6 +1153,15 @@ fn battle_chat_display_text(front: &Front) -> (String, Color) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_drag_geometry_keeps_the_origin_across_frames_and_ui_scales() {
+        let start = Vec2::new(240., 160.);
+        let px = |v: [f32; 4]| v.map(Val::Px);
+        assert_eq!(drag_geometry(start, Vec2::new(400., 210.), 0.5), px([120., 80., 80., 25.]));
+        assert_eq!(drag_geometry(start, Vec2::new(220., 100.), 0.5), px([110., 50., 10., 30.]));
+        assert_eq!(drag_geometry(start, Vec2::new(240., 100.), 0.25), px([60., 25., 1., 15.]));
+    }
 
     #[test]
     fn drag_outline_scales_with_resolution() {

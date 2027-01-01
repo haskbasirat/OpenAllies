@@ -299,10 +299,7 @@ pub fn empty_mesh() -> Mesh {
 /// Sort along the camera axis. NiDX9Renderer 0x88EA80 submits a particle
 /// system as one draw in particle slot order. For these runs use one sort
 /// depth at the centre of their position bounds (0x8E70F6 -> 0x89F5F0).
-fn draw_order(quads: &[Quad], back: Option<Vec3>) -> Vec<(f32, u32)> {
-    let Some(axis) = back else {
-        return (0..quads.len() as u32).map(|i| (0.0, i)).collect();
-    };
+fn draw_runs(quads: &[Quad], axis: Vec3) -> Vec<(f32, u32, u32)> {
     let mut order = Vec::with_capacity(quads.len());
     let mut start = 0;
     while start < quads.len() {
@@ -316,11 +313,21 @@ fn draw_order(quads: &[Quad], back: Option<Vec3>) -> Vec<(f32, u32)> {
             end += 1;
         }
         let depth = ((lo + hi) * 0.5).dot(axis);
-        order.extend((start..end).map(|i| (depth, i as u32)));
+        // All slots have exactly this depth. Sort once per system and
+        // expand the contiguous interval only while writing vertices.
+        order.push((depth, start as u32, end as u32));
         start = end;
     }
     order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     order
+}
+
+fn draw_order(quads: &[Quad], back: Option<Vec3>) -> impl Iterator<Item = (f32, u32)> + use<> {
+    let runs = match back {
+        Some(axis) => draw_runs(quads, axis),
+        None => vec![(0., 0, quads.len() as u32)],
+    };
+    runs.into_iter().flat_map(|(depth, start, end)| (start..end).map(move |i| (depth, i)))
 }
 
 #[test]
@@ -329,7 +336,7 @@ fn a_particle_system_keeps_slot_order_at_its_own_depth() {
     let particle = |z: f32| Quad::billboard(&view, Vec3::NEG_Z * z, 4., 0., Vec4::ONE, 0, 0);
     let mut quads = [particle(6.), particle(12.), particle(10.), particle(8.)];
     quads[1].continues_system = true;
-    let order = draw_order(&quads, Some(view.back));
+    let order = draw_order(&quads, Some(view.back)).collect::<Vec<_>>();
     assert_eq!(order, [(-10., 2), (-9., 0), (-9., 1), (-8., 3)]);
 }
 
@@ -338,13 +345,81 @@ fn smoke_sorts_by_depth_and_preserves_coplanar_order() {
     let view = View::default();
     let smoke = |p| Quad::billboard(&view, p, 4.0, 0.0, Vec4::ONE, 0, 0);
     let quads = [smoke(Vec3::new(5.0, 0.0, -9.0)), smoke(Vec3::NEG_Z * 10.0), smoke(Vec3::NEG_Z * 9.0)];
-    let order = |back| draw_order(&quads, back).into_iter().map(|(_, i)| i).collect::<Vec<_>>();
+    let order = |back| draw_order(&quads, back).map(|(_, i)| i).collect::<Vec<_>>();
     assert_eq!(order(Some(view.back)), [1, 0, 2]);
     assert_eq!(order(Some(Vec3::NEG_Z)), [0, 2, 1]);
     assert_eq!(order(None), [0, 1, 2]);
 }
 
-/// Supply the camera's back vector for sorted particles, None for decals.
+#[test]
+fn sorting_runs_matches_sorting_each_slot_including_ties() {
+    let view = View::default();
+    let mut quads = Vec::new();
+    for i in 0..513 {
+        let center = Vec3::new((i % 11) as f32, 0., (i % 5) as f32);
+        let mut q = Quad::billboard(&view, center, 2., 0., Vec4::ONE, 0, 0);
+        q.continues_system = i % 13 != 0 && i % 7 != 0;
+        quads.push(q);
+    }
+    for axis in [Vec3::X, Vec3::NEG_Z, Vec3::Y, Vec3::new(0.5, 0.25, -0.7)] {
+        let mut expected = Vec::new();
+        let mut start = 0;
+        for end in 1..=quads.len() {
+            if end < quads.len() && quads[end].continues_system {
+                continue;
+            }
+            let mut min = quads[start].center();
+            let mut max = min;
+            for q in &quads[start + 1..end] {
+                min = min.min(q.center());
+                max = max.max(q.center());
+            }
+            let depth = ((min + max) * 0.5).dot(axis);
+            expected.extend((start..end).map(|i| (depth, i as u32)));
+            start = end;
+        }
+        expected.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        assert_eq!(draw_order(&quads, Some(axis)).collect::<Vec<_>>(), expected);
+    }
+}
+
+/// Decals already contain triangles in draw order. The old quad path
+/// repeated vertex 2 as vertex 3, then emitted a second, zero-area
+/// triangle. Send just the original triangle with identical attributes.
+pub(super) fn write_decals(mesh: &mut Mesh, decals: &[super::Decal], order: &[usize], origin: Vec3) {
+    let n: usize = order.iter().map(|&i| decals[i].geometry.vertices.len()).sum();
+    if n == 0 {
+        write(mesh, &[], None);
+        return;
+    }
+    let count: usize = order.iter().map(|&i| decals[i].geometry.indices.len()).sum();
+    let mut indices = Vec::with_capacity(count);
+    let mut positions = Vec::with_capacity(n);
+    let mut uvs = Vec::with_capacity(n);
+    let mut params = Vec::with_capacity(n);
+    let mut colors = Vec::with_capacity(n);
+    for &i in order {
+        let d = &decals[i];
+        let color = [d.color[0], d.color[1], d.color[2], super::decal_alpha(d)];
+        let param = [d.layer as f32, if d.additive { 1.0 } else { 0.0 }];
+        let base = positions.len() as u32;
+        indices.extend(d.geometry.indices.iter().map(|&index| base + index));
+        for v in &d.geometry.vertices {
+            positions.push((v.pos - origin).to_array());
+            uvs.push(v.uv);
+            params.push(param);
+            colors.push(color);
+        }
+    }
+    *mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, params);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+    mesh.insert_indices(Indices::U32(indices));
+}
+
+/// Supply the camera's back vector for sorted particles, None for unsorted quads.
 pub fn write(mesh: &mut Mesh, quads: &[Quad], back: Option<Vec3>) {
     let order = draw_order(quads, back);
     let n = quads.len().max(1);
@@ -353,7 +428,7 @@ pub fn write(mesh: &mut Mesh, quads: &[Quad], back: Option<Vec3>) {
     let mut params = Vec::with_capacity(n * 4);
     let mut colors = Vec::with_capacity(n * 4);
     let mut indices = Vec::with_capacity(n * 6);
-    for &(_, i) in &order {
+    for (_, i) in order {
         let q = &quads[i as usize];
         let base = positions.len() as u32;
         for k in 0..4 {

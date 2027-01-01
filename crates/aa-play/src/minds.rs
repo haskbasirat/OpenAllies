@@ -64,13 +64,141 @@ pub struct HostedCommand {
     pub refs: u32,
 }
 
+/// State IDs are allocated consecutively starting at one. Keep the
+/// ordered table as the save format and index its dense prefix directly
+/// for the frequent top-of-stack checks. Sparse imported states never
+/// trigger an allocation proportional to the largest key.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(transparent)]
+pub struct StateOwners {
+    table: BTreeMap<StateId, (ActorId, u32)>,
+    #[serde(skip)]
+    prefix: Vec<(ActorId, u32)>,
+}
+
+impl<'de> Deserialize<'de> for StateOwners {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let table = BTreeMap::<StateId, (ActorId, u32)>::deserialize(deserializer)?;
+        let mut prefix = Vec::new();
+        for (&id, &owner) in table.range(StateId(1)..) {
+            if id.0 as usize != prefix.len() + 1 {
+                break;
+            }
+            prefix.push(owner);
+        }
+        Ok(Self { table, prefix })
+    }
+}
+
+impl StateOwners {
+    #[inline]
+    pub fn get(&self, id: &StateId) -> Option<&(ActorId, u32)> {
+        self.prefix.get(id.0.wrapping_sub(1) as usize).or_else(|| self.table.get(id))
+    }
+
+    pub fn insert(&mut self, id: StateId, value: (ActorId, u32)) -> Option<(ActorId, u32)> {
+        let index = id.0.wrapping_sub(1) as usize;
+        if index == self.prefix.len() {
+            self.prefix.push(value);
+        } else if let Some(entry) = self.prefix.get_mut(index) {
+            *entry = value;
+        }
+        self.table.insert(id, value)
+    }
+}
+
+impl std::ops::Deref for StateOwners {
+    type Target = BTreeMap<StateId, (ActorId, u32)>;
+    fn deref(&self) -> &Self::Target { &self.table }
+}
+
+impl std::ops::DerefMut for StateOwners {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.prefix.clear();
+        &mut self.table
+    }
+}
+
+#[test]
+fn dense_state_index_keeps_sparse_and_replaced_states_and_save_order() {
+    let mut owners = StateOwners::default();
+    for id in [1, 2, 0, u32::MAX, 5, 3, 4, 2] {
+        owners.insert(StateId(id), (id, id.wrapping_add(2)));
+    }
+    assert_eq!(owners.prefix.len(), 4);
+    assert_eq!(owners.insert(StateId(2), (77, 88)), Some((2, 4)));
+    let bytes = serde_json::to_vec(&owners).unwrap();
+    assert_eq!(bytes, serde_json::to_vec(&owners.table).unwrap());
+    let loaded: StateOwners = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(loaded.prefix.len(), 5);
+    for (id, value) in owners.iter() {
+        assert_eq!(loaded.get(id), Some(value));
+        assert_eq!(owners.get(id), Some(value));
+    }
+    owners.remove(&StateId(2));
+    assert_eq!(owners.get(&StateId(2)), None);
+}
+
+#[test]
+fn restored_minds_read_live_actor_and_regiment_heads() {
+    let mut minds = Minds::default();
+    let actor = 7;
+    let regiment = ORGANIZATION_MIND | actor;
+    for (id, state, offset) in [(actor, StateId(1), 0x90), (regiment, StateId(2), 0x1cc)] {
+        let mut core = aa_mind::Mind::base(id);
+        core.stack.push_front(Some(state));
+        minds.arena.minds.insert(mind_id(id), core);
+        minds.owners.insert(state, (id, offset));
+    }
+    let saved = serde_json::to_vec(&minds).unwrap();
+    let mut restored: Minds = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(serde_json::to_vec(&restored).unwrap(), saved);
+    assert_eq!(restored.top_offset(actor), Some(0x90));
+    assert_eq!(restored.top_offset(regiment), Some(0x1cc));
+    restored.arena.mind_mut(mind_id(actor)).unwrap().stack.push_front(None);
+    assert_eq!(restored.top_offset(actor), None);
+    assert_eq!(restored.top_offset(regiment), Some(0x1cc));
+    restored.arena.mind_mut(mind_id(actor)).unwrap().stack.pop_front();
+    assert_eq!(restored.top_offset(actor), Some(0x90));
+}
+
+#[test]
+fn hosted_actor_and_regiment_fields_keep_order_on_restore() {
+    let actor = 11;
+    let regiment = ORGANIZATION_MIND | actor;
+    let mut minds = Minds::default();
+    let mut ordered = BTreeMap::new();
+    for (id, kind) in [(regiment, HostedKind::Regiment), (u32::MAX, HostedKind::Aircraft), (actor, HostedKind::Element)] {
+        let hosted = Hosted {
+            kind,
+            states: [(0x90, StateId(id))].into(),
+            words: [(0x108, id)].into(),
+            bytes: [(0x144, 0)].into(),
+        };
+        minds.hosted.insert(id, hosted.clone());
+        ordered.insert(id, hosted);
+    }
+    let bytes = serde_json::to_vec(&ordered).unwrap();
+    assert_eq!(serde_json::to_vec(&minds.hosted).unwrap(), bytes);
+    minds.hosted = serde_json::from_slice(&bytes).unwrap();
+    minds.set_word(regiment, 0x108, 77);
+    minds.set_byte(actor, 0x144, 1);
+    assert_eq!(minds.word(regiment, 0x108), 77);
+    assert_eq!(minds.word(actor, 0x108), actor);
+    assert_eq!(minds.byte(actor, 0x144), 1);
+    assert_eq!(minds.byte(regiment, 0x144), 0);
+    assert_eq!(minds.state(u32::MAX, 0x90), Some(StateId(u32::MAX)));
+    assert!(minds.is_hosted(actor, HostedKind::Element));
+    assert!(minds.is_hosted(regiment, HostedKind::Regiment));
+}
+
 /// Every hosted Mind (`Books::minds`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Minds {
     pub arena: Arena,
-    pub hosted: BTreeMap<ActorId, Hosted>,
+    pub hosted: aa_mind::MindTable<ActorId, Hosted>,
     /// State id -> (actor, Mind offset).
-    pub owners: BTreeMap<StateId, (ActorId, u32)>,
+    pub owners: StateOwners,
     pub next_state: u32,
     pub commands: BTreeMap<u32, HostedCommand>,
     pub next_command: u32,
@@ -138,6 +266,7 @@ impl Minds {
         self.owners.get(&state).copied()
     }
     /// The offset of the state on top of `a`'s stack.
+    #[inline]
     pub fn top_offset(&self, a: ActorId) -> Option<u32> {
         let top = self.arena.minds.get(&mind_id(a))?.stack.front().copied().flatten()?;
         self.owner(top).map(|(_, o)| o)

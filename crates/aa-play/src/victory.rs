@@ -76,6 +76,13 @@ pub fn team_check(world: &mut World, k: KingdomId) {
     if (k as usize) >= world.kingdoms.len() || !open(world, k) || !crate::triggers::default_victory(world, k) {
         return;
     }
+    // Every live organization contributes one to its owner's count, even
+    // before its first member joins. Check the newest first to skip old
+    // casualties. Never reuse this result across queue deliveries: the
+    // last regiment can disappear before the next kingdom's check.
+    if world.orgs.iter().rev().any(|org| org.alive && org.kingdom == k) {
+        return;
+    }
     let count = counted(world);
     let members = side(world, k);
     if members.iter().map(|&i| count[i]).sum::<u32>() > 0 {
@@ -178,5 +185,61 @@ pub fn tick(world: &mut World) {
     for k in 0..world.kingdoms.len() as KingdomId {
         team_check(world, k);
         city_check(world, k);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::{Def, GameData};
+    use crate::world::{Controller, Kingdom};
+
+    fn battle(shared_victory: bool) -> World {
+        let mut data = GameData::default();
+        data.rules.insert("TeamVictory".into(), if shared_victory { 1.0 } else { 0.0 });
+        data.defs.push(Def { health: 10., unpacks_to: Some(1), ..Default::default() });
+        data.defs.push(Def { health: 10., components: 1 << 16, ..Default::default() }); // RecruitComponent
+        let mut w = World::empty(data.into(), Default::default(), 1);
+        for (id, team) in [(0, 0), (1, 0), (2, 1)] {
+            w.kingdoms.push(Kingdom {
+                id, team, name: String::new(), nation: String::new(), color: [0; 3], controller: Controller::Human,
+                stockpile: [0.; 3], income: [0.; 3], unit_limit: 0., units_used: 0., defeated: false, independent: false,
+            });
+        }
+        w
+    }
+
+    #[test]
+    fn losing_the_last_regiment_is_visible_to_the_next_ally_check() {
+        let mut w = battle(true);
+        let org = crate::production::new_organization(&mut w, 0, 0, glam::Vec2::ZERO, 0., None);
+        w.events.clear();
+        assert_eq!(counted(&w), [1, 0, 0]);
+        team_check(&mut w, 0);
+        team_check(&mut w, 1);
+        assert!(w.events.is_empty());
+        w.orgs[org as usize].alive = false;
+        team_check(&mut w, 1);
+        assert_eq!(w.events, [
+            Event::KingdomDefeated { kingdom: 0 },
+            Event::KingdomDefeated { kingdom: 1 },
+            Event::Victory { team: 1 },
+        ]);
+        assert_eq!(w.winner, Some(1));
+    }
+
+    #[test]
+    fn without_shared_victory_only_own_forces_and_recruiting_forms_count() {
+        let mut w = battle(false);
+        crate::production::new_organization(&mut w, 0, 1, glam::Vec2::ZERO, 0., None);
+        let truck = w.spawn_actor_no_overlaps(0, Some(0), glam::Vec3::ZERO, 0.);
+        w.events.clear();
+        team_check(&mut w, 0);
+        assert!(w.events.is_empty());
+        w.actors[truck as usize].removed = true;
+        team_check(&mut w, 0);
+        assert_eq!(w.events, [Event::KingdomDefeated { kingdom: 0 }]);
+        assert!(!w.kingdoms[1].defeated);
+        assert_eq!(w.winner, None);
     }
 }

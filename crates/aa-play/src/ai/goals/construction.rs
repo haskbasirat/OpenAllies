@@ -291,7 +291,7 @@ pub(super) fn offer(
                     return false;
                 }
                 let facing = crate::deploy::placement_direction(c.def(def).axis_locked, angle);
-                crate::deploy::spot_clear_facing(w, def, at, facing, None).is_ok()
+                c.view.sites.clear(def, at, facing, None)
             }) else {
                 continue;
             };

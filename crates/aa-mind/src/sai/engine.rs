@@ -64,17 +64,103 @@ pub struct Bucket {
     pub lists: [VecDeque<Option<GoalId>>; 3],
 }
 
+/// The game's IDs are indices assigned in roster order. The priority
+/// passes read these records repeatedly while shuffling only the IDs.
+/// Native fixtures also use sparse handles, including large addresses.
+/// Keep the rows sorted so sparse inputs need no allocation for holes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GoalStates(Vec<(GoalId, GoalState)>);
+
+impl GoalStates {
+    pub fn with_capacity(count: usize) -> Self {
+        Self(Vec::with_capacity(count))
+    }
+
+    pub fn insert(&mut self, id: GoalId, state: GoalState) -> Option<GoalState> {
+        if self.0.last().is_none_or(|last| last.0 < id) {
+            self.0.push((id, state));
+            return None;
+        }
+        match self.0.binary_search_by_key(&id, |row| row.0) {
+            Ok(i) => Some(std::mem::replace(&mut self.0[i].1, state)),
+            Err(i) => {
+                self.0.insert(i, (id, state));
+                None
+            }
+        }
+    }
+
+    #[inline]
+    fn position(&self, id: GoalId) -> Option<usize> {
+        let i = id as usize;
+        if self.0.get(i).is_some_and(|row| row.0 == id) {
+            return Some(i);
+        }
+        self.0.binary_search_by_key(&id, |row| row.0).ok()
+    }
+
+    #[inline]
+    pub fn get(&self, id: &GoalId) -> Option<&GoalState> {
+        Some(&self.0[self.position(*id)?].1)
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, id: &GoalId) -> Option<&mut GoalState> {
+        let i = self.position(*id)?;
+        Some(&mut self.0[i].1)
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&GoalId, &GoalState)> {
+        self.0.iter().map(|(id, state)| (id, state))
+    }
+}
+
+// Preserve the original map representation, including sorted iteration.
+impl Serialize for GoalStates {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_map(self.iter())
+    }
+}
+
+impl<'de> Deserialize<'de> for GoalStates {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let goals = BTreeMap::<GoalId, GoalState>::deserialize(deserializer)?;
+        Ok(Self(goals.into_iter().collect()))
+    }
+}
+
+#[test]
+fn goal_states_preserve_dense_and_sparse_ids_and_wire_order() {
+    let mut goals = GoalStates::default();
+    let mut reference = BTreeMap::new();
+    for id in (0..257).chain([u32::MAX, 870, 258, 257, 19, 0, 870]) {
+        let state = GoalState { status: 1, costs: vec![id], current: 2, base: 3, travel: 4 };
+        assert_eq!(goals.insert(id, state.clone()), reference.insert(id, state));
+        goals.get_mut(&id).unwrap().current += 1;
+        reference.get_mut(&id).unwrap().current += 1;
+    }
+    for id in (0..1000).chain([u32::MAX]) {
+        assert_eq!(goals.get(&id), reference.get(&id));
+    }
+    assert!(goals.iter().eq(reference.iter()));
+    let wire = serde_json::to_vec(&reference).unwrap();
+    assert_eq!(serde_json::to_vec(&goals).unwrap(), wire);
+    assert_eq!(serde_json::from_slice::<GoalStates>(&wire).unwrap(), goals);
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Controller {
     pub buckets: Vec<Bucket>,
-    pub goals: BTreeMap<GoalId, GoalState>,
+    pub goals: GoalStates,
 }
 impl Controller {
+    #[inline]
     pub fn goal(&self, id: GoalId) -> Result<&GoalState> {
         self.goals
             .get(&id)
             .ok_or_else(|| Error::World(format!("missing SAI goal {id}")))
     }
+    #[inline]
     pub fn goal_mut(&mut self, id: GoalId) -> Result<&mut GoalState> {
         self.goals
             .get_mut(&id)
@@ -267,12 +353,11 @@ pub fn select_goals(
         let goal = order[index];
         world.evaluate(goal, &mut running, &order, index, ctl)?;
         if ctl.goal(goal)?.status == 2 {
-            let costs = ctl.goal(order[index])?.costs.clone();
-            subtract_costs(&mut running, &costs, p)?;
+            subtract_costs(&mut running, &ctl.goal(order[index])?.costs, p)?;
             // Move the goal up while its current priority is strictly higher.
             let mut k = index;
+            let cur = ctl.goal(goal)?.current;
             while k > 0 {
-                let cur = ctl.goal(order[k])?.current;
                 let prev = ctl.goal(order[k - 1])?.current;
                 if host(cur).partial_cmp(&host(prev)) != Some(std::cmp::Ordering::Greater) {
                     break;
@@ -285,7 +370,6 @@ pub fn select_goals(
                 let mut moved = false;
                 let mut revisit = true;
                 while k < count - 1 {
-                    let cur = ctl.goal(order[k])?.current;
                     let next = ctl.goal(order[k + 1])?.current;
                     if host(cur).partial_cmp(&host(next)) != Some(std::cmp::Ordering::Less) {
                         revisit = moved;
@@ -323,8 +407,7 @@ pub fn select_goals(
         if ctl.goal(goal)?.status == 2 {
             world.assign(goal, &mut running, &selected, index, ctl)?;
             if ctl.goal(goal)?.status == 2 {
-                let costs = ctl.goal(goal)?.costs.clone();
-                subtract_costs(&mut running, &costs, p)?;
+                subtract_costs(&mut running, &ctl.goal(goal)?.costs, p)?;
             }
         }
         world.yield_point(ctl)?;

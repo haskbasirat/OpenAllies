@@ -26,6 +26,7 @@
 use crate::map::{BLOCKED, GameMap, NOT_LAND_PASSABLE};
 use aa_numeric::math;
 use glam::Vec2;
+use rayon::prelude::*;
 use std::collections::VecDeque;
 
 mod travel;
@@ -373,20 +374,29 @@ impl Regions {
     fn hop_table(&mut self) {
         let n = self.centers.len();
         let mut hops = vec![u16::MAX; n * n];
-        let mut queue = VecDeque::new();
-        for s in 0..n {
-            hops[s * n + s] = 0;
-            queue.clear();
-            queue.push_back(s);
+        // Each origin owns a complete row. The graph and its edge order
+        // stay immutable, including when only one worker is available.
+        let edges = &self.neighbours;
+        let fill = |queue: &mut VecDeque<usize>, (start, row): (usize, &mut [u16])| {
+            row[start] = 0;
+            queue.push_back(start);
             while let Some(r) = queue.pop_front() {
-                let d = hops[s * n + r];
-                for &(q, _) in &self.neighbours[r] {
+                let d = row[r];
+                for &(q, _) in &edges[r] {
                     let q = q as usize;
-                    if hops[s * n + q] == u16::MAX {
-                        hops[s * n + q] = d.saturating_add(1);
+                    if row[q] == u16::MAX {
+                        row[q] = d.saturating_add(1);
                         queue.push_back(q);
                     }
                 }
+            }
+        };
+        if n >= 128 && rayon::current_num_threads() > 1 {
+            hops.par_chunks_mut(n).enumerate().with_min_len(8).for_each_init(VecDeque::new, fill);
+        } else {
+            let mut queue = VecDeque::new();
+            for row in hops.chunks_mut(n.max(1)).enumerate() {
+                fill(&mut queue, row);
             }
         }
         self.hops = hops;
@@ -404,8 +414,10 @@ impl Regions {
         if self.tile_region.is_empty() {
             return 0;
         }
-        let x = ((p.x / self.cell).floor() as i64).clamp(0, self.width as i64 - 1) as u32;
-        let y = ((p.y / self.cell).floor() as i64).clamp(0, self.height as i64 - 1) as u32;
+        // The saturating unsigned cast floors positive coordinates and
+        // already clamps everything below the map to the first tile.
+        let x = ((p.x / self.cell) as u32).min(self.width - 1);
+        let y = ((p.y / self.cell) as u32).min(self.height - 1);
         self.tile_region[(y * self.width + x) as usize]
     }
     pub fn neighbors(&self, r: u32) -> impl Iterator<Item = u32> + '_ {
@@ -491,9 +503,71 @@ impl Influence {
         values.get(region as usize * self.kingdoms + kingdom).copied().unwrap_or(0.0)
     }
     pub fn compute(regions: &Regions, kingdoms: usize, sources: &[Source], s: SpreadSettings, time: f32) -> Self {
+        if kingdoms < 4 || sources.len() < 128 || regions.len() < 64 || rayon::current_num_threads() < 2 {
+            return Self::serial(regions, kingdoms, sources, s, time);
+        }
+        // A faction's mobile, settlement and border fields never read
+        // each other. Split by both axes, so even a 16-way battle can
+        // supply work to more than 16 cores. Keep every addition in its
+        // original source order inside a field, including repeated units.
+        let mut jobs = vec![Vec::new(); kingdoms * 3];
+        for src in sources {
+            if src.cv <= 0.0 || src.owner >= kingdoms {
+                continue;
+            }
+            let home = regions.region_at(src.pos);
+            let base = 3 * src.owner;
+            if src.mobile {
+                jobs[base].push((home, src.cv, src.range, 0.0));
+            } else {
+                jobs[base + 1].push((home, src.cv, src.range * s.settlement_fudge, src.range));
+                jobs[base + 2].push((home, src.cv, s.border_range, 0.0));
+            }
+        }
+        let meter = crate::perf_trace::BatchMeter::enabled();
+        let columns: Vec<_> = jobs.par_iter().enumerate()
+            .map_init(Spread::default, |sp, (field, list)| {
+                if list.is_empty() {
+                    return Vec::new();
+                }
+                let mut compute = || {
+                    let mut column = vec![0.0; regions.len()];
+                    for &(home, cv, range, raw) in list {
+                        sp.run(regions, home, cv, range, raw, field % 3 != 1, s);
+                        sp.add(&mut column, 1, 0);
+                    }
+                    column
+                };
+                match &meter {
+                    Some(m) => m.measure(compute),
+                    None => compute(),
+                }
+            }).collect();
+        if let Some(m) = meter {
+            m.report("ai_influence");
+        }
+        let mut inf = Self::empty(regions, kingdoms, time);
+        for (field, column) in columns.iter().enumerate() {
+            let out = match field % 3 {
+                0 => &mut inf.mobile,
+                1 => &mut inf.settlement,
+                _ => &mut inf.border,
+            };
+            for (r, &value) in column.iter().enumerate() {
+                out[r * kingdoms + field / 3] = value;
+            }
+        }
+        inf
+    }
+
+    fn empty(regions: &Regions, kingdoms: usize, time: f32) -> Self {
         let n = regions.len() * kingdoms;
-        let mut inf = Influence { kingdoms, mobile: vec![0.0; n], settlement: vec![0.0; n], border: vec![0.0; n], time };
-        let mut sp = Spread { dist: Vec::new(), val: Vec::new() };
+        Influence { kingdoms, mobile: vec![0.0; n], settlement: vec![0.0; n], border: vec![0.0; n], time }
+    }
+
+    fn serial(regions: &Regions, kingdoms: usize, sources: &[Source], s: SpreadSettings, time: f32) -> Self {
+        let mut inf = Self::empty(regions, kingdoms, time);
+        let mut sp = Spread::default();
         for src in sources {
             // 7AC0D0: only a positive combat value spreads.
             if src.cv <= 0.0 || src.owner >= kingdoms {
@@ -521,9 +595,11 @@ impl Influence {
 const FAR: f32 = 1.0e6;
 
 /// The spread vectors of one source (`7AA620` distance and value).
+#[derive(Default)]
 struct Spread {
     dist: Vec<f32>,
     val: Vec<f32>,
+    touched: Vec<usize>,
 }
 
 impl Spread {
@@ -532,13 +608,12 @@ impl Spread {
     #[allow(clippy::too_many_arguments)]
     fn run(&mut self, regions: &Regions, home: u32, value: f32, range: f32, raw: f32, mobile: bool, s: SpreadSettings) {
         let n = regions.len();
-        self.dist.clear();
         self.dist.resize(n, FAR);
-        self.val.clear();
         self.val.resize(n, 0.0);
         if home as usize >= n {
             return;
         }
+        self.touched.push(home as usize);
         self.dist[home as usize] = 0.0;
         self.val[home as usize] = value;
         for &(key, step) in &regions.neighbours[home as usize] {
@@ -554,6 +629,9 @@ impl Spread {
         let m = s.min_factor;
         let t = 1.0 - distance / range * (1.0 - m);
         let factor = if t < m { m } else { t.min(1.0) };
+        if self.dist[index as usize] == FAR {
+            self.touched.push(index as usize);
+        }
         self.dist[index as usize] = distance;
         self.val[index as usize] = math::powf(factor, s.exponent) * value;
         for &(key, step) in &regions.neighbours[index as usize] {
@@ -567,11 +645,107 @@ impl Spread {
 
     /// `7B9050` + `7BB780`/`7BB820`: every positive value into the source
     /// owner's column.
-    fn add(&self, out: &mut [f32], kingdoms: usize, owner: usize) {
-        for (r, &v) in self.val.iter().enumerate() {
+    fn add(&mut self, out: &mut [f32], kingdoms: usize, owner: usize) {
+        // A source generally reaches only a few regions. Clear exactly
+        // those entries for the next run, including zero-valued ones.
+        for r in self.touched.drain(..) {
+            self.dist[r] = FAR;
+            let v = std::mem::take(&mut self.val[r]);
             if v > 0.0 {
                 out[r * kingdoms + owner] += v;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod parallel_tests {
+    use super::*;
+
+    #[test]
+    fn tile_lookup_matches_clamped_floor_at_and_beyond_the_map_edges() {
+        let map = GameMap { width: 5, height: 3, cell_size: 2., ..Default::default() };
+        let regions = Regions::squares(&map, 1);
+        let points = [f32::NEG_INFINITY, -0.4, -0., 0., 1.99999, 2., 5.9, 6., 9.99999, 10., f32::MAX, f32::INFINITY, f32::NAN];
+        for x in points {
+            for y in points {
+                let tile = |p: f32, max| ((p / 2.).floor() as i64).clamp(0, max) as u32;
+                assert_eq!(regions.region_at(Vec2::new(x, y)), tile(y, 2) * 5 + tile(x, 4));
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_spread_matches_fresh_dense_accumulation() {
+        let map = GameMap { width: 20, height: 20, cell_size: 2., ..Default::default() };
+        let regions = Regions::squares(&map, 2);
+        let settings = SpreadSettings { min_factor: 0.2, exponent: 1.5, border_range: 5., settlement_fudge: 1.4 };
+        let mut reused = Spread::default();
+        let mut dense = vec![0.0f32; regions.len()];
+        let mut sparse = dense.clone();
+        for home in [10, 0, 99, 18, 10, 50, 0, 99] {
+            let mut fresh = Spread::default();
+            for sp in [&mut fresh, &mut reused] {
+                sp.run(&regions, home, 5.25, 20., 0., true, settings);
+            }
+            for (out, &v) in dense.iter_mut().zip(&fresh.val) {
+                if v > 0. {
+                    *out += v;
+                }
+            }
+            reused.add(&mut sparse, 1, 0);
+            assert_eq!(sparse, dense);
+            assert!(reused.dist.iter().all(|&d| d == FAR));
+        }
+    }
+
+    #[test]
+    fn crowded_influence_preserves_rounding_at_24_workers() {
+        let map = GameMap { width: 48, height: 48, cell_size: 2., flags: vec![0; 48 * 48], ..Default::default() };
+        let regions = Regions::squares(&map, 4);
+        let settings = SpreadSettings { min_factor: 0.2, exponent: 1.5, border_range: 21., settlement_fudge: 1.4 };
+        let sources: Vec<_> = (0..1024).map(|i| Source {
+            owner: if i % 5 != 0 { 0 } else { i % 17 },
+            pos: Vec2::new(12.0 + (i % 4) as f32, 16.0),
+            cv: [16_777_216., 1., 0.125, 0., 2.1][i % 5],
+            range: 14. + (i % 9) as f32,
+            mobile: i % 3 == 0,
+        }).collect();
+        let expected = Influence::serial(&regions, 16, &sources, settings, 3.);
+        let got = rayon::ThreadPoolBuilder::new().num_threads(24).build().unwrap().install(||
+            Influence::compute(&regions, 16, &sources, settings, 3.));
+        for (a, b) in [(&expected.mobile, &got.mobile), (&expected.settlement, &got.settlement), (&expected.border, &got.border)] {
+            assert_eq!(a.len(), b.len());
+            assert!(a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()));
+        }
+    }
+
+    #[test]
+    fn parallel_hops_and_influence_match_one_worker_bit_for_bit() {
+        let mut map = GameMap { width: 64, height: 64, cell_size: 2., flags: vec![0; 64 * 64], ..Default::default() };
+        for y in 0..64 {
+            map.flags[y * 64 + 32..y * 64 + 36].fill(BLOCKED);
+        }
+        let sources: Vec<_> = (0..257).map(|i| Source {
+            owner: i % 17, // includes an invalid owner
+            pos: Vec2::new((i * 13 % 128) as f32, (i * 29 % 128) as f32),
+            cv: [0., 1., 0.125, 16_777_216., 0.3][i % 5],
+            range: 10. + (i % 24) as f32,
+            mobile: i % 3 == 0,
+        }).collect();
+        let s = SpreadSettings { min_factor: 0.25, exponent: 1.5, border_range: 22., settlement_fudge: 1.4 };
+        let run = |threads| rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
+            let regions = Regions::squares(&map, 4);
+            let inf = Influence::compute(&regions, 16, &sources, s, 12.);
+            (regions.hops, inf)
+        });
+        let (serial_hops, serial) = run(1);
+        let (parallel_hops, parallel) = run(3);
+        assert_eq!(serial_hops, parallel_hops);
+        for (a, b) in [(&serial.mobile, &parallel.mobile), (&serial.settlement, &parallel.settlement), (&serial.border, &parallel.border)] {
+            assert_eq!(a.len(), b.len());
+            assert!(a.iter().any(|&v| v > 0.));
+            assert!(a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()));
         }
     }
 }

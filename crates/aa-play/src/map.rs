@@ -303,6 +303,45 @@ pub struct NativeTerrain {
     pub changes: Vec<[i32; 4]>,
 }
 
+/// FPREM, including the dividend's sign at exact multiples. Native cell
+/// widths are powers of two. Scaling a finite binary32 coordinate by
+/// their reciprocal is exact in binary64, and the truncated quotient
+/// times the cell is an exact multiple no larger than the coordinate.
+/// Only the X remainder is written to binary32 before interpolation.
+#[inline]
+fn ground_sample_offsets(cell: f32, x: f32, y: f32) -> (f32, f64, f64) {
+    let width = f64::from(cell);
+    let reciprocal = 1.0 / width;
+    if cell.is_normal() && cell > 0.0 && cell.to_bits() & 0x007f_ffff == 0
+        && x.is_finite() && y.is_finite()
+    {
+        let rem = |v: f64| (v - (v * reciprocal).trunc() * width).copysign(v);
+        (rem(f64::from(x)) as f32, rem(f64::from(y)), reciprocal)
+    } else {
+        ((f64::from(x) % width) as f32, f64::from(y) % width, reciprocal)
+    }
+}
+
+#[test]
+fn native_sample_offsets_match_remainder_at_both_sides_of_cell_boundaries() {
+    let compare = |cell: f32, x: f32, y: f32| {
+        let (rx, ry, inv) = ground_sample_offsets(cell, x, y);
+        let width = f64::from(cell);
+        assert_eq!(rx.to_bits(), ((f64::from(x) % width) as f32).to_bits());
+        assert_eq!(ry.to_bits(), (f64::from(y) % width).to_bits());
+        assert_eq!(inv.to_bits(), (1.0 / width).to_bits());
+    };
+    for cell in [0.125f32, 1., 2., 4., 16., 3.5, f32::MIN_POSITIVE, f32::from_bits(1), f32::from_bits(0x7f00_0000)] {
+        for v in [0., -0., cell, -cell, cell.next_down(), cell.next_up(), f32::from_bits(1), f32::MAX, 8191.75] {
+            compare(cell, v, -v);
+        }
+        for bits in (0..=0x7f7f_ffffu32).step_by(524287) {
+            let v = f32::from_bits(bits);
+            compare(cell, -v, v);
+        }
+    }
+}
+
 impl NativeTerrain {
     /// 0x550190 nearest.
     fn nearest(&self, field: &[f32], x: f32, y: f32) -> f32 {
@@ -313,11 +352,9 @@ impl NativeTerrain {
     }
 
     /// 0x550210, its unstored result.
-    fn interpolated(&self, field: &[f32], x: f32, y: f32) -> f64 {
+    fn interpolated(&self, field: &[f32], x: f32, y: f32, offsets: (f32, f64, f64)) -> f64 {
         let (xd, yd, cell) = (f64::from(x), f64::from(y), f64::from(self.cell));
-        // FPREM: exact, the sign of the dividend. Only X is stored binary32.
-        let rx = (xd % cell) as f32;
-        let ry = yd % cell;
+        let (rx, ry, reciprocal) = offsets;
         let epsilon = f64::from(f32::from_bits(0x38d1_b717));
         let half = f64::from((cell * 0.5) as f32);
         if f64::from(rx) < epsilon {
@@ -333,7 +370,6 @@ impl NativeTerrain {
             let second = self.nearest(field, (xd - half) as f32, y);
             return (f64::from(second) + f64::from(first)) * 0.5;
         }
-        let reciprocal = 1.0 / cell;
         let tx = f64::from((f64::from(rx) * reciprocal) as f32);
         let ty = f64::from((reciprocal * ry) as f32);
         // This branch does not add the nearest sampler's index bias.
@@ -357,7 +393,7 @@ impl NativeTerrain {
     /// 0x550210 on the base layer alone: what the camera's target stands on (0x6FF288
     /// loads the world's HEIGHT_MAP and calls it, no overlay, no terrain).
     pub fn base_height(&self, x: f32, y: f32) -> f32 {
-        self.interpolated(&self.base, x, y) as f32
+        self.interpolated(&self.base, x, y, ground_sample_offsets(self.cell, x, y)) as f32
     }
 
     /// 0x4F0E50 at `(x, y)` with the flags of a ground thing, 0x122 (0x4EEB40):
@@ -365,7 +401,8 @@ impl NativeTerrain {
     /// neighbours is mountain or water; a mountain tile's noise offset.
     pub fn ground(&self, x: f32, y: f32) -> f32 {
         const NEIGHBOURS: [[i32; 2]; 8] = [[-1, -1], [-1, 0], [-1, 1], [0, 1], [1, 1], [1, 0], [1, -1], [0, -1]];
-        let base = self.interpolated(&self.base, x, y) as f32;
+        let offsets = ground_sample_offsets(self.cell, x, y);
+        let base = self.interpolated(&self.base, x, y, offsets) as f32;
         let tx = ((x as i32) >> self.tile_shift).clamp(0, self.tile_width - 1);
         let ty = ((y as i32) >> self.tile_shift).clamp(0, self.tile_height - 1);
         let tile = (ty * self.tile_width + tx) as usize;
@@ -378,7 +415,7 @@ impl NativeTerrain {
             });
         let mut overlay = 0.0f64;
         if selected {
-            overlay = self.interpolated(&self.overlay, x, y);
+            overlay = self.interpolated(&self.overlay, x, y, offsets);
             if own == 1 {
                 let remainder = (ty.wrapping_mul(self.tile_width).wrapping_add(tx).wrapping_mul(0x1273).wrapping_add(0x18b3) % 0x1b55) % 1000;
                 let [min, max] = self.noise[tile].map(f64::from);

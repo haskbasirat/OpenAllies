@@ -1402,7 +1402,7 @@ impl GameHud {
         let mut events: Vec<(&str, Vec<String>, Option<Vec2>, Option<aa_play::KingdomId>)> = Vec::new();
         let mut plain: Vec<(&str, String)> = Vec::new();
         let local = Some(b.local);
-        for e in &b.frame_events {
+        for e in b.pre_step_events() {
             match e {
                 // 0x582E80 asks the newly created thing for its display name.
                 // The layout branch sends 0x15 (0x5830E0); a single actor

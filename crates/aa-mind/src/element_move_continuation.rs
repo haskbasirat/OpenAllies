@@ -5,7 +5,7 @@ use crate::{
     Arena, Error, MindId, Result, StateId,
     element_move::{Payload, owner, parent},
 };
-use aa_numeric::{Binary, Precision};
+use aa_numeric::{Binary, Fast, Precision};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -149,6 +149,10 @@ pub fn recover_turn<W: RecoveryGeometryWorld>(
     // The first original table rotation is overwritten, but still executes.
     aa_trig::rotate(request, angle, !left, precision).map_err(err)?;
     let (sin, cos) = aa_trig::turning::small_sin_cos(angle, precision).map_err(err)?;
+    // FSIN/FCOS supply x87 registers with at most 64 significand bits.
+    // Keep those bits through the asymmetric stores below.
+    let sin = Fast::from_binary(&sin).ok_or_else(|| err("sine exceeds x87 precision"))?;
+    let cos = Fast::from_binary(&cos).ok_or_else(|| err("cosine exceeds x87 precision"))?;
     let radial = b(radius)?;
     let fx = b(facing[0])?;
     let fy = b(facing[1])?;
@@ -163,7 +167,7 @@ pub fn recover_turn<W: RecoveryGeometryWorld>(
     )?
     .store_f32())?)?;
     let one_minus = b(num(
-        num(Binary::from_u32(1).sub(&cos, precision))?.store_f32()
+        num(Fast::from_u32(1).sub(&cos, precision))?.store_f32()
     )?)?;
     let (px, py) = if left {
         (fy.negated(), fx)
@@ -192,7 +196,7 @@ pub fn recover_turn<W: RecoveryGeometryWorld>(
             .sub(&num(y.mul(&b(direction[0])?, precision))?, precision))?;
         t = num(num(numerator.div(&denominator, precision))?.store_f32())?;
     }
-    let straight = b(t)?.compare(&Binary::from_u32(0)).is_gt();
+    let straight = b(t)?.compare(&Fast::from_u32(0)).is_gt();
     let endpoint;
     let distance;
     if straight {
@@ -212,7 +216,7 @@ pub fn recover_turn<W: RecoveryGeometryWorld>(
             return Ok(false);
         }
         let inverse = b(num(
-            num(Binary::from_u32(1).div(&b(distance)?, precision))?.store_f32(),
+            num(Fast::from_u32(1).div(&b(distance)?, precision))?.store_f32()
         )?)?;
         direction = [
             num(num(x.mul(&inverse, precision))?.store_f32())?,
@@ -239,8 +243,8 @@ pub fn recover_turn<W: RecoveryGeometryWorld>(
         return Ok(false);
     }
     let radius = w.movement_radius(owner(state, a)?, p, a)?;
-    let maximum = num(radius.mul(&b(0x3fc00000)?, precision))?;
-    let lead = if b(distance)?.compare(&maximum).is_lt() {
+    let maximum = num(radius.mul(&binary(0x3fc00000)?, precision))?;
+    let lead = if binary(distance)?.compare(&maximum).is_lt() {
         distance
     } else {
         num(maximum.store_f32())?
@@ -286,32 +290,18 @@ pub fn recover_turn<W: RecoveryGeometryWorld>(
     Ok(true)
 }
 
-///532B50 common path with original intermediate stores. Ordinary movement on
-/// the current segment returns false here, without a collision approximation.
-/// Kind0 drift drops the entire leading kind0 chain before restarting ActionGo.
-pub fn get_back_to_path<W: TurnRecoveryWorld>(
-    state: StateId,
-    p: &mut Payload,
-    a: &mut Arena,
+/// The drift test at 532B50. Only X and the two projected components
+/// round to binary32 before the length is calculated.
+fn recovery_drift(
+    head: [u32; 2],
+    position: [u32; 2],
+    direction: [u32; 2],
     precision: Precision,
-    w: &mut W,
-) -> Result<bool> {
-    let node = head(p)?;
-    let facing = w.actor(owner(state, a)?)?.facing;
-    let direction = w
-        .actor(owner(state, a)?)?
-        .mover
-        .ok_or_else(|| err("required Mover is null"))?
-        .requested_direction;
-    let position = w.actor(owner(state, a)?)?.position;
-    if !equal(facing, [node.words[2], node.words[3]])? {
-        return Ok(false);
-    }
-    let x = b(num(num(
-        b(node.words[0])?.sub(&b(position[0])?, precision)
-    )?
-    .store_f32())?)?;
-    let y = num(b(node.words[1])?.sub(&b(position[1])?, precision))?;
+) -> Result<Option<u32>> {
+    let x = b(num(
+        num(b(head[0])?.sub(&b(position[0])?, precision))?.store_f32()
+    )?)?;
+    let y = num(b(head[1])?.sub(&b(position[1])?, precision))?;
     let dot = num(num(b(direction[1])?.mul(&y, precision))?
         .add(&num(x.mul(&b(direction[0])?, precision))?, precision))?;
     let projected_y = b(num(num(b(direction[1])?.mul(&dot, precision))?.store_f32())?)?;
@@ -324,22 +314,94 @@ pub fn get_back_to_path<W: TurnRecoveryWorld>(
     )?;
     let squared = num(length.mul(&length, precision))?;
     // Compare the extended squared value, not the separately stored argument.
-    let perpendicular_squared_bits = num(squared.store_f32())?;
-    if squared.compare(&Binary::from_u32(1)).is_lt() {
+    let bits = num(squared.store_f32())?;
+    Ok((!squared.compare(&Fast::from_u32(1)).is_lt()).then_some(bits))
+}
+
+#[test]
+fn path_recovery_matches_binary_before_and_after_threshold_rounding() {
+    fn reference(
+        head: [u32; 2],
+        position: [u32; 2],
+        direction: [u32; 2],
+        pc: Precision,
+    ) -> aa_numeric::Result<Option<u32>> {
+        let load = Binary::from_f32_bits;
+        let dx = load(head[0])?.sub(&load(position[0])?, pc)?;
+        let dx = load(dx.store_f32()?)?;
+        let dy = load(head[1])?.sub(&load(position[1])?, pc)?;
+        let [u, v] = direction;
+        let dot = load(v)?.mul(&dy, pc)?.add(&dx.mul(&load(u)?, pc)?, pc)?;
+        let y = dy.sub(&load(load(v)?.mul(&dot, pc)?.store_f32()?)?, pc)?;
+        let x = dx.sub(&load(load(u)?.mul(&dot, pc)?.store_f32()?)?, pc)?;
+        let length = x.mul(&x, pc)?.add(&y.mul(&y, pc)?, pc)?.sqrt(pc)?;
+        let squared = length.mul(&length, pc)?;
+        let bits = squared.store_f32()?;
+        Ok((!squared.compare(&Binary::from_u32(1)).is_lt()).then_some(bits))
+    }
+    for pc in [
+        Precision::Single24,
+        Precision::Double53,
+        Precision::Extended64,
+    ] {
+        for dir in [[1., 0.], [0., -1.], [0.6, 0.8], [-0.8, 0.6]] {
+            let direction = dir.map(f32::to_bits);
+            for pos in [[0., -0.], [0., 1.0e-8], [-0.000_000_3, 3.], [461.7, 776.9]] {
+                let position = pos.map(f32::to_bits);
+                for offset in -8..=8 {
+                    let y = f32::from_bits((0x3f80_0000i32 + offset) as u32);
+                    let head = [6.25f32.to_bits(), y.to_bits()];
+                    let expected = reference(head, position, direction, pc).unwrap();
+                    assert_eq!(
+                        recovery_drift(head, position, direction, pc).unwrap(),
+                        expected
+                    );
+                }
+            }
+        }
+        assert!(recovery_drift([0, f32::NAN.to_bits()], [0; 2], [0; 2], pc).is_err());
+        assert!(recovery_drift([f32::MAX.to_bits(), 0], [0; 2], [0; 2], pc).is_err());
+    }
+}
+
+///532B50 common path with original intermediate stores. Ordinary movement on
+/// the current segment returns false here, without a collision approximation.
+/// Kind0 drift drops the entire leading kind0 chain before restarting ActionGo.
+pub fn get_back_to_path<W: TurnRecoveryWorld>(
+    state: StateId,
+    p: &mut Payload,
+    a: &mut Arena,
+    precision: Precision,
+    w: &mut W,
+) -> Result<bool> {
+    let node = head(p)?;
+    let actor = owner(state, a)?;
+    let facing = w.actor(actor)?.facing;
+    let direction = w
+        .actor(actor)?
+        .mover
+        .ok_or_else(|| err("required Mover is null"))?
+        .requested_direction;
+    let position = w.actor(actor)?.position;
+    if !equal(facing, [node.words[2], node.words[3]])? {
         return Ok(false);
     }
+    let Some(perpendicular_squared_bits) = recovery_drift(
+        [node.words[0], node.words[1]],
+        position,
+        direction,
+        precision,
+    )?
+    else {
+        return Ok(false);
+    };
     if node.words[4] == 0 {
-        while p
-            .plan
-            .movement
-            .path
-            .nodes
-            .first()
-            .is_some_and(|n| n.words[4] == 0)
-        {
-            p.plan.movement.path.nodes.remove(0);
-            p.plan.movement.path.dirty = true;
-        }
+        // Only kind 1 and 2 nodes have counters. No callbacks occur while
+        // dropping this prefix, so move the remaining nodes only once.
+        let path = &mut p.plan.movement.path;
+        let count = path.nodes.iter().take_while(|n| n.words[4] == 0).count();
+        path.nodes.drain(..count);
+        path.dirty = true;
         w.action_go_site(0x5330da);
         w.action_go(state, 0, p, a)?;
         return Ok(true);
@@ -450,7 +512,12 @@ fn err(s: impl std::fmt::Display) -> Error {
 fn num<T>(v: aa_numeric::Result<T>) -> Result<T> {
     v.map_err(err)
 }
-fn b(v: u32) -> Result<Binary> {
+fn b(v: u32) -> Result<Fast> {
+    num(Fast::from_f32_bits(v))
+}
+// Virtual methods return Binary and can supply extended values. Keep their
+// original arithmetic through the same binary32 store as the native code.
+fn binary(v: u32) -> Result<Binary> {
     num(Binary::from_f32_bits(v))
 }
 fn head(p: &Payload) -> Result<aa_navigation::PathNode> {
@@ -525,7 +592,7 @@ pub fn save_collision(
     let length = num(num(x.mul(&x, precision))?.add(&num(y.mul(&y, precision))?, precision))?;
     let length = num(length.sqrt(precision))?;
     if length.compare(&b(0x38d1b717)?).is_gt() {
-        let inverse = num(Binary::from_u32(1).div(&length, precision))?;
+        let inverse = num(Fast::from_u32(1).div(&length, precision))?;
         p.collision_vector[0] = num(num(inverse.mul(&x, precision))?.store_f32())?;
         p.collision_vector[1] = num(num(inverse.mul(&y, precision))?.store_f32())?;
     } else {
@@ -580,7 +647,7 @@ pub fn continue_path(
             w.schedule(parent(state, a)?, 0x3f800000, p, a)?;
         } else {
             let radius = w.movement_radius(owner(state, a)?, p, a)?;
-            let distance = num(num(radius.mul(&b(0x3fc00000)?, precision))?.store_f32())?;
+            let distance = num(num(radius.mul(&binary(0x3fc00000)?, precision))?.store_f32())?;
             forward_check(state, p, a, distance, precision, w)?;
         }
     }
@@ -596,17 +663,15 @@ pub fn forward_check(
     w: &mut impl World,
 ) -> Result<()> {
     let node = head(p)?;
-    if !equal(
-        w.actor(owner(state, a)?)?.facing,
-        [node.words[2], node.words[3]],
-    )? || w.actor(owner(state, a)?)?.flags & (1 << 18) != 0
+    let actor = owner(state, a)?;
+    if !equal(w.actor(actor)?.facing, [node.words[2], node.words[3]])?
+        || w.actor(actor)?.flags & (1 << 18) != 0
     {
         w.action_go_site(0x537251);
         w.action_go(state, 0, p, a)?;
         return Ok(());
     }
-    let origin = w.actor(owner(state, a)?)?.position;
-    let node = head(p)?;
+    let origin = w.actor(actor)?.position;
     let y = b(num(
         num(b(node.words[1])?.sub(&b(origin[1])?, precision))?.store_f32()
     )?)?;
@@ -625,14 +690,7 @@ pub fn forward_check(
         distance = num(step.store_f32())?;
     }
     let mut result = [0; 4];
-    w.forward_probe(
-        state,
-        w.actor(owner(state, a)?)?.facing,
-        distance,
-        &mut result,
-        p,
-        a,
-    )?;
+    w.forward_probe(state, w.actor(actor)?.facing, distance, &mut result, p, a)?;
     if result[0] == 0 {
         w.action_go_site(0x5372a3);
         w.action_go(state, 0, p, a)?;
@@ -685,12 +743,12 @@ pub fn collision_result(
                 distance = minimum;
             }
             let own = owner(state, a)?; // cached before target virtual+C
-            let other_radius = b(num(w.bounds_radius(actor, p, a)?.store_f32())?)?;
+            let other_radius = binary(num(w.bounds_radius(actor, p, a)?.store_f32())?)?;
             let own_radius = w.bounds_radius(own, p, a)?;
-            let clearance = num(
-                num(other_radius.sub(&own_radius, precision))?.add(&b(0x38d1b717)?, precision)
-            )?;
-            let distance = num(num(b(distance)?.sub(&clearance, precision))?.store_f32())?;
+            let clearance =
+                num(num(other_radius.sub(&own_radius, precision))?
+                    .add(&binary(0x38d1b717)?, precision))?;
+            let distance = num(num(binary(distance)?.sub(&clearance, precision))?.store_f32())?;
             return w.stop_distance(state, actor, distance, p, a);
         }
         w.refresh_visibility(owner(state, a)?, p, a)?;

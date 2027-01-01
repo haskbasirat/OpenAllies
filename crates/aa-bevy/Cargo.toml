@@ -66,6 +66,9 @@ aa-updater = { path = "../aa-updater" }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus"] }
 
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+mimalloc = "=3.7.3"
+
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3"
 

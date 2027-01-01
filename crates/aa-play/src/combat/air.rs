@@ -35,7 +35,7 @@ use aa_mind::uai_thinks::{AircraftWorld, ThinkWorld, aai_escort, aai_guard, aai_
 use aa_mind::{Arena, Error, MindId, Result, StateId};
 use aa_numeric::{Binary, Precision, math};
 use glam::{Vec2, Vec3};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Aircraft mission states for actor and map-point targets.
 mod attack;
@@ -101,36 +101,28 @@ enum After {
     LeaveMap(ActorId),
 }
 
-/// Other aircraft's Mind queries while the arena is borrowed by the host.
-struct AircraftStatus {
-    attacking: bool,
-    joining: bool,
-}
-
 struct Host<'a> {
     world: &'a mut World,
-    hosted: &'a mut BTreeMap<ActorId, Hosted>,
-    owners: &'a BTreeMap<StateId, (ActorId, u32)>,
+    hosted: &'a mut aa_mind::MindTable<ActorId, Hosted>,
+    owners: &'a crate::minds::StateOwners,
     commands: &'a mut BTreeMap<u32, HostedCommand>,
     next_command: &'a mut u32,
     resetting: &'a mut bool,
     after: Vec<After>,
-    aircraft_status: BTreeMap<ActorId, AircraftStatus>,
+    /// Status at Think entry. The target word and member liveness remain live.
+    attacking_leader: Option<ActorId>,
+    not_joining: BTreeSet<ActorId>,
 }
 
 /// Run `f` with the Mind host; its errors become notes.
 fn with_host<R>(world: &mut World, f: impl FnOnce(&mut Arena, &mut Host<'_>) -> Result<R>) -> Option<R> {
     let mut minds = std::mem::take(&mut world.books.minds);
     let (result, after) = {
-        let aircraft_status = minds.hosted
-            .iter()
-            .filter_map(|(&a, h)| {
-                let attack = minds.arena.states.get(h.states.get(&off::ATTACK)?)?;
-                Some((a, AircraftStatus { attacking: attack.status == 2, joining: minds.top_offset(a) == Some(off::JOIN) }))
-            })
-            .collect();
         let crate::minds::Minds { arena, hosted, owners, commands, next_command, resetting, .. } = &mut minds;
-        let mut host = Host { world: &mut *world, hosted, owners, commands, next_command, resetting, after: Vec::new(), aircraft_status };
+        let mut host = Host {
+            world: &mut *world, hosted, owners, commands, next_command, resetting,
+            after: Vec::new(), attacking_leader: None, not_joining: BTreeSet::new(),
+        };
         let result = f(arena, &mut host);
         (result, std::mem::take(&mut host.after))
     };
@@ -165,6 +157,74 @@ fn enter_base(world: &mut World, a: ActorId, base: ActorId) {
     crate::denizen::returned(world, base, a);
     release_mission(world, a);
     world.sched.departing_aircraft.push(a);
+}
+
+#[test]
+fn peer_snapshot_keeps_the_leader_status_but_reads_the_live_target() {
+    use crate::books::Mission;
+    use aa_mind::uai_thinks::aai_attack::AirAttackThinkWorld;
+    let data = crate::data::GameData { defs: vec![Default::default()], ..Default::default() };
+    let mut w = World::empty(data.into(), Default::default(), 1);
+    let leader = w.spawn_actor(0, None, Vec3::ZERO, 0.);
+    let wing = w.spawn_actor(0, None, Vec3::ZERO, 0.);
+    created(&mut w, leader);
+    created(&mut w, wing);
+    w.books.groups.insert(1, Mission {
+        id: 1, base: 0, refs: 1, members: vec![leader, wing], group: 0,
+        offset: [0.; 3], mode: 0, order: AirOrder::Recon(Vec2::ZERO), escort: None,
+    });
+    set_group(&mut w, wing, Some(1));
+    for offset in [off::ATTACK, off::GUARD, off::ESCORT] {
+        with_host(&mut w, |arena, host| {
+            let attack = host.state_at(leader, off::ATTACK)?;
+            arena.state_mut(attack)?.status = 2;
+            host.snapshot_peers(arena, wing, offset);
+            arena.state_mut(attack)?.status = 0;
+            let target = host.gtid(wing);
+            host.set_word(arena, leader, off::ATTACK + 0x18, target);
+            assert_eq!(host.object_mind_4c(leader)?, Some(wing));
+            Ok(())
+        }).unwrap();
+        with_host(&mut w, |arena, host| {
+            host.snapshot_peers(arena, wing, offset);
+            assert_eq!(host.object_mind_4c(leader)?, None);
+            Ok(())
+        }).unwrap();
+    }
+}
+
+#[test]
+fn escort_snapshot_ignores_missing_minds_and_rechecks_liveness() {
+    use crate::books::Mission;
+    use aa_mind::uai_thinks::aai_escort::EscortThinkWorld;
+    let data = crate::data::GameData { defs: vec![Default::default()], ..Default::default() };
+    let mut w = World::empty(data.into(), Default::default(), 1);
+    let escort = w.spawn_actor(0, None, Vec3::ZERO, 0.);
+    let plane = w.spawn_actor(0, None, Vec3::ZERO, 0.);
+    let missing = w.spawn_actor(0, None, Vec3::ZERO, 0.);
+    created(&mut w, escort);
+    created(&mut w, plane);
+    w.books.groups.insert(2, Mission {
+        id: 2, base: 0, refs: 1, members: vec![plane, missing], group: 0,
+        offset: [0.; 3], mode: 0, order: AirOrder::Recon(Vec2::ZERO), escort: None,
+    });
+    w.books.minds.set_word(escort, off::ESCORT + 0x10, 2);
+    with_host(&mut w, |arena, host| {
+        let join = host.state_at(plane, off::JOIN)?;
+        arena.mind_mut(mind_id(plane))?.stack.clear();
+        host.snapshot_peers(arena, escort, off::ESCORT);
+        arena.mind_mut(mind_id(plane))?.stack.push_front(Some(join));
+        assert!(!host.group_5684e0(Some(2))?);
+        host.world.actors[plane as usize].alive = false;
+        assert!(host.group_5684e0(Some(2))?);
+        Ok(())
+    }).unwrap();
+    w.actors[plane as usize].alive = true;
+    with_host(&mut w, |arena, host| {
+        host.snapshot_peers(arena, escort, off::ESCORT);
+        assert!(host.group_5684e0(Some(2))?);
+        Ok(())
+    }).unwrap();
 }
 
 #[test]
@@ -266,6 +326,39 @@ pub(crate) fn release_mission(world: &mut World, a: ActorId) {
 }
 
 impl Host<'_> {
+    /// Attack reads only the first member of the aircraft's own mission.
+    /// Guard and Escort can run Attack as an embedded state. Snapshot the
+    /// relevant peers before the outer Think changes any state, including
+    /// when the aircraft itself is the leader. Commands and path callbacks
+    /// never make these queries.
+    fn snapshot_peers(&mut self, arena: &Arena, a: ActorId, offset: u32) {
+        if !matches!(offset, off::ATTACK | off::GUARD | off::ESCORT) {
+            return;
+        }
+        let attack = |id: ActorId| {
+            let state = self.hosted.get(&id)?.states.get(&off::ATTACK)?;
+            arena.states.get(state)
+        };
+        let group = self.word(arena, a, GROUP);
+        self.attacking_leader = self.world.books.groups.get(&group)
+            .and_then(|g| g.members.first().copied())
+            .filter(|&id| attack(id).is_some_and(|s| s.status == 2));
+
+        if offset == off::ESCORT {
+            let escorted = self.word(arena, a, off::ESCORT + 0x10);
+            if escorted != 0 && let Some(mission) = self.world.books.groups.get(&escorted) {
+                for &id in &mission.members {
+                    // A missing attack state has no status and cannot block joining.
+                    let top = arena.minds.get(&mind_id(id)).and_then(|m| m.stack.front().copied().flatten());
+                    let current = top.and_then(|s| self.owners.get(&s)).map(|&(_, o)| o);
+                    if attack(id).is_some() && current != Some(off::JOIN) {
+                        self.not_joining.insert(id);
+                    }
+                }
+            }
+        }
+    }
+
     fn owner(&self, state: StateId) -> Result<(ActorId, u32)> {
         self.owners.get(&state).copied().ok_or_else(|| fail(format!("unknown state {}", state.0)))
     }
@@ -1413,7 +1506,7 @@ impl aai_escort::EscortThinkWorld for Host<'_> {
         // JOIN is on top. world.books.minds is empty during this Think.
         let Some(mission) = group.and_then(|g| self.world.books.groups.get(&g)) else { return Ok(true) };
         Ok(mission.members.iter().all(|&a| {
-            self.world.actor(a).is_none_or(|x| !x.alive) || self.aircraft_status.get(&a).is_none_or(|s| s.joining)
+            self.world.actor(a).is_none_or(|x| !x.alive) || !self.not_joining.contains(&a)
         }))
     }
 }
@@ -1600,6 +1693,7 @@ pub fn think(world: &mut World, a: ActorId) {
         let mind = mind_id(a);
         if let Some(top) = arena.mind(mind)?.stack.front().copied().flatten() {
             let (_, offset) = host.owner(top)?;
+            host.snapshot_peers(arena, a, offset);
             host.state_think(arena, a, offset)?;
         }
         if !host.world.is_scheduled(Owner::Mind(a)) {

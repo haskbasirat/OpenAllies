@@ -27,7 +27,7 @@ pub(crate) mod ground_shadow;
 mod wind;
 use breakables::clear_doodads;
 
-pub const TITLE: &str = "OpenAllies - Development 48";
+pub const TITLE: &str = "OpenAllies - Development 49";
 /// Team colours mixed into team-masked textures: the direct start's player
 /// colour when the kingdom colour table is missing (display choice), and
 /// the replacement colour of a thing without a kingdom colour: AVar 30
@@ -196,7 +196,7 @@ pub(crate) struct Loaded {
     /// The film being played on that world.
     film: Option<FilmPlayer>,
     /// A verified, resumable local game already has a running decree stream.
-    resumed: Option<(aa_play::KingdomId, aa_parity::recording::Recorder, Vec<aa_play::Command>)>,
+    resumed: Option<ResumedBattle>,
     /// The battle's sun: the map's saved SUN chunk, or the SVars sun of a
     /// new (random) world.
     sun: look::SceneSun,
@@ -686,6 +686,13 @@ struct SceneArgs(Args);
 #[derive(Resource)]
 struct LoadTask(Arc<Mutex<Option<std::result::Result<Loaded, String>>>>);
 
+struct ResumedBattle {
+    local: aa_play::KingdomId,
+    recorder: aa_parity::recording::Recorder,
+    pending: Vec<aa_play::Command>,
+    players: usize,
+}
+
 /// Build a replacement off the main thread, keeping the current battle paused
 /// and intact until the new world has passed the replay checks.
 pub(crate) struct ResumeTask {
@@ -718,7 +725,9 @@ impl ResumeTask {
             }
             anyhow::ensure!(!stop.load(std::sync::atomic::Ordering::Relaxed), "Restore cancelled");
             let recorder = crate::film_record::restore(&save, world, root, &stop)?;
-            loaded.resumed = Some((save.local, recorder, save.pending));
+            loaded.resumed = Some(ResumedBattle {
+                local: save.local, recorder, pending: save.pending, players: launch.setup.players.len(),
+            });
             Ok((loaded, save.launch))
         })?;
         Ok(Self { job, cancel })
@@ -809,6 +818,7 @@ fn poll_loading(mut commands: Commands, task: Option<Res<LoadTask>>, mut progres
 
 impl Plugin for ScenePlugin {
     fn build(&self, app: &mut App) {
+        breakables::install_index_uploads(app);
         crate::preload::start(self.args.assets.clone());
         // the original lighting variables, before any material is made
         look::load_vars(&self.args.assets);
@@ -1409,7 +1419,7 @@ fn setup(
     // over the local player's first building (its Corps HQ). A film's viewer
     // has no kingdom: half the map's width and height ([O]: lookat=(160,160)
     // on a 320x320 map).
-    let local_kingdom = loaded.resumed.as_ref().map(|r| r.0).or_else(|| pending_local.as_ref().and_then(|l| l.0)).unwrap_or(0);
+    let local_kingdom = loaded.resumed.as_ref().map(|r| r.local).or_else(|| pending_local.as_ref().and_then(|l| l.0)).unwrap_or(0);
     let film_view = loaded.film.is_some().then(|| Vec2::new(world.map.width as f32 * world.map.cell_size * 0.5, world.map.height as f32 * world.map.cell_size * 0.5));
     let hq_at = film_view
         .or_else(|| camera::start_location(&world, local_kingdom))
@@ -1424,10 +1434,14 @@ fn setup(
         .unwrap_or(hq_at);
     let hq_y = ground(hq_at.x, hq_at.y);
     let mut battle = session::Battle::new(world, local_kingdom);
-    if let Some((_, recorder, pending)) = loaded.resumed.take() {
+    if let Some(saved) = loaded.resumed.take() {
+        // The local custom-battle loader restores an existing recorder.
+        // It bypasses the new-match setup in film_record::start.
+        battle.local_custom = true;
+        battle.parallel_local = saved.players >= 8;
         battle.paused = true;
-        battle.recorder = Some(recorder);
-        battle.pending = pending;
+        battle.recorder = Some(saved.recorder);
+        battle.pending = saved.pending;
     }
     if let Some(player) = loaded.film.take() {
         battle.attach_film(player);
@@ -1636,6 +1650,9 @@ pub(crate) struct TerrainQuality {
     ground: look::GroundMaps,
     /// The mesh of every terrain layer created so far, in layer order.
     meshes: Vec<Handle<Mesh>>,
+    /// Sparse overlays can intersect a dirty rectangle without changing.
+    /// Keep just their variable vertex words, in the same order as meshes.
+    overlay_vertices: Vec<Option<OverlayVertices>>,
     /// The spawned entity of every terrain layer created so far, in layer order.
     mesh_entities: Vec<Entity>,
     /// The world's ground changes the layers follow already.
@@ -1644,6 +1661,50 @@ pub(crate) struct TerrainQuality {
     actors_seen: usize,
     /// Tile -> (layer, first vertex) of its quads, made when the ground first changes.
     quads: Vec<Vec<(u32, u32)>>,
+}
+
+// The quad list, XZ, UVs and topology are immutable after the scene streams.
+// Surface::mesh derives Y, the three normal components and packed water
+// depth from the live surface. Compare all of these bits, including the
+// interior samples and signed zeros. The full base layer is not retained.
+type OverlayVertices = Vec<[u32; 5]>;
+
+fn overlay_vertices(mesh: &Mesh) -> Option<OverlayVertices> {
+    use bevy::mesh::VertexAttributeValues::{Float32x3, Uint32};
+    let Float32x3(points) = mesh.attribute(Mesh::ATTRIBUTE_POSITION)? else { return None };
+    let Float32x3(normals) = mesh.attribute(Mesh::ATTRIBUTE_NORMAL)? else { return None };
+    let Uint32(layers) = mesh.attribute(look::TERRAIN_LAYER)? else { return None };
+    if points.len() != normals.len() || points.len() != layers.len() {
+        return None;
+    }
+    Some(points.iter().zip(normals).zip(layers).map(|((p, n), &layer)| {
+        [p[1].to_bits(), n[0].to_bits(), n[1].to_bits(), n[2].to_bits(), layer]
+    }).collect())
+}
+
+/// Build immutable layers independently. The indexed collection keeps the
+/// original sorted order even if workers finish in a different order.
+fn stage_ground_layers(
+    layers: &[usize],
+    previous: &[Option<OverlayVertices>],
+    build: impl Fn(usize) -> Mesh + Sync,
+) -> Vec<Option<(Mesh, Option<OverlayVertices>)>> {
+    use rayon::prelude::*;
+    let stage = |&layer: &usize| {
+        let mesh = build(layer);
+        let old = previous.get(layer).and_then(Option::as_ref);
+        let new = old.and_then(|_| overlay_vertices(&mesh));
+        if old.is_some() && old == new.as_ref() {
+            None
+        } else {
+            Some((mesh, new))
+        }
+    };
+    if layers.len() > 1 && rayon::current_num_threads() > 1 {
+        layers.par_iter().map(stage).collect()
+    } else {
+        layers.iter().map(stage).collect()
+    }
 }
 
 /// One terrain layer's mesh from what the terrain plan made.
@@ -1774,10 +1835,17 @@ fn follow_ground(mut commands: Commands, battle: Option<Res<session::Battle>>, l
                 for &(layer, first) in &quality.quads[(y * width + x) as usize] {
                     let draw = &mut loaded.terrain[layer as usize];
                     for (i, (height, normal)) in corners.iter().enumerate() {
-                        draw.positions[first as usize + i][1] = *height;
-                        draw.normals[first as usize + i] = *normal;
+                        let v = first as usize + i;
+                        // A subdivided surface can change inside a quad even
+                        // when its four original corners are unchanged.
+                        if quality.surface.is_some() || draw.positions[v][1].to_bits() != height.to_bits()
+                            || draw.normals[v].map(f32::to_bits) != normal.map(f32::to_bits)
+                        {
+                            draw.positions[v][1] = *height;
+                            draw.normals[v] = *normal;
+                            touched.insert(layer as usize);
+                        }
                     }
-                    touched.insert(layer as usize);
                 }
             }
         }
@@ -1788,13 +1856,18 @@ fn follow_ground(mut commands: Commands, battle: Option<Res<session::Battle>>, l
     if let Some(mut view) = water_view {
         water::follow_ground(&mut view, native, &dirty_rects, &mut meshes, modern_water.as_deref_mut());
     }
-    for layer in touched {
-        // A layer still to come takes the new heights when it is created.
-        if let Some(handle) = quality.meshes.get(layer) {
-            let _ = meshes.insert(handle, layer_mesh(&loaded.terrain[layer], quality.surface.as_ref()));
-            if let Some(&entity) = quality.mesh_entities.get(layer) {
-                commands.entity(entity).remove::<bevy::camera::primitives::Aabb>();
-            }
+    // A layer still to come takes the new heights when it is created.
+    let layers: Vec<_> = touched.into_iter().take_while(|&layer| layer < quality.meshes.len()).collect();
+    let terrain = &loaded.terrain;
+    let surface = quality.surface.as_ref();
+    let staged = stage_ground_layers(&layers, &quality.overlay_vertices, |layer| layer_mesh(&terrain[layer], surface));
+    for (layer, update) in layers.into_iter().zip(staged) {
+        let Some((mesh, vertices)) = update else { continue };
+        if meshes.insert(&quality.meshes[layer], mesh).is_ok() {
+            quality.overlay_vertices[layer] = vertices;
+        }
+        if let Some(&entity) = quality.mesh_entities.get(layer) {
+            commands.entity(entity).remove::<bevy::camera::primitives::Aabb>();
         }
     }
 }
@@ -1948,6 +2021,7 @@ fn upload_scene_batch(
         quality.materials.clear();
         quality.array_materials.clear();
         quality.meshes.clear();
+        quality.overlay_vertices.clear();
         quality.mesh_entities.clear();
         quality.quads.clear();
         if quality.surface.is_none() {
@@ -1961,7 +2035,10 @@ fn upload_scene_batch(
     }
     let end = stream.next + layers;
     for draw in &terrain[stream.next..end] {
-        let mesh = meshes.add(layer_mesh(draw, quality.surface.as_ref()));
+        let built = layer_mesh(draw, quality.surface.as_ref());
+        let snapshot = if draw.slot != 0 && quality.surface.is_some() { overlay_vertices(&built) } else { None };
+        quality.overlay_vertices.push(snapshot);
+        let mesh = meshes.add(built);
         quality.meshes.push(mesh.clone());
         let entity = if let Some((array_a, array_b)) = draw.array_tex.as_ref()
             && let Some(diffuse) = stream.textures.get(&(array_a.clone(), Kind::Color)).cloned()
@@ -2047,6 +2124,49 @@ fn sun_dir() -> Vec3 {
 mod tests {
     use super::*;
     use bevy::ecs::system::RunSystemOnce;
+
+    #[test]
+    fn staged_ground_preserves_order_and_every_dynamic_vertex_bit() {
+        // The centre sample of a subdivided quad can move while its four
+        // original corners stay unchanged. Depth and normals can also change
+        // independently of the height at that sample.
+        let build = |change: usize| {
+            let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
+            let mut positions = vec![[0.0f32; 3]; 9];
+            let mut normals = vec![[0.0f32, 1., 0.]; 9];
+            let mut layers = vec![3u32; 9];
+            match change {
+                1 => positions[4][1] = f32::from_bits(1),
+                2 => normals[4][2] = -0.0,
+                3 => layers[4] |= 1 << 20,
+                _ => {}
+            }
+            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+            mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+            mesh.insert_attribute(look::TERRAIN_LAYER, layers);
+            mesh
+        };
+        let base = overlay_vertices(&build(0)).unwrap();
+        let mut previous = vec![Some(base.clone()); 8];
+        previous[0] = None; // Base layers are never deduplicated by this cache.
+        let layers = [0usize, 1, 3, 4, 6];
+        let changes = [0, 3, 0, 2, 0, 0, 1, 0];
+        for workers in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
+            let staged = pool.install(|| stage_ground_layers(&layers, &previous, |i| build(changes[i])));
+            assert_eq!(staged.len(), layers.len());
+            for (index, entry) in layers.into_iter().zip(staged) {
+                if index == 4 {
+                    assert!(entry.is_none());
+                    continue;
+                }
+                let (mesh, snapshot) = entry.unwrap();
+                let expected = overlay_vertices(&build(changes[index])).unwrap();
+                assert_eq!(overlay_vertices(&mesh).unwrap(), expected);
+                assert_eq!(snapshot, (index != 0).then_some(expected));
+            }
+        }
+    }
 
     #[test]
     fn terrain_filter_switches_only_textured_ground_and_keeps_the_mask_and_cloud() {
@@ -2257,8 +2377,8 @@ mod tests {
     }
 
     #[test]
-    fn title_is_development_47() {
-        assert_eq!(TITLE, "OpenAllies - Development 48");
+    fn title_matches_release() {
+        assert_eq!(TITLE, "OpenAllies - Development 49");
     }
 
     #[test]
